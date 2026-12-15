@@ -413,6 +413,26 @@ pub struct FleetRepeatRuleStat {
     pub last_seen_at: Option<String>,
 }
 
+/// In-window verifier evidence per coding model. A run with a model switch
+/// contributes to both models, so run counts are not additive across rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetRecovery {
+    pub provider: String,
+    pub model: String,
+    pub developers: u64,
+    pub runs: u64,
+    pub first_attempts: u64,
+    pub first_attempt_successes: u64,
+    pub retries: u64,
+    pub stage_failures: u64,
+    pub stage_passes: u64,
+    pub replays: u64,
+    pub recoveries: u64,
+    pub unresolved_stages: u64,
+    pub timed_recoveries: u64,
+    pub median_seconds_to_green: Option<f64>,
+}
+
 /// Analytical rollup returned by `GET /api/v1/fleet/analytics`, `GET /api/v1/fleet/evals`,
 /// and `company_usage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -430,6 +450,8 @@ pub struct FleetAnalytics {
     pub by_developer: Vec<FleetDeveloperVelocity>,
     pub cycle_times: Vec<FleetStageCycleTime>,
     pub models: Vec<FleetModelMetrics>,
+    #[serde(default)]
+    pub recovery: Vec<FleetRecovery>,
     pub rollouts: Vec<FleetRolloutStats>,
     pub test_health: TestHealthReport,
     #[serde(default)]
@@ -442,6 +464,17 @@ pub struct FleetAnalytics {
     pub lessons_summary: FleetLessonsSummary,
     #[serde(default)]
     pub top_repeat_rules: Vec<FleetRepeatRuleStat>,
+}
+
+impl FleetAnalytics {
+    /// Filter after finding recoveries so changing models cannot hide the
+    /// failure preceding a pass. Other fleet-wide totals remain unchanged.
+    pub fn filter_agent_metrics(&mut self, provider: Option<&str>, model: Option<&str>) {
+        let matches =
+            |p: &str, m: &str| provider.is_none_or(|x| x == p) && model.is_none_or(|x| x == m);
+        self.models.retain(|r| matches(&r.provider, &r.model));
+        self.recovery.retain(|r| matches(&r.provider, &r.model));
+    }
 }
 
 /// Non-sensitive summary counts over the requested rolling time window.

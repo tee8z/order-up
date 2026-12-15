@@ -142,6 +142,8 @@ struct AnalyticsParams {
     window: Option<String>,
     repo: Option<String>,
     dev: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
 }
 
 async fn fleet_analytics(
@@ -166,15 +168,18 @@ async fn fleet_analytics(
         .analytics_for(&caller.allowed_repos, window, params.repo, params.dev)
         .await
     {
-        Ok(report) => (
-            StatusCode::OK,
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            Json(report),
-        )
-            .into_response(),
+        Ok(mut report) => {
+            report.filter_agent_metrics(params.provider.as_deref(), params.model.as_deref());
+            (
+                StatusCode::OK,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Json(report),
+            )
+                .into_response()
+        }
         Err(AnalyticsError::ForbiddenRepo(repo)) => (
             StatusCode::FORBIDDEN,
             [(header::CACHE_CONTROL, "no-store")],

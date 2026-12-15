@@ -66,6 +66,10 @@ async fn create_modern_alice_db(path: &Path) -> Vec<u8> {
              head TEXT,
              pr_url TEXT
          );
+         CREATE TABLE attempt_events (
+             run_id TEXT, attempt INTEGER, seq INTEGER, ts TEXT, source TEXT, kind TEXT,
+             status TEXT, tool_name TEXT, target TEXT, summary TEXT, PRIMARY KEY(run_id,attempt,seq)
+         );
          CREATE TABLE coding_sessions (
              run_id TEXT NOT NULL,
              attempt INTEGER NOT NULL,
@@ -173,7 +177,20 @@ async fn create_modern_alice_db(path: &Path) -> Vec<u8> {
 
          INSERT INTO coding_sessions (run_id, attempt, session, base, bundle, provider, model, preferences, deadline, coder_family) VALUES
          ('a-run-1', 1, 's1', 'main', 'PRIVATE_BUNDLE_1', 'claude', 'opus-4', '{}', 0.0, 'claude'),
+         ('a-run-2', 1, 's3', 'main', '', 'test', 'initial', '{}', 0.0, 'test'),
+         ('a-run-2', 2, 's4', 'main', '', 'test', 'retry', '{}', 0.0, 'test'),
          ('a-secret-1', 1, 's2', 'main', 'PRIVATE_BUNDLE_SECRET', 'secret-prov', 'secret-model', '{}', 0.0, 'secret');
+
+         INSERT INTO attempt_events VALUES
+         ('a-run-1',1,1,'2026-12-12T10:14:00+00:00','verifier','stage_pass','ok','quick','lint','private'),
+         ('a-run-2',1,1,'2026-12-12T11:46:00+00:00','verifier','stage_fail','fail','quick','PRIVATE_CHECK','PRIVATE_FAILURE'),
+         ('a-run-2',1,2,'2026-12-12T11:47:00+00:00','verifier','stage_fail','fail','quick','PRIVATE_CHECK','second failure'),
+         ('a-run-2',1,3,'2026-12-12T11:48:00+00:00','verifier','stage_fail','fail','full','PRIVATE_CHECK','other phase'),
+         ('a-run-2',2,1,'2026-12-12T11:49:00+00:00','verifier','stage_pass','replayed','quick','PRIVATE_CHECK','cached'),
+         ('a-run-2',2,2,'2026-12-12T11:51:00+00:00','verifier','stage_pass','ok','quick','PRIVATE_CHECK','fixed'),
+         ('a-run-2',2,3,'2026-12-12T11:52:00+00:00','paseo_text','stage_pass','ok','full','PRIVATE_CHECK','ignored'),
+         ('a-run-2',2,4,'2026-10-12T11:52:00+00:00','verifier','stage_pass','ok','full','PRIVATE_CHECK','outside window'),
+         ('a-secret-1',1,1,'2026-12-12T11:30:00+00:00','verifier','stage_fail','fail','quick','secret','private');
 
          INSERT INTO rounds (id, run_id, attempt, round, kind, started, finished, outcome, detail, reviewer_provider) VALUES
          (1, 'a-run-1', 1, 1, 'review', '2026-12-12T10:15:00+00:00', '2026-12-12T10:18:00+00:00', 'rework', 'PRIVATE_ROUND_DETAIL_1', 'codex'),
@@ -457,6 +474,46 @@ async fn fleet_end_to_end_schema_drift_acl_duckdb_sse_and_mcp() {
     assert!(!analytics_str.contains("secret-model"));
     let analytics: FleetAnalytics = serde_json::from_str(&analytics_str).unwrap();
 
+    assert!(!analytics_str.contains("PRIVATE_CHECK"));
+    assert!(!analytics_str.contains("PRIVATE_FAILURE"));
+    assert_eq!(analytics.recovery.len(), 3);
+    let find = |name: &str| analytics.recovery.iter().find(|x| x.model == name).unwrap();
+    assert_eq!(find("opus-4").first_attempt_successes, 1);
+    let initial = find("initial");
+    assert_eq!(
+        (
+            initial.first_attempts,
+            initial.stage_failures,
+            initial.unresolved_stages
+        ),
+        (1, 3, 1)
+    );
+    let retry = find("retry");
+    assert_eq!(
+        (
+            retry.retries,
+            retry.stage_passes,
+            retry.replays,
+            retry.recoveries
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(retry.median_seconds_to_green, Some(300.0));
+    let filtered = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet/analytics?repo=org/alpha&dev=alice&provider=test&model=retry")
+                .header(header::AUTHORIZATION, "Bearer tok-alpha")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = filtered.into_body().collect().await.unwrap().to_bytes();
+    let filtered: FleetAnalytics = serde_json::from_slice(&body).unwrap();
+    assert_eq!(filtered.recovery, vec![retry.clone()]);
+
     assert_eq!(analytics.throughput.started, 3);
     assert_eq!(analytics.throughput.merged, 1);
     assert_eq!(analytics.throughput.pr_opened, 2);
@@ -649,6 +706,12 @@ async fn fleet_end_to_end_schema_drift_acl_duckdb_sse_and_mcp() {
             parsed["error"].is_null(),
             "MCP {tool} returned error: {parsed}"
         );
+        if tool == "company_usage" {
+            assert_eq!(
+                parsed["result"]["structuredContent"]["recovery"],
+                json!(analytics.recovery)
+            );
+        }
     }
 
     // MCP rejects unauthorized repository filter fail-closed.
@@ -1344,4 +1407,48 @@ async fn fleet_evals_model_scorecards_and_lessons_enforce_fail_closed_acl() {
         leaked_marker, 0,
         "PERSONAL#terse must not exist in work_lessons Parquet"
     );
+}
+
+#[tokio::test]
+async fn recovery_keeps_colliding_runs_separate_and_reprojection_is_idempotent() {
+    use order_up_core::digest::FleetAnalyticsWindow;
+    use order_up_fleet::{replica::extract_replica, warehouse::FleetWarehouse};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("modern.db");
+    create_modern_alice_db(&path).await;
+    let mut alice = extract_replica("alice", &path).await.unwrap();
+    assert!(!format!("{:?}", alice.verifier_events).contains("PRIVATE"));
+    let mut bob = alice.clone();
+    bob.dev_id = "bob".into();
+    // Same identifiers, but only Alice fails and only Bob passes.
+    alice.verifier_events.retain(|e| e.outcome == "fail");
+    bob.verifier_events.retain(|e| e.outcome == "pass");
+    let warehouse = FleetWarehouse::new(tmp.path().join("parquet"), DeveloperDirectory::default());
+    for replica in [&alice, &bob, &alice] {
+        warehouse.project_replica(replica).unwrap();
+    }
+    let query = |repos: &BTreeSet<String>, dev: Option<&str>| {
+        warehouse
+            .query_analytics(
+                datetime!(2026-12-12 12:00:00 UTC),
+                FleetAnalyticsWindow::Hours24,
+                repos,
+                None,
+                dev,
+                &BTreeMap::new(),
+                14,
+            )
+            .unwrap()
+            .recovery
+    };
+    assert!(query(&BTreeSet::new(), None).is_empty());
+    let allowed = BTreeSet::from(["org/alpha".to_string()]);
+    let rows = query(&allowed, None);
+    assert_eq!(rows.iter().map(|r| r.recoveries).sum::<u64>(), 0);
+    assert_eq!(rows.iter().map(|r| r.stage_failures).sum::<u64>(), 3);
+    assert_eq!(rows.iter().map(|r| r.unresolved_stages).sum::<u64>(), 2);
+    let bob_rows = query(&allowed, Some("bob"));
+    assert_eq!(bob_rows.len(), 2);
+    assert!(bob_rows.iter().all(|r| r.stage_failures == 0));
 }

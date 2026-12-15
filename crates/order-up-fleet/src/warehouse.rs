@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use duckdb::{params, params_from_iter, Connection};
 use order_up_core::digest::{
     FleetAnalytics, FleetAnalyticsWindow, FleetDeveloperVelocity, FleetEvalRunSummary,
-    FleetEvalSummary, FleetLessonsSummary, FleetModelEvalScore, FleetModelMetrics,
+    FleetEvalSummary, FleetLessonsSummary, FleetModelEvalScore, FleetModelMetrics, FleetRecovery,
     FleetRepeatRuleStat, FleetRepoVelocity, FleetRolloutStats, FleetStageCycleTime,
     FleetThroughputSummary, FLEET_SCHEMA_VERSION,
 };
@@ -151,6 +151,63 @@ impl FleetWarehouse {
             &conn,
             "run_transitions",
             &self.partition_path("run_transitions", &extract.dev_id),
+        )?;
+
+        // Match the coding session inside this replica snapshot, before
+        // publishing a single atomic partition. A model can change on retry.
+        let sessions: BTreeMap<_, _> = extract
+            .coding_sessions
+            .iter()
+            .map(|cs| {
+                (
+                    (cs.repository.as_deref(), cs.run_id.as_str(), cs.attempt),
+                    cs,
+                )
+            })
+            .collect();
+        let first_successes: BTreeSet<_> = extract
+            .runs
+            .iter()
+            .filter(|r| {
+                r.attempt == 1
+                    && r.cancel == 0
+                    && matches!(r.stage.as_str(), "done" | "merged" | "pr_open")
+            })
+            .map(|r| r.id.as_str())
+            .collect();
+        conn.execute_batch(
+            "CREATE TABLE verifier_events (
+                repository VARCHAR, run_id VARCHAR, attempt BIGINT, seq BIGINT,
+                stamp VARCHAR, stage_key BIGINT, outcome VARCHAR, provider VARCHAR,
+                model VARCHAR, first_success BOOLEAN
+            );",
+        )?;
+        {
+            let mut app = conn.appender("verifier_events")?;
+            for event in &extract.verifier_events {
+                let session = sessions.get(&(
+                    Some(event.repository.as_str()),
+                    event.run_id.as_str(),
+                    event.attempt,
+                ));
+                app.append_row(params![
+                    event.repository,
+                    event.run_id,
+                    event.attempt,
+                    event.seq,
+                    event.stamp,
+                    event.stage_key,
+                    event.outcome,
+                    session.map_or("unknown", |s| s.provider.as_str()),
+                    session.map_or("unknown", |s| s.model.as_str()),
+                    first_successes.contains(event.run_id.as_str()),
+                ])?;
+            }
+        }
+        write_parquet_atomic(
+            &conn,
+            "verifier_events",
+            &self.partition_path("verifier_events", &extract.dev_id),
         )?;
 
         // 3. coding_sessions (sanitized: no bundle/preferences)
@@ -512,6 +569,54 @@ impl FleetWarehouse {
         Ok(())
     }
 
+    fn recovery_metrics(
+        &self,
+        conn: &Connection,
+        repos: &[String],
+        developer: Option<&str>,
+        cutoff: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<FleetRecovery>> {
+        if !self.table_has_parquet("verifier_events") {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            include_str!("recovery.sql"),
+            glob = self.table_glob("verifier_events"),
+            repos = vec!["?"; repos.len()].join(", "),
+            developer = if developer.is_some() { "AND dev=?" } else { "" }
+        );
+        let mut binds = repos.to_vec();
+        if let Some(dev) = developer {
+            binds.push(dev.into());
+        }
+        binds.push(cutoff.into());
+        binds.push(format_utc_seconds(now));
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(binds.iter()))?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let count = |i: usize| row.get::<_, i64>(i).map(|n| n.max(0) as u64);
+            result.push(FleetRecovery {
+                provider: row.get(0)?,
+                model: row.get(1)?,
+                developers: count(2)?,
+                runs: count(3)?,
+                first_attempts: count(4)?,
+                first_attempt_successes: count(5)?,
+                retries: count(6)?,
+                stage_failures: count(7)?,
+                stage_passes: count(8)?,
+                replays: count(9)?,
+                recoveries: count(10)?,
+                unresolved_stages: count(11)?,
+                timed_recoveries: count(12)?,
+                median_seconds_to_green: row.get(13)?,
+            });
+        }
+        Ok(result)
+    }
+
     /// Executes DuckDB company-wide analytics over Hive-partitioned Parquet files
     /// (`union_by_name = true`), enforcing fail-closed `allowed_repos` on every query.
     #[allow(clippy::too_many_arguments)]
@@ -563,6 +668,7 @@ impl FleetWarehouse {
             by_developer: Vec::new(),
             cycle_times: Vec::new(),
             models: Vec::new(),
+            recovery: Vec::new(),
             rollouts: Vec::new(),
             test_health: TestHealthReport {
                 window_days: test_health_window_days,
@@ -1482,7 +1588,15 @@ impl FleetWarehouse {
             }
         }
 
+        let recovery = self.recovery_metrics(
+            &conn,
+            &effective_repos,
+            normalized_dev_filter.as_deref(),
+            &cutoff_iso,
+            now,
+        )?;
         Ok(FleetAnalytics {
+            recovery,
             schema_version: FLEET_SCHEMA_VERSION,
             observed_at: format_utc_seconds(now),
             window: window.as_str().to_owned(),

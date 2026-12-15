@@ -195,6 +195,18 @@ pub struct SanitizedWorkLesson {
     pub consolidated_at: Option<String>,
 }
 
+/// Stage identities are local to this run. Never export command text or stage names.
+#[derive(Debug, Clone)]
+pub struct VerifierEvent {
+    pub repository: String,
+    pub run_id: String,
+    pub attempt: i64,
+    pub seq: i64,
+    pub stamp: String,
+    pub stage_key: i64,
+    pub outcome: String,
+}
+
 /// Complete sanitized extraction of one developer's replicated `runs.sqlite3`.
 #[derive(Debug, Clone)]
 pub struct ReplicaExtract {
@@ -203,6 +215,7 @@ pub struct ReplicaExtract {
     pub runs: Vec<SanitizedRun>,
     pub transitions: Vec<SanitizedTransition>,
     pub coding_sessions: Vec<SanitizedCodingSession>,
+    pub verifier_events: Vec<VerifierEvent>,
     pub rounds: Vec<SanitizedRound>,
     pub test_outcomes: Vec<SanitizedTestOutcome>,
     pub land_queue: Vec<SanitizedLandQueue>,
@@ -564,6 +577,54 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
                     repository,
                 });
             }
+        }
+    }
+
+    // Compute an opaque per-run stage key inside SQLite. No free text
+    // from the event payload crosses the replica extraction boundary.
+    let mut verifier_events = Vec::new();
+    let cols = table_columns(conn, "attempt_events").await?;
+    if [
+        "run_id",
+        "attempt",
+        "seq",
+        "ts",
+        "source",
+        "kind",
+        "status",
+        "target",
+        "tool_name",
+    ]
+    .iter()
+    .all(|c| cols.contains(*c))
+    {
+        let rows = sqlx::query(
+            "SELECT run_id, attempt, seq, ts,
+                    dense_rank() OVER (PARTITION BY run_id ORDER BY tool_name, target) AS stage_key,
+                    CASE WHEN status='replayed' THEN 'replay'
+                         WHEN kind='stage_pass' THEN 'pass' ELSE 'fail' END AS outcome
+             FROM attempt_events WHERE source='verifier'
+               AND ((kind='stage_pass' AND status IN ('ok','replayed'))
+                 OR (kind='stage_fail' AND status='fail'))
+               AND attempt>0 AND seq>0 AND ts IS NOT NULL
+               AND (status='replayed' OR (trim(tool_name)<>'' AND trim(target)<>''))",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in rows {
+            let run_id: String = row.try_get("run_id")?;
+            let Some(repository) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            verifier_events.push(VerifierEvent {
+                repository: repository.clone(),
+                run_id,
+                attempt: row.try_get("attempt")?,
+                seq: row.try_get("seq")?,
+                stamp: row.try_get("ts")?,
+                stage_key: row.try_get("stage_key")?,
+                outcome: row.try_get("outcome")?,
+            });
         }
     }
 
@@ -981,6 +1042,7 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
         runs,
         transitions,
         coding_sessions,
+        verifier_events,
         rounds,
         test_outcomes,
         land_queue,
