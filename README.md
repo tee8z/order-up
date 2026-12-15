@@ -3,6 +3,8 @@
 Order Up coordinates AI coding agents from a tracker ticket or Paseo task to a reviewed pull request.
 It checks each change, asks a different model family to review it, and sends requested fixes back to the coding agent.
 
+> Built and tested primarily for **Rust workspaces** (native Cargo dependency-graph scoping, dead-dependency checks and regression proofs) and **Nix flakes**. Other stacks can define custom `.order-up.toml` stages, though non-Rust repositories are not yet battle-tested.
+
 [Try it locally](#try-it-locally) · [Investigate a run](docs/observability.md) · [Choose a setup](#architecture) · [Operations](docs/operations.md) · [Contribute](CONTRIBUTING.md)
 
 ## What Order Up does
@@ -11,6 +13,7 @@ It checks each change, asks a different model family to review it, and sends req
 | --- | --- |
 | [Autonomous delivery](docs/delivery.md) | Follow a ticket through coding, review and the merge queue. Step in when an agent needs a decision. |
 | [Independent review](docs/review.md) | Compare assumptions from the coder and reviewer. Add specialist reviews for sensitive changes. |
+| [Structured agent handoffs](docs/protocol.md) | Pass bounded typed packets and schema-enforced verdicts instead of raw chat transcripts. |
 | [Self-correction](docs/self-correction.md) | Turn repeated mistakes into proposed skill updates or regression checks. |
 | [Automatic recovery](docs/recovery.md) | Detect an agent stuck in a loop and retry from a verified checkpoint when possible. |
 | [Verification](docs/verification.md) | See which checks ran on a specific commit and which checks the controller skipped. |

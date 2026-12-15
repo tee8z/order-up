@@ -44,6 +44,7 @@ Each controller still assigns its own tasks and manages its own [merge queue](op
 
 ## Further reading
 
+- [Inter-agent message format](protocol.md) explains bounded handoff packets, schema-enforced verdicts and owner escalations.
 - [Account boundaries](operations.md#local-account-boundaries) explain which accounts can code, verify and publish.
 - [Paseo plugin](../plugin/OVERVIEW.md) describes how to follow a ticket and respond to questions.
 - [Standalone board](../crates/order-up-board/README.md) shows builder activity on a dedicated display.
