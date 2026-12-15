@@ -101,7 +101,7 @@ async fn admission_rollback_lost_reply_and_restart() {
         ..viewer.clone()
     };
     assert!(intake.lookup(&denied, id).await.is_err());
-    let path = h.state_dir.join("runs.sqlite3");
+    let path = h.db_path;
     let config = h.controller.config().clone();
     close_writer(h.writer).await;
     drop(h.controller);

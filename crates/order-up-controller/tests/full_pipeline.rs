@@ -1586,6 +1586,26 @@ impl NotifyChannel for CapturingChannel {
 // Harness Setup
 // ---------------------------------------------------------------------------
 
+// Keep SQLite's synchronous WAL commits off the build volume when possible.
+// Git fixtures stay in the standard temp directory because discovery uses
+// local clones that need to hard-link objects into a separate review checkout.
+fn pipeline_db_dir() -> TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shm = Path::new("/dev/shm");
+        if !order_up_controller::worktree_hygiene::is_disk_pressure(shm, 256 * 1024 * 1024) {
+            if let Ok(dir) = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(shm)
+            {
+                return dir;
+            }
+        }
+    }
+    TempDir::new().expect("create temporary pipeline fixture")
+}
+
 struct TestHarness {
     _tmp: TempDir,
     bare_repo: PathBuf,
@@ -1599,6 +1619,8 @@ struct TestHarness {
     paseo: Arc<MockPaseo>,
     verifier: Arc<MockVerifier>,
     _channel: Arc<CapturingChannel>,
+    db_path: PathBuf,
+    _db_dir: TempDir,
 }
 
 async fn setup_harness(behavior: CoderBehavior, verifier_passes: bool) -> TestHarness {
@@ -1730,7 +1752,8 @@ apps = ["demo"]
     std::fs::write(&key_file, "test-key\n").unwrap();
     let metrics_path = tmp.path().join("kitchen.prom");
 
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(wdb);
 
@@ -1844,6 +1867,8 @@ apps = ["demo"]
         paseo,
         verifier,
         _channel: channel,
+        db_path,
+        _db_dir: db_dir,
     }
 }
 
@@ -2148,31 +2173,28 @@ async fn pinned_writer_clock_idempotent_outbox_retry_and_atomic_rpc_settings() {
     // 3. Concurrent `agents` RPC with identical revision serializes atomically via sole-writer.
     let (reached, release) = h.db.mutations().hold();
     reached.await.unwrap();
-    let c1 = h.controller.clone();
-    let t1 = tokio::spawn(async move {
-        c1.handle_rpc(json!({
+    let prefer = |provider: &str| {
+        h.controller.handle_rpc(json!({
             "action": "agents",
             "revision": 0,
             "operation": "prefer",
-            "provider": "claude"
+            "provider": provider
         }))
-        .await
-    });
-    let c2 = h.controller.clone();
-    let t2 = tokio::spawn(async move {
-        c2.handle_rpc(json!({
-            "action": "agents",
-            "revision": 0,
-            "operation": "prefer",
-            "provider": "codex"
-        }))
-        .await
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let _ = release.send(());
-    let (r1, r2) = tokio::join!(t1, t2);
-    let results = [r1.unwrap(), r2.unwrap()];
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    };
+    // Each RPC enqueues its write before the first await. Poll both before
+    // releasing the writer, without spending its queue deadline on a timer.
+    let (r1, r2, ()) = tokio::join!(
+        biased;
+        prefer("claude"),
+        prefer("codex"),
+        async { release.send(()).expect("writer still held") },
+    );
+    let results = [r1, r2];
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
     assert_eq!(
         results
             .iter()
@@ -2187,7 +2209,8 @@ async fn pinned_writer_clock_idempotent_outbox_retry_and_atomic_rpc_settings() {
                 })
             })
             .count(),
-        1
+        1,
+        "expected one revision conflict, got {results:?}"
     );
 
     // 4. `rpc_schedule` preserves existing `last` day atomically.
@@ -5346,6 +5369,10 @@ async fn land_queue_cancelled_entry_cannot_be_overwritten_or_merged() {
     close_writer(h.writer).await;
 }
 
+// Real Git checkouts, bundles and ref updates can stall under load. Keep
+// this deadlock guard separate from the cancellation and shutdown deadlines.
+const LAND_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[tokio::test]
 async fn land_queue_cancels_in_flight_verifier_when_entry_cancelled_in_db() {
     let verifier_started = Arc::new(tokio::sync::Notify::new());
@@ -5386,7 +5413,7 @@ async fn land_queue_cancels_in_flight_verifier_when_entry_cancelled_in_db() {
         tokio::spawn(async move { tick_controller.run_tick(tick_cancel, true).await });
 
     // Wait until verification is actively in flight inside the mock verifier.
-    tokio::time::timeout(Duration::from_secs(5), verifier_started.notified())
+    tokio::time::timeout(LAND_GIT_TIMEOUT, verifier_started.notified())
         .await
         .expect("verifier should start running for queued PR");
 
@@ -5483,7 +5510,8 @@ deployment = "Manual."
     let key_file = tmp.path().join("lific.key");
     std::fs::write(&key_file, "test-key\n").unwrap();
 
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(wdb);
 
@@ -5647,7 +5675,7 @@ deployment = "Manual."
     });
 
     // Wait for `owner/repo-a` to block inside its verifier.
-    tokio::time::timeout(Duration::from_secs(5), repo_a_started.notified())
+    tokio::time::timeout(LAND_GIT_TIMEOUT, repo_a_started.notified())
         .await
         .expect("repo-a verifier should start");
 
@@ -5759,7 +5787,8 @@ deployment = "Manual."
     let key_file = tmp.path().join("lific.key");
     std::fs::write(&key_file, "test-key\n").unwrap();
 
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(wdb);
 
@@ -5988,7 +6017,7 @@ deployment = "Manual."
     });
 
     // Wait for `shared-a` to block inside its verifier.
-    tokio::time::timeout(Duration::from_secs(5), shared_a_started.notified())
+    tokio::time::timeout(LAND_GIT_TIMEOUT, shared_a_started.notified())
         .await
         .expect("shared-a verifier should start");
 
@@ -6097,7 +6126,7 @@ async fn land_queue_controller_shutdown_preserves_verifying_entry_without_dequeu
     let tick_handle =
         tokio::spawn(async move { tick_controller.run_tick(tick_cancel, true).await });
 
-    tokio::time::timeout(Duration::from_secs(5), verifier_started.notified())
+    tokio::time::timeout(LAND_GIT_TIMEOUT, verifier_started.notified())
         .await
         .expect("verifier should start running");
 
@@ -6211,7 +6240,8 @@ deployment = "Manual."
     let key_file = tmp.path().join("lific.key");
     std::fs::write(&key_file, "test-key\n").unwrap();
 
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(wdb);
 
@@ -6351,7 +6381,7 @@ deployment = "Manual."
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), repo_a_started.notified())
+    tokio::time::timeout(LAND_GIT_TIMEOUT, repo_a_started.notified())
         .await
         .expect("repo-a background land task should reach verifier");
 
@@ -6487,7 +6517,8 @@ deployment = "Manual."
     let key_file = tmp.path().join("lific.key");
     std::fs::write(&key_file, "test-key\n").unwrap();
 
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(wdb);
 
@@ -6636,7 +6667,7 @@ deployment = "Manual."
         .run_tick(CancellationToken::new(), false)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LAND_GIT_TIMEOUT, async {
         started_a.notified().await;
         started_b.notified().await;
         started_c.notified().await;
@@ -6662,27 +6693,22 @@ deployment = "Manual."
     release_b.notify_one();
     release_c.notify_one();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let mut all_merged = true;
-            for repo in ["owner/repo-a", "owner/repo-b", "owner/repo-c"] {
-                let id = wave1_ids[repo];
-                if db.get_land_queue_entry(id).await.unwrap().unwrap().state
-                    != LandQueueState::Merged
-                {
-                    all_merged = false;
-                    break;
-                }
-            }
-            if all_merged {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("first 3 repositories should merge once released");
-    controller.drain_land_queue_tasks().await;
+    tokio::time::timeout(LAND_GIT_TIMEOUT, controller.drain_land_queue_tasks())
+        .await
+        .expect("first wave should finish after release");
+    for repo in ["owner/repo-a", "owner/repo-b", "owner/repo-c"] {
+        let entry = db
+            .get_land_queue_entry(wave1_ids[repo])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.state,
+            LandQueueState::Merged,
+            "{repo}: {}",
+            entry.reason
+        );
+    }
 
     // Immediately re-queue fresh PRs in `repo-a`, `repo-b`, and `repo-c` (clearing their
     // per-repo cooldowns so all 4 repos are simultaneously due on Tick 2!).
@@ -6722,34 +6748,34 @@ deployment = "Manual."
             .unwrap();
     }
 
-    // Tick 2: `owner/repo-d` (never dispatched yet) must beat continuously busy earlier repos!
+    // Observe D's merge while A, B and C are still gated. If alphabetical
+    // dispatch starves D, all slots will be blocked and no merge can fire.
+    let merged_d = Arc::new(tokio::sync::Notify::new());
+    let signal = merged_d.clone();
+    *github.after_merge.lock().unwrap() = Some(Arc::new(move |pr| {
+        if pr == 914 {
+            signal.notify_one();
+        }
+    }));
     controller
         .run_tick(CancellationToken::new(), false)
         .await
         .unwrap();
 
-    let repo_d_merged = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(entry) = db.get_land_queue_entry(entry_d_id).await.unwrap() {
-                if entry.state == LandQueueState::Merged {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await;
-    assert!(
-        repo_d_merged.is_ok(),
-        "owner/repo-d must be scheduled fairly on tick 2 and not starved by repo-a/b/c"
-    );
+    tokio::time::timeout(LAND_GIT_TIMEOUT, merged_d.notified())
+        .await
+        .expect("owner/repo-d must merge on tick 2 while repo-a/b/c are gated");
 
     // Release any gated wave-2 tasks and await all background land-queue handles cleanly
     // before closing sole-writer.
     r2_a.notify_one();
     r2_b.notify_one();
     r2_c.notify_one();
-    controller.drain_land_queue_tasks().await;
+    tokio::time::timeout(LAND_GIT_TIMEOUT, controller.drain_land_queue_tasks())
+        .await
+        .expect("second wave should finish after release");
+    let entry_d = db.get_land_queue_entry(entry_d_id).await.unwrap().unwrap();
+    assert_eq!(entry_d.state, LandQueueState::Merged, "{}", entry_d.reason);
 
     close_writer(writer).await;
 }
@@ -8614,7 +8640,8 @@ async fn remote_runtime_initializes_without_lific_or_sudo_verifier() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(db);
     let writer_cancel = CancellationToken::new();
@@ -8796,7 +8823,8 @@ async fn buzz_config_synthesizes_agent_policy_and_wires_relay_and_notify() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let db_path = state_dir.join("runs.sqlite3");
+    let db_dir = pipeline_db_dir();
+    let db_path = db_dir.path().join("runs.sqlite3");
     let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
     let db = Arc::new(db);
     let writer_cancel = CancellationToken::new();
