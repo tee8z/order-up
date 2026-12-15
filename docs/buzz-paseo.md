@@ -32,6 +32,7 @@ flowchart TD
 
 Keep the controller API on the pod's loopback interface. Only the Paseo daemon needs to reach it.
 Give each developer a separate persistent volume so the run history survives pod replacement.
+For a read-only view across developers, [connect Fleet](fleet.md) to replicas of those databases.
 
 ## How Order Up controls Buzz agents
 
@@ -46,7 +47,7 @@ The sandbox manager starts or resumes a sandbox for the thread.
 **Results.** Agent replies travel back through the Buzz relay and bridge to the Paseo daemon.
 Order Up uses `paseo agent inspect` to check session state. It reads commit checks separately from GitHub.
 
-This path uses [Paseo providers](#configure-the-controller). The optional [direct Buzz CLI adapter](../ORDER-UP.md#remote-paseo-daemon-mode-buzz) bypasses Paseo for agent communication.
+This path uses [Paseo providers](#configure-the-controller). The optional [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz) bypasses Paseo for agent communication.
 
 ## Follow a task from Paseo to GitHub
 
@@ -123,7 +124,7 @@ Save the following as `/data/order-up/config.json`. Replace the owner and adjust
 
 Mount the same `PASEO_HOME` in both containers. From the controller container, run `paseo provider ls --json`.
 Confirm that the list includes providers from two model families for independent review.
-Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](../ORDER-UP.md#remote-paseo-daemon-mode-buzz).
+Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz).
 
 ### GitHub access
 

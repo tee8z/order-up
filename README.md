@@ -1,9 +1,9 @@
-# order up
+# Order Up
 
 Order Up coordinates AI coding agents from a tracker ticket or Paseo task to a reviewed pull request.
 It checks each change, asks a different model family to review it, and sends requested fixes back to the coding agent.
 
-[Try it locally](#try-it-locally) · [Set up NixOS](kitchen/ACTIVATION.md) · [Run in the cloud with Buzz and Paseo](docs/buzz-paseo.md) · [Contribute](CONTRIBUTING.md)
+[Try it locally](#try-it-locally) · [Choose a setup](#architecture) · [Operations](docs/operations.md) · [Contribute](CONTRIBUTING.md)
 
 ![Orders dashboard in dark mode with an empty queue](docs/orders.png)
 
@@ -45,21 +45,16 @@ Production releases require fresh human approval.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    UI["Orders dashboard"] -->|HTTP| Server["order-up-server"]
-    Plugin["Paseo plugin"] -->|Local API| Server
-    Server -->|Runs and events| DB[("SQLite")]
-    Server -->|Write mode| Chef["Head Chef · controller"]
-    Chef <-->|Tickets and decisions| Tracker["Issue tracker"]
-    Chef -->|Code and review| Sessions["Paseo sessions"]
-    Chef -->|Signed bundle| Checks["Expeditor"]
-    Checks --> Gate["Local build queue"]
-    Gate -->|Status| Board["Builder board"]
-    Chef <-->|Pull requests and remote CI| GitHub["GitHub"]
-```
+[Explore the architecture](docs/architecture.md) or choose a guide for your setup.
 
-The local demo reads from SQLite. Enable the controller to assign tickets, run checks and open pull requests.
+| Goal | Guide |
+| --- | --- |
+| Run agents and checks on a local builder | [NixOS setup](docs/nixos.md) |
+| Start tasks in Paseo and run agents in remote sandboxes | [Buzz and Paseo](docs/buzz-paseo.md) |
+| See activity and model evaluations across multiple controllers | [Fleet](docs/fleet.md) |
+| Enroll a repository, configure checks or recover a controller | [Operations](docs/operations.md) |
+
+Fleet is optional. Each controller manages its own work.
 
 ## Configuring it
 
@@ -72,13 +67,13 @@ For a local controller, save this minimal JSON as `~/.config/order-up/config.jso
 }
 ```
 
-This file sets the controller owner and state directory. Follow the [NixOS setup](kitchen/ACTIVATION.md) to connect providers and repositories.
+This file sets the controller owner and state directory. Follow the [NixOS setup](docs/nixos.md) to connect providers and repositories.
 For hosted workers, [configure Paseo](docs/buzz-paseo.md) and set `remote_ci_require_checks` to `true`.
 Otherwise verification can pass when GitHub reports no checks.
 
 Keep the dashboard private. Read the [security guide](SECURITY.md) before enabling writes or connecting a proxy.
 
-[Operations](ORDER-UP.md) · [Local PR gate](ORDER-UP.md#replace-github-actions-with-a-local-pr-gate) · [Paseo plugin](plugin/OVERVIEW.md) · [Standalone board](crates/order-up-board/README.md)
+[Local PR gate](docs/operations.md#replace-github-actions-with-a-local-pr-gate) · [Paseo plugin](plugin/OVERVIEW.md) · [Standalone board](crates/order-up-board/README.md)
 
 ## License
 

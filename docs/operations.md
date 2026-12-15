@@ -1,10 +1,10 @@
-# Operating order up
+# Operate Order Up
 
-[Local demo](README.md#try-it-locally) · [NixOS](kitchen/ACTIVATION.md) · [Hosted Paseo](docs/buzz-paseo.md) · [Security](SECURITY.md)
+[Local demo](../README.md#try-it-locally) · [NixOS](nixos.md) · [Hosted Paseo](buzz-paseo.md) · [Security](../SECURITY.md)
 
 ## Enroll a repository
 
-1. Copy [the sample registry](kitchen/projects.toml). Set the repository, base branch and tracker project for each target.
+1. Copy [the sample registry](../kitchen/projects.toml). Set the repository, base branch and tracker project for each target.
 2. Put `.order-up.toml` on the target's base branch. Review the commands before you enable the target.
 3. Pass the registry to the Head Chef with `--projects FILE` or `projects_file` in the controller configuration. The CLI flag takes precedence.
 4. Give the Expeditor the same registry and type definitions. If profile digests differ, update both copies before retrying.
@@ -26,8 +26,8 @@ argv = ["cargo", "test", "--workspace", "--locked"]
 hours = 2
 ```
 
-See [this repository's manifest](.order-up.toml) for path filters, resource budgets and quick checks.
-[Project types](kitchen/types) supply reusable stages.
+See [this repository's manifest](../.order-up.toml) for path filters, resource budgets and quick checks.
+[Project types](../kitchen/types) supply reusable stages.
 Inspect the resolved plan before submitting work.
 
 ```sh
@@ -39,8 +39,8 @@ order-up-verifier plan --repo DIR --target ID
 Order Up runs checks on your builder and posts a commit status to GitHub. GitHub enforces that status before merging.
 
 1. [Enroll the repository](#enroll-a-repository) and [define its checks](#define-checks) on the base branch. Merge the checks you plan to keep before switching.
-2. Set `status_context = "order-up/verification"` under the target in both registries, as in [the demo target](kitchen/projects.toml). Activate the updated configuration on the controller and verifier.
-3. Let the controller read the repository and pull requests and write commit statuses. Keep GitHub credentials off the [verifier](SECURITY.md#separate-coding-verification-and-publishing).
+2. Set `status_context = "order-up/verification"` under the target in both registries, as in [the demo target](../kitchen/projects.toml). Activate the updated configuration on the controller and verifier.
+3. Let the controller read the repository and pull requests and write commit statuses. Keep GitHub credentials off the [verifier](../SECURITY.md#separate-coding-verification-and-publishing).
 4. Choose a reviewed draft PR that targets the enrolled branch and exercises a configured check. Use a branch in the same repository.
 
 ```sh
@@ -75,7 +75,7 @@ This opt-in command reads local agent logs. Review its output for sensitive deta
 | Question | Where to look |
 | --- | --- |
 | Who owns the next step? | Open **Orders** and select the ticket. Check **Calls** for approval requests. |
-| Why is work waiting? | **Flow** shows available slots. [Builder in dark mode](docs/builder.png) shows the Kitchen Brigade and queued checks. |
+| Why is work waiting? | **Flow** shows available slots. [Builder in dark mode](builder.png) shows the Kitchen Brigade and queued checks. |
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
 
@@ -99,7 +99,7 @@ The coder and independent reviewer report separately. Each can identify up to fi
 File paths are checked against the diff. Line numbers are agent estimates.
 
 The coder can include a fenced `order-up-assumptions` JSON array in its final reply.
-The reviewer inspects the candidate independently and uses the optional `assumptions` array in the [review schema](kitchen/review-schema.json).
+The reviewer inspects the candidate independently and uses the optional `assumptions` array in the [review schema](../kitchen/review-schema.json).
 These records never change the verdict or grant owner approval.
 
 `GET /api/v1/runs/{id}` includes `assumptions.coder_disclosures` and `assumptions.review` when evidence exists.
@@ -134,7 +134,7 @@ sequenceDiagram
 ```
 
 The coding account uses provider credentials for separate coding and review sessions. The verifier receives no provider or publishing credentials.
-See [provider policy](kitchen/agents.toml), [review criteria](kitchen/review-schema.json) and [hosted setup](docs/buzz-paseo.md) for remote workers.
+See [provider policy](../kitchen/agents.toml), [review criteria](../kitchen/review-schema.json) and [hosted setup](buzz-paseo.md) for remote workers.
 
 ## Merge through The Pass
 
@@ -147,7 +147,7 @@ order-up-pr queue add 42 --repo example/demo
 order-up-pr queue show 42 --repo example/demo
 ```
 
-If a check fails, open the failure details before retrying. See the [speculative lane model](formal/tla/README.md) for parallel verification.
+If a check fails, open the failure details before retrying. See the [speculative lane model](../formal/tla/README.md) for parallel verification.
 A merge does not grant release approval.
 
 ## Recover a local controller
@@ -168,7 +168,7 @@ Keep the previous binary and database backup together.
 
 ## Remote Paseo daemon mode (Buzz)
 
-Prefer the [hosted setup](docs/buzz-paseo.md) for Paseo providers. For direct Buzz CLI delivery, add a `buzz` block instead.
+Prefer the [hosted setup](buzz-paseo.md) for Paseo providers. For direct Buzz CLI delivery, add a `buzz` block instead.
 Replace the sample channel and public keys. Give each agent its own model family.
 
 ```json

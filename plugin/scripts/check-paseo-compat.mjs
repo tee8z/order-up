@@ -258,7 +258,7 @@ async function verifyAgainstTargetSdk({ repoRoot, pluginDir, nodeModulesDir, tar
     execFileSync("tar", ["-xzf", tgzPath, "-C", sdkExtract], { stdio: "pipe" });
 
     // Symlink sibling repo directories needed by agent-tools.test.mjs.
-    for (const sibling of ["kitchen", "nix", "ORDER-UP.md"]) {
+    for (const sibling of ["kitchen", "nix", "docs"]) {
       const src = join(repoRoot, sibling);
       if (existsSync(src)) symlinkSync(src, join(workRepo, sibling));
     }
@@ -381,7 +381,7 @@ async function main() {
   if (doBump && needsBump && summary.verified) {
     const reqTestPath = join(pluginDir, "tests", "requirements.test.mjs");
     const overviewPath = join(pluginDir, "OVERVIEW.md");
-    const orderUpDocPath = join(repoRoot, "ORDER-UP.md");
+    const orderUpDocPath = join(repoRoot, "docs", "operations.md");
 
     const updated = applyBumpToTexts({
       manifestText,
