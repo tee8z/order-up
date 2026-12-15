@@ -1783,13 +1783,29 @@ struct WorkspaceEntry {
     background: bool,
 }
 
+fn same_workspace_path(actual: &Path, expected: &Path) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(actual),
+        std::fs::canonicalize(expected),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl WorkspaceEntry {
-    fn is_watcher(&self, cwd: &Path) -> bool {
+    fn is_background_for(&self, cwd: &Path) -> bool {
         self.background
-            && self.cwd == cwd
-            && self.name == WATCHER_WORKSPACE
+            && same_workspace_path(&self.cwd, cwd)
             && !self.workspace_id.trim().is_empty()
             && !self.workspace_id.starts_with('-')
+    }
+
+    fn is_watcher(&self, cwd: &Path) -> bool {
+        self.is_background_for(cwd) && self.name == WATCHER_WORKSPACE
     }
 }
 
@@ -1823,6 +1839,36 @@ impl PaseoCliClient {
         })
     }
 
+    async fn create_background_workspace(
+        &self,
+        cwd: &Path,
+        title: &str,
+    ) -> AdapterResult<WorkspaceEntry> {
+        let mut args = vec![
+            "workspace".into(),
+            "create".into(),
+            "--isolation".into(),
+            "local".into(),
+            "--path".into(),
+            cwd.to_string_lossy().into_owned(),
+        ];
+        if !title.trim().is_empty() {
+            args.push("--title".into());
+            args.push(title.to_owned());
+        }
+        args.push("--background".into());
+        let raw = self.invoke(args, self.config.timeout).await?;
+        let workspace: WorkspaceEntry = serde_json::from_value(raw).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo workspace create output: {err}"))
+        })?;
+        if !workspace.is_background_for(cwd) {
+            return Err(AdapterError::malformed(
+                "Paseo did not create the requested background workspace",
+            ));
+        }
+        Ok(workspace)
+    }
+
     // The controller serializes watcher runs. Reuse the workspace even after
     // a failed launch or controller restart, but never adopt a user workspace.
     async fn watcher_workspace(&self, cwd: &Path) -> AdapterResult<String> {
@@ -1834,25 +1880,9 @@ impl PaseoCliClient {
         {
             return Ok(entry.workspace_id);
         }
-        let raw = self
-            .invoke(
-                vec![
-                    "workspace".into(),
-                    "create".into(),
-                    "--isolation".into(),
-                    "local".into(),
-                    "--path".into(),
-                    cwd.to_string_lossy().into_owned(),
-                    "--title".into(),
-                    WATCHER_WORKSPACE.into(),
-                    "--background".into(),
-                ],
-                self.config.timeout,
-            )
+        let workspace = self
+            .create_background_workspace(cwd, WATCHER_WORKSPACE)
             .await?;
-        let workspace: WorkspaceEntry = serde_json::from_value(raw).map_err(|err| {
-            AdapterError::malformed(format!("invalid paseo workspace create output: {err}"))
-        })?;
         if !workspace.is_watcher(cwd) {
             return Err(AdapterError::malformed(
                 "Paseo did not create the requested background watcher workspace",
@@ -2093,7 +2123,9 @@ impl Paseo for PaseoCliClient {
     async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
         let mut wanted = BTreeMap::new();
         wanted.insert(LABEL_REVIEW.to_string(), "structured".to_string());
-        let sessions = self.sessions_with(&["--global", "--all"], &wanted).await?;
+        let sessions = self
+            .sessions_with(&["--global", "--all", "--background"], &wanted)
+            .await?;
         Ok(sessions
             .into_iter()
             .map(|s| ReviewInventoryEntry {
@@ -2217,7 +2249,9 @@ impl Paseo for PaseoCliClient {
         wanted.insert(LABEL_REVIEW.to_string(), "structured".to_string());
         wanted.insert(LABEL_HEAD.to_string(), query.head.clone());
 
-        let matches = self.sessions_with(&["--global", "--all"], &wanted).await?;
+        let matches = self
+            .sessions_with(&["--global", "--all", "--background"], &wanted)
+            .await?;
         if matches.is_empty() {
             return Ok(None);
         }
@@ -2542,9 +2576,13 @@ impl Paseo for PaseoCliClient {
             req.wait_timeout.clone(),
         ]);
         if !self.config.remote_mode {
+            let workspace_id = self
+                .create_background_workspace(effective_cwd, &req.title)
+                .await?
+                .workspace_id;
             args.extend([
-                "--new-workspace".into(),
-                "local".into(),
+                "--workspace".into(),
+                workspace_id,
                 "--output-schema".into(),
                 req.schema_path.to_string_lossy().into_owned(),
             ]);
@@ -2689,9 +2727,13 @@ impl Paseo for PaseoCliClient {
             req.wait_timeout.clone(),
         ];
         if !self.config.remote_mode {
+            let workspace_id = self
+                .create_background_workspace(effective_cwd, &req.title)
+                .await?
+                .workspace_id;
             args.extend([
-                "--new-workspace".into(),
-                "local".into(),
+                "--workspace".into(),
+                workspace_id,
                 "--output-schema".into(),
                 req.schema_path.to_string_lossy().into_owned(),
             ]);
@@ -2710,7 +2752,7 @@ impl Paseo for PaseoCliClient {
             wanted.insert(LABEL_RUN.to_string(), req.run_id.to_string());
             wanted.insert(LABEL_SESSION.to_string(), req.session.to_string());
             if let Ok(sessions) = self
-                .query_sessions(&["--global", "--all"], &wanted, &wanted)
+                .query_sessions(&["--global", "--all", "--background"], &wanted, &wanted)
                 .await
             {
                 agent_id = sessions
@@ -2763,7 +2805,7 @@ impl Paseo for PaseoCliClient {
         let entries = self.list_workspaces().await?;
         Ok(entries
             .into_iter()
-            .filter(|entry| entry.cwd == cwd)
+            .filter(|entry| same_workspace_path(&entry.cwd, cwd))
             .map(|entry| entry.workspace_id)
             .collect())
     }

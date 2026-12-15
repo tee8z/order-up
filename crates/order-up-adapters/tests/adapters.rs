@@ -25,9 +25,10 @@ use order_up_adapters::notify::{
 use order_up_adapters::paseo::{
     carries_labels, classify_provider_failure, evaluate_verdict, evaluate_verdict_with_decisions,
     merge_dual_query_sessions, recover_verdict, session_label, verdict_schema,
-    verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, LaunchWatcherRequest,
-    ObserveReviewQuery, ObservedSession, Paseo, PaseoCliClient, PaseoConfig, ProviderFailure,
-    SessionSummary, LABEL_HEAD, LABEL_REVIEW, LABEL_ROLE, LABEL_RUN, LABEL_SESSION,
+    verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
+    LaunchStructuredTurnRequest, LaunchWatcherRequest, ObserveReviewQuery, ObservedSession, Paseo,
+    PaseoCliClient, PaseoConfig, ProviderFailure, SessionSummary, LABEL_HEAD, LABEL_REVIEW,
+    LABEL_ROLE, LABEL_RUN, LABEL_SESSION,
 };
 use order_up_adapters::tracker::{
     validate_endpoint, CreateIssueRequest, Issue, LificClient, LificConfig, Project, Tracker,
@@ -1483,7 +1484,10 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
         .await
         .unwrap();
     assert_eq!(launched, agent_id);
-    assert!(!runner.calls().is_empty());
+    let calls = runner.calls();
+    assert!(!calls.is_empty());
+    assert!(calls[0].args.iter().any(|arg| arg == "--background"));
+    assert!(calls[1].args.iter().any(|arg| arg == "--background"));
 }
 
 #[test]
@@ -1968,5 +1972,120 @@ async fn watcher_reuses_only_its_background_workspace_across_runs() {
             .windows(2)
             .any(|pair| pair == ["--workspace", "wks_watcher"]));
         assert!(!calls[i].args.iter().any(|arg| arg == "--new-workspace"));
+    }
+}
+
+#[tokio::test]
+async fn structured_review_and_turn_use_background_workspaces_and_queries() {
+    let review_req = LaunchReviewRequest {
+        run_id: Uuid::new_v4(),
+        session: Uuid::new_v4(),
+        role: "review-eval".into(),
+        head: "a".repeat(40),
+        provider: "codex".into(),
+        model: "test".into(),
+        mode: "read-only".into(),
+        cwd: "/tmp/.tmpEval1".into(),
+        prompt: "Review diff".into(),
+        title: "order up reviewer eval".into(),
+        schema_path: "/tmp/schema.json".into(),
+        wait_timeout: "5m".into(),
+        extra_env: vec![],
+    };
+    let response = |v: serde_json::Value| MockCommandRunner::ok_stdout(v.to_string());
+    let visible_ws = json!({
+        "workspaceId": "wks_visible",
+        "cwd": "/tmp/.tmpEval1",
+        "name": "order up reviewer eval",
+        "background": false
+    });
+    let bg_review_ws = json!({
+        "workspaceId": "wks_eval_bg",
+        "cwd": "/tmp/.tmpEval1",
+        "name": "order up reviewer eval",
+        "background": true
+    });
+    let verdict = json!({"verdict": "pass", "findings": []});
+
+    // Reject a visible workspace returned for a background request without launching an agent.
+    let rejected_review = MockCommandRunner::new(vec![response(visible_ws.clone())]);
+    let client = PaseoCliClient::new(rejected_review.clone(), PaseoConfig::new("/tmp/home"));
+    assert!(client.launch_structured_review(&review_req).await.is_err());
+    assert_eq!(rejected_review.calls().len(), 1);
+
+    let review_runner = MockCommandRunner::new(vec![response(bg_review_ws), response(verdict)]);
+    let client = PaseoCliClient::new(review_runner.clone(), PaseoConfig::new("/tmp/home"));
+    client.launch_structured_review(&review_req).await.unwrap();
+    let review_calls = review_runner.calls();
+    assert_eq!(review_calls.len(), 2);
+    assert_eq!(&review_calls[0].args[..2], ["workspace", "create"]);
+    assert!(review_calls[0].args.iter().any(|arg| arg == "--background"));
+    assert!(review_calls[1]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--workspace", "wks_eval_bg"]));
+    assert!(!review_calls[1]
+        .args
+        .iter()
+        .any(|arg| arg == "--new-workspace"));
+
+    // Structured turns use background workspaces and include --background when recovering agent IDs.
+    let turn_run_id = Uuid::new_v4();
+    let turn_session = Uuid::new_v4();
+    let recovered_id = Uuid::new_v4();
+    let turn_req = LaunchStructuredTurnRequest {
+        run_id: turn_run_id,
+        session: turn_session,
+        role: "discovery".into(),
+        provider: "codex".into(),
+        model: "test".into(),
+        mode: "read-only".into(),
+        cwd: "/tmp/.tmpTurn1".into(),
+        prompt: "Inspect repo".into(),
+        title: "Integration discovery".into(),
+        schema_path: "/tmp/turn-schema.json".into(),
+        wait_timeout: "5m".into(),
+        extra_labels: vec![],
+    };
+    let bg_turn_ws = json!({
+        "workspaceId": "wks_turn_bg",
+        "cwd": "/tmp/.tmpTurn1",
+        "name": "Integration discovery",
+        "background": true
+    });
+    let turn_runner = MockCommandRunner::new(vec![
+        response(bg_turn_ws),
+        response(json!({"findings": []})),
+        response(json!([{
+            "id": recovered_id.to_string(),
+            "labels": {
+                LABEL_RUN: turn_run_id.to_string(),
+                LABEL_SESSION: turn_session.to_string()
+            }
+        }])),
+    ]);
+    let client = PaseoCliClient::new(turn_runner.clone(), PaseoConfig::new("/tmp/home"));
+    let result = client.launch_structured_turn(&turn_req).await.unwrap();
+    assert_eq!(result.agent_id, Some(recovered_id));
+    let turn_calls = turn_runner.calls();
+    assert_eq!(turn_calls.len(), 3);
+    assert_eq!(&turn_calls[0].args[..2], ["workspace", "create"]);
+    assert!(turn_calls[0].args.iter().any(|arg| arg == "--background"));
+    assert!(turn_calls[1]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--workspace", "wks_turn_bg"]));
+    assert!(!turn_calls[1]
+        .args
+        .iter()
+        .any(|arg| arg == "--new-workspace"));
+    assert!(turn_calls[2].args.iter().any(|arg| arg == "--background"));
+
+    // review_inventory queries background workspaces too.
+    let inv_runner = MockCommandRunner::new(vec![response(json!([])), response(json!([]))]);
+    let client = PaseoCliClient::new(inv_runner.clone(), PaseoConfig::new("/tmp/home"));
+    client.review_inventory().await.unwrap();
+    for call in inv_runner.calls() {
+        assert!(call.args.iter().any(|arg| arg == "--background"));
     }
 }
