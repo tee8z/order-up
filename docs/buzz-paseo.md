@@ -134,7 +134,7 @@ Omit the `buzz` block when using Paseo providers. Adding it selects the [direct 
 
 | Component | Access for this workflow |
 | --- | --- |
-| Order Up controller | Keep `github_write_enabled` off. For private repositories, supply `GITHUB_READ_TOKEN` with read access to contents, pull requests, checks and commit statuses. Configure Git credentials in `~/.gitconfig` for private checkouts. |
+| Order Up controller | Keep `github_write_enabled` off. Use [a rotating token file](operations.md#remote-paseo-daemon-mode-buzz) or `GITHUB_READ_TOKEN` with read access to contents, pull requests, checks and commit statuses. Configure Git credentials separately for private checkouts. |
 | Buzz coding sandbox | Give the agent separate credentials scoped to the target repository so it can push a branch and open a draft PR. |
 
 For the default `remote_verifier = "forge-ci"`, keep `remote_ci_require_checks` enabled. Omitting it allows verification to pass when GitHub reports no checks.

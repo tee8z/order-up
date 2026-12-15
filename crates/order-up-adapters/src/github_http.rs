@@ -2,18 +2,19 @@
 //!
 //! Designed for rootless / hosted Paseo daemon environments (`runtime = "remote"`)
 //! such as Voltage Buzz's `paseo-daemon` image where the `gh` CLI is intentionally
-//! absent and credentials are supplied via `GITHUB_READ_TOKEN` (or `GH_TOKEN` /
-//! `GITHUB_TOKEN`).
+//! absent. A mounted `GITHUB_READ_TOKEN_FILE` supports rotating credentials.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, RANGE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, RANGE, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
+use tokio::io::AsyncReadExt;
 use url::Url;
 
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
@@ -31,6 +32,7 @@ use crate::github::{
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 const MAX_PAGINATION_PAGES: usize = 20;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_TOKEN_FILE_BYTES: usize = 16 * 1024;
 
 /// Configuration for [`HttpGitHubClient`].
 #[derive(Clone)]
@@ -41,6 +43,8 @@ pub struct HttpGitHubConfig {
     pub graphql_url: Option<String>,
     /// Optional Bearer token (`GITHUB_READ_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`).
     pub token: Option<String>,
+    /// Read-only API credential reopened on each request, including pagination.
+    pub read_token_file: Option<PathBuf>,
     /// Per-request HTTP timeout.
     pub timeout: Duration,
     /// When `true`, refuse all write methods locally without sending HTTP requests.
@@ -53,6 +57,7 @@ impl std::fmt::Debug for HttpGitHubConfig {
             .field("api_base_url", &self.api_base_url)
             .field("graphql_url", &self.graphql_url)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("read_token_file", &self.read_token_file.is_some())
             .field("timeout", &self.timeout)
             .field("read_only", &self.read_only)
             .finish()
@@ -65,6 +70,7 @@ impl Default for HttpGitHubConfig {
             api_base_url: DEFAULT_GITHUB_API_URL.to_owned(),
             graphql_url: None,
             token: None,
+            read_token_file: None,
             timeout: Duration::from_secs(30),
             read_only: false,
         }
@@ -72,18 +78,27 @@ impl Default for HttpGitHubConfig {
 }
 
 impl HttpGitHubConfig {
-    /// Resolve token from environment (`GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_READ_TOKEN`).
+    /// A configured `GITHUB_READ_TOKEN_FILE` takes precedence over static credentials.
     ///
-    /// When `read_only_override` is `None`, read-only mode defaults to `true` if
-    /// the token came from `GITHUB_READ_TOKEN` or no token is present.
+    /// Without a file, use `GITHUB_TOKEN`, `GH_TOKEN`, then `GITHUB_READ_TOKEN`.
     pub fn from_env(read_only_override: Option<bool>) -> Self {
+        Self::resolve(read_only_override, |key| std::env::var_os(key))
+    }
+
+    fn resolve(
+        read_only_override: Option<bool>,
+        get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
         let non_empty = |key: &str| {
-            std::env::var(key)
-                .ok()
+            get(key)
+                .and_then(|s| s.into_string().ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
-        let (token, from_read_token) = if let Some(t) = non_empty("GITHUB_TOKEN") {
+        let read_token_file = get("GITHUB_READ_TOKEN_FILE").map(PathBuf::from);
+        let (token, from_read_token) = if read_token_file.is_some() {
+            (None, true)
+        } else if let Some(t) = non_empty("GITHUB_TOKEN") {
             (Some(t), false)
         } else if let Some(t) = non_empty("GH_TOKEN") {
             let matches_read = non_empty("GITHUB_READ_TOKEN").as_deref() == Some(t.as_str());
@@ -99,6 +114,7 @@ impl HttpGitHubConfig {
             api_base_url,
             graphql_url: non_empty("GITHUB_GRAPHQL_URL"),
             token,
+            read_token_file,
             timeout: Duration::from_secs(30),
             read_only: read_only_override.unwrap_or(from_read_token),
         }
@@ -112,12 +128,21 @@ pub struct HttpGitHubClient {
     api_base_url: String,
     graphql_url: String,
     token: Option<String>,
+    read_token_file: Option<PathBuf>,
     timeout: Duration,
     read_only: bool,
 }
 
 impl HttpGitHubClient {
     pub fn new(config: HttpGitHubConfig) -> AdapterResult<Self> {
+        if let Some(path) = &config.read_token_file {
+            if !config.read_only || !path.is_absolute() || config.token.is_some() {
+                return Err(AdapterError::refused(
+                    None,
+                    "GITHUB_READ_TOKEN_FILE requires an absolute path and a read-only API client with no static API token",
+                ));
+            }
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             ACCEPT,
@@ -146,6 +171,7 @@ impl HttpGitHubClient {
             api_base_url,
             graphql_url,
             token: config.token.filter(|t| !t.trim().is_empty()),
+            read_token_file: config.read_token_file,
             timeout: config.timeout,
             read_only: config.read_only,
         })
@@ -185,8 +211,10 @@ impl HttpGitHubClient {
         extra_range: Option<&str>,
     ) -> AdapterResult<Response> {
         let mut req = self.client.request(method, url);
-        if let Some(ref token) = self.token {
-            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(path) = &self.read_token_file {
+            req = req.bearer_auth(read_token(path).await?);
+        } else if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
         }
         if let Some(range) = extra_range {
             req = req.header(RANGE, range);
@@ -1356,6 +1384,33 @@ impl GitHub for HttpGitHubClient {
     }
 }
 
+// A projected Secret can be replaced atomically between any two API calls.
+// Never use a stale or ambient token when the projection is unavailable.
+async fn read_token(path: &Path) -> AdapterResult<String> {
+    let unavailable = || AdapterError::unavailable("cannot read GITHUB_READ_TOKEN_FILE");
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await.map_err(|_| unavailable())?;
+    if !file.metadata().await.map_err(|_| unavailable())?.is_file() {
+        return Err(unavailable());
+    }
+    let mut value = String::new();
+    file.take((MAX_TOKEN_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut value)
+        .await
+        .map_err(|_| unavailable())?;
+    let token = value.trim_end_matches(['\r', '\n']);
+    if value.len() > MAX_TOKEN_FILE_BYTES
+        || token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(unavailable());
+    }
+    Ok(token.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,6 +1429,71 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn projected_token_rotates_across_ci_requests_and_never_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "first\n").unwrap();
+        let rotated = dir.path().join("next");
+        std::fs::write(&rotated, "second").unwrap();
+        let destination = path.clone();
+        let app = Router::new()
+            .route(
+                "/repos/example/app/commits/abc/check-runs",
+                get(move |headers: AxumHeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer first");
+                    std::fs::rename(rotated, destination).unwrap();
+                    Json(json!({"check_runs": []}))
+                }),
+            )
+            .route(
+                "/repos/example/app/commits/abc/status",
+                get(|headers: AxumHeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer second");
+                    Json(json!({"statuses": []}))
+                }),
+            );
+        let base = spawn_mock_github(app).await;
+        let config = HttpGitHubConfig::resolve(None, |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base.clone().into()),
+            "GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_READ_TOKEN" => Some("ambient".into()),
+            _ => None,
+        });
+        assert!(config.token.is_none());
+        let client = HttpGitHubClient::new(config.clone()).unwrap();
+        assert!(client.is_read_only());
+        client.commit_checks("example/app", "abc").await.unwrap();
+        assert!(client
+            .comment_pr("example/app", 1, "blocked")
+            .await
+            .unwrap_err()
+            .is_refused());
+        for bad in [
+            String::new(),
+            "hidden\nvalue".to_owned(),
+            "x".repeat(MAX_TOKEN_FILE_BYTES + 1),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let err = client
+                .commit_checks("example/app", "abc")
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "cannot read GITHUB_READ_TOKEN_FILE");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(client
+            .commit_checks("example/app", "abc")
+            .await
+            .unwrap_err()
+            .is_retryable());
+        assert!(HttpGitHubClient::new(HttpGitHubConfig {
+            read_only: false,
+            ..config
+        })
+        .is_err());
     }
 
     #[tokio::test]
@@ -1523,6 +1643,7 @@ mod tests {
             api_base_url: base.clone(),
             graphql_url: None,
             token: Some("test-read-token".to_owned()),
+            read_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: true,
         })
@@ -1587,6 +1708,7 @@ mod tests {
             api_base_url: base,
             graphql_url: None,
             token: Some("test-read-token".to_owned()),
+            read_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: false,
         })
@@ -1678,6 +1800,7 @@ mod tests {
             api_base_url: base,
             graphql_url: None,
             token: None,
+            read_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: true,
         })

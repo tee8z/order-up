@@ -275,6 +275,11 @@ Keep the previous binary and database backup together.
 Prefer the [hosted setup](buzz-paseo.md) for Paseo providers. For direct Buzz CLI delivery, add a `buzz` block instead.
 Replace the sample channel and public keys. Give each agent its own model family.
 
+For rotating read-only GitHub API access, set `GITHUB_READ_TOKEN_FILE` to the absolute path of a mounted installation token.
+Keep `github_write_enabled` off. An external issuer must replace the file atomically before expiry.
+The remote client reopens the file on every request. A missing or invalid file stops the request without falling back to environment credentials.
+Git checkouts still use their own credential helper. Keep the app's private key outside the controller.
+
 ```json
 {
   "state": "/data/order-up",
