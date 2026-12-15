@@ -96,6 +96,38 @@ Use a separate, manually reviewed PR for changes to `.order-up.toml` or `.github
 If a receipt exists but GitHub still blocks the PR, check the commit SHA and the controller’s status permissions.
 The status name must match exactly in both registries and the branch rule.
 
+### Land a reviewed CI policy update
+
+Use the local land queue for a separately reviewed PR that edits an existing
+`.order-up.toml`. It can also edit a regular `justfile` or `Justfile` and
+remove an obsolete YAML workflow directly under `.github/workflows/`.
+Other protected files, executable files at these paths and symlinks remain blocked.
+
+1. Update the branch to the current base. Have an independent reviewer inspect
+   the exact commits, including every command and script that both policies run.
+2. After approval, the registry operator records the PR number and full lowercase
+   commit IDs under the target in both trusted copies of `projects.toml`.
+   Use the actual reviewed revisions in place of these examples.
+
+   ```toml
+   [targets.demo.policy_review]
+   pr = 42
+   base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ```
+
+3. Activate both registries and queue the PR alone with
+   `order-up-pr queue add 42 --repo example/demo`. Standalone verification,
+   batches and speculative lanes cannot use the review.
+4. Confirm the required status and merge through the queue. Remove the review
+   from both registries afterwards. If either commit changes, review the new
+   pair before retrying.
+
+The controller runs quick and verification stages at full scope on the candidate
+with the base policy first, then with the proposed policy in fresh workspaces.
+The verifier independently checks the registry, commits, file modes and policy
+hashes. Neither pass alone grants a status or a reusable verification receipt.
+
 ## Find repeated setup steps
 
 Run `order-up-worktree suggest --repo DIR` to find setup commands that recur across worktrees.

@@ -145,6 +145,70 @@ fn probes_return_exact_protocol_replies() {
 }
 
 #[tokio::test]
+async fn reviewed_policy_runs_both_manifests_on_the_candidate() {
+    let tmp = TempDir::new().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let checks = tmp.path().join("checks");
+    let repo = tmp.path().join("repo");
+    for dir in [&inputs, &checks, &repo] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    let manifest = repo.join(".order-up.toml");
+    let original = r#"version = 2
+[stages.unit]
+name = "Unit checks"
+trigger = ["verification"]
+argv = ["sh", "-c", "test -f candidate.txt && echo OLD_POLICY"]
+"#;
+    std::fs::write(&manifest, original).unwrap();
+    let base = commit(&repo, "base");
+    std::fs::write(&manifest, original.replace("OLD_POLICY", "NEW_POLICY")).unwrap();
+    std::fs::write(repo.join("candidate.txt"), "new data").unwrap();
+    let head = commit(&repo, "reviewed manifest");
+    let data = seed_data_dir(tmp.path());
+    let registry = data.join("projects.toml");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&registry)
+        .unwrap();
+    writeln!(
+        file,
+        "[targets.demo.policy_review]\npr = 42\nbase = \"{base}\"\nhead = \"{head}\""
+    )
+    .unwrap();
+    let profile_hash = digest(&target("demo", &registry).unwrap());
+    for (revision, marker) in [(&base, "OLD_POLICY"), (&head, "NEW_POLICY")] {
+        let policy = plan_from_repo(
+            &TokioCommandRunner,
+            &repo,
+            revision,
+            Some(&data.join("types")),
+        )
+        .await
+        .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let bundle = inputs.join(format!("{id}-1-candidate.bundle"));
+        git(
+            &repo,
+            &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+        );
+        let request = json!({
+            "run_id":id, "attempt":1, "bundle":bundle, "target_id":"demo",
+            "profile_hash":profile_hash, "stage_hash":policy.hash, "manifest":".order-up.toml",
+            "base":base, "head":head, "phase":"verification", "tier":"full",
+            "policy_revision":revision, "reviewed_pr":42, "expected_stages":["unit"], "result_format":1,
+        });
+        let (code, out, err) = run_check_json(&inputs, &checks, &data, &request);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(marker), "{err}");
+        let receipt: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(receipt["passed"], true);
+        assert_eq!(receipt["head"], head);
+    }
+}
+
+#[tokio::test]
 async fn verify_passes_fails_and_blocks_protected_paths() {
     let tmp = TempDir::new().unwrap();
     let inputs = tmp.path().join("inputs");

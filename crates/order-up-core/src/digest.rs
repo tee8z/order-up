@@ -927,6 +927,7 @@ mod tests {
                 signoff: false,
                 merge_method: None,
                 post_review_comment: false,
+                policy_review: None,
             },
         );
         reg.targets.insert(
@@ -942,6 +943,7 @@ mod tests {
                 signoff: false,
                 merge_method: None,
                 post_review_comment: false,
+                policy_review: None,
             },
         );
         reg

@@ -28,6 +28,8 @@ const IDENTITY_KEYS: &[&str] = &[
     "target_id",
     "profile_hash",
     "stage_hash",
+    "reviewed_pr",
+    "policy_revision",
     "bundle",
     "stage",
 ];

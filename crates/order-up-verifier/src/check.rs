@@ -16,7 +16,9 @@ use order_up_adapters::command::TokioCommandRunner;
 use order_up_controller::dead_dep_items::{
     scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git, DeadDependencyItem,
 };
-use order_up_controller::integrity::{parse_git_diff_raw_z, protected_diff_entries_for_task};
+use order_up_controller::integrity::{
+    is_protected_path, parse_git_diff_raw_z, protected_diff_entries_for_task, RawDiffEntry,
+};
 use order_up_controller::scope::{
     partition_stages_by_scope, resolve_cargo_workspace, resolve_scope_for_scheduled_trigger,
     resolve_scope_for_stages, ResolvedScope,
@@ -812,6 +814,74 @@ fn parse_expected_stages(value: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
+// Approval comes exclusively from the verifier's own registry. The request
+// only selects which of the two reviewed revisions to read in this workspace.
+fn checked_policy_revision<'a>(
+    request: &Value,
+    profile: &Value,
+    base: &'a str,
+    head: &'a str,
+    entries: &[RawDiffEntry],
+) -> Result<&'a str> {
+    let task = request.get("task_kind").and_then(Value::as_str);
+    if request.get("policy_revision").is_none() && request.get("reviewed_pr").is_none() {
+        if !protected_diff_entries_for_task(entries, task).is_empty() {
+            bail!("Verification policy changes require manual review");
+        }
+        return Ok(base);
+    }
+
+    let review: order_up_core::config::PolicyReview =
+        serde_json::from_value(profile["policy_review"].clone())
+            .map_err(|_| anyhow!("Verification policy changes require manual review"))?;
+    let revision = request["policy_revision"].as_str();
+    ensure!(
+        request["reviewed_pr"]
+            .as_u64()
+            .is_some_and(|pr| review.matches(pr, base, head))
+            && (revision == Some(base) || revision == Some(head))
+            && matches!(request["phase"].as_str(), Some("quick" | "verification"))
+            && request["tier"] == "full"
+            && request["stage"].is_null()
+            && request["only"].is_null()
+            && request["task_kind"].is_null()
+            && request["warmup"].is_null(),
+        "Verification policy changes require manual review (invalid request or stale approval)"
+    );
+
+    // Limit the review to editing the in-tree manifest and recipes or
+    // retiring a workflow. Other protected files keep their ordinary rules.
+    let mut manifest_changed = false;
+    for entry in entries.iter().filter(|e| is_protected_path(&e.path)) {
+        let regular_edit =
+            entry.old_mode == "100644" && entry.new_mode == "100644" && entry.status == "M";
+        let allowed = match entry.path.as_str() {
+            ".order-up.toml" => {
+                manifest_changed = true;
+                regular_edit
+            }
+            "justfile" | "Justfile" => regular_edit,
+            path => {
+                entry.old_mode == "100644"
+                    && entry.new_mode == "000000"
+                    && entry.status == "D"
+                    && path.strip_prefix(".github/workflows/").is_some_and(|file| {
+                        !file.contains('/') && (file.ends_with(".yml") || file.ends_with(".yaml"))
+                    })
+            }
+        };
+        ensure!(
+            allowed,
+            "Verification policy changes require manual review (unsupported path or mode)"
+        );
+    }
+    ensure!(
+        manifest_changed,
+        "Verification policy changes require manual review (expected manifest update)"
+    );
+    Ok(if revision == Some(head) { head } else { base })
+}
+
 pub async fn verify_request(
     request: &Value,
     inputs: &Path,
@@ -990,28 +1060,6 @@ pub async fn verify_request(
     git_text(&["config", "core.hooksPath", "/dev/null"])?;
     git_text(&["merge-base", "--is-ancestor", base, &actual])?;
 
-    let runner = TokioCommandRunner;
-    let types_dir = data_dir.join("types");
-    let fallback = crate::projects::resolve_fallback_manifest(&profile, data_dir)?;
-    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
-    let policy =
-        plan_from_repo_with_fallback(&runner, &work, base, Some(&types_dir), fallback_ref).await?;
-    if let Some(req_manifest) = request.get("manifest") {
-        let actual_m = policy
-            .manifest
-            .as_deref()
-            .map(Value::from)
-            .unwrap_or(Value::Null);
-        ensure!(
-            *req_manifest == actual_m,
-            "Controller and verifier read different stage manifests"
-        );
-    }
-    ensure!(
-        request.get("stage_hash").and_then(Value::as_str) == Some(policy.hash.as_str()),
-        "Controller and verifier stage policies differ"
-    );
-
     let task_kind = request
         .get("task_kind")
         .and_then(Value::as_str)
@@ -1028,9 +1076,35 @@ pub async fn verify_request(
     let diff_raw = String::from_utf8(diff_out.stdout)
         .map_err(|_| anyhow!("Candidate diff contains non-UTF-8 file paths"))?;
     let diff_entries = parse_git_diff_raw_z(&diff_raw)?;
-    if !protected_diff_entries_for_task(&diff_entries, task_kind).is_empty() {
-        bail!("Verification policy changes require manual review");
+    let policy_revision = checked_policy_revision(request, &profile, base, &actual, &diff_entries)?;
+    let runner = TokioCommandRunner;
+    let types_dir = data_dir.join("types");
+    let fallback = crate::projects::resolve_fallback_manifest(&profile, data_dir)?;
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let policy = plan_from_repo_with_fallback(
+        &runner,
+        &work,
+        policy_revision,
+        Some(&types_dir),
+        fallback_ref,
+    )
+    .await?;
+    if let Some(req_manifest) = request.get("manifest") {
+        let actual_m = policy
+            .manifest
+            .as_deref()
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        ensure!(
+            *req_manifest == actual_m,
+            "Controller and verifier read different stage manifests"
+        );
     }
+    ensure!(
+        request.get("stage_hash").and_then(Value::as_str) == Some(policy.hash.as_str()),
+        "Controller and verifier stage policies differ"
+    );
+
     let changed_paths: Vec<String> = diff_entries.into_iter().map(|e| e.path).collect();
     if part.is_some()
         && !git_text(&["status", "--porcelain", "--untracked-files=no"])?
@@ -1999,6 +2073,75 @@ fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reviewed_policy_binds_target_pr_base_head_and_full_request() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let profile = json!({"policy_review":{"pr": 42, "base":base, "head":head}});
+        let entries = parse_git_diff_raw_z(
+            ":100644 100644 a b M\0.order-up.toml\0:100644 100644 c d M\0justfile\0:100644 000000 e f D\0.github/workflows/ci.yml\0:100644 100644 a b M\0src/lib.rs\0"
+        ).unwrap();
+        let req = json!({"reviewed_pr":42, "phase":"verification", "tier":"full", "policy_revision":head});
+        assert_eq!(
+            checked_policy_revision(&req, &profile, &base, &head, &entries).unwrap(),
+            head
+        );
+        let mut first_pass = req.clone();
+        first_pass["policy_revision"] = json!(base);
+        first_pass["phase"] = json!("quick");
+        assert_eq!(
+            checked_policy_revision(&first_pass, &profile, &base, &head, &entries).unwrap(),
+            base
+        );
+        assert_ne!(
+            parts::receipt_identity(&first_pass),
+            parts::receipt_identity(&req)
+        );
+        assert!(checked_policy_revision(&req, &json!({}), &base, &head, &entries).is_err());
+        assert!(checked_policy_revision(&req, &profile, &"c".repeat(40), &head, &entries).is_err());
+        assert!(
+            checked_policy_revision(&first_pass, &profile, &base, &"c".repeat(40), &entries)
+                .is_err()
+        );
+        assert!(checked_policy_revision(&json!({}), &profile, &base, &head, &entries).is_err());
+        assert_eq!(
+            checked_policy_revision(&json!({}), &profile, &base, &head, &entries[3..]).unwrap(),
+            base
+        );
+        for (field, bad) in [
+            ("reviewed_pr", json!(43)),
+            ("policy_revision", json!("HEAD")),
+            ("phase", json!("scheduled")),
+            ("stage", json!("tests")),
+            ("tier", json!("scoped")),
+            ("task_kind", json!("bootstrap-verification")),
+            ("warmup", json!("untrusted")),
+            ("only", json!("test")),
+        ] {
+            let mut mutated = req.clone();
+            mutated[field] = bad;
+            assert!(
+                checked_policy_revision(&mutated, &profile, &base, &head, &entries).is_err(),
+                "{field}"
+            );
+        }
+        for extra in [
+            ":100644 100644 a b M\0nix/verifier.nix\0",
+            ":100644 120000 a b T\0justfile\0",
+            ":100644 100644 a b M\0.github/workflows/ci.yml\0",
+            ":100644 000000 a b D\0.github/workflows/sub/ci.yml\0",
+            ":100644 000000 a b D\0scripts/check.sh\0",
+        ] {
+            let mut diff = parse_git_diff_raw_z(extra).unwrap();
+            diff.extend(parse_git_diff_raw_z(":100644 100644 a b M\0.order-up.toml\0").unwrap());
+            assert!(
+                checked_policy_revision(&req, &profile, &base, &head, &diff).is_err(),
+                "{extra}"
+            );
+        }
+        assert!(checked_policy_revision(&req, &profile, &base, &head, &entries[1..]).is_err());
+    }
 
     #[test]
     fn glob_matches_nested_and_wildcard_paths() {

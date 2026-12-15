@@ -493,7 +493,7 @@ async fn durable_original_is_required_across_reply_loss_and_restart() {
     assert_eq!(policy.dispatch_checks.load(Ordering::SeqCst), 10);
     std::fs::remove_file(grants.path().join("dispatch")).unwrap();
     assert_eq!(count(&h.db).await, 1);
-    let path = h.state_dir.join("runs.sqlite3");
+    let path = h.db_path;
     let config = h.controller.config().clone();
     close_writer(h.writer).await;
     drop(h.controller);
@@ -645,7 +645,7 @@ async fn paired_controller() {
     assert_eq!(count(&h.db).await, 1);
     let mut ctx = h.controller.pipeline_context();
     ctx.runner = Arc::new(TestCli);
-    let path = h.state_dir.join("runs.sqlite3");
+    let path = h.db_path;
     close_writer(h.writer).await;
     drop(h.controller);
     drop(h.db);
@@ -653,6 +653,7 @@ async fn paired_controller() {
     // A fresh process has no controller memory or response cache.
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "cold_lookup_only"])
+        .env("TEST_COLD_DB", &path)
         .env(
             "TEST_COLD_CONFIG",
             serde_json::to_string(&ctx.config).unwrap(),
@@ -723,9 +724,8 @@ async fn cold_lookup_only() {
     let request: Value = serde_json::from_str(&std::env::var("TEST_INTENT").unwrap()).unwrap();
     let config: ControllerConfig =
         serde_json::from_str(&std::env::var("TEST_COLD_CONFIG").unwrap()).unwrap();
-    let (db, writer) = OrderUpWriteDb::open(&config.state.join("runs.sqlite3"), 16, None)
-        .await
-        .unwrap();
+    let path = PathBuf::from(std::env::var_os("TEST_COLD_DB").unwrap());
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
     let run = BuzzIntake::new(&config, &db)
         .relay_delivery(
             &TestCli,

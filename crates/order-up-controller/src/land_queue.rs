@@ -4210,6 +4210,16 @@ async fn verify_land_commit(
         watch_mode,
         &cancel,
     );
+    // Reviewed policy updates must land alone. Never extend the review to a
+    // speculative tip, batch, remote build, or rebase onto a different commit.
+    let reviewed = deps.config.runtime == order_up_core::config::RuntimeMode::Local
+        && matches!(watch_mode, CancelWatchMode::AllTerminal)
+        && watched_ids == [entry.id]
+        && entry.batch_id.is_none()
+        && profile
+            .policy_review
+            .as_ref()
+            .is_some_and(|review| review.matches(entry.pr_number, base, head));
     let max_retries = deps.config.land_flaky_retries;
     let mut retries = 0u32;
     let mut recovered: BTreeSet<String> = BTreeSet::new();
@@ -4217,12 +4227,14 @@ async fn verify_land_commit(
         if watch.is_cancelled() {
             break Ok(LandVerifyResult::Cancelled);
         }
-        let result =
-            match verify_land_commit_once(deps, profile, entry, work_dir, base, head, &watch).await
-            {
-                Ok(res) => res,
-                Err(err) => break Err(err),
-            };
+        let result = match run_land_policies(reviewed, |pass| {
+            verify_land_commit_once(deps, profile, entry, work_dir, base, head, &watch, pass)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => break Err(err),
+        };
         let LandVerifyResult::Failed {
             stage,
             tail,
@@ -4286,6 +4298,29 @@ async fn verify_land_commit(
     final_result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyPass {
+    Frozen,
+    ReviewedBase,
+    ReviewedHead,
+}
+
+// Each pass gets its own bundle, workspace and verifier evidence. The caller
+// can only post a status after both policies have passed on the same commit.
+async fn run_land_policies<F, Fut>(reviewed: bool, mut run: F) -> Result<LandVerifyResult>
+where
+    F: FnMut(PolicyPass) -> Fut,
+    Fut: std::future::Future<Output = Result<LandVerifyResult>>,
+{
+    if !reviewed {
+        return run(PolicyPass::Frozen).await;
+    }
+    match run(PolicyPass::ReviewedBase).await? {
+        LandVerifyResult::Passed { .. } => run(PolicyPass::ReviewedHead).await,
+        other => Ok(other),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_land_commit_once(
     deps: &LandQueueDeps,
@@ -4295,16 +4330,23 @@ async fn verify_land_commit_once(
     base: &str,
     head: &str,
     watch: &EntryCancelWatch,
+    pass: PolicyPass,
 ) -> Result<LandVerifyResult> {
     if watch.is_cancelled() {
         return Ok(LandVerifyResult::Cancelled);
     }
+    let policy_rev = if pass == PolicyPass::ReviewedHead {
+        head
+    } else {
+        base
+    };
+    let reviewed = pass != PolicyPass::Frozen;
     let fallback = deps.config.resolve_target_manifest(profile);
     let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
     let policy = plan_from_repo_with_fallback(
         deps.runner.as_ref(),
         work_dir,
-        base,
+        policy_rev,
         deps.config.types_dir.as_deref(),
         fallback_ref,
     )
@@ -4320,7 +4362,7 @@ async fn verify_land_commit_once(
         &all_quick,
         Some(work_dir),
         Some(&changed_paths),
-        "quick",
+        if reviewed { "full" } else { "quick" },
     );
     let (quick_stages, _) = crate::scope::partition_stages_by_scope(all_quick, &quick_scope);
     let all_verif = policy.verification_stages()?;
@@ -4329,9 +4371,15 @@ async fn verify_land_commit_once(
         &all_verif,
         Some(work_dir),
         Some(&changed_paths),
-        "verification",
+        if reviewed { "full" } else { "verification" },
     );
     let (verif_stages, _) = crate::scope::partition_stages_by_scope(all_verif, &verif_scope);
+    if reviewed {
+        anyhow::ensure!(
+            !verif_stages.is_empty(),
+            "Reviewed policy must run verification stages"
+        );
+    }
     let scope_json = verif_scope.to_receipt_json();
     let quick_keys: Vec<String> = quick_stages.iter().map(|(k, _)| k.clone()).collect();
     let verif_keys: Vec<String> = verif_stages.iter().map(|(k, _)| k.clone()).collect();
@@ -4349,6 +4397,18 @@ async fn verify_land_commit_once(
             .join(format!("land-{}-{}.log", entry.id, &land_uuid[..8]));
 
     let mut payload = serde_json::Map::new();
+    if reviewed {
+        payload.insert("reviewed_pr".into(), json!(entry.pr_number));
+        payload.insert("policy_revision".into(), json!(policy_rev));
+        payload.insert("tier".into(), json!("full"));
+        tracing::info!(
+            pr = entry.pr_number,
+            base,
+            head,
+            policy_rev,
+            "verifying reviewed policy"
+        );
+    }
     payload.insert("run_id".into(), json!(land_uuid));
     payload.insert("base".into(), json!(base));
     payload.insert("profile_hash".into(), json!(profile.digest()));
@@ -6112,6 +6172,55 @@ pub(crate) async fn run_standalone_pr_verify(
 #[cfg(test)]
 mod stack_plan_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reviewed_policy_requires_both_passes_and_never_reuses_a_partial_pass() {
+        use PolicyPass::*;
+        for (reviewed, failure, expected) in [
+            (false, None, vec![Frozen]),
+            (true, None, vec![ReviewedBase, ReviewedHead]),
+            (true, Some(ReviewedBase), vec![ReviewedBase]),
+            (true, Some(ReviewedHead), vec![ReviewedBase, ReviewedHead]),
+        ] {
+            let mut calls = Vec::new();
+            let result = run_land_policies(reviewed, |pass| {
+                calls.push(pass);
+                std::future::ready(Ok(if failure == Some(pass) {
+                    LandVerifyResult::Failed {
+                        stage: "test".into(),
+                        tail: String::new(),
+                        log_path: None,
+                        retry_command: None,
+                        stage_scope: None,
+                        flaky_retries: 0,
+                    }
+                } else {
+                    LandVerifyResult::Passed {
+                        policy_hash: String::new(),
+                        quick_stages: vec![],
+                        verif_stages: vec![],
+                        tree_sha: String::new(),
+                        changed_paths: vec![],
+                        scope_json: String::new(),
+                    }
+                }))
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls, expected);
+            assert_eq!(
+                matches!(result, LandVerifyResult::Passed { .. }),
+                failure.is_none()
+            );
+        }
+        let result = run_land_policies(true, |pass| {
+            assert_eq!(pass, ReviewedBase);
+            std::future::ready(Ok(LandVerifyResult::Cancelled))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, LandVerifyResult::Cancelled));
+    }
 
     fn entry(pr: u64, stack_base: Option<&str>) -> LandQueueEntry {
         LandQueueEntry {

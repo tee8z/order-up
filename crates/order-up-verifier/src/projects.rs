@@ -23,6 +23,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "signoff",
     "merge_method",
     "post_review_comment",
+    "policy_review",
 ];
 
 fn project_id_re() -> &'static Regex {
@@ -178,6 +179,11 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
                     anyhow!("Target {key} field manifest must be a safe relative .toml path")
                 })?;
             obj.insert("manifest".to_owned(), Value::String(val.to_owned()));
+        }
+        if let Some(raw) = profile.get("policy_review") {
+            let review: order_up_core::config::PolicyReview = raw.clone().try_into()?;
+            review.validate()?;
+            obj.insert("policy_review".to_owned(), serde_json::to_value(review)?);
         }
         if let Some(raw_method) = profile.get("merge_method") {
             let val = raw_method
@@ -579,6 +585,7 @@ manifest = "manifests/widget.toml"
 signoff = true
 merge_method = "squash"
 post_review_comment = true
+policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
 "#;
         std::fs::write(&path, raw).unwrap();
         let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
@@ -591,6 +598,9 @@ post_review_comment = true
                 "core and verifier digests must match for target `{key}`"
             );
         }
+        let mut without_review = core_reg.targets["external"].clone();
+        assert!(without_review.policy_review.take().is_some());
+        assert_ne!(without_review.digest(), digest(&ver_reg["external"]));
         let resolved = resolve_fallback_manifest(&ver_reg["external"], dir.path()).unwrap();
         assert_eq!(
             resolved,
