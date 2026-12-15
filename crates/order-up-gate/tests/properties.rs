@@ -7,7 +7,8 @@ use serde_json::{Map, Value, json};
 
 use order_up_gate::cleanup::{cgroup_events_empty, is_valid_gate_unit};
 use order_up_gate::history::{
-    COMMAND_LIMIT, LABEL_LIMIT, NAME_LIMIT, PATH_LIMIT, clip, describe, redacted, shlex_quote,
+    COMMAND_LIMIT, LABEL_LIMIT, NAME_LIMIT, PATH_LIMIT, clip, describe, redacted, shlex_join,
+    shlex_quote,
 };
 use order_up_gate::slots::{
     BACKGROUND_JOBS, BACKGROUND_MEMORY_GB, MAX_GATES, MAX_SHARDS, SHARED_MAX_GB, SHARED_MAX_JOBS,
@@ -70,8 +71,6 @@ fn arb_claim() -> impl Strategy<Value = Map<String, Value>> {
 proptest! {
     #[test]
     fn secret_values_never_leak_through_redaction(secret in secret_token()) {
-        let empty = HashMap::new();
-        let cwd = Path::new("/tmp");
         let forms: Vec<Vec<String>> = vec![
             vec!["env".into(), format!("API_TOKEN={secret}"), "cargo".into(), "test".into()],
             vec!["tool".into(), format!("--token={secret}")],
@@ -85,8 +84,9 @@ proptest! {
         ];
 
         for argv in forms {
-            let desc = describe(&argv, cwd, &empty, None, None);
-            let cmd = desc["command"].as_str().unwrap();
+            // Check the entire command before clipping. Calling describe here would
+            // spawn Git for every form of every generated token.
+            let cmd = shlex_join(&redacted(&argv));
             prop_assert!(
                 !cmd.contains(&secret),
                 "secret {secret:?} leaked in redacted command {cmd:?} from argv={argv:?}"
