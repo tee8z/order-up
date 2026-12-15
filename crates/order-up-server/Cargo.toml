@@ -23,6 +23,8 @@ order-up-core = { path = "../order-up-core" }
 order-up-db = { path = "../order-up-db" }
 order-up-webkit = { path = "../order-up-webkit" }
 sole-writer = { workspace = true, features = ["durable"] }
+sqlx.workspace = true
+tempfile.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -35,5 +37,3 @@ uuid.workspace = true
 http-body-util.workspace = true
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }
-sqlx.workspace = true
-tempfile.workspace = true

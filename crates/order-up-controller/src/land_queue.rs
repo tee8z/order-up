@@ -32,7 +32,7 @@ use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
 use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierRequest};
 use order_up_core::assumptions::parse_assumptions;
 use order_up_core::config::{MergeMethod, ProjectRegistry, RuntimeMode, TargetProfile};
 use order_up_core::format_utc_seconds;
@@ -2203,7 +2203,9 @@ async fn process_single_entry(
     // speculative lane verified the exact same git tree SHA and `.order-up.toml` policy
     // digest for this `(entry_id, queued_head)`, promote directly without re-running verification.
     if let Ok(Some(spec_lane)) = deps.db.latest_passed_speculative_lane(entry.id).await {
-        if can_promote_speculative_lane(&spec_lane, entry, &actual_tree, &current_policy.hash) {
+        if !deps.config.sandbox_verification()
+            && can_promote_speculative_lane(&spec_lane, entry, &actual_tree, &current_policy.hash)
+        {
             let still_active = deps
                 .db
                 .update_land_queue_state(UpdateLandQueueStateRequest {
@@ -2304,7 +2306,8 @@ async fn process_single_entry(
         .await?;
     let has_protected_paths =
         !crate::integrity::protected_paths(&diff_paths_for_receipt).is_empty();
-    if !has_protected_paths {
+    // A tree-equivalent pass can come from another SHA or an earlier forge-CI configuration.
+    if !has_protected_paths && !deps.config.sandbox_verification() {
         if let Ok(Some(receipt)) = deps
             .db
             .latest_verification_receipt(
@@ -4491,7 +4494,7 @@ async fn verify_land_commit_once(
             .run(
                 &quick_req,
                 &log_path,
-                VerifierLimits::default(),
+                deps.config.verifier_limits(&quick_stages),
                 watch.token(),
             )
             .await
@@ -4585,7 +4588,7 @@ async fn verify_land_commit_once(
         .run(
             &verif_req,
             &log_path,
-            VerifierLimits::default(),
+            deps.config.verifier_limits(&verif_stages),
             watch.token(),
         )
         .await
@@ -6374,7 +6377,8 @@ pub(crate) async fn run_standalone_pr_verify(
         .latest_verification_receipt(target_id, &base_sha, &tree_sha, &policy.hash, &profile_hash)
         .await
     {
-        if crate::integrity::protected_paths(&existing.changed_paths).is_empty()
+        if !deps.config.sandbox_verification()
+            && crate::integrity::protected_paths(&existing.changed_paths).is_empty()
             && can_promote_verification_receipt(
                 &existing,
                 target_id,
@@ -6480,7 +6484,7 @@ pub(crate) async fn run_standalone_pr_verify(
             .run(
                 &quick_req,
                 log_path,
-                VerifierLimits::default(),
+                deps.config.verifier_limits(&quick_stages),
                 cancel.clone(),
             )
             .await
@@ -6557,7 +6561,7 @@ pub(crate) async fn run_standalone_pr_verify(
         .run(
             &verif_req,
             log_path,
-            VerifierLimits::default(),
+            deps.config.verifier_limits(&verif_stages),
             cancel.clone(),
         )
         .await

@@ -133,9 +133,41 @@ Omit the `buzz` block when using Paseo providers. Adding it selects the [direct 
 | Order Up controller | Keep `github_write_enabled` off. For private repositories, supply `GITHUB_READ_TOKEN` with read access to contents, pull requests, checks and commit statuses. Configure Git credentials in `~/.gitconfig` for private checkouts. |
 | Buzz coding sandbox | Give the agent separate credentials scoped to the target repository so it can push a branch and open a draft PR. |
 
-Keep `remote_ci_require_checks` enabled. Omitting it allows verification to pass when GitHub reports no checks.
+For the default `remote_verifier = "forge-ci"`, keep `remote_ci_require_checks` enabled. Omitting it allows verification to pass when GitHub reports no checks.
+
+### Verify in a dedicated sandbox
+
+To run the repository's stages without forge CI, merge these settings into the controller's JSON configuration.
+
+```json
+{
+  "runtime": "remote",
+  "remote_verifier": "sandbox",
+  "remote_verifier_template": "order-up-verifier",
+  "github_write_enabled": true
+}
+```
+
+The controller needs Kubernetes worker access through in-cluster discovery or `cluster.mode = "kubernetes"`. Grant it permission to create, get and delete SandboxClaims and list pods in the developer's namespace. A missing backend or template name prevents startup. Sandbox verification ignores `remote_ci_require_checks` and never falls back to forge CI.
+
+Set `remote_verifier_template` to the dedicated SandboxWarmPool name. Its `sandboxTemplateRef` must select the credential-free verifier template.
+The [v1beta1 claim API](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/extensions/api/v1beta1/sandboxclaim_types.go) selects templates through `warmPoolRef`. Supplying an environment variable requests a cold start.
+Keep the verifier pool separate from the coding pool. Set `replicas: 0` because idle pods lack a verification request. Use a fresh pod with `restartPolicy: Never` and a container named `verifier` running `order-up-verifier sandbox`. Set `ORDER_UP_DATA_DIR` to a read-only copy of the enrolled `projects.toml`, type definitions and any fallback manifests. Supply writable scratch space. Disable service account token mounting and omit forge tokens, tracker keys, signing keys, cluster credentials and coding-agent secrets. Limit network egress to the registries and caches needed by the stages.
+
+Check admission rules before switching a controller. A policy restricted to a coding warm pool or to coding environment variables will reject these claims.
+Permit the controller to select only the designated verifier template and supply `ORDER_UP_VERIFY` and the `sandbox.users.io/order-up-verification` pod label.
+Keep the credential and network restrictions on the verifier template. Preserve coding worker restrictions separately.
+
+The claim supplies `ORDER_UP_VERIFY` with the repository URL, exact candidate and base SHAs, and verification metadata. Use a read-only Git cache that can serve both SHAs anonymously inside the sandbox. For private repositories, configure Git's `url.<mirror>.insteadOf` in the template to map the canonical GitHub URL to this cache. Keep upstream authentication on the cache. A commit that exists only on the controller, such as an unpublished rebase, cannot pass until the cache can serve it.
+
+The worker fetches read-only, checks ancestry, reads the base manifest and checks the policy digest. A candidate manifest edit requires manual review. Each phase uses the shortest selected stage's `hours` budget (default one hour). The controller reads the verifier's exit code and bounded control record from its Kubernetes termination message (`/dev/termination-log`). A lost or expired worker, stale claim, wrong SHA or policy mismatch fails verification. A fresh pass enters the existing receipt store.
+
+For branch protection set `status_context` on the target in `projects.toml`. Give only the controller a `GITHUB_TOKEN` with commit status write permission.
+Require that context on the branch. Leave `github_write_enabled` off for a read-only controller that records receipts without publishing statuses.
 
 ## Start and verify
+
+For replicated controllers, see [startup recovery and the restore drill](fleet.md#recover-a-controller-on-startup) before enabling `--restore-from`.
 
 Back up existing state before upgrading. Run this command in the controller container. The writer applies migrations on startup.
 

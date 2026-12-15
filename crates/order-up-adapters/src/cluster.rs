@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
+use crate::verifier::{SandboxResult, SandboxTask};
 
 pub const DEFAULT_K8S_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 pub const DEFAULT_K8S_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
@@ -35,6 +36,7 @@ pub const SANDBOX_API_GROUP: &str = "apis/agents.x-k8s.io/v1beta1";
 pub const WORKER_CLAIM_API_GROUP: &str = "apis/extensions.agents.x-k8s.io/v1beta1";
 pub const DEFAULT_WORKER_POOL: &str = "agent-worker";
 pub const WORKER_TASK_LABEL: &str = "voltage.cloud/worker-task";
+const VERIFIER_TASK_LABEL: &str = "sandbox.users.io/order-up-verification";
 pub const AGENT_CONTAINER_NAME: &str = "agent";
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
@@ -250,6 +252,21 @@ pub trait RemoteExecutionBackend: Send + Sync {
     async fn worker_status(&self, claim_name: &str) -> AdapterResult<Option<WorkerClaimSummary>>;
 
     async fn cancel_worker(&self, claim_name: &str) -> AdapterResult<()>;
+
+    /// Separate from coding-worker inputs so the public spawn endpoint cannot
+    /// override admission, template, or command for a verification claim.
+    async fn spawn_verifier(
+        &self,
+        template: &str,
+        task: &SandboxTask,
+        deadline: OffsetDateTime,
+    ) -> AdapterResult<WorkerTaskHandle>;
+
+    /// Read only the trusted verifier container's terminal result.
+    async fn verifier_result(
+        &self,
+        handle: &WorkerTaskHandle,
+    ) -> AdapterResult<Option<SandboxResult>>;
 }
 
 /// Configuration for [`KubernetesClusterClient`].
@@ -487,6 +504,29 @@ impl KubernetesClusterClient {
             .unwrap_or_default())
     }
 
+    async fn create_worker_claim(
+        &self,
+        task_id: &str,
+        payload: Value,
+    ) -> AdapterResult<WorkerTaskHandle> {
+        let path = format!(
+            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims",
+            self.namespace
+        );
+        let resp = self.k8s_request(Method::POST, &path, Some(payload)).await?;
+        let created: Value = resp
+            .json()
+            .await
+            .map_err(|e| AdapterError::malformed(format!("invalid SandboxClaim JSON: {e}")))?;
+        let summary = parse_worker_claim(&created);
+        Ok(WorkerTaskHandle {
+            claim_name: summary.name,
+            task_id: task_id.to_owned(),
+            namespace: self.namespace.clone(),
+            sandbox_name: summary.sandbox_name,
+        })
+    }
+
     async fn fetch_gate_status(&self) -> Option<GateStatusSummary> {
         let url = self.gate_status_url.as_deref()?;
         let resp = self.client.get(url).send().await.ok()?;
@@ -664,22 +704,125 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
             }
         });
 
-        let path = format!(
-            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims",
-            self.namespace
-        );
-        let resp = self.k8s_request(Method::POST, &path, Some(payload)).await?;
-        let created: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError::malformed(format!("invalid SandboxClaim JSON: {e}")))?;
-        let summary = parse_worker_claim(&created);
-        Ok(WorkerTaskHandle {
-            claim_name: summary.name,
-            task_id: req.task_id.clone(),
-            namespace: self.namespace.clone(),
-            sandbox_name: summary.sandbox_name,
-        })
+        self.create_worker_claim(&req.task_id, payload).await
+    }
+
+    async fn spawn_verifier(
+        &self,
+        template: &str,
+        task: &SandboxTask,
+        deadline: OffsetDateTime,
+    ) -> AdapterResult<WorkerTaskHandle> {
+        validate_worker_task_id(&task.task_id)?;
+        validate_k8s_dns_label(template, "remote_verifier_template")?;
+        if template == self.worker_pool {
+            return Err(AdapterError::refused(
+                None,
+                "Verification requires a dedicated pool separate from coding workers",
+            ));
+        }
+        let shutdown = deadline
+            .format(&Rfc3339)
+            .map_err(|e| AdapterError::malformed(format!("format shutdownTime: {e}")))?;
+        let payload = json!({
+            "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+            "kind": "SandboxClaim",
+            "metadata": {
+                "name": format!("worker-{}", task.task_id),
+                "labels": { WORKER_TASK_LABEL: task.task_id }
+            },
+            "spec": {
+                "warmPoolRef": { "name": template },
+                "env": [{"name": "ORDER_UP_VERIFY", "containerName":"verifier", "value": json!(task).to_string()}],
+                "lifecycle": {"shutdownTime": shutdown, "shutdownPolicy": "Delete", "ttlSecondsAfterFinished": 3600},
+                "additionalPodMetadata": {"labels": {VERIFIER_TASK_LABEL: task.task_id}}
+            }
+        });
+        self.create_worker_claim(&task.task_id, payload).await
+    }
+
+    async fn verifier_result(
+        &self,
+        handle: &WorkerTaskHandle,
+    ) -> AdapterResult<Option<SandboxResult>> {
+        let Some(claim) = self.worker_status(&handle.claim_name).await? else {
+            return Err(AdapterError::unavailable("verifier claim lost"));
+        };
+        let expired = claim
+            .shutdown_time
+            .as_deref()
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+            .is_none_or(|t| t <= OffsetDateTime::now_utc());
+        if expired
+            || claim.deleting
+            || claim.task.as_ref() != Some(&handle.task_id)
+            || claim.name != handle.claim_name
+            || matches!(
+                claim.reason.as_deref(),
+                Some("Failed" | "Expired" | "ClaimExpired" | "Lost" | "Shutdown")
+            )
+        {
+            return Err(AdapterError::unavailable("verifier claim lost or expired"));
+        }
+        let Some(name) = claim.sandbox_name else {
+            return Ok(None);
+        };
+        validate_worker_task_id(&handle.task_id)?;
+        let pods = self
+            .get_list_items(&format!(
+                "api/v1/namespaces/{}/pods?labelSelector={VERIFIER_TASK_LABEL}%3D{}",
+                self.namespace, handle.task_id
+            ))
+            .await?;
+        if pods.is_empty() && claim.ready.as_deref() != Some("True") {
+            return Ok(None);
+        }
+        let [pod] = pods.as_slice() else {
+            return Err(AdapterError::unavailable("verifier pod lost or ambiguous"));
+        };
+        let owned = pod["metadata"]["ownerReferences"]
+            .as_array()
+            .is_some_and(|owners| {
+                owners
+                    .iter()
+                    .any(|owner| owner["kind"] == "Sandbox" && owner["name"] == name)
+            });
+        if !owned || pod.pointer("/metadata/deletionTimestamp").is_some() {
+            return Err(AdapterError::unavailable("verifier pod lost or replaced"));
+        }
+        let status = pod["status"]["containerStatuses"]
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["name"] == "verifier"));
+        if let Some(terminated) = status.and_then(|s| s.pointer("/state/terminated")) {
+            let exit_code = terminated["exitCode"]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| AdapterError::malformed("missing verifier exit code"))?;
+            match pod["status"]["phase"].as_str() {
+                Some("Unknown") => {
+                    return Err(AdapterError::unavailable("verifier pod state unknown"))
+                }
+                Some("Failed") if exit_code == 0 => {
+                    return Err(AdapterError::unavailable("verifier pod failed"))
+                }
+                Some("Succeeded" | "Failed") => {}
+                _ => return Ok(None),
+            }
+            let message = terminated["message"].as_str().unwrap_or_default();
+            return Ok(Some(SandboxResult {
+                exit_code,
+                message: message.to_owned(),
+            }));
+        }
+        if matches!(
+            pod["status"]["phase"].as_str(),
+            Some("Failed" | "Succeeded" | "Unknown")
+        ) {
+            return Err(AdapterError::unavailable(
+                "verifier pod stopped without a result",
+            ));
+        }
+        Ok(None)
     }
 
     async fn worker_status(&self, claim_name: &str) -> AdapterResult<Option<WorkerClaimSummary>> {
@@ -784,7 +927,7 @@ async fn check_k8s_status(resp: Response, path: &str) -> AdapterResult<Response>
     }
 }
 
-fn validate_k8s_dns_label(value: &str, field: &str) -> AdapterResult<()> {
+pub(crate) fn validate_k8s_dns_label(value: &str, field: &str) -> AdapterResult<()> {
     let ok = !value.is_empty()
         && value.len() <= 63
         && !value.starts_with('-')
@@ -1456,6 +1599,64 @@ mod tests {
 
         client.cancel_worker("worker-verify-pr-42").await.unwrap();
         assert!(deleted_claim.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn sandbox_claim_uses_only_dedicated_template_and_reads_verifier_termination() {
+        let request = serde_json::from_value(json!({
+            "head":"a".repeat(40),"base":"b".repeat(40),"repository":"example/demo",
+            "stage_hash":"c".repeat(64),"profile_hash":"d".repeat(64),"token":"secret"
+        }))
+        .unwrap();
+        let task = SandboxTask::new(&request).unwrap();
+        let claim = format!("/{}/namespaces/test/sandboxclaims", WORKER_CLAIM_API_GROUP);
+        let deadline = OffsetDateTime::now_utc() + time::Duration::hours(2);
+        let current = json!({
+            "metadata":{"name":format!("worker-{}",task.task_id),"labels":{WORKER_TASK_LABEL:task.task_id}},
+            "spec":{"lifecycle":{"shutdownTime":deadline.format(&Rfc3339).unwrap()}},
+            "status":{"sandbox":{"name":"isolated"}}
+        });
+        let app = Router::new()
+            .route(&claim, axum::routing::post(|Json(body):Json<Value>| async move {
+                assert_eq!(body["spec"]["warmPoolRef"]["name"], "check-only");
+                assert!(body["spec"]["sandboxTemplateRef"].is_null());
+                assert_eq!(body["spec"]["env"][0]["containerName"],"verifier");
+                assert_eq!(body["spec"]["additionalPodMetadata"]["labels"][VERIFIER_TASK_LABEL],
+                    body["metadata"]["labels"][WORKER_TASK_LABEL]);
+                assert_eq!(body["spec"]["env"].as_array().unwrap().len(), 1);
+                assert_eq!(body["spec"]["env"][0]["name"],"ORDER_UP_VERIFY");
+                assert!(!body.to_string().contains("secret"));
+                Json(body)
+            }))
+            .route(&format!("{claim}/worker-{}",task.task_id),get(move || async move {Json(current)}))
+            .route("/api/v1/namespaces/test/pods",get(||async {
+                Json(json!({"items":[{
+                    "metadata":{"ownerReferences":[{"kind":"Sandbox","name":"isolated"}]},
+                    "status":{"phase":"Failed","containerStatuses":[{"name":"verifier","state":{"terminated":{"exitCode":20,"message":"failed"}}}]}
+                }]}))
+            }));
+        let client = KubernetesClusterClient::new(KubernetesClusterConfig {
+            api_server: spawn_mock_k8s(app).await,
+            namespace: "test".to_owned(),
+            token_path: None,
+            token_override: Some("secret".to_owned()),
+            ca_cert_path: None,
+            worker_pool: DEFAULT_WORKER_POOL.to_owned(),
+            gate_status_url: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert!(client
+            .spawn_verifier(DEFAULT_WORKER_POOL, &task, deadline)
+            .await
+            .is_err());
+        let handle = client
+            .spawn_verifier("check-only", &task, deadline)
+            .await
+            .unwrap();
+        let result = client.verifier_result(&handle).await.unwrap().unwrap();
+        assert_eq!(result.exit_code, 20);
+        assert_eq!(result.message, "failed");
     }
 
     #[test]

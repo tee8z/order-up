@@ -56,7 +56,7 @@ use crate::builder_watcher::{
     RemediationCheck, WakeupTrigger, WatcherActionRecord, WatcherMode, WatcherRunRecord,
     BUILDER_WATCHER_SETTING_KEY,
 };
-use crate::config::ControllerConfig;
+use crate::config::{ControllerConfig, RemoteVerifier};
 use crate::land_queue::{
     order_repositories_fairly, plan_idle_repository_land_work, process_land_queue_tick,
     reconcile_dequeued_entries, reconcile_dequeued_entries_now, run_repository_land_work,
@@ -70,7 +70,7 @@ use crate::paseo_watch::{
     load_paseo_watch_state, persist_paseo_watch_outcome, watch_paseo_releases, PaseoWatchOutcome,
     DEFAULT_PASEO_NPM_URL, PASEO_WATCH_BACKOFF_SECS,
 };
-use crate::pipeline::{clip_lesson_summary, PipelineContext, StepSupervisor};
+use crate::pipeline::{clip_lesson_summary, sandbox_status, PipelineContext, StepSupervisor};
 use crate::pr_watch::{watch_abandoned_publication, watch_open_prs};
 use crate::rollout_receipts::{collect_rollouts, load_sources, resolve_rollout_commits};
 use crate::worktree_hygiene::{
@@ -168,25 +168,6 @@ impl ControllerDeps {
             }
             Arc::new(PaseoCliClient::new(runner.clone(), paseo_cfg))
         };
-        let (verifier, inputs_dir, rollout_owner_uid): (Arc<dyn Verifier>, PathBuf, Option<u32>) =
-            match config.runtime {
-                order_up_core::config::RuntimeMode::Local => (
-                    Arc::new(KitchenCheckRunner::from_system_default()?),
-                    PathBuf::from("/var/lib/paseo-kitchen/inputs"),
-                    Some(0),
-                ),
-                order_up_core::config::RuntimeMode::Remote => (
-                    Arc::new(order_up_adapters::verifier::RemoteCiVerifier::with_github(
-                        github.clone(),
-                        order_up_adapters::verifier::RemoteCiVerifierConfig {
-                            require_checks: config.remote_ci_require_checks,
-                            ..Default::default()
-                        },
-                    )),
-                    config.state.join("inputs"),
-                    None,
-                ),
-            };
         let git = if is_local {
             GitOps::new(runner.clone())
         } else {
@@ -229,6 +210,42 @@ impl ControllerDeps {
                 remote_execution = Some(k8s);
             }
         }
+        let (verifier, inputs_dir, rollout_owner_uid): (Arc<dyn Verifier>, PathBuf, Option<u32>) =
+            match config.runtime {
+                order_up_core::config::RuntimeMode::Local => (
+                    Arc::new(KitchenCheckRunner::from_system_default()?),
+                    PathBuf::from("/var/lib/paseo-kitchen/inputs"),
+                    Some(0),
+                ),
+                order_up_core::config::RuntimeMode::Remote
+                    if config.remote_verifier == RemoteVerifier::Sandbox =>
+                {
+                    let backend = remote_execution.clone().ok_or_else(|| {
+                        anyhow!("remote_verifier sandbox requires Kubernetes worker claims")
+                    })?;
+                    let template = config.remote_verifier_template.as_deref().ok_or_else(|| {
+                        anyhow!("sandbox verification requires remote_verifier_template")
+                    })?;
+                    (
+                        Arc::new(order_up_adapters::verifier::RemoteSandboxVerifier::new(
+                            backend, template,
+                        )?),
+                        config.state.join("inputs"),
+                        None,
+                    )
+                }
+                order_up_core::config::RuntimeMode::Remote => (
+                    Arc::new(order_up_adapters::verifier::RemoteCiVerifier::with_github(
+                        github.clone(),
+                        order_up_adapters::verifier::RemoteCiVerifierConfig {
+                            require_checks: config.remote_ci_require_checks,
+                            ..Default::default()
+                        },
+                    )),
+                    config.state.join("inputs"),
+                    None,
+                ),
+            };
         Ok(Self {
             config,
             db,
@@ -6055,7 +6072,15 @@ impl Controller {
         let cancel_c = cancel.clone();
         let job_id_c = job_id.clone();
         let handle = tokio::spawn(async move {
-            match run_standalone_pr_verify(
+            sandbox_status(
+                &deps.config,
+                deps.github.as_ref(),
+                &profile_c,
+                &head_c,
+                "pending",
+            )
+            .await;
+            let result = run_standalone_pr_verify(
                 &deps,
                 &target_id_c,
                 &profile_c,
@@ -6065,8 +6090,18 @@ impl Controller {
                 &log_path_c,
                 cancel_c,
             )
-            .await
-            {
+            .await;
+            if matches!(&result, Ok(PrVerifyOutcome::Failed { .. }) | Err(_)) {
+                sandbox_status(
+                    &deps.config,
+                    deps.github.as_ref(),
+                    &profile_c,
+                    &head_c,
+                    "failure",
+                )
+                .await;
+            }
+            match result {
                 Ok(PrVerifyOutcome::AlreadyVerified {
                     receipt_id,
                     base_sha,

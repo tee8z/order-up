@@ -15,6 +15,15 @@ use order_up_adapters::cluster::{
 use order_up_adapters::notify::NtfyConfig;
 use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode};
 
+/// Backend for remote verification. Existing hosted installations poll forge checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteVerifier {
+    #[default]
+    ForgeCi,
+    Sandbox,
+}
+
 /// Runtime configuration loaded from `config.json` (`~/.config/paseo-lific-kitchen/config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerConfig {
@@ -117,6 +126,11 @@ pub struct ControllerConfig {
     /// checks register for a candidate commit after the initial grace period.
     #[serde(default)]
     pub remote_ci_require_checks: bool,
+    #[serde(default)]
+    pub remote_verifier: RemoteVerifier,
+    /// Dedicated SandboxWarmPool selecting the admitted credential-free verifier template.
+    #[serde(default)]
+    pub remote_verifier_template: Option<String>,
     /// Optional path to a `paseo-daemon` Buzz agents JSON file (same array schema as
     /// `BUZZ_PASEO_AGENTS`: `[{ "id", "label", "agent", "channel" }]`). When omitted,
     /// remote mode falls back to `BUZZ_PASEO_AGENTS_FILE` or `BUZZ_PASEO_AGENTS` env.
@@ -581,6 +595,27 @@ fn default_nightly_interval_secs() -> u64 {
 }
 
 impl ControllerConfig {
+    pub(crate) fn sandbox_verification(&self) -> bool {
+        self.runtime == RuntimeMode::Remote && self.remote_verifier == RemoteVerifier::Sandbox
+    }
+
+    pub(crate) fn verifier_limits(
+        &self,
+        stages: &[(String, Value)],
+    ) -> order_up_adapters::verifier::VerifierLimits {
+        let mut limits = order_up_adapters::verifier::VerifierLimits::default();
+        if self.sandbox_verification() {
+            // One claim covers the phase. Respect every selected stage's deadline.
+            let hours = stages
+                .iter()
+                .map(|(_, stage)| stage["hours"].as_u64().unwrap_or(1))
+                .min()
+                .unwrap_or(1);
+            limits.timeout = std::time::Duration::from_secs(hours * 3600);
+        }
+        limits
+    }
+
     pub fn from_json_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;

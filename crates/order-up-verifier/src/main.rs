@@ -29,6 +29,7 @@ use order_up_verifier::projects;
 use order_up_verifier::tasks;
 
 const USAGE: &str = "usage:
+  order-up-verifier sandbox [RESULT_PATH]
   order-up-verifier check [--data-dir DIR] [--inputs DIR] [--workspace DIR]
   order-up-verifier browser-target [--data-dir DIR] [--workspace DIR]
   order-up-verifier plan [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--target ID] [--rev REV] [--base REF] [--tier TIER] [--json]
@@ -53,6 +54,20 @@ async fn main() -> ExitCode {
         "-h" | "--help" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        "sandbox" => {
+            let result_path = args
+                .next()
+                .unwrap_or_else(|| "/dev/termination-log".to_owned());
+            match order_up_verifier::sandbox::run(&default_data_dir(), Path::new(&result_path))
+                .await
+            {
+                Ok(code) => ExitCode::from(code as u8),
+                Err(error) => {
+                    eprintln!("sandbox verification failed: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         "check" => {
             let (data_dir, inputs, workspace) = match parse_verifier_flags(args) {

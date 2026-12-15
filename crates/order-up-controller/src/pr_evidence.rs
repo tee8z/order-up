@@ -143,7 +143,10 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         .as_ref()
         .and_then(|v| v.get("runtime"))
         .and_then(Value::as_str)
-        == Some("remote");
+        == Some("remote")
+        && !verifier_inputs
+            .as_ref()
+            .is_some_and(|v| v["remote_verifier"] == "sandbox");
 
     let quick_status = match quick_round.and_then(|r| r.outcome.as_deref()) {
         Some("pass") => "PASS",

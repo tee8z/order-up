@@ -1,6 +1,6 @@
 //! Exercise the configuration snippets readers copy into config.json.
 
-use order_up_controller::config::ControllerConfig;
+use order_up_controller::config::{ControllerConfig, RemoteVerifier};
 use order_up_core::config::RuntimeMode;
 use std::path::Path;
 
@@ -29,6 +29,8 @@ fn hosted_example_requires_checks_and_limits_daemon_permissions() {
     let cfg = load_example("docs/buzz-paseo.md", "## Configure the controller");
     assert_eq!(cfg.runtime, RuntimeMode::Remote);
     assert!(cfg.remote_ci_require_checks);
+    assert_eq!(cfg.remote_verifier, RemoteVerifier::ForgeCi);
+    assert_eq!(cfg.remote_verifier_template, None);
     assert!(!cfg.github_write_enabled);
     assert_eq!(
         cfg.projects_file.as_deref(),

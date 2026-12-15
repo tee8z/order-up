@@ -47,6 +47,9 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "full_pipeline/sandbox.rs"]
+mod sandbox;
+
 // ---------------------------------------------------------------------------
 // Local Git Seed Helper (uses `git clone --bare`, never pushes to `main`)
 // ---------------------------------------------------------------------------
@@ -1803,6 +1806,8 @@ apps = ["demo"]
         land_conflict_recoveries: order_up_core::land_queue::DEFAULT_CONFLICT_RECOVERIES,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_verifier: Default::default(),
+        remote_verifier_template: None,
         buzz_agents_file: None,
         provider_families: BTreeMap::new(),
         remote_paseo_cwd: None,
@@ -1817,6 +1822,8 @@ apps = ["demo"]
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
     };
     customize(&mut config);
+    let use_sandbox =
+        config.remote_verifier == order_up_controller::config::RemoteVerifier::Sandbox;
 
     let issue = Issue {
         id: 92,
@@ -1850,7 +1857,11 @@ apps = ["demo"]
         tracker: tracker.clone(),
         github: github.clone(),
         paseo: paseo.clone(),
-        verifier: verifier.clone(),
+        verifier: if use_sandbox {
+            sandbox::verifier()
+        } else {
+            verifier.clone()
+        },
         git,
         runner,
         channels: vec![channel.clone()],
@@ -5563,6 +5574,8 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_verifier: Default::default(),
+        remote_verifier_template: None,
         buzz_agents_file: None,
         provider_families: BTreeMap::new(),
         remote_paseo_cwd: None,
@@ -5851,6 +5864,8 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_verifier: Default::default(),
+        remote_verifier_template: None,
         buzz_agents_file: None,
         provider_families: BTreeMap::new(),
         remote_paseo_cwd: None,
@@ -6295,6 +6310,8 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_verifier: Default::default(),
+        remote_verifier_template: None,
         buzz_agents_file: None,
         provider_families: BTreeMap::new(),
         remote_paseo_cwd: None,
@@ -6575,6 +6592,8 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_verifier: Default::default(),
+        remote_verifier_template: None,
         buzz_agents_file: None,
         provider_families: BTreeMap::new(),
         remote_paseo_cwd: None,

@@ -88,3 +88,36 @@ Check the data path separately.
 | Fleet is unavailable in Paseo | Check the local server's Fleet URL and confirm it can reach the service. |
 | A request returns HTTP 401 | Check that the token file matches the Fleet policy and the server can read it. |
 | A known run is missing | Verify the repository name in `allowed_repos`, then check the developer's replication prefix and lag. |
+
+## Recover a controller on startup
+
+Add `--restore-from s3://example/replicas/alice` to the existing `order-up-server --read-write --controller --config …` command.
+Use one replica URL per controller. Give the service a Litestream executable on its path and read access through its environment.
+Use a version that supports `ltx -level all -json`, such as Litestream 0.5.18.
+Keep credentials out of the command line.
+
+The controller takes its lock first. If the database exists, startup skips recovery.
+For a missing database, [Litestream restore](https://litestream.io/reference/restore/) runs with `-if-replica-exists` in a private directory beside the intended database.
+If Litestream exits successfully without writing a database, Order Up lists transaction files across all compaction levels.
+Only a successful empty listing allows normal initialization. Any remaining transaction files may indicate a damaged replica and stop startup.
+Check the URL carefully because an unused prefix also looks empty.
+
+Order Up checks SQLite integrity and the runs table before installing the restored file.
+Restore errors, a 30-minute timeout, or leftover SQLite sidecars stop startup.
+Preserve the volume and investigate before trying again. Starting without recovery can fork the controller's history.
+
+### Practice a restore
+
+1. Save a list of recent run IDs from the controller before the drill. Allow for replication lag.
+2. Use the same replica URL and credentials on a machine with private scratch space.
+3. Restore to an unused path and check the recovered data.
+
+```sh
+scratch=$(mktemp -d)
+litestream restore -o "$scratch/runs.sqlite3" s3://example/replicas/alice
+sqlite3 -readonly "$scratch/runs.sqlite3" 'PRAGMA integrity_check;'
+sqlite3 -readonly "$scratch/runs.sqlite3" 'SELECT id FROM runs ORDER BY created DESC LIMIT 20;'
+```
+
+Expect `ok` and compare the IDs with the saved list. Investigate gaps before any cutover.
+Protect the scratch copy as controller data and dispose of it after the drill.
