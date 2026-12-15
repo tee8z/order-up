@@ -849,18 +849,29 @@ fn checked_policy_revision<'a>(
         "Verification policy changes require manual review (invalid request or stale approval)"
     );
 
-    // Limit the review to editing the in-tree manifest and recipes or
-    // retiring a workflow. Other protected files keep their ordinary rules.
+    check_reviewed_diff(entries)?;
+    Ok(if revision == Some(head) { head } else { base })
+}
+
+fn check_reviewed_diff(entries: &[RawDiffEntry]) -> Result<()> {
+    let regular_edit = |entry: &RawDiffEntry| {
+        entry.old_mode == "100644" && entry.new_mode == "100644" && entry.status == "M"
+    };
+    // Check the complete diff before filtering protected paths. Even a
+    // documentation edit must land separately from the Nix option change.
+    if matches!(entries, [entry] if entry.path == "nix/options.nix" && regular_edit(entry)) {
+        return Ok(());
+    }
+
+    // A manifest update may also edit recipes or retire a workflow.
     let mut manifest_changed = false;
     for entry in entries.iter().filter(|e| is_protected_path(&e.path)) {
-        let regular_edit =
-            entry.old_mode == "100644" && entry.new_mode == "100644" && entry.status == "M";
         let allowed = match entry.path.as_str() {
             ".order-up.toml" => {
                 manifest_changed = true;
-                regular_edit
+                regular_edit(entry)
             }
-            "justfile" | "Justfile" => regular_edit,
+            "justfile" | "Justfile" => regular_edit(entry),
             path => {
                 entry.old_mode == "100644"
                     && entry.new_mode == "000000"
@@ -877,9 +888,9 @@ fn checked_policy_revision<'a>(
     }
     ensure!(
         manifest_changed,
-        "Verification policy changes require manual review (expected manifest update)"
+        "Verification policy changes require manual review (expected manifest update or isolated nix/options.nix edit)"
     );
-    Ok(if revision == Some(head) { head } else { base })
+    Ok(())
 }
 
 pub async fn verify_request(
@@ -2073,6 +2084,55 @@ fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reviewed_policy_accepts_only_an_isolated_regular_nix_options_edit() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let profile = json!({"policy_review":{"pr":42,"base":base,"head":head}});
+        let req =
+            json!({"reviewed_pr":42,"phase":"verification","tier":"full","policy_revision":head});
+        let raw = ":100644 100644 a b M\0nix/options.nix\0";
+        let entries = parse_git_diff_raw_z(raw).unwrap();
+        let check = |request: &Value, profile: &Value, diff: &[RawDiffEntry]| {
+            checked_policy_revision(request, profile, &base, &head, diff)
+        };
+        assert_eq!(check(&req, &profile, &entries).unwrap(), head);
+        let mut first_pass = req.clone();
+        first_pass["phase"] = json!("quick");
+        first_pass["policy_revision"] = json!(base);
+        assert_eq!(check(&first_pass, &profile, &entries).unwrap(), base);
+        assert!(check(&json!({}), &profile, &entries).is_err());
+        assert!(check(&req, &json!({}), &entries).is_err());
+        for (field, bad) in [("reviewed_pr", json!(43)), ("tier", json!("scoped"))] {
+            let mut invalid = req.clone();
+            invalid[field] = bad;
+            assert!(check(&invalid, &profile, &entries).is_err());
+        }
+        for field in ["base", "head"] {
+            let mut stale = profile.clone();
+            stale["policy_review"][field] = json!("c".repeat(40));
+            assert!(check(&req, &stale, &entries).is_err());
+        }
+        for invalid in [
+            ":000000 100644 a b A\0nix/options.nix\0",
+            ":100644 000000 a b D\0nix/options.nix\0",
+            ":100644 100755 a b M\0nix/options.nix\0",
+            ":120000 100644 a b T\0nix/options.nix\0",
+            ":100644 120000 a b T\0nix/options.nix\0",
+            ":100644 100644 a b R100\0nix/other.nix\0nix/options.nix\0",
+            ":100644 100644 a b M\0nix/verifier.nix\0",
+            ":100644 100644 a b M\0v2/nix/options.nix\0",
+        ] {
+            let diff = parse_git_diff_raw_z(invalid).unwrap();
+            assert!(check(&req, &profile, &diff).is_err(), "{invalid:?}");
+        }
+        for extra in ["README.md", ".order-up.toml", "nix/verifier.nix"] {
+            let diff =
+                parse_git_diff_raw_z(&format!("{raw}:100644 100644 a b M\0{extra}\0")).unwrap();
+            assert!(check(&req, &profile, &diff).is_err(), "{extra}");
+        }
+    }
 
     #[test]
     fn reviewed_policy_binds_target_pr_base_head_and_full_request() {

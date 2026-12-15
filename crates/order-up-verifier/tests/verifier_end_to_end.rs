@@ -146,6 +146,15 @@ fn probes_return_exact_protocol_replies() {
 
 #[tokio::test]
 async fn reviewed_policy_runs_both_manifests_on_the_candidate() {
+    run_reviewed_policy("candidate.txt", "NEW_POLICY").await;
+}
+
+#[tokio::test]
+async fn reviewed_policy_runs_both_revisions_for_nix_options_alone() {
+    run_reviewed_policy("nix/options.nix", "OLD_POLICY").await;
+}
+
+async fn run_reviewed_policy(candidate: &str, head_marker: &str) {
     let tmp = TempDir::new().unwrap();
     let inputs = tmp.path().join("inputs");
     let checks = tmp.path().join("checks");
@@ -159,13 +168,19 @@ async fn reviewed_policy_runs_both_manifests_on_the_candidate() {
 [stages.unit]
 name = "Unit checks"
 trigger = ["verification"]
-argv = ["sh", "-c", "test -f candidate.txt && echo OLD_POLICY"]
+argv = ["sh", "-c", "grep -q 'new data' candidate.txt && echo OLD_POLICY"]
 "#;
-    std::fs::write(&manifest, original).unwrap();
+    let original = original.replace("candidate.txt", candidate);
+    std::fs::write(&manifest, &original).unwrap();
+    let path = repo.join(candidate);
+    if candidate == "nix/options.nix" {
+        std::fs::create_dir(repo.join("nix")).unwrap();
+        std::fs::write(&path, "old data").unwrap();
+    }
     let base = commit(&repo, "base");
-    std::fs::write(&manifest, original.replace("OLD_POLICY", "NEW_POLICY")).unwrap();
-    std::fs::write(repo.join("candidate.txt"), "new data").unwrap();
-    let head = commit(&repo, "reviewed manifest");
+    std::fs::write(&manifest, original.replace("OLD_POLICY", head_marker)).unwrap();
+    std::fs::write(&path, "new data").unwrap();
+    let head = commit(&repo, "reviewed change");
     let data = seed_data_dir(tmp.path());
     let registry = data.join("projects.toml");
     let mut file = std::fs::OpenOptions::new()
@@ -178,7 +193,7 @@ argv = ["sh", "-c", "test -f candidate.txt && echo OLD_POLICY"]
     )
     .unwrap();
     let profile_hash = digest(&target("demo", &registry).unwrap());
-    for (revision, marker) in [(&base, "OLD_POLICY"), (&head, "NEW_POLICY")] {
+    for (revision, marker) in [(&base, "OLD_POLICY"), (&head, head_marker)] {
         let policy = plan_from_repo(
             &TokioCommandRunner,
             &repo,

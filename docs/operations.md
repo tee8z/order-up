@@ -96,12 +96,16 @@ Use a separate, manually reviewed PR for changes to `.order-up.toml` or `.github
 If a receipt exists but GitHub still blocks the PR, check the commit SHA and the controller’s status permissions.
 The status name must match exactly in both registries and the branch rule.
 
-### Land a reviewed CI policy update
+### Land a reviewed CI policy or Nix options update
 
 Use the local land queue for a separately reviewed PR that edits an existing
 `.order-up.toml`. It can also edit a regular `justfile` or `Justfile` and
 remove an obsolete YAML workflow directly under `.github/workflows/`.
-Other protected files, executable files at these paths and symlinks remain blocked.
+
+The same process supports a separate PR that edits only the existing
+`nix/options.nix`. The file must remain a regular, non-executable file
+(Git mode `100644`). Any other change in that diff, including a manifest or
+documentation edit, blocks verification. Other protected paths stay blocked.
 
 1. Update the branch to the current base. Have an independent reviewer inspect
    the exact commits, including every command and script that both policies run.
@@ -125,6 +129,7 @@ Other protected files, executable files at these paths and symlinks remain block
 
 The controller runs quick and verification stages at full scope on the candidate
 with the base policy first, then with the proposed policy in fresh workspaces.
+Both passes are required even when the Nix edit leaves the manifest unchanged.
 The verifier independently checks the registry, commits, file modes and policy
 hashes. Neither pass alone grants a status or a reusable verification receipt.
 
