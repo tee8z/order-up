@@ -58,12 +58,31 @@ case "$1" in
     ;;
   workspace)
     case "$2" in
+      create)
+        shift 2
+        ws_cwd=""
+        ws_title=""
+        ws_bg=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --path) ws_cwd=$2; shift ;;
+            --title) ws_title=$2; shift ;;
+            --background) ws_bg=yes ;;
+          esac
+          shift
+        done
+        [ "$ws_bg" = yes ]
+        [ -n "$ws_cwd" ]
+        ws_id="wks_$(basename "$ws_cwd")"
+        printf '%s|%s\n' "$ws_id" "$ws_cwd" >> "$PASEO_HOME/workspaces"
+        printf '{"workspaceId":"%s","cwd":"%s","name":"%s","background":true}\n' "$ws_id" "$ws_cwd" "$ws_title"
+        ;;
       ls)
         printf '['
-        printf '{"workspaceId":"wks_unrelated","cwd":"/tmp/unrelated-eval-workspace"}'
+        printf '{"workspaceId":"wks_unrelated","cwd":"/tmp/unrelated-eval-workspace","background":true}'
         if [ -f "$PASEO_HOME/workspaces" ]; then
           while IFS='|' read -r ws_id ws_cwd; do
-            printf ',{"workspaceId":"%s","cwd":"%s"}' "$ws_id" "$ws_cwd"
+            printf ',{"workspaceId":"%s","cwd":"%s","background":true}' "$ws_id" "$ws_cwd"
           done < "$PASEO_HOME/workspaces"
         fi
         printf ']\n'
@@ -103,11 +122,14 @@ case "$1" in
       *) exit 11 ;;
     esac
     shift 2
+    run_ws=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --cwd) checkout=$2; shift ;;
         --mode) [ "$2" = "auto-review" ]; shift ;;
         --model) model=$2; shift ;;
+        --workspace) run_ws=$2; shift ;;
+        --new-workspace) exit 18 ;;
         --output-schema) test -s "$2"; shift ;;
         --label)
           case "$2" in
@@ -121,10 +143,9 @@ case "$1" in
       shift
     done
     [ "${eval_label:-}" = yes ]
-    ws_id="wks_${session_id}"
+    [ -n "$run_ws" ]
     prj_id="prj_${session_id}"
     printf '%s %s %s\n' "$session_id" "$run_id" "$session_id" > "$PASEO_HOME/session-$session_id"
-    printf '%s|%s\n' "$ws_id" "$checkout" >> "$PASEO_HOME/workspaces"
     printf '%s|%s\n' "$prj_id" "$checkout" >> "$PASEO_HOME/projects"
     case "$model" in
       baseline)
@@ -278,8 +299,22 @@ case "$1" in
     ;;
   workspace)
     case "$2" in
+      create)
+        shift 2
+        ws_cwd=""
+        ws_bg=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --path) ws_cwd=$2; shift ;;
+            --background) ws_bg=yes ;;
+          esac
+          shift
+        done
+        [ "$ws_bg" = yes ]
+        printf '{{"workspaceId":"wks_eval_bg","cwd":"%s","name":"eval","background":true}}\n' "$ws_cwd"
+        ;;
       ls)
-        printf '[{{"workspaceId":"wks_victim","cwd":"{victim}"}}]\n'
+        printf '[{{"workspaceId":"wks_victim","cwd":"{victim}","background":true}}]\n'
         ;;
       archive)
         printf 'archive-workspace:%s\n' "$3" >> "$PASEO_HOME/cleanup"
@@ -382,7 +417,26 @@ case "$1" in
   provider)
     printf '%s\n' '[{"provider":"codex","status":"available","enabled":"Enabled","defaultMode":"auto-review","modes":"Default Permissions, Auto-review, Full Access"}]'
     ;;
-  ls|workspace|project)
+  workspace)
+    case "$2" in
+      create)
+        shift 2
+        ws_cwd=""
+        ws_bg=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --path) ws_cwd=$2; shift ;;
+            --background) ws_bg=yes ;;
+          esac
+          shift
+        done
+        [ "$ws_bg" = yes ]
+        printf '{"workspaceId":"wks_eval_bg","cwd":"%s","name":"eval","background":true}\n' "$ws_cwd"
+        ;;
+      *) printf '%s\n' '[]' ;;
+    esac
+    ;;
+  ls|project)
     printf '%s\n' '[]'
     ;;
   run)
