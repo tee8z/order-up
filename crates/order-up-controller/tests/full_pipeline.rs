@@ -184,6 +184,9 @@ struct MockTracker {
     issues: Mutex<BTreeMap<i64, Issue>>,
     comments: Mutex<Vec<(i64, String)>>,
     fail_clear_wait_once: AtomicBool,
+    fail_add_wait_once: AtomicBool,
+    lose_create_reply_once: AtomicBool,
+    fail_lookup_once: AtomicBool,
     edit_wait_on_comment: Mutex<Option<(i64, String)>>,
     replace_wait_on_clear: Mutex<Option<order_up_adapters::tracker::WaitRecord>>,
 }
@@ -201,6 +204,9 @@ impl MockTracker {
             issues: Mutex::new(issues),
             comments: Mutex::new(Vec::new()),
             fail_clear_wait_once: AtomicBool::new(false),
+            fail_add_wait_once: AtomicBool::new(false),
+            lose_create_reply_once: AtomicBool::new(false),
+            fail_lookup_once: AtomicBool::new(false),
             edit_wait_on_comment: Mutex::new(None),
             replace_wait_on_clear: Mutex::new(None),
         }
@@ -325,6 +331,29 @@ impl Tracker for MockTracker {
         Ok(issue.clone())
     }
 
+    async fn add_user_wait(
+        &self,
+        issue_id: i64,
+        user: &str,
+        note: &str,
+    ) -> AdapterResult<order_up_adapters::tracker::WaitRecord> {
+        if self.fail_add_wait_once.swap(false, Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("tracker unavailable"));
+        }
+        let mut issues = self.issues.lock().unwrap();
+        let issue = issues.get_mut(&issue_id).unwrap();
+        let wait = order_up_adapters::tracker::WaitRecord {
+            id: Some(42),
+            kind: Some("user".into()),
+            username: Some(user.into()),
+            note: Some(note.into()),
+            ..Default::default()
+        };
+        issue.waits.push(wait.clone());
+        issue.seq = Some(issue.seq.unwrap() + 1);
+        Ok(wait)
+    }
+
     async fn clear_wait(&self, issue_id: i64, wait_id: i64) -> AdapterResult<Value> {
         if self.fail_clear_wait_once.swap(false, Ordering::SeqCst) {
             return Err(AdapterError::unavailable("tracker did not clear wait"));
@@ -363,6 +392,12 @@ impl Tracker for MockTracker {
             extra: Map::new(),
         };
         guard.insert(id, issue.clone());
+        if req.source.starts_with("order-up:discovery:")
+            && self.lose_create_reply_once.swap(false, Ordering::SeqCst)
+        {
+            self.fail_lookup_once.store(true, Ordering::SeqCst);
+            return Err(AdapterError::unavailable("lost create response"));
+        }
         Ok(issue)
     }
 
@@ -376,12 +411,30 @@ impl Tracker for MockTracker {
 
     async fn created_with(
         &self,
-        _project_id: i64,
-        _source: &str,
-        _title: &str,
-        _description: &str,
+        project_id: i64,
+        source: &str,
+        title: &str,
+        marker: &str,
     ) -> AdapterResult<Vec<Issue>> {
-        Ok(Vec::new())
+        if self.fail_lookup_once.swap(false, Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("lookup unavailable"));
+        }
+        Ok(self
+            .issues
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|issue| {
+                issue.project_id == project_id
+                    && issue.source.as_deref() == Some(source)
+                    && (issue.title == title
+                        || issue
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| !marker.is_empty() && d.contains(marker)))
+            })
+            .cloned()
+            .collect())
     }
 }
 
@@ -711,6 +764,36 @@ fn mul_test() {{
             },
             "within_task_scope": true
         }))
+    }
+
+    async fn launch_structured_turn(
+        &self,
+        req: &order_up_adapters::paseo::LaunchStructuredTurnRequest,
+    ) -> AdapterResult<order_up_adapters::paseo::StructuredTurnResult> {
+        if req.role != "discovery" {
+            return Err(AdapterError::refused(None, "unsupported auxiliary turn"));
+        }
+        assert!(matches!(req.mode.as_str(), "read-only" | "plan"));
+        assert!(req.schema_path.is_file());
+        assert!(req
+            .cwd
+            .ends_with(format!("{}/1/review/{}", req.run_id, req.session)));
+        assert!(req.cwd.join("src/other.rs").is_file());
+        let pr = if req.prompt.contains("\"18\":") {
+            18
+        } else {
+            17
+        };
+        self.review_prompts.lock().unwrap().push(req.prompt.clone());
+        Ok(order_up_adapters::paseo::StructuredTurnResult {
+            agent_id: Some(Uuid::new_v4()),
+            payload: json!({"structuredOutput":{"findings":[{
+                "pr":pr, "original":{"integration":"first","file":"src/first.rs","line":1},
+                "peers":[{"integration":"other","file":"src/other.rs","line":1}],
+                "cause":"The other client still accepts blank IDs.",
+                "fix":"Reject empty IDs before the request.", "test":"Send an empty ID and expect a validation error."
+            }]}}),
+        })
     }
 
     async fn launch_builder_watcher(
@@ -9129,6 +9212,234 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
 
     close_writer(h.writer).await;
     close_writer(h_fail.writer).await;
+}
+
+async fn discovery_harness() -> TestHarness {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            let path = cfg.state.join("monitoring.toml");
+            std::fs::write(
+                &path,
+                "version=1\n[discovery.demo]\nfirst='src/first.rs'\nother='src/other.rs'",
+            )
+            .unwrap();
+            cfg.monitoring_file = Some(path);
+        },
+    )
+    .await;
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "src/other.rs",
+        "pub fn valid(_: &str) -> bool { true }",
+        "add client",
+    );
+    seed_discovery_fix(&h, 17).await;
+    h
+}
+
+async fn seed_discovery_fix(h: &TestHarness, pr: u64) {
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "src/first.rs",
+        &format!("pub fn valid(id: &str) -> bool {{ !id.is_empty() }} // {pr}"),
+        &format!("fix: reject empty IDs (#{pr})"),
+    );
+    let issue = h.tracker.issues().await.unwrap().remove(0);
+    let run =
+        h.db.insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: issue.id,
+            identifier: issue.identifier,
+            title: "Reject blank IDs".into(),
+            instructions: "PRIVATE_INSTRUCTIONS".into(),
+            fingerprint: format!("first-fix-{pr}"),
+            target_id: "demo".into(),
+            profile_hash: h.controller.config().load_registry().targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "merged".into(),
+            initial_summary: "PRIVATE_SUMMARY".into(),
+        })
+        .await
+        .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run.run_id,
+        pr_url: Some(format!("https://github.com/example/demo/pull/{pr}")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+}
+
+fn discovery_proposals(h: &TestHarness) -> Vec<Issue> {
+    h.tracker
+        .issues
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|i| {
+            i.source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("order-up:discovery:"))
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn discovery_recovers_a_committed_create_after_lost_response_lookup_failure_and_restart() {
+    let h = discovery_harness().await;
+    let monday = time::macros::datetime!(2026-12-14 18:00 UTC);
+    let day = time::Duration::days(1);
+    h.db.set_setting("schedule".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    h.tracker
+        .lose_create_reply_once
+        .store(true, Ordering::SeqCst);
+    h.controller.run_scheduled_triage(monday, true).await;
+    let created = discovery_proposals(&h);
+    assert_eq!(created.len(), 1);
+    assert!(created[0].waits.is_empty());
+    h.controller.run_scheduled_triage(monday + day, true).await;
+    assert!(discovery_proposals(&h)[0].waits.is_empty());
+    // Rebuild with the same durable store and tracker, losing in-memory state.
+    let controller = Controller::new(ControllerDeps {
+        config: h.controller.config().clone(),
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(Arc::new(TokioCommandRunner::new())),
+        runner: Arc::new(TokioCommandRunner::new()),
+        channels: vec![h._channel.clone()],
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+    controller
+        .run_scheduled_triage(monday + day * 2, true)
+        .await;
+    let recovered = discovery_proposals(&h);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, created[0].id);
+    assert_eq!(recovered[0].waits.len(), 1);
+    h.tracker.clear_wait(created[0].id, 42).await.unwrap();
+    controller
+        .run_scheduled_triage(monday + day * 3, true)
+        .await;
+    assert!(discovery_proposals(&h)[0].waits.is_empty());
+    assert_eq!(h.paseo.review_prompts.lock().unwrap().len(), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn discovery_retires_a_deleted_pending_proposal_and_reviews_later_merges() {
+    let h = discovery_harness().await;
+    let monday = time::macros::datetime!(2026-12-14 18:00 UTC);
+    let day = time::Duration::days(1);
+    h.db.set_setting("schedule".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    h.tracker.fail_add_wait_once.store(true, Ordering::SeqCst);
+    h.controller.run_scheduled_triage(monday, true).await;
+    let deleted = discovery_proposals(&h)[0].id;
+    h.tracker.issues.lock().unwrap().remove(&deleted);
+    h.controller.run_scheduled_triage(monday + day, true).await;
+    assert!(discovery_proposals(&h).is_empty());
+    seed_discovery_fix(&h, 18).await;
+    h.controller
+        .run_scheduled_triage(monday + day * 2, true)
+        .await;
+    let later = discovery_proposals(&h);
+    assert_eq!(later.len(), 1);
+    assert!(later[0].title.ends_with("#18"));
+    assert_eq!(later[0].waits.len(), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn discovery_compares_merged_work_and_retries_only_the_missing_owner_call() {
+    let h = discovery_harness().await;
+    let monday = time::macros::datetime!(2026-12-14 18:00 UTC);
+    let day = time::Duration::days(1);
+    h.controller.run_scheduled_triage(monday, true).await;
+    assert!(h.paseo.review_prompts.lock().unwrap().is_empty());
+    h.db.set_setting("schedule".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    h.db.set_setting("execution_hold".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    h.controller.run_scheduled_triage(monday, true).await;
+    assert!(h.paseo.review_prompts.lock().unwrap().is_empty());
+    h.db.set_setting("execution_hold".into(), json!({"enabled":false}))
+        .await
+        .unwrap();
+    h.tracker.fail_add_wait_once.store(true, Ordering::SeqCst);
+    h.controller.run_scheduled_triage(monday + day, true).await;
+    let proposals = || discovery_proposals(&h);
+    let created = proposals();
+    assert_eq!(created.len(), 1);
+    assert!(created[0].waits.is_empty());
+    assert_eq!(created[0].status, "backlog");
+    assert_eq!(created[0].labels, ["kitchen-proposed"]);
+    let body = created[0].description.as_ref().unwrap();
+    for expected in [
+        "/pull/17",
+        "src/first.rs:1",
+        "src/other.rs:1",
+        "Reject empty IDs",
+        "Regression test",
+    ] {
+        assert!(body.contains(expected));
+    }
+    h.controller.run_scheduled_triage(monday + day, true).await;
+    assert!(proposals()[0].waits.is_empty());
+    h.controller
+        .run_scheduled_triage(monday + day * 2, true)
+        .await;
+    let pending = h
+        .controller
+        .handle_rpc(json!({"action":"pending_decision_calls"}))
+        .await
+        .unwrap();
+    assert_eq!(pending[0]["issueId"], created[0].id);
+    assert_eq!(pending[0]["decisionCalls"][0]["waitId"], 42);
+    let question = pending[0]["decisionCalls"][0]["question"].as_str().unwrap();
+    assert!(question.contains("Reject empty IDs"));
+    assert!(question.contains("draft PR"));
+    h.tracker.clear_wait(created[0].id, 42).await.unwrap();
+    h.controller
+        .run_scheduled_triage(monday + day * 3, true)
+        .await;
+    assert_eq!(proposals().len(), 1);
+    assert!(proposals()[0].waits.is_empty());
+    let prompts = h.paseo.review_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Reject blank IDs"));
+    assert!(!prompts[0].contains("PRIVATE_"));
+    assert!(h.paseo.coder_prompts.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]

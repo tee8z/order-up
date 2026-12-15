@@ -155,6 +155,34 @@ impl GitOps {
         .await
     }
 
+    /// Find a first-parent merge or squash that mentions this PR and
+    /// changed the cited source file. Exclude unrelated body references.
+    pub async fn pr_touched_file(&self, repo: &Path, pr: u64, file: &str) -> AdapterResult<bool> {
+        let subjects = self
+            .run_git(
+                repo,
+                &[
+                    "--literal-pathspecs",
+                    "log",
+                    "--first-parent",
+                    "--max-count=20",
+                    "--format=%s",
+                    "--fixed-strings",
+                    &format!("--grep=#{pr}"),
+                    "HEAD",
+                    "--",
+                    file,
+                ],
+                Duration::from_secs(30),
+            )
+            .await?;
+        let squash = format!("(#{pr})");
+        let merge = format!("Merge pull request #{pr} ");
+        Ok(subjects
+            .lines()
+            .any(|s| s.ends_with(&squash) || s.starts_with(&merge)))
+    }
+
     pub async fn status_porcelain(&self, repo: &Path) -> AdapterResult<String> {
         self.run_git(repo, &["status", "--porcelain"], Duration::from_secs(30))
             .await

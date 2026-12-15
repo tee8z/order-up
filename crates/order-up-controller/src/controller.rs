@@ -64,7 +64,7 @@ use crate::land_queue::{
     MAX_CONCURRENT_LAND_REPOS,
 };
 use crate::metrics_export::{render_snapshot, write_atomic, DEFAULT_METRICS_PATH};
-use crate::monitoring::{issue_needs_owner, run_daily_triage, TriageSchedule};
+use crate::monitoring::{issue_needs_owner, triage_with_discovery, TriageSchedule};
 use crate::outbox::flush_outbox;
 use crate::paseo_watch::{
     load_paseo_watch_state, persist_paseo_watch_outcome, watch_paseo_releases, PaseoWatchOutcome,
@@ -80,6 +80,7 @@ use crate::worktree_hygiene::{
 };
 
 mod decision_chat;
+mod discovery;
 
 /// Injectable dependencies for constructing a [`Controller`] (production or test doubles).
 pub struct ControllerDeps {
@@ -292,6 +293,7 @@ struct TickState {
     land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<()>>,
     next_builder_watcher: Option<Instant>,
     builder_watcher_task: Option<tokio::task::JoinHandle<()>>,
+    discovery_task: Option<tokio::task::JoinHandle<()>>,
     next_paseo_watch_unix: Option<i64>,
     paseo_watch_task: Option<tokio::task::JoinHandle<()>>,
     shutting_down: bool,
@@ -417,6 +419,7 @@ impl Controller {
                 land_dequeued_reconcile_task: None,
                 next_builder_watcher: None,
                 builder_watcher_task: None,
+                discovery_task: None,
                 next_paseo_watch_unix: None,
                 paseo_watch_task: None,
                 shutting_down: false,
@@ -436,6 +439,32 @@ impl Controller {
             eval_run_semaphore: Arc::new(Semaphore::new(1)),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
         }
+    }
+
+    async fn provider_cooldowns(
+        &self,
+        policy: &crate::config::AgentPolicy,
+        now_unix: f64,
+    ) -> BTreeMap<String, String> {
+        let mut provider_cooldowns = BTreeMap::new();
+        for provider in policy.enrolled_providers() {
+            if let Ok(Some(val)) = self
+                .deps
+                .db
+                .setting_value(&format!("provider_cooldown:{provider}"))
+                .await
+            {
+                let reason = val.get("reason").and_then(Value::as_str);
+                let until = val.get("until").and_then(Value::as_f64);
+                if matches!(reason, Some("authentication" | "quota"))
+                    && until.is_some_and(|u| u > now_unix)
+                {
+                    provider_cooldowns.insert(provider, reason.unwrap().to_owned());
+                }
+            }
+        }
+
+        provider_cooldowns
     }
 
     async fn live_paseo_providers(&self, force_refresh: bool) -> (bool, Vec<ProviderInfo>) {
@@ -749,6 +778,7 @@ impl Controller {
             cancelled_pr_verifies,
             land_reconcile_task,
             watcher_task,
+            discovery_task,
             paseo_watch_task,
             nightly_sweep_cancel,
             nightly_sweep_task,
@@ -765,6 +795,7 @@ impl Controller {
                 std::mem::take(&mut st.cancelled_pr_verify_handles),
                 st.land_dequeued_reconcile_task.take(),
                 st.builder_watcher_task.take(),
+                st.discovery_task.take(),
                 st.paseo_watch_task.take(),
                 st.nightly_sweep_cancel.take(),
                 st.nightly_sweep_task.take(),
@@ -788,6 +819,9 @@ impl Controller {
             let _ = handle.await;
         }
         if let Some(handle) = watcher_task {
+            let _ = handle.await;
+        }
+        if let Some(handle) = discovery_task {
             let _ = handle.await;
         }
         if let Some(handle) = paseo_watch_task {
@@ -1037,6 +1071,51 @@ impl Controller {
             .collect()
     }
 
+    /// Apply the configured weekday schedule, including opt-in discovery after a new report.
+    pub async fn run_scheduled_triage(&self, now: OffsetDateTime, inline_steps: bool) {
+        if let Ok(sched_val) = self.deps.db.setting_value("schedule").await {
+            let sched: TriageSchedule = sched_val
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let health_msg = self.health().await.message;
+            if let Ok(Some((day, discovery))) = triage_with_discovery(
+                self.deps.tracker.as_ref(),
+                &sched,
+                &self.deps.config.report_project,
+                &self.deps.config.owner,
+                &health_msg,
+                self.deps.config.monitoring_file.as_deref(),
+                now,
+            )
+            .await
+            {
+                if let Err(err) = crate::retry_idempotent_write(|| {
+                    let day_copy = day.clone();
+                    self.deps
+                        .db
+                        .update_setting_atomic("schedule".to_owned(), move |current| {
+                            let mut updated: TriageSchedule = current
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            updated.last = Some(day_copy);
+                            let val = serde_json::to_value(updated).map_err(|e| {
+                                order_up_core::OrderUpError::InvalidData(e.to_string())
+                            })?;
+                            Ok((val, ()))
+                        })
+                })
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "order-up-controller: failed to persist daily triage schedule stamp"
+                    );
+                }
+                self.schedule_discovery(discovery, inline_steps).await;
+            }
+        }
+    }
+
     /// Execute one deterministic controller tick.
     ///
     /// When `inline_steps == true` (used in deterministic integration tests),
@@ -1245,46 +1324,7 @@ impl Controller {
         }
 
         // 10. Weekday daily triage report (best effort).
-        if let Ok(sched_val) = self.deps.db.setting_value("schedule").await {
-            let sched: TriageSchedule = sched_val
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let health_msg = self.health().await.message;
-            if let Ok(Some(day)) = run_daily_triage(
-                self.deps.tracker.as_ref(),
-                &sched,
-                &self.deps.config.report_project,
-                &self.deps.config.owner,
-                &health_msg,
-                self.deps.config.monitoring_file.as_deref(),
-                now,
-            )
-            .await
-            {
-                if let Err(err) = crate::retry_idempotent_write(|| {
-                    let day_copy = day.clone();
-                    self.deps
-                        .db
-                        .update_setting_atomic("schedule".to_owned(), move |current| {
-                            let mut updated: TriageSchedule = current
-                                .and_then(|v| serde_json::from_value(v).ok())
-                                .unwrap_or_default();
-                            updated.last = Some(day_copy);
-                            let val = serde_json::to_value(updated).map_err(|e| {
-                                order_up_core::OrderUpError::InvalidData(e.to_string())
-                            })?;
-                            Ok((val, ()))
-                        })
-                })
-                .await
-                {
-                    tracing::warn!(
-                        error = %err,
-                        "order-up-controller: failed to persist daily triage schedule stamp"
-                    );
-                }
-            }
-        }
+        self.run_scheduled_triage(now, inline_steps).await;
 
         // 10b. Per-repository Land Queue:
         // - `inline_steps == true`: process all due repositories inline (bounded by
@@ -6200,23 +6240,7 @@ impl Controller {
         let prefs = policy.effective_preferences(stored_agents.as_ref());
         let (_paseo_ok, live_providers) = self.live_paseo_providers(false).await;
         let now_unix = now.unix_timestamp() as f64;
-        let mut provider_cooldowns = BTreeMap::new();
-        for provider in policy.enrolled_providers() {
-            if let Ok(Some(val)) = self
-                .deps
-                .db
-                .setting_value(&format!("provider_cooldown:{provider}"))
-                .await
-            {
-                let reason = val.get("reason").and_then(Value::as_str);
-                let until = val.get("until").and_then(Value::as_f64);
-                if matches!(reason, Some("authentication" | "quota"))
-                    && until.is_some_and(|u| u > now_unix)
-                {
-                    provider_cooldowns.insert(provider, reason.unwrap().to_owned());
-                }
-            }
-        }
+        let provider_cooldowns = self.provider_cooldowns(&policy, now_unix).await;
 
         let pool_dir = default_gate_pool_dir();
         let history_dir = default_gate_history_dir();
