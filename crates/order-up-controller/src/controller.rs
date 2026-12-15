@@ -109,18 +109,27 @@ impl ControllerDeps {
     /// Construct production controller dependencies from `config.json`.
     pub fn production(config: ControllerConfig, db: Arc<OrderUpWriteDb>) -> Result<Self> {
         let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
-        let tracker: Arc<dyn Tracker> = match (
-            config
-                .lific_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            config.key_file.as_deref(),
-        ) {
-            (Some(url), Some(key_file)) => {
-                Arc::new(LificClient::new(LificConfig::new(url, key_file))?)
+        let tracker: Arc<dyn Tracker> = if let Some(linear) = &config.linear {
+            if config.lific_url.is_some() || config.key_file.is_some() {
+                bail!("Choose either Linear or Lific credentials");
             }
-            _ => Arc::new(order_up_adapters::tracker::NoopTracker),
+            Arc::new(order_up_adapters::linear::LinearClient::new(
+                linear.clone(),
+            )?)
+        } else {
+            match (
+                config
+                    .lific_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                config.key_file.as_deref(),
+            ) {
+                (Some(url), Some(key_file)) => {
+                    Arc::new(LificClient::new(LificConfig::new(url, key_file))?)
+                }
+                _ => Arc::new(order_up_adapters::tracker::NoopTracker),
+            }
         };
         let is_local = config.runtime == order_up_core::config::RuntimeMode::Local;
         let github: Arc<dyn GitHub> = if is_local {

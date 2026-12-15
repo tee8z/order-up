@@ -71,6 +71,8 @@ Fleet is optional. Each controller manages its own work.
 
 ## Configuring it
 
+For Linear teams, see [Configure Linear](docs/linear.md).
+
 For a local controller, save this minimal JSON as `~/.config/order-up/config.json`. Replace the owner with your tracker identity.
 
 ```json
