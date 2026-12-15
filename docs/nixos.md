@@ -1,12 +1,12 @@
-# Run order up on NixOS
+# Run Order Up on NixOS
 
-Start with a fresh host or an isolated test machine. Supply the order up flake as `order-up` in your host module.
+Start with a fresh host or an isolated test machine. Supply the Order Up flake as `order-up` in your host module.
 Create the [controller configuration](../README.md#configuring-it) for the operator. Set `owner` to your tracker identity.
 
 ## Enable the stack
 
 The all-in-one module provides the server, board, workers, Paseo and local Lific. The Head Chef stays off until you enable the controller.
-Replace `operator` and prepare [the registry](../ORDER-UP.md#enroll-a-repository) under `./kitchen` with the monitoring file, policies and `types/` directory.
+Replace `operator` and prepare [the registry](operations.md#enroll-a-repository) under `./kitchen` with the monitoring file, policies and `types/` directory.
 Nix copies these files to the store. Keep credentials elsewhere.
 
 ```nix
@@ -43,7 +43,7 @@ Expect distinct user IDs and `"mode":"controller"`. Configure two independent mo
 Run `order-up-cook-login status` to test access. This sends one request per provider and may incur charges.
 Use a disposable repository and confirm the draft PR matches the verified commit.
 
-For GitHub repositories, [test the local PR gate](../ORDER-UP.md#replace-github-actions-with-a-local-pr-gate) before replacing required checks.
+For GitHub repositories, [test the local PR gate](operations.md#replace-github-actions-with-a-local-pr-gate) before replacing required checks.
 
 ## Upgrade safely
 
