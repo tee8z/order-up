@@ -17,6 +17,12 @@ nix develop
 just --list
 ```
 
+## Pull request checks
+
+A maintainer queues reviewed pull requests in Order Up. The required `order-up/verification` status appears on the commit that Order Up checks.
+Every change gets documentation and dependency checks. The [verification manifest](.order-up.toml) selects additional Rust, plugin and Nix checks by changed path.
+If you push a new commit, ask the maintainer to verify it again.
+
 ## Running quality checks
 
 The benchmark CLI tests use the historical commits pinned in `benchmarks/order-up-core/tasks/` when available. If only some commits are present, fetch the full history before testing.
