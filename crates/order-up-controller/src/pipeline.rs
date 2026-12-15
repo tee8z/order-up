@@ -1200,6 +1200,21 @@ impl PipelineContext {
         if cancel.is_cancelled() {
             return Ok(());
         }
+        // Check inside the worker, after any scheduler wait. Denial leaves
+        // the queued run untouched so no checkout or launch starts.
+        if matches!(
+            run.stage.as_str(),
+            "queued"
+                | "verification_queued"
+                | "review_queued"
+                | "publish_queued"
+                | "publication_retry"
+                | "publication_attention"
+                | "publishing"
+        ) && !self.buzz_execution_allowed(run).await?
+        {
+            return Ok(());
+        }
         let outcome = match run.stage.as_str() {
             "queued" => self.step_queued_to_coding(run, cancel.clone()).await,
             "coding" => self.step_observe_coder(run, cancel.clone()).await,
@@ -1616,6 +1631,9 @@ impl PipelineContext {
         }
 
         // Optional fast read-only pre-coding reconnaissance brief (`LAB-124`, cached by base+fingerprint per `LAB-173`).
+        if !self.buzz_execution_allowed(run).await? {
+            bail!("Buzz dispatch unavailable");
+        }
         if let Some(recon_brief) = crate::advisor::run_pre_coding_recon(
             &self.db,
             self.paseo.as_ref(),
@@ -1759,6 +1777,9 @@ impl PipelineContext {
              `order-up-assumptions` block before any result block. Omit it if empty. ",
         );
         prompt.push_str(ASSUMPTION_FIELDS);
+        if !self.buzz_execution_allowed(run).await? {
+            bail!("Buzz dispatch unavailable");
+        }
         let agent_id = self
             .paseo
             .launch_coder(&LaunchCoderRequest {

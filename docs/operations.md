@@ -11,6 +11,37 @@
 
 The target key in `[targets.demo]` is the `target_id` for API requests. Keep credentials outside the registry.
 
+## Accept signed Buzz requests
+
+Dispatch is off by default. Leave `ORDER_UP_DISPATCH_SCOPE` unset to keep it off.
+Use a relay and Buzz CLI that support signed dispatch events (kind 30184).
+Each controller needs its own gateway identity. Keep the owner's signing key outside the controller.
+
+1. Configure `owner`, `state` and `projects_file` in the controller configuration. Use the default database under `state` for reconciliation.
+2. Set `ORDER_UP_DISPATCH_SCOPE` to the single JSON object enrolled for this controller on the relay.
+   Include `community`, `destination`, `owner_key`, `gateway`, `channel`, `owner`, `target` and `repository`.
+   Use UUIDs for community, destination and channel. Use lowercase hex for public keys.
+   Match the configured owner name, registry target and repository. If set, `BUZZ_PASEO_OWNER` must match `owner_key`.
+3. Install the CLI at `/usr/local/bin/buzz` or specify its trusted absolute path in `ORDER_UP_DISPATCH_CLI`.
+   Start the server with `--read-write --controller --config CONFIG`.
+4. Have the request author approve the signed task for that repository and controller. Authorize result reads separately.
+   The controller records the attempt before sending the claim. It checks permission again before launching work.
+
+After a lost reply, use the same configuration and gateway identity.
+Supply the signed thread root and request event ID in lowercase hex.
+
+```sh
+order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
+```
+
+This command only reads. An authorized match returns `admitted` with a run ID.
+An authorized miss after a confirmed claim returns `pending`. Denial or missing evidence returns exit code 2 without a run ID.
+Never retry an uncertain claim or delete its marker. Resolve the original request before approving another.
+An unconfirmed claim can delay later requests until the owner withdraws it or it expires.
+
+To disable dispatch, withdraw execution and read permissions, drain released work and remove the scope.
+Preserve the database. Migration 0015 refuses downgrade after a claim attempt or admission.
+
 ## Define checks
 
 The controller reads stages from the frozen base commit. A candidate cannot change its own verification commands.

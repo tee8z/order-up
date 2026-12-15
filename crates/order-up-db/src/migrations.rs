@@ -1428,7 +1428,7 @@ mod tests {
             .filter(|m| m.migration_type.is_up_migration())
             .map(|m| m.version)
             .collect();
-        assert_eq!(ups, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(ups, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
         for v in ups {
             assert!(reversible(v), "migration {v} must have a .down.sql");
         }
