@@ -292,6 +292,10 @@ pub struct FailedCheckDetail {
 /// Aggregated GitHub check runs and legacy commit statuses for a commit SHA.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitChecksReport {
+    /// Successful GitHub Actions check names and their exact head revisions.
+    /// Legacy statuses and neutral or skipped checks cannot satisfy a named gate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actions_successes: BTreeMap<String, String>,
     pub passed: Vec<String>,
     pub pending: Vec<String>,
     pub failed: Vec<FailedCheckDetail>,
@@ -852,6 +856,16 @@ pub fn parse_commit_checks(
         if status != "completed" {
             report.pending.push(name);
             continue;
+        }
+        if conclusion.as_deref() == Some("success")
+            && run.pointer("/app/id").and_then(Value::as_u64) == Some(ACTIONS_APP_ID)
+            && run["name"] == name
+        {
+            if let Some(sha) = run["head_sha"].as_str() {
+                report
+                    .actions_successes
+                    .insert(name.clone(), sha.to_owned());
+            }
         }
         match conclusion.as_deref() {
             Some("success" | "neutral" | "skipped") => report.passed.push(name),

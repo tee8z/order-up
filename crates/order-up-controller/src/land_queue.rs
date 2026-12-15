@@ -736,7 +736,13 @@ async fn process_target_land_queue(
     //    Resumed stack children (`stack_base`) never join batches or trains: they land
     //    serially so their stack boundary is handled by the single-entry path.
     let plannable = plannable_entries(&entries);
-    let spec_lanes = deps.config.land_speculative_lanes.clamp(1, 8);
+    // A speculative or combined tip cannot supply an Actions check for each published SHA.
+    let named_check = deps.config.remote_ci_required_actions_check.is_some();
+    let spec_lanes = if named_check {
+        1
+    } else {
+        deps.config.land_speculative_lanes.clamp(1, 8)
+    };
     if spec_lanes >= 2 {
         let train_indices = plan_speculative_train(&plannable, spec_lanes);
         if train_indices.len() >= 2 {
@@ -784,7 +790,11 @@ async fn process_target_land_queue(
     }
 
     // 5. Plan next serial entry or optional small batch (batch_size 1..=4).
-    let batch_size = deps.config.land_batch_size.clamp(1, 4);
+    let batch_size = if named_check {
+        1
+    } else {
+        deps.config.land_batch_size.clamp(1, 4)
+    };
     let batch_indices = plan_land_batch(&plannable, batch_size);
     if batch_indices.is_empty() {
         return report;
@@ -1843,6 +1853,35 @@ async fn advance_waiting_checks(
         }
     }
 
+    // A waiting entry may predate the named gate or a newer Actions rerun.
+    if let Some(name) = &deps.config.remote_ci_required_actions_check {
+        let report = deps
+            .github
+            .commit_checks(&entry.repository, expected_head)
+            .await?;
+        if !report.pending.is_empty() && report.failed.is_empty() {
+            clear_exec_error_count(deps, entry.id).await;
+            return Ok(AdvanceOutcome::Waiting);
+        }
+        let mut failed: Vec<_> = report.failed.into_iter().map(|f| f.name).collect();
+        if report.actions_successes.get(name).map(String::as_str) != Some(expected_head)
+            && !failed.contains(name)
+        {
+            failed.push(name.clone());
+        }
+        if !failed.is_empty() {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::ChecksFailed,
+                format!("CHECKS_FAILED: expected passing checks including Actions job {name:?} on {expected_head}."),
+                failed,
+                true,
+            ).await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
+    }
+
     if profile.merge.land == LandStrategy::FastForward {
         return match fast_forward::land(deps, profile, entry, expected_head).await {
             Ok(outcome) => Ok(outcome),
@@ -2298,7 +2337,7 @@ async fn process_single_entry(
     // speculative lane verified the exact same git tree SHA and `.order-up.toml` policy
     // digest for this `(entry_id, queued_head)`, promote directly without re-running verification.
     if let Ok(Some(spec_lane)) = deps.db.latest_passed_speculative_lane(entry.id).await {
-        if !deps.config.sandbox_verification()
+        if deps.config.can_reuse_verification()
             && can_promote_speculative_lane(&spec_lane, entry, &actual_tree, &current_policy.hash)
         {
             let still_active = deps
@@ -2402,7 +2441,7 @@ async fn process_single_entry(
     let has_protected_paths =
         !crate::integrity::protected_paths(&diff_paths_for_receipt).is_empty();
     // A tree-equivalent pass can come from another SHA or an earlier forge-CI configuration.
-    if !has_protected_paths && !deps.config.sandbox_verification() {
+    if !has_protected_paths && deps.config.can_reuse_verification() {
         if let Ok(Some(receipt)) = deps
             .db
             .latest_verification_receipt(
@@ -6517,7 +6556,7 @@ pub(crate) async fn run_standalone_pr_verify(
         .latest_verification_receipt(target_id, &base_sha, &tree_sha, &policy.hash, &profile_hash)
         .await
     {
-        if !deps.config.sandbox_verification()
+        if deps.config.can_reuse_verification()
             && crate::integrity::protected_paths(&existing.changed_paths).is_empty()
             && can_promote_verification_receipt(
                 &existing,

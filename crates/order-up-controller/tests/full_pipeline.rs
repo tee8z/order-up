@@ -1806,6 +1806,7 @@ apps = ["demo"]
         land_conflict_recoveries: order_up_core::land_queue::DEFAULT_CONFLICT_RECOVERIES,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
         remote_verifier_template: None,
         buzz_agents_file: None,
@@ -5575,6 +5576,7 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
         remote_verifier_template: None,
         buzz_agents_file: None,
@@ -5865,6 +5867,7 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
         remote_verifier_template: None,
         buzz_agents_file: None,
@@ -6311,6 +6314,7 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
         remote_verifier_template: None,
         buzz_agents_file: None,
@@ -6593,6 +6597,7 @@ deployment = "Manual."
         land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
+        remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
         remote_verifier_template: None,
         buzz_agents_file: None,
@@ -7759,6 +7764,48 @@ async fn land_queue_exec_error_retry_accounting_fails_closed_when_settings_write
         card.notes
     );
 
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_named_actions_check_blocks_merge_when_live_job_is_missing() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.github_write_enabled = true;
+            cfg.remote_ci_required_actions_check = Some("CI Result".into());
+        },
+    )
+    .await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/named-check",
+        Some(&base),
+        "src/named.rs",
+        "pub fn named() {}\n",
+        "feat: require actions",
+    );
+    register_open_pr(&h.github, 945, "feat/named-check", &head);
+    queue_pr(&h, 945).await;
+    // Mock verification passed and the PR has no failing required checks,
+    // but the live commit report has no Actions success.
+    let result = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(result.land_merged, 0);
+    let entry = land_entry(&h, 945).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued, "{entry:?}");
+    assert!(entry.reason.contains("CI Result"), "{}", entry.reason);
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
     close_writer(h.writer).await;
 }
 

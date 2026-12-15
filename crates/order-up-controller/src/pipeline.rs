@@ -2783,6 +2783,7 @@ impl PipelineContext {
             "has_base_verification_gate": has_base_verification_gate,
             "runtime": if self.config.runtime == order_up_core::config::RuntimeMode::Remote { "remote" } else { "local" },
             "remote_verifier": self.config.remote_verifier,
+            "required_actions_check": self.config.remote_ci_required_actions_check,
             "quick_stages": quick_keys,
             "quick_skipped": quick_skipped,
             "stages": expected_stages,
@@ -2918,7 +2919,7 @@ impl PipelineContext {
                 .list_verifier_stage_receipts(&run.id, head, tree, &policy.hash, "quick")
                 .await
                 .unwrap_or_default();
-            let quick_replayed = !self.config.sandbox_verification()
+            let quick_replayed = self.config.can_reuse_verification()
                 && !quick_digests.is_empty()
                 && quick_digests.iter().all(|(k, digest)| {
                     existing_quick.iter().any(|r| {
@@ -3220,7 +3221,8 @@ impl PipelineContext {
                 .list_verifier_stage_receipts(&run.id, head, tree, &policy.hash, "verification")
                 .await
                 .unwrap_or_default();
-            let verif_replayed = !self.config.sandbox_verification()
+            // A local stage receipt cannot prove the named GitHub job still passes.
+            let verif_replayed = self.config.can_reuse_verification()
                 && !verif_digests.is_empty()
                 && verif_digests.iter().all(|(k, digest)| {
                     existing_verif.iter().any(|r| {
@@ -3556,7 +3558,7 @@ impl PipelineContext {
                     )
                     .await
                     .unwrap_or_default();
-                let rp_replayed = !self.config.sandbox_verification()
+                let rp_replayed = self.config.can_reuse_verification()
                     && existing_rp.iter().any(|r| {
                         r.stage_name == "regression-proof"
                             && r.outcome == "pass"
