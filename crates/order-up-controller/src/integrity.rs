@@ -493,6 +493,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "scripts/",
     "nixos/",
     "justfile",
+    "Justfile",
     "Makefile",
     ".cargo/",
     ".github/",
@@ -552,6 +553,7 @@ const SKILL_CONSOLIDATE_FORBIDDEN_PREFIXES: &[&str] = &[
     "v2/flake.nix/",
     "v2/flake.lock/",
     "justfile/",
+    "Justfile/",
     "Makefile/",
     ".gitmodules/",
 ];
@@ -846,6 +848,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_justfile_spellings_require_review() {
+        let paths = ["justfile", "Justfile", "src/main.rs"].map(String::from);
+        assert_eq!(protected_paths(&paths), &paths[..2]);
+    }
+
+    #[test]
     fn ordinary_tasks_strictly_protect_agents_and_skills() {
         let paths: Vec<String> = [
             "AGENTS.md",
@@ -910,6 +918,7 @@ mod tests {
             ".git/AGENTS.md",
             ".order-up.toml/AGENTS.md",
             "flake.nix/AGENTS.md",
+            "Justfile/AGENTS.md",
             // Rejected: malformed / traversal / non-skill paths:
             "",
             "/AGENTS.md",
@@ -932,6 +941,7 @@ mod tests {
             ".cargo/config.toml",
             "Makefile",
             "justfile",
+            "Justfile",
             ".gitmodules",
         ]
         .into_iter()
@@ -946,6 +956,7 @@ mod tests {
         assert!(!flagged.contains(&".agents/skills/db-migrations/references/rules.md".to_owned()));
 
         for must_reject in [
+            "Justfile",
             "src/lib.rs",
             "Cargo.toml",
             "README.md",
@@ -960,6 +971,7 @@ mod tests {
             ".git/AGENTS.md",
             ".order-up.toml/AGENTS.md",
             "flake.nix/AGENTS.md",
+            "Justfile/AGENTS.md",
             "",
             "/AGENTS.md",
             "./AGENTS.md",
