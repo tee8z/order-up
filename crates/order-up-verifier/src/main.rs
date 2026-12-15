@@ -39,6 +39,7 @@ const USAGE: &str = "usage:
   order-up-verifier dead-deps [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--base REF] [--rev REV] [--mode fail|warn|off] [--full-sweep] [--json]
   order-up-verifier repeat-test [--data-dir DIR] <TEST>
   order-up-verifier regression-proof [--data-dir DIR] --expect <fail|pass> <TEST>
+  order-up-verifier acceptance-test <TEST>
   order-up-verifier coder-launch --config FILE [--collect FILE] <PROVIDER> [WORKSPACE] [ARGS...]
   order-up-verifier opencode-probe <PROVIDER> <CLIENT_BIN> <MODEL> <PROMPT>
   order-up-verifier backup <SOURCE> <DESTINATION>
@@ -184,6 +185,23 @@ async fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match tasks::regression_proof_test(&test_name, expect, &data_dir) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "acceptance-test" => {
+            let Some(test_name) = args.next() else {
+                eprintln!("acceptance-test requires a test name");
+                return ExitCode::from(2);
+            };
+            if let Some(other) = args.next() {
+                eprintln!("unexpected argument {other}");
+                return ExitCode::from(2);
+            }
+            match tasks::acceptance_test(&test_name) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e:#}");

@@ -134,6 +134,7 @@ hours = 2
 
 See [this repository's manifest](../.order-up.toml) for path filters, resource budgets and quick checks.
 [Project types](../kitchen/types) supply reusable stages.
+Local stages receive `KITCHEN_BASE` and `KITCHEN_DIFF` (a read-only unified diff relative to `cwd`) so opt-in stages can run [diff-scoped mutation checks](verification.md#check-diff-scoped-mutation-coverage) or other diff-aware checks.
 Inspect the resolved plan before submitting work.
 
 ```sh

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use order_up_adapters::verifier::{is_valid_acceptance_test_name, MAX_ACCEPTANCE_TESTS};
 use order_up_db::PrEvidenceRecords;
 use serde_json::Value;
 
@@ -359,6 +360,34 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         }
     }
 
+    // Named exact-libtest acceptance witnesses from verifier_result.
+    if let Some(tests_obj) = verifier_result
+        .as_ref()
+        .and_then(|v| v.get("acceptance_tests"))
+        .and_then(Value::as_object)
+    {
+        let mut sorted: BTreeMap<&str, &'static str> = BTreeMap::new();
+        for (k, v) in tests_obj {
+            if !is_valid_acceptance_test_name(k) {
+                continue;
+            }
+            let status = match v.as_str() {
+                Some("pass") => "PASS",
+                Some("fail") => "FAIL",
+                _ => continue,
+            };
+            sorted.insert(k.as_str(), status);
+        }
+        for (test_name, status) in sorted {
+            checks.insert(format!("test/{test_name}"), status);
+            rows.push((
+                format!("`test` · `{}`", sanitize_cell(test_name)),
+                status,
+                "exact libtest witness".to_owned(),
+            ));
+        }
+    }
+
     // Independent review verdict + minor findings.
     let mut minor_findings: Vec<String> = Vec::new();
     if let Some(rev_round) = input
@@ -601,21 +630,33 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
     out
 }
 
-/// Only export short public identifiers. Task prose may contain private tracker data.
-/// Resolve raw keys before any Markdown escaping or display truncation.
-fn render_acceptance(
-    out: &mut String,
-    instructions: &str,
-    checks: &BTreeMap<String, &'static str>,
-    unavailable: bool,
-) {
-    let valid = |s: &str| {
-        (1..=80).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
-    };
-    let mut count = 0;
-    out.push_str("\n## Acceptance evidence\n\n");
+const MAX_ACCEPTANCE_CRITERIA: usize = 64;
+
+fn valid_public_id(s: &str) -> bool {
+    (1..=80).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+}
+
+fn valid_check_key(s: &str) -> bool {
+    if let Some(test_name) = s.strip_prefix("test/") {
+        is_valid_acceptance_test_name(test_name)
+    } else {
+        valid_public_id(s)
+    }
+}
+
+enum ParsedCriterion<'a> {
+    InvalidId,
+    Mapped {
+        id: &'a str,
+        check_key: Option<&'a str>,
+    },
+}
+
+fn parse_acceptance_criteria(instructions: &str) -> (Vec<ParsedCriterion<'_>>, bool) {
+    let mut items = Vec::new();
+    let mut truncated = false;
     for line in instructions.lines() {
         let line = line.trim();
         let line = line.strip_prefix("- ").unwrap_or(line);
@@ -626,33 +667,84 @@ fn render_acceptance(
         let Some(rest) = line.strip_prefix("[AC-") else {
             continue;
         };
-        if count == 0 {
-            out.push_str("| Criterion | Check | Recorded result |\n| --- | --- | --- |\n");
-        }
-        if count == 64 {
-            out.push_str("\nAdditional criteria omitted. Inspect the original task.\n");
+        if items.len() == MAX_ACCEPTANCE_CRITERIA {
+            truncated = true;
             break;
         }
-        count += 1;
-        let Some((id, text)) = rest.split_once(']').filter(|(id, _)| valid(id)) else {
-            out.push_str("| Invalid ID | — | UNMAPPED |\n");
+        let Some((id, text)) = rest.split_once(']').filter(|(id, _)| valid_public_id(id)) else {
+            items.push(ParsedCriterion::InvalidId);
             continue;
         };
-        let key = text
+        let check_key = text
             .rsplit_once("[check:")
             .and_then(|(_, s)| s.strip_suffix(']'))
-            .filter(|s| valid(s));
-        let (label, result) = match key {
-            Some(key) if !unavailable && checks.contains_key(key) => {
-                (format!("`{key}`"), checks[key])
-            }
-            Some(_) => ("—".to_owned(), "NO_EVIDENCE"),
-            None => ("—".to_owned(), "UNMAPPED"),
-        };
-        out.push_str(&format!("| `AC-{id}` | {label} | {result} |\n"));
+            .filter(|s| valid_check_key(s));
+        items.push(ParsedCriterion::Mapped { id, check_key });
     }
-    if count == 0 {
+    (items, truncated)
+}
+
+/// Extracts up to `MAX_ACCEPTANCE_TESTS` unique exact Rust libtest names referenced
+/// via `[AC-<id>] ... [check:test/<name>]` within the first 64 acceptance criteria.
+pub fn extract_acceptance_tests(instructions: &str) -> Vec<String> {
+    let (items, _) = parse_acceptance_criteria(instructions);
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let ParsedCriterion::Mapped {
+            check_key: Some(key),
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let Some(test_name) = key.strip_prefix("test/") else {
+            continue;
+        };
+        if seen.insert(test_name) {
+            out.push(test_name.to_owned());
+            if out.len() == MAX_ACCEPTANCE_TESTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Only export short public identifiers. Task prose may contain private tracker data.
+/// Resolve raw keys before any Markdown escaping or display truncation.
+fn render_acceptance(
+    out: &mut String,
+    instructions: &str,
+    checks: &BTreeMap<String, &'static str>,
+    unavailable: bool,
+) {
+    let (items, truncated) = parse_acceptance_criteria(instructions);
+    out.push_str("\n## Acceptance evidence\n\n");
+    if items.is_empty() {
         out.push_str("No explicit criterion links. Check task coverage manually.\n");
+        return;
+    }
+    out.push_str("| Criterion | Check | Recorded result |\n| --- | --- | --- |\n");
+    for item in items {
+        match item {
+            ParsedCriterion::InvalidId => {
+                out.push_str("| Invalid ID | — | UNMAPPED |\n");
+            }
+            ParsedCriterion::Mapped { id, check_key } => {
+                let (label, result) = match check_key {
+                    Some(key) if !unavailable && checks.contains_key(key) => {
+                        (format!("`{key}`"), checks[key])
+                    }
+                    Some(_) => ("—".to_owned(), "NO_EVIDENCE"),
+                    None => ("—".to_owned(), "UNMAPPED"),
+                };
+                out.push_str(&format!("| `AC-{id}` | {label} | {result} |\n"));
+            }
+        }
+    }
+    if truncated {
+        out.push_str("\nAdditional criteria omitted. Inspect the original task.\n");
     }
 }
 
@@ -936,6 +1028,89 @@ mod tests {
         assert!(
             body.contains("Verified via remote GitHub CI (`RemoteCiVerifier`)"),
             "body:\n{body}"
+        );
+    }
+
+    #[test]
+    fn extracts_and_renders_named_acceptance_test_witnesses() {
+        let mut lines = vec![
+            "[AC-mul] private prose [check:test/math::mul_works]".to_owned(),
+            "- [ ] [AC-dup] duplicate [check:test/math::mul_works]".to_owned(),
+            "- [x] [AC-save] save [check:test/save_persists]".to_owned(),
+            "[AC-miss] missing [check:test/not_executed]".to_owned(),
+            "[AC-bad] bad key [check:test/not-a-rust-ident]".to_owned(),
+            "[AC-stage] stage [check:verification/test]".to_owned(),
+            "[AC-bad|id] bad id [check:test/ignored_bad_id]".to_owned(),
+        ];
+        let instructions = lines.join("\n");
+        assert_eq!(
+            extract_acceptance_tests(&instructions),
+            vec![
+                "math::mul_works".to_owned(),
+                "save_persists".to_owned(),
+                "not_executed".to_owned(),
+            ]
+        );
+
+        let records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "full".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-15T10:00:00+00:00".to_owned(),
+                finished: Some("2026-12-15T10:01:00+00:00".to_owned()),
+                reviewer_provider: None,
+                detail: None,
+            }],
+            verifier_inputs: Some(json!({ "stages": ["test"] }).to_string()),
+            verifier_result: Some(
+                json!({
+                    "acceptance_tests": {
+                        "math::mul_works": "pass",
+                        "save_persists": "fail",
+                        "bad-key": "pass"
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        let body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Add named acceptance tests",
+                identifier: "OU-1",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: None,
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            &instructions,
+        );
+        assert!(body.contains("| `test` · `math::mul_works` | PASS | exact libtest witness |"));
+        assert!(body.contains("| `test` · `save_persists` | FAIL | exact libtest witness |"));
+        assert!(!body.contains("bad-key"));
+        assert!(body.contains("| `AC-mul` | `test/math::mul_works` | PASS |"));
+        assert!(body.contains("| `AC-save` | `test/save_persists` | FAIL |"));
+        assert!(body.contains("| `AC-miss` | — | NO_EVIDENCE |"));
+        assert!(body.contains("| `AC-bad` | — | UNMAPPED |"));
+        assert!(!body.contains("private prose"));
+
+        // Enforces MAX_ACCEPTANCE_TESTS cap.
+        lines.clear();
+        for i in 0..(MAX_ACCEPTANCE_TESTS + 5) {
+            lines.push(format!("[AC-t{i}] criterion {i} [check:test/witness_{i}]"));
+        }
+        let capped = extract_acceptance_tests(&lines.join("\n"));
+        assert_eq!(capped.len(), MAX_ACCEPTANCE_TESTS);
+        assert_eq!(capped[0], "witness_0");
+        assert_eq!(
+            capped[MAX_ACCEPTANCE_TESTS - 1],
+            format!("witness_{}", MAX_ACCEPTANCE_TESTS - 1)
         );
     }
 }

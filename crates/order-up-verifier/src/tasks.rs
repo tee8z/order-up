@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
+use order_up_adapters::verifier::{is_valid_acceptance_test_name, MAX_ACCEPTANCE_TESTS};
 use order_up_controller::integrity::parse_git_diff_raw_z;
 use order_up_controller::stages::{plan_from_repo, plan_from_repo_with_fallback};
 use regex::Regex;
@@ -574,22 +575,27 @@ fn reject_custom_test_harnesses() -> Result<()> {
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("cargo metadata missing packages array"))?;
     for pkg in packages {
-        let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
-            continue;
-        };
+        let manifest_path = pkg
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("cargo metadata package missing manifest_path"))?;
         let raw = std::fs::read_to_string(manifest_path)
             .with_context(|| format!("read workspace manifest {manifest_path}"))?;
         let parsed: toml::Value = toml::from_str(&raw)?;
-        for section in ["test", "bin", "example"] {
+        for section in ["test", "bin", "example", "bench"] {
             if let Some(arr) = parsed.get(section).and_then(toml::Value::as_array) {
                 for item in arr {
-                    if item.get("harness").and_then(toml::Value::as_bool) == Some(false) {
+                    let custom_harness =
+                        item.get("harness").and_then(toml::Value::as_bool) == Some(false);
+                    let bench_runs_under_tests = section != "bench"
+                        || item.get("test").and_then(toml::Value::as_bool) == Some(true);
+                    if custom_harness && bench_runs_under_tests {
                         let target_name = item
                             .get("name")
                             .and_then(toml::Value::as_str)
                             .unwrap_or("<unnamed>");
                         bail!(
-                            "Refusing regression-proof on workspace with custom test harness (`harness = false` on {section} `{target_name}`)."
+                            "Refusing exact libtest check on workspace with custom test harness (`harness = false` on {section} `{target_name}`)."
                         );
                     }
                 }
@@ -602,7 +608,7 @@ fn reject_custom_test_harnesses() -> Result<()> {
             .and_then(toml::Value::as_bool)
             == Some(false)
         {
-            bail!("Refusing regression-proof on workspace with custom lib test harness (`harness = false`).");
+            bail!("Refusing exact libtest check on workspace with custom lib test harness (`harness = false`).");
         }
     }
     Ok(())
@@ -617,7 +623,6 @@ pub fn regression_proof_test(
     data_dir: &Path,
 ) -> Result<()> {
     ensure!(test_re().is_match(test_name), "Invalid exact test name");
-    reject_custom_test_harnesses()?;
     let definition = load_implementation(data_dir, REGRESSION_FIX)?;
     let base_argv: Vec<String> = definition
         .argv
@@ -630,10 +635,61 @@ pub fn regression_proof_test(
             }
         })
         .collect();
+    let label = match expect {
+        RegressionExpect::Fail => "Regression proof baseline (expect FAIL)",
+        RegressionExpect::Pass => "Regression proof candidate (expect PASS)",
+    };
+    run_exact_libtest(
+        test_name,
+        expect,
+        &base_argv,
+        label,
+        "Baseline/candidate",
+        "Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) that compiles against the baseline commit.",
+    )
+}
+
+/// Executes one named acceptance witness test (`[check:test/<name>]`) using the
+/// standard Cargo/libtest harness and proves that exactly one non-ignored test
+/// matched and passed.
+pub fn acceptance_test(test_name: &str) -> Result<()> {
+    ensure!(
+        is_valid_acceptance_test_name(test_name),
+        "Invalid exact acceptance test name"
+    );
+    let base_argv = vec![
+        "cargo".to_owned(),
+        "test".to_owned(),
+        "--workspace".to_owned(),
+        "--locked".to_owned(),
+        "--tests".to_owned(),
+        test_name.to_owned(),
+        "--".to_owned(),
+        "--exact".to_owned(),
+    ];
+    run_exact_libtest(
+        test_name,
+        RegressionExpect::Pass,
+        &base_argv,
+        "Acceptance test witness",
+        "Candidate",
+        "Ensure the exact Rust test exists in the workspace, is not #[ignore], and is unambiguous across workspace test targets.",
+    )
+}
+
+fn run_exact_libtest(
+    test_name: &str,
+    expect: RegressionExpect,
+    base_argv: &[String],
+    label: &str,
+    subject: &str,
+    missing_hint: &str,
+) -> Result<()> {
+    reject_custom_test_harnesses()?;
 
     // 1. Verify the exact test is registered by the standard libtest harness
     //    via `--list --format terse` before executing it.
-    let mut list_argv = base_argv.clone();
+    let mut list_argv = base_argv.to_vec();
     list_argv.extend([
         "--list".to_owned(),
         "--format".to_owned(),
@@ -649,32 +705,28 @@ pub fn regression_proof_test(
         .count();
     ensure!(
         list_out.status.success() && listed_matches == 1,
-        "Baseline/candidate did not compile and register exact libtest `{test_name}` \
-         (listed={listed_matches}, exit={}). \
-         Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) \
-         that compiles against the baseline commit.",
+        "{subject} did not compile and register exact libtest `{test_name}` \
+         (listed={listed_matches}, exit={}). {missing_hint}",
         list_out.status
     );
 
     // 2. Execute the exact test once (captured stdout, no `--nocapture`) and
     //    parse only libtest's top-level status/summary lines (ignoring failure
     //    stdout blocks so test print statements cannot spoof verdicts).
-    let mut argv = base_argv;
+    let mut argv = base_argv.to_vec();
     argv.extend([
         "--test-threads=1".to_owned(),
         "--format".to_owned(),
         "pretty".to_owned(),
     ]);
     let pass_line = format!("test {test_name} ... ok");
+    let pass_panic_line = format!("test {test_name} - should panic ... ok");
     let fail_line = format!("test {test_name} ... FAILED");
+    let fail_panic_line = format!("test {test_name} - should panic ... FAILED");
     let pass_summary_prefix = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;";
     let fail_summary_prefix = "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;";
 
-    let label = match expect {
-        RegressionExpect::Fail => "baseline (expect FAIL)",
-        RegressionExpect::Pass => "candidate (expect PASS)",
-    };
-    println!("Regression proof {label}: {test_name}");
+    println!("{label}: {test_name}");
     let _ = std::io::stdout().flush();
 
     let mut child = Command::new(&argv[0])
@@ -692,6 +744,7 @@ pub fn regression_proof_test(
     let mut pass_summary_count = 0usize;
     let mut fail_summary_count = 0usize;
     let mut in_failures_block = false;
+    let mut in_stdout_block = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
@@ -704,9 +757,15 @@ pub fn regression_proof_test(
             .trim_end_matches(['\r', '\n']);
         if stripped == "failures:" {
             in_failures_block = true;
+            in_stdout_block = false;
             continue;
         }
-        if stripped.starts_with("test result: ") {
+        if in_failures_block && stripped.starts_with("---- ") && stripped.ends_with(" stdout ----")
+        {
+            in_stdout_block = true;
+            continue;
+        }
+        if !in_stdout_block && stripped.starts_with("test result: ") {
             in_failures_block = false;
             if stripped.starts_with(pass_summary_prefix) {
                 pass_summary_count += 1;
@@ -716,9 +775,9 @@ pub fn regression_proof_test(
             continue;
         }
         if !in_failures_block {
-            if stripped == pass_line {
+            if stripped == pass_line || stripped == pass_panic_line {
                 ok_count += 1;
-            } else if stripped == fail_line {
+            } else if stripped == fail_line || stripped == fail_panic_line {
                 failed_count += 1;
             }
         }
@@ -735,9 +794,7 @@ pub fn regression_proof_test(
             ensure!(
                 !status.success() && failed_count == 1 && fail_summary_count == 1,
                 "Baseline did not compile and fail exact test `{test_name}` \
-                 (failed={failed_count}, fail_summaries={fail_summary_count}, passed={ok_count}, exit={status}). \
-                 Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) \
-                 that compiles against the baseline commit."
+                 (failed={failed_count}, fail_summaries={fail_summary_count}, passed={ok_count}, exit={status}). {missing_hint}"
             );
         }
         RegressionExpect::Pass => {
@@ -747,12 +804,266 @@ pub fn regression_proof_test(
                     && pass_summary_count == 1
                     && failed_count == 0
                     && fail_summary_count == 0,
-                "Candidate did not execute and pass exact regression test `{test_name}` \
+                "Candidate did not execute and pass exact test `{test_name}` \
                  (passed={ok_count}, pass_summaries={pass_summary_count}, failed={failed_count}, exit={status})."
             );
         }
     }
     Ok(())
+}
+
+/// Runs named exact-libtest acceptance witnesses (`[check:test/<name>]`) in a
+/// fresh detached worktree at `head` (so untracked files or dirty state from
+/// earlier verification stages cannot spoof tests) with any Nix devShell
+/// resolved strictly from a clean detached `base` worktree.
+pub fn run_acceptance_tests_in_repo(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    tests: &[String],
+    env: &BTreeMap<String, String>,
+    scratch: &Path,
+    jobs: i64,
+) -> std::result::Result<BTreeMap<String, String>, (BTreeMap<String, String>, StageRunError)> {
+    let mut outcomes: BTreeMap<String, String> = BTreeMap::new();
+    if tests.is_empty() {
+        return Ok(outcomes);
+    }
+    if tests.len() > MAX_ACCEPTANCE_TESTS || !tests.iter().all(|t| is_valid_acceptance_test_name(t))
+    {
+        return Err((
+            outcomes,
+            StageRunError::Internal(anyhow!("Invalid acceptance_tests list")),
+        ));
+    }
+
+    let git_out_in = |dir: &Path, args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(dir)
+            .args(args)
+            .env_clear()
+            .envs(env)
+            .output()?;
+        ensure!(out.status.success(), "git {:?} failed", args);
+        Ok(out.stdout)
+    };
+
+    let tmp = TempBuilder::new()
+        .prefix("acceptance-tests-")
+        .tempdir_in(scratch)
+        .map_err(|e| (outcomes.clone(), StageRunError::Internal(anyhow!(e))))?;
+    let original = tmp.path().join("base");
+    let candidate = tmp.path().join("candidate");
+
+    let cleanup = || {
+        let _ = git_out_in(
+            repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &candidate.to_string_lossy(),
+            ],
+        );
+        let _ = git_out_in(
+            repo,
+            &["worktree", "remove", "--force", &original.to_string_lossy()],
+        );
+        let _ = git_out_in(repo, &["worktree", "prune"]);
+    };
+
+    if let Err(e) = git_out_in(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &original.to_string_lossy(),
+            base,
+        ],
+    ) {
+        cleanup();
+        return Err((outcomes, StageRunError::Internal(e)));
+    }
+    if let Err(e) = git_out_in(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &candidate.to_string_lossy(),
+            head,
+        ],
+    ) {
+        cleanup();
+        return Err((outcomes, StageRunError::Internal(e)));
+    }
+
+    let Ok(cand_lock) = lockfile(&candidate, ".") else {
+        cleanup();
+        return Err((
+            outcomes,
+            StageRunError::CommandFailed(
+                "Named acceptance tests (`[check:test/<name>]`) require a Cargo workspace with tracked root `Cargo.toml` and `Cargo.lock`."
+                    .to_owned(),
+            ),
+        ));
+    };
+    if git_out_in(
+        &candidate,
+        &["ls-files", "--error-unmatch", "--", "Cargo.lock"],
+    )
+    .is_err()
+        || git_out_in(
+            &candidate,
+            &["ls-files", "--error-unmatch", "--", "Cargo.toml"],
+        )
+        .is_err()
+    {
+        cleanup();
+        return Err((
+            outcomes,
+            StageRunError::CommandFailed(
+                "Named acceptance tests (`[check:test/<name>]`) require tracked root `Cargo.toml` and `Cargo.lock`."
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    // Resolve any Nix development shell strictly from the clean detached `base`
+    // worktree and fail closed if the candidate changed, removed, or introduced it.
+    let base_shell_res = lockfile(&original, ".").and_then(|bl| locked_shell(&original, &bl));
+    let nix_shell: Option<PathBuf> = match base_shell_res {
+        Ok(base_selected) => {
+            let cand_selected = match locked_shell(&candidate, &cand_lock) {
+                Ok(sel) => sel,
+                Err(_) => {
+                    cleanup();
+                    return Err((
+                        outcomes,
+                        StageRunError::Internal(anyhow!(
+                            "The candidate removed or broke the locked Nix development shell."
+                        )),
+                    ));
+                }
+            };
+            let flake_nix_rel = base_selected.join("flake.nix");
+            let flake_lock_rel = base_selected.join("flake.lock");
+            let diff_shell = match git_out_in(
+                repo,
+                &[
+                    "diff",
+                    "--name-only",
+                    base,
+                    head,
+                    "--",
+                    &flake_nix_rel.to_string_lossy(),
+                    &flake_lock_rel.to_string_lossy(),
+                ],
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    cleanup();
+                    return Err((outcomes, StageRunError::Internal(e)));
+                }
+            };
+            if cand_selected != base_selected || !diff_shell.is_empty() {
+                cleanup();
+                return Err((
+                    outcomes,
+                    StageRunError::Internal(anyhow!(
+                        "The candidate changed the selected Nix development shell."
+                    )),
+                ));
+            }
+            Some(original.join(&base_selected))
+        }
+        Err(_) => {
+            if locked_shell(&candidate, &cand_lock).is_ok() {
+                cleanup();
+                return Err((
+                    outcomes,
+                    StageRunError::Internal(anyhow!(
+                        "The candidate introduced a Nix development shell."
+                    )),
+                ));
+            }
+            None
+        }
+    };
+
+    let mut cand_env = env.clone();
+    cand_env.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        tmp.path().join("target").to_string_lossy().into_owned(),
+    );
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            cleanup();
+            return Err((outcomes, StageRunError::Internal(anyhow!(e))));
+        }
+    };
+    for test_name in tests {
+        let argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "acceptance-test".to_owned(),
+            test_name.clone(),
+        ];
+        let mut node = match match nix_shell.as_deref() {
+            Some(shell) => dev_command(&candidate, &cand_lock, shell, &argv),
+            None => direct_command(&candidate, &cand_lock, &argv),
+        } {
+            Ok(n) => n,
+            Err(e) => {
+                cleanup();
+                return Err((outcomes, StageRunError::Internal(e)));
+            }
+        };
+        if let Some(obj) = node.as_object_mut() {
+            obj.insert(
+                "name".into(),
+                Value::String(format!("Acceptance test `{test_name}`")),
+            );
+        }
+        match run_shards(&node, &candidate, &cand_env, 1, jobs, None) {
+            Ok(()) => {
+                outcomes.insert(test_name.clone(), "pass".to_owned());
+            }
+            Err(StageRunError::CommandFailed(msg)) => {
+                outcomes.insert(test_name.clone(), "fail".to_owned());
+                cleanup();
+                return Err((outcomes, StageRunError::CommandFailed(msg)));
+            }
+            Err(StageRunError::Internal(err)) => {
+                cleanup();
+                return Err((outcomes, StageRunError::Internal(err)));
+            }
+        }
+    }
+
+    let clean_check = (|| -> Result<()> {
+        let rev_after = String::from_utf8_lossy(&git_out_in(&candidate, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        let diff_after = git_out_in(
+            &candidate,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )?;
+        ensure!(
+            rev_after == head && diff_after.is_empty(),
+            "Acceptance test changed the signed source."
+        );
+        Ok(())
+    })();
+    cleanup();
+    if let Err(err) = clean_check {
+        return Err((outcomes, StageRunError::Internal(err)));
+    }
+
+    Ok(outcomes)
 }
 
 /// Returns true iff `path` is a safe dedicated test/fixture path relative to

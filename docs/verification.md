@@ -53,12 +53,17 @@ Put the check key at the end of the same line.
 
 ```text
 [AC-mul] Multiply two integers correctly [check:verification/unit]
+[AC-exact] Multiply two integers with an exact unit test [check:test/math::mul_works]
 [AC-save] Display the saved value after reload [check:browser/save]
 [AC-docs] Document the change
 ```
 
-Use `quick/<stage>`, `verification/<stage>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
-Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and check key.
+Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
+Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and stage/criterion key.
+For `test/<exact_test_name>`, use an exact Rust libtest path (`foo` or `mod::foo`, up to 128 ASCII identifier characters).
+On local verifiers for Rust workspaces with tracked root `Cargo.toml` and `Cargo.lock`, Order Up runs up to 16 unique named tests after verification stages pass, confirming via Cargo/libtest that each name resolves to exactly one non-ignored test and passes.
+Missing, ignored, ambiguous, or failing named tests fail the `acceptance-tests` verification stage.
+On remote CI, `test/<exact_test_name>` does not run locally and reports `NO_EVIDENCE`.
 The PR shows up to 64 IDs with the recorded check result for the verified commit.
 Local stages inherit their round result. Skipped stages show `NOT_RUN`.
 Missing records show `NO_EVIDENCE`. Missing links show `UNMAPPED`.
@@ -104,3 +109,26 @@ Each `/builder/api/events` event replaces the first page. The server budgets
 256 KiB including UTF-8 framing. Reconnect with `Last-Event-ID` to skip an
 unchanged page. On HTTP 410 fetch a snapshot and reconnect without a cursor.
 If the stream fails, the plugin polls snapshots until it can reconnect.
+
+## Check diff-scoped mutation coverage
+
+Each local verification stage receives `KITCHEN_BASE` (the frozen base commit) and `KITCHEN_DIFF` (a read-only unified diff relative to `cwd` between base and candidate).
+For high-risk Rust crates or modules, you can opt into a diff-scoped `cargo-mutants` stage in `.order-up.toml` so mutations only run against changed lines:
+
+```toml
+[stages.mutants-diff]
+name = "Diff-scoped mutation check"
+trigger = ["verification"]
+paths = ["crates/core/src/**"]
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 8
+argv = [
+  "sh", "-c",
+  "set -eu; test -s \"${KITCHEN_DIFF:-}\" || exit 0; out=\"$(mktemp -d)\"; trap 'rm -rf \"$out\"' EXIT; env -u CARGO_TARGET_DIR cargo mutants -p my-core --in-diff \"$KITCHEN_DIFF\" --jobs \"${CARGO_BUILD_JOBS:-2}\" --output \"$out\""
+]
+```
+
+Ensure `cargo-mutants` is available in the stage's environment (or wrap the command with `nix develop --no-update-lock-file --command`).
+Keep `paths` and `-p` scoped to critical crates, or use `trigger = ["extended"]` to run diff-scoped mutations outside routine PR verification.
+Updating `.order-up.toml` requires a separately reviewed CI policy PR; see [Land a reviewed CI policy update](operations.md#land-a-reviewed-ci-policy-update).

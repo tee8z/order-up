@@ -1155,6 +1155,22 @@ impl Verifier for MockVerifier {
                 } else {
                     None
                 };
+            let acceptance_tests =
+                if !self.suppress_phase_evidence && request.phase == "verification" {
+                    request
+                        .payload
+                        .get("acceptance_tests")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|name| (name.to_owned(), "pass".to_owned()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    BTreeMap::new()
+                };
             Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
                 head: request.head.clone(),
                 phase: request.phase.clone(),
@@ -1172,6 +1188,7 @@ impl Verifier for MockVerifier {
                 skipped_phases: Vec::new(),
                 regression_proof,
                 bootstrap_verify,
+                acceptance_tests,
             })))
         } else {
             let failed_stage = request
@@ -1197,6 +1214,7 @@ impl Verifier for MockVerifier {
                 skipped_phases: Vec::new(),
                 regression_proof: None,
                 bootstrap_verify: None,
+                acceptance_tests: BTreeMap::new(),
             }))
         }
     }
@@ -15393,6 +15411,90 @@ async fn land_queue_conflict_recovery_refuses_protected_paths_and_respects_budge
     );
 
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn named_acceptance_test_witnesses_flow_through_verifier_and_fail_closed() {
+    // 1. Passing run: controller sends `acceptance_tests` in verification payload and
+    //    renders `test/<name>` PASS in both Verification and Acceptance evidence tables.
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+    )
+    .await;
+    h.tracker
+        .issues
+        .lock()
+        .unwrap()
+        .get_mut(&92)
+        .unwrap()
+        .description = Some(
+        "[AC-mul] Multiply integers [check:test/math::mul_works]\n[AC-stage] Stage [check:verification/unit]"
+            .into(),
+    );
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "ready", 12).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    h.controller
+        .handle_rpc(json!({"action":"publish","run_id":id,"head":run.head}))
+        .await
+        .unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "pr_open", 5).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    let body = h.github.created_pr_bodies.lock().unwrap()[0].clone();
+    assert!(
+        body.contains("| `test` · `math::mul_works` | PASS | exact libtest witness |"),
+        "missing named test verification row:\n{body}"
+    );
+    assert!(
+        body.contains("| `AC-mul` | `test/math::mul_works` | PASS |"),
+        "missing named test acceptance row:\n{body}"
+    );
+    assert!(
+        body.contains("| `AC-stage` | `verification/unit` | PASS |"),
+        "missing stage acceptance row:\n{body}"
+    );
+    close_writer(h.writer).await;
+
+    // 2. Verifier omitting `acceptance_tests` evidence must fail closed before review/PR.
+    let h2 = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::without_phase_evidence(),
+        None,
+    )
+    .await;
+    h2.tracker
+        .issues
+        .lock()
+        .unwrap()
+        .get_mut(&92)
+        .unwrap()
+        .description = Some("[AC-mul] Multiply integers [check:test/math::mul_works]".into());
+    let queued2 = h2
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id2 = queued2["run_id"].as_str().unwrap();
+    let (stage2, summary2) = run_until_stage(&h2, id2, "needs_you", 10).await;
+    assert_eq!(stage2, "needs_you", "{summary2}");
+    assert!(h2.github.created_prs.lock().unwrap().is_empty());
+    assert!(h2.paseo.review_providers.lock().unwrap().is_empty());
+    let run2 = h2.db.read_handle().run_by_id(id2).await.unwrap().unwrap();
+    assert!(
+        run2.summary
+            .contains("did not confirm passing exact libtest evidence"),
+        "unexpected summary: {}",
+        run2.summary
+    );
+    close_writer(h2.writer).await;
 }
 
 #[path = "full_pipeline/buzz_intake.rs"]

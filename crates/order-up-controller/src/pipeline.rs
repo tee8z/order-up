@@ -64,7 +64,8 @@ use crate::integrity::{
 };
 use crate::land_queue::LandConflictContext;
 use crate::pr_evidence::{
-    render_pr_body_with_criteria, stage_env_matrix_counts, unrun_manifest_triggers, PrBodyInput,
+    extract_acceptance_tests, render_pr_body_with_criteria, stage_env_matrix_counts,
+    unrun_manifest_triggers, PrBodyInput,
 };
 use crate::stages::plan_from_repo_with_fallback;
 
@@ -3317,9 +3318,17 @@ impl PipelineContext {
         // When `bootstrap-verification` runs against a repository with no base
         // verification gate yet, skip Phase 2 and let Phase 3 (`bootstrap-verify`)
         // verify bundle, ancestry, base policy hash, allowlist, and drafted files.
+        let acceptance_tests: Vec<String> = if has_base_verification_gate
+            && run.stage_id.is_empty()
+            && self.config.runtime != order_up_core::config::RuntimeMode::Remote
+        {
+            extract_acceptance_tests(&run.instructions)
+        } else {
+            Vec::new()
+        };
         let started_stamp = format_utc_seconds(self.db.now());
         let mut verifier_result = if has_base_verification_gate {
-            let verif_digests: Vec<(String, String)> = if stages_to_run.is_empty() {
+            let mut verif_digests: Vec<(String, String)> = if stages_to_run.is_empty() {
                 vec![(
                     "__integrity__".to_owned(),
                     verifier_stage_inputs_digest(
@@ -3353,6 +3362,21 @@ impl PipelineContext {
                     })
                     .collect()
             };
+            if !acceptance_tests.is_empty() {
+                verif_digests.push((
+                    order_up_adapters::verifier::ACCEPTANCE_TESTS_STAGE_NAME.to_owned(),
+                    verifier_stage_inputs_digest(
+                        base,
+                        head,
+                        tree,
+                        &policy.hash,
+                        "verification",
+                        order_up_adapters::verifier::ACCEPTANCE_TESTS_STAGE_NAME,
+                        None,
+                        &acceptance_tests.join("\n"),
+                    ),
+                ));
+            }
             let existing_verif = self
                 .db
                 .list_verifier_stage_receipts(&run.id, head, tree, &policy.hash, "verification")
@@ -3403,6 +3427,10 @@ impl PipelineContext {
                 stored_ev.map(|raw| (generation, raw))
             } else {
                 let verif_timer = Instant::now();
+                let mut verif_payload = base_payload.clone();
+                if !acceptance_tests.is_empty() {
+                    verif_payload.insert("acceptance_tests".into(), json!(acceptance_tests));
+                }
                 let req = VerifierRequest {
                     head: head.to_owned(),
                     phase: "verification".to_owned(),
@@ -3413,7 +3441,7 @@ impl PipelineContext {
                     attempt: Some(run.attempt as u8),
                     round: None,
                     generation: req_generation,
-                    payload: base_payload.clone(),
+                    payload: verif_payload,
                 };
 
                 let outcome = self
@@ -3618,6 +3646,30 @@ impl PipelineContext {
                         );
                     }
                     VerificationOutcome::Passed(maybe_ev) => {
+                        if !acceptance_tests.is_empty() {
+                            let Some(ref ev) = maybe_ev else {
+                                bail!(
+                                    "Verifier did not return validated acceptance_tests evidence \
+                                     for named test criteria ({}).",
+                                    acceptance_tests.join(", ")
+                                );
+                            };
+                            let missing: Vec<&str> = acceptance_tests
+                                .iter()
+                                .filter(|name| {
+                                    ev.acceptance_tests.get(name.as_str()).map(String::as_str)
+                                        != Some("pass")
+                                })
+                                .map(String::as_str)
+                                .collect();
+                            if !missing.is_empty() {
+                                bail!(
+                                    "Verifier did not confirm passing exact libtest evidence for \
+                                     named acceptance criteria ({}).",
+                                    missing.join(", ")
+                                );
+                            }
+                        }
                         let entries = crate::scope::build_phase_telemetry_requests(
                             &pipeline_telemetry_ctx,
                             verif_scope.as_ref(),

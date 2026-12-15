@@ -2550,6 +2550,7 @@ hours = 1
                     skipped_phases: vec![],
                     regression_proof: None,
                     bootstrap_verify: None,
+                    acceptance_tests: std::collections::BTreeMap::new(),
                 }));
             }
             Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
@@ -2569,6 +2570,7 @@ hours = 1
                 skipped_phases: vec![],
                 regression_proof: None,
                 bootstrap_verify: None,
+                acceptance_tests: std::collections::BTreeMap::new(),
             })))
         }
     }

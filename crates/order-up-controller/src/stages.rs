@@ -861,7 +861,9 @@ fn validate_stage_env_table(stage_key: &str, field: &str, env_val: &Value) -> Re
 /// Validate a single stage table matching `projects.py::valid_stage`.
 pub fn validate_stage(key: &str, stage: &Value) -> Result<()> {
     ensure!(
-        key != "order-up-ui-acceptance" && name_regex().is_match(key),
+        key != "order-up-ui-acceptance"
+            && key != order_up_adapters::verifier::ACCEPTANCE_TESTS_STAGE_NAME
+            && name_regex().is_match(key),
         "Invalid stage key `{key}`"
     );
     let obj = stage
