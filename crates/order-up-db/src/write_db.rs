@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use order_up_core::evals::{EvalRunRecord, RecordEvalRunRequest};
 use order_up_core::format_utc_seconds;
+use order_up_core::git_queue::{GitEnqueue, GitQueueEntry, GitQueueState};
 use order_up_core::lessons::ConsolidationBrief;
 use order_up_core::model::RunRow;
 use order_up_core::OrderUpError;
@@ -921,6 +922,74 @@ impl OrderUpWriteDb {
         self.controller
             .mark_change_identity_reviewed(conn, &req)
             .await
+    }
+
+    pub async fn git_was_queued(
+        &self,
+        run: &RunRow,
+        head: &str,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM git_queue WHERE target=? AND source_head=?
+             AND json_extract(json_extract(request,'$.review_receipt'),'$.run_id')=?
+             AND json_extract(json_extract(request,'$.review_receipt'),'$.attempt')=?)",
+        )
+        .bind(&run.target_id)
+        .bind(head)
+        .bind(&run.id)
+        .bind(run.attempt)
+        .fetch_one(self.readers())
+        .await?)
+    }
+
+    pub async fn active_git_queue(
+        &self,
+    ) -> std::result::Result<Vec<GitQueueEntry>, OrderWriteError> {
+        sqlx::query(
+            "SELECT * FROM git_queue WHERE state IN ('queued','building','verifying','landing') ORDER BY id",
+        )
+        .fetch_all(self.readers())
+        .await?
+        .into_iter()
+        .map(crate::git_queue::decode)
+        .collect()
+    }
+
+    pub async fn git_queue(&self) -> std::result::Result<Vec<GitQueueEntry>, OrderWriteError> {
+        sqlx::query(
+            "SELECT * FROM git_queue WHERE state IN ('queued','building','verifying','landing')
+            OR id IN (SELECT id FROM git_queue ORDER BY id DESC LIMIT 100) ORDER BY id",
+        )
+        .fetch_all(self.readers())
+        .await?
+        .into_iter()
+        .map(crate::git_queue::decode)
+        .collect()
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn enqueue_git(
+        &self,
+        request: GitEnqueue,
+    ) -> std::result::Result<GitQueueEntry, OrderWriteError> {
+        crate::git_queue::enqueue(conn, request, format_utc_seconds(now)).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn dequeue_git(&self, id: i64) -> std::result::Result<bool, OrderWriteError> {
+        // Once landing intent is durable the push may already be in flight.
+        let result = sqlx::query("UPDATE git_queue SET state='cancelled',updated_at=? WHERE id=? AND state IN ('queued','building','verifying')")
+            .bind(format_utc_seconds(now)).bind(id).execute(conn).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn advance_git(
+        &self,
+        from: GitQueueState,
+        entry: GitQueueEntry,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        crate::git_queue::advance(conn, from, entry, format_utc_seconds(now)).await
     }
 
     #[sole_writer::write(conn, now)]
@@ -2063,6 +2132,7 @@ mod tests {
                 manifest: None,
                 signoff: false,
                 merge_method: None,
+                merge: Default::default(),
                 post_review_comment: false,
                 policy_review: None,
             },

@@ -1,0 +1,326 @@
+//! Fast-forward PRs use the same serialized queue, cancellation, head leases
+//! and required-check polling as forge merges. The push must use the actual
+//! verified commit, so a tree-only batch or speculative receipt cannot qualify.
+use super::*;
+use crate::git_queue::{self, Candidate, RefMismatch};
+use anyhow::{bail, ensure, Context};
+
+fn proof_key(id: i64) -> String {
+    format!("land_fast_forward:{id}")
+}
+
+async fn transition(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    state: LandQueueState,
+    head: Option<&str>,
+    reason: &str,
+) -> Result<bool> {
+    Ok(deps
+        .db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state,
+            rebased_head: head.map(String::from),
+            patch_id: None,
+            reason: Some(reason.into()),
+            failing_checks: Some(Vec::new()),
+            batch_id: Some(None),
+            failure_card: None,
+        })
+        .await?)
+}
+
+async fn recheck(deps: &LandQueueDeps, entry: &LandQueueEntry) -> Result<AdvanceOutcome> {
+    transition(
+        deps,
+        entry,
+        LandQueueState::Queued,
+        None,
+        "Target moved. Rebuilding and re-verifying the fast-forward candidate.",
+    )
+    .await?;
+    Ok(AdvanceOutcome::Requeued)
+}
+
+pub(super) async fn stop(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    error: anyhow::Error,
+) -> AdvanceOutcome {
+    dequeue_entry(
+        deps,
+        entry,
+        FailureKind::Other,
+        scrub_secrets(&format!("Fast-forward needs owner attention: {error:#}")),
+        Vec::new(),
+        false,
+    )
+    .await;
+    AdvanceOutcome::Dequeued
+}
+
+async fn authorize(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+) -> Result<()> {
+    ensure!(
+        deps.config.load_registry().targets.get(&entry.target_id) == Some(profile),
+        "Target enrollment changed"
+    );
+    ensure!(
+        profile.repository.eq_ignore_ascii_case(&entry.repository)
+            && entry.base_branch == profile.branch
+            && entry.branch != profile.branch,
+        "Repository or target changed"
+    );
+    crate::controller::verify_land_policy(&deps.db, profile, entry).await?;
+    ensure!(
+        !git_queue::paused(&deps.db, deps.config.builder_slot_helper.as_deref()).await?,
+        "Execution is paused"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    repo: &Path,
+    remote: &str,
+    base: &str,
+    source: &str,
+    cancel: CancellationToken,
+) -> Result<AdvanceOutcome> {
+    authorize(deps, profile, entry).await?;
+    let head = git_queue::squash(deps, profile, repo, remote, base, source).await?;
+    if !transition(
+        deps,
+        entry,
+        LandQueueState::Verifying,
+        None,
+        "Verifying the signed fast-forward candidate.",
+    )
+    .await?
+    {
+        return Ok(AdvanceOutcome::Cancelled);
+    }
+    let candidate = Candidate {
+        deps,
+        profile,
+        repo,
+        remote,
+        base,
+        source,
+        head: &head,
+    };
+    if deps.config.runtime == RuntimeMode::Remote {
+        candidate.verify().await?;
+    } else {
+        match verify_land_commit(
+            deps,
+            profile,
+            entry,
+            &[entry.id],
+            CancelWatchMode::AllTerminal,
+            repo,
+            base,
+            &head,
+            cancel.clone(),
+        )
+        .await?
+        {
+            LandVerifyResult::Cancelled => return Ok(AdvanceOutcome::Cancelled),
+            LandVerifyResult::Failed { stage, tail, .. } => {
+                bail!("Verification failed at {stage}: {tail}")
+            }
+            LandVerifyResult::Passed { .. } => {}
+        }
+    }
+    if cancel.is_cancelled() {
+        return Ok(AdvanceOutcome::Cancelled);
+    }
+    let fresh = deps
+        .github
+        .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+        .await?;
+    ensure!(
+        fresh.state == PullRequestState::Open
+            && !fresh.is_draft
+            && fresh.is_cross_repository == Some(false)
+            && fresh.head_ref_oid == source
+            && fresh.head_ref_name == entry.branch
+            && fresh.base_ref_name == profile.branch,
+        "PR changed during verification"
+    );
+    authorize(deps, profile, entry).await?;
+    if !transition(
+        deps,
+        entry,
+        LandQueueState::Verifying,
+        None,
+        "Publishing the verified candidate to the PR branch.",
+    )
+    .await?
+    {
+        return Ok(AdvanceOutcome::Cancelled);
+    }
+    deps.db
+        .set_setting(
+            proof_key(entry.id),
+            json!({
+                "base":base, "head":head, "profile":profile.digest()
+            }),
+        )
+        .await?;
+    store_pending_push_head(deps, entry.id, &head).await?;
+    candidate
+        .push_head(&entry.base_branch, &entry.branch)
+        .await?;
+    if !transition(
+        deps,
+        entry,
+        LandQueueState::WaitingChecks,
+        Some(&head),
+        "Verified fast-forward candidate published. Waiting for GitHub checks.",
+    )
+    .await?
+    {
+        return Ok(AdvanceOutcome::Cancelled);
+    }
+    clear_pending_push_head(deps, entry.id).await;
+    if let Some(context) = profile.effective_status_context() {
+        if deps.config.runtime == RuntimeMode::Local || deps.config.github_write_enabled {
+            deps.github
+                .set_commit_status(
+                    &profile.repository,
+                    &head,
+                    "success",
+                    context,
+                    "Configured builder checks passed (land queue)",
+                )
+                .await?;
+        }
+    }
+    // Poll on a later tick so GitHub can observe the head update.
+    Ok(AdvanceOutcome::Waiting)
+}
+
+pub(super) async fn land(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    head: &str,
+) -> Result<AdvanceOutcome> {
+    let proof = deps
+        .db
+        .setting_value(&proof_key(entry.id))
+        .await?
+        .context("Missing fast-forward verification")?;
+    ensure!(
+        proof["head"] == head && proof["profile"] == profile.digest(),
+        "Fast-forward verification changed"
+    );
+    let base = proof["base"].as_str().context("Missing verified base")?;
+    let remote = deps
+        .config
+        .repositories
+        .get(&entry.target_id)
+        .cloned()
+        .unwrap_or_else(|| profile.git_remote());
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("candidate");
+    deps.git
+        .prepare_checkout(
+            &deps.config.state,
+            &entry.target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote,
+            &repo,
+        )
+        .await?;
+    let live = deps.git.rev_parse(&repo, "HEAD").await?;
+    if live != base && live != head {
+        return recheck(deps, entry).await;
+    }
+    if live != head {
+        let current = deps.git.fetch_branch(&repo, &remote, &entry.branch).await?;
+        ensure!(current == head, "PR branch moved after verification");
+        let fresh = deps
+            .github
+            .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+            .await?;
+        ensure!(
+            fresh.is_cross_repository == Some(false),
+            "Fast-forward requires a PR branch in the target repository"
+        );
+        // A direct Git push has no forge merge call to enforce required reviews
+        // and checks. Empty contexts can also mean checks have yet to start.
+        // Check readiness after base drift so BEHIND can still trigger a rebuild.
+        let ready = fresh.mergeable == "MERGEABLE"
+            && fresh.merge_state_status == "CLEAN"
+            && matches!(fresh.review_decision.as_deref(), None | Some("APPROVED"));
+        match validate_waiting_pr_info(deps, profile, entry, head, fresh).await? {
+            WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+            WaitingPrStatus::PendingChecks => return Ok(AdvanceOutcome::Waiting),
+            WaitingPrStatus::ReadyToMerge if !ready => return Ok(AdvanceOutcome::Waiting),
+            WaitingPrStatus::ReadyToMerge => {}
+        }
+        authorize(deps, profile, entry).await?;
+        if !transition(
+            deps,
+            entry,
+            LandQueueState::Merging,
+            Some(head),
+            "Fast-forwarding the target to the verified SHA.",
+        )
+        .await?
+        {
+            return Ok(AdvanceOutcome::Cancelled);
+        }
+        let candidate = Candidate {
+            deps,
+            profile,
+            repo: &repo,
+            remote: &remote,
+            base,
+            source: head,
+            head,
+        };
+        let result = candidate
+            .push_base(
+                &format!("refs/heads/{}", profile.branch),
+                &format!("refs/heads/{}", entry.branch),
+            )
+            .await;
+        if let Err(error) = result {
+            if error.is::<RefMismatch>() {
+                return Err(error);
+            }
+            let current = deps
+                .git
+                .fetch_branch(&repo, &remote, &profile.branch)
+                .await?;
+            if current == base {
+                return Err(error);
+            }
+            if current != head {
+                return recheck(deps, entry).await;
+            }
+        }
+    }
+    transition(
+        deps,
+        entry,
+        LandQueueState::Merged,
+        Some(head),
+        "Fast-forwarded to the verified SHA.",
+    )
+    .await?;
+    clear_exec_error_count(deps, entry.id).await;
+    let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+    Ok(AdvanceOutcome::Merged)
+}

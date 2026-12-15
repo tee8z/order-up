@@ -4,6 +4,7 @@ pub mod builder;
 pub mod calls;
 pub mod evals;
 pub mod flow;
+pub mod git_queue;
 pub mod health;
 pub mod order;
 pub mod orders;

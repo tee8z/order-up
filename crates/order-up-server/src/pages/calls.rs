@@ -136,6 +136,7 @@ pub(crate) async fn build_calls_markup_with_notice(
                 .any(|s| s.record.as_ref().is_some_and(|r| r.allowed))
             || call.detail.splits.iter().any(|s| s.abandon)
     });
+    let git_calls = super::git_queue::calls(state).await;
     let all_land_entries: Vec<order_up_core::land_queue::LandQueueEntry> = state
         .db
         .list_land_queue(None, None, None, false, 32)
@@ -195,7 +196,8 @@ pub(crate) async fn build_calls_markup_with_notice(
                 }
             }
 
-            @if actionable.is_empty() {
+            (git_calls)
+            @if actionable.is_empty() && git_calls.0.is_empty() && land_entries.is_empty() {
                 div class="quiet-empty" {
                     "Pass is clear — station decisions, route version offers, and paused orders will appear here."
                 }

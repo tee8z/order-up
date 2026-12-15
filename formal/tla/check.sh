@@ -11,6 +11,8 @@ meta="$(mktemp -d)"; trap 'rm -rf "$meta"' EXIT
 cd "$root/formal/tla"
 
 run_good() {
+  echo "== FastForward.cfg (expect pass)"
+  tlc -metadir "$meta/fast-forward" -config FastForward.cfg FastForward.tla
   echo "== SpeculativeLanes.cfg (expect pass)"
   tlc -metadir "$meta/good" -config SpeculativeLanes.cfg SpeculativeLanes.tla
 }

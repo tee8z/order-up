@@ -154,6 +154,15 @@ impl GitOps {
         }
     }
 
+    /// Explicit Git sources use the deployment's native Git credentials.
+    pub fn for_target(&self, profile: &order_up_core::config::TargetProfile) -> Self {
+        if profile.uses_git_queue() {
+            self.clone().without_gh_credential_helper()
+        } else {
+            self.clone()
+        }
+    }
+
     /// Disable `!gh auth git-credential` (useful for hermetic local-repo tests).
     pub fn without_gh_credential_helper(mut self) -> Self {
         self.use_gh_credential_helper = false;

@@ -797,6 +797,7 @@ mod tests {
             manifest: None,
             signoff: false,
             merge_method: None,
+            merge: Default::default(),
             post_review_comment: false,
             policy_review: None,
         }

@@ -22,6 +22,12 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "manifest",
     "signoff",
     "merge_method",
+    "merge",
+    "land",
+    "remote",
+    "approvers",
+    "max_rebuilds",
+    "worker",
     "post_review_comment",
     "policy_review",
 ];
@@ -184,6 +190,10 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
             let review: order_up_core::config::PolicyReview = raw.clone().try_into()?;
             review.validate()?;
             obj.insert("policy_review".to_owned(), serde_json::to_value(review)?);
+        }
+        let policy = order_up_core::git_queue::MergePolicy::take_from_target(&mut profile.clone())?;
+        if policy != Default::default() {
+            obj.insert("merge".to_owned(), serde_json::to_value(policy)?);
         }
         if let Some(raw_method) = profile.get("merge_method") {
             let val = raw_method
@@ -585,6 +595,11 @@ manifest = "manifests/widget.toml"
 signoff = true
 merge_method = "squash"
 post_review_comment = true
+merge = "approval"
+land = "fast-forward"
+approvers = ["person:test"]
+remote = "ssh://git@host/project"
+worker = "/usr/local/bin/worker"
 policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
 "#;
         std::fs::write(&path, raw).unwrap();

@@ -209,6 +209,99 @@ argv = ["sh", "-c", "test -f candidate.txt && echo OLD_POLICY"]
 }
 
 #[tokio::test]
+async fn remote_sandbox_git_source_fetches_only_the_enrolled_mirror() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let registry = data.join("projects.toml");
+    let remote = "git@git.example.org:team/source.git";
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&registry)
+        .unwrap();
+    writeln!(file, "land = 'fast-forward'\nremote = '{remote}'").unwrap();
+    let repo = dir.path().join("mirror");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        r#"version = 2
+[stages.unit]
+name = "Unit checks"
+trigger = ["verification"]
+argv = ["test", "-f", "candidate.txt"]
+"#,
+    )
+    .unwrap();
+    let base = commit(&repo, "base policy");
+    std::fs::write(repo.join("candidate.txt"), "verified").unwrap();
+    let head = commit(&repo, "candidate");
+    let policy = plan_from_repo(&TokioCommandRunner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+    let request = serde_json::from_value(json!({
+        "run_id":Uuid::new_v4().to_string(),"attempt":1,"target_id":"demo",
+        "profile_hash":digest(&target("demo", &registry).unwrap()),"stage_hash":policy.hash,
+        "base":base,"head":head,"manifest":".order-up.toml","expected_stages":["unit"],
+        "repository":"example/demo","enrolled_git_source":true,
+        "remote":"/controller/private","repository_url":"https://other.example.org/override"
+    }))
+    .unwrap();
+    let task = order_up_adapters::verifier::SandboxTask::new(&request).unwrap();
+    let mut claim = serde_json::to_value(&task).unwrap();
+    assert!(claim.get("repository_url").is_none());
+    assert!(!claim.to_string().contains("/controller/private"));
+    assert!(!claim.to_string().contains("other.example.org"));
+    let result = dir.path().join("termination-log");
+    let run_with_mapping = |claim: &Value, rewrite: &str| {
+        Command::new(bin())
+            .arg("sandbox")
+            .arg(&result)
+            .env("ORDER_UP_DATA_DIR", &data)
+            .env("ORDER_UP_VERIFY", claim.to_string())
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env("GIT_SSH_COMMAND", "false")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.{}.insteadOf", repo.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", rewrite)
+            .output()
+            .unwrap()
+    };
+    let blocked = run_with_mapping(&claim, "unused.example.org");
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("transport 'ssh' not allowed"));
+    let run = |claim: &Value| run_with_mapping(claim, remote);
+    let output = run(&claim);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
+    assert_eq!(receipt["control"]["head"], head);
+    assert_eq!(receipt["control"]["passed"], true);
+
+    claim["repository_url"] = json!("https://github.com/example/demo.git");
+    let forged = run(&claim);
+    assert!(!forged.status.success());
+    assert!(String::from_utf8_lossy(&forged.stderr).contains("sandbox repository mismatch"));
+    claim["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enrolled_git_source");
+    let fallback = run(&claim);
+    assert!(!fallback.status.success());
+    assert!(String::from_utf8_lossy(&fallback.stderr).contains("does not match target enrollment"));
+    let mut stale = serde_json::to_value(task).unwrap();
+    stale["request"]["profile_hash"] = json!("0".repeat(64));
+    let stale = run(&stale);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("sandbox target profile changed"));
+}
+
+#[tokio::test]
 async fn verify_passes_fails_and_blocks_protected_paths() {
     let tmp = TempDir::new().unwrap();
     let inputs = tmp.path().join("inputs");
@@ -354,7 +447,7 @@ argv = ["sh", "-c", "test \"$(cat state.txt)\" = ok && echo VERIFIED_OK"]
                 "GIT_CONFIG_KEY_0",
                 format!("url.{}.insteadOf", repo.display()),
             )
-            .env("GIT_CONFIG_VALUE_0", &task.repository_url)
+            .env("GIT_CONFIG_VALUE_0", task.repository_url.as_ref().unwrap())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

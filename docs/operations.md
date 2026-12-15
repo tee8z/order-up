@@ -242,6 +242,14 @@ See [provider policy](../kitchen/agents.toml), [review criteria](../kitchen/revi
 
 ## Merge through The Pass
 
+Set `land` and `merge` per target in the trusted [projects registry](order-up.md).
+The defaults are `land = "forge"` and `merge = "manual"`.
+Choose `land = "fast-forward"` for a signed Git push. Set `remote` to use plain Git without pull requests.
+Choose `merge = "review"` for automatic admission after independent review, or `merge = "approval"` and list the allowed `approvers`.
+A new head needs a new review and approval. Inspect **Calls** if signing or the remote ref check fails.
+
+The following instructions use the optional GitHub pull request integration.
+
 Queue a ready pull request after reviewing its diff. The Pass rechecks the candidate against the current base.
 Leave the branch untouched while queued. To revise it, cancel the queue entry first.
 

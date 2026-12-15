@@ -38,3 +38,15 @@ Run it (needs Nix; TLC comes from `nixpkgs#tlaplus`, ~20 s):
 - Ticks are sequential: a train fully resolves before promotion starts; GitHub checks and the merge API are folded into the merge step.
 - Not modelled: repo/base-branch grouping, rebase conflicts (train truncation), PR merged on GitHub externally, crash recovery (`invalidate_interrupted_speculative_lanes`).
 - Receipts are one-per-PR in the model; the controller keeps rows and uses the latest `passed` one. An older matching receipt is still safe because the tree and policy comparison is exact.
+
+## Signed fast-forward landing
+
+`FastForward.tla` models one candidate as its parent and reviewed source.
+Either ref may advance between approval, signing, verification and the last pre-push check.
+The model assumes a stable source after that check. Enforce this with server-side serialization if concurrent writers can change the source during a push.
+Git checks the old value only on the ref being updated.
+A changed base requires a new signed candidate and receipt. A new source also needs fresh approval.
+`ExactLanding` checks that an accepted push matches the current pair and its evidence.
+`Drains` assumes finitely many ref updates, successful checks and fair scheduling.
+The model abstracts transport errors and credential checks. Integration tests cover those failures.
+Run `formal/tla/check.sh good` to check both models.

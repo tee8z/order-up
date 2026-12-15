@@ -56,6 +56,10 @@ flowchart TD
     P -->|Ready and queued| Q["The Pass merges after required checks"]
 ```
 
+[The Pass can also land Git branches](docs/order-up.md) without a pull request or forge API.
+Opt in per target. The controller requires a fresh review of the verified source head and any configured approval.
+It fast-forwards only to the signed commit it verified. It never releases.
+
 The Sous Chef reviews independently using a different model family. If a decision needs you, the Head Chef flags it in **Calls**.
 
 **Kitchen Brigade** shows the worker pool. Open **Flow** to see where a ticket is waiting.

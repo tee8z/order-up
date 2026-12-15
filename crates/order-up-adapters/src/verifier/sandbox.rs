@@ -21,7 +21,10 @@ use uuid::Uuid;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SandboxTask {
     pub task_id: String,
-    pub repository_url: String,
+    /// Explicit Git sources resolve from the worker's read-only registry.
+    /// Never send the controller's remote or a local checkout path in a claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
     pub request: VerifierRequest,
 }
 
@@ -70,11 +73,22 @@ impl SandboxTask {
                 ));
             }
         }
+        let repository_url = match request.payload.get("enrolled_git_source") {
+            None => Some(format!("https://github.com/{repository}.git")),
+            Some(Value::Bool(true)) => None,
+            _ => {
+                return Err(AdapterError::refused(
+                    None,
+                    "invalid sandbox source selection",
+                ))
+            }
+        };
         let mut input = request.clone();
         input.payload.retain(|key, _| {
             matches!(
                 key.as_str(),
                 "repository"
+                    | "enrolled_git_source"
                     | "base"
                     | "profile_hash"
                     | "stage_hash"
@@ -89,7 +103,7 @@ impl SandboxTask {
         });
         Ok(Self {
             task_id: format!("verify-{}", Uuid::new_v4().simple()),
-            repository_url: format!("https://github.com/{repository}.git"),
+            repository_url,
             request: input,
         })
     }

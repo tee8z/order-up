@@ -15,6 +15,7 @@ pub mod config;
 pub mod controller;
 pub mod dead_dep_items;
 pub mod delivery_forecasts;
+pub mod git_queue;
 pub mod integrity;
 pub mod land_queue;
 pub mod loop_guard;

@@ -20,7 +20,7 @@ fn order_up_and_order_up_server_migrate_clis_work_offline() {
         String::from_utf8_lossy(&up.stderr)
     );
     let up_json: serde_json::Value = serde_json::from_slice(&up.stdout).expect("valid json");
-    assert_eq!(up_json["applied"].as_array().unwrap().len(), 16);
+    assert_eq!(up_json["applied"].as_array().unwrap().len(), 17);
 
     // `order-up-server migrate status --database PATH` works without server config or HOME.
     let status = Command::new(env!("CARGO_BIN_EXE_order-up-server"))
@@ -37,7 +37,7 @@ fn order_up_and_order_up_server_migrate_clis_work_offline() {
     let status_json: serde_json::Value =
         serde_json::from_slice(&status.stdout).expect("valid json");
     assert_eq!(status_json["needs_baseline_adoption"], false);
-    assert_eq!(status_json["applied"].as_array().unwrap().len(), 16);
+    assert_eq!(status_json["applied"].as_array().unwrap().len(), 17);
 
     // Invalid action exits with code 2.
     let bad = Command::new(env!("CARGO_BIN_EXE_order-up"))

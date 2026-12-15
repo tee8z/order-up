@@ -451,7 +451,7 @@ pub(crate) async fn sandbox_status(
     head: &str,
     state: &str,
 ) {
-    if !config.sandbox_verification() || !config.github_write_enabled {
+    if profile.uses_git_queue() || !config.sandbox_verification() || !config.github_write_enabled {
         return;
     }
     if let Some(context) = profile.effective_status_context() {
@@ -493,11 +493,7 @@ impl PipelineContext {
     }
 
     pub fn remote_url(&self, target_id: &str, profile: &TargetProfile) -> String {
-        self.config
-            .repositories
-            .get(target_id)
-            .cloned()
-            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository))
+        self.config.source_remote(target_id, profile)
     }
 
     pub(crate) fn is_remote_runtime(&self) -> bool {
@@ -1580,6 +1576,7 @@ impl PipelineContext {
         }
         let remote_url = self.remote_url(&run.target_id, profile);
         self.git
+            .for_target(profile)
             .prepare_checkout(
                 &self.config.state,
                 &run.target_id,
@@ -2396,6 +2393,7 @@ impl PipelineContext {
             let remote_url = self.remote_url(&run.target_id, profile);
             let fetched = self
                 .git
+                .for_target(profile)
                 .fetch_branch(&repo, &remote_url, &remote.branch)
                 .await
                 .with_context(|| format!("fetch remote candidate branch `{}`", remote.branch))?;
@@ -2701,6 +2699,10 @@ impl PipelineContext {
         }
         let registry = self.config.load_registry();
         let target_profile = registry.targets.get(&run.target_id);
+        let mut base_payload = target_profile
+            .map(|profile| self.config.verification_source(profile))
+            .transpose()?
+            .unwrap_or_default();
         let fallback = target_profile.and_then(|p| self.config.resolve_target_manifest(p));
         let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
         let policy = plan_from_repo_with_fallback(
@@ -2837,7 +2839,6 @@ impl PipelineContext {
         if let Some(profile) = status_profile {
             sandbox_status(&self.config, self.github.as_ref(), profile, head, "pending").await;
         }
-        let mut base_payload = serde_json::Map::new();
         base_payload.insert("run_id".into(), json!(run.id));
         base_payload.insert("base".into(), json!(base));
         base_payload.insert("profile_hash".into(), json!(run.profile_hash));
@@ -2866,9 +2867,6 @@ impl PipelineContext {
             base_payload.insert("task_kind".into(), json!(task_kind));
         }
         if self.config.runtime == order_up_core::config::RuntimeMode::Remote {
-            if let Some(profile) = target_profile {
-                base_payload.insert("repository".into(), json!(profile.repository));
-            }
             if let Some(ref branch) = run.published_branch {
                 base_payload.insert("branch".into(), json!(branch));
             }
@@ -4313,7 +4311,13 @@ impl PipelineContext {
             .await
             .ok()
             .flatten();
-        if let Some(current_id) = &identity {
+        let target = self.config.load_registry().targets.remove(&run.target_id);
+        let exact_review = target.as_ref().is_some_and(|profile| {
+            profile.uses_git_queue()
+                || profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
+        });
+        // A carried verdict does not attest to the exact head being landed.
+        if let Some(current_id) = identity.as_ref().filter(|_| !exact_review) {
             if let Ok(Some(prior_rev)) = self
                 .db
                 .latest_passing_review_by_patch_id(&run.id, &current_id.patch_id)
@@ -4714,6 +4718,8 @@ impl PipelineContext {
         }
         let mut review_detail = json!({
             "assignment_version": 1,
+            "review_session": review_session.to_string(),
+            "coder_session": coding.session,
             "role": "review",
             "coder": { "provider": author.provider, "model": author.model },
             "reviewer": { "provider": reviewer.provider, "model": reviewer.model },
@@ -4972,9 +4978,11 @@ impl PipelineContext {
             .record_run_event(RecordRunEventRequest {
                 run_id: run.id.clone(),
                 stage: "ready".to_owned(),
-                summary: format!(
+                summary: if target.as_ref().is_some_and(TargetProfile::uses_git_queue) {
+                    format!("Verification and independent review passed for `{head}`. The Pass will apply the enrolled Git merge policy.")
+                } else { format!(
                     "Configured builder checks and independent review passed.\n\nCommit: `{head}`\nTree: `{tree}`\n\nCreate a draft pull request from this task when ready."
-                ),
+                )},
                 stamp: None,
                 notice: None,
                 emit_outbox: true,
@@ -4985,7 +4993,7 @@ impl PipelineContext {
 
     /// Push a freshly verified & independently reviewed conflict-resolution commit back to
     /// its existing open PR guarded by `--force-with-lease`, transition the run back to
-    /// `pr_open`, and automatically re-enqueue the PR in The Pass.
+    /// `pr_open`, and return it to the enrolled merge policy.
     #[allow(clippy::too_many_arguments)]
     async fn complete_land_conflict_republish(
         &self,
@@ -5093,11 +5101,20 @@ impl PipelineContext {
                 ctx.conflicting_files.join(", ")
             )
         };
+        // A manual queue entry already delegated conflict recovery. For
+        // automatic targets, require fresh enrollment on the new head.
+        let resume =
+            !info.is_draft && profile.merge.mode == order_up_core::git_queue::MergeMode::Manual;
+        let next = if resume {
+            "Automatically re-queued in The Pass."
+        } else {
+            "The Pass requires enrollment for the new head."
+        };
         let comment = format!(
             "order up resolved the Land Queue merge conflict for PR #{} ({}/{}) on top of `{}` (`{}`).\n\n\
              - **Verified commit:** `{head}` (tree `{tree}`){resolved_files}\n\
              - **Verification & review:** Full verification and fresh independent review passed.\n\
-             - **Next:** Automatically re-queued in The Pass.",
+             - **Next:** {next}",
             ctx.pr_number,
             ctx.recovery_index,
             ctx.max_recoveries,
@@ -5110,7 +5127,7 @@ impl PipelineContext {
             .await;
 
         let summary = format!(
-            "Resolved Land Queue conflict ({}/{}) for PR #{} at `{head}` on `{}` (`{}`). Full verification and fresh independent review passed; re-queued in The Pass.",
+            "Resolved Land Queue conflict ({}/{}) for PR #{} at `{head}` on `{}` (`{}`). Full verification and fresh independent review passed. {next}",
             ctx.recovery_index,
             ctx.max_recoveries,
             ctx.pr_number,
@@ -5129,7 +5146,7 @@ impl PipelineContext {
             })
             .await?;
 
-        if !info.is_draft {
+        if resume {
             let patch_id = self
                 .git
                 .patch_id(repo, base, head)
@@ -5248,7 +5265,11 @@ impl PipelineContext {
 
             // Enforce open draft PR cap across all enrolled repositories.
             let mut occupied = BTreeSet::new();
-            for prof in registry.targets.values() {
+            for prof in registry
+                .targets
+                .values()
+                .filter(|prof| !prof.uses_git_queue())
+            {
                 let open = self.github.list_open_order_up_prs(&prof.repository).await?;
                 for pr in open {
                     occupied.insert((pr.repository.to_ascii_lowercase(), pr.number));
