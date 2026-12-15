@@ -14,6 +14,7 @@ const {
   providerDisplayName,
   providerFamilyLabel,
   providerHeaderFamilyLabel,
+  interactiveProviderStatus,
   providerLiveStatusSpec,
 } = await import("../client/provider-format.ts");
 
@@ -73,6 +74,38 @@ test("providerLiveStatusSpec and independenceLabel classify live builder states"
   assert.equal(independenceLabel("other-provider"), "independent family");
   assert.equal(independenceLabel("other-model"), "different model");
   assert.equal(independenceLabel("fresh-session"), "fresh session");
+});
+
+const genericHint = "Provider reported status=error in Paseo; inspect `paseo provider ls` or credentials.";
+
+test("inactive interactive providers with no diagnostic are muted", () => {
+  for (const error_detail of [null, " ", genericHint]) {
+    assert.deepEqual(interactiveProviderStatus({ status: "error", error_detail }, false), {
+      label: "○ Unavailable",
+      tone: "muted",
+    });
+  }
+  assert.deepEqual(interactiveProviderStatus({ status: "error", error_detail: "Not configured" }, false), {
+    label: "○ Not set up",
+    tone: "muted",
+  });
+});
+
+test("interactive provider diagnostics and active session failures remain visible", () => {
+  const failure = { status: "error", error_detail: "Connection timed out" };
+  assert.deepEqual(interactiveProviderStatus(failure, false), {
+    label: "! Error on builder",
+    tone: "danger",
+    detail: failure.error_detail,
+  });
+  for (const error_detail of [genericHint, "Provider not configured."]) {
+    assert.deepEqual(interactiveProviderStatus({ status: "error", error_detail }, true), {
+      label: "! Error on builder",
+      tone: "danger",
+      detail: error_detail,
+    });
+  }
+  assert.equal(interactiveProviderStatus({ status: "available" }, false).tone, "success");
 });
 
 test("normalizedProviderDisplayName, providerHeaderFamilyLabel, and cleanActiveSessionTitle fix mixed branding and multi-vendor badges", () => {

@@ -213,6 +213,27 @@ export function providerLiveStatusSpec(
   }
 }
 
+// Paseo can report an unconfigured interactive provider as an error with no
+// reason. The controller fills in this generic hint when no diagnostic exists.
+const GENERIC_PROVIDER_ERROR =
+  "Provider reported status=error in Paseo; inspect `paseo provider ls` or credentials.";
+
+export function interactiveProviderStatus(
+  entry: { status: string; error_detail?: string | null },
+  active: boolean,
+): { label: string; tone: LiveStatusTone; detail?: string } {
+  const detail = entry.error_detail?.trim();
+  if (!active && entry.status === "error") {
+    if (!detail || detail === GENERIC_PROVIDER_ERROR) {
+      return { label: "○ Unavailable", tone: "muted" };
+    }
+    if (/^(?:provider )?not (?:configured|set up)\.?$/i.test(detail)) {
+      return { label: "○ Not set up", tone: "muted" };
+    }
+  }
+  return { ...providerLiveStatusSpec(entry.status, true), detail };
+}
+
 export function independenceLabel(tier: string | null | undefined): string | null {
   switch (tier) {
     case "other-provider":

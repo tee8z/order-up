@@ -13,6 +13,7 @@ import { agentsOf, rank, runOf, working, type Grouped } from "./board-view";
 import {
   formatProviderModel,
   independenceLabel,
+  interactiveProviderStatus,
   providerDisplayName,
   providerFamilyLabel,
   providerLiveStatusSpec,
@@ -2248,8 +2249,9 @@ function HostInbox({
                                     : null,
                               entry.provider,
                             );
-                            const spec = providerLiveStatusSpec(entry.status, true);
                             const usage = activeByProvider.get(entry.provider);
+                            const spec = interactiveProviderStatus(entry, !!usage);
+                            const muted = spec.tone === "muted";
                             return (
                               <View
                                 key={entry.provider}
@@ -2264,12 +2266,12 @@ function HostInbox({
                                 }}
                               >
                                 <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginRight: 8 }}>
-                                  <Text style={{ color: c.foreground, fontSize: 13.5, fontWeight: "700", marginRight: 6 }}>
+                                  <Text style={{ color: muted ? c.foregroundMuted : c.foreground, fontSize: 13.5, fontWeight: "700", marginRight: 6 }}>
                                     {name}
                                   </Text>
                                   {fam && (
                                     <View style={{ marginRight: 6 }}>
-                                      <StatusPill label={fam} color={PASS_BRASS} c={c} />
+                                      <StatusPill label={fam} color={muted ? c.foregroundMuted : PASS_BRASS} c={c} />
                                     </View>
                                   )}
                                   {usage && (
