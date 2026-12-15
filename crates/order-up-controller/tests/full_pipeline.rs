@@ -14425,3 +14425,6 @@ async fn lifecycle_fault_containment() {
         "fixture_cost_usd_per_accepted":total_cost / trials.len() as f64,"trials":trials})
     );
 }
+
+#[path = "full_pipeline/buzz_intake.rs"]
+mod buzz_intake;

@@ -21,12 +21,39 @@ use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "usage:
   order-up-server [--listen 127.0.0.1:PORT] --db PATH [--read-only | --read-write] [--controller --config FILE] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8741";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().and_then(|a| a.to_str()) == Some("reconcile-buzz") {
+        let [_, path, root, id] = raw_args.as_slice() else {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        };
+        let result = async {
+            let config = ControllerConfig::from_json_file(std::path::Path::new(path))?;
+            order_up_controller::controller::buzz_intake::hosted::reconcile(
+                &config,
+                &root.to_string_lossy(),
+                &id.to_string_lossy(),
+            )
+            .await
+        }
+        .await;
+        let decision = match result {
+            Ok(Some(run)) => serde_json::json!({"status":"admitted","run_id":run}),
+            Ok(None) => serde_json::json!({"status":"pending"}),
+            Err(_) => {
+                eprintln!("Buzz reconciliation unavailable");
+                return ExitCode::from(2);
+            }
+        };
+        println!("{decision}");
+        return ExitCode::SUCCESS;
+    }
     if raw_args.first().and_then(|a| a.to_str()) == Some("migrate") {
         return match order_up_db::migrations::run_cli(raw_args).await {
             Ok(()) => ExitCode::SUCCESS,

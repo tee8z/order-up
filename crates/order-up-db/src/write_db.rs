@@ -316,6 +316,34 @@ impl OrderUpWriteDb {
         self.controller.remember_models(conn, &models).await
     }
 
+    #[sole_writer::write(conn)]
+    pub async fn begin_buzz_claim(&self, id: String) -> std::result::Result<bool, OrderWriteError> {
+        let row = sqlx::query(
+            "INSERT INTO buzz_claim_attempts(handoff_id) VALUES (?) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .execute(conn)
+        .await?;
+        Ok(row.rows_affected() == 1)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn admit_buzz_intent(
+        &self,
+        intent: crate::buzz_intents::BuzzIntent,
+        req: InsertRunRequest,
+    ) -> std::result::Result<String, OrderWriteError> {
+        intent.admit(&self.controller, conn, &req, now).await
+    }
+
+    pub async fn lookup_buzz_intent(
+        &self,
+        intent: &crate::buzz_intents::BuzzIntent,
+    ) -> std::result::Result<Option<String>, OrderWriteError> {
+        let mut conn = self.readers().acquire().await?;
+        Ok(intent.lookup(&mut conn).await?)
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn insert_run(
         &self,

@@ -79,6 +79,7 @@ use crate::worktree_hygiene::{
     DISK_CHECK_INTERVAL_SECS, WORKTREE_HYGIENE_BACKOFF_SECS,
 };
 
+pub mod buzz_intake;
 mod decision_chat;
 mod discovery;
 
@@ -1155,6 +1156,15 @@ impl Controller {
 
         // 2. Heartbeat.
         self.deps.db.record_heartbeat(now_unix).await?;
+
+        // The controller polls its own dedicated authenticated gateway.
+        // No import, viewer RPC or reconnect may promote history to delivery.
+        if !cancel.is_cancelled() {
+            let _ = self
+                .buzz_intake()
+                .receive_one(self.deps.runner.as_ref())
+                .await;
+        }
 
         // 3. Reconcile pending coder cleanups.
         self.reconcile_pending_coders().await;
@@ -4935,6 +4945,9 @@ impl Controller {
     /// or `action: "enqueue_run"`). Requires no Lific issue; runs enter `queued` directly
     /// with a unique synthetic negative `issue_id`.
     async fn rpc_enqueue_run(&self, request: &Value) -> Result<Value> {
+        if request.get("handoffId").is_some() || request.get("handoff_id").is_some() {
+            bail!("Buzz handoffs require verified intake");
+        }
         let target_id = req_str(request, "target_id")?.trim().to_owned();
         let title = req_str(request, "title")?.trim().to_owned();
         let instructions = req_str(request, "instructions")?.trim().to_owned();
