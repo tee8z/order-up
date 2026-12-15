@@ -56,6 +56,23 @@ Check account ownership before restarting. Restore the previous system generatio
 Autodeploy is off by default. Set `services.order-up.autodeploy.repo` to a trusted source before enabling it. The default URL is intentionally unreachable.
 Use `order-up-autodeploy rollback` for user-space changes. Host module changes require a NixOS generation switch.
 
+### Allow for queue time during automatic deployments
+
+The systemd service allows 35 minutes for the entire rollout, including waits for build capacity.
+If the server and board each wait 90 minutes and build for 30 minutes, allow another five minutes for setup and recovery.
+To use that budget, add this override to the host configuration.
+
+```nix
+{ lib, ... }:
+{
+  systemd.user.services.order-up-autodeploy.serviceConfig.TimeoutStartSec =
+    lib.mkForce "4h5min";
+}
+```
+
+This setting changes only the systemd deadline. Individual build limits still apply.
+After activation, run `systemctl --user show order-up-autodeploy.service -p TimeoutStartUSec` to confirm the effective limit.
+
 ## Shared builders
 
 On managed builders, run `builder-slot` first. If it fails, stop until the owner releases the reservation.
