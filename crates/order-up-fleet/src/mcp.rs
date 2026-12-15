@@ -95,13 +95,15 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "company_usage",
-                "description": "DuckDB company-wide velocity, shipping throughput, station cycle times, model pass/rework metrics, cross-host eval scorecards, and self-correction repeat-violation hotspots.",
+                "description": "DuckDB company-wide velocity, shipping throughput, station cycle times, model review and verifier recovery metrics, cross-host eval scorecards, and self-correction repeat-violation hotspots.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "window": { "type": "string", "enum": ["24h", "7d", "30d", "90d"], "description": "Analytics window (default 24h)." },
                         "repository": { "type": "string", "description": "Optional owner/repo filter (must be in caller allowed_repos)." },
-                        "developer": { "type": "string", "description": "Optional developer ID filter." }
+                        "developer": { "type": "string", "description": "Optional developer ID filter." },
+                        "provider": { "type": "string", "description": "Exact provider filter for models and recovery." },
+                        "model": { "type": "string", "description": "Exact model filter for models and recovery." }
                     },
                     "additionalProperties": false
                 }
@@ -261,7 +263,7 @@ async fn call_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let analytics = engine
+            let mut analytics = engine
                 .analytics_for(&caller.allowed_repos, window, repo_filter, dev_filter)
                 .await
                 .map_err(|e| match e {
@@ -270,6 +272,10 @@ async fn call_tool(
                     }
                     AnalyticsError::Internal(err) => (-32603, err.to_string()),
                 })?;
+            analytics.filter_agent_metrics(
+                args.get("provider").and_then(Value::as_str),
+                args.get("model").and_then(Value::as_str),
+            );
             serde_json::to_value(analytics).map_err(|e| (-32603, e.to_string()))
         }
         "test_health" => {

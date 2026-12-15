@@ -28,6 +28,7 @@ The live view streams updates through server-sent events. Historical reports ref
 | Is work moving? | Check active runs, queued pull requests and recent merges in the Fleet view. |
 | Is a test unreliable? | Check test health for failures and flaky results across hosts. |
 | Which model should I investigate? | Compare evaluation scores over the same time window and repository filter. |
+| Which models fix failed checks? | Compare [retries and recovery times](fleet-recovery.md) in Fleet analytics. |
 | Is the data current? | Check each replica's health and lag before interpreting an empty queue. |
 
 ## Connect a Fleet service
