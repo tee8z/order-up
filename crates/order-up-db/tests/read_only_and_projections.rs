@@ -532,3 +532,110 @@ async fn forecast_read_db_reads_predictions_and_assessments_read_only() {
     assert_eq!(assessments[0].scores["scored"], 12);
     forecasts.close().await;
 }
+
+#[tokio::test]
+async fn reviewed_assumptions_follow_only_the_current_target_attempt_and_head() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let mut conn = create_seed_db(&path).await;
+    sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint,
+                     stage, created, updated, head, pr_url, target_id)
+                 VALUES ('run-1', 1, 'DEMO-1', 'Test', '', 'fp', 'merged', 'start', 'end', ?,
+                         'https://github.com/example/demo/pull/999', 'demo')",
+    )
+    .bind("a".repeat(40))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rounds (id, run_id, attempt, round, kind, head, finished, outcome, detail)
+                  SELECT 2, id, 1, 1, 'review', head, 'done', 'pass', '{}' FROM runs",
+    )
+    .await
+    .unwrap();
+    let db = OrderUpReadDb::open(&path).await.unwrap();
+    let lookup = || db.reviewed_assumptions("demo", "run-1");
+    assert_eq!(lookup().await.unwrap(), None);
+
+    let choice = json!({
+        "file": "src/client.rs", "line": 17, "decision": "Delay by one second",
+        "basis": "Match the other client", "impact": "Slower retry",
+        "confidence": "medium", "reversibility": "easy"
+    });
+    let mut detail = json!({"coder": {"assumptions": [choice]}, "verdict": {"verdict":"pass"}});
+    sqlx::query("UPDATE rounds SET finished = 'done', detail = ? WHERE id = 2")
+        .bind(detail.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // Coder-only data remains visible to the operator but cannot seed discovery.
+    assert_eq!(lookup().await.unwrap(), None);
+    let run = db.run_detail("run-1", &[]).await.unwrap().unwrap();
+    assert_eq!(run.assumptions.unwrap().coder_disclosures.len(), 1);
+
+    detail["verdict"]["assumptions"] = json!([choice, choice]);
+    let carried = json!({
+        "carried_review_from_head": "b".repeat(40),
+        "prior_review_detail": detail.to_string()
+    });
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO rounds (run_id, attempt, round, kind, head, finished, outcome, detail)
+                     SELECT id, attempt, 1, 'review', head, 'done', 'pass', ? FROM runs WHERE id = 'run-1'")
+            .bind(carried.to_string()).execute(&mut conn).await.unwrap();
+    }
+    let evidence = lookup().await.unwrap().unwrap();
+    assert_eq!(evidence.assumptions.len(), 1);
+    assert_eq!(evidence.assumptions[0].line, 17);
+    assert_eq!(evidence.outcome, "pass");
+    assert_eq!(evidence.stage, "merged");
+    assert_eq!(
+        evidence.pr_url.as_deref(),
+        Some("https://github.com/example/demo/pull/999")
+    );
+    assert_eq!(evidence.head, "a".repeat(40));
+    assert_eq!(evidence.reviewed_head, "b".repeat(40));
+    assert_eq!(
+        db.reviewed_assumptions("other", "run-1").await.unwrap(),
+        None
+    );
+    assert_eq!(db.reviewed_assumptions("", "run-1").await.unwrap(), None);
+    assert_eq!(
+        db.reviewed_assumptions("demo", "other").await.unwrap(),
+        None
+    );
+
+    conn.execute("UPDATE runs SET stage = 'closed', pr_url = 'file:///private'")
+        .await
+        .unwrap();
+    let updated = lookup().await.unwrap().unwrap();
+    assert_eq!(updated.stage, "closed");
+    assert_eq!(updated.pr_url, None);
+    conn.execute("UPDATE runs SET published_head = 'changed'")
+        .await
+        .unwrap();
+    assert_eq!(lookup().await.unwrap(), None);
+    conn.execute("UPDATE runs SET published_head = NULL, attempt = 2")
+        .await
+        .unwrap();
+    assert_eq!(lookup().await.unwrap(), None);
+    conn.execute("UPDATE runs SET attempt = 1, head = 'other'")
+        .await
+        .unwrap();
+    assert_eq!(lookup().await.unwrap(), None);
+    conn.execute("UPDATE runs SET head = (SELECT head FROM rounds WHERE id = 2)")
+        .await
+        .unwrap();
+    for bad in ["{".to_owned(), format!("{}{}", carried, " ".repeat(262144))] {
+        sqlx::query("UPDATE rounds SET detail = ? WHERE id = (SELECT MAX(id) FROM rounds)")
+            .bind(bad)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup().await.unwrap(),
+            None,
+            "never revive an older review"
+        );
+    }
+}

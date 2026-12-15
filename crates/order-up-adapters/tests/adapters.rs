@@ -944,6 +944,22 @@ fn paseo_verdict_recovery_and_escalation_rules() {
     let (_, decision) = evaluate_verdict(&recovered, &[]).unwrap();
     assert_eq!(decision, "pass");
 
+    // Recovery retains exact prompt matching for sessions started before assumptions.
+    let mut previous_schema = schema.clone();
+    previous_schema["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("assumptions");
+    let mut previous_items = items.clone();
+    previous_items[0]["text"] = json!(format!(
+        "{prompt}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
+        serde_json::to_string_pretty(&previous_schema).unwrap()
+    ));
+    assert_eq!(
+        recover_verdict(&previous_items, prompt, &[]).unwrap(),
+        good_verdict
+    );
+
     // Passing verdict with a major finding escalates.
     let major_verdict = json!({
         "verdict": "pass",

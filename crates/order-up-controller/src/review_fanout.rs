@@ -562,6 +562,7 @@ mod tests {
             },
             within_task_scope: true,
             decisions_honored: None,
+            assumptions: Vec::new(),
             browser_criteria: None,
             efficiency: None,
         }

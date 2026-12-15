@@ -33,6 +33,24 @@
     },
     "within_task_scope": {"type": "boolean"},
     "decisions_honored": {"type": "boolean"},
+    "assumptions": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "decision", "basis", "impact", "confidence", "reversibility"],
+        "properties": {
+          "file": {"type": "string", "minLength": 1, "maxLength": 240},
+          "line": {"type": "integer", "minimum": 1, "maximum": 10000000},
+          "decision": {"type": "string", "minLength": 1, "maxLength": 240},
+          "basis": {"type": "string", "minLength": 1, "maxLength": 240},
+          "impact": {"type": "string", "minLength": 1, "maxLength": 160},
+          "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+          "reversibility": {"type": "string", "enum": ["easy", "costly", "irreversible"]}
+        }
+      }
+    },
     "efficiency": {
       "anyOf": [
         {

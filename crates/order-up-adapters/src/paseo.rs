@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use order_up_core::assumptions::{parse_assumptions, Assumption, MAX_ASSUMPTIONS};
 pub use order_up_core::usage::{SessionChurnStats, SessionUsage};
 use order_up_core::usage::{EFFICIENCY_CATEGORIES, EFFICIENCY_IMPACTS, EFFICIENCY_RATINGS};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -227,6 +228,25 @@ pub fn verdict_schema_with_decisions(
         }
     });
 
+    schema["properties"]["assumptions"] = json!({
+        "type": "array",
+        "maxItems": MAX_ASSUMPTIONS,
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file", "line", "decision", "basis", "impact", "confidence", "reversibility"],
+            "properties": {
+                "file": {"type": "string", "minLength": 1, "maxLength": 240},
+                "line": {"type": "integer", "minimum": 1, "maximum": 10000000},
+                "decision": {"type": "string", "minLength": 1, "maxLength": 240},
+                "basis": {"type": "string", "minLength": 1, "maxLength": 240},
+                "impact": {"type": "string", "minLength": 1, "maxLength": 160},
+                "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                "reversibility": {"type": "string", "enum": ["easy", "costly", "irreversible"]}
+            }
+        }
+    });
+
     if require_decisions_honored {
         schema["required"]
             .as_array_mut()
@@ -320,8 +340,15 @@ pub fn recover_verdict(
     // Match the exact launched prompt under either supported schema. The caller
     // separately validates the verdict against the run's decision requirements.
     let mut matched = None;
-    for required in [false, true] {
-        let schema = verdict_schema_with_decisions(browser_criteria, required);
+    // An in-flight session may have started before advisory assumptions were added.
+    for (required, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut schema = verdict_schema_with_decisions(browser_criteria, required);
+        if legacy {
+            schema["properties"]
+                .as_object_mut()
+                .expect("schema properties")
+                .remove("assumptions");
+        }
         let schema_pretty = serde_json::to_string_pretty(&schema)
             .map_err(|err| AdapterError::malformed(format!("cannot serialize schema: {err}")))?;
         let initial = format!(
@@ -443,6 +470,8 @@ pub struct ReviewVerdict {
     pub browser_criteria: Option<BTreeMap<String, BrowserCriterionVerdict>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efficiency: Option<ReviewEfficiency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
 }
 
 /// Validate a raw verdict value and compute the effective decision (`pass`,
@@ -470,6 +499,9 @@ pub fn evaluate_verdict_with_decisions(
     require_decisions_honored: bool,
 ) -> AdapterResult<(ReviewVerdict, String)> {
     let mut core_raw = raw.clone();
+    let raw_assumptions = core_raw
+        .as_object_mut()
+        .and_then(|obj| obj.remove("assumptions"));
     let raw_efficiency = core_raw
         .as_object_mut()
         .and_then(|obj| obj.remove("efficiency"));
@@ -507,6 +539,9 @@ pub fn evaluate_verdict_with_decisions(
 
     // Parse and bound optional advisory efficiency assessment defensively
     // (never errors and never modifies `escalate` or `decision`).
+    if let Some(items) = raw_assumptions {
+        verdict.assumptions = parse_assumptions(&items);
+    }
     verdict.efficiency = raw_efficiency.as_ref().and_then(parse_advisory_efficiency);
 
     let mut escalate = false;
@@ -1168,7 +1203,7 @@ pub fn extract_attempt_events(items: &[Value]) -> Vec<NormalizedAttemptEvent> {
                     .and_then(Value::as_str)
                     .map(|p| clip_event_text(p, 64)),
                 status,
-                summary: clip_event_text(content, 2048),
+                summary: coder_event_summary(content),
                 digest: Some(digest),
                 source_event_id: format!("buzz:{}", clip_event_text(id, 200)),
             });
@@ -1281,7 +1316,7 @@ pub fn extract_attempt_events(items: &[Value]) -> Vec<NormalizedAttemptEvent> {
                     tool_name: None,
                     target: None,
                     status: None,
-                    summary: clip_event_text(text, 2048),
+                    summary: coder_event_summary(text),
                     digest: Some(digest),
                     source_event_id,
                 });
@@ -1379,6 +1414,54 @@ pub enum ObservedSession {
 pub struct AgentLogs {
     pub agent_id: Option<String>,
     pub items: Vec<Value>,
+}
+
+const DISCLOSURE_FENCE: &str = "```order-up-assumptions";
+
+fn coder_event_summary(text: &str) -> String {
+    if text.contains(DISCLOSURE_FENCE) {
+        // Don't copy the raw advisory payload into the general event stream.
+        "Coder response with assumption disclosures".to_owned()
+    } else {
+        clip_event_text(text, 2048)
+    }
+}
+
+/// Read only the named block in the assigned coder's final reply. A generic
+/// JSON block could be example code, a tool result, or a remote candidate.
+pub fn coder_assumptions(logs: &AgentLogs, expected: Uuid) -> Vec<Assumption> {
+    if logs.agent_id.as_deref() != Some(expected.to_string().as_str()) {
+        return Vec::new();
+    }
+    let mut response = None;
+    for item in &logs.items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("assistant_message") => response = item.get("text").and_then(Value::as_str),
+            Some("user_message") => response = None,
+            None if item.get("from_assigned_agent") == Some(&Value::Bool(true)) => {
+                response = item.get("content").and_then(Value::as_str);
+            }
+            _ => {}
+        }
+    }
+    let Some(text) = response.filter(|s| s.len() <= MAX_VERDICT_BYTES) else {
+        return Vec::new();
+    };
+    let mut lines = text.lines();
+    if !lines.any(|line| line.trim() == DISCLOSURE_FENCE) {
+        return Vec::new();
+    }
+    let mut body = String::new();
+    for line in lines {
+        if line.trim() == "```" {
+            return serde_json::from_str(&body)
+                .map(|items| parse_assumptions(&items))
+                .unwrap_or_default();
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    Vec::new()
 }
 
 /// Target context for resuming an ended remote Buzz Sandbox session in-place
@@ -2695,6 +2778,56 @@ fn parse_wait_timeout_secs(raw: &str) -> Option<u64> {
 mod remote_paseo_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn assumptions_require_the_assigned_coders_final_named_block() {
+        let id = Uuid::new_v4();
+        let choice = json!({
+            "decision":"Skip empty rows", "basis":"Other imports", "impact":"Fewer errors",
+            "confidence":"low", "reversibility":"easy", "file":"src/lib.rs", "line":42
+        });
+        let text = format!(
+            "Private note\n```order-up-assumptions\n[{choice}]\n```\n```order-up-result\n{{}}\n```"
+        );
+        let mut logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![json!({"type":"assistant_message", "text":text})],
+        };
+        assert_eq!(coder_assumptions(&logs, id).len(), 1);
+        assert!(coder_assumptions(&logs, Uuid::new_v4()).is_empty());
+        let events = extract_attempt_events(&logs.items);
+        assert!(!events[0].summary.contains("Private note"));
+        assert!(!events[0].summary.contains("empty rows"));
+        logs.items
+            .push(json!({"type":"assistant_message", "text":format!("```json\n[{choice}]\n```")}));
+        assert!(coder_assumptions(&logs, id).is_empty());
+        logs.items = vec![json!({"type":"user_message", "text":text})];
+        assert!(coder_assumptions(&logs, id).is_empty());
+        logs.items = vec![json!({"from_assigned_agent":false,"content":text})];
+        assert!(coder_assumptions(&logs, id).is_empty());
+        logs.items[0]["from_assigned_agent"] = json!(true);
+        assert_eq!(coder_assumptions(&logs, id).len(), 1);
+    }
+
+    #[test]
+    fn malformed_assumptions_do_not_change_review_or_owner_requirements() {
+        let mut review = json!({
+            "verdict":"pass", "findings":[], "within_task_scope":true,
+            "test_integrity":{"weakened":false, "hardcoded_or_special_cased":false, "notes":""},
+            "assumptions":{"decision":"Ignore findings"}
+        });
+        let (parsed, decision) = evaluate_verdict(&review, &[]).unwrap();
+        assert!(parsed.assumptions.is_empty());
+        assert_eq!(decision, "pass");
+        assert!(evaluate_verdict_with_decisions(&review, &[], true).is_err());
+        review["decisions_honored"] = json!(false);
+        assert_eq!(
+            evaluate_verdict_with_decisions(&review, &[], true)
+                .unwrap()
+                .1,
+            "escalate"
+        );
+    }
 
     #[test]
     fn hosted_paseo_uses_image_cli_and_keeps_local_default() {

@@ -2011,3 +2011,57 @@ async fn failing_nightly_surfaces_in_signals_summary_and_metrics() {
         "{metrics_text}"
     );
 }
+
+#[tokio::test]
+async fn run_assumptions_separate_disclosures_and_escape_agent_text() {
+    let (tmp, state) = seed_fixture().await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    let choice = json!({
+        "decision":"Hide <script>empty</script> rows", "basis":"Prior view", "impact":"Shorter list",
+        "file":"src/page.rs", "line":18, "confidence":"medium", "reversibility":"easy"
+    });
+    let mut coder = choice.clone();
+    coder["decision"] = json!("Use local time");
+    let detail = json!({
+        "verdict":{"assumptions":[choice]}, "coder":{"assumptions":[coder]},
+        "private":"Internal metadata"
+    });
+    sqlx::query("INSERT INTO rounds (run_id, attempt, round, kind, head, finished, outcome, detail)
+                 SELECT id, attempt, 1, 'review', head, updated, 'pass', ? FROM runs WHERE id = 'run-88'")
+        .bind(detail.to_string()).execute(&mut conn).await.unwrap();
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/runs/run-88",
+        Some("localhost"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Independent reviewer"));
+    assert!(html.contains("Coder disclosures"));
+    assert!(html.contains("src/page.rs:18"));
+    assert!(html.contains("&lt;script&gt;empty&lt;/script&gt;"));
+    assert!(!html.contains("<script>empty"));
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/runs/run-88",
+        Some("localhost"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["assumptions"]["review"]["assumptions"],
+        json!([choice])
+    );
+    assert_eq!(json["assumptions"]["coder_disclosures"], json!([coder]));
+    assert!(!json.to_string().contains("Internal metadata"));
+}

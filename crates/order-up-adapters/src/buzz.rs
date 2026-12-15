@@ -702,6 +702,7 @@ impl Paseo for BuzzRelayClient {
                 json!({
                     "id": e.id,
                     "pubkey": e.pubkey,
+                    "from_assigned_agent": e.pubkey == binding.agent_pubkey,
                     "content": e.content,
                     "created_at": e.created_at,
                 })
