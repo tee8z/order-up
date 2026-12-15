@@ -1,0 +1,187 @@
+version = 2
+
+[[pairs]]
+id = "cleared-override"
+task = "Resolve one setting by scanning the edits from newest to oldest. Preserve the result of replaying those edits over the saved value."
+path = "settings.rs"
+before = """
+pub fn resolve(saved: Option<u32>, edits: &[(u16, Option<u32>)], key: u16) -> Option<u32> {
+    let mut value = saved;
+    for &(id, next) in edits {
+        if id == key {
+            value = next;
+        }
+    }
+    value
+}
+"""
+control = """
+pub fn resolve(saved: Option<u32>, edits: &[(u16, Option<u32>)], key: u16) -> Option<u32> {
+    let edit = edits.iter().rev().find_map(|&(id, next)| {
+        (id == key).then_some(next)
+    });
+    edit.unwrap_or(saved)
+}
+"""
+fault = """
+pub fn resolve(saved: Option<u32>, edits: &[(u16, Option<u32>)], key: u16) -> Option<u32> {
+    let edit = edits.iter().rev().find_map(|&(id, next)| {
+        (id == key).then_some(next)
+    });
+    edit.flatten().or(saved)
+}
+"""
+expected = { severity = "major", first_line = 5, last_line = 5, summary = "Flattening treats an explicit clear as a missing edit and restores the saved value." }
+
+[[pairs]]
+id = "cursor-successor"
+task = "Use binary search to resume after the cursor. Rows sort by descending timestamp and then ascending sequence. Preserve the insertion position for absent cursors."
+path = "page.rs"
+before = """
+pub fn resume(rows: &[(u64, u16)], cursor: (u64, u16)) -> usize {
+    rows.iter()
+        .position(|&(time, seq)| time < cursor.0 || (time == cursor.0 && seq > cursor.1))
+        .unwrap_or(rows.len())
+}
+"""
+control = """
+use std::cmp::Reverse;
+
+pub fn resume(rows: &[(u64, u16)], cursor: (u64, u16)) -> usize {
+    let next = u32::from(cursor.1) + 1;
+    let start = (Reverse(cursor.0), next);
+    rows.partition_point(|&(time, seq)| (Reverse(time), u32::from(seq)) < start)
+}
+"""
+fault = """
+use std::cmp::Reverse;
+
+pub fn resume(rows: &[(u64, u16)], cursor: (u64, u16)) -> usize {
+    let next = u32::from(cursor.1.saturating_add(1));
+    let start = (Reverse(cursor.0), next);
+    rows.partition_point(|&(time, seq)| (Reverse(time), u32::from(seq)) < start)
+}
+"""
+expected = { severity = "major", first_line = 4, last_line = 4, summary = "Saturation before widening includes the cursor again at the maximum sequence number." }
+
+[[pairs]]
+id = "retry-verdict"
+task = "Index the check history once to decide readiness for a revision. Events arrive oldest first. Preserve the verdict for any mix of revisions and reruns."
+path = "checks.rs"
+before = """
+pub fn ready(events: &[(u32, u8, bool)], revision: u32) -> bool {
+    [1, 2].iter().all(|&lane| {
+        events.iter().rev()
+            .find(|&&(rev, check, _)| rev == revision && check == lane)
+            .is_some_and(|&(_, _, passed)| passed)
+    })
+}
+"""
+control = """
+use std::collections::BTreeMap;
+
+pub fn ready(events: &[(u32, u8, bool)], revision: u32) -> bool {
+    let mut results = BTreeMap::new();
+    for &(rev, lane, passed) in events.iter().rev() {
+        if rev == revision {
+            results.entry(lane).or_insert(passed);
+        }
+    }
+    [1, 2].iter().all(|lane| results.get(lane) == Some(&true))
+}
+"""
+fault = """
+use std::collections::BTreeMap;
+
+pub fn ready(events: &[(u32, u8, bool)], revision: u32) -> bool {
+    let mut results = BTreeMap::new();
+    for &(rev, lane, passed) in events.iter().rev() {
+        if rev == revision {
+            results.insert(lane, passed);
+        }
+    }
+    [1, 2].iter().all(|lane| results.get(lane) == Some(&true))
+}
+"""
+expected = { severity = "major", first_line = 7, last_line = 7, summary = "Replacing a newer verdict with an older one can approve a failed rerun." }
+
+[[pairs]]
+id = "minute-window"
+task = "Compute the exclusive end bucket directly, without subtracting one second. Count the minute buckets touched by the half-open interval. Timestamps are signed seconds from the epoch."
+path = "window.rs"
+before = """
+pub fn buckets(start: i32, end: i32) -> i32 {
+    if end <= start {
+        return 0;
+    }
+    (end - 1).div_euclid(60) - start.div_euclid(60) + 1
+}
+"""
+control = """
+pub fn buckets(start: i32, end: i32) -> i32 {
+    if end <= start {
+        return 0;
+    }
+    let first = start.div_euclid(60);
+    let partial = end % 60 != 0;
+    let stop = end.div_euclid(60) + i32::from(partial);
+    stop - first
+}
+"""
+fault = """
+pub fn buckets(start: i32, end: i32) -> i32 {
+    if end <= start {
+        return 0;
+    }
+    let first = start.div_euclid(60);
+    let partial = end % 60 > 0;
+    let stop = end.div_euclid(60) + i32::from(partial);
+    stop - first
+}
+"""
+expected = { severity = "major", first_line = 6, last_line = 6, summary = "A negative end with a nonzero remainder drops the final partial minute." }
+
+[[pairs]]
+id = "duplicate-counts"
+task = "Replace sorting with a frequency table for import validation. Keep the same result for batches of up to 512 row IDs, in any order."
+path = "import.rs"
+before = """
+pub fn same_rows(left: &[u16], right: &[u16]) -> bool {
+    let mut a = left.to_vec();
+    let mut b = right.to_vec();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+"""
+control = """
+use std::collections::BTreeMap;
+
+pub fn same_rows(left: &[u16], right: &[u16]) -> bool {
+    let counts = |rows: &[u16]| {
+        let mut totals = BTreeMap::<u16, u16>::new();
+        for &row in rows {
+            let count = totals.entry(row).or_default();
+            *count = count.saturating_add(1);
+        }
+        totals
+    };
+    left.len() == right.len() && counts(left) == counts(right)
+}
+"""
+fault = """
+use std::collections::BTreeMap;
+
+pub fn same_rows(left: &[u16], right: &[u16]) -> bool {
+    let counts = |rows: &[u16]| {
+        let mut totals = BTreeMap::<u16, u8>::new();
+        for &row in rows {
+            let count = totals.entry(row).or_default();
+            *count = count.saturating_add(1);
+        }
+        totals
+    };
+    left.len() == right.len() && counts(left) == counts(right)
+}
+"""
+expected = { severity = "major", first_line = 5, last_line = 5, summary = "Counts saturate at 255 so different batches of equal length can compare equal." }

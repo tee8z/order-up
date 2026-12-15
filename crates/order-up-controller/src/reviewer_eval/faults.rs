@@ -32,9 +32,8 @@ fn control_id(id: &str) -> String {
     format!("{id}-control")
 }
 
-pub(super) fn load(filter: Option<&str>) -> Result<Corpus> {
-    let suite: FaultCorpus =
-        toml::from_str(include_str!("faults.toml")).context("Loading paired reviewer faults")?;
+pub(super) fn load(source: &str, filter: Option<&str>) -> Result<Corpus> {
+    let suite: FaultCorpus = toml::from_str(source).context("Loading paired reviewer faults")?;
     let mut cases = Vec::new();
     for pair in suite.pairs {
         if filter.is_some_and(|id| id != pair.id) {
@@ -120,16 +119,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::reviewer_eval::{trial_to_record, Outcome, Reviewer, Trial};
+    use crate::reviewer_eval::{trial_to_record, Outcome, Reviewer, Suite, Trial};
 
     #[test]
     fn paired_cases_share_inputs_and_label_the_changed_line() {
-        let cases = load(None).unwrap().cases;
-        assert_eq!(cases.len(), 10);
         let mut ids = BTreeSet::new();
+        for (suite, version) in [(Suite::FaultsV1, 1), (Suite::FaultsV2, 2)] {
+            let corpus = suite.load(None).unwrap();
+            assert_eq!(corpus.version, version);
+            assert_eq!(corpus.cases.len(), 10);
+            assert!(suite.load(Some("unknown")).unwrap().cases.is_empty());
+            for case in &corpus.cases {
+                assert!(ids.insert(case.id.clone()));
+            }
+            check_pairs(&corpus.cases);
+        }
+    }
+
+    fn check_pairs(cases: &[Case]) {
         for pair in cases.chunks_exact(2) {
             let (control, fault) = (&pair[0], &pair[1]);
-            assert!(ids.insert(&control.id) && ids.insert(&fault.id));
+            assert_eq!(control.id, control_id(&fault.id));
             assert_eq!(control.task, fault.task);
             assert_eq!(control.path, fault.path);
             assert_eq!(control.before, fault.before);
@@ -138,17 +148,21 @@ mod tests {
             assert!(control.expected.is_none());
             let expected = fault.expected.as_ref().unwrap();
             assert_eq!(expected.first_line, expected.last_line);
-            let line = expected.first_line as usize - 1;
-            assert_ne!(
-                fault.after.lines().nth(line).unwrap(),
-                control.after.lines().nth(line).unwrap()
-            );
+            assert_eq!(control.after.lines().count(), fault.after.lines().count());
+            let changed: Vec<_> = control
+                .after
+                .lines()
+                .zip(fault.after.lines())
+                .enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some(i + 1))
+                .collect();
+            assert_eq!(changed, [expected.first_line as usize], "{}", fault.id);
             for case in pair {
                 assert!(!case.task.contains(&expected.summary));
+                assert!(!case.before.contains(&expected.summary));
                 assert!(!case.after.contains(&expected.summary));
             }
         }
-        assert!(load(Some("unknown")).unwrap().cases.is_empty());
     }
 
     fn record(case: &Case, repeat: usize, finding_line: Option<u64>) -> RecordEvalTrialRequest {
@@ -189,7 +203,10 @@ mod tests {
 
     #[test]
     fn blanket_holds_passes_and_unrelated_findings_miss_the_pair() {
-        let cases = load(Some("contradicted-limit")).unwrap().cases;
+        let cases = Suite::FaultsV1
+            .load(Some("contradicted-limit"))
+            .unwrap()
+            .cases;
         assert_eq!(cases.len(), 2);
         let (control, fault) = (&cases[0], &cases[1]);
         let trials = [
@@ -210,7 +227,10 @@ mod tests {
 
     #[test]
     fn missing_errored_or_other_profile_trials_do_not_inflate_the_rate() {
-        let cases = load(Some("contradicted-limit")).unwrap().cases;
+        let cases = Suite::FaultsV1
+            .load(Some("contradicted-limit"))
+            .unwrap()
+            .cases;
         let mut error = record(&cases[1], 2, Some(3));
         error.outcome = "error".into();
         error.passed = false;

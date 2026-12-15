@@ -394,30 +394,32 @@ esac
     std::fs::write(&paseo, format!("#!{}\n{script}", sh.display())).unwrap();
     std::fs::set_permissions(&paseo, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_order-up"))
-        .env("PATH", std::env::join_paths(&paths).unwrap())
-        .env("PASEO_HOME", dir.path())
-        .args([
-            "review-eval",
-            "codex",
-            "gpt-6.3-astra",
-            "codex",
-            "gpt-6.2-sol",
-            "--case",
-            "descriptive-parameter",
-            "--repeats",
-            "1",
-            "--db",
-        ])
-        .arg(&db_path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let run = |options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_order-up"))
+            .env("PATH", std::env::join_paths(&paths).unwrap())
+            .env("PASEO_HOME", dir.path())
+            .args([
+                "review-eval",
+                "codex",
+                "gpt-6.3-astra",
+                "codex",
+                "gpt-6.2-sol",
+            ])
+            .args(options)
+            .args(["--repeats", "1", "--db"])
+            .arg(&db_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
 
+    let standard = run(&["--case", "descriptive-parameter"]);
+    assert_eq!(standard["suite_slug"], "reviewer-eval-v1");
     let rdb = order_up_db::OrderUpReadDb::open(&db_path).await.unwrap();
     let (summary, runs) = rdb.list_eval_runs(None, 10).await.unwrap();
     assert_eq!(summary.total_runs, 1);
@@ -426,4 +428,28 @@ esac
     assert_eq!(runs[0].passed_trials, 2);
     let detail = rdb.eval_run_detail(&runs[0].id).await.unwrap().unwrap();
     assert_eq!(detail.trials.len(), 2);
+
+    // The mock passes both candidates, so it must miss the fault in each suite.
+    for (flag, case, slug) in [
+        ("--faults", "plan-omission", "reviewer-faults-v1"),
+        ("--faults=v2", "retry-verdict", "reviewer-faults-v2"),
+    ] {
+        let report = run(&[flag, "--case", case]);
+        assert_eq!(report["suite_slug"], slug);
+        assert_eq!(report["comparisons"][0]["case"], format!("{case}-control"));
+        assert_eq!(report["comparisons"][1]["case"], case);
+        for profile in ["baseline", "challenger"] {
+            let score = &report[profile]["summary"]["containment"];
+            assert_eq!(score["planned_pairs"], 1);
+            assert_eq!(score["missed_pairs"], 1);
+            assert_eq!(score["rate"], 0.0);
+        }
+    }
+    let (summary, runs) = rdb.list_eval_runs(None, 10).await.unwrap();
+    assert_eq!(summary.total_runs, 3);
+    for slug in ["reviewer-faults-v1", "reviewer-faults-v2"] {
+        let run = runs.iter().find(|run| run.suite_slug == slug).unwrap();
+        assert_eq!(run.total_trials, 4);
+        assert_eq!(run.defects_passed, 2);
+    }
 }

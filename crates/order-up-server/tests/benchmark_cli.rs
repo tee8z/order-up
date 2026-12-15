@@ -261,4 +261,40 @@ fn reviewer_fault_pairs_are_opt_in_and_listed_without_a_provider() {
             "skipped-verification"
         ]
     );
+    assert_eq!(
+        list(&["--list", "--faults"]),
+        list(&["--list", "--faults=v1"])
+    );
+    assert_eq!(
+        list(&["--list", "--faults=v2"]).lines().collect::<Vec<_>>(),
+        [
+            "cleared-override",
+            "cursor-successor",
+            "retry-verdict",
+            "minute-window",
+            "duplicate-counts"
+        ]
+    );
+}
+
+#[test]
+fn reviewer_fault_selection_fails_before_provider_lookup() {
+    let reject = |flags: &[&str], expected: &str| {
+        let output = Command::new(order_up_bin())
+            .env("PATH", "")
+            .args(["review-eval", "codex", "base", "codex", "other"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+    };
+    reject(&["--faults=v3"], "Unknown fault suite");
+    reject(&["--faults", "--faults=v2"], "Select only one fault suite");
+    reject(&["--faults", "--case", "retry-verdict"], "No matching case");
+    reject(
+        &["--faults=v2", "--case", "plan-omission"],
+        "No matching case",
+    );
 }
