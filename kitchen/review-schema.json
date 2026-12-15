@@ -3,7 +3,6 @@
   "additionalProperties": false,
   "required": ["verdict", "findings", "test_integrity", "within_task_scope"],
   "properties": {
-    "verdict": {"type": "string", "enum": ["pass", "changes", "escalate"]},
     "findings": {
       "type": "array",
       "items": {
@@ -84,6 +83,7 @@
         },
         {"type": "null"}
       ]
-    }
+    },
+    "verdict": {"type": "string", "enum": ["pass", "changes", "escalate"]}
   }
 }

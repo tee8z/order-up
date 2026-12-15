@@ -772,7 +772,7 @@ impl Paseo for BuzzRelayClient {
              {body}\n\n\
              Reply in this thread with a fenced `{fence}` JSON verdict matching OrderUp's review schema:\n\
              ```{fence}\n\
-             {{\"verdict\":\"pass|changes|escalate\",\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true}}\n\
+             {{\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true,\"verdict\":\"pass|changes|escalate\"}}\n\
              ```",
             title = req.title,
             run = req.run_id,

@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (0003..=0015) and confirm status + tables.
+    // Now apply remaining migrations (0003..=0016) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 15);
+    assert_eq!(applied.len(), 16);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -241,6 +241,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[12]["version"], 13);
     assert_eq!(applied[13]["version"], 14);
     assert_eq!(applied[14]["version"], 15);
+    assert_eq!(applied[15]["version"], 16);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -254,7 +255,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 15);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 16);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -471,7 +472,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 15);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 16);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -603,7 +604,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 15);
+    assert_eq!(applied.len(), 16);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -619,6 +620,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[12]["version"], 13);
     assert_eq!(applied[13]["version"], 14);
     assert_eq!(applied[14]["version"], 15);
+    assert_eq!(applied[15]["version"], 16);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -854,7 +856,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 15);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 16);
 }
 
 #[tokio::test]
@@ -1043,6 +1045,42 @@ async fn replayable_harness_migration_up_and_down_round_trip() {
 }
 
 #[tokio::test]
+async fn review_pairing_preserves_verdicts_before_publication_migration() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("review.sqlite3");
+    execute(Command {
+        action: Action::Up,
+        path: path.clone(),
+        target: Some(15),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let mut conn = connect_rw(&path).await;
+    sqlx::raw_sql(
+        "INSERT INTO runs(id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated,head)
+         VALUES ('r',7,'DEMO-7','Feature','','','merged','2026-01-01','2026-01-02','abc');
+         INSERT INTO rounds(run_id,attempt,round,kind,outcome,head,reviewer_provider)
+         VALUES('r',1,1,'review','pass','abc','reviewer');",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let snapshot = order_up_db::OrderUpReadStore
+        .metrics_snapshot_data(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.rounds.len(), 1);
+    let row = &snapshot.rounds[0];
+    assert_eq!(row.outcome.as_deref(), Some("pass"));
+    assert_eq!(row.reviewer_provider.as_deref(), Some("reviewer"));
+    assert!(!row.published);
+    assert!(row.signals.is_none());
+}
+
+#[tokio::test]
 async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("phase_telemetry.sqlite3");
@@ -1132,7 +1170,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 15);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 16);
 
     {
         let mut conn = connect_rw(&db_path).await;

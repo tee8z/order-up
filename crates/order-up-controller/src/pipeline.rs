@@ -24,8 +24,9 @@ use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
     coder_assumptions, evaluate_verdict_with_decisions, extract_attempt_events,
-    summarize_agent_logs, verdict_schema_with_decisions, CoderResumeTarget, FindSessionQuery,
-    LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo, ReviewFinding,
+    ordered_review_schema, summarize_agent_logs, verdict_schema_with_decisions, CoderResumeTarget,
+    FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
+    ReviewFinding,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
@@ -1590,6 +1591,11 @@ impl PipelineContext {
             .await?;
 
         let base = self.git.rev_parse(&repo, "HEAD").await?;
+        if let Err(err) =
+            crate::pairing::scan_history(&self.db, &self.git, &run.target_id, &repo).await
+        {
+            tracing::warn!(%err, "review history scan failed");
+        }
         let fallback = self.config.resolve_target_manifest(profile);
         let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
         let policy = plan_from_repo_with_fallback(
@@ -3359,6 +3365,56 @@ impl PipelineContext {
                             )),
                         )
                         .await;
+                        // Standalone post-merge stages are executed through
+                        // the regular verification path. Preserve their actual
+                        // trigger alongside the replay-cache receipt.
+                        if run.stage_id == stage_name {
+                            if let Some(trigger) = policy
+                                .stages
+                                .get(stage_name)
+                                .and_then(|s| s["trigger"].as_array())
+                                .and_then(|triggers| {
+                                    triggers.iter().filter_map(Value::as_str).find(|t| {
+                                        matches!(*t, "post-merge-batch" | "post-staging-deploy")
+                                    })
+                                })
+                            {
+                                self.record_verifier_stage_outcome(
+                                    run,
+                                    head,
+                                    tree,
+                                    &policy.hash,
+                                    trigger,
+                                    &[(
+                                        stage_name.to_owned(),
+                                        verifier_stage_inputs_digest(
+                                            base,
+                                            head,
+                                            tree,
+                                            &policy.hash,
+                                            trigger,
+                                            stage_name,
+                                            None,
+                                            "",
+                                        ),
+                                    )],
+                                    "fail",
+                                    Some(verif_elapsed_ms),
+                                    None,
+                                )
+                                .await;
+                                if let Err(err) = crate::pairing::scan_history(
+                                    &self.db,
+                                    &self.git,
+                                    &run.target_id,
+                                    &repo,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(%err, "post-merge review history scan failed");
+                                }
+                            }
+                        }
                         self.record_gate_failure_lesson(run, "verification", stage_name, &ev.tail)
                             .await;
                         let sig =
@@ -4222,6 +4278,32 @@ impl PipelineContext {
 
         let owner_decisions = self.owner_decisions_for_run(run).await?;
         let has_owner_decisions = !owner_decisions.is_empty();
+        let coding = self
+            .db
+            .coding_session(&run.id, run.attempt)
+            .await?
+            .ok_or_else(|| anyhow!("The signed candidate has no matching coding assignment."))?;
+        let author = AgentActor {
+            provider: coding.provider.clone(),
+            model: coding.model.clone(),
+        };
+        let policy = self.config.load_agent_policy();
+        let stored_coding_prefs = serde_json::from_str::<Value>(&coding.preferences).ok();
+        let prefs = policy.effective_preferences(stored_coding_prefs.as_ref());
+
+        let now = self.db.now();
+        let now_unix = now.unix_timestamp() as f64;
+        let available = self.available_providers().await?;
+        let cooldowns = self.active_cooldowns(&policy, now_unix).await;
+        let ((reviewer, independence), second) = policy.review_plan(
+            &run.target_id,
+            &prefs,
+            &available,
+            &cooldowns,
+            &author,
+            coding.coder_family.as_deref(),
+        )?;
+
         // Carry forward a prior passing independent review if this candidate has the
         // exact same logical `patch-id` and intervening `base` commits touched disjoint
         // non-manifest files (verification on the new base has already passed above).
@@ -4238,6 +4320,15 @@ impl PipelineContext {
                 .await
             {
                 if prior_rev.head != head
+                    && prior_rev.review_detail.as_deref().is_some_and(|detail| {
+                        crate::pairing::matches_review_plan(
+                            detail,
+                            &author,
+                            &reviewer,
+                            independence,
+                            second.as_ref(),
+                        )
+                    })
                     && !has_owner_decisions
                     && self
                         .db
@@ -4314,31 +4405,6 @@ impl PipelineContext {
             }
         }
 
-        let coding = self
-            .db
-            .coding_session(&run.id, run.attempt)
-            .await?
-            .ok_or_else(|| anyhow!("The signed candidate has no matching coding assignment."))?;
-        let author = AgentActor {
-            provider: coding.provider.clone(),
-            model: coding.model.clone(),
-        };
-        let policy = self.config.load_agent_policy();
-        let stored_coding_prefs = serde_json::from_str::<Value>(&coding.preferences).ok();
-        let prefs = policy.effective_preferences(stored_coding_prefs.as_ref());
-
-        let now = self.db.now();
-        let now_unix = now.unix_timestamp() as f64;
-        let available = self.available_providers().await?;
-        let cooldowns = self.active_cooldowns(&policy, now_unix).await;
-        let (reviewer, independence) = policy.select_reviewer(
-            &prefs,
-            &available,
-            &cooldowns,
-            &author,
-            coding.coder_family.as_deref(),
-        )?;
-
         self.db
             .begin_review(
                 (reviewer.provider.clone(), reviewer.model.clone()),
@@ -4363,7 +4429,10 @@ impl PipelineContext {
         let schema_path = repo.join(".git").join("order-up-review-schema.json");
         std::fs::write(
             &schema_path,
-            serde_json::to_vec(&verdict_schema_with_decisions(&[], has_owner_decisions))?,
+            serde_json::to_vec(&ordered_review_schema(&verdict_schema_with_decisions(
+                &[],
+                has_owner_decisions,
+            )))?,
         )?;
 
         let mode = policy.mode_for_role(&reviewer.provider, "review")?;
@@ -4451,30 +4520,72 @@ impl PipelineContext {
             return Ok(());
         }
 
-        let raw_verdict = self
-            .paseo
-            .launch_structured_review(&LaunchReviewRequest {
-                run_id: run_uuid,
-                session: review_session,
-                role: "review".to_owned(),
-                head: head.to_owned(),
-                provider: reviewer.provider.clone(),
-                model: reviewer.model.clone(),
-                mode: mode.to_owned(),
-                cwd: repo.clone(),
-                prompt,
-                title: format!("order up review {}", &run.id[..run.id.len().min(8)]),
-                schema_path,
-                wait_timeout: "15m".to_owned(),
-                extra_env: Vec::new(),
-            })
-            .await?;
+        let request = LaunchReviewRequest {
+            run_id: run_uuid,
+            session: review_session,
+            role: "review".to_owned(),
+            head: head.to_owned(),
+            provider: reviewer.provider.clone(),
+            model: reviewer.model.clone(),
+            mode: mode.to_owned(),
+            cwd: repo.clone(),
+            prompt,
+            title: format!("order up review {}", &run.id[..run.id.len().min(8)]),
+            schema_path,
+            wait_timeout: "15m".to_owned(),
+            extra_env: Vec::new(),
+        };
+        let raw_verdict = self.paseo.launch_structured_review(&request).await?;
+        let (mut parsed, mut decision) =
+            evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions)?;
+        let primary = json!({"decision":decision,"findings":parsed.findings});
+        let mut second_record = None;
+        if let Some((actor, level)) = second {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            self.db
+                .remember_models(vec![(actor.provider.clone(), actor.model.clone())])
+                .await?;
+            let next = LaunchReviewRequest {
+                session: Uuid::new_v4(),
+                role: "second-review".into(),
+                mode: policy
+                    .mode_for_role(&actor.provider, "second-review")?
+                    .into(),
+                provider: actor.provider.clone(),
+                model: actor.model.clone(),
+                ..request
+            };
+            let raw = self.paseo.launch_structured_review(&next).await?;
+            let (other, outcome) = evaluate_verdict_with_decisions(&raw, &[], has_owner_decisions)?;
+            second_record = Some(json!({
+                "assignment_version": 1,
+                "role": "second-review",
+                "coder": author,
+                "reviewer": actor,
+                "independence": level.as_str(),
+                "decision": outcome,
+                "verdict": other,
+                "overlap": crate::pairing::overlap(&parsed.findings, &other.findings),
+            }));
+            if outcome == "escalate" || decision == "pass" {
+                decision = outcome;
+            }
+            parsed.verdict = decision.clone();
+            parsed.findings.extend(other.findings);
+            parsed.within_task_scope &= other.within_task_scope;
+            parsed.test_integrity.weakened |= other.test_integrity.weakened;
+            parsed.test_integrity.hardcoded_or_special_cased |=
+                other.test_integrity.hardcoded_or_special_cased;
+            if other.decisions_honored == Some(false) {
+                parsed.decisions_honored = Some(false);
+            }
+        }
 
         if self.owner_decisions_for_run(run).await? != owner_decisions {
             bail!("Owner decisions changed during review. Review the updated instructions before retrying.");
         }
-        let (mut parsed, mut decision) =
-            evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions)?;
         let specialist_outcomes = self
             .run_review_specialists(
                 run,
@@ -4611,6 +4722,12 @@ impl PipelineContext {
             "reviewer_usage": reviewer_telemetry.as_ref().and_then(|(u, _)| u.as_ref()),
             "verdict": parsed,
         });
+        // Only the combined outcome is an authorization receipt. Keep
+        // individual observations inside it so neither pass can stand alone.
+        review_detail["primary"] = primary;
+        if let Some(second) = second_record {
+            review_detail["second_review"] = second;
+        }
         if !disclosures.is_empty() {
             review_detail["coder"]["assumptions"] = serde_json::to_value(disclosures)?;
         }
@@ -5718,15 +5835,8 @@ pub fn format_review_pr_comment(head: &str, detail_json: Option<&str>) -> String
     let parsed: Option<Value> = detail_json.and_then(|s| serde_json::from_str(s).ok());
     let detail_obj = parsed.as_ref().and_then(Value::as_object);
 
-    // Handle carried-forward reviews (nested under `prior_review_detail`).
-    let prior_parsed: Option<Value> = detail_obj
-        .and_then(|m| m.get("prior_review_detail"))
-        .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str(s).ok());
-    let effective = prior_parsed
-        .as_ref()
-        .and_then(Value::as_object)
-        .or(detail_obj);
+    let original = detail_json.and_then(crate::pairing::original_assignment);
+    let effective = original.as_ref().and_then(Value::as_object);
 
     let reviewer_provider = effective
         .and_then(|m| m.get("reviewer"))

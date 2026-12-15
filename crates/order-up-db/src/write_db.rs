@@ -660,6 +660,22 @@ impl OrderUpWriteDb {
         Ok(row)
     }
 
+    #[sole_writer::write(conn, now)]
+    pub async fn reconcile_review_escapes(
+        &self,
+        days: u32,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        Ok(crate::review_escapes::reconcile(conn, days, &format_utc_seconds(now)).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_review_history(
+        &self,
+        evidence: Vec<(i64, bool, bool)>,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        Ok(crate::review_escapes::history(conn, &evidence, &format_utc_seconds(now)).await?)
+    }
+
     /// Atomically records the reviewer's model and moves the run to `reviewing`.
     #[sole_writer::write(conn, now)]
     pub async fn begin_review(
@@ -843,7 +859,10 @@ impl OrderUpWriteDb {
         &self,
         req: UpsertPrCiObservationRequest,
     ) -> std::result::Result<(), OrderWriteError> {
-        self.controller.upsert_pr_ci_observation(conn, &req).await
+        self.controller.upsert_pr_ci_observation(conn, &req).await?;
+        // PR observations can be replaced or deleted at the next poll.
+        crate::review_escapes::forge(conn, &req.run_id, &req.observed).await?;
+        Ok(())
     }
 
     #[sole_writer::write(conn)]
@@ -851,7 +870,10 @@ impl OrderUpWriteDb {
         &self,
         req: UpsertPrOwnerFeedbackRequest,
     ) -> std::result::Result<(), OrderWriteError> {
-        self.controller.upsert_pr_owner_feedback(conn, &req).await
+        self.controller.upsert_pr_owner_feedback(conn, &req).await?;
+        // PR observations can be replaced or deleted at the next poll.
+        crate::review_escapes::forge(conn, &req.run_id, &req.observed).await?;
+        Ok(())
     }
 
     #[sole_writer::write(conn)]

@@ -2089,3 +2089,46 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         assert!(call.args.iter().any(|arg| arg == "--background"));
     }
 }
+
+#[test]
+fn review_pairing_verdict_is_last_schema_property() {
+    use order_up_adapters::paseo::ordered_review_schema;
+    let disk = include_str!("../../../kitchen/review-schema.json");
+    let static_schema = verdict_schema(&[]);
+    let dynamic_schema = verdict_schema_with_decisions(&["login".into()], true);
+    for (schema, raw) in [
+        (&static_schema, disk.to_owned()),
+        (
+            &dynamic_schema,
+            serde_json::to_string(&ordered_review_schema(&dynamic_schema)).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            *schema
+        );
+        let normalized: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let last = normalized.rsplit_once("\"verdict\":").unwrap().1;
+        let verdict = last.strip_suffix("}}").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(verdict).unwrap(),
+            schema["properties"]["verdict"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_pairing_reads_standard_revert_and_squash_subject() {
+    let sha = "a".repeat(40);
+    let log = format!(
+        "b\0tree\0Revert something\0This reverts commit {sha}.\n\0\n{sha}\0tree\0Fix (#8)\0\0\n"
+    );
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(log.into_bytes())]);
+    let history = GitOps::new(runner)
+        .review_history(std::path::Path::new("."))
+        .await
+        .unwrap();
+    assert_eq!(history[0].reverts.as_ref(), Some(&sha));
+    assert_eq!(history[1].sha, sha);
+    assert!(history[1].matches_pr(8));
+}

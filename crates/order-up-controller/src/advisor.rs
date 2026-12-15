@@ -1757,6 +1757,8 @@ mod tests {
             },
         );
         let policy = AgentPolicy {
+            floors: Vec::new(),
+            pairing: None,
             use_builder_policy: false,
             cooldown_hours: 4,
             default_order: vec!["claude".into(), "codex".into()],

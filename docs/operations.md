@@ -314,6 +314,8 @@ List the cases offline before selecting a suite. Each fault suite contains five 
 
 Use local Paseo providers that can review temporary Git checkouts.
 The isolated kitchen providers require controller-managed session directories.
+For real changes, [compare reviewer pairings and escape signals](review.md#compare-reviewer-pairings).
+
 To compare two models on one pair, run
 
 ```sh

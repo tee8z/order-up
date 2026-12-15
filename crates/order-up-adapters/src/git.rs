@@ -58,6 +58,21 @@ pub struct VerifiedPrTree {
     pub tree: String,
 }
 
+/// First-parent target history used to attribute post-review failures.
+#[derive(Debug)]
+pub struct ReviewCommit {
+    pub sha: String,
+    pub tree: String,
+    pub reverts: Option<String>,
+    pub subject: String,
+}
+
+impl ReviewCommit {
+    pub fn matches_pr(&self, number: u64) -> bool {
+        is_pr_subject(&self.subject, number)
+    }
+}
+
 fn is_pr_subject(subject: &str, pr: u64) -> bool {
     subject.ends_with(&format!("(#{pr})"))
         || subject.starts_with(&format!("Merge pull request #{pr} "))
@@ -187,6 +202,39 @@ impl GitOps {
             Duration::from_secs(30),
         )
         .await
+    }
+
+    /// Newest first, including the standard Git revert trailer.
+    pub async fn review_history(&self, repo: &Path) -> AdapterResult<Vec<ReviewCommit>> {
+        let log = self
+            .run_git(
+                repo,
+                &[
+                    "log",
+                    "--first-parent",
+                    "--max-count=1000",
+                    "--format=%H%x00%T%x00%s%x00%b%x00",
+                    "HEAD",
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        let fields: Vec<_> = log.split('\0').collect();
+        Ok(fields
+            .chunks_exact(4)
+            .map(|entry| ReviewCommit {
+                sha: entry[0].trim().to_owned(),
+                tree: entry[1].to_owned(),
+                subject: entry[2].to_owned(),
+                reverts: entry[3].lines().find_map(|line| {
+                    let sha = line
+                        .strip_prefix("This reverts commit ")?
+                        .trim_end_matches(['.', ',']);
+                    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| sha.to_owned())
+                }),
+            })
+            .collect())
     }
 
     /// Match recent first-parent commits against both sides of a verified change.

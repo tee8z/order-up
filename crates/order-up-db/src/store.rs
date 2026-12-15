@@ -1643,15 +1643,31 @@ impl OrderUpReadStore {
                 .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
                 .map_err(db_err)?;
 
-        let rounds = sqlx::query(
-            "SELECT run_id, attempt, round, kind, outcome, reviewer_provider, detail FROM rounds",
+        // A read-only dashboard can precede the controller's review migration.
+        // Preserve historical verdicts even when attribution is unavailable.
+        let has_publications: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='review_publications')",
         )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let rounds = sqlx::query(if has_publications {
+            "SELECT r.run_id, r.attempt, r.round, r.kind, r.outcome, r.reviewer_provider, r.detail,
+                p.review_id IS NOT NULL AS published,
+                (SELECT group_concat(signal) FROM review_escapes e WHERE e.review_id=r.id) signals
+             FROM rounds r LEFT JOIN review_publications p ON p.review_id=r.id"
+        } else {
+            "SELECT run_id, attempt, round, kind, outcome, reviewer_provider, detail,
+                    0 AS published, NULL AS signals FROM rounds"
+        })
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?
         .into_iter()
         .map(|r| {
             Ok(MetricsRoundRow {
+                published: r.try_get("published")?,
+                signals: r.try_get("signals")?,
                 run_id: r.try_get("run_id")?,
                 attempt: r.try_get("attempt")?,
                 round: r.try_get("round")?,
@@ -2952,6 +2968,8 @@ pub struct MetricsPublishedPrRow {
 
 #[derive(Debug, Clone)]
 pub struct MetricsRoundRow {
+    pub published: bool,
+    pub signals: Option<String>,
     pub run_id: String,
     pub attempt: i64,
     pub round: i64,
