@@ -45,3 +45,22 @@ Look for verification, regression proof, browser acceptance, test integrity and 
 In the [hosted workflow](buzz-paseo.md), the sandbox opens the draft first.
 Check the exact commit on GitHub and keep `remote_ci_require_checks` enabled.
 Before merging, [The Pass](delivery.md) checks the candidate against the current base.
+
+## Trace task criteria to checks
+
+For controller-created PRs, give each criterion a short public ID in the task description.
+Put the check key at the end of the same line.
+
+```text
+[AC-mul] Multiply two integers correctly [check:verification/unit]
+[AC-save] Display the saved value after reload [check:browser/save]
+[AC-docs] Document the change
+```
+
+Use `quick/<stage>`, `verification/<stage>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
+Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and check key.
+The PR shows up to 64 IDs with the recorded check result for the verified commit.
+Local stages inherit their round result. Skipped stages show `NOT_RUN`.
+Missing records show `NO_EVIDENCE`. Missing links show `UNMAPPED`.
+The controller omits private task prose. Reviewers still assess whether each check exercises its criterion.
+Existing tasks without links get a manual coverage reminder. Publication rules stay unchanged.

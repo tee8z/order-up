@@ -63,6 +63,41 @@ fn original_review(raw: &str, head: &str) -> Option<(String, Value)> {
 #[derive(Debug, Clone, Default)]
 pub struct OrderUpReadStore;
 
+// Use the same candidate set before ordering, limiting and counting. Historical
+// reads skip the freshness join entirely. Both query variants are SQL literals.
+macro_rules! lesson_query {
+    ($at:expr, $query:literal) => {
+        match $at {
+            Some(at) => sqlx::query(concat!(
+                "WITH lesson_clock(ts) AS (VALUES (?)),
+                 lesson_source AS (
+                    SELECT l.* FROM work_lessons l
+                    LEFT JOIN (
+                        SELECT target_id, scope, trim(rule_ref) AS rule_key,
+                               MAX(unixepoch(created_at)) AS decision_at
+                        FROM work_lessons
+                        WHERE explicitness = 'instructed' AND trim(rule_ref) <> ''
+                          AND unixepoch(created_at) <= (SELECT ts FROM lesson_clock)
+                        GROUP BY target_id, scope, trim(rule_ref)
+                    ) d ON d.target_id = l.target_id AND d.scope = l.scope
+                         AND d.rule_key = trim(l.rule_ref)
+                    WHERE unixepoch(l.created_at) <= (SELECT ts FROM lesson_clock)
+                      AND (l.explicitness IN ('instructed', 'stated')
+                           OR unixepoch(l.created_at) >= (SELECT ts FROM lesson_clock) - 86400 *
+                              CASE l.explicitness WHEN 'observed' THEN 90 ELSE 30 END)
+                      AND (d.decision_at IS NULL OR unixepoch(l.created_at) >= d.decision_at)
+                 ) ",
+                $query
+            ))
+            .bind(at),
+            None => sqlx::query(concat!(
+                "WITH lesson_source AS (SELECT * FROM work_lessons) ",
+                $query
+            )),
+        }
+    };
+}
+
 impl OrderUpReadStore {
     pub async fn existing_tables(&self, conn: &mut SqliteConnection) -> Result<HashSet<String>> {
         let rows = sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -2219,32 +2254,54 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<WorkLesson>> {
+        self.reusable_work_lessons(
+            conn,
+            target_id,
+            limit,
+            time::OffsetDateTime::now_utc(),
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn reusable_work_lessons(
+        &self,
+        conn: &mut SqliteConnection,
+        target_id: Option<&str>,
+        limit: i64,
+        now: time::OffsetDateTime,
+        consolidate: bool,
+    ) -> Result<Vec<WorkLesson>> {
         if !self.has_work_lessons_table(conn).await? {
             return Ok(Vec::new());
         }
         let target_f = target_id.map(str::trim).filter(|s| !s.is_empty());
-        let rows = sqlx::query(
+        let as_of = Some(now.unix_timestamp());
+        let rows = lesson_query!(
+            as_of,
             "SELECT id, target_id, run_id, attempt, issue_ref, pr_url, source_kind,
                     explicitness, scope, rule_ref, repeat_violation,
                     deterministic_check_candidate, summary, file_path,
                     created_at, consolidated_at
-             FROM work_lessons
+             FROM lesson_source
              WHERE (? IS NULL OR target_id = ?)
-               AND consolidated_at IS NULL
+               AND (? = 0 OR consolidated_at IS NULL)
              ORDER BY
-               CASE explicitness
+               CASE WHEN ? THEN CASE explicitness
                  WHEN 'instructed' THEN 0
                  WHEN 'stated' THEN 1
                  WHEN 'observed' THEN 2
                  WHEN 'inferred' THEN 3
                  ELSE 4
-               END ASC,
+               END ELSE 0 END ASC,
                created_at DESC,
                id DESC
-             LIMIT ?",
+             LIMIT ?"
         )
         .bind(target_f)
         .bind(target_f)
+        .bind(consolidate)
+        .bind(consolidate)
         .bind(limit.clamp(1, 500))
         .fetch_all(&mut *conn)
         .await
@@ -2266,10 +2323,23 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         limit: i64,
     ) -> Result<ConsolidationBrief> {
+        self.consolidation_brief_at(conn, target_id, limit, time::OffsetDateTime::now_utc())
+            .await
+    }
+
+    pub(crate) async fn consolidation_brief_at(
+        &self,
+        conn: &mut SqliteConnection,
+        target_id: Option<&str>,
+        limit: i64,
+        now: time::OffsetDateTime,
+    ) -> Result<ConsolidationBrief> {
         let clamped = limit.clamp(1, 500);
-        let summary = self.summarize_work_lessons(conn, target_id, true).await?;
+        let summary = self
+            .lesson_summary(conn, target_id, true, Some(now))
+            .await?;
         let lessons = self
-            .list_work_lessons_for_consolidation(conn, target_id, clamped)
+            .reusable_work_lessons(conn, target_id, clamped, now, true)
             .await?;
         Ok(build_consolidation_brief(
             target_id,
@@ -2288,24 +2358,34 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         unconsolidated_only: bool,
     ) -> Result<WorkLessonSummary> {
+        self.lesson_summary(conn, target_id, unconsolidated_only, None)
+            .await
+    }
+
+    async fn lesson_summary(
+        &self,
+        conn: &mut SqliteConnection,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+        at: Option<time::OffsetDateTime>,
+    ) -> Result<WorkLessonSummary> {
+        let as_of = at.map(time::OffsetDateTime::unix_timestamp);
         if !self.has_work_lessons_table(conn).await? {
             return Ok(WorkLessonSummary::default());
         }
         let target_f = target_id.map(str::trim).filter(|s| !s.is_empty());
         let unconsolidated_flag = if unconsolidated_only { 1i64 } else { 0i64 };
 
-        let row = sqlx::query(
-            "SELECT
+        let row = lesson_query!(as_of, "SELECT
                 COUNT(*) AS total_lessons,
                 COALESCE(SUM(CASE WHEN consolidated_at IS NULL THEN 1 ELSE 0 END), 0) AS unconsolidated_lessons,
                 COALESCE(SUM(CASE WHEN source_kind = 'review_finding' AND id NOT LIKE 'review-efficiency:%' THEN 1 ELSE 0 END), 0) AS review_findings,
                 COALESCE(SUM(CASE WHEN repeat_violation != 0 THEN 1 ELSE 0 END), 0) AS repeat_violations,
                 COALESCE(SUM(CASE WHEN source_kind = 'review_finding' AND id NOT LIKE 'review-efficiency:%' AND repeat_violation != 0 THEN 1 ELSE 0 END), 0) AS review_repeat_violations,
                 COALESCE(SUM(CASE WHEN deterministic_check_candidate != 0 THEN 1 ELSE 0 END), 0) AS deterministic_check_candidates
-             FROM work_lessons
+             FROM lesson_source
              WHERE (? IS NULL OR target_id = ?)
-               AND (? = 0 OR consolidated_at IS NULL)",
-        )
+               AND (? = 0 OR consolidated_at IS NULL)")
         .bind(target_f)
         .bind(target_f)
         .bind(unconsolidated_flag)
@@ -2338,18 +2418,19 @@ impl OrderUpReadStore {
             .map_err(db_err)?
             .max(0) as u64;
 
-        let by_kind_rows = sqlx::query(
+        let by_kind_rows = lesson_query!(
+            as_of,
             "SELECT CASE
                         WHEN source_kind = 'review_finding' AND id LIKE 'review-efficiency:%'
                         THEN 'efficiency_review'
                         ELSE source_kind
                     END AS effective_source_kind,
                     COUNT(*) AS cnt
-             FROM work_lessons
+             FROM lesson_source
              WHERE (? IS NULL OR target_id = ?)
                AND (? = 0 OR consolidated_at IS NULL)
              GROUP BY effective_source_kind
-             ORDER BY effective_source_kind ASC",
+             ORDER BY effective_source_kind ASC"
         )
         .bind(target_f)
         .bind(target_f)
@@ -2364,15 +2445,16 @@ impl OrderUpReadStore {
             by_source_kind.insert(kind, cnt);
         }
 
-        let unconsolidated_target_rows = sqlx::query(
+        let unconsolidated_target_rows = lesson_query!(
+            as_of,
             "SELECT target_id, COUNT(*) AS cnt
-             FROM work_lessons
+             FROM lesson_source
              WHERE consolidated_at IS NULL
                AND target_id IS NOT NULL
                AND target_id != ''
                AND (? IS NULL OR target_id = ?)
              GROUP BY target_id
-             ORDER BY cnt DESC, target_id ASC",
+             ORDER BY cnt DESC, target_id ASC"
         )
         .bind(target_f)
         .bind(target_f)
@@ -2388,9 +2470,10 @@ impl OrderUpReadStore {
             }
         }
 
-        let top_rule_rows = sqlx::query(
+        let top_rule_rows = lesson_query!(
+            as_of,
             "SELECT rule_ref, COUNT(*) AS cnt
-             FROM work_lessons
+             FROM lesson_source
              WHERE repeat_violation = 1
                AND rule_ref IS NOT NULL
                AND rule_ref != ''
@@ -2398,7 +2481,7 @@ impl OrderUpReadStore {
                AND (? = 0 OR consolidated_at IS NULL)
              GROUP BY rule_ref
              ORDER BY cnt DESC, rule_ref ASC
-             LIMIT 20",
+             LIMIT 20"
         )
         .bind(target_f)
         .bind(target_f)

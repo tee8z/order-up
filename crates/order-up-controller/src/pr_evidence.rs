@@ -78,7 +78,12 @@ pub fn unrun_manifest_triggers(policy: &StagePlan) -> BTreeMap<String, Vec<Strin
 
 /// Renders a deterministic, sanitized GitHub PR body from persisted run evidence.
 pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
+    render_pr_body_with_criteria(input, "")
+}
+
+pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions: &str) -> String {
     let mut rows: Vec<(String, &'static str, String)> = Vec::new();
+    let mut checks = BTreeMap::new();
     let mut limitations: Vec<String> = Vec::new();
 
     let verifier_inputs = input
@@ -159,6 +164,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
 
     if is_remote_ci {
         if full_round.is_some() {
+            checks.insert("remote-ci".to_owned(), full_status);
             rows.push((
                 "`remote-ci`".to_owned(),
                 full_status,
@@ -172,6 +178,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
         );
     } else {
         for stage in &quick_run {
+            checks.insert(format!("quick/{stage}"), quick_status);
             let details = input
                 .stage_matrix_counts
                 .get(stage)
@@ -184,6 +191,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
             ));
         }
         for stage in &quick_skipped {
+            checks.insert(format!("quick/{stage}"), "NOT_RUN");
             rows.push((
                 format!("`quick` · `{}`", sanitize_cell(stage)),
                 "NOT_RUN",
@@ -193,6 +201,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
 
         if !verif_run.is_empty() {
             for stage in &verif_run {
+                checks.insert(format!("verification/{stage}"), full_status);
                 let details = input
                     .stage_matrix_counts
                     .get(stage)
@@ -219,6 +228,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
             rows.push(("`verification`".to_owned(), full_status, detail));
         }
         for stage in &verif_skipped {
+            checks.insert(format!("verification/{stage}"), "NOT_RUN");
             rows.push((
                 format!("`verification` · `{}`", sanitize_cell(stage)),
                 "NOT_RUN",
@@ -280,6 +290,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
                 )
             })
             .unwrap_or_else(|| "baseline FAILED → candidate ok".to_owned());
+        checks.insert("regression-proof".to_owned(), status);
         rows.push(("`regression-proof`".to_owned(), status, detail_text));
     }
 
@@ -318,6 +329,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
                 )
             })
             .unwrap_or_else(|| "static manifest & skill validation passed".to_owned());
+        checks.insert("bootstrap-verify".to_owned(), status);
         rows.push(("`bootstrap-verify`".to_owned(), status, detail_text));
     }
 
@@ -335,6 +347,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
         }
         for (criterion, step) in sorted {
             let status = if step == 0 { "PASS" } else { "FAIL" };
+            checks.insert(format!("browser/{criterion}"), status);
             rows.push((
                 format!("`browser` · `{}`", sanitize_cell(criterion)),
                 status,
@@ -418,6 +431,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
                 }
             }
         }
+        checks.insert("independent-review".to_owned(), status);
         rows.push((
             "`independent-review`".to_owned(),
             status,
@@ -511,6 +525,8 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
         out.push_str(&format!("| {check} | {status} | {details} |\n"));
     }
 
+    render_acceptance(&mut out, instructions, &checks, input.evidence_unavailable);
+
     // Test integrity section.
     out.push_str("\n## Test integrity\n");
     match input.test_integrity {
@@ -580,6 +596,61 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
         input.deployment
     ));
     out
+}
+
+/// Only export short public identifiers. Task prose may contain private tracker data.
+/// Resolve raw keys before any Markdown escaping or display truncation.
+fn render_acceptance(
+    out: &mut String,
+    instructions: &str,
+    checks: &BTreeMap<String, &'static str>,
+    unavailable: bool,
+) {
+    let valid = |s: &str| {
+        (1..=80).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+    };
+    let mut count = 0;
+    out.push_str("\n## Acceptance evidence\n\n");
+    for line in instructions.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        let line = line
+            .strip_prefix("[ ] ")
+            .or_else(|| line.strip_prefix("[x] "))
+            .unwrap_or(line);
+        let Some(rest) = line.strip_prefix("[AC-") else {
+            continue;
+        };
+        if count == 0 {
+            out.push_str("| Criterion | Check | Recorded result |\n| --- | --- | --- |\n");
+        }
+        if count == 64 {
+            out.push_str("\nAdditional criteria omitted. Inspect the original task.\n");
+            break;
+        }
+        count += 1;
+        let Some((id, text)) = rest.split_once(']').filter(|(id, _)| valid(id)) else {
+            out.push_str("| Invalid ID | — | UNMAPPED |\n");
+            continue;
+        };
+        let key = text
+            .rsplit_once("[check:")
+            .and_then(|(_, s)| s.strip_suffix(']'))
+            .filter(|s| valid(s));
+        let (label, result) = match key {
+            Some(key) if !unavailable && checks.contains_key(key) => {
+                (format!("`{key}`"), checks[key])
+            }
+            Some(_) => ("—".to_owned(), "NO_EVIDENCE"),
+            None => ("—".to_owned(), "UNMAPPED"),
+        };
+        out.push_str(&format!("| `AC-{id}` | {label} | {result} |\n"));
+    }
+    if count == 0 {
+        out.push_str("No explicit criterion links. Check task coverage manually.\n");
+    }
 }
 
 fn string_array(val: Option<&Value>) -> Vec<String> {
@@ -708,7 +779,7 @@ mod tests {
         matrix_counts.insert("test".to_owned(), 2);
         let integrity = BTreeMap::new();
 
-        let body = render_pr_body(&PrBodyInput {
+        let body = render_pr_body_with_criteria(&PrBodyInput {
             title: "Fix midnight UTC boundary",
             identifier: "LAB-125",
             head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -722,8 +793,14 @@ mod tests {
             changed_files: Some(2),
             unrun_trigger_stages: unrun,
             stage_matrix_counts: matrix_counts,
-        });
+        },"[AC-date] private text [check:verification/test]\n- [AC-save] save [check:browser/save]\n[AC-skip] [check:verification/wasm]\n[AC-gap] private text\n[AC-other] [check:verification/missing]");
 
+        assert!(body.contains("| `AC-date` | `verification/test` | PASS |"));
+        assert!(body.contains("| `AC-save` | `browser/save` | PASS |"));
+        assert!(body.contains("| `AC-skip` | `verification/wasm` | NOT_RUN |"));
+        assert!(body.contains("| `AC-gap` | — | UNMAPPED |"));
+        assert!(body.contains("| `AC-other` | — | NO_EVIDENCE |"));
+        assert!(!body.contains("private text"));
         assert!(body.contains("Implements LAB-125."));
         assert!(body.contains("## Verification"));
         assert!(body.contains("| `quick` · `fmt` | PASS |"));
@@ -742,6 +819,33 @@ mod tests {
         assert!(body.contains("`src/day.rs:14` — Consider a doc comment \\| avoid newlines"));
         assert!(body.contains("Merge through all required checks."));
         assert!(body.contains("Deployment: Manual."));
+    }
+
+    #[test]
+    fn acceptance_never_infers_a_pass_from_task_text_or_missing_records() {
+        let checks = BTreeMap::from([
+            ("verification/unit".into(), "PASS"),
+            ("browser/edit".into(), "FAIL"),
+        ]);
+        let mut out = String::new();
+        render_acceptance(
+            &mut out,
+            "[AC-one] [check:verification/unit]",
+            &checks,
+            true,
+        );
+        assert!(out.contains("NO_EVIDENCE"));
+        assert!(!out.contains("PASS"));
+        out.clear();
+        render_acceptance(
+            &mut out,
+            "- [x] [AC-two] PASS [check:browser/edit]\n[AC-bad|id] [check:verification/unit]",
+            &checks,
+            false,
+        );
+        assert!(out.contains("| `AC-two` | `browser/edit` | FAIL |"));
+        assert!(out.contains("Invalid ID"));
+        assert!(!out.contains("PASS"));
     }
 
     #[test]

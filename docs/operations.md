@@ -113,12 +113,12 @@ Discovery never queues coding, opens PRs or deploys changes.
 ## Turn recurring findings into regression checks
 
 In **Health**, open **Proposed regression checks** and compare the two linked runs.
-Health scans the latest 500 lessons across all targets. A proposal requires two distinct runs for the same target and rule.
+Health scans the latest 500 [eligible lessons](self-correction.md#lesson-freshness) across all targets. A proposal requires two distinct runs for the same target and rule.
 Both findings must be observed repository or area reviews flagged as repeat violations and candidates for a deterministic check.
 Owner preferences, inferred lessons and efficiency suggestions are excluded. Consolidating guidance leaves the evidence available.
 
 Select **Queue or open upkeep run** to request a test, lint or focused API change.
-The controller rechecks the latest 500 lessons for the selected target. Refresh Health if newer findings replaced either example.
+The controller rechecks the latest 500 [eligible lessons](self-correction.md#lesson-freshness) for the selected target. Refresh Health if newer findings replaced either example.
 Submitting the same pair reopens the same run. A second run for the same rule cannot start while the first is open.
 The agent must explain how the check catches the mistake and accepts the corrected case.
 Normal verification, protected paths, independent review and draft PR requirements apply.

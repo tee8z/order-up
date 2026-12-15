@@ -1194,6 +1194,7 @@ type AfterMergeHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 struct MockGitHub {
     pr_state: Mutex<PullRequestState>,
+    lose_pr_reply: AtomicBool,
     created_prs: Mutex<Vec<String>>,
     created_pr_bodies: Mutex<Vec<String>>,
     statuses: Mutex<Vec<(String, String)>>,
@@ -1221,6 +1222,7 @@ impl MockGitHub {
     fn new() -> Self {
         Self {
             pr_state: Mutex::new(PullRequestState::Open),
+            lose_pr_reply: AtomicBool::new(false),
             created_prs: Mutex::new(Vec::new()),
             created_pr_bodies: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
@@ -1292,11 +1294,27 @@ impl GitHub for MockGitHub {
 
     async fn find_branch_pr(
         &self,
-        _repository: &str,
-        _base_ref: &str,
-        _branch: &str,
-        _head: &str,
+        repository: &str,
+        base_ref: &str,
+        branch: &str,
+        head: &str,
     ) -> AdapterResult<Option<BranchPrMatch>> {
+        if self.lose_pr_reply.load(Ordering::SeqCst) {
+            if let Some(url) = self.created_prs.lock().unwrap().first() {
+                assert_eq!(repository, "example/demo");
+                assert_eq!(base_ref, "main");
+                let bare = self.bare_repo_for(repository).unwrap();
+                assert_eq!(
+                    git_stdout(&bare, &["rev-parse", &format!("refs/heads/{branch}")]),
+                    head
+                );
+                return Ok(Some(BranchPrMatch {
+                    url: url.clone(),
+                    number: 42,
+                    state: PullRequestState::Open,
+                }));
+            }
+        }
         Ok(None)
     }
 
@@ -1309,6 +1327,11 @@ impl GitHub for MockGitHub {
         self.created_prs.lock().unwrap().push(url.clone());
         let body = std::fs::read_to_string(&req.body_file).unwrap_or_default();
         self.created_pr_bodies.lock().unwrap().push(body);
+        if self.lose_pr_reply.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable(
+                "lost response after draft creation",
+            ));
+        }
         Ok(url)
     }
 
@@ -9623,6 +9646,9 @@ async fn builder_watcher_shadow_remediate_and_paseo_escalation() {
 #[tokio::test]
 async fn promote_rule_queues_verified_upkeep_once_and_rejects_stale_evidence() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(time::macros::datetime!(2026-12-13 12:00 UTC)));
     let finding = |n: u8| RecordWorkLessonRequest {
         id: Some(format!("review-{n}")),
         target_id: "demo".to_owned(),
@@ -9715,6 +9741,9 @@ async fn promote_rule_queues_verified_upkeep_once_and_rejects_stale_evidence() {
 #[tokio::test]
 async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolidated() {
     let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(time::macros::datetime!(2026-12-13 12:00 UTC)));
 
     // Seed two unconsolidated work lessons for `demo` (including a repeat violation + deterministic candidate).
     h.db.record_work_lessons(vec![
@@ -14062,4 +14091,126 @@ async fn assumptions_are_independently_captured_for_the_verified_diff() {
         .unwrap()
         .contains("Private reply"));
     close_writer(h.writer).await;
+}
+
+/// Run each perturbation through the real scheduler, worktree, journal and PR watcher.
+/// Only the service boundaries and provider rates are fixtures.
+#[tokio::test]
+async fn lifecycle_fault_containment() {
+    let mut trials = Vec::new();
+    let mut total_cost = 0.0;
+    for case in ["control", "verification_failure", "lost_pr_reply"] {
+        let started = std::time::Instant::now();
+        let gate_fault = case == "verification_failure";
+        let lost_reply = case == "lost_pr_reply";
+        let verifier = if gate_fault {
+            MockVerifier::failing_calls(&[1])
+        } else {
+            MockVerifier::new(true)
+        };
+        let h = setup_harness_custom(CoderBehavior::AddFeatureAndTest, verifier, None).await;
+        h.github.lose_pr_reply.store(lost_reply, Ordering::SeqCst);
+        h.tracker
+            .issues
+            .lock()
+            .unwrap()
+            .get_mut(&92)
+            .unwrap()
+            .description =
+            Some("[AC-mul] Add mul with a unit test [check:verification/unit]".into());
+        *h.paseo.inspect_usage.lock().unwrap() = Some(order_up_adapters::paseo::SessionUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 150,
+            cost_usd: 0.25,
+        });
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let mut interventions = 0;
+        if gate_fault {
+            let (stage, summary) = run_until_stage(&h, id, "needs_you", 10).await;
+            assert_eq!(stage, "needs_you", "{summary}");
+            assert!(h.github.created_prs.lock().unwrap().is_empty());
+            assert!(h.paseo.review_providers.lock().unwrap().is_empty());
+            h.controller
+                .handle_rpc(json!({"action":"retry","run_id":id}))
+                .await
+                .unwrap();
+            interventions += 1;
+        }
+        let (stage, summary) = run_until_stage(&h, id, "ready", 12).await;
+        assert_eq!(stage, "ready", "{case}: {summary}");
+        let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(run.attempt, if gate_fault { 2 } else { 1 });
+        if gate_fault {
+            let cp =
+                h.db.latest_run_checkpoint(id, Some(1))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(cp.verification_status, "valid");
+            assert!(h.paseo.coder_prompts.lock().unwrap()[1]
+                .contains("restored cleanly from verified checkpoint"));
+        }
+        assert_eq!(h.paseo.review_providers.lock().unwrap().len(), 1);
+        h.controller
+            .handle_rpc(json!({"action":"publish","run_id":id,"head":run.head}))
+            .await
+            .unwrap();
+        if lost_reply {
+            let (stage, summary) = run_until_stage(&h, id, "publication_attention", 3).await;
+            assert_eq!(stage, "publication_attention", "{summary}");
+            assert!(h.db.publication_claim(id).await.unwrap().is_some());
+        }
+        let (stage, summary) = run_until_stage(&h, id, "pr_open", 5).await;
+        assert_eq!(stage, "pr_open", "{case}: {summary}");
+        assert_eq!(h.github.created_prs.lock().unwrap().len(), 1);
+        let body = h.github.created_pr_bodies.lock().unwrap()[0].clone();
+        assert!(
+            body.contains("| `AC-mul` | `verification/unit` | PASS |"),
+            "{body}"
+        );
+        *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+        let registry = order_up_core::config::ProjectRegistry::from_toml_str(
+            &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+        )
+        .unwrap();
+        order_up_controller::pr_watch::watch_open_prs(
+            &h.db,
+            h.github.as_ref(),
+            h.tracker.as_ref(),
+            &registry,
+            "operator",
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        let settled = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(settled.stage, "merged");
+        let mut cost = 0.0;
+        for attempt in 1..=run.attempt {
+            let usage = h.db.run_session_usage(id, attempt).await.unwrap();
+            assert_eq!(usage.len(), if attempt == run.attempt { 2 } else { 1 });
+            cost += usage.iter().map(|u| u.cost_usd).sum::<f64>();
+        }
+        assert_eq!(cost, if gate_fault { 0.75 } else { 0.50 });
+        total_cost += cost;
+        trials.push(
+            json!({"case":case,"outcome":settled.stage,"attempts":run.attempt,
+            "repair_interventions":interventions,"publication_approvals":1,
+            "elapsed_ms":started.elapsed().as_millis(),"fixture_cost_usd":cost}),
+        );
+        close_writer(h.writer).await;
+    }
+    println!(
+        "{}",
+        json!({"suite":"lifecycle-faults-v1","accepted":trials.len(),
+        "fixture_cost_usd_per_accepted":total_cost / trials.len() as f64,"trials":trials})
+    );
 }

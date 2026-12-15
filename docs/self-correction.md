@@ -32,6 +32,15 @@ For the export bug, the proposed skill might tell agents to check the saved curs
 The [consolidation prompt](../kitchen/prompts/skill-consolidate-v1.txt) keeps personal preferences separate and treats lesson text as untrusted input.
 It asks the agent to propose changes to verification policy separately.
 
+## Lesson freshness
+
+The historical lesson list keeps all records.
+Consolidation and regression proposals use observed lessons for 90 days and inferred lessons for 30 days.
+Stated preferences and instructions have no age limit.
+A newer instruction supersedes older lessons with the same target, scope and nonempty rule reference.
+Consolidated instructions still supersede those lessons. Invalid or future timestamps cannot supply evidence.
+The controller checks freshness again when someone requests a proposal.
+
 ## When a rule deserves a test
 
 A test can reproduce the bug by interrupting an export, retrying it and checking each row appears once.

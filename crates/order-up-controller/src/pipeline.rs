@@ -61,7 +61,7 @@ use crate::integrity::{
     requires_attention, scan_commit_range_secrets, scan_staged_secrets,
 };
 use crate::pr_evidence::{
-    render_pr_body, stage_env_matrix_counts, unrun_manifest_triggers, PrBodyInput,
+    render_pr_body_with_criteria, stage_env_matrix_counts, unrun_manifest_triggers, PrBodyInput,
 };
 use crate::stages::plan_from_repo_with_fallback;
 
@@ -4712,21 +4712,24 @@ impl PipelineContext {
                 } else {
                     (None, None, BTreeMap::new(), BTreeMap::new())
                 };
-            let body_text = render_pr_body(&PrBodyInput {
-                title: &run.title,
-                identifier: &run.identifier,
-                head,
-                tree,
-                base: run.base.as_deref(),
-                deployment: &profile.deployment,
-                consolidation_note: &consolidation_note,
-                records: &records,
-                evidence_unavailable,
-                test_integrity: test_integrity.as_ref(),
-                changed_files,
-                unrun_trigger_stages,
-                stage_matrix_counts,
-            });
+            let body_text = render_pr_body_with_criteria(
+                &PrBodyInput {
+                    title: &run.title,
+                    identifier: &run.identifier,
+                    head,
+                    tree,
+                    base: run.base.as_deref(),
+                    deployment: &profile.deployment,
+                    consolidation_note: &consolidation_note,
+                    records: &records,
+                    evidence_unavailable,
+                    test_integrity: test_integrity.as_ref(),
+                    changed_files,
+                    unrun_trigger_stages,
+                    stage_matrix_counts,
+                },
+                &run.instructions,
+            );
             std::fs::write(&body_path, body_text)?;
 
             let created_pr_url = match self

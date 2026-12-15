@@ -47,3 +47,16 @@ Use [event history](observability.md#trace-an-attempt) to compare the failing co
 Resolve missing access, unavailable dependencies or contradictory instructions before retrying.
 
 If the controller itself is down, follow [local controller recovery](operations.md#recover-a-local-controller).
+
+## Compare recovery with a clean run
+
+Compare a clean task, a checkpoint retry after failed verification, and a lost draft creation response.
+
+```sh
+cargo test --locked -p order-up-controller --test full_pipeline lifecycle_fault_containment -- --exact --nocapture
+```
+
+Each trial uses temporary Git repositories, SQLite and the controller through simulated merge settlement.
+The test requires successful verification, independent review and one draft per trial.
+The JSON report separates repair interventions from ordinary publication approvals and sums recorded usage across attempts.
+Elapsed time measures the test harness. Costs use synthetic session prices. Provider, verifier, tracker and GitHub responses are simulated.

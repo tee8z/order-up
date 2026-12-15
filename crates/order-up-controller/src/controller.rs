@@ -4991,7 +4991,8 @@ impl Controller {
         let lessons = self
             .deps
             .db
-            .list_work_lessons(Some(target), false, 500)
+            .read_handle()
+            .promotion_lessons(Some(target), self.deps.db.now())
             .await?;
         let proposal = rule_promotions(&lessons)
             .into_iter()
