@@ -299,6 +299,40 @@ pub struct QueueReviewRevisionRequest {
     pub outbox_notice: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueLandConflictRecoveryRequest {
+    pub run_id: String,
+    pub pr_url: String,
+    pub target_id: String,
+    pub profile_hash: String,
+    pub from_head: String,
+    pub max_attempts: i64,
+    pub max_recoveries: i64,
+    pub detail_json: String,
+    pub summary: String,
+    pub outbox_notice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueLandConflictOutcome {
+    Queued {
+        from_attempt: i64,
+        recovery_index: i64,
+    },
+    Skipped(&'static str),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteLandConflictRecoveryRequest {
+    pub run_id: String,
+    pub attempt: i64,
+    pub round_id: i64,
+    pub head: String,
+    pub branch: String,
+    pub pr_url: String,
+    pub summary: String,
+}
+
 /// A controller-recorded instruction, with the timestamp used to merge tracker replies.
 #[derive(Debug, Clone)]
 pub struct OwnerDecision {
@@ -1248,6 +1282,197 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         Ok(true)
+    }
+
+    /// Atomically queue one bounded, strike-free conflict-resolution attempt for a
+    /// controller-owned `pr_open` run whose PR hit a direct rebase conflict in The Pass.
+    pub async fn queue_land_conflict_recovery(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &QueueLandConflictRecoveryRequest,
+        now: OffsetDateTime,
+    ) -> Result<QueueLandConflictOutcome> {
+        if req.max_recoveries <= 0 {
+            return Ok(QueueLandConflictOutcome::Skipped("disabled"));
+        }
+        let Some(run) = self.read.run_by_id(conn, &req.run_id).await? else {
+            return Ok(QueueLandConflictOutcome::Skipped("run_not_found"));
+        };
+        if run.stage != "pr_open" {
+            return Ok(QueueLandConflictOutcome::Skipped("not_pr_open"));
+        }
+        if run.is_cancelled() {
+            return Ok(QueueLandConflictOutcome::Skipped("cancelled"));
+        }
+        if !run.stage_id.is_empty() || run.feedback_parent.is_some() {
+            return Ok(QueueLandConflictOutcome::Skipped("unsupported_run_kind"));
+        }
+        if run.target_id != req.target_id {
+            return Ok(QueueLandConflictOutcome::Skipped("target_mismatch"));
+        }
+        if run.pr_url.as_deref() != Some(req.pr_url.as_str()) {
+            return Ok(QueueLandConflictOutcome::Skipped("pr_url_mismatch"));
+        }
+        if run.profile_hash != req.profile_hash {
+            return Ok(QueueLandConflictOutcome::Skipped("profile_hash_changed"));
+        }
+        let prior_conflicts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'land_conflict'",
+        )
+        .bind(&req.run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if prior_conflicts >= req.max_recoveries {
+            return Ok(QueueLandConflictOutcome::Skipped("budget_exhausted"));
+        }
+        let active_conflicts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rounds
+             WHERE run_id = ? AND kind = 'land_conflict' AND outcome = 'queued'",
+        )
+        .bind(&req.run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if active_conflicts > 0 {
+            return Ok(QueueLandConflictOutcome::Skipped("already_recovering"));
+        }
+        // Strike-free accounting: conflict recovery gets its own attempt headroom above
+        // `max_attempts`, bounded strictly by `max_recoveries`.
+        if run.attempt >= req.max_attempts.saturating_add(req.max_recoveries) {
+            return Ok(QueueLandConflictOutcome::Skipped("attempt_cap"));
+        }
+
+        let stamp = format_utc_seconds(now);
+        let from_attempt = run.attempt;
+        let recovery_index = prior_conflicts + 1;
+        sqlx::query(
+            "INSERT INTO rounds (run_id, attempt, round, kind, head, started, finished, outcome, detail, reviewer_provider)
+             VALUES (?, ?, 1, 'land_conflict', ?, ?, NULL, 'queued', ?, NULL)",
+        )
+        .bind(&req.run_id)
+        .bind(from_attempt)
+        .bind(&req.from_head)
+        .bind(&stamp)
+        .bind(&req.detail_json)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        let updated = sqlx::query(
+            "UPDATE runs
+             SET stage = 'queued', attempt = attempt + 1, cancel = 0,
+                 head = NULL, tree = NULL, agent_id = NULL,
+                 summary = ?, updated = ?
+             WHERE id = ? AND stage = 'pr_open' AND attempt = ?",
+        )
+        .bind(&req.summary)
+        .bind(&stamp)
+        .bind(&req.run_id)
+        .bind(from_attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if updated.rows_affected() == 0 {
+            return Ok(QueueLandConflictOutcome::Skipped("concurrent_change"));
+        }
+
+        if run.issue_id > 0 {
+            let marker = format!("kitchen:{}:{}:land_conflict", req.run_id, from_attempt);
+            let text = format!(
+                "**order up · land conflict recovery**\n\n{}\n\n<!-- {marker} -->",
+                req.outbox_notice
+            );
+            sqlx::query("INSERT INTO outbox (issue_id, content) VALUES (?, ?)")
+                .bind(run.issue_id)
+                .bind(text)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        }
+
+        Ok(QueueLandConflictOutcome::Queued {
+            from_attempt,
+            recovery_index,
+        })
+    }
+
+    /// Atomically finalize an active `land_conflict` recovery round once the resolved commit
+    /// has been verified, independently reviewed, and force-pushed to the existing PR branch.
+    pub async fn complete_land_conflict_recovery(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &CompleteLandConflictRecoveryRequest,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let stamp = format_utc_seconds(now);
+        let closed = sqlx::query(
+            "UPDATE rounds
+             SET outcome = 'resolved', finished = ?
+             WHERE id = ? AND run_id = ? AND kind = 'land_conflict' AND outcome = 'queued'",
+        )
+        .bind(&stamp)
+        .bind(req.round_id)
+        .bind(&req.run_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if closed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE runs
+             SET pr_url = ?, published_branch = ?, published_head = ?, updated = ?
+             WHERE id = ? AND attempt = ? AND head = ?",
+        )
+        .bind(&req.pr_url)
+        .bind(&req.branch)
+        .bind(&req.head)
+        .bind(&stamp)
+        .bind(&req.run_id)
+        .bind(req.attempt)
+        .bind(&req.head)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: req.run_id.clone(),
+                stage: "pr_open".to_owned(),
+                summary: req.summary.clone(),
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            },
+            now,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    pub async fn close_land_conflict_round(
+        &self,
+        conn: &mut SqliteConnection,
+        round_id: i64,
+        run_id: &str,
+        outcome: &str,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let stamp = format_utc_seconds(now);
+        sqlx::query(
+            "UPDATE rounds
+             SET outcome = ?, finished = ?
+             WHERE id = ? AND run_id = ? AND kind = 'land_conflict' AND outcome = 'queued'",
+        )
+        .bind(outcome)
+        .bind(&stamp)
+        .bind(round_id)
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn queue_publish(
@@ -3519,6 +3744,86 @@ impl ControllerStore {
         .map_err(db_err)?
         .flatten();
         Ok(detail)
+    }
+
+    pub async fn land_conflict_detail(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        from_attempt: i64,
+    ) -> Result<Option<String>> {
+        let detail: Option<String> = sqlx::query_scalar(
+            "SELECT detail FROM rounds
+             WHERE run_id = ? AND attempt = ? AND kind = 'land_conflict'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .bind(from_attempt)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?
+        .flatten();
+        Ok(detail)
+    }
+
+    pub async fn active_land_conflict(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let row = sqlx::query(
+            "SELECT id, detail FROM rounds
+             WHERE run_id = ? AND kind = 'land_conflict' AND outcome = 'queued'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.and_then(|r| {
+            let id: i64 = r.get("id");
+            let detail: Option<String> = r.get("detail");
+            detail.map(|d| (id, d))
+        }))
+    }
+
+    pub async fn count_land_conflicts(&self, pool: &sqlx::SqlitePool, run_id: &str) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'land_conflict'",
+        )
+        .bind(run_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(count)
+    }
+
+    /// Return recent `review` and `review_revision` round detail JSON payloads for `run_id`
+    /// (newest first, bounded) so conflict recovery can carry forward prior findings and assumptions.
+    pub async fn prior_review_details_for_run(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT kind, detail FROM rounds
+             WHERE run_id = ? AND kind IN ('review', 'review_revision') AND detail IS NOT NULL
+             ORDER BY id DESC LIMIT ?",
+        )
+        .bind(run_id)
+        .bind(limit.clamp(1, 32))
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let kind: String = r.get("kind");
+                let detail: Option<String> = r.get("detail");
+                detail.map(|d| (kind, d))
+            })
+            .collect())
     }
 
     pub async fn record_test_outcomes(

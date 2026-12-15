@@ -340,6 +340,13 @@ pub const DEFAULT_EXEC_ERROR_RETRIES: u32 = 2;
 /// Upper bound for `land_exec_error_retries`.
 pub const MAX_EXEC_ERROR_RETRIES: u32 = 5;
 
+/// Default bounded automatic conflict-resolution attempts per controller-owned PR
+/// when The Pass hits a direct textual rebase conflict against the base branch.
+pub const DEFAULT_CONFLICT_RECOVERIES: u32 = 1;
+
+/// Upper bound for `land_conflict_recoveries`.
+pub const MAX_CONFLICT_RECOVERIES: u32 = 2;
+
 /// Decision for a transient execution/infrastructure error during single-entry
 /// landing or speculative receipt promotion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

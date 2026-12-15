@@ -93,6 +93,11 @@ pub struct ControllerConfig {
     /// same queued PR head before dequeuing (default 2, clamped to 0..=5; 0 disables).
     #[serde(default = "default_land_exec_error_retries")]
     pub land_exec_error_retries: u32,
+    /// Bounded automatic conflict-resolution attempts for controller-owned PRs hitting
+    /// a direct textual rebase conflict against the base branch in The Pass
+    /// (default 1, clamped to 0..=2; 0 disables).
+    #[serde(default = "default_land_conflict_recoveries")]
+    pub land_conflict_recoveries: u32,
     /// Coalescing window in seconds (default 0 = off, max 120). When `land_batch_size` > 1
     /// and the queue is shorter than a full batch, hold the batch until the oldest queued
     /// entry is this old so near-simultaneous adds batch together.
@@ -561,6 +566,10 @@ fn default_land_flaky_retries() -> u32 {
 
 fn default_land_exec_error_retries() -> u32 {
     order_up_core::land_queue::DEFAULT_EXEC_ERROR_RETRIES
+}
+
+fn default_land_conflict_recoveries() -> u32 {
+    order_up_core::land_queue::DEFAULT_CONFLICT_RECOVERIES
 }
 
 fn default_land_speculative_lanes() -> usize {

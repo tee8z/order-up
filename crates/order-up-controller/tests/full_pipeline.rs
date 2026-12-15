@@ -633,9 +633,17 @@ impl Paseo for MockPaseo {
             // Apply deterministic worktree edits directly so the packaging step stages & commits them.
             match self.behavior {
                 CoderBehavior::AddFeatureAndTest => {
-                    let product = if req
-                        .prompt
-                        .contains("Independent review findings to address")
+                    let is_conflict_recovery =
+                        req.prompt.contains("Land Queue merge-conflict resolution");
+                    let sub_fn = if is_conflict_recovery {
+                        "\npub fn sub(a: i32, b: i32) -> i32 {\n    a.wrapping_sub(b)\n}\n"
+                    } else {
+                        ""
+                    };
+                    let product = if is_conflict_recovery
+                        || req
+                            .prompt
+                            .contains("Independent review findings to address")
                     {
                         "a.checked_mul(b).unwrap_or(0)"
                     } else {
@@ -647,7 +655,7 @@ impl Paseo for MockPaseo {
                             r#"pub fn add(a: i32, b: i32) -> i32 {{
     a + b
 }}
-
+{sub_fn}
 pub fn mul(a: i32, b: i32) -> i32 {{
     {product}
 }}
@@ -1792,6 +1800,7 @@ apps = ["demo"]
         land_speculative_lanes,
         land_flaky_retries: 1,
         land_exec_error_retries: order_up_core::land_queue::DEFAULT_EXEC_ERROR_RETRIES,
+        land_conflict_recoveries: order_up_core::land_queue::DEFAULT_CONFLICT_RECOVERIES,
         github_write_enabled: false,
         remote_ci_require_checks: false,
         buzz_agents_file: None,
@@ -5551,6 +5560,7 @@ deployment = "Manual."
         land_speculative_lanes: 1,
         land_flaky_retries: 0,
         land_exec_error_retries: 2,
+        land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
         buzz_agents_file: None,
@@ -5838,6 +5848,7 @@ deployment = "Manual."
         land_speculative_lanes: 1,
         land_flaky_retries: 0,
         land_exec_error_retries: 2,
+        land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
         buzz_agents_file: None,
@@ -6281,6 +6292,7 @@ deployment = "Manual."
         land_speculative_lanes: 1,
         land_flaky_retries: 0,
         land_exec_error_retries: 2,
+        land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
         buzz_agents_file: None,
@@ -6560,6 +6572,7 @@ deployment = "Manual."
         land_speculative_lanes: 1,
         land_flaky_retries: 0,
         land_exec_error_retries: 2,
+        land_conflict_recoveries: 1,
         github_write_enabled: false,
         remote_ci_require_checks: false,
         buzz_agents_file: None,
@@ -14452,6 +14465,532 @@ async fn lifecycle_fault_containment() {
         json!({"suite":"lifecycle-faults-v1","accepted":trials.len(),
         "fixture_cost_usd_per_accepted":total_cost / trials.len() as f64,"trials":trials})
     );
+}
+
+#[tokio::test]
+async fn land_queue_conflict_recovers_controller_pr_with_prior_findings_and_merges() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // 1. Seed a normal controller task whose attempt 1 gets a review `changes` verdict
+    //    (with a specific finding), then passes on attempt 2 (with a reviewed assumption).
+    h.paseo.push_verdict(json!({
+        "verdict": "changes",
+        "findings": [{
+            "severity": "major",
+            "file": "src/lib.rs",
+            "line": 5,
+            "summary": "Use checked_mul to prevent i32 overflow."
+        }],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Tests intact."
+        },
+        "within_task_scope": true
+    }));
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "assumptions": [{
+            "file": "src/lib.rs",
+            "line": 5,
+            "decision": "Overflow returns 0 via checked_mul().unwrap_or(0)",
+            "basis": "Avoid panic on extreme inputs",
+            "impact": "Callers receive 0 on overflow",
+            "confidence": "high",
+            "reversibility": "easy"
+        }],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Tests intact."
+        },
+        "within_task_scope": true
+    }));
+    // Fresh independent review verdict for the conflict-recovery attempt (attempt 3).
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Conflict cleanly resolved while preserving wrapping_add and checked_mul."
+        },
+        "within_task_scope": true
+    }));
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "target_id": "demo",
+            "issue_id": 92,
+            "seq": 1,
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, _) = run_until_stage(&h, &run_id, "ready", 30).await;
+    assert_eq!(stage, "ready");
+    let ready_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        ready_run.attempt, 2,
+        "attempt 1 reviewed -> attempt 2 passed"
+    );
+    let pr_head_v1 = ready_run.head.clone().unwrap();
+
+    // Publish the draft PR (creates PR #1 on MockGitHub).
+    h.controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": pr_head_v1,
+        }))
+        .await
+        .unwrap();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 15).await;
+    assert_eq!(stage, "pr_open");
+    let open_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let pr_url = open_run.pr_url.clone().unwrap();
+    let (_, pr_number) = order_up_adapters::github::parse_pr_url(&pr_url).unwrap();
+    let pr_branch = open_run.published_branch.clone().unwrap();
+
+    // Register PR as open & ready for review on MockGitHub and enqueue in The Pass.
+    register_open_pr(&h.github, pr_number, &pr_branch, &pr_head_v1);
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": pr_number,
+        }))
+        .await
+        .unwrap();
+
+    // 2. Advance `main` with a conflicting edit at the exact insertion point in `src/lib.rs`!
+    let conflicting_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a.wrapping_sub(b)\n}\n\n#[test]\nfn existing_test() {\n    assert_eq!(add(2, 2), 4);\n}\n",
+        "feat: add wrapping sub helper on main",
+    );
+
+    // 3. Tick The Pass: detects textual conflict, dequeues entry #1 cleanly, and queues
+    //    a strike-free bounded conflict recovery (attempt 3) on `run_id`!
+    let tick_conflict = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick_conflict.land_dequeued, 1);
+
+    let first_entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(pr_number), None, false, 5)
+            .await
+            .unwrap();
+    assert_eq!(first_entries[0].state, LandQueueState::Dequeued);
+    assert!(
+        first_entries[0].reason.contains("REBASE_CONFLICT")
+            && first_entries[0]
+                .reason
+                .contains("automatic conflict recovery (1/1)"),
+        "unexpected dequeue reason: {}",
+        first_entries[0].reason
+    );
+
+    let recovering_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        matches!(recovering_run.stage.as_str(), "queued" | "coding"),
+        "expected conflict recovery to be queued or already coding, got {}",
+        recovering_run.stage
+    );
+    assert_eq!(recovering_run.attempt, 3);
+    assert_eq!(recovering_run.pr_url.as_deref(), Some(pr_url.as_str()));
+
+    // 4. Drive the recovery attempt through coding -> verification -> fresh independent review
+    //    -> force-with-lease push -> pr_open + automatic re-enqueue in The Pass!
+    let reviews_before = h.paseo.review_providers.lock().unwrap().len();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 30).await;
+    assert_eq!(stage, "pr_open");
+
+    // Verify coder prompt carried conflicting file, newly merged main commit, prior finding,
+    // and prior assumption, AND working tree had 3-way conflict markers applied cleanly!
+    let prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    let conflict_prompt = prompts.last().expect("conflict recovery coder prompt");
+    assert!(
+        conflict_prompt.contains("Land Queue merge-conflict resolution (bounded recovery 1/1"),
+        "{conflict_prompt}"
+    );
+    assert!(
+        conflict_prompt.contains("`src/lib.rs`"),
+        "{conflict_prompt}"
+    );
+    assert!(
+        conflict_prompt.contains("feat: add wrapping sub helper on main"),
+        "{conflict_prompt}"
+    );
+    assert!(
+        conflict_prompt.contains("Use checked_mul to prevent i32 overflow."),
+        "{conflict_prompt}"
+    );
+    assert!(
+        conflict_prompt.contains("Overflow returns 0 via checked_mul().unwrap_or(0)"),
+        "{conflict_prompt}"
+    );
+    let pre_edit_lib = h
+        .paseo
+        .coder_pre_edit_lib_rs
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("captured pre-edit src/lib.rs");
+    assert!(
+        pre_edit_lib.contains("<<<<<<<") && pre_edit_lib.contains("wrapping_sub"),
+        "expected 3-way conflict markers in working tree before coder ran, got:\n{pre_edit_lib}"
+    );
+
+    // Verify fresh independent review ran (NOT skipped/carried forward!).
+    assert_eq!(
+        h.paseo.review_providers.lock().unwrap().len(),
+        reviews_before + 1,
+        "conflict recovery must run a fresh independent review"
+    );
+
+    // Verify PR branch on bare repo was updated with the new commit based on `conflicting_main`
+    // and the PR was automatically re-enqueued in The Pass!
+    let recovered_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let pr_head_v2 = recovered_run.published_head.clone().unwrap();
+    assert_ne!(pr_head_v2, pr_head_v1);
+    assert_eq!(
+        git_stdout(
+            &h.bare_repo,
+            &["rev-parse", &format!("refs/heads/{pr_branch}")]
+        ),
+        pr_head_v2
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", &format!("{pr_head_v2}^")]),
+        conflicting_main
+    );
+    assert!(
+        h.db.active_land_conflict(&run_id).await.unwrap().is_none(),
+        "land_conflict round must be marked resolved"
+    );
+
+    let queue_entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(pr_number), None, false, 5)
+            .await
+            .unwrap();
+    assert_eq!(queue_entries[0].state, LandQueueState::Queued);
+    assert_eq!(queue_entries[0].queued_head, pr_head_v2);
+
+    // 5. Final tick: The Pass verifies and merges the recovered PR onto `main`!
+    let tick_merge = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick_merge.land_merged, 1);
+
+    let final_lib = git_stdout(&h.bare_repo, &["show", "refs/heads/main:src/lib.rs"]);
+    assert!(
+        final_lib.contains("a.wrapping_sub(b)")
+            && final_lib.contains("a.checked_mul(b).unwrap_or(0)"),
+        "merged main must preserve both base commit and PR changes:\n{final_lib}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_conflict_recovery_refuses_protected_paths_and_respects_budget_and_concurrent_push(
+) {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // 1. Run a controller-managed PR through to `pr_open` and enqueue it.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "target_id": "demo",
+            "issue_id": 92,
+            "seq": 1,
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, _) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage, "ready");
+    let ready_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let pr_head_v1 = ready_run.head.clone().unwrap();
+    h.controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": pr_head_v1,
+        }))
+        .await
+        .unwrap();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 15).await;
+    assert_eq!(stage, "pr_open");
+    let open_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let pr_url = open_run.pr_url.clone().unwrap();
+    let (_, pr_number) = order_up_adapters::github::parse_pr_url(&pr_url).unwrap();
+    let pr_branch = open_run.published_branch.clone().unwrap();
+
+    register_open_pr(&h.github, pr_number, &pr_branch, &pr_head_v1);
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": pr_number,
+        }))
+        .await
+        .unwrap();
+
+    // 2. Trigger conflict #1 -> queues recovery (1/1).
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a.wrapping_sub(b)\n}\n\n#[test]\nfn existing_test() {\n    assert_eq!(add(2, 2), 4);\n}\n",
+        "feat: first conflicting sub helper on main",
+    );
+    let tick1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick1.land_dequeued, 1);
+    let rec_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        matches!(rec_run.stage.as_str(), "queued" | "coding"),
+        "expected conflict recovery to be queued or coding, got {}",
+        rec_run.stage
+    );
+
+    // 3. Simulate a concurrent external push to the PR branch BEFORE recovery finishes!
+    let external_head = push_file_commit(
+        &h.bare_repo,
+        &pr_branch,
+        None,
+        "src/external.rs",
+        "pub fn external_edit() {}\n",
+        "chore: concurrent external commit",
+    );
+
+    // Recovery runs coding -> verification -> review -> REFUSES to overwrite `external_head`
+    // and lands fail-closed in `needs_you` with `land_conflict` closed as `stale`!
+    let (stage, _) = run_until_stage(&h, &run_id, "needs_you", 30).await;
+    assert_eq!(stage, "needs_you");
+    let failed_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        failed_run
+            .summary
+            .contains("refusing to overwrite concurrent commits"),
+        "expected concurrent-push refusal, got: {}",
+        failed_run.summary
+    );
+    assert_eq!(
+        git_stdout(
+            &h.bare_repo,
+            &["rev-parse", &format!("refs/heads/{pr_branch}")]
+        ),
+        external_head,
+        "must never overwrite concurrent commits on the PR branch"
+    );
+    assert!(h.db.active_land_conflict(&run_id).await.unwrap().is_none());
+
+    // 4. Budget exhaustion check: restore `pr_open` at `external_head`, queue again, trigger a
+    //    second conflict -> since default `land_conflict_recoveries == 1` is spent, The Pass
+    //    must dequeue plainly without queueing a second recovery!
+    h.db.record_run_event(order_up_db::RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: "pr_open".to_owned(),
+        summary: "Restored open PR for budget check.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": pr_number,
+        }))
+        .await
+        .unwrap();
+    let tick2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick2.land_dequeued, 1);
+    let after_budget =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        after_budget.stage, "pr_open",
+        "exhausted recovery budget must not requeue another conflict recovery"
+    );
+
+    // 5. Protected-path guardrail check: create a second controller PR whose branch also modifies
+    //    `.github/workflows/ci.yml` (protected path) + conflicts on `src/lib.rs`.
+    h.tracker.issues.lock().unwrap().insert(
+        93,
+        Issue {
+            id: 93,
+            identifier: "LAB-93".to_owned(),
+            project_id: 1,
+            title: "Protected path conflict guardrail".to_owned(),
+            description: Some(
+                "Add a pure `pub fn mul(a: i32, b: i32) -> i32` function and unit test without removing existing tests."
+                    .to_owned(),
+            ),
+            status: "todo".to_owned(),
+            seq: Some(1),
+            source: None,
+            labels: Vec::new(),
+            waits: Vec::new(),
+            extra: Map::new(),
+        },
+    );
+    let queued2 = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "target_id": "demo",
+            "issue_id": 93,
+            "seq": 1,
+        }))
+        .await
+        .unwrap();
+    let run_id_2 = queued2["run_id"].as_str().unwrap().to_owned();
+    let (stage2, _) = run_until_stage(&h, &run_id_2, "ready", 20).await;
+    assert_eq!(stage2, "ready");
+    let ready_run_2 =
+        h.db.read_handle()
+            .run_by_id(&run_id_2)
+            .await
+            .unwrap()
+            .unwrap();
+    let pr2_head_orig = ready_run_2.head.clone().unwrap();
+    h.controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id_2,
+            "head": pr2_head_orig,
+        }))
+        .await
+        .unwrap();
+    let (stage2, _) = run_until_stage(&h, &run_id_2, "pr_open", 15).await;
+    assert_eq!(stage2, "pr_open");
+    let open_run_2 =
+        h.db.read_handle()
+            .run_by_id(&run_id_2)
+            .await
+            .unwrap()
+            .unwrap();
+    let pr2_url = open_run_2.pr_url.clone().unwrap();
+    let (_, pr2_number) = order_up_adapters::github::parse_pr_url(&pr2_url).unwrap();
+    let pr2_branch = open_run_2.published_branch.clone().unwrap();
+
+    // Add a protected-path commit to PR #2's branch and advance `main` with a conflicting edit.
+    let pr2_protected_head = push_file_commit(
+        &h.bare_repo,
+        &pr2_branch,
+        None,
+        ".github/workflows/ci.yml",
+        "name: ci\n",
+        "ci: touch protected workflow",
+    );
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a.saturating_sub(b)\n}\n\npub fn div(a: i32, b: i32) -> i32 {\n    if b == 0 { 0 } else { a / b }\n}\n\n#[test]\nfn existing_test() {\n    assert_eq!(add(2, 2), 4);\n}\n",
+        "feat: conflicting div helper on main",
+    );
+    register_open_pr(&h.github, pr2_number, &pr2_branch, &pr2_protected_head);
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": pr2_number,
+        }))
+        .await
+        .unwrap();
+
+    let tick3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick3.land_dequeued, 1);
+    let after_protected =
+        h.db.read_handle()
+            .run_by_id(&run_id_2)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        after_protected.stage, "pr_open",
+        "protected-path PR must fail closed and never auto-recover"
+    );
+
+    close_writer(h.writer).await;
 }
 
 #[path = "full_pipeline/buzz_intake.rs"]
