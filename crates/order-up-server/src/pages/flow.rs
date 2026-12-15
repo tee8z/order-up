@@ -83,6 +83,7 @@ pub(crate) async fn build_flow_markup(
         })
         .collect();
     Ok(render_flow_fragment(
+        super::git_queue::panel(state, selected_target).await,
         &map,
         &open_by_target,
         &order_by_issue,
@@ -160,6 +161,7 @@ async fn render_flow(
         _ => "Flow map".to_owned(),
     };
     let frag = render_flow_fragment(
+        super::git_queue::panel(state, selected_target).await,
         &map,
         &open_by_target,
         &order_by_issue,
@@ -199,6 +201,7 @@ fn count_open_orders_by_target(
 }
 
 fn render_flow_fragment(
+    git_queue: Markup,
     map: &FlowMap,
     open_by_target: &HashMap<String, usize>,
     order_by_issue: &HashMap<&str, &str>,
@@ -326,6 +329,7 @@ fn render_flow_fragment(
 
             h2 class="section-title" { "Kitchen Brigade" }
             (stat_strip(&capacity_stats))
+            (git_queue)
 
             @if map.targets.is_empty() {
                 (empty_state("No enrolled repositories", "Configure projects.toml to inspect repository value-stream stations."))

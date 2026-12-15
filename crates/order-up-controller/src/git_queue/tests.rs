@@ -1,0 +1,908 @@
+use super::*;
+use crate::{config::ControllerConfig, worktree_hygiene::WorktreeHygieneRuntime};
+use async_trait::async_trait;
+use order_up_adapters::{
+    command::{CommandOutput, TokioCommandRunner},
+    git::GitOps,
+    github::GhCliClient,
+    verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest},
+    AdapterResult,
+};
+use order_up_core::git_queue::GitEnqueue;
+use order_up_core::land_queue::{LandQueueEntry, LandQueueState};
+use order_up_db::{InsertRunRequest, OrderUpWriteDb, UpdateRunFieldsRequest};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct MockVerifier {
+    calls: Mutex<Vec<(String, String)>>,
+    fail: bool,
+}
+
+#[async_trait]
+impl Verifier for MockVerifier {
+    async fn probe(&self, _: &str) -> AdapterResult<Option<Value>> {
+        Ok(None)
+    }
+    async fn run(
+        &self,
+        req: &VerifierRequest,
+        _: &Path,
+        _: VerifierLimits,
+        _: CancellationToken,
+    ) -> AdapterResult<VerificationOutcome> {
+        assert_eq!(req.phase, "verification");
+        assert_eq!(req.expected_stages, ["unit"]);
+        self.calls.lock().unwrap().push((
+            req.head.clone(),
+            req.payload["base"].as_str().unwrap().to_owned(),
+        ));
+        if self.fail {
+            return Ok(VerificationOutcome::StageFailed(serde_json::from_value(json!({
+                "head":req.head,"phase":req.phase,"passed":false,"failed_stage":"unit","tail":"assertion failed"
+            })).unwrap()));
+        }
+        Ok(VerificationOutcome::Passed(None))
+    }
+}
+
+fn run(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Alice",
+            "-c",
+            "user.email=alice@example.org",
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            &format!(
+                "user.signingKey={}",
+                repo.parent().unwrap().join("sign").display()
+            ),
+        ])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+struct Fixture {
+    deps: LandQueueDeps,
+    verifier: Arc<MockVerifier>,
+    cancel: CancellationToken,
+    writer: tokio::task::JoinHandle<()>,
+    bare: PathBuf,
+    seed: PathBuf,
+    base: String,
+    head: String,
+    _tmp: TempDir,
+}
+
+impl Fixture {
+    async fn new(fail: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let seed = root.join("seed");
+        let bare = root.join("remote.git");
+        let key = root.join("sign");
+        assert!(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(&seed).unwrap();
+        run(&seed, &["init", "-b", "main"]);
+        std::fs::write(seed.join(".order-up.toml"),"version = 2\n[stages.unit]\nname = \"Unit\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\n").unwrap();
+        run(&seed, &["add", "."]);
+        run(&seed, &["commit", "-S", "-m", "initial"]);
+        let base = run(&seed, &["rev-parse", "HEAD"]);
+        run(&seed, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+        run(&seed, &["checkout", "-b", "topic"]);
+        std::fs::write(seed.join("feature"), "ok").unwrap();
+        run(&seed, &["add", "."]);
+        run(&seed, &["commit", "-S", "-m", "feature"]);
+        let head = run(&seed, &["rev-parse", "HEAD"]);
+        let projects = root.join("projects.toml");
+        std::fs::write(&projects,format!("version=2\n[targets.demo]\nname='Demo'\nproject='DEMO'\nrepository='example/demo'\nbranch='main'\ndeployment='none'\nmerge='review'\nland='fast-forward'\nworker='/mock-session'\nremote='{}'\n", bare.display())).unwrap();
+        let config: ControllerConfig = serde_json::from_value(json!({
+            "owner":"alice","state":root,"signing_key":key,"projects_file":projects
+        }))
+        .unwrap();
+        let registry = config.load_registry();
+        let profile = &registry.targets["demo"];
+        let runner = Arc::new(TokioCommandRunner::new());
+        for _ in 0..2 {
+            publish_source(
+                runner.as_ref(),
+                profile,
+                &seed,
+                "topic",
+                &head,
+                RuntimeMode::Local,
+            )
+            .await
+            .unwrap();
+        }
+        let (db, writer) = OrderUpWriteDb::open(&root.join("runs.sqlite3"), 32, None)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let writer = tokio::spawn(async move {
+            writer.run(token).await.unwrap();
+        });
+        let run_id = db
+            .insert_run(InsertRunRequest {
+                run_id: None,
+                issue_id: 43,
+                identifier: "DEMO-43".into(),
+                title: "Demo".into(),
+                instructions: String::new(),
+                fingerprint: "fingerprint".into(),
+                target_id: "demo".into(),
+                profile_hash: profile.digest(),
+                stage_id: "demo".into(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "ready".into(),
+                initial_summary: String::new(),
+            })
+            .await
+            .unwrap()
+            .run_id;
+        db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            head: Some(head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let request = GitEnqueue {
+            target: "demo".into(),
+            target_ref: "main".into(),
+            source_ref: "topic".into(),
+            source_head: head.clone(),
+            enqueued_by: "controller".into(),
+            approval: None,
+            review_receipt:
+                json!({"run_id":run_id,"attempt":1,"head":head,"profile_hash":profile.digest()})
+                    .to_string(),
+        };
+        let first = db.enqueue_git(request.clone()).await.unwrap();
+        assert_eq!(first, db.enqueue_git(request).await.unwrap());
+        let verifier = Arc::new(MockVerifier {
+            fail,
+            ..Default::default()
+        });
+        let deps = LandQueueDeps {
+            config,
+            db: Arc::new(db),
+            github: Arc::new(GhCliClient::new(runner.clone()).with_binary("no-forge")),
+            verifier: verifier.clone(),
+            git: GitOps::new(runner.clone()).without_gh_credential_helper(),
+            runner,
+            inputs_dir: root.join("inputs"),
+            enforce_signing: true,
+            worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
+        };
+        Self {
+            deps,
+            verifier,
+            cancel,
+            writer,
+            bare,
+            seed,
+            base,
+            head,
+            _tmp: dir,
+        }
+    }
+
+    async fn advance(&self, wanted: State) -> GitQueueEntry {
+        // Every transition reconstructs the controller from the recorded state.
+        tick(&self.deps.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let entries = self.deps.db.git_queue().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state, wanted, "{:?}", entries[0]);
+        entries[0].clone()
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        self.writer.await.unwrap();
+    }
+
+    fn move_branch(&self, name: &str, path: &str) -> String {
+        run(&self.seed, &["checkout", name]);
+        std::fs::write(self.seed.join(path), "changed").unwrap();
+        run(&self.seed, &["add", "."]);
+        run(&self.seed, &["commit", "-S", "-m", "another change"]);
+        run(&self.seed, &["push", self.bare.to_str().unwrap(), name]);
+        run(&self.seed, &["rev-parse", name])
+    }
+}
+
+#[tokio::test]
+async fn moving_base_rebuilds_then_lands_only_the_verified_signed_squash() {
+    let f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    let first = f.advance(State::Landing).await;
+    let moved = f.move_branch("main", "other");
+    assert_eq!(f.advance(State::Building).await.rebuilds, 1);
+    f.advance(State::Verifying).await;
+    let last = f.advance(State::Landing).await;
+    assert_ne!(first.candidate, last.candidate);
+    assert!(!f.deps.db.dequeue_git(last.id).await.unwrap());
+    f.advance(State::Merged).await;
+    let landed = run(&f.bare, &["rev-parse", "main"]);
+    assert_eq!(landed, last.candidate.unwrap());
+    assert_eq!(run(&f.bare, &["show", "--format=%P", "-s", "main"]), moved);
+    assert_eq!(run(&f.bare, &["rev-parse", "topic"]), f.head);
+    let commit = run(&f.bare, &["cat-file", "commit", "main"]);
+    assert!(commit.contains("gpgsig -----BEGIN SSH SIGNATURE-----"));
+    assert!(commit.contains("Co-authored-by: Alice <alice@example.org>"));
+    assert_eq!(
+        *f.verifier.calls.lock().unwrap(),
+        [(first.candidate.unwrap(), f.base.clone()), (landed, moved)]
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn reservation_before_verification_and_hold_before_push_preserve_intent() {
+    let mut f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    let verifying = f.advance(State::Verifying).await;
+
+    // The outer controller already admitted the tick. A missing configured
+    // helper must still close admission when this target's turn arrives.
+    f.deps.config.builder_slot_helper = Some(f.deps.config.state.join("missing-builder-slot"));
+    assert_eq!(f.advance(State::Verifying).await, verifying);
+    assert!(f.verifier.calls.lock().unwrap().is_empty());
+
+    f.deps.config.builder_slot_helper = None;
+    let landing = f.advance(State::Landing).await;
+    f.deps
+        .db
+        .set_setting("execution_hold".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    assert_eq!(f.advance(State::Landing).await, landing);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+
+    f.deps
+        .db
+        .set_setting("execution_hold".into(), json!({"enabled":false}))
+        .await
+        .unwrap();
+    assert_eq!(f.advance(State::Merged).await.candidate, landing.candidate);
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn landing_recovers_when_push_succeeded_before_sqlite_ack() {
+    let f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    let entry = f.advance(State::Landing).await;
+    let repo = f
+        .deps
+        .config
+        .state
+        .join("git-queue")
+        .join(entry.id.to_string());
+    run(
+        &repo,
+        &["push", f.bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    f.advance(State::Merged).await;
+    f.advance(State::Merged).await;
+    let runs = f.deps.db.read_handle().all_runs().await.unwrap();
+    assert_eq!(runs[0].stage, "merged");
+    assert_eq!(runs[0].head, entry.candidate);
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 1);
+    f.stop().await;
+}
+
+#[derive(Default)]
+struct DisconnectAfterPush {
+    pushed: AtomicBool,
+}
+
+#[async_trait]
+impl CommandRunner for DisconnectAfterPush {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        let is_push = spec.args.iter().any(|arg| arg == "push");
+        let is_fetch = spec.args.iter().any(|arg| arg == "fetch");
+        if is_push {
+            assert!(!self.pushed.swap(true, Ordering::SeqCst));
+            assert!(TokioCommandRunner::new().run(spec).await?.success());
+        } else if !is_fetch || !self.pushed.load(Ordering::SeqCst) {
+            return TokioCommandRunner::new().run(spec).await;
+        }
+        Ok(CommandOutput {
+            status_code: Some(128),
+            stdout: Vec::new(),
+            stderr: b"connection lost".to_vec(),
+        })
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, tail_bytes: usize) -> AdapterResult<CommandOutput> {
+        TokioCommandRunner::new().run_tail(spec, tail_bytes).await
+    }
+}
+
+#[tokio::test]
+async fn lost_push_response_and_failed_fetch_preserve_landing_across_ticks() {
+    let mut f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    let entry = f.advance(State::Landing).await;
+    let original = f.deps.runner.clone();
+    f.deps.runner = Arc::new(DisconnectAfterPush::default());
+    for _ in 0..2 {
+        assert_eq!(f.advance(State::Landing).await, entry);
+        assert_eq!(
+            run(&f.bare, &["rev-parse", "main"]),
+            entry.candidate.as_deref().unwrap()
+        );
+    }
+    f.deps.runner = original;
+    assert_eq!(f.advance(State::Merged).await.candidate, entry.candidate);
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn revoking_the_last_target_prevents_resuming_a_verified_push() {
+    let f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    f.advance(State::Landing).await;
+    let mut registry = f.deps.config.load_registry();
+    registry.targets.remove("demo");
+    revoke_disabled(&f.deps, &registry).await.unwrap();
+    // The next tick reads the original enabled policy from disk.
+    f.advance(State::NeedsYou).await;
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    f.stop().await;
+}
+
+struct RevokeDuringFetch(PathBuf);
+
+#[async_trait]
+impl CommandRunner for RevokeDuringFetch {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        if spec.args.iter().any(|arg| arg == "ls-remote") {
+            std::fs::write(&self.0, "version=2\n[targets]\n").unwrap();
+        }
+        TokioCommandRunner::new().run(spec).await
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, tail_bytes: usize) -> AdapterResult<CommandOutput> {
+        TokioCommandRunner::new().run_tail(spec, tail_bytes).await
+    }
+}
+
+#[tokio::test]
+async fn disabling_target_during_final_fetch_prevents_push() {
+    let mut f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    f.advance(State::Landing).await;
+    f.deps.runner = Arc::new(RevokeDuringFetch(
+        f.deps.config.projects_file.clone().unwrap(),
+    ));
+    let stopped = f.advance(State::NeedsYou).await;
+    assert!(stopped.message.unwrap().contains("enrollment changed"));
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn cancellation_suppresses_only_the_original_run_attempt() {
+    let f = Fixture::new(false).await;
+    let entry = f.advance(State::Building).await;
+    assert!(f.deps.db.dequeue_git(entry.id).await.unwrap());
+    let mut row = f
+        .deps
+        .db
+        .read_handle()
+        .all_runs()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(f.deps.db.git_was_queued(&row, &f.head).await.unwrap());
+    row.attempt += 1;
+    assert!(!f.deps.db.git_was_queued(&row, &f.head).await.unwrap());
+    row.attempt -= 1;
+    row.id = "another-run".into();
+    assert!(!f.deps.db.git_was_queued(&row, &f.head).await.unwrap());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn stale_source_ref_stops_landing() {
+    let f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    f.advance(State::Landing).await;
+    f.move_branch("topic", "more");
+    f.advance(State::Stale).await;
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn signing_conflicts_verification_and_cancellation_stop_before_push() {
+    for failure in ["key", "conflict", "verify", "cancel"] {
+        let mut f = Fixture::new(failure == "verify").await;
+        let entry = f.advance(State::Building).await;
+        match failure {
+            "key" => {
+                f.deps.config.signing_key = None;
+                assert!(f
+                    .advance(State::NeedsYou)
+                    .await
+                    .message
+                    .unwrap()
+                    .contains("signing key"));
+            }
+            "conflict" => {
+                f.base = f.move_branch("main", "feature");
+                assert!(f
+                    .advance(State::NeedsYou)
+                    .await
+                    .message
+                    .unwrap()
+                    .contains("feature"));
+            }
+            "verify" => {
+                f.advance(State::Verifying).await;
+                assert!(f
+                    .advance(State::Failed)
+                    .await
+                    .receipt
+                    .unwrap()
+                    .contains("unit"));
+            }
+            _ => {
+                assert!(f.deps.db.dequeue_git(entry.id).await.unwrap());
+                f.advance(State::Cancelled).await;
+            }
+        }
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+        f.stop().await;
+    }
+}
+
+struct Session {
+    key: PathBuf,
+    verified: Mutex<Option<(String, String)>>,
+    mismatch: bool,
+    pushed: AtomicBool,
+}
+
+fn success(stdout: String) -> CommandOutput {
+    CommandOutput {
+        status_code: Some(0),
+        stdout: stdout.into_bytes(),
+        stderr: Vec::new(),
+    }
+}
+
+#[async_trait]
+impl CommandRunner for Session {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        if spec.program != "/mock-session" {
+            assert!(!spec.args.iter().any(|arg| arg == "push" || arg == "-S"));
+            return TokioCommandRunner::new().run(spec).await;
+        }
+        let args = &spec.args;
+        match args[0].as_str() {
+            "sign" => {
+                let sign = CommandSpec::new(
+                    "ssh-keygen",
+                    vec![
+                        "-Y".into(),
+                        "sign".into(),
+                        "-n".into(),
+                        "git".into(),
+                        "-f".into(),
+                        self.key.to_string_lossy().into_owned(),
+                    ],
+                )
+                .with_stdin(spec.stdin.unwrap());
+                TokioCommandRunner::new().run(sign).await
+            }
+            "verify" => {
+                assert_eq!(
+                    run(
+                        Path::new(&args[1]),
+                        &["bundle", "list-heads", &args[5], "HEAD"]
+                    ),
+                    format!("{} HEAD", args[4])
+                );
+                *self.verified.lock().unwrap() = Some((args[4].clone(), args[5].clone()));
+                Ok(success(args[4].clone()))
+            }
+            "push" => {
+                assert!(!self.pushed.swap(true, Ordering::SeqCst));
+                assert_eq!(
+                    *self.verified.lock().unwrap(),
+                    Some((args[4].clone(), args[5].clone()))
+                );
+                assert_eq!(&args[6..], ["refs/heads/main", "refs/heads/topic", "base"]);
+                if !self.mismatch {
+                    let checkout = tempfile::tempdir().unwrap();
+                    run(checkout.path(), &["init", "--bare"]);
+                    run(checkout.path(), &["fetch", &args[5], "HEAD"]);
+                    run(
+                        checkout.path(),
+                        &["push", "--", &args[1], &format!("{}:{}", args[4], args[6])],
+                    );
+                }
+                Ok(success(String::new()))
+            }
+            _ => panic!("Unexpected worker action"),
+        }
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+        self.run(spec).await
+    }
+}
+
+#[tokio::test]
+async fn remote_session_signs_and_pushes_only_verified_sha_and_controller_checks_result() {
+    for mismatch in [false, true] {
+        let mut f = Fixture::new(false).await;
+        let key = f.deps.config.signing_key.take().unwrap();
+        f.deps.config.signing_key = Some(key.with_extension("pub"));
+        f.deps.config.runtime = RuntimeMode::Remote;
+        let session = Arc::new(Session {
+            key,
+            mismatch,
+            verified: Mutex::new(None),
+            pushed: AtomicBool::new(false),
+        });
+        f.deps.runner = session.clone();
+        f.deps.git = GitOps::new(session.clone()).without_gh_credential_helper();
+        f.deps.verifier = Arc::new(order_up_adapters::verifier::RemoteCiVerifier::noop());
+        f.advance(State::Building).await;
+        f.advance(State::Verifying).await;
+        let entry = f.advance(State::Landing).await;
+        if mismatch {
+            let stopped = f.advance(State::NeedsYou).await;
+            assert!(stopped
+                .message
+                .unwrap()
+                .contains("does not equal the verified SHA"));
+            assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+        } else {
+            f.advance(State::Merged).await;
+            assert_eq!(
+                run(&f.bare, &["rev-parse", "main"]),
+                entry.candidate.unwrap()
+            );
+        }
+        assert!(session.pushed.load(Ordering::SeqCst));
+        f.stop().await;
+    }
+}
+
+struct RacingRef {
+    bare: PathBuf,
+    reference: &'static str,
+    after_signature: bool,
+    other: String,
+    rejected: AtomicBool,
+}
+
+#[async_trait]
+impl CommandRunner for RacingRef {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        let Some(i) = spec.args.iter().position(|arg| arg == "push") else {
+            let signed = spec.args.iter().any(|arg| arg == "verify-commit");
+            let output = TokioCommandRunner::new().run(spec).await?;
+            if signed && self.after_signature {
+                run(&self.bare, &["update-ref", self.reference, &self.other]);
+                self.rejected.store(true, Ordering::SeqCst);
+            }
+            return Ok(output);
+        };
+        assert!(
+            !self.after_signature,
+            "the final ref check should have stopped the push"
+        );
+        assert_eq!(spec.args[i + 1], "--");
+        assert!(!spec.args[i + 3].starts_with('+'));
+        if self.other.is_empty() {
+            run(&self.bare, &["update-ref", "-d", self.reference]);
+        } else {
+            run(&self.bare, &["update-ref", self.reference, &self.other]);
+        }
+        let result = TokioCommandRunner::new().run(spec).await?;
+        assert!(!result.success());
+        self.rejected.store(true, Ordering::SeqCst);
+        Ok(result)
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+        self.run(spec).await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_target_push_is_rejected_and_reverified() {
+    let mut f = Fixture::new(false).await;
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    f.advance(State::Landing).await;
+    run(&f.seed, &["checkout", "-b", "racer", "main"]);
+    let moved = f.move_branch("racer", "race");
+    let race = Arc::new(RacingRef {
+        bare: f.bare.clone(),
+        reference: "refs/heads/main",
+        after_signature: false,
+        other: moved.clone(),
+        rejected: AtomicBool::new(false),
+    });
+    let original = std::mem::replace(&mut f.deps.runner, race.clone());
+    f.advance(State::Building).await;
+    assert!(race.rejected.load(Ordering::SeqCst));
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), moved);
+    f.deps.runner = original;
+    f.advance(State::Verifying).await;
+    let verified = f.advance(State::Landing).await;
+    f.advance(State::Merged).await;
+    assert_eq!(verified.base.unwrap(), moved);
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 2);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn final_ref_checks_reject_changed_sources_and_deleted_or_rewound_targets() {
+    for (reference, after_signature, state) in [
+        ("refs/heads/topic", true, State::Stale),
+        ("refs/heads/topic", false, State::Stale),
+        ("refs/heads/main", false, State::Building),
+        ("refs/heads/main", false, State::NeedsYou),
+    ] {
+        let mut f = Fixture::new(false).await;
+        let advanced = f.move_branch("main", "advance");
+        f.advance(State::Building).await;
+        f.advance(State::Verifying).await;
+        f.advance(State::Landing).await;
+        let race = Arc::new(RacingRef {
+            bare: f.bare.clone(),
+            reference,
+            after_signature,
+            other: if state == State::NeedsYou {
+                String::new()
+            } else {
+                f.base.clone()
+            },
+            rejected: AtomicBool::new(false),
+        });
+        f.deps.runner = race.clone();
+        f.advance(state).await;
+        assert!(race.rejected.load(Ordering::SeqCst));
+        let actual = run(
+            &f.bare,
+            &["for-each-ref", "--format=%(objectname)", "refs/heads/main"],
+        );
+        assert_eq!(
+            actual,
+            if state == State::Stale {
+                &advanced
+            } else {
+                &race.other
+            }
+            .as_str()
+        );
+        f.stop().await;
+    }
+}
+
+struct NoSignature;
+
+#[async_trait]
+impl CommandRunner for NoSignature {
+    async fn run(&self, mut spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        assert!(!spec.args.iter().any(|a| a == "push"));
+        if let Some(arg) = spec.args.iter_mut().find(|a| *a == "-S") {
+            *arg = "--no-gpg-sign".into();
+        }
+        TokioCommandRunner::new().run(spec).await
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+        self.run(spec).await
+    }
+}
+
+#[tokio::test]
+async fn unsigned_candidate_stops_even_when_signing_command_claims_success() {
+    let mut f = Fixture::new(false).await;
+    f.deps.runner = Arc::new(NoSignature);
+    f.advance(State::Building).await;
+    let stopped = f.advance(State::NeedsYou).await;
+    assert!(stopped.message.unwrap().contains("unsigned"));
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    assert!(f.verifier.calls.lock().unwrap().is_empty());
+    f.stop().await;
+}
+
+struct ReadOnlyForge {
+    bare: PathBuf,
+    pr: Mutex<Value>,
+}
+
+#[async_trait]
+impl CommandRunner for ReadOnlyForge {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        assert_eq!(&spec.args[..2], ["api", "graphql"]);
+        assert!(spec
+            .args
+            .iter()
+            .any(|arg| arg.contains("isCrossRepository")));
+        let mut pr = self.pr.lock().unwrap().clone();
+        pr["headRefOid"] = json!(run(&self.bare, &["rev-parse", "topic"]));
+        Ok(success(
+            json!({"data":{"repository":{"pullRequest":pr}}}).to_string(),
+        ))
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+        self.run(spec).await
+    }
+}
+
+async fn fast_forward_pr() -> (Fixture, i64, Arc<ReadOnlyForge>) {
+    use order_up_db::{EnqueueLandOutcome, EnqueueLandRequest};
+
+    let mut f = Fixture::new(false).await;
+    std::fs::write(f.deps.config.projects_file.as_ref().unwrap(),
+        "version=2\n[targets.demo]\nname='Demo'\nproject='DEMO'\nrepository='example/demo'\nbranch='main'\ndeployment='none'\nland='fast-forward'\n").unwrap();
+    f.deps
+        .config
+        .repositories
+        .insert("demo".into(), f.bare.to_str().unwrap().into());
+    let forge = Arc::new(ReadOnlyForge {
+        bare: f.bare.clone(),
+        pr: Mutex::new(json!({
+            "url":"https://github.com/example/demo/pull/1","state":"OPEN",
+            "headRefName":"topic","baseRefName":"main","isCrossRepository":false,
+            "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"
+        })),
+    });
+    f.deps.github = Arc::new(GhCliClient::new(forge.clone()));
+    let EnqueueLandOutcome::Queued(entry) = f
+        .deps
+        .db
+        .enqueue_land_pr(EnqueueLandRequest {
+            repository: "example/demo".into(),
+            target_id: "demo".into(),
+            pr_number: 1,
+            pr_url: "https://github.com/example/demo/pull/1".into(),
+            branch: "topic".into(),
+            base_branch: "main".into(),
+            queued_head: f.head.clone(),
+            patch_id: None,
+            run_id: None,
+            queued_by: "person:alice".into(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new entry")
+    };
+    (f, entry.id, forge)
+}
+
+async fn advance_pr(f: &Fixture, id: i64) -> LandQueueEntry {
+    let registry = f.deps.config.load_registry();
+    crate::land_queue::process_land_queue_tick(&f.deps, &registry, CancellationToken::new())
+        .await
+        .unwrap();
+    f.deps.db.get_land_queue_entry(id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn pr_fast_forward_never_rewrites_a_matching_branch_for_a_fork_or_unknown_repository() {
+    for cross_repo in [json!(true), Value::Null] {
+        let (f, id, forge) = fast_forward_pr().await;
+        forge.pr.lock().unwrap()["isCrossRepository"] = cross_repo;
+        assert_eq!(advance_pr(&f, id).await.state, LandQueueState::Dequeued);
+        assert!(f.verifier.calls.lock().unwrap().is_empty());
+        assert_eq!(run(&f.bare, &["rev-parse", "topic"]), f.head);
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn pr_fast_forward_waits_for_forge_readiness_even_without_reported_checks() {
+    let (f, id, forge) = fast_forward_pr().await;
+    let verified = advance_pr(&f, id).await.rebased_head.unwrap();
+    for (mergeable, status, review) in [
+        ("UNKNOWN", "UNKNOWN", None),
+        ("MERGEABLE", "BLOCKED", None),
+        ("MERGEABLE", "CLEAN", Some("REVIEW_REQUIRED")),
+        ("MERGEABLE", "CLEAN", Some("CHANGES_REQUESTED")),
+    ] {
+        {
+            let mut pr = forge.pr.lock().unwrap();
+            pr["mergeable"] = json!(mergeable);
+            pr["mergeStateStatus"] = json!(status);
+            pr["reviewDecision"] = json!(review);
+        }
+        assert_eq!(
+            advance_pr(&f, id).await.state,
+            LandQueueState::WaitingChecks
+        );
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    }
+    forge.pr.lock().unwrap()["reviewDecision"] = json!("APPROVED");
+    assert_eq!(advance_pr(&f, id).await.state, LandQueueState::Merged);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), verified);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn pr_fast_forward_leases_head_then_rechecks_base_before_landing_exact_sha() {
+    let (mut f, id, _) = fast_forward_pr().await;
+    for state in [
+        LandQueueState::WaitingChecks,
+        LandQueueState::Queued,
+        LandQueueState::WaitingChecks,
+        LandQueueState::Merged,
+    ] {
+        let row = advance_pr(&f, id).await;
+        assert_eq!(row.state, state, "{}", row.reason);
+        if state == LandQueueState::WaitingChecks {
+            let verified = row.rebased_head.unwrap();
+            assert_eq!(run(&f.bare, &["rev-parse", "topic"]), verified);
+            assert_eq!(f.verifier.calls.lock().unwrap().last().unwrap().0, verified);
+            assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+            if f.verifier.calls.lock().unwrap().len() == 1 {
+                f.base = f.move_branch("main", "race");
+            }
+        }
+    }
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        run(&f.bare, &["rev-parse", "main"]),
+        run(&f.bare, &["rev-parse", "topic"])
+    );
+    assert_eq!(run(&f.bare, &["rev-parse", "main^"]), f.base);
+    f.stop().await;
+}

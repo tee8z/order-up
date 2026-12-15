@@ -162,7 +162,9 @@ Check admission rules before switching a controller. A policy restricted to a co
 Permit the controller to select only the designated verifier template and supply `ORDER_UP_VERIFY` and the `sandbox.users.io/order-up-verification` pod label.
 Keep the credential and network restrictions on the verifier template. Preserve coding worker restrictions separately.
 
-The claim supplies `ORDER_UP_VERIFY` with the repository URL, exact candidate and base SHAs, and verification metadata. Use a read-only Git cache that can serve both SHAs anonymously inside the sandbox. For private repositories, configure Git's `url.<mirror>.insteadOf` in the template to map the canonical GitHub URL to this cache. Keep upstream authentication on the cache. A commit that exists only on the controller, such as an unpublished rebase, cannot pass until the cache can serve it.
+The claim supplies `ORDER_UP_VERIFY` with the exact candidate and base SHAs and verification metadata. For GitHub PRs it includes the canonical GitHub URL. For [explicit Git remotes](order-up.md#remote-landing-workers) the sandbox looks up the source in its read-only target registry.
+
+Use a read-only Git cache that can serve both SHAs anonymously inside the sandbox. For private repositories, configure Git's `url.<mirror>.insteadOf` in the template to map the source URL to an HTTPS or filesystem mirror. Keep upstream authentication on the cache. A commit that exists only on the controller, such as an unpublished rebase, cannot pass until the cache can serve it.
 
 The worker fetches read-only, checks ancestry, reads the base manifest and checks the policy digest. A candidate manifest edit requires manual review. Each phase uses the shortest selected stage's `hours` budget (default one hour). The controller reads the verifier's exit code and bounded control record from its Kubernetes termination message (`/dev/termination-log`). A lost or expired worker, stale claim, wrong SHA or policy mismatch fails verification. A fresh pass enters the existing receipt store.
 

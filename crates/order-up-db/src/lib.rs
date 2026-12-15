@@ -19,6 +19,7 @@ pub mod db;
 pub mod durable_splits;
 pub mod evals;
 pub mod forecasts;
+mod git_queue;
 pub mod harness;
 pub mod history;
 pub mod migrations;

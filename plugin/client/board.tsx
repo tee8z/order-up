@@ -448,6 +448,21 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     groupBy:encodeAgentGroup,
   });
 
+  const gitQueue = useQuery({
+    queryKey:["order-up.git-queue", host.id],
+    queryFn:() => kitchen({action:"queue_status"}),
+    enabled:tab === "Now",
+    refetchInterval:15000,
+    retry:false,
+  });
+  const approve = useMutation({
+    mutationFn:(entry:{run_id:string; head:string}) => kitchen({action:"enqueue", ...entry}),
+    onSuccess:() => {
+      setNotice("Queued for verification in The Pass.");
+      void gitQueue.refetch();
+    },
+    onError:(error:Error) => setNotice(cleanRpcError(error.message)),
+  });
   const retry = useMutation({
     mutationFn:(runId:string) => kitchen({action:"retry", run_id:runId}),
     onSuccess:() => {
@@ -719,6 +734,22 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           onSelect={setSelectedProject}
           compact={layout.compact}
           c={c}/>
+
+        {gitQueue.data?.git_queue?.filter(row => row.state !== "merged" && row.state !== "cancelled").map(row =>
+          <View key={row.id ?? row.run_id} style={{padding:12, backgroundColor:c.surface1, borderRadius:8, marginBottom:8}}>
+            <Text style={{color:c.foreground, fontWeight:"600"}}>
+              The Pass {row.position ? "#" + row.position : ""} · {row.target} · {row.state}
+            </Text>
+            <Text style={{color:c.foregroundMuted}}>
+              {row.source_ref} → {row.target_ref} · {row.source_head.slice(0,12)}
+              {row.candidate ? " · Candidate " + row.candidate.slice(0,12) : ""}
+            </Text>
+            {!!row.message && <Text style={{color:c.foregroundMuted}}>{row.message}</Text>}
+            {(row.can_approve || row.can_enqueue) && row.run_id && <Pressable accessibilityRole="button" disabled={approve.isPending}
+              onPress={() => approve.mutate({run_id:row.run_id!,head:row.source_head})} style={{paddingVertical:8}}>
+              <Text style={{color:c.accent}}>{row.can_approve ? "Approve this head" : "Queue this head"}</Text>
+            </Pressable>}
+          </View>)}
 
         {/* Pull Queue: abnormalities & decisions first, 1 tap to act. */}
         <View style={{marginBottom:20}}>

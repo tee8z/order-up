@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::git_queue::{LandStrategy, MergeMode, MergePolicy};
 use crate::{OrderUpError, Result};
 
 /// Runtime execution substrate for `order-up-server` and `order-up-controller`.
@@ -232,6 +233,8 @@ pub struct TargetProfile {
     /// Optional merge strategy override for Land Queue merges (defaults to `squash`).
     #[serde(default)]
     pub merge_method: Option<MergeMethod>,
+    #[serde(default)]
+    pub merge: MergePolicy,
     /// Post the passing independent agent review summary as a GitHub PR comment on publication.
     #[serde(default)]
     pub post_review_comment: bool,
@@ -241,6 +244,18 @@ pub struct TargetProfile {
 }
 
 impl TargetProfile {
+    /// An explicit Git remote selects the branch-only workflow without a PR.
+    pub fn uses_git_queue(&self) -> bool {
+        self.merge.land == LandStrategy::FastForward && self.merge.remote.is_some()
+    }
+
+    pub fn git_remote(&self) -> String {
+        self.merge
+            .remote
+            .clone()
+            .unwrap_or_else(|| format!("https://github.com/{}.git", self.repository))
+    }
+
     pub fn effective_status_context(&self) -> Option<&str> {
         self.status_context.as_deref().filter(|s| !s.is_empty())
     }
@@ -270,6 +285,9 @@ impl TargetProfile {
         if let Some(manifest) = self.manifest.as_deref().filter(|s| !s.is_empty()) {
             map.insert("manifest", serde_json::Value::String(manifest.to_owned()));
         }
+        if self.merge != MergePolicy::default() {
+            map.insert("merge", serde_json::json!(&self.merge));
+        }
         if let Some(method) = self.merge_method {
             map.insert(
                 "merge_method",
@@ -291,6 +309,7 @@ impl TargetProfile {
     }
 
     pub fn validate(&self, key: &str) -> Result<()> {
+        self.merge.validate()?;
         if let Some(review) = &self.policy_review {
             review.validate()?;
         }
@@ -348,7 +367,7 @@ pub struct ProjectRegistry {
 #[derive(Deserialize)]
 struct RawProjectsFile {
     version: u64,
-    targets: BTreeMap<String, TargetProfile>,
+    targets: BTreeMap<String, toml::Table>,
 }
 
 impl ProjectRegistry {
@@ -360,12 +379,17 @@ impl ProjectRegistry {
                 "Unsupported order up project registry".to_owned(),
             ));
         }
-        for (key, profile) in &parsed.targets {
-            profile.validate(key)?;
+        let mut targets = BTreeMap::new();
+        for (key, mut fields) in parsed.targets {
+            let merge = MergePolicy::take_from_target(&mut fields)?;
+            let mut profile: TargetProfile = toml::Value::Table(fields)
+                .try_into()
+                .map_err(|e| OrderUpError::Config(format!("Invalid target {key}: {e}")))?;
+            profile.merge = merge;
+            profile.validate(&key)?;
+            targets.insert(key, profile);
         }
-        Ok(Self {
-            targets: parsed.targets,
-        })
+        Ok(Self { targets })
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -533,6 +557,50 @@ deployment = "Staging"
         assert_eq!(demo.effective_status_context(), Some("local-gate"));
         assert_eq!(demo.effective_merge_method(), MergeMethod::Squash);
         assert_eq!(demo.digest().len(), 64);
+    }
+
+    #[test]
+    fn landing_defaults_and_explicit_policy_are_bound_to_the_profile() {
+        let read = |settings: &str| {
+            ProjectRegistry::from_toml_str(&format!(
+                r#"
+version = 2
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual"
+{settings}
+"#
+            ))
+            .map(|mut registry| registry.targets.remove("demo").unwrap())
+        };
+        let default = read("").unwrap();
+        assert_eq!(default.merge.mode, MergeMode::Manual);
+        assert_eq!(default.merge.land, LandStrategy::Forge);
+        assert_eq!(
+            default.digest(),
+            read("land='forge'\nmerge='manual'").unwrap().digest()
+        );
+        let review = read("merge='review'").unwrap();
+        assert_ne!(default.digest(), review.digest());
+        assert!(!review.uses_git_queue());
+        let branch = read("land='fast-forward'\nremote='/srv/demo'").unwrap();
+        assert!(branch.uses_git_queue());
+        assert_ne!(default.digest(), branch.digest());
+        for bad in [
+            "merge='off'",
+            "land='squash'",
+            "merge='approval'",
+            "approvers=['person:a']",
+            "merge='approval'\napprovers=['owner']",
+            "land='fast-forward'\nworker='relative'",
+            "land='fast-forward'\nremote='https://key@github.com/example/demo'",
+            "remote='/srv/demo'",
+        ] {
+            assert!(read(bad).is_err(), "unexpectedly accepted {bad}");
+        }
     }
 
     #[test]

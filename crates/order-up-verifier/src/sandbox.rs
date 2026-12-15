@@ -1,7 +1,7 @@
 //! Entry point for the deployment's credential-free verifier template.
 use crate::candidate_paths;
 use crate::check::{self, VerifyOutcome, STAGE_FAILED};
-use crate::projects::target;
+use crate::projects::{digest, target};
 use anyhow::{ensure, Context, Result};
 use order_up_adapters::verifier::{SandboxTask, MAX_CONTROL_RECORD_BYTES};
 use serde_json::{json, Value};
@@ -29,6 +29,18 @@ pub async fn run(data_dir: &Path, result_path: &Path) -> Result<i32> {
         profile["repository"] == request["repository"],
         "sandbox target repository mismatch"
     );
+    ensure!(
+        request["profile_hash"] == digest(&profile),
+        "sandbox target profile changed"
+    );
+    let repository = match (
+        profile["merge"]["remote"].as_str(),
+        verified.repository_url.as_deref(),
+    ) {
+        (Some(enrolled), None) => enrolled,
+        (None, Some(forge)) => forge,
+        _ => anyhow::bail!("sandbox source does not match target enrollment"),
+    };
 
     let scratch = tempfile::tempdir()?;
     let inputs = scratch.path();
@@ -37,7 +49,21 @@ pub async fn run(data_dir: &Path, result_path: &Path) -> Result<i32> {
         let status = Command::new("git")
             .current_dir(inputs)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null"])
+            .env("GIT_ASKPASS", "")
+            // Allow anonymous HTTPS and read-only file mirrors. Git applies
+            // trusted insteadOf mappings before enforcing the transport policy.
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "protocol.file.allow=always",
+            ])
             .args(args)
             .status()?;
         ensure!(status.success(), "sandbox git {} failed", args[0]);
@@ -48,7 +74,8 @@ pub async fn run(data_dir: &Path, result_path: &Path) -> Result<i32> {
         "fetch",
         "--no-tags",
         "--no-recurse-submodules",
-        &task.repository_url,
+        "--",
+        repository,
         &format!("{}:refs/heads/candidate", task.request.head),
         &format!(
             "{}:refs/heads/base",

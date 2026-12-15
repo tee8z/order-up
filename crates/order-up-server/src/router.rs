@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         // HTML views & htmx fragments
         .route("/", get(pages::orders::page))
         .route("/fragments/orders", get(pages::orders::fragment))
+        .route("/git-queue/approve", post(pages::git_queue::approve))
         .route("/calls", get(pages::calls::page))
         .route("/fragments/calls", get(pages::calls::fragment))
         .route("/flow", get(pages::flow::page))
@@ -397,7 +398,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn loopback_name(name: &str) -> bool {
+pub(crate) fn loopback_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("localhost")
         || name
             .trim_start_matches('[')

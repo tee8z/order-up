@@ -41,7 +41,7 @@ pub(crate) const REQUIRED_CHECKS_GRAPHQL: &str = r#"query($owner:String!, $repo:
 pub(crate) const LANDING_PR_GRAPHQL: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
-      url number state isDraft headRefName baseRefName headRefOid
+      url number state isDraft isCrossRepository headRefName baseRefName headRefOid
       mergeable mergeStateStatus reviewDecision
       commits(last:1) {
         nodes {
@@ -237,6 +237,8 @@ pub struct LandingPrInfo {
     pub number: u64,
     pub state: PullRequestState,
     pub is_draft: bool,
+    /// Only an explicit false permits writing the PR branch in the base repository.
+    pub is_cross_repository: Option<bool>,
     pub head_ref_name: String,
     pub base_ref_name: String,
     pub head_ref_oid: String,
@@ -1024,6 +1026,7 @@ pub(crate) fn parse_landing_pr_graphql(
         number,
         state,
         is_draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        is_cross_repository: pr.get("isCrossRepository").and_then(Value::as_bool),
         head_ref_name,
         base_ref_name,
         head_ref_oid,

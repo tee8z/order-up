@@ -518,13 +518,10 @@ impl Controller {
             select_watcher_actor(&Default::default(), &policy, &prefs, &providers, &cooldowns)?;
         let dir = tempfile::tempdir_in(&cfg.state)?;
         let source = dir.path().canonicalize()?.join("repo");
-        let remote = cfg
-            .repositories
-            .get(target)
-            .cloned()
-            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+        let remote = cfg.source_remote(target, profile);
         self.deps
             .git
+            .for_target(profile)
             .prepare_checkout(
                 &cfg.state,
                 target,

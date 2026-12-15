@@ -1602,6 +1602,7 @@ mod tests {
                                             "number": 42,
                                             "state": "OPEN",
                                             "isDraft": false,
+                                            "isCrossRepository": false,
                                             "headRefName": "order-up/task-1",
                                             "baseRefName": "main",
                                             "headRefOid": head,
@@ -1693,6 +1694,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(landing.checks.passed, 1);
+        assert_eq!(landing.is_cross_repository, Some(false));
         assert_eq!(landing.merge_state_status, "CLEAN");
 
         // Read-only client refuses writes locally without hitting the server.

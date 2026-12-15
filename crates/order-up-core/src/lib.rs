@@ -14,6 +14,7 @@ pub mod digest;
 pub mod error;
 pub mod evals;
 pub mod flow_map;
+pub mod git_queue;
 pub mod kinds;
 pub mod land_queue;
 pub mod lessons;

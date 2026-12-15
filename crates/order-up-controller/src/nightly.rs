@@ -221,12 +221,7 @@ pub async fn run_target_trigger_stages(
 
     let started = Instant::now();
     let run_uuid = Uuid::new_v4().hyphenated().to_string();
-    let remote_url = deps
-        .config
-        .repositories
-        .get(target_id)
-        .cloned()
-        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+    let remote_url = deps.config.source_remote(target_id, profile);
     let work_dir = deps
         .config
         .state
@@ -240,6 +235,7 @@ pub async fn run_target_trigger_stages(
 
     if let Err(err) = deps
         .git
+        .for_target(profile)
         .prepare_checkout(
             &deps.config.state,
             target_id,
@@ -341,7 +337,16 @@ pub async fn run_target_trigger_stages(
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join(format!("nightly-{target_id}-{}.log", &run_uuid[..8]));
 
-    let mut payload = serde_json::Map::new();
+    let mut payload = match deps.config.verification_source(profile) {
+        Ok(source) => source,
+        Err(err) => {
+            return Ok(NightlyTargetRunOutcome::Error {
+                target_id: target_id.to_owned(),
+                summary: err.to_string(),
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            })
+        }
+    };
     payload.insert("run_id".into(), json!(run_uuid));
     payload.insert("base".into(), json!(head));
     payload.insert("profile_hash".into(), json!(profile.digest()));
@@ -350,9 +355,6 @@ pub async fn run_target_trigger_stages(
     payload.insert("tier".into(), json!("full"));
     if let Some(ref m) = policy.manifest {
         payload.insert("manifest".into(), json!(m));
-    }
-    if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
-        payload.insert("repository".into(), json!(profile.repository));
     }
 
     let req = VerifierRequest {

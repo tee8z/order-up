@@ -31,7 +31,15 @@ impl RemoteExecutionBackend for Worker {
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle> {
         assert_eq!(template, "isolated-verifier");
-        assert_eq!(task.repository_url, "https://github.com/example/demo.git");
+        if self.mode == "git" {
+            assert!(task.repository_url.is_none());
+            assert_eq!(task.request.payload["enrolled_git_source"], true);
+        } else {
+            assert_eq!(
+                task.repository_url.as_deref(),
+                Some("https://github.com/example/demo.git")
+            );
+        }
         assert_eq!(task.request.payload["manifest"], ".order-up.toml");
         assert!(!task.request.payload.contains_key("bundle"));
         assert!(!task.request.payload.contains_key("token"));
@@ -75,6 +83,120 @@ impl RemoteExecutionBackend for Worker {
 
 pub(super) fn verifier() -> Arc<dyn Verifier> {
     Arc::new(RemoteSandboxVerifier::new(Arc::new(Worker::default()), "isolated-verifier").unwrap())
+}
+
+#[tokio::test]
+async fn remote_sandbox_git_source_skips_forge_status_and_refuses_forge_ci() {
+    for backend in [RemoteVerifier::ForgeCi, RemoteVerifier::Sandbox] {
+        let h = git_approval_harness().await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let (stage, summary) = run_until_stage(&h, id, "verification_queued", 10).await;
+        assert_eq!(stage, "verification_queued", "{summary}");
+        let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        let mut context = h.controller.pipeline_context();
+        context.config.runtime = RuntimeMode::Remote;
+        context.config.remote_verifier = backend;
+        context.config.github_write_enabled = true;
+        let worker = Arc::new(Worker {
+            mode: "git",
+            ..Default::default()
+        });
+        if backend == RemoteVerifier::Sandbox {
+            context.verifier =
+                Arc::new(RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier").unwrap());
+        }
+        context
+            .step_run(&run, CancellationToken::new())
+            .await
+            .unwrap();
+        let result = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        if backend == RemoteVerifier::Sandbox {
+            assert_eq!(result.stage, "review_queued", "{}", result.summary);
+            assert!(worker.deleted.load(Ordering::SeqCst));
+        } else {
+            assert_eq!(result.stage, "needs_you", "{}", result.summary);
+            assert!(result.summary.contains("remote_verifier"));
+            assert!(h.verifier.calls.lock().unwrap().is_empty());
+        }
+        assert!(h.github.statuses.lock().unwrap().is_empty());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_sandbox_scheduled_and_pre_release_use_enrolled_git_source() {
+    use order_up_controller::nightly::{
+        run_target_trigger_stages, NightlyRunnerDeps, NightlyTargetRunOutcome,
+    };
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(false),
+        Some(
+            r#"version = 2
+[stages.full]
+name = "Full checks"
+trigger = ["scheduled", "pre-release"]
+argv = ["true"]
+"#,
+        ),
+    )
+    .await;
+    let ctx = h.controller.pipeline_context();
+    let mut profile = ctx.config.load_registry().targets["demo"].clone();
+    profile.merge.land = order_up_core::git_queue::LandStrategy::FastForward;
+    profile.merge.remote = Some(h.bare_repo.display().to_string());
+    let worker = Arc::new(Worker {
+        mode: "git",
+        ..Default::default()
+    });
+    let mut deps = NightlyRunnerDeps {
+        config: ctx.config,
+        db: ctx.db,
+        verifier: Arc::new(
+            RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier").unwrap(),
+        ),
+        git: ctx.git,
+        runner: ctx.runner,
+        inputs_dir: ctx.inputs_dir,
+    };
+    // A stale override must never take precedence over the enrolled source.
+    deps.config
+        .repositories
+        .insert("demo".into(), "/missing/old-checkout".into());
+    deps.config.runtime = RuntimeMode::Remote;
+    deps.config.remote_verifier = RemoteVerifier::ForgeCi;
+    let outcome = run_target_trigger_stages(
+        &deps,
+        "demo",
+        &profile,
+        "scheduled",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&outcome, NightlyTargetRunOutcome::Error { summary, .. } if summary.contains("remote_verifier")),
+        "{outcome:?}"
+    );
+    assert!(!worker.deleted.load(Ordering::SeqCst));
+    deps.config.remote_verifier = RemoteVerifier::Sandbox;
+    for trigger in ["scheduled", "pre-release"] {
+        let outcome =
+            run_target_trigger_stages(&deps, "demo", &profile, trigger, CancellationToken::new())
+                .await
+                .unwrap();
+        assert!(
+            matches!(outcome, NightlyTargetRunOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
+        assert!(worker.deleted.swap(false, Ordering::SeqCst));
+    }
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]

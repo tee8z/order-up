@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use order_up_adapters::command::{CommandRunner, TokioCommandRunner};
+use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec, TokioCommandRunner};
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{
@@ -3412,6 +3412,7 @@ fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) 
         url: format!("https://github.com/example/demo/pull/{number}"),
         state: PullRequestState::Open,
         is_draft: false,
+        is_cross_repository: Some(false),
         mergeable: "MERGEABLE".to_owned(),
         merge_state_status: "CLEAN".to_owned(),
         review_decision: None,
@@ -15153,4 +15154,374 @@ async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
             "{text}"
         );
     }
+}
+
+async fn landing_harness(settings: &str, raw: bool) -> TestHarness {
+    setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |config| {
+            let path = config.projects_file.as_ref().unwrap();
+            let mut text = std::fs::read_to_string(path).unwrap();
+            if raw {
+                text.push_str(&format!(
+                    "land = 'fast-forward'\nremote = '{}'\n",
+                    config.repositories["demo"]
+                ));
+            }
+            text.push_str(settings);
+            std::fs::write(path, text).unwrap();
+            if settings.contains("agent:") {
+                let agents = config.state.join("agents.toml");
+                std::fs::write(
+                    &agents,
+                    r#"
+[approvers.second]
+provider = "claude"
+model = "claude-sonnet-4-6"
+prompt = "Check correctness and compatibility."
+schema = "approval.json"
+"#,
+                )
+                .unwrap();
+                std::fs::write(config.state.join("approval.json"), "{}").unwrap();
+                config.agents_policy_file = Some(agents);
+            }
+        },
+    )
+    .await
+}
+
+async fn git_approval_harness() -> TestHarness {
+    landing_harness("merge='approval'\napprovers=['person:operator']", true).await
+}
+
+async fn reviewed_run(h: &TestHarness) -> (String, String) {
+    let result = h
+        .controller
+        .handle_rpc(json!({
+            "action":"queue", "issue_id":92, "seq":1, "target_id":"demo"
+        }))
+        .await
+        .unwrap();
+    let id = result["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(h, &id, "ready", 16).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    (id, run.head.unwrap())
+}
+
+#[tokio::test]
+async fn git_queue_manual_waits_for_the_operator_after_review() {
+    let h = landing_harness("", true).await;
+    let (id, head) = reviewed_run(&h).await;
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert!(h.db.git_queue().await.unwrap().is_empty());
+    let status = h
+        .controller
+        .handle_rpc(json!({"action":"queue_status"}))
+        .await
+        .unwrap();
+    assert_eq!(status["git_queue"][0]["can_enqueue"], true);
+    h.controller
+        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    let entries = h.db.git_queue().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].request.enqueued_by, "person:operator");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn git_queue_rejects_an_unlisted_operator() {
+    let h = landing_harness("merge='approval'\napprovers=['person:other']", true).await;
+    let (id, head) = reviewed_run(&h).await;
+    let error = h
+        .controller
+        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not an enrolled approver"));
+    assert!(h.db.git_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn git_queue_launches_named_approver_and_binds_decision_to_head() {
+    let h = landing_harness("merge='approval'\napprovers=['agent:second']", true).await;
+    let (_, head) = reviewed_run(&h).await;
+    // The queue runs before the pipeline transitions to ready in each tick.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let entries = h.db.git_queue().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let request = &entries[0].request;
+    assert_eq!(request.enqueued_by, "agent:second");
+    let proof: Value = serde_json::from_str(request.approval.as_deref().unwrap()).unwrap();
+    assert_eq!(proof["head"], head);
+    assert_eq!(proof["decision"], "approve");
+    assert!(h
+        .paseo
+        .review_agent_ids
+        .lock()
+        .unwrap()
+        .contains_key(&Uuid::parse_str(proof["session"].as_str().unwrap()).unwrap()));
+    let profile = &h.controller.config().load_registry().targets["demo"];
+    assert!(request.permits(profile));
+    let mut moved = request.clone();
+    moved.source_head = "b".repeat(40);
+    assert!(!moved.permits(profile));
+    let mut review: Value = serde_json::from_str(&moved.review_receipt).unwrap();
+    review["head"] = json!(moved.source_head);
+    moved.review_receipt = review.to_string();
+    assert!(
+        !moved.permits(profile),
+        "a new review cannot carry the old approval"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn git_queue_does_not_retry_a_declined_agent_approval() {
+    let h = landing_harness("merge='approval'\napprovers=['agent:second']", true).await;
+    let (id, head) = reviewed_run(&h).await;
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let sessions = h.paseo.review_agent_ids.lock().unwrap().len();
+    // The effective verdict must override a nominal pass. A second launch
+    // would receive the mock's default clean pass and incorrectly enqueue.
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": true,
+            "hardcoded_or_special_cased": false,
+            "notes": "A regression assertion was removed."
+        },
+        "within_task_scope": true
+    }));
+    for _ in 0..2 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert!(h.db.git_queue().await.unwrap().is_empty());
+    }
+    let key = format!("git-approval:{id}:{}:{head}", run.attempt);
+    let proof = h.db.setting_value(&key).await.unwrap().unwrap();
+    assert_eq!(proof["decision"], "decline");
+    assert_eq!(h.paseo.review_agent_ids.lock().unwrap().len(), sessions + 1);
+    close_writer(h.writer).await;
+}
+
+async fn reviewed_pr(h: &TestHarness) -> (String, String, String) {
+    let (id, head) = reviewed_run(h).await;
+    h.controller
+        .handle_rpc(json!({"action":"publish","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    let (stage, summary) = run_until_stage(h, &id, "pr_open", 10).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let branch = run.published_branch.unwrap();
+    register_open_pr(&h.github, 42, &branch, &head);
+    (id, head, branch)
+}
+
+#[tokio::test]
+async fn land_queue_approval_rejects_a_new_push_to_the_reviewed_pr() {
+    let h = landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (id, head, branch) = reviewed_pr(&h).await;
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    let moved = push_file_commit(
+        &h.bare_repo,
+        &branch,
+        None,
+        "new.txt",
+        "unreviewed",
+        "feat: extend change",
+    );
+    for candidate in [&head, &moved] {
+        assert!(h
+            .controller
+            .handle_rpc(json!({"action":"enqueue","run_id":id,"head":candidate}))
+            .await
+            .is_err());
+    }
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_review_automatically_enrolls_only_the_reviewed_pr_head() {
+    let h = landing_harness("merge='review'", false).await;
+    let (id, head, _) = reviewed_pr(&h).await;
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action":"land_queue_add","target_id":"demo","pr_number":42}))
+        .await
+        .is_err());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].queued_head, head);
+    assert_eq!(entries[0].queued_by, "controller");
+    assert_eq!(entries[0].run_id.as_deref(), Some(id.as_str()));
+    close_writer(h.writer).await;
+}
+
+#[derive(Default)]
+struct PlainGitFetch(AtomicBool);
+
+#[async_trait]
+impl CommandRunner for PlainGitFetch {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        if spec.args.iter().any(|arg| arg == "refs/heads/topic")
+            && spec.args.iter().any(|arg| arg == "fetch")
+        {
+            assert!(!spec
+                .args
+                .iter()
+                .any(|arg| arg.contains("gh auth git-credential")));
+            self.0.store(true, Ordering::SeqCst);
+        }
+        TokioCommandRunner::new().run(spec).await
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, tail_bytes: usize) -> AdapterResult<CommandOutput> {
+        TokioCommandRunner::new().run_tail(spec, tail_bytes).await
+    }
+}
+
+#[tokio::test]
+async fn git_queue_fetches_existing_branch_without_gh_and_revokes_disabled_target() {
+    let h = git_approval_harness().await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "topic",
+        Some(&base),
+        "tests/mul.rs",
+        "#[test] fn mul() { assert_eq!(3 * 4, 12); }",
+        "test: cover multiplication",
+    );
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: head.clone(),
+            branch: "topic".into(),
+            pr_url: None,
+        });
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action":"queue","issue_id":92,"seq":1,"target_id":"demo"
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let runner = Arc::new(PlainGitFetch::default());
+    let mut context = h.controller.pipeline_context();
+    context.git = GitOps::new(runner.clone());
+    for stage in ["queued", "coding"] {
+        let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(run.stage, stage, "{}", run.summary);
+        context
+            .step_run(&run, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    assert!(runner.0.load(Ordering::SeqCst));
+    let (stage, summary) = run_until_stage(&h, id, "ready", 16).await;
+    assert_eq!(stage, "ready", "{summary}");
+    h.controller
+        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    let path = h.controller.config().projects_file.as_ref().unwrap();
+    let enabled = std::fs::read_to_string(path).unwrap();
+    let (disabled, _) = enabled.split_once("land =").unwrap();
+    std::fs::write(path, disabled).unwrap();
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let entries = h.db.git_queue().await.unwrap();
+    assert_eq!(entries[0].state.as_str(), "needs_you");
+    assert!(entries[0].message.as_deref().unwrap().contains("disabled"));
+    std::fs::write(path, enabled).unwrap();
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(h.db.git_queue().await.unwrap(), entries);
+    assert_eq!(git_stdout(&h.bare_repo, &["rev-parse", "main"]), base);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn git_queue_approval_is_bound_to_owner_and_reviewed_head() {
+    let h = git_approval_harness().await;
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "ready", 16).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let status = h
+        .controller
+        .handle_rpc(json!({"action":"queue_status"}))
+        .await
+        .unwrap();
+    let ready = &status["git_queue"][0];
+    assert_eq!(ready["state"], "approval");
+    assert_eq!(ready["can_approve"], true);
+    let head = ready["source_head"].as_str().unwrap();
+    for req in [
+        json!({"action":"enqueue","run_id":id,"head":"a".repeat(40)}),
+        json!({"action":"enqueue","run_id":id,"head":head,"approver":"agent:operator"}),
+        json!({"action":"publish","run_id":id,"head":head}),
+    ] {
+        assert!(h.controller.handle_rpc(req).await.is_err());
+    }
+    assert!(h.db.git_queue().await.unwrap().is_empty());
+    let result = h
+        .controller
+        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    let entries = h.db.git_queue().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].request.enqueued_by, "person:operator");
+    assert_eq!(entries[0].request.source_head, head);
+    h.controller
+        .handle_rpc(json!({"action":"dequeue","id":result["id"]}))
+        .await
+        .unwrap();
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.db.git_queue().await.unwrap()[0].state.as_str(),
+        "cancelled"
+    );
+    close_writer(h.writer).await;
 }

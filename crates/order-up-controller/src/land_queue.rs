@@ -34,7 +34,9 @@ use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
 use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
 use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierRequest};
 use order_up_core::assumptions::parse_assumptions;
-use order_up_core::config::{MergeMethod, ProjectRegistry, RuntimeMode, TargetProfile};
+use order_up_core::config::{
+    LandStrategy, MergeMethod, MergeMode, ProjectRegistry, RuntimeMode, TargetProfile,
+};
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{
     bisect_batch, can_land_verified_batch_member, can_promote_speculative_lane,
@@ -59,6 +61,8 @@ use order_up_db::{
 use crate::config::ControllerConfig;
 use crate::stages::{glob_match, plan_from_repo_with_fallback};
 use crate::worktree_hygiene::{spawn_post_merge_prune, WorktreeHygieneRuntime};
+
+mod fast_forward;
 
 fn to_pr_merge_method(method: MergeMethod) -> PrMergeMethod {
     match method {
@@ -506,6 +510,42 @@ async fn process_target_land_queue(
         return report;
     };
 
+    if profile.uses_git_queue() {
+        for entry in entries {
+            dequeue_entry(
+                deps,
+                &entry,
+                FailureKind::Other,
+                "Target now requires a reviewed Git queue entry".into(),
+                Vec::new(),
+                false,
+            )
+            .await;
+            report.dequeued += 1;
+        }
+        return report;
+    }
+
+    if profile.merge.mode != MergeMode::Manual {
+        for entry in &entries {
+            if let Err(error) =
+                crate::controller::verify_land_policy(&deps.db, profile, entry).await
+            {
+                dequeue_entry(
+                    deps,
+                    entry,
+                    FailureKind::Other,
+                    format!("Review or approval is no longer valid: {error}"),
+                    Vec::new(),
+                    false,
+                )
+                .await;
+                report.dequeued += 1;
+                return report;
+            }
+        }
+    }
+
     // 1. If any entry is already in `waiting_checks`, advance it first.
     if let Some(waiting) = entries
         .iter()
@@ -607,6 +647,22 @@ async fn process_target_land_queue(
         .filter(|e| e.state == LandQueueState::Queued)
         .cloned()
         .collect();
+    // Fast-forward needs a single, exactly verified SHA. A controller-owned
+    // head rewrite must also stay tied to one reviewed entry in automatic modes.
+    if profile.merge.land == LandStrategy::FastForward || profile.merge.mode != MergeMode::Manual {
+        if let Some(first) = queued_entries.first() {
+            run_single_entry_with_retry(
+                deps,
+                profile,
+                first,
+                cancel,
+                &mut report,
+                "single verified head",
+            )
+            .await;
+        }
+        return report;
+    }
     if let Some(first_queued) = queued_entries.first() {
         if deps
             .db
@@ -1628,7 +1684,10 @@ async fn validate_waiting_pr_info(
         .await;
         return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
     }
-    if info.base_ref_name != entry.base_branch || info.base_ref_name != profile.branch {
+    if info.base_ref_name != entry.base_branch
+        || info.base_ref_name != profile.branch
+        || (profile.merge.land == LandStrategy::FastForward && info.head_ref_name != entry.branch)
+    {
         dequeue_entry(
             deps,
             entry,
@@ -1784,6 +1843,16 @@ async fn advance_waiting_checks(
         }
     }
 
+    if profile.merge.land == LandStrategy::FastForward {
+        return match fast_forward::land(deps, profile, entry, expected_head).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Ok(fast_forward::stop(deps, entry, error).await),
+        };
+    }
+    if profile.merge.mode != MergeMode::Manual {
+        crate::controller::verify_land_policy(&deps.db, profile, entry).await?;
+    }
+
     // All checks green and head matches exact verified SHA: merge via normal GitHub path (never --admin).
     let entered_merging = deps
         .db
@@ -1917,7 +1986,10 @@ async fn process_single_entry(
         .await;
         return Ok(AdvanceOutcome::Dequeued);
     }
-    if info.base_ref_name != entry.base_branch || info.base_ref_name != profile.branch {
+    if info.base_ref_name != entry.base_branch
+        || info.base_ref_name != profile.branch
+        || (profile.merge.land == LandStrategy::FastForward && info.head_ref_name != entry.branch)
+    {
         dequeue_entry(
             deps,
             entry,
@@ -1931,6 +2003,10 @@ async fn process_single_entry(
         )
         .await;
         return Ok(AdvanceOutcome::Dequeued);
+    }
+    if profile.merge.land == LandStrategy::FastForward && info.is_cross_repository != Some(false) {
+        let error = anyhow::anyhow!("Fast-forward requires a PR branch in the target repository");
+        return Ok(fast_forward::stop(deps, entry, error).await);
     }
     let mut current_entry = entry.clone();
     let mut pending_push = load_pending_push_head(deps, entry.id).await;
@@ -2071,6 +2147,25 @@ async fn process_single_entry(
         }
     } else if pending_push.is_some() {
         clear_pending_push_head(deps, entry.id).await;
+    }
+
+    if profile.merge.land == LandStrategy::FastForward {
+        return match fast_forward::prepare(
+            deps,
+            profile,
+            &current_entry,
+            &work_dir,
+            &remote_url,
+            &latest_base,
+            &pr_head,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(_) if cancel.is_cancelled() => Ok(AdvanceOutcome::Cancelled),
+            Err(error) => Ok(fast_forward::stop(deps, entry, error).await),
+        };
     }
 
     let old_base =
@@ -4054,7 +4149,7 @@ impl Drop for WorkDirGuard {
     }
 }
 
-enum LandVerifyResult {
+pub(crate) enum LandVerifyResult {
     Passed {
         policy_hash: String,
         quick_stages: Vec<String>,
@@ -4264,7 +4359,22 @@ async fn verify_land_commit(
             break Ok(LandVerifyResult::Cancelled);
         }
         let result = match run_land_policies(reviewed, |pass| {
-            verify_land_commit_once(deps, profile, entry, work_dir, base, head, &watch, pass)
+            verify_land_commit_once(
+                deps,
+                profile,
+                LandVerification {
+                    id: entry.id,
+                    target_id: &entry.target_id,
+                    pr_number: Some(entry.pr_number),
+                    run_id: entry.run_id.as_deref(),
+                    batch: entry.batch_id.is_some(),
+                },
+                work_dir,
+                base,
+                head,
+                watch.token(),
+                pass,
+            )
         })
         .await
         {
@@ -4357,15 +4467,45 @@ where
     }
 }
 
+pub(crate) struct LandVerification<'a> {
+    pub id: i64,
+    pub target_id: &'a str,
+    pub pr_number: Option<u64>,
+    pub run_id: Option<&'a str>,
+    pub batch: bool,
+}
+
+pub(crate) async fn verify_git_candidate(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: LandVerification<'_>,
+    repo: &Path,
+    base: &str,
+    head: &str,
+    cancel: CancellationToken,
+) -> Result<LandVerifyResult> {
+    verify_land_commit_once(
+        deps,
+        profile,
+        entry,
+        repo,
+        base,
+        head,
+        cancel,
+        PolicyPass::Frozen,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_land_commit_once(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
-    entry: &LandQueueEntry,
+    entry: LandVerification<'_>,
     work_dir: &Path,
     base: &str,
     head: &str,
-    watch: &EntryCancelWatch,
+    watch: CancellationToken,
     pass: PolicyPass,
 ) -> Result<LandVerifyResult> {
     if watch.is_cancelled() {
@@ -4438,7 +4578,7 @@ async fn verify_land_commit_once(
         payload.insert("policy_revision".into(), json!(policy_rev));
         payload.insert("tier".into(), json!("full"));
         tracing::info!(
-            pr = entry.pr_number,
+            pr = ?entry.pr_number,
             base,
             head,
             policy_rev,
@@ -4457,18 +4597,18 @@ async fn verify_land_commit_once(
         payload.insert("repository".into(), json!(profile.repository));
     }
 
-    let telemetry_source = if entry.batch_id.is_some() {
+    let telemetry_source = if entry.batch {
         order_up_core::land_queue::PhaseTelemetrySource::Batch
     } else {
         order_up_core::land_queue::PhaseTelemetrySource::LandQueue
     };
     let telemetry_ctx = crate::scope::PhaseTelemetryContext {
-        target_id: &entry.target_id,
+        target_id: entry.target_id,
         repository: &profile.repository,
         source: telemetry_source,
         tier: &verif_scope.tier,
-        run_id: entry.run_id.as_deref(),
-        pr_number: Some(entry.pr_number),
+        run_id: entry.run_id,
+        pr_number: entry.pr_number,
         head_sha: Some(head),
     };
 
@@ -4479,7 +4619,7 @@ async fn verify_land_commit_once(
         let quick_req = VerifierRequest {
             head: head.to_owned(),
             phase: "quick".to_owned(),
-            target_id: Some(entry.target_id.clone()),
+            target_id: Some(entry.target_id.to_owned()),
             expected_stages: quick_keys.clone(),
             part: None,
             browser: None,
@@ -4495,7 +4635,7 @@ async fn verify_land_commit_once(
                 &quick_req,
                 &log_path,
                 deps.config.verifier_limits(&quick_stages),
-                watch.token(),
+                watch.clone(),
             )
             .await
         {
@@ -4573,7 +4713,7 @@ async fn verify_land_commit_once(
     let verif_req = VerifierRequest {
         head: head.to_owned(),
         phase: "verification".to_owned(),
-        target_id: Some(entry.target_id.clone()),
+        target_id: Some(entry.target_id.to_owned()),
         expected_stages: verif_keys.clone(),
         part: None,
         browser: None,
@@ -4589,7 +4729,7 @@ async fn verify_land_commit_once(
             &verif_req,
             &log_path,
             deps.config.verifier_limits(&verif_stages),
-            watch.token(),
+            watch.clone(),
         )
         .await
     {

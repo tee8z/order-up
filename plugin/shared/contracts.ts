@@ -180,6 +180,9 @@ const maintenanceTask = z.discriminatedUnion("kind",[
 export type MaintenanceTask = z.infer<typeof maintenanceTask>;
 const action = z.discriminatedUnion("action", [
   z.object({action: z.literal("snapshot")}),
+  z.object({action:z.literal("queue_status")}),
+  z.object({action:z.literal("enqueue"),run_id:z.string().uuid(),head:z.string().regex(/^[a-f0-9]{40}$/)}),
+  z.object({action:z.literal("dequeue"),id:z.number().int().positive()}),
   z.object({action: z.literal("detail"), issue_id: z.number().int().positive()}),
   z.object({action: z.literal("create"), project_id:z.number().int().positive().optional(), project: z.string().min(1).max(32),
     title: z.string().trim().min(1).max(200), description: z.string().max(20000)}),
@@ -223,6 +226,11 @@ const action = z.discriminatedUnion("action", [
   }),
 ]);
 export const result = z.object({
+  git_queue:z.array(z.object({
+    id:z.number().int().optional(), run_id:z.string().optional(), target:z.string(), target_ref:z.string(),
+    source_ref:z.string(), source_head:z.string(), candidate:z.string().nullish(), state:z.string(),
+    position:z.number().int().nullish(), can_approve:z.boolean().optional(), can_enqueue:z.boolean().optional(), message:z.string().nullish(),
+  })).optional(),
   inbox: z.object({default_project_id:z.number().int().positive().nullable()}).optional(),
   message: z.string().optional(), issues: z.array(issue).optional(), runs: z.array(run).optional(),
   projects: z.array(z.object({id: z.number(), identifier: z.string(), name: z.string()})).optional(),

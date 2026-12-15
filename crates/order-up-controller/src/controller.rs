@@ -82,6 +82,8 @@ use crate::worktree_hygiene::{
 pub mod buzz_intake;
 mod decision_chat;
 mod discovery;
+mod git_enrollment;
+pub(crate) use git_enrollment::verify_land_policy;
 
 /// Injectable dependencies for constructing a [`Controller`] (production or test doubles).
 pub struct ControllerDeps {
@@ -345,6 +347,7 @@ struct TickState {
     land_queue_dispatch_seq: u64,
     last_land_queue_dispatched: BTreeMap<String, u64>,
     land_queue_tasks: BTreeMap<String, InFlightLandTask>,
+    git_queue_task: Option<tokio::task::JoinHandle<()>>,
     pr_verify_tasks: BTreeMap<(String, u64, String), InFlightPrVerifyTask>,
     cancelled_pr_verify_handles: Vec<tokio::task::JoinHandle<()>>,
     land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<()>>,
@@ -472,6 +475,7 @@ impl Controller {
                 land_queue_dispatch_seq: 0,
                 last_land_queue_dispatched: BTreeMap::new(),
                 land_queue_tasks: BTreeMap::new(),
+                git_queue_task: None,
                 pr_verify_tasks: BTreeMap::new(),
                 cancelled_pr_verify_handles: Vec::new(),
                 land_dequeued_reconcile_task: None,
@@ -832,6 +836,7 @@ impl Controller {
         let (
             supervisor,
             land_tasks,
+            git_queue_task,
             pr_verify_tasks,
             cancelled_pr_verifies,
             land_reconcile_task,
@@ -849,6 +854,7 @@ impl Controller {
             (
                 std::mem::replace(&mut st.supervisor, StepSupervisor::new(1)),
                 std::mem::take(&mut st.land_queue_tasks),
+                st.git_queue_task.take(),
                 std::mem::take(&mut st.pr_verify_tasks),
                 std::mem::take(&mut st.cancelled_pr_verify_handles),
                 st.land_dequeued_reconcile_task.take(),
@@ -861,6 +867,9 @@ impl Controller {
         };
         if let Some(tok) = nightly_sweep_cancel {
             tok.cancel();
+        }
+        if let Some(task) = git_queue_task {
+            let _ = task.await;
         }
         supervisor.drain().await;
         for (_repo, task) in land_tasks {
@@ -1414,6 +1423,8 @@ impl Controller {
 
         // 10. Weekday daily triage report (best effort).
         self.run_scheduled_triage(now, inline_steps).await;
+
+        self.dispatch_git_queue(cancel.clone(), inline_steps).await;
 
         // 10b. Per-repository Land Queue:
         // - `inline_steps == true`: process all due repositories inline (bounded by
@@ -2698,6 +2709,16 @@ impl Controller {
             "publish" => {
                 let run_id = req_str(&request, "run_id")?;
                 let head = req_str(&request, "head")?;
+                if let Some(run) = self.deps.db.read_handle().run_by_id(run_id).await? {
+                    if self
+                        .git_target(&run.target_id)
+                        .is_some_and(|p| p.uses_git_queue())
+                    {
+                        bail!(
+                            "This target lands through The Pass. Use the Git queue for this head."
+                        );
+                    }
+                }
                 let msg = self
                     .deps
                     .db
@@ -3060,6 +3081,9 @@ impl Controller {
                     .await?;
                 Ok(serde_json::to_value(detail)?)
             }
+            "enqueue" => self.rpc_git_enqueue(&request).await,
+            "dequeue" => self.rpc_git_dequeue(&request).await,
+            "queue_status" => self.git_queue_status().await,
             "land_queue_add" => self.rpc_land_queue_add(&request).await,
             "land_queue_remove" => self.rpc_land_queue_remove(&request).await,
             "land_queue_status" => self.rpc_land_queue_status(&request).await,
@@ -5592,17 +5616,10 @@ impl Controller {
         if work_dir.exists() {
             let _ = std::fs::remove_dir_all(&work_dir);
         }
-        let remote_url = self
-            .deps
-            .config
-            .repositories
-            .get(&target_id)
-            .cloned()
-            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+        let remote_url = self.deps.config.source_remote(&target_id, profile);
 
         let setup_res: Result<(String, String)> = async {
-            self.deps
-                .git
+            self.deps.git.for_target(profile)
                 .prepare_checkout(
                     &self.deps.config.state,
                     &target_id,
@@ -5764,6 +5781,11 @@ impl Controller {
             bail!("Provide `repository` or `target_id`");
         };
 
+        if profile.uses_git_queue()
+            || profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
+        {
+            bail!("This target requires an exact-head Git queue review. Use enqueue with the reviewed run.");
+        }
         let info = self
             .deps
             .github

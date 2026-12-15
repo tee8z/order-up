@@ -13,7 +13,7 @@ use order_up_adapters::cluster::{
     KubernetesClusterConfig, DEFAULT_K8S_CA_PATH, DEFAULT_K8S_TOKEN_PATH, DEFAULT_WORKER_POOL,
 };
 use order_up_adapters::notify::NtfyConfig;
-use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode};
+use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode, TargetProfile};
 
 /// Backend for remote verification. Existing hosted installations poll forge checks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,6 +599,40 @@ fn default_nightly_interval_secs() -> u64 {
 }
 
 impl ControllerConfig {
+    pub(crate) fn source_remote(&self, target_id: &str, profile: &TargetProfile) -> String {
+        if profile.uses_git_queue() {
+            return profile.git_remote();
+        }
+        self.repositories
+            .get(target_id)
+            .cloned()
+            .unwrap_or_else(|| profile.git_remote())
+    }
+
+    /// Send only the source selector. The sandbox resolves explicit remotes
+    /// from its own copy of the trusted registry after checking the digest.
+    pub(crate) fn verification_source(
+        &self,
+        profile: &TargetProfile,
+    ) -> Result<serde_json::Map<String, Value>> {
+        let mut fields = serde_json::Map::new();
+        if self.runtime == RuntimeMode::Remote {
+            if profile.uses_git_queue() {
+                if !self.sandbox_verification() {
+                    bail!(
+                        r#"Explicit Git remotes require remote_verifier = "sandbox" for source verification"#
+                    );
+                }
+                fields.insert("enrolled_git_source".into(), Value::Bool(true));
+            }
+            fields.insert(
+                "repository".into(),
+                Value::String(profile.repository.clone()),
+            );
+        }
+        Ok(fields)
+    }
+
     pub(crate) fn sandbox_verification(&self) -> bool {
         self.runtime == RuntimeMode::Remote && self.remote_verifier == RemoteVerifier::Sandbox
     }

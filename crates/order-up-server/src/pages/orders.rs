@@ -80,6 +80,7 @@ pub(crate) async fn build_fragment(state: &AppState) -> order_up_core::Result<Ma
     let open_orders = orders_res?;
     let server_id = state.paseo_server_id();
     Ok(render_orders_board(
+        super::git_queue::panel(state, None).await,
         &overview,
         &open_orders,
         &board,
@@ -90,6 +91,7 @@ pub(crate) async fn build_fragment(state: &AppState) -> order_up_core::Result<Ma
 }
 
 fn render_orders_board(
+    git_queue: Markup,
     overview: &OrderRunsOverview,
     open_orders: &[OrderSummary],
     board: &Board,
@@ -231,6 +233,7 @@ fn render_orders_board(
             }
 
             (stat_strip(&stats))
+            (git_queue)
 
             h2 class="section-title" { "At the pass · Needs your call (" (needs_call.len()) ")" }
             @if needs_call.is_empty() {

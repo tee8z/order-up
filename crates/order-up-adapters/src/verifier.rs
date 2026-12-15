@@ -1111,6 +1111,11 @@ fn parse_optional_u64(val: Option<&Value>) -> AdapterResult<Option<u64>> {
 /// Async trait abstracting privileged `order-up-expo` execution.
 #[async_trait]
 pub trait Verifier: Send + Sync {
+    /// Can this verifier check an unpublished Git bundle by exact commit?
+    fn supports_git_candidates(&self) -> bool {
+        true
+    }
+
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>>;
 
     async fn run(
@@ -1590,6 +1595,12 @@ impl RemoteCiVerifier {
 
 #[async_trait]
 impl Verifier for RemoteCiVerifier {
+    // The branch queue never publishes its candidate before verification.
+    // An empty set of forge checks cannot establish that a bundle passed.
+    fn supports_git_candidates(&self) -> bool {
+        false
+    }
+
     async fn probe(&self, _probe_name: &str) -> AdapterResult<Option<Value>> {
         Ok(Some(json!({ "protocol": 2, "stages": true })))
     }

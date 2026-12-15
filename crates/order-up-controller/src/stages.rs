@@ -1375,7 +1375,18 @@ pub fn parse_manifest(
         .ok_or_else(|| anyhow!("Unsupported {name}: expected TOML table"))?;
 
     let allowed_top: BTreeSet<&str> = [
-        "version", "type", "omit", "scope", "stages", "app", "worktree",
+        "version",
+        "type",
+        "omit",
+        "scope",
+        "stages",
+        "app",
+        "worktree",
+        // Ignore landing preferences in candidate-controlled files. Only the
+        // trusted target registry can change eligibility for The Pass.
+        "merge",
+        "land",
+        "approvers",
     ]
     .into_iter()
     .collect();
@@ -1731,6 +1742,21 @@ pub async fn plan_from_repo_with_fallback(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn repository_cannot_set_landing_policy() {
+        let stages = "[stages.unit]\nname='Unit'\ntrigger=['verification']\nargv=['true']";
+        let parse = |settings: &str| {
+            let text = format!("version=2\n{settings}\n{stages}");
+            parse_manifest(Some(&text), None, Some(MANIFEST), None, None)
+                .unwrap()
+                .hash
+        };
+        assert_eq!(
+            parse(""),
+            parse("merge='approval'\napprovers=['person:other']\nland='fast-forward'")
+        );
+    }
 
     fn repository_plan() -> Option<(PathBuf, StagePlan)> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

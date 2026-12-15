@@ -16,6 +16,12 @@ If the run needs a decision, open **Calls**.
 
 ## Verify and merge through The Pass
 
+The target's [landing policy](order-up.md) controls admission and publication.
+With `merge = "manual"`, a person queues the change. With `review`, a verified and independently reviewed head queues automatically.
+With `approval`, an enrolled person or agent must also approve that head.
+The default `land = "forge"` uses the forge merge API. With `fast-forward`, Git pushes the exact verified signed candidate.
+If the target advances, The Pass rebuilds and rechecks the candidate. An explicit Git remote allows delivery without a PR.
+
 For a reviewed PR, [queue it through The Pass](operations.md#merge-through-the-pass) when you intend to merge.
 For verification alone, use the [local PR gate](operations.md#replace-github-actions-with-a-local-pr-gate).
 
