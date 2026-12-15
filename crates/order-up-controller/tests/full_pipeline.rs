@@ -1717,6 +1717,7 @@ apps = ["demo"]
     let mut config = ControllerConfig {
         state: state_dir.clone(),
         runtime: order_up_core::config::RuntimeMode::Local,
+        linear: None,
         lific_url: Some("http://127.0.0.1:1".to_owned()),
         key_file: Some(key_file),
         owner: "operator".to_owned(),
@@ -5470,6 +5471,7 @@ deployment = "Manual."
     let config = ControllerConfig {
         state: state_dir.clone(),
         runtime: order_up_core::config::RuntimeMode::Local,
+        linear: None,
         lific_url: Some("http://127.0.0.1:1".to_owned()),
         key_file: Some(key_file),
         owner: "operator".to_owned(),
@@ -5755,6 +5757,7 @@ deployment = "Manual."
     let config = ControllerConfig {
         state: state_dir.clone(),
         runtime: order_up_core::config::RuntimeMode::Local,
+        linear: None,
         lific_url: Some("http://127.0.0.1:1".to_owned()),
         key_file: Some(key_file),
         owner: "operator".to_owned(),
@@ -6196,6 +6199,7 @@ deployment = "Manual."
     let config = ControllerConfig {
         state: state_dir.clone(),
         runtime: order_up_core::config::RuntimeMode::Local,
+        linear: None,
         lific_url: Some("http://127.0.0.1:1".to_owned()),
         key_file: Some(key_file),
         owner: "operator".to_owned(),
@@ -6473,6 +6477,7 @@ deployment = "Manual."
     let config = ControllerConfig {
         state: state_dir.clone(),
         runtime: order_up_core::config::RuntimeMode::Local,
+        linear: None,
         lific_url: Some("http://127.0.0.1:1".to_owned()),
         key_file: Some(key_file),
         owner: "operator".to_owned(),

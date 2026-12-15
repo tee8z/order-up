@@ -19,6 +19,7 @@ pub mod error;
 pub mod git;
 pub mod github;
 pub mod github_http;
+pub mod linear;
 pub mod notify;
 pub mod paseo;
 pub mod tracker;

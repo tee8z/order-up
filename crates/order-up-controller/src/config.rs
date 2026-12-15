@@ -22,6 +22,9 @@ pub struct ControllerConfig {
     /// Execution substrate (`local` for single-box builders, `remote` for hosted Paseo daemons).
     #[serde(default)]
     pub runtime: RuntimeMode,
+    /// Optional Linear backend. Mutually exclusive with Lific credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<order_up_adapters::linear::LinearConfig>,
     /// Optional Lific tracker base URL. When omitted (alongside `key_file`), the controller
     /// uses `NoopTracker` so Land Queue, Test Health, and remote agent flows run without Lific.
     #[serde(default)]
@@ -573,6 +576,9 @@ impl ControllerConfig {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
         cfg.state = expand_tilde(&cfg.state);
+        if let Some(linear) = &mut cfg.linear {
+            linear.key_file = expand_tilde(&linear.key_file);
+        }
         if let Some(ref p) = cfg.key_file {
             cfg.key_file = Some(expand_tilde(p));
         }
