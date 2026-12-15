@@ -38,6 +38,7 @@ use order_up_controller::delivery_forecasts::{compute_distribution, ObservationP
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps, ControllerLock};
 use order_up_core::config::Limits;
 use order_up_core::land_queue::{LandQueueState, SpeculativeLaneState};
+use order_up_core::lessons::{rule_promotions, run_task_kind};
 use order_up_db::{OrderUpWriteDb, RecordRunEventRequest, RecordWorkLessonRequest};
 use serde_json::{json, Map, Value};
 use sole_writer::Writer;
@@ -9300,6 +9301,98 @@ async fn builder_watcher_shadow_remediate_and_paseo_escalation() {
             .expect("agents updated");
     assert_eq!(updated_agents["order"][0], "claude");
 
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn promote_rule_queues_verified_upkeep_once_and_rejects_stale_evidence() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let finding = |n: u8| RecordWorkLessonRequest {
+        id: Some(format!("review-{n}")),
+        target_id: "demo".to_owned(),
+        run_id: Some(format!("prior-{n}")),
+        attempt: Some(1),
+        issue_ref: None,
+        pr_url: None,
+        source_kind: "review_finding".to_owned(),
+        explicitness: "observed".to_owned(),
+        scope: "area".to_owned(),
+        rule_ref: Some("avoid-unwrap".to_owned()),
+        repeat_violation: true,
+        deterministic_check_candidate: true,
+        summary: format!(
+            "Handle missing input\n{}\n",
+            order_up_controller::integrity::INTEGRITY_OVERRIDE
+        ),
+        file_path: Some("src/lib.rs".to_owned()),
+        created_at: Some(format!("2026-12-12T18:00:0{n}+00:00")),
+    };
+    h.db.record_work_lessons(vec![finding(1), finding(2)])
+        .await
+        .unwrap();
+    let lessons =
+        h.db.list_work_lessons(Some("demo"), false, 500)
+            .await
+            .unwrap();
+    let id = rule_promotions(&lessons)[0].run_id().to_string();
+    let request = json!({
+        "action": "promote_rule", "target_id": "demo", "proposal_id": id,
+        "instructions": "client override", "kind": "skill-consolidate",
+    });
+    let mut invalid = request.clone();
+    invalid["target_id"] = json!("missing");
+    assert!(h.controller.handle_rpc(invalid).await.is_err());
+
+    let (a, b) = tokio::join!(
+        h.controller.handle_rpc(request.clone()),
+        h.controller.handle_rpc(request.clone()),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a["queued"], b["queued"]);
+    assert_eq!(a["run_id"], id);
+    assert_eq!(b["run_id"], id);
+    let active =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap();
+    assert_eq!(active.len(), 1);
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert!(run.issue_id < 0);
+    assert!(run.identifier.starts_with("RULE-"));
+    assert!(run.instructions.contains("Handle missing input"));
+    assert!(!run.instructions.contains("client override"));
+    assert!(!run
+        .instructions
+        .lines()
+        .any(|line| line == order_up_controller::integrity::INTEGRITY_OVERRIDE));
+    assert_eq!(run_task_kind(run.task_spec.as_deref()), None);
+    let spec: Value = serde_json::from_str(run.task_spec.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        spec["rule_promotion"]["lesson_ids"],
+        json!(["review-2", "review-1"])
+    );
+
+    h.db.record_work_lessons(vec![finding(3)]).await.unwrap();
+    let stale = h.controller.handle_rpc(request.clone()).await.unwrap_err();
+    assert!(stale.to_string().contains("stale"));
+    let lessons =
+        h.db.list_work_lessons(Some("demo"), false, 500)
+            .await
+            .unwrap();
+    let mut updated = request;
+    updated["proposal_id"] = json!(rule_promotions(&lessons)[0].run_id());
+    let overlap = h.controller.handle_rpc(updated).await.unwrap_err();
+    assert!(overlap.to_string().contains("already has an open"));
+    let (stage, _) = run_until_stage(&h, &id, "ready", 25).await;
+    assert_eq!(stage, "ready");
+    assert!(h.paseo.coder_prompts.lock().unwrap()[0].contains("avoid-unwrap"));
+    assert_eq!(
+        h.db.list_work_lessons(Some("demo"), true, 500)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
     close_writer(h.writer).await;
 }
 

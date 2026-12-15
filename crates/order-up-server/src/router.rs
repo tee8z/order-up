@@ -60,6 +60,10 @@ pub fn router(state: AppState) -> Router {
         .route("/evals", get(pages::evals::page))
         .route("/evals/run", post(pages::evals::launch_form))
         .route("/health", get(pages::health::page))
+        .route(
+            "/health/promote-rule",
+            post(pages::health::promote_rule_form),
+        )
         .route("/health/consolidate", post(pages::health::consolidate_form))
         .route("/providers", get(pages::providers::page))
         // Real-time Server-Sent Events streams

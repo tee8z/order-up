@@ -34,17 +34,17 @@ use order_up_adapters::paseo::{
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, LificClient, LificConfig, Tracker};
 use order_up_adapters::verifier::{KitchenCheckRunner, Verifier};
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
-use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
-    run_task_kind, skill_consolidate_lesson_ids, BOOTSTRAP_VERIFICATION_TASK, REGRESSION_FIX_TASK,
-    SKILL_CONSOLIDATE_TASK,
+    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, BOOTSTRAP_VERIFICATION_TASK,
+    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::workstreams::PaseoDecisionChat;
+use order_up_core::{format_utc_seconds, OrderUpError};
 use order_up_db::{
     AbandonPublicationRequest, EnqueueLandOutcome, EnqueueLandRequest, InsertRunOutcome,
-    InsertRunRequest, OrderLookup, OrderUpWriteDb, RecordWorkLessonRequest, RecoveryOutcome,
-    ACTIVE_STAGES, WAITING_STAGES,
+    InsertRunRequest, OrderLookup, OrderUpWriteDb, OrderWriteError, RecordWorkLessonRequest,
+    RecoveryOutcome, ACTIVE_STAGES, WAITING_STAGES,
 };
 
 use crate::builder_watcher::{
@@ -2486,6 +2486,7 @@ impl Controller {
             "update" => self.rpc_update_issue(&request).await,
             "queue" => self.rpc_queue(&request).await,
             "enqueue_run" => self.rpc_enqueue_run(&request).await,
+            "promote_rule" => self.rpc_promote_rule(&request).await,
             "consolidate_skills" => self.rpc_consolidate_skills(&request).await,
             "bootstrap_verification" => self.rpc_bootstrap_verification(&request).await,
             "mark_lessons_consolidated" => self.rpc_mark_lessons_consolidated(&request).await,
@@ -4814,7 +4815,7 @@ impl Controller {
         }))
     }
 
-    /// Shared trackerless run insertion helper used by `enqueue_run` and `consolidate_skills`.
+    /// Shared insertion path for trackerless tasks and maintenance runs.
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_trackerless_run(
         &self,
@@ -4822,7 +4823,7 @@ impl Controller {
         title: String,
         instructions: String,
         requested_identifier: Option<&str>,
-        identifier_prefix: &str,
+        ids: TrackerlessIds,
         attach_kind: Option<String>,
         task_spec: Option<String>,
         initial_summary: String,
@@ -4841,9 +4842,8 @@ impl Controller {
             .get(target_id)
             .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
 
-        let run_uuid = Uuid::new_v4();
-        let run_id = run_uuid.to_string();
-        let synthetic_issue_id = synthetic_trackerless_issue_id(run_uuid);
+        let run_id = ids.run.to_string();
+        let synthetic_issue_id = synthetic_trackerless_issue_id(ids.issue);
         let identifier = match requested_identifier
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -4852,7 +4852,7 @@ impl Controller {
                 validate_trackerless_identifier(ident)?;
                 ident.to_owned()
             }
-            None => format!("{identifier_prefix}-{}", &run_id[..8]),
+            None => format!("{}-{}", ids.prefix, &run_id[..8]),
         };
         let fingerprint = trackerless_fingerprint(target_id, &title, &instructions);
 
@@ -4913,7 +4913,7 @@ impl Controller {
                 title,
                 instructions,
                 requested_identifier,
-                "PA",
+                TrackerlessIds::fresh("PA"),
                 attach_kind,
                 task_spec,
                 "Queued directly by the Paseo assistant.".to_owned(),
@@ -4928,6 +4928,79 @@ impl Controller {
             "order_id": outcome.order_id,
             "message": "Queued for the order up controller.",
         }))
+    }
+
+    /// Rebuild the proposal from stored review findings. A client can select
+    /// evidence but cannot supply instructions, a task kind or a policy override.
+    async fn rpc_promote_rule(&self, request: &Value) -> Result<Value> {
+        let target = req_str(request, "target_id")?.trim();
+        let id = Uuid::parse_str(req_str(request, "proposal_id")?)?;
+        let registry = self.deps.config.load_registry();
+        if target.is_empty() || !registry.targets.contains_key(target) {
+            bail!("Select an enrolled repository for rule promotion.");
+        }
+        let lessons = self
+            .deps
+            .db
+            .list_work_lessons(Some(target), false, 500)
+            .await?;
+        let proposal = rule_promotions(&lessons)
+            .into_iter()
+            .find(|p| p.target_id == target && p.run_id() == id)
+            .ok_or_else(|| anyhow!("This proposal is stale or unavailable. Refresh Health."))?;
+        let ids = TrackerlessIds {
+            prefix: "RULE",
+            run: id,
+            issue: proposal.rule_id(),
+        };
+        let task_spec = json!({
+            "rule_promotion": {
+                "rule_ref": proposal.rule_ref,
+                "lesson_ids": proposal.examples.map(|l| &l.id),
+            }
+        });
+        let result = self
+            .enqueue_trackerless_run(
+                target,
+                "Add a regression check for a recurring review finding".to_owned(),
+                proposal.instructions(),
+                None,
+                ids,
+                Some("upkeep".to_owned()),
+                Some(task_spec.to_string()),
+                "Queued a regression check for a recurring review finding.".to_owned(),
+            )
+            .await;
+        match result {
+            Ok((outcome, identifier)) => Ok(json!({
+                "queued": true, "run_id": outcome.run_id, "identifier": identifier,
+                "order_id": outcome.order_id, "stage": "queued",
+            })),
+            Err(err) => {
+                // The run primary key serializes double-clicks and concurrent
+                // clients, including retries after a lost response.
+                if !matches!(
+                    err.downcast_ref::<OrderWriteError>(),
+                    Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                ) {
+                    return Err(err);
+                }
+                if let Some(run) = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .run_by_id(&id.to_string())
+                    .await?
+                    .filter(|r| r.target_id == target)
+                {
+                    return Ok(json!({
+                        "queued": false, "reason": "already_queued", "run_id": run.id,
+                        "identifier": run.identifier, "stage": run.stage,
+                    }));
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Periodic or on-demand skill consolidation maintenance intake (`action: "consolidate_skills"`).
@@ -5055,7 +5128,7 @@ impl Controller {
                 title,
                 brief.markdown.clone(),
                 requested_identifier,
-                "SKILLS",
+                TrackerlessIds::fresh("SKILLS"),
                 attach_kind,
                 Some(task_spec),
                 format!(
@@ -5184,7 +5257,7 @@ impl Controller {
                 title,
                 instructions,
                 requested_identifier,
-                "VERIFY",
+                TrackerlessIds::fresh("VERIFY"),
                 attach_kind,
                 Some(task_spec),
                 format!("Queued verification bootstrap for `{target_id}`."),
@@ -6801,6 +6874,23 @@ pub fn issue_fingerprint(issue: &Issue) -> String {
         issue.description.as_deref().unwrap_or_default().trim()
     );
     hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+struct TrackerlessIds {
+    prefix: &'static str,
+    run: Uuid,
+    issue: Uuid,
+}
+
+impl TrackerlessIds {
+    fn fresh(prefix: &'static str) -> Self {
+        let run = Uuid::new_v4();
+        Self {
+            prefix,
+            run,
+            issue: run,
+        }
+    }
 }
 
 fn synthetic_trackerless_issue_id(run_uuid: Uuid) -> i64 {

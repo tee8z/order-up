@@ -48,6 +48,19 @@ This opt-in command reads local agent logs. Review its output for sensitive deta
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
 
+## Turn recurring findings into regression checks
+
+In **Health**, open **Proposed regression checks** and compare the two linked runs.
+Health scans the latest 500 lessons across all targets. A proposal requires two distinct runs for the same target and rule.
+Both findings must be observed repository or area reviews flagged as repeat violations and candidates for a deterministic check.
+Owner preferences, inferred lessons and efficiency suggestions are excluded. Consolidating guidance leaves the evidence available.
+
+Select **Queue or open upkeep run** to request a test, lint or focused API change.
+The controller rechecks the latest 500 lessons for the selected target. Refresh Health if newer findings replaced either example.
+Submitting the same pair reopens the same run. A second run for the same rule cannot start while the first is open.
+The agent must explain how the check catches the mistake and accepts the corrected case.
+Normal verification, protected paths, independent review and draft PR requirements apply.
+
 ## Local account boundaries
 
 On NixOS, the operator coordinates two isolated accounts. Only the operator needs permission to publish a pull request.

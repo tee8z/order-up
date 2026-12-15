@@ -1476,11 +1476,11 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
             consolidated_at TEXT
         );
         INSERT INTO work_lessons
-         (id, target_id, source_kind, explicitness, scope, rule_ref, repeat_violation,
+         (id, target_id, run_id, source_kind, explicitness, scope, rule_ref, repeat_violation,
           deterministic_check_candidate, summary, created_at, consolidated_at)
         VALUES
-         ('hl-1', 'order-up', 'review', 'explicit', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap', '2026-12-13T19:00:00Z', NULL),
-         ('hl-2', 'order-up', 'gate', 'explicit', 'repo', 'no-unwrap', 1, 0, 'Avoid unwrap again', '2026-12-13T19:05:00Z', NULL);",
+         ('hl-1', 'order-up', 'older', 'review_finding', 'observed', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap', '2026-12-13T19:00:00Z', NULL),
+         ('hl-2', 'order-up', 'newer', 'review_finding', 'observed', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap again', '2026-12-13T19:05:00Z', NULL);",
     )
     .await
     .unwrap();
@@ -1515,6 +1515,9 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
                 "Self-correction &amp; learning",
                 "Top repeated rules by target",
                 "order-up: 2 unconsolidated",
+                "Proposed regression checks",
+                "/runs/newer",
+                "/runs/older",
                 "Automation &amp; schedule",
                 "Weekday triage",
                 "Builder watcher",
@@ -1541,6 +1544,7 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
             "strict CSP forbids inline styles on {path}"
         );
         if path == "/health" {
+            assert!(!html.contains("action=\"/health/promote-rule\""));
             assert!(
                 !html.contains("action=\"/health/consolidate\""),
                 "read-only /health must hide consolidation POST forms while still rendering counts"
@@ -1561,7 +1565,7 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
     }
 
     // Read-only mode refuses form POSTs to /evals/run and /health/consolidate with 405.
-    for path in ["/evals/run", "/health/consolidate"] {
+    for path in ["/evals/run", "/health/consolidate", "/health/promote-rule"] {
         let (status, _, _) = send(&state, Method::POST, path, Some("127.0.0.1:8741"), false).await;
         assert_eq!(
             status,
@@ -1584,14 +1588,16 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
     });
     let mut rw_state = state.clone();
     rw_state.writer = Some(write_db);
-    for path in ["/evals/run", "/health/consolidate"] {
+    for path in ["/evals/run", "/health/consolidate", "/health/promote-rule"] {
         let bad_req = Request::builder()
             .method(Method::POST)
             .uri(path)
             .header(header::HOST, "127.0.0.1:8741")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::ORIGIN, "https://evil.example.com")
-            .body(Body::from("kind=review_eval&target_id=order-up"))
+            .body(Body::from(
+                "kind=review_eval&target_id=order-up&proposal_id=example",
+            ))
             .unwrap();
         let resp = router(rw_state.clone()).oneshot(bad_req).await.unwrap();
         assert_eq!(
@@ -1606,7 +1612,9 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
             .header(header::HOST, "127.0.0.1:8741")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::ORIGIN, "http://127.0.0.1:8741")
-            .body(Body::from("kind=review_eval&target_id=order-up"))
+            .body(Body::from(
+                "kind=review_eval&target_id=order-up&proposal_id=example",
+            ))
             .unwrap();
         let resp = router(rw_state.clone()).oneshot(good_req).await.unwrap();
         assert_eq!(
