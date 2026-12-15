@@ -1775,6 +1775,9 @@ pub fn parse_remote_review_from_logs(items: &[Value]) -> Option<Value> {
 pub struct PaseoConfig {
     pub cli_path: PathBuf,
     pub home_dir: PathBuf,
+    /// Daemon endpoint (`host:port`) passed as `--host` instead of `--home`, for a
+    /// controller that runs beside the daemon without sharing its home.
+    pub host: Option<String>,
     pub timeout: Duration,
     /// When `true`, target hosted Buzz ACP providers (`buzz acp-bridge`) that execute
     /// in remote Sandboxes rather than local checkouts, using fenced JSON contracts
@@ -1789,6 +1792,7 @@ impl PaseoConfig {
         Self {
             cli_path: PathBuf::from(DEFAULT_PASEO_CLI),
             home_dir: home_dir.into(),
+            host: None,
             timeout: Duration::from_secs(90),
             remote_mode: false,
             remote_cwd: None,
@@ -1804,6 +1808,12 @@ impl PaseoConfig {
 
     pub fn with_cli_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.cli_path = path.into();
+        self
+    }
+
+    /// Select the daemon by endpoint. The Paseo CLI reads `PASEO_PASSWORD` for it.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
         self
     }
 
@@ -1823,7 +1833,7 @@ impl PaseoConfig {
     }
 }
 
-/// Paseo adapter wrapping `paseo ... --json --home <dir>` via [`CommandRunner`].
+/// Paseo adapter wrapping `paseo ... --json --home <dir>` (or `--host <endpoint>`) via [`CommandRunner`].
 #[derive(Clone)]
 pub struct PaseoCliClient {
     runner: Arc<dyn CommandRunner>,
@@ -1876,8 +1886,16 @@ impl PaseoCliClient {
 
     async fn invoke(&self, mut args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
         args.push("--json".into());
-        args.push("--home".into());
-        args.push(self.config.home_dir.to_string_lossy().into_owned());
+        match &self.config.host {
+            Some(host) => {
+                args.push("--host".into());
+                args.push(host.clone());
+            }
+            None => {
+                args.push("--home".into());
+                args.push(self.config.home_dir.to_string_lossy().into_owned());
+            }
+        }
         let spec = CommandSpec::new(self.config.cli_path.to_string_lossy().into_owned(), args)
             .with_timeout(timeout)
             .without_env("PASEO_AGENT_ID")

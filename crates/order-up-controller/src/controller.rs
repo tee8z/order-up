@@ -106,6 +106,32 @@ pub struct ControllerDeps {
     pub remote_execution: Option<Arc<dyn RemoteExecutionBackend>>,
 }
 
+/// Select the Paseo daemon the way the Paseo CLI does: `PASEO_HOST` names an
+/// endpoint, otherwise `PASEO_HOME` (or `~/.paseo`) names a local home. Setting both
+/// is ambiguous and refused.
+fn paseo_daemon_selector(
+    host: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    user_home: Option<std::ffi::OsString>,
+) -> Result<(PathBuf, Option<String>)> {
+    let host = host.filter(|v| !v.is_empty());
+    let home = home.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if host.is_some() && home.is_some() {
+        bail!("PASEO_HOST and PASEO_HOME are both set; set only one");
+    }
+    let host = match host {
+        Some(host) => Some(
+            host.into_string()
+                .map_err(|_| anyhow!("PASEO_HOST must be valid UTF-8"))?,
+        ),
+        None => None,
+    };
+    let home = home
+        .or_else(|| user_home.map(|h| PathBuf::from(h).join(".paseo")))
+        .unwrap_or_else(|| PathBuf::from("/tmp/.paseo"));
+    Ok((home, host))
+}
+
 impl ControllerDeps {
     /// Construct production controller dependencies from `config.json`.
     pub fn production(config: ControllerConfig, db: Arc<OrderUpWriteDb>) -> Result<Self> {
@@ -153,16 +179,19 @@ impl ControllerDeps {
             )?));
             Arc::new(relay)
         } else {
-            let paseo_home = std::env::var_os("PASEO_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".paseo")))
-                .unwrap_or_else(|| PathBuf::from("/tmp/.paseo"));
+            let (paseo_home, paseo_host) = paseo_daemon_selector(
+                std::env::var_os("PASEO_HOST"),
+                std::env::var_os("PASEO_HOME"),
+                std::env::var_os("HOME"),
+            )?;
             let mut paseo_cfg = if is_local {
                 PaseoConfig::new(paseo_home)
             } else {
                 PaseoConfig::hosted(paseo_home)
             };
+            if let Some(host) = paseo_host {
+                paseo_cfg = paseo_cfg.with_host(host);
+            }
             if let Some(ref remote_cwd) = config.remote_paseo_cwd {
                 paseo_cfg = paseo_cfg.with_remote_cwd(remote_cwd.clone());
             }
@@ -7372,5 +7401,28 @@ impl crate::advisor_mcp::AdvisorMcpBackend for Controller {
         req: crate::advisor_mcp::SaveCheckpointRequest,
     ) -> Result<crate::advisor_mcp::SaveCheckpointResponse> {
         Controller::save_checkpoint(self, req).await
+    }
+}
+
+#[cfg(test)]
+mod paseo_selector_tests {
+    use super::paseo_daemon_selector;
+    use std::path::Path;
+
+    #[test]
+    fn host_or_home_selects_the_daemon_and_both_are_refused() {
+        let (home, host) =
+            paseo_daemon_selector(Some("127.0.0.1:6767".into()), None, Some("/u".into())).unwrap();
+        assert_eq!(host.as_deref(), Some("127.0.0.1:6767"));
+        assert_eq!(home, Path::new("/u/.paseo"));
+
+        let (home, host) =
+            paseo_daemon_selector(Some("".into()), Some("/p".into()), Some("/u".into())).unwrap();
+        assert_eq!((home.as_path(), host), (Path::new("/p"), None));
+
+        let (home, host) = paseo_daemon_selector(None, None, None).unwrap();
+        assert_eq!((home.as_path(), host), (Path::new("/tmp/.paseo"), None));
+
+        assert!(paseo_daemon_selector(Some("h:1".into()), Some("/p".into()), None).is_err());
     }
 }
