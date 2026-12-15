@@ -84,7 +84,7 @@ pub struct WorkAgent {
     pub status: String,
     pub requires_attention: bool,
     pub attention_reason: Option<String>,
-    pub factory_run: Option<String>,
+    pub kitchen_run: Option<String>,
     pub activity_minutes: Option<f64>,
     pub paseo_url: Option<String>,
     pub paseo_app_url: Option<String>,
@@ -102,7 +102,7 @@ pub struct WorkUnit {
     pub station: String,
     pub signal: SignalState,
     pub attention_reason: Option<String>,
-    pub factory_run: Option<String>,
+    pub kitchen_run: Option<String>,
     pub minutes: Option<f64>,
     pub agents: Vec<WorkAgent>,
     pub gate_lane: Option<String>,
@@ -455,9 +455,9 @@ pub fn build(
             station: "coding".to_string(),
             signal,
             attention_reason,
-            factory_run: first
-                .and_then(|a| a.factory_run.clone())
-                .or_else(|| unit.factory_run.clone()),
+            kitchen_run: first
+                .and_then(|a| a.kitchen_run.clone())
+                .or_else(|| unit.kitchen_run.clone()),
             minutes: first.and_then(|a| a.activity_minutes).or(unit.minutes),
             paseo_url: first.and_then(|a| a.paseo_url.clone()),
             paseo_app_url: first.and_then(|a| a.paseo_app_url.clone()),
@@ -1142,7 +1142,7 @@ fn build_work_units(
                     status: agent.status.clone(),
                     requires_attention: needs_call,
                     attention_reason: needs_call.then(|| agent.attention_reason.clone()).flatten(),
-                    factory_run: agent.factory_run.clone(),
+                    kitchen_run: agent.kitchen_run.clone(),
                     activity_minutes: agent
                         .last_activity_at
                         .or(agent.created_at)
@@ -1167,13 +1167,13 @@ fn build_work_units(
         let paseo_app_url = work_agents
             .first()
             .and_then(|agent| agent.paseo_app_url.clone());
-        let factory_run = run_gate
+        let kitchen_run = run_gate
             .and_then(|gate| gate.run.clone())
             .or_else(|| wait_gate.and_then(|(_, gate)| gate.run.clone()))
             .or_else(|| {
                 work_agents
                     .iter()
-                    .find_map(|agent| agent.factory_run.clone())
+                    .find_map(|agent| agent.kitchen_run.clone())
             });
 
         units.push(WorkUnit {
@@ -1185,7 +1185,7 @@ fn build_work_units(
             station: station.to_string(),
             signal,
             attention_reason,
-            factory_run,
+            kitchen_run,
             minutes,
             agents: work_agents,
             gate_lane: run_gate
@@ -1209,7 +1209,7 @@ fn build_work_units(
             station: "verifying".to_string(),
             signal: SignalState::Moving,
             attention_reason: None,
-            factory_run: gate.run.clone(),
+            kitchen_run: gate.run.clone(),
             minutes: gate.minutes,
             agents: Vec::new(),
             gate_lane: Some(gate.lane.clone()),
@@ -1230,7 +1230,7 @@ fn build_work_units(
             station: "queued".to_string(),
             signal: SignalState::Waiting,
             attention_reason: None,
-            factory_run: gate.run.clone(),
+            kitchen_run: gate.run.clone(),
             minutes: gate.minutes,
             agents: Vec::new(),
             gate_lane: Some(gate.lane.clone()),
@@ -2978,7 +2978,7 @@ mod tests {
                     status: "running".into(),
                     requires_attention: true,
                     attention_reason: Some("permission".into()),
-                    factory_run: Some("run-42".into()),
+                    kitchen_run: Some("run-42".into()),
                     ..PaseoAgent::default()
                 },
             ],
@@ -2999,7 +2999,7 @@ mod tests {
         // Companion active/attention agent is projected onto Kitchen Brigade too.
         assert_eq!(board.coding_count, 1);
         assert_eq!(board.coding[0].agents[0].id, "agent-companion");
-        assert_eq!(board.coding[0].factory_run.as_deref(), Some("run-42"));
+        assert_eq!(board.coding[0].kitchen_run.as_deref(), Some("run-42"));
         // Queue positions & clean non-contradictory display_reason.
         assert_eq!(board.waiting[0].queue_position, Some(1));
         assert_eq!(

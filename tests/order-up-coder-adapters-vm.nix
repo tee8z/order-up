@@ -1,4 +1,4 @@
-{ pkgs, factoryModule, daemon, antigravity, opencode }:
+{ pkgs, kitchenModule, daemon, antigravity, opencode }:
 let
   agyHandshake = pkgs.writeText "agy-acp-handshake.py" ''
     import json, subprocess, sys
@@ -181,8 +181,8 @@ let
       await client.connect();
       await client.patchDaemonConfig({
         providers: {
-          "factory-antigravity": { env: { EXTRA_OPERATOR_VAR: "1" } },
-          "factory-openrouter": { options: { permission: { bash: "allow" } } },
+          "kitchen-antigravity": { env: { EXTRA_OPERATOR_VAR: "1" } },
+          "kitchen-openrouter": { options: { permission: { bash: "allow" } } },
         },
       });
     } finally {
@@ -194,25 +194,25 @@ let
     import tomllib
     from pathlib import Path
 
-    policy = tomllib.loads(Path("/etc/paseo-factory/agents.toml").read_text())
+    policy = tomllib.loads(Path("/etc/paseo-kitchen/agents.toml").read_text())
     assert policy["version"] == 2, policy
-    assert policy["enrolled"] == ["factory-antigravity", "factory-openrouter"], policy["enrolled"]
-    assert policy["defaults"]["coder"] == ["factory-antigravity", "factory-openrouter", "factory-gemini", "factory-antigravity-real", "factory-opencode-real"], policy["defaults"]
+    assert policy["enrolled"] == ["kitchen-antigravity", "kitchen-openrouter"], policy["enrolled"]
+    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-gemini", "kitchen-antigravity-real", "kitchen-opencode-real"], policy["defaults"]
     providers = policy["providers"]
-    assert providers["factory-antigravity"]["adapter"] == "antigravity"
-    assert providers["factory-openrouter"]["adapter"] == "opencode"
-    assert providers["factory-gemini"]["adapter"] == "gemini"
-    assert providers["factory-antigravity"]["family"] == "google"
-    assert providers["factory-antigravity"]["model_families"]["claude-opus-5-5"] == "anthropic"
-    assert providers["factory-openrouter"]["family"] == "moonshotai"
-    assert providers["factory-openrouter"]["model_families"]["openrouter/google/gemini-pro"] == "google"
-    assert providers["factory-openrouter"].get("catalog") is True
+    assert providers["kitchen-antigravity"]["adapter"] == "antigravity"
+    assert providers["kitchen-openrouter"]["adapter"] == "opencode"
+    assert providers["kitchen-gemini"]["adapter"] == "gemini"
+    assert providers["kitchen-antigravity"]["family"] == "google"
+    assert providers["kitchen-antigravity"]["model_families"]["claude-opus-5-5"] == "anthropic"
+    assert providers["kitchen-openrouter"]["family"] == "moonshotai"
+    assert providers["kitchen-openrouter"]["model_families"]["openrouter/google/gemini-pro"] == "google"
+    assert providers["kitchen-openrouter"].get("catalog") is True
     print("v2 policy verified")
   '';
 in pkgs.testers.runNixOSTest {
   name = "order-up-cook-adapters";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = {
       enable = true;
       user = "operator";
@@ -222,7 +222,7 @@ in pkgs.testers.runNixOSTest {
         antigravity = {
           adapter = "antigravity";
           package = probeBin "agy";
-          label = "Factory Antigravity";
+          label = "Kitchen Antigravity";
           family = "google";
           models = [ "gemini-4-neon" "claude-opus-5-5" ];
           reviewModel = "gemini-4-neon";
@@ -232,7 +232,7 @@ in pkgs.testers.runNixOSTest {
           adapter = "antigravity";
           package = antigravity;
           enable = false;
-          label = "Factory Antigravity Real";
+          label = "Kitchen Antigravity Real";
           family = "google";
           models = [ "gemini-4-neon" ];
           reviewModel = "gemini-4-neon";
@@ -240,7 +240,7 @@ in pkgs.testers.runNixOSTest {
         openrouter = {
           adapter = "opencode";
           package = probeBin "opencode";
-          label = "Factory OpenRouter";
+          label = "Kitchen OpenRouter";
           family = "moonshotai";
           catalog = true;
           models = [ "openrouter/kimi-k3-fireworks-us" "openrouter/google/gemini-pro" ];
@@ -256,7 +256,7 @@ in pkgs.testers.runNixOSTest {
           adapter = "opencode";
           package = opencode;
           enable = false;
-          label = "Factory OpenCode Real";
+          label = "Kitchen OpenCode Real";
           family = "moonshotai";
           models = [ "openrouter/kimi-k3-fireworks-us" ];
           reviewModel = "openrouter/kimi-k3-fireworks-us";
@@ -270,7 +270,7 @@ in pkgs.testers.runNixOSTest {
           adapter = "gemini";
           package = probeBin "gemini";
           enable = false;
-          label = "Factory Gemini";
+          label = "Kitchen Gemini";
           family = "google";
           models = [ "gemini-2.5-pro" ];
           reviewModel = "gemini-2.5-pro";
@@ -382,17 +382,17 @@ in pkgs.testers.runNixOSTest {
 
     # 6. Paseo registration and env-conflict refusal (LAB-67 reconciler fix).
     stored = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
-    assert stored["factory-antigravity"]["extends"] == "acp"
-    assert stored["factory-antigravity"]["command"] == ["/run/current-system/sw/bin/order-up-cook-antigravity", "acp", "--disable-telemetry"]
-    assert stored["factory-antigravity"]["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
-    assert stored["factory-antigravity"]["options"]["auto_accept"] is True
-    assert stored["factory-openrouter"]["extends"] == "opencode"
-    assert stored["factory-openrouter"]["options"]["permission"]["webfetch"] == "deny"
-    assert stored["factory-openrouter"]["models"] == [], stored["factory-openrouter"]
-    assert stored["factory-gemini"]["extends"] == "acp" and stored["factory-gemini"]["enabled"] is False
-    machine.succeed(operator + "order-up-cook-providers check factory-antigravity")
-    machine.succeed(operator + "order-up-cook-providers check factory-openrouter")
-    machine.fail(operator + "order-up-cook-providers check factory-gemini")
+    assert stored["kitchen-antigravity"]["extends"] == "acp"
+    assert stored["kitchen-antigravity"]["command"] == ["/run/current-system/sw/bin/order-up-cook-antigravity", "acp", "--disable-telemetry"]
+    assert stored["kitchen-antigravity"]["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    assert stored["kitchen-antigravity"]["options"]["auto_accept"] is True
+    assert stored["kitchen-openrouter"]["extends"] == "opencode"
+    assert stored["kitchen-openrouter"]["options"]["permission"]["webfetch"] == "deny"
+    assert stored["kitchen-openrouter"]["models"] == [], stored["kitchen-openrouter"]
+    assert stored["kitchen-gemini"]["extends"] == "acp" and stored["kitchen-gemini"]["enabled"] is False
+    machine.succeed(operator + "order-up-cook-providers check kitchen-antigravity")
+    machine.succeed(operator + "order-up-cook-providers check kitchen-openrouter")
+    machine.fail(operator + "order-up-cook-providers check kitchen-gemini")
 
     # Inject an unmanaged env key and nested options.permission key, reload Paseo so live
     # and persisted configs match, and confirm apply refuses BEFORE patching.
@@ -400,10 +400,10 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("systemctl restart paseo.service")
     machine.wait_until_succeeds(operator + "${daemon}/bin/paseo provider ls --json >/dev/null", timeout=60)
     conflict = machine.fail(operator + "order-up-cook-providers apply 2>&1")
-    assert "Review conflicting settings on factory-" in conflict, conflict
+    assert "Review conflicting settings on kitchen-" in conflict, conflict
     after_all = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
-    assert after_all["factory-antigravity"]["env"].get("EXTRA_OPERATOR_VAR") == "1", after_all
-    assert after_all["factory-openrouter"]["options"]["permission"].get("bash") == "allow", after_all
+    assert after_all["kitchen-antigravity"]["env"].get("EXTRA_OPERATOR_VAR") == "1", after_all
+    assert after_all["kitchen-openrouter"]["options"]["permission"].get("bash") == "allow", after_all
 
     # 7. Real antigravity-cli and opencode binaries initialize cleanly inside bwrap.
     assert "${antigravity.version}" in machine.succeed(operator + "order-up-cook-antigravity-real --version", timeout=60)

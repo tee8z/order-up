@@ -18,18 +18,18 @@ fn stage_name() -> impl Strategy<Value = String> {
 
 proptest! {
     #[test]
-    fn choose_manifest_enforces_order_up_then_orderup_then_factory_precedence(
+    fn choose_manifest_enforces_order_up_then_orderup_then_kitchen_precedence(
         has_order_up in any::<bool>(),
         has_orderup in any::<bool>(),
-        has_factory in any::<bool>(),
+        has_kitchen in any::<bool>(),
     ) {
         let mut present = BTreeSet::new();
         if has_order_up { present.insert(MANIFEST); }
         if has_orderup { present.insert(ORDERUP_MANIFEST); }
-        if has_factory { present.insert(LEGACY_MANIFEST); }
+        if has_kitchen { present.insert(LEGACY_MANIFEST); }
 
         let (chosen, ignored) = choose_manifest(&present);
-        match (has_order_up, has_orderup, has_factory) {
+        match (has_order_up, has_orderup, has_kitchen) {
             (true, _, _) => prop_assert_eq!(chosen, Some(MANIFEST)),
             (false, true, _) => prop_assert_eq!(chosen, Some(ORDERUP_MANIFEST)),
             (false, false, true) => prop_assert_eq!(chosen, Some(LEGACY_MANIFEST)),

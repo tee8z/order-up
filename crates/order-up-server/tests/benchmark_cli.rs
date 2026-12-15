@@ -101,8 +101,8 @@ fn benchmark_list_and_validate_shipped_suite_against_repo() {
     let root = workspace_root();
     let temp = TempDir::new().unwrap();
     let (suite_dir, repo) = benchmark_inputs(&root, &temp);
-    let agents_cfg = root.join("factory/agents.toml");
-    let prompts_dir = root.join("factory/prompts");
+    let agents_cfg = root.join("kitchen/agents.toml");
+    let prompts_dir = root.join("kitchen/prompts");
 
     let list_out = Command::new(order_up_bin())
         .args([
@@ -126,8 +126,8 @@ fn benchmark_list_and_validate_shipped_suite_against_repo() {
     assert_eq!(parsed["tasks"].as_array().unwrap().len(), 3);
     assert_eq!(parsed["profiles"].as_array().unwrap().len(), 4);
 
-    let types_dir = root.join("factory/types");
-    let projects_file = root.join("factory/projects.toml");
+    let types_dir = root.join("kitchen/types");
+    let projects_file = root.join("kitchen/projects.toml");
 
     let validate_out = Command::new(order_up_bin())
         .args([
@@ -165,10 +165,10 @@ fn benchmark_run_dry_run_emits_topology_plan_and_writes_out_file() {
     let root = workspace_root();
     let tmp = TempDir::new().unwrap();
     let (suite_dir, repo) = benchmark_inputs(&root, &tmp);
-    let agents_cfg = root.join("factory/agents.toml");
-    let prompts_dir = root.join("factory/prompts");
-    let types_dir = root.join("factory/types");
-    let projects_file = root.join("factory/projects.toml");
+    let agents_cfg = root.join("kitchen/agents.toml");
+    let prompts_dir = root.join("kitchen/prompts");
+    let types_dir = root.join("kitchen/types");
+    let projects_file = root.join("kitchen/projects.toml");
     let plan_file = tmp.path().join("plan.json");
 
     let out = Command::new(order_up_bin())

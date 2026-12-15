@@ -7,7 +7,7 @@ import {orderUpBoard, orderUpWorkstream, type Attempt, type Workstream} from "..
 import {builderPulse, builderPulseA11y, builderPulseLabel, orderUpWebUrl,
   type BuilderSummary} from "../shared/builder-board";
 import {resolveHostDisplayAlias} from "../shared/host";
-import {factoryRpc} from "../shared/contracts";
+import {kitchenRpc} from "../shared/contracts";
 import {actionLabel, everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
   encodeProjectGroup, encodeWorkspaceGroup, signalSpec, type AndonSignal, type AndonTone,
@@ -404,7 +404,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const {theme, layout, host, navigation} = props;
   const c = theme.colors;
   const boardRpc = useRpc(orderUpBoard);
-  const factory = useRpc(factoryRpc);
+  const kitchen = useRpc(kitchenRpc);
   const cache = useQueryClient();
   const boardKey = ["order-up.board", host.id];
   const [tab, setTab] = useState<OrderUpTab>(() => parseOrderUpTab(props.params?.tab) ?? DEFAULT_ORDER_UP_TAB);
@@ -449,7 +449,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   });
 
   const retry = useMutation({
-    mutationFn:(runId:string) => factory({action:"retry", run_id:runId}),
+    mutationFn:(runId:string) => kitchen({action:"retry", run_id:runId}),
     onSuccess:() => {
       setNotice("Queued again.");
       void cache.invalidateQueries({queryKey:boardKey});
@@ -458,7 +458,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   });
   const dismissEscalation = useMutation({
     mutationFn:(fingerprint:string) =>
-      factory({action:"builder_watcher", operation:"dismiss_escalation", fingerprint}),
+      kitchen({action:"builder_watcher", operation:"dismiss_escalation", fingerprint}),
     onSuccess:() => {
       setNotice("Escalation dismissed.");
       void cache.invalidateQueries({queryKey:boardKey});

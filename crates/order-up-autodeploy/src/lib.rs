@@ -87,7 +87,7 @@ impl Options {
             repo: "ssh://git@source.invalid/example/order-up.git".to_string(),
             branch: "main".to_string(),
             state_dir,
-            plugin_dir: Some(home.join("repos/paseo-lific-factory")),
+            plugin_dir: Some(home.join("repos/paseo-lific-kitchen")),
             host_revision_file: PathBuf::from("/etc/nixos/vendor/order-up-revision"),
             nix_bin: "nix".to_string(),
             lab_gate_bin: "lab-gate".to_string(),

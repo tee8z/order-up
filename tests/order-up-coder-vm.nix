@@ -1,4 +1,4 @@
-{ pkgs, factoryModule }:
+{ pkgs, kitchenModule }:
 let
   workspaceFixture = pkgs.writeText "workspace-fixture.py" ''
     import os, stat, subprocess, sys
@@ -8,7 +8,7 @@ let
     os.umask(0o077)
     shared = Path("/var/lib/order-up-cook/work")
     dest = shared / run / "1" / role / session
-    bundle = Path("/var/lib/paseo-factory/inputs") / (run + "-1-base.bundle")
+    bundle = Path("/var/lib/paseo-kitchen/inputs") / (run + "-1-base.bundle")
     if operation == "prepare":
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         fd = os.open(shared, flags)
@@ -124,7 +124,7 @@ let
 in pkgs.testers.runNixOSTest {
   name = "order-up-cook-isolation";
   nodes.machine = { config, ... }: {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = { enable = true; user = "operator"; };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 768;
@@ -176,10 +176,10 @@ in pkgs.testers.runNixOSTest {
     account = machine.succeed("getent passwd order-up-cook").strip().split(":")
     assert account[5] == "/var/lib/order-up-cook/home" and account[6].endswith("/nologin"), account
     groups = machine.succeed("id -Gn order-up-cook").split()
-    assert set(groups) == {"order-up-cook", "factory-work", "factory-read"}, groups
+    assert set(groups) == {"order-up-cook", "kitchen-work", "kitchen-read"}, groups
     coder = "runuser -u order-up-cook -- "
     operator = "runuser -u operator -- "
-    inputs = "/var/lib/paseo-factory/inputs"
+    inputs = "/var/lib/paseo-kitchen/inputs"
     work = "/var/lib/order-up-cook/work"
     machine.succeed(f"{operator} install -m 0640 /dev/null {inputs}/sample.bundle")
     machine.succeed(f"{coder} test -r {inputs}/sample.bundle")
@@ -260,7 +260,7 @@ in pkgs.testers.runNixOSTest {
         "grep -o '/nix/store/[^ ]*/bin/order-up-cook-launch' "
         "$(readlink -f $(command -v order-up-cook-patch)) | head -1").strip()
     collect = machine.succeed(
-        f"grep -o '/nix/store/[^ \"]*-factory-collect-patch' {runner} | head -1").strip()
+        f"grep -o '/nix/store/[^ \"]*-kitchen-collect-patch' {runner} | head -1").strip()
     assert int(machine.succeed(f"grep -c 'core.preloadIndex=false' {collect}")) == 4
     machine.succeed(f"{operator}mkdir -p {writable}/many")
     machine.succeed(f"{operator}sh -c 'for i in $(seq 1 1500); do echo $i > {writable}/many/f$i.txt; done'")

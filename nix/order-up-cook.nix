@@ -159,21 +159,21 @@ in
     ] ++ providerAssertions;
 
     users.groups.order-up-cook = { };
-    users.groups.factory-work = { };
-    users.users.${orderUp.user}.extraGroups = [ "factory-work" ];
+    users.groups.kitchen-work = { };
+    users.users.${orderUp.user}.extraGroups = [ "kitchen-work" ];
     users.users.order-up-cook = {
       isSystemUser = true;
       group = "order-up-cook";
-      extraGroups = [ "factory-read" "factory-work" ];
+      extraGroups = [ "kitchen-read" "kitchen-work" ];
       home = "/var/lib/order-up-cook/home";
     };
 
     # Keep the shared checkout root outside either user's writable home.
     systemd.tmpfiles.rules = [
-      "d /var/lib/order-up-cook 0710 root factory-work -"
+      "d /var/lib/order-up-cook 0710 root kitchen-work -"
       "d /var/lib/order-up-cook/home 0700 order-up-cook order-up-cook -"
     ] ++ map (name: "d /var/lib/order-up-cook/home/.${name} 0700 order-up-cook order-up-cook -") providerNames ++ [
-      "d /var/lib/order-up-cook/work 3770 root factory-work -"
+      "d /var/lib/order-up-cook/work 3770 root kitchen-work -"
     ];
 
     environment.systemPackages = launcher.clients ++ [ login ];

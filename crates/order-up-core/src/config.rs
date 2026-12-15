@@ -39,7 +39,7 @@ impl RuntimeMode {
     }
 }
 
-/// Scheduling limits from `config.json` (defaults match `factory.py::limits`).
+/// Scheduling limits from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     #[serde(default = "default_max_coding_sessions")]
@@ -115,7 +115,7 @@ pub fn normalize_host_alias(raw: &str) -> Option<String> {
     }
 }
 
-/// Subset of `~/.config/paseo-lific-factory/config.json` needed by read services.
+/// Subset of `~/.config/paseo-lific-kitchen/config.json` needed by read services.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OrderUpConfig {
     pub state: PathBuf,
@@ -193,7 +193,7 @@ pub struct TargetProfile {
     pub deployment: String,
     /// Optional out-of-tree stage manifest path relative to the reviewed data dir
     /// (e.g. `manifests/example.toml`), used only when the repository base commit
-    /// contains no in-tree `.order-up.toml` / `.orderup.toml` / `.factory.toml`.
+    /// contains no in-tree `.order-up.toml` / `.orderup.toml` / `.kitchen.toml`.
     #[serde(default)]
     pub manifest: Option<String>,
     /// Append DCO `Signed-off-by:` trailers on controller commits and Land Queue rebases.
@@ -376,7 +376,7 @@ fn is_valid_repository(repo: &str) -> bool {
     valid_part(owner) && valid_part(name)
 }
 
-/// Safe relative `.toml` manifest path under the reviewed factory data dir.
+/// Safe relative `.toml` manifest path under the reviewed kitchen data dir.
 pub fn is_valid_manifest_rel_path(path: &str) -> bool {
     if path.is_empty()
         || path.len() > 128

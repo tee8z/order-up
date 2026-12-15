@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  factoryRpc,
+  kitchenRpc,
   type AgentPreferences,
   type BuilderProviderEntry,
   type EffectiveActor,
@@ -388,7 +388,7 @@ export function ProvidersView({
 }) {
   const askProviders = useRpc(orderUpProviders);
   const askPerf = useRpc(orderUpModelsPerformance);
-  const factory = useRpc(factoryRpc);
+  const kitchen = useRpc(kitchenRpc);
   const cache = useQueryClient();
 
   const [notice, setNotice] = useState("");
@@ -434,7 +434,7 @@ export function ProvidersView({
       model?: string | null;
       revision: number;
     }) =>
-      factory({
+      kitchen({
         action: "agents",
         revision: input.revision,
         operation: input.operation,

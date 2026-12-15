@@ -61,7 +61,7 @@ let
     else throw "Unknown order up provider adapter: ${spec.adapter}";
 
   providersManifest = lib.mapAttrs' (name: spec:
-    lib.nameValuePair "factory-${name}" (paseoRecord name spec)
+    lib.nameValuePair "kitchen-${name}" (paseoRecord name spec)
   ) effective;
 
   manifest = pkgs.writeText "order-up-cook-providers.json" (builtins.toJSON providersManifest);
@@ -82,16 +82,16 @@ let
       catalog = true;
     });
 
-  enrolled = map (name: "factory-${name}") (builtins.filter (name: effective.${name}.enable) order);
+  enrolled = map (name: "kitchen-${name}") (builtins.filter (name: effective.${name}.enable) order);
 
   isolatedPolicy = {
     version = if legacyOnly then 1 else 2;
     cooldown_hours = orderUp.cooldownHours;
     providers = lib.mapAttrs' (name: spec:
-      lib.nameValuePair "factory-${name}" (policyProvider spec)
+      lib.nameValuePair "kitchen-${name}" (policyProvider spec)
     ) effective;
     defaults = {
-      coder = map (name: "factory-${name}") order;
+      coder = map (name: "kitchen-${name}") order;
       reviewer = "other-provider";
     };
     inherit floors enrolled;
@@ -122,8 +122,8 @@ in {
     };
   };
   config = lib.mkIf (orderUp.enable && daemon != null) {
-    environment.etc."paseo-factory/agents.toml".source =
-      (pkgs.formats.toml { }).generate "factory-isolated-agents.toml" isolatedPolicy;
+    environment.etc."paseo-kitchen/agents.toml".source =
+      (pkgs.formats.toml { }).generate "kitchen-isolated-agents.toml" isolatedPolicy;
     environment.systemPackages = [ registry ];
     systemd.services.order-up-cook-providers = {
       description = "Register isolated coding providers with the local daemon";

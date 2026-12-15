@@ -41,7 +41,7 @@ const HELP: &str = "Usage:
   order-up migrate up --database PATH [--create] [--to VERSION]
   order-up migrate down --database PATH --to VERSION [--allow-data-loss]
 
-Stop paseo-factory.service and order-up-server before changing the schema.
+Stop order-up-server and all other database clients before changing the schema.
 adopt-baseline takes a SQLite online backup (VACUUM INTO), verifies every
 expected baseline table, column, primary key, index, and trigger, ensures any
 lazily-created baseline tables exist, and records 0001_baseline in
@@ -338,7 +338,7 @@ async fn execute_on(command: &Command, conn: &mut SqliteConnection) -> Result<se
             .execute(&mut *conn)
             .await
             .context(
-                "database is in use; stop paseo-factory.service, order-up-server, and all database clients before schema maintenance",
+                "database is in use; stop order-up-server and all other database clients before schema maintenance",
             )?;
     }
 

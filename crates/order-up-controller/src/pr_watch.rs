@@ -352,7 +352,7 @@ pub async fn watch_open_prs(
                                                 m.passed_job_url,
                                             ),
                                             source: source_key.clone(),
-                                            labels: vec!["factory-proposed".to_owned()],
+                                            labels: vec!["kitchen-proposed".to_owned()],
                                         };
                                         if let Ok(created) = tracker.create_issue(&req).await {
                                             created_ref = Some(created.identifier);
@@ -499,7 +499,7 @@ pub async fn watch_open_prs(
                         .unwrap_or_default(),
                 ),
                 source: row.source.clone(),
-                labels: vec!["factory-proposed".to_owned()],
+                labels: vec!["kitchen-proposed".to_owned()],
             };
             match tracker.create_issue(&req).await {
                 Ok(created) => {

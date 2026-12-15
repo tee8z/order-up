@@ -3,7 +3,7 @@ import { orderChangeInput, orderDetail, type orderDetailRpc, type OrderChange, t
   type OrderDetail, type PendingSplit } from "../shared/orders";
 import { ACTOR, deskRequest } from "./desk-request";
 
-// The order desk's answer (factory/order_desk.py): one JSON object. A refusal is an
+// The order desk's answer: one JSON object. A refusal is an
 // answer, not a failure; a failure means the desk could not run.
 export type DeskAnswer = {detail?:unknown; done?:{message:string}; refused?:{message:string; moved:boolean}};
 export type Desk = (request:Record<string, unknown>, timeout:number) => Promise<DeskAnswer>;
@@ -22,7 +22,7 @@ export function answer(reply:DeskAnswer):OrderChangeResult {
 }
 
 // The plugin server's order handlers, over one desk. The live server passes the desk that
-// runs factory/order_desk.py; a test passes its own.
+// calls the local API. Tests can provide their own implementation.
 export function orderService(desk:Desk, now:() => number = Date.now) {
   // A split asks the tracker for an issue, so it runs here in the background and the
   // screen shows its progress instead of waiting. One per order at a time. Only the

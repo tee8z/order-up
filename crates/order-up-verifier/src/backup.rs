@@ -1,5 +1,4 @@
 //! Consistent SQLite queue snapshot backup (`VACUUM INTO` + `PRAGMA integrity_check`).
-//! Ports `factory/backup.py`.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

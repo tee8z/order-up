@@ -23,9 +23,9 @@ pkgs.testers.runNixOSTest {
 
     services.order-up.user = "operator";
     services.order-up.verifier.projectsFile = pkgs.writeText "site-projects.toml"
-      ("# site registry\n" + builtins.readFile ../factory/projects.toml);
+      ("# site registry\n" + builtins.readFile ../kitchen/projects.toml);
     services.order-up.verifier.monitoringFile = pkgs.writeText "site-monitoring.toml"
-      ("# site monitors\n" + builtins.readFile ../factory/monitoring.toml);
+      ("# site monitors\n" + builtins.readFile ../kitchen/monitoring.toml);
     services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" "exit 1";
     services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     system.stateVersion = "26.05";
@@ -44,8 +44,8 @@ pkgs.testers.runNixOSTest {
     expo_uid = machine.succeed("id -u order-up-expo").strip()
     assert cook_uid != expo_uid and "0" not in (cook_uid, expo_uid)
     for user, own, other in [
-        ("order-up-cook", "/var/lib/order-up-cook/home", "/var/lib/paseo-factory/checks"),
-        ("order-up-expo", "/var/lib/paseo-factory/checks", "/var/lib/order-up-cook/home"),
+        ("order-up-cook", "/var/lib/order-up-cook/home", "/var/lib/paseo-kitchen/checks"),
+        ("order-up-expo", "/var/lib/paseo-kitchen/checks", "/var/lib/order-up-cook/home"),
     ]:
         machine.succeed(f"runuser -u {user} -- test -w {own}")
         machine.fail(f"runuser -u {user} -- test -x {other}")

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { factoryRpc } from "../shared/contracts";
+import { kitchenRpc } from "../shared/contracts";
 import { orderUpLandQueue, safeHttpsUrl } from "../shared/land-queue";
 import {
   formatPctValue,
@@ -163,7 +163,7 @@ export function SelfCorrectionPanel({
   const askPerf = useRpc(orderUpModelsPerformance);
   const askSchedule = useRpc(orderUpSchedule);
   const askLandQueue = useRpc(orderUpLandQueue);
-  const factory = useRpc(factoryRpc);
+  const kitchen = useRpc(kitchenRpc);
   const cache = useQueryClient();
 
   const [showLessons, setShowLessons] = useState(false);
@@ -202,7 +202,7 @@ export function SelfCorrectionPanel({
 
   const consolidateMutation = useMutation({
     mutationFn: (targetId: string) =>
-      factory({ action: "consolidate_skills", target_id: targetId }),
+      kitchen({ action: "consolidate_skills", target_id: targetId }),
     onSuccess: (res) => {
       setNotice(res.message ?? "Queued skill consolidation.");
       void cache.invalidateQueries({ queryKey: ["order-up.lessons", hostId] });
@@ -739,7 +739,7 @@ export function SelfCorrectionPanel({
 /**
  * 08 · AUTOMATION & SCHEDULE panel inside Health (`LAB-144`).
  * Powered by fast SQLite-only `GET /api/v1/schedule` (instant load, zero Lific/Paseo blocking)
- * with live controls via `factoryRpc` (hidden in read-only / controller-offline mode).
+ * with live controls via `kitchenRpc` (hidden in read-only / controller-offline mode).
  */
 export function AutomationSchedulePanel({
   hostId,
@@ -751,7 +751,7 @@ export function AutomationSchedulePanel({
   c: Colors;
 }) {
   const askSchedule = useRpc(orderUpSchedule);
-  const factory = useRpc(factoryRpc);
+  const kitchen = useRpc(kitchenRpc);
   const cache = useQueryClient();
 
   const [hour, setHour] = useState("09");
@@ -776,7 +776,7 @@ export function AutomationSchedulePanel({
   }, [data?.schedule?.hour, data?.schedule?.minute, dirty]);
 
   const mutation = useMutation({
-    mutationFn: (input: Parameters<typeof factory>[0]) => factory(input),
+    mutationFn: (input: Parameters<typeof kitchen>[0]) => kitchen(input),
     onSuccess: (res) => {
       if (res.message) setNotice(res.message);
       setDirty(false);

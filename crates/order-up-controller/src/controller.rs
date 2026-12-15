@@ -32,7 +32,7 @@ use order_up_adapters::paseo::{
     ProviderInfo, ProviderModel,
 };
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, LificClient, LificConfig, Tracker};
-use order_up_adapters::verifier::{FactoryCheckRunner, Verifier};
+use order_up_adapters::verifier::{KitchenCheckRunner, Verifier};
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
@@ -160,8 +160,8 @@ impl ControllerDeps {
         let (verifier, inputs_dir, rollout_owner_uid): (Arc<dyn Verifier>, PathBuf, Option<u32>) =
             match config.runtime {
                 order_up_core::config::RuntimeMode::Local => (
-                    Arc::new(FactoryCheckRunner::from_system_default()?),
-                    PathBuf::from("/var/lib/paseo-factory/inputs"),
+                    Arc::new(KitchenCheckRunner::from_system_default()?),
+                    PathBuf::from("/var/lib/paseo-kitchen/inputs"),
                     Some(0),
                 ),
                 order_up_core::config::RuntimeMode::Remote => (
@@ -1866,7 +1866,7 @@ impl Controller {
 
     async fn run_paseo_watch_pass(&self) {
         let plugin_dir = self.deps.config.plugin_dir.clone().or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("repos/paseo-lific-factory"))
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("repos/paseo-lific-kitchen"))
         });
         let result = if let Some(plugin_dir) = plugin_dir {
             let cfg_for_reg = self.deps.config.clone();
@@ -2411,7 +2411,7 @@ impl Controller {
             }
         }
         let ready = matches!(
-            self.deps.verifier.probe("factory-verifier").await,
+            self.deps.verifier.probe("kitchen-verifier").await,
             Ok(Some(v)) if v == json!({ "protocol": 2, "stages": true })
         );
         let mut guard = self.verifier_ready_cache.lock().await;
@@ -3677,7 +3677,7 @@ impl Controller {
                     .and_then(|p| p.parent())
                     .map(|dir| dir.join("prompts"))
                     .filter(|p| p.is_dir())
-                    .unwrap_or_else(|| PathBuf::from("factory/prompts"));
+                    .unwrap_or_else(|| PathBuf::from("kitchen/prompts"));
                 let opts = crate::benchmark::runner::BenchmarkRunOptions {
                     repo_path,
                     prompts_dir,
@@ -4225,7 +4225,7 @@ impl Controller {
                     title: title.chars().take(200).collect(),
                     description,
                     source: format!("order-up:{reading}"),
-                    labels: vec!["incident".to_owned(), "factory-proposed".to_owned()],
+                    labels: vec!["incident".to_owned(), "kitchen-proposed".to_owned()],
                 })
                 .await?;
             let _ = self.deps.tracker.link(&created.identifier, report).await;
@@ -6372,7 +6372,7 @@ impl Controller {
             }
         }
 
-        // Tier 1: File deduplicated `factory-proposed` systemic bottleneck issues.
+        // Tier 1: File deduplicated `kitchen-proposed` systemic bottleneck issues.
         let prev_filed_keys: BTreeSet<String> =
             working_state.filed_fingerprints.keys().cloned().collect();
         let issues_filed = file_proposed_issues(

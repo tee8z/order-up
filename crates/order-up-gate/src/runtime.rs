@@ -1,6 +1,5 @@
 //! Systemd boundaries for gate commands; cleanup completes before capacity is released.
 //!
-//! Ports `factory/gate_runtime.py`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -416,10 +415,10 @@ pub fn unit_command(
     }
     if matches!(
         bind,
-        Some("paseo-factory.service" | "order-up-server.service")
+        Some("paseo-kitchen.service" | "order-up-server.service")
     ) {
         let Some(helper) = which("lab-gate-cleanup") else {
-            bail!("Activate the restricted gate cleanup helper before factory verification");
+            bail!("Activate the restricted gate cleanup helper before kitchen verification");
         };
         let resolved = std::fs::canonicalize(&helper).unwrap_or(helper);
         argv.push("-p".into());

@@ -121,7 +121,7 @@ let
 
   # Work entirely in the private mount namespace. Neither the original index
   # nor new objects need to be written into the operator's repository.
-  collect = pkgs.writeShellScript "factory-collect-patch" ''
+  collect = pkgs.writeShellScript "kitchen-collect-patch" ''
     set -eu -o pipefail
     exec 3>&1
     (

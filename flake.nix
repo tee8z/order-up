@@ -37,11 +37,11 @@
       });
       vmCheck = file: args: import file ({
         inherit pkgs;
-        factoryModule = self.nixosModules.default;
+        kitchenModule = self.nixosModules.default;
       } // args);
       suiteSource = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions [ ./factory ./plugin ./nix ];
+        fileset = lib.fileset.unions [ ./kitchen ./plugin ./nix ];
       };
       pluginModules = pkgs.importNpmLock.buildNodeModules {
         npmRoot = ./plugin;
@@ -109,11 +109,11 @@
         in
         {
           # The controller source, as the installer copies it.
-          controller = pkgs.runCommand "order-up-controller-src" { } "cp -r ${./factory} $out";
+          controller = pkgs.runCommand "order-up-controller-src" { } "cp -r ${./kitchen} $out";
           # The Paseo plugin directory.
           plugin = pkgs.runCommand "order-up-plugin" { } "cp -r ${./plugin} $out";
-          verifier = import ./nix/verifier.nix { inherit pkgs; source = ./factory; };
-          browser-driver = import ./nix/factory-browser.nix { inherit pkgs; source = ./factory; };
+          verifier = import ./nix/verifier.nix { inherit pkgs; source = ./kitchen; };
+          browser-driver = import ./nix/kitchen-browser.nix { inherit pkgs; source = ./kitchen; };
           coder-login = import ./nix/order-up-cook-login.nix { inherit pkgs; };
           inherit order-up-board order-up-server order-up-verifier order-up-autodeploy order-up-gate order-up-fleet lab-gate lific;
           paseo = daemon;

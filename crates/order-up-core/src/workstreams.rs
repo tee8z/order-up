@@ -1,4 +1,4 @@
-//! Pure workstream track and history projections matching `factory/workstreams.py`.
+//! Pure workstream track and history projections.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -622,7 +622,7 @@ mod tests {
                 project: "FCAST".to_owned(),
                 repository: "example/coordinator".to_owned(),
                 branch: "master".to_owned(),
-                status_context: Some("factory/verification".to_owned()),
+                status_context: Some("kitchen/verification".to_owned()),
                 deployment: "apps".to_owned(),
                 manifest: None,
                 signoff: false,

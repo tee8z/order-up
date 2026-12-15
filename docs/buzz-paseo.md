@@ -97,6 +97,6 @@ curl -fsS -H 'Content-Type: application/json' -H 'X-Order-Up-Local: 1' \
 
 To adopt an existing session instead, use `attach_session` or `POST /api/v1/runs/attach`. Include the same fields plus `agent_id` (Paseo agent UUID) and `provider` (registered provider ID).
 
-Confirm the run appears in Paseo, the agent creates the expected draft PR, GitHub checks cover its exact commit and a different model family reviews it. Verify that a restart preserves the run.
+Find the run in Paseo and open its draft PR. Confirm GitHub checks cover the exact commit and a different model family reviews it. Verify that a restart preserves the run.
 
 To disable the integration, stop intake and wait for active runs to finish. Remove the daemon variables and sibling container together. Retain the volume for recovery.

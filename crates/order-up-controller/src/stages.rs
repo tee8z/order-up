@@ -1,6 +1,6 @@
 //! Repository stage manifest parser and policy digest calculator.
 //!
-//! Reads `.order-up.toml` (falling back to `.orderup.toml` and `.factory.toml`) at a frozen commit,
+//! Reads `.order-up.toml` (falling back to `.orderup.toml` and `.kitchen.toml`) at a frozen commit,
 //! resolves optional project-type inheritance + `omit`, validates stage contracts
 //! and build-env allow-lists, and computes the exact SHA-256 policy hash.
 
@@ -18,7 +18,7 @@ use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 
 pub const MANIFEST: &str = ".order-up.toml";
 pub const ORDERUP_MANIFEST: &str = ".orderup.toml";
-pub const LEGACY_MANIFEST: &str = ".factory.toml";
+pub const LEGACY_MANIFEST: &str = ".kitchen.toml";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_STAGES: usize = 16;
 pub const MAX_PATH_GLOBS: usize = 64;
@@ -824,7 +824,7 @@ pub fn validate_scope_config(
     Ok(cfg)
 }
 
-/// Choose manifest among `.order-up.toml`, `.orderup.toml`, and `.factory.toml`.
+/// Choose manifest among `.order-up.toml`, `.orderup.toml`, and `.kitchen.toml`.
 pub fn choose_manifest<'a>(present: &BTreeSet<&'a str>) -> (Option<&'a str>, Option<&'a str>) {
     let order = [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST];
     let mut found = order.into_iter().filter(|name| present.contains(name));
@@ -1339,7 +1339,7 @@ fn canonicalize_value(val: &Value) -> Value {
     }
 }
 
-/// Parse a raw `.order-up.toml` / `.orderup.toml` / `.factory.toml` manifest with optional project-type inheritance.
+/// Parse a raw `.order-up.toml` / `.orderup.toml` / `.kitchen.toml` manifest with optional project-type inheritance.
 pub fn parse_manifest(
     raw: Option<&str>,
     base: Option<String>,
@@ -1611,7 +1611,7 @@ pub async fn plan_from_repo(
 /// Read the stage manifest from commit `base` of a local git checkout, falling back to a
 /// reviewed out-of-tree manifest file when the repository declares no in-tree manifest.
 ///
-/// An in-tree `.order-up.toml` / `.orderup.toml` / `.factory.toml` always takes precedence
+/// An in-tree `.order-up.toml` / `.orderup.toml` / `.kitchen.toml` always takes precedence
 /// when present at `base`.
 pub async fn plan_from_repo_with_fallback(
     runner: &dyn CommandRunner,
@@ -1736,7 +1736,7 @@ mod tests {
     fn repository_stage_manifest_is_valid_when_present() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest = root.join(MANIFEST);
-        let types_dir = root.join("factory/types");
+        let types_dir = root.join("kitchen/types");
         if !manifest.is_file() || !types_dir.is_dir() {
             return;
         }
@@ -2296,7 +2296,7 @@ only_tiers = []
 
     #[test]
     fn project_type_templates_provide_scoped_pr_verification_and_scheduled_flake_check() {
-        let types_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../factory/types");
+        let types_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kitchen/types");
         if !types_dir.is_dir() {
             return;
         }

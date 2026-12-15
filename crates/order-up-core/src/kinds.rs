@@ -1,4 +1,4 @@
-//! Station types, kind definitions, and route entries matching `factory/kinds.py`.
+//! Station types, kind definitions, and route entries.
 
 use serde::{Deserialize, Serialize};
 

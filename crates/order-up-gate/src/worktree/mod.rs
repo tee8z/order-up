@@ -6,6 +6,7 @@
 pub mod git;
 pub mod proc_inspect;
 pub mod state;
+pub mod suggest;
 
 use std::collections::HashMap;
 use std::fs;
@@ -1244,7 +1245,11 @@ fn print_usage() {
            restore  <TRASH_ID> [--repo PATH] [--json]\n\
                     Restore a trashed worktree with its ignored files and port slot.\n\
            gc       [--repo PATH] [--apply] [--all] [--ttl-hours N] [--json]\n\
-                    Permanently delete expired trash entries (dry-run by default)."
+                    Permanently delete expired trash entries (dry-run by default).\n\
+           suggest  [--repo PATH] [--days N] [--min-worktrees N] [--limit N]\n\
+                    [--logs-dir PATH] [--json]\n\
+                    Mine local coding agent transcripts for repeated worktree setup\n\
+                    commands and missing-environment errors (read-only)."
     );
 }
 
@@ -1277,6 +1282,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "trash" => cmd_trash(rest),
         "restore" => cmd_restore(rest),
         "gc" => cmd_gc(rest),
+        "suggest" => cmd_suggest(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             return 0;
@@ -1823,6 +1829,150 @@ fn cmd_gc(args: &[String]) -> Result<i32> {
         );
     }
     Ok(if report.error_count > 0 { 1 } else { 0 })
+}
+
+fn parse_strict_positive_usize(flag: &str, raw: &str, max: usize) -> Result<usize> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err(usage_err(format!("invalid {flag} `{raw}`")));
+    }
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| usage_err(format!("invalid {flag} `{raw}`")))?;
+    if val == 0 || val > max {
+        return Err(usage_err(format!("{flag} must be between 1 and {max}")));
+    }
+    Ok(val)
+}
+
+fn cmd_suggest(args: &[String]) -> Result<i32> {
+    let mut repo_flag = None;
+    let mut logs_dir = None;
+    let mut days = suggest::DEFAULT_SUGGEST_DAYS;
+    let mut min_worktrees = suggest::DEFAULT_MIN_WORKTREES;
+    let mut limit = suggest::DEFAULT_SUGGEST_LIMIT;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                i += 1;
+                repo_flag = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| usage_err("--repo requires a path"))?,
+                ));
+            }
+            "--logs-dir" => {
+                i += 1;
+                logs_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| usage_err("--logs-dir requires a path"))?,
+                ));
+            }
+            "--days" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| usage_err("--days requires an integer"))?;
+                days =
+                    parse_strict_positive_usize("--days", raw, suggest::MAX_SUGGEST_DAYS as usize)?
+                        as u32;
+            }
+            "--min-worktrees" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| usage_err("--min-worktrees requires an integer"))?;
+                min_worktrees = parse_strict_positive_usize(
+                    "--min-worktrees",
+                    raw,
+                    suggest::MAX_MIN_WORKTREES,
+                )?;
+            }
+            "--limit" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| usage_err("--limit requires an integer"))?;
+                limit = parse_strict_positive_usize("--limit", raw, suggest::MAX_SUGGEST_LIMIT)?;
+            }
+            "--json" => json_out = true,
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(0);
+            }
+            flag => return Err(usage_err(format!("unknown flag `{flag}` for suggest"))),
+        }
+        i += 1;
+    }
+
+    let repo_hint = parse_repo_default(repo_flag)?;
+    let sources = match logs_dir {
+        Some(root) => suggest::SuggestSources::from_root_dir(&root),
+        None => suggest::SuggestSources::default_from_env(),
+    };
+    let report = suggest::suggest_worktree_setup(
+        &repo_hint,
+        &suggest::SuggestOptions {
+            days,
+            min_worktrees,
+            limit,
+            sources,
+        },
+    )?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
+
+    println!(
+        "{}: scanned {} session(s), matched {} across {} distinct worktree(s) (last {}d)",
+        report.repo_root.display(),
+        report.sessions_scanned,
+        report.sessions_matched,
+        report.distinct_worktrees_seen,
+        report.days
+    );
+    if report.suggestions.is_empty() {
+        println!(
+            "No repeated worktree setup friction found (threshold: >= {} worktrees).",
+            report.min_worktrees
+        );
+        return Ok(0);
+    }
+    println!();
+    for (idx, item) in report.suggestions.iter().enumerate() {
+        println!(
+            "{}. [{}] {} ({} worktrees, {} sessions, x{} | target: {})",
+            idx + 1,
+            item.confidence.as_str(),
+            item.title,
+            item.worktree_count,
+            item.session_count,
+            item.occurrence_count,
+            item.target_surface.as_str()
+        );
+        println!(
+            "   worktrees: {} | providers: {}",
+            item.worktrees.join(", "),
+            item.providers.join(", ")
+        );
+        if !item.preceding_errors.is_empty() {
+            println!("   after:     {}", item.preceding_errors.join(" ; "));
+        }
+        if !item.recovery_commands.is_empty() {
+            println!("   fixed by:  {}", item.recovery_commands.join(" ; "));
+        }
+        println!(
+            "   suggest:   {}",
+            item.proposed_snippet.replace('\n', "\n              ")
+        );
+    }
+    Ok(0)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -2575,6 +2725,11 @@ mod tests {
         assert_eq!(run_cli(&s(&["restore", ""])), 2);
         assert_eq!(run_cli(&s(&["restore", "../bad"])), 2);
         assert_eq!(run_cli(&s(&["env", "--format", "yaml"])), 2);
+        assert_eq!(run_cli(&s(&["suggest", "--days", "0"])), 2);
+        assert_eq!(run_cli(&s(&["suggest", "--days", "07"])), 2);
+        assert_eq!(run_cli(&s(&["suggest", "--min-worktrees", "0"])), 2);
+        assert_eq!(run_cli(&s(&["suggest", "--limit", "999"])), 2);
+        assert_eq!(run_cli(&s(&["suggest", "--bogus"])), 2);
 
         // Help -> exit code 0
         assert_eq!(run_cli(&s(&["--help"])), 0);
@@ -2583,6 +2738,9 @@ mod tests {
         assert_eq!(run_cli(&s(&["ls", "--repo", &missing, "--no-gh"])), 1);
 
         // Valid JSON invocations -> exit code 0
+        let empty_logs = td.path().join("empty-logs");
+        fs::create_dir_all(&empty_logs).unwrap();
+        let empty_logs_str = empty_logs.to_string_lossy().into_owned();
         assert_eq!(
             run_cli(&s(&["ls", "--repo", &main_str, "--no-gh", "--json"])),
             0
@@ -2595,6 +2753,17 @@ mod tests {
             0
         );
         assert_eq!(run_cli(&s(&["gc", "--repo", &main_str, "--json"])), 0);
+        assert_eq!(
+            run_cli(&s(&[
+                "suggest",
+                "--repo",
+                &main_str,
+                "--logs-dir",
+                &empty_logs_str,
+                "--json"
+            ])),
+            0
+        );
     }
 
     #[test]

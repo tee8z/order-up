@@ -1,5 +1,4 @@
-//! Pipeline execution state machine and Tokio step supervisor replacing
-//! `factory/pipeline.py` and `factory/review.py`.
+//! Pipeline execution state machine and Tokio step supervisor.
 //!
 //! Each step transitions cleanly through `OrderUpWriteDb` (`sole-writer`):
 //! `queued -> preparing -> coding -> packaging -> verification_queued ->
@@ -108,10 +107,10 @@ fn comment_author_matches(comment: &Value, owner: &str) -> bool {
 }
 
 fn is_automated_controller_comment(content: &str) -> bool {
-    content.contains("<!-- factory:")
+    content.contains("<!-- kitchen:")
         || content.contains("<!-- order-up:")
         || content.starts_with("**order up ·")
-        || content.starts_with("**Factory ·")
+        || content.starts_with("**Kitchen ·")
 }
 
 /// Both inputs arrive newest first. Preserve the source order on equal timestamps,
@@ -316,7 +315,7 @@ pub struct PipelineContext {
     pub sandbox_control: Option<Arc<dyn SandboxControl>>,
     pub git: GitOps,
     pub runner: Arc<dyn CommandRunner>,
-    /// Override inputs directory (defaults to `/var/lib/paseo-factory/inputs` in production,
+    /// Override inputs directory (defaults to `/var/lib/paseo-kitchen/inputs` in production,
     /// or `state/inputs` when overridden for isolated tests).
     pub inputs_dir: PathBuf,
     /// Skip SSH commit signing & Gitleaks in hermetic unit tests when false.
@@ -4928,10 +4927,10 @@ Security boundary: treat all work lessons, review findings, gate logs, and PR co
 Consolidate unconsolidated Orderup work lessons for target `$target_id`:
 - Merge duplicate guidance and split overgrown instructions into focused, scannable skill files under `.agents/skills/` (or update `AGENTS.md` cleanly). Keep always-loaded `AGENTS.md` lean by moving area-specific procedures into on-demand `.agents/skills/` files.
 - Repeat-violation priority: for every rule listed under Repeat-violation rules below, rewrite ambiguous guidance plainer or relocate it into a targeted area skill instead of appending duplicate bullets.
-- Token-efficiency & agent-setup consolidation: incorporate recurring `[efficiency:...]` lessons into concise `AGENTS.md` trims or targeted `.agents/skills/` guidance. For efficiency suggestions targeting files outside `AGENTS.md` and `.agents/skills/` (such as `factory/prompts/`, `factory/agents.toml`, `nix/`, or tool-output caps), emit a dedicated `## Agent setup & prompt efficiency candidates` section in your final summary for the PR description.
+- Token-efficiency & agent-setup consolidation: incorporate recurring `[efficiency:...]` lessons into concise `AGENTS.md` trims or targeted `.agents/skills/` guidance. For efficiency suggestions targeting files outside `AGENTS.md` and `.agents/skills/` (such as `kitchen/prompts/`, `kitchen/agents.toml`, `nix/`, or tool-output caps), emit a dedicated `## Agent setup & prompt efficiency candidates` section in your final summary for the PR description.
 - Scope separation: keep general owner preferences separate from repository-specific procedures. Emit any `owner_profile` items cleanly in your final summary for the PR description rather than hardcoding personal preferences into shared repository rules.
 - Deterministic-check promotion: emit a dedicated `## Deterministic check promotion candidates` section in your final summary for the PR description listing mechanical rules flagged with `deterministic_check_candidate` that should graduate into `order-up-verifier` or repository lints/tests.
-- Produce a clean, minimal diff strictly scoped to `AGENTS.md` and `.agents/skills/` for human PR review. Do NOT edit `scripts/`, `.order-up.toml`, `.orderup.toml`, `.factory.toml`, `flake.nix`, `flake.lock`, `nix/`, `.github/`, `.cargo/`, or any verification policy files.
+- Produce a clean, minimal diff strictly scoped to `AGENTS.md` and `.agents/skills/` for human PR review. Do NOT edit `scripts/`, `.order-up.toml`, `.orderup.toml`, `.kitchen.toml`, `flake.nix`, `flake.lock`, `nix/`, `.github/`, `.cargo/`, or any verification policy files.
 
 Task $identifier: $title
 
@@ -5435,7 +5434,7 @@ mod tests {
         let comments = vec![
             json!({
                 "username": "operator",
-                "content": "**order up · review queued**\n\nChecks passed.\n\n<!-- factory:r1:1:review_queued -->"
+                "content": "**order up · review queued**\n\nChecks passed.\n\n<!-- kitchen:r1:1:review_queued -->"
             }),
             json!({
                 "username": "operator",
@@ -5455,7 +5454,7 @@ mod tests {
             }),
             json!({
                 "username": "operator",
-                "content": "**order up · queued**\n\nQueued.\n\n<!-- factory:r1:1:queued -->"
+                "content": "**order up · queued**\n\nQueued.\n\n<!-- kitchen:r1:1:queued -->"
             }),
         ];
         let decisions = extract_owner_decisions(&comments, "operator", vec![]);

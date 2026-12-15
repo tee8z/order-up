@@ -1,4 +1,4 @@
-//! Pure order-desk detail view builder matching `factory/order_desk.py::detail`.
+//! Pure order-desk detail view builder.
 
 use std::collections::{HashMap, HashSet};
 

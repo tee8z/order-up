@@ -1,5 +1,5 @@
 //! Controller configuration, enrolled provider/model policy, and independent
-//! coder/reviewer selection matching `factory/agents.py`.
+//! coder/reviewer selection.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use order_up_adapters::cluster::{
 use order_up_adapters::notify::NtfyConfig;
 use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode};
 
-/// Runtime configuration loaded from `config.json` (`~/.config/paseo-lific-factory/config.json`).
+/// Runtime configuration loaded from `config.json` (`~/.config/paseo-lific-kitchen/config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerConfig {
     pub state: PathBuf,
@@ -130,7 +130,7 @@ pub struct ControllerConfig {
     /// runtime settings are persisted in `runs.sqlite3` and editable via RPC / Paseo UI).
     #[serde(default)]
     pub builder_watcher: Option<crate::builder_watcher::BuilderWatcherConfig>,
-    /// Optional installed Paseo plugin directory (defaults to `~/repos/paseo-lific-factory`)
+    /// Optional installed Paseo plugin directory (defaults to `~/repos/paseo-lific-kitchen`)
     /// checked by the periodic Paseo SDK compatibility release watcher.
     #[serde(default)]
     pub plugin_dir: Option<PathBuf>,
@@ -740,7 +740,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 /// Prefix used by Nix-generated isolated order up providers registered in Paseo.
-pub const ISOLATED_PREFIX: &str = "factory-";
+pub const ISOLATED_PREFIX: &str = "kitchen-";
 
 /// Enrolled provider definition from `agents.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -829,7 +829,7 @@ fn model_identity(model: &str) -> String {
     without_ctx.to_owned()
 }
 
-pub const BUILDER_AGENT_POLICY_PATH: &str = "/etc/paseo-factory/agents.toml";
+pub const BUILDER_AGENT_POLICY_PATH: &str = "/etc/paseo-kitchen/agents.toml";
 
 fn default_advisor_routing_max_calls() -> u8 {
     3
@@ -1155,7 +1155,7 @@ impl AgentPolicy {
     }
 
     /// Map a stored or client-supplied provider name onto the current policy's provider key,
-    /// handling legacy bare names (`claude` -> `factory-claude`) and vice versa.
+    /// handling legacy bare names (`claude` -> `kitchen-claude`) and vice versa.
     pub fn resolve_provider_name(&self, name: &str) -> Option<String> {
         if self.providers.contains_key(name) {
             return Some(name.to_owned());
@@ -1186,8 +1186,8 @@ impl AgentPolicy {
     }
 
     /// Project previously saved choices onto the current reviewed provider policy,
-    /// migrating legacy bare names (`claude` -> `factory-claude`) and appending newly
-    /// enrolled providers (`factory-antigravity`, `factory-openrouter`, `factory-gemini`, ...).
+    /// migrating legacy bare names (`claude` -> `kitchen-claude`) and appending newly
+    /// enrolled providers (`kitchen-antigravity`, `kitchen-openrouter`, `kitchen-gemini`, ...).
     pub fn effective_preferences(&self, stored: Option<&Value>) -> AgentPreferences {
         let raw: AgentPreferences = stored
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1846,14 +1846,14 @@ deployment = "staging"
             &path,
             r#"
 cooldown_hours = 4
-enrolled = ["factory-codex", "factory-antigravity"]
+enrolled = ["kitchen-codex", "kitchen-antigravity"]
 [defaults]
-coder = ["factory-codex", "factory-antigravity"]
-[providers.factory-codex]
+coder = ["kitchen-codex", "kitchen-antigravity"]
+[providers.kitchen-codex]
 adapter = "codex"
 family = "openai"
 models = ["gpt-6.2-sol"]
-[providers.factory-antigravity]
+[providers.kitchen-antigravity]
 adapter = "antigravity"
 family = "google"
 models = ["gemini-4-neon"]
@@ -1863,7 +1863,7 @@ models = ["gemini-4-neon"]
         let policy = AgentPolicy::load_from_path(&path).expect("v2 policy");
         assert_eq!(
             policy.default_order,
-            vec!["factory-codex".to_owned(), "factory-antigravity".to_owned()]
+            vec!["kitchen-codex".to_owned(), "kitchen-antigravity".to_owned()]
         );
         assert_eq!(policy.enrolled.len(), 2);
     }
@@ -1877,33 +1877,33 @@ models = ["gemini-4-neon"]
             r#"
 version = 2
 cooldown_hours = 4
-enrolled = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter", "factory-gemini"]
+enrolled = ["kitchen-codex", "kitchen-claude", "kitchen-antigravity", "kitchen-openrouter", "kitchen-gemini"]
 [defaults]
-coder = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter", "factory-gemini"]
-[providers.factory-codex]
+coder = ["kitchen-codex", "kitchen-claude", "kitchen-antigravity", "kitchen-openrouter", "kitchen-gemini"]
+[providers.kitchen-codex]
 adapter = "codex"
 family = "openai"
 models = ["gpt-6.2-sol", "gpt-6.2-astra"]
 review_model = "gpt-6.2-astra"
-[providers.factory-claude]
+[providers.kitchen-claude]
 adapter = "claude"
 family = "anthropic"
 models = ["claude-opus-5", "claude-sonnet-5"]
 review_model = "claude-sonnet-5"
-[providers.factory-antigravity]
+[providers.kitchen-antigravity]
 adapter = "antigravity"
 family = "google"
 models = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"]
 review_model = "gemini-4-carbon"
-[providers.factory-antigravity.model_families]
+[providers.kitchen-antigravity.model_families]
 claude-opus-5-5 = "anthropic"
-[providers.factory-openrouter]
+[providers.kitchen-openrouter]
 adapter = "opencode"
 catalog = true
 family = "moonshotai"
 models = ["openrouter/kimi-k3-fireworks-us"]
 review_model = "openrouter/kimi-k3-fireworks-us"
-[providers.factory-gemini]
+[providers.kitchen-gemini]
 adapter = "gemini"
 family = "google"
 models = ["gemini-2.5-pro"]
@@ -1924,54 +1924,54 @@ review_model = "gemini-2.5-pro"
         assert_eq!(
             prefs.order,
             vec![
-                "factory-claude",
-                "factory-codex",
-                "factory-antigravity",
-                "factory-openrouter",
-                "factory-gemini",
+                "kitchen-claude",
+                "kitchen-codex",
+                "kitchen-antigravity",
+                "kitchen-openrouter",
+                "kitchen-gemini",
             ]
         );
-        assert_eq!(prefs.coder.as_deref(), Some("factory-claude"));
+        assert_eq!(prefs.coder.as_deref(), Some("kitchen-claude"));
         assert_eq!(prefs.reviewer, None);
 
         // Adapter modes cover Antigravity and Gemini cleanly.
         assert_eq!(
             policy
-                .mode_for_role("factory-antigravity", "implement")
+                .mode_for_role("kitchen-antigravity", "implement")
                 .unwrap(),
             "accept-edits"
         );
         assert_eq!(
             policy
-                .mode_for_role("factory-antigravity", "review")
+                .mode_for_role("kitchen-antigravity", "review")
                 .unwrap(),
             "plan"
         );
         assert_eq!(
-            policy.mode_for_role("factory-gemini", "implement").unwrap(),
+            policy.mode_for_role("kitchen-gemini", "implement").unwrap(),
             "yolo"
         );
         assert_eq!(
-            policy.mode_for_role("factory-gemini", "review").unwrap(),
+            policy.mode_for_role("kitchen-gemini", "review").unwrap(),
             "plan"
         );
 
         // Per-model families distinguish Claude vs Gemini models served through Antigravity.
         assert_eq!(
             policy
-                .model_family_for("factory-antigravity", "gemini-4-neon")
+                .model_family_for("kitchen-antigravity", "gemini-4-neon")
                 .as_deref(),
             Some("google")
         );
         assert_eq!(
             policy
-                .model_family_for("factory-antigravity", "claude-opus-5-5")
+                .model_family_for("kitchen-antigravity", "claude-opus-5-5")
                 .as_deref(),
             Some("anthropic")
         );
         assert_eq!(
             policy
-                .model_family_for("factory-openrouter", "openrouter/google/gemini-pro")
+                .model_family_for("kitchen-openrouter", "openrouter/google/gemini-pro")
                 .as_deref(),
             Some("google")
         );
@@ -1982,13 +1982,13 @@ review_model = "gemini-2.5-pro"
         let coder = policy
             .select_coder(&prefs, &available, &cooldowns)
             .expect("coder");
-        assert_eq!(coder.provider, "factory-claude");
+        assert_eq!(coder.provider, "kitchen-claude");
         let mut pinned_rev = prefs.clone();
-        pinned_rev.reviewer = Some("factory-antigravity".to_owned());
+        pinned_rev.reviewer = Some("kitchen-antigravity".to_owned());
         let (rev, ind) = policy
             .select_reviewer(&pinned_rev, &available, &cooldowns, &coder, None)
             .expect("pinned reviewer");
-        assert_eq!(rev.provider, "factory-antigravity");
+        assert_eq!(rev.provider, "kitchen-antigravity");
         assert_eq!(rev.model, "gemini-4-carbon");
         assert_eq!(ind, ReviewIndependence::OtherProvider);
     }
@@ -2155,15 +2155,15 @@ advisor = false
     fn review_models_override_takes_precedence_for_reviews_only() {
         let toml_str = r#"
 version = 2
-enrolled = ["factory-claude", "factory-codex"]
+enrolled = ["kitchen-claude", "kitchen-codex"]
 
-[providers.factory-claude]
+[providers.kitchen-claude]
 adapter = "claude"
 family = "anthropic"
 models = ["claude-opus-5", "claude-sonnet-5"]
 review_model = "claude-sonnet-5"
 
-[providers.factory-codex]
+[providers.kitchen-codex]
 adapter = "codex"
 family = "openai"
 models = ["gpt-6.2-sol", "gpt-6.3-astra"]
@@ -2172,28 +2172,28 @@ review_model = "gpt-6.3-astra"
         let policy: AgentPolicy = toml::from_str(toml_str).unwrap();
         let stored = serde_json::json!({
             "models": { "claude": "claude-opus-5" },
-            "review_models": { "claude": "claude-sonnet-5", "factory-codex": "gpt-6.2-sol" }
+            "review_models": { "claude": "claude-sonnet-5", "kitchen-codex": "gpt-6.2-sol" }
         });
         let prefs = policy.effective_preferences(Some(&stored));
         assert_eq!(
-            policy.preferred_model("factory-claude", &prefs).as_deref(),
+            policy.preferred_model("kitchen-claude", &prefs).as_deref(),
             Some("claude-opus-5")
         );
         assert_eq!(
             policy
-                .preferred_review_model("factory-claude", &prefs)
+                .preferred_review_model("kitchen-claude", &prefs)
                 .as_deref(),
             Some("claude-sonnet-5")
         );
         assert_eq!(
             policy
-                .preferred_review_model("factory-codex", &prefs)
+                .preferred_review_model("kitchen-codex", &prefs)
                 .as_deref(),
             Some("gpt-6.2-sol")
         );
         // Coding model for codex remains its first default.
         assert_eq!(
-            policy.preferred_model("factory-codex", &prefs).as_deref(),
+            policy.preferred_model("kitchen-codex", &prefs).as_deref(),
             Some("gpt-6.2-sol")
         );
     }

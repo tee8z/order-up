@@ -464,7 +464,7 @@ pub struct PaseoAgent {
     pub order_up_project: Option<String>,
     pub order_up_title: Option<String>,
     pub order_up_role: Option<String>,
-    pub factory_run: Option<String>,
+    pub kitchen_run: Option<String>,
 }
 
 impl PaseoAgent {
@@ -534,8 +534,8 @@ impl PaseoAgent {
             workstream: label("order-up.workstream").or(metadata_workstream),
             order_up_project: label("order-up.project"),
             order_up_title: label("order-up.title"),
-            order_up_role: label("order-up.role").or_else(|| label("factory.role")),
-            factory_run: label("factory.run").or_else(|| label("order-up.run")),
+            order_up_role: label("order-up.role").or_else(|| label("kitchen.role")),
+            kitchen_run: label("order-up.run").or_else(|| label("kitchen.run")),
         })
     }
 }

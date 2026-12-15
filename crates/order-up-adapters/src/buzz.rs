@@ -1208,14 +1208,14 @@ mod tests {
                 id: "2".repeat(64),
                 pubkey: agent_pk.clone(),
                 content: format!(
-                    "Progress:\n```order-up-checkpoint\n{{\"completed_steps\":[\"db\"],\"verified_checks\":[\"cargo test\"],\"next_step\":\"wire api\",\"branch\":\"factory/wip-1\",\"head\":\"{wip_head}\"}}\n```"
+                    "Progress:\n```order-up-checkpoint\n{{\"completed_steps\":[\"db\"],\"verified_checks\":[\"cargo test\"],\"next_step\":\"wire api\",\"branch\":\"kitchen/wip-1\",\"head\":\"{wip_head}\"}}\n```"
                 ),
                 created_at: 110,
             },
         ];
         let parsed = parse_latest_checkpoint(&events, &agent_pk).expect("checkpoint");
         assert_eq!(parsed.completed_steps, vec!["db".to_owned()]);
-        assert_eq!(parsed.branch.as_deref(), Some("factory/wip-1"));
+        assert_eq!(parsed.branch.as_deref(), Some("kitchen/wip-1"));
         assert_eq!(parsed.head.as_deref(), Some(wip_head.as_str()));
 
         let mut agents = BTreeMap::new();

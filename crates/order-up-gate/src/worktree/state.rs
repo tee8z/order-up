@@ -23,7 +23,7 @@ pub const TRASH_DIR_NAME: &str = ".order-up-trash";
 const STATE_SUBDIR: &str = "order-up-worktree";
 const STATE_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MANIFEST_NAMES: &[&str] = &[".order-up.toml", ".orderup.toml", ".factory.toml"];
+const MANIFEST_NAMES: &[&str] = &[".order-up.toml", ".orderup.toml", ".kitchen.toml"];
 
 /// Optional `[worktree]` configuration loaded from a repository's `.order-up.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

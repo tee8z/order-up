@@ -1,4 +1,4 @@
-//! Conservative empirical delivery forecaster matching `factory/delivery_forecasts.py`.
+//! Conservative empirical delivery forecaster.
 //!
 //! Computes censored 50th (`typical`) and 80th (`upper`) remaining-duration
 //! percentiles over historical peer cohorts without leaking future outcomes.

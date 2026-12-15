@@ -40,7 +40,7 @@ pub struct AnnounceReport {
     pub failed: Vec<String>,
 }
 
-/// Notification channel contract mirroring `factory/channel.py::Channel`.
+/// Notification channel contract.
 #[async_trait]
 pub trait NotifyChannel: Send + Sync {
     fn name(&self) -> &'static str;

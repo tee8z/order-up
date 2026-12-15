@@ -1,5 +1,4 @@
 //! Credential-free isolated verifier (`order-up-expo`).
-//! Ports `factory/check.py` and `factory/verification_result.py`.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -38,8 +37,8 @@ use crate::projects::{
 };
 use crate::tasks;
 
-pub const DEFAULT_INPUT: &str = "/var/lib/paseo-factory/inputs";
-pub const DEFAULT_WORKSPACE: &str = "/var/lib/paseo-factory/checks";
+pub const DEFAULT_INPUT: &str = "/var/lib/paseo-kitchen/inputs";
+pub const DEFAULT_WORKSPACE: &str = "/var/lib/paseo-kitchen/checks";
 pub const STAGE_FAILED: i32 = 20;
 pub const SHARD_GRACE_SECONDS: u64 = 6;
 pub const MAX_SHARDS: i64 = 16;
@@ -481,7 +480,7 @@ fn configure_verifier_sccache(
     let home = environment
         .get("HOME")
         .cloned()
-        .unwrap_or_else(|| "/var/lib/paseo-factory/checks".to_owned());
+        .unwrap_or_else(|| "/var/lib/paseo-kitchen/checks".to_owned());
     let cache_root = PathBuf::from(home).join(".cache");
     let cache_dir = cache_root.join("sccache");
     if let Some(parent) = uds.parent() {
@@ -1044,7 +1043,7 @@ pub async fn verify_request(
     let mut environment = BTreeMap::new();
     environment.insert(
         "HOME".into(),
-        std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-factory/checks".to_owned()),
+        std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-kitchen/checks".to_owned()),
     );
     environment.insert("USER".into(), "order-up-expo".into());
     environment.insert("LOGNAME".into(), "order-up-expo".into());
@@ -1059,7 +1058,7 @@ pub async fn verify_request(
         let home_dir = environment
             .get("HOME")
             .cloned()
-            .unwrap_or_else(|| "/var/lib/paseo-factory/checks".to_owned());
+            .unwrap_or_else(|| "/var/lib/paseo-kitchen/checks".to_owned());
         let uds = PathBuf::from(home_dir)
             .join(".cache")
             .join(format!("ou-scc-{}.sock", std::process::id()));
@@ -1200,7 +1199,7 @@ pub async fn verify_request(
             jobs,
         ) {
             Ok(rp) => {
-                println!("FACTORY_PHASE_PASS regression-proof {actual}");
+                println!("KITCHEN_PHASE_PASS regression-proof {actual}");
                 let _ = std::io::stdout().flush();
                 let mut extra = Map::new();
                 extra.insert(
@@ -1249,7 +1248,7 @@ pub async fn verify_request(
         {
             Ok(bv) => {
                 println!(
-                    "FACTORY_PHASE_PASS bootstrap-verify {actual} stages={} skills={}",
+                    "KITCHEN_PHASE_PASS bootstrap-verify {actual} stages={} skills={}",
                     bv.stage_keys.len(),
                     bv.skill_paths.len()
                 );
@@ -1367,7 +1366,7 @@ pub async fn verify_request(
             let mon = data_dir.join("monitoring.toml");
             let _ = deployment_receipt(target_id, &actual, &mon).await?;
             confirm_deployed = true;
-            environment.insert("FACTORY_DEPLOYED_REVISION".into(), actual.clone());
+            environment.insert("KITCHEN_DEPLOYED_REVISION".into(), actual.clone());
         }
         sel
     };
@@ -1395,7 +1394,7 @@ pub async fn verify_request(
         };
         println!("VERIFY_PART {key}/{name}");
         let _ = std::io::stdout().flush();
-        environment.insert("FACTORY_VERIFICATION_PART".into(), name.clone());
+        environment.insert("KITCHEN_VERIFICATION_PART".into(), name.clone());
         environment.insert("NEXTEST_TEST_THREADS".into(), jobs.to_string());
         environment.insert("RUST_TEST_THREADS".into(), jobs.to_string());
         active_part_name = Some(name);
@@ -1576,8 +1575,8 @@ pub async fn verify_request(
             std::fs::set_permissions(&delta, std::fs::Permissions::from_mode(0o400))?;
         }
         let mut stage_env = environment.clone();
-        stage_env.insert("FACTORY_BASE".into(), base.to_owned());
-        stage_env.insert("FACTORY_DIFF".into(), delta.to_string_lossy().into_owned());
+        stage_env.insert("KITCHEN_BASE".into(), base.to_owned());
+        stage_env.insert("KITCHEN_DIFF".into(), delta.to_string_lossy().into_owned());
 
         let offset = position();
         let stage_name = stage.get("name").and_then(Value::as_str).unwrap_or(key);
@@ -1696,11 +1695,11 @@ pub async fn verify_request(
     };
 
     if let Some(p) = part {
-        println!("FACTORY_PART_PASS {p} {actual}");
+        println!("KITCHEN_PART_PASS {p} {actual}");
     } else if phase == "verification" {
-        println!("FACTORY_GATE_PASS {actual}");
+        println!("KITCHEN_GATE_PASS {actual}");
     } else {
-        println!("FACTORY_PHASE_PASS {phase} {actual}");
+        println!("KITCHEN_PHASE_PASS {phase} {actual}");
     }
     let _ = std::io::stdout().flush();
 
@@ -1778,7 +1777,7 @@ async fn dispatch_main(
                     "stage-manifests" => Some(serde_json::json!({
                         "manifests": [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST]
                     })),
-                    "factory-verifier" => Some(serde_json::json!({"protocol": 2, "stages": true})),
+                    "kitchen-verifier" => Some(serde_json::json!({"protocol": 2, "stages": true})),
                     _ => None,
                 };
                 if let Some(r) = reply {

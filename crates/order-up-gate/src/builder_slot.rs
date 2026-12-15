@@ -1,6 +1,5 @@
 //! Read the durable builder reservation before any new agent build work.
 //!
-//! Ports `factory/builder_slot.py` and `factory/paths.py`.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,7 @@ use sqlx::Executor;
 /// Standard order up config path relative to `$HOME`.
 pub const DEFAULT_CONFIG: &str = ".config/order-up/config.json";
 /// Legacy config path from before the rename (read-only fallback).
-pub const FORMER_CONFIG: &str = ".config/paseo-lific-factory/config.json";
+pub const FORMER_CONFIG: &str = ".config/paseo-lific-kitchen/config.json";
 
 /// Parsed `execution_hold` setting from `runs.sqlite3`.
 #[derive(Debug, Clone, PartialEq, Eq)]

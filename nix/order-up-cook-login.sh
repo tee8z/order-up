@@ -17,7 +17,7 @@ probe="Reply with exactly the word OK and nothing else."
 die() { printf '\norder-up-cook-login: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
-# The launcher refuses a session checkout outside the factory's work tree, so
+# The launcher refuses a session checkout outside the kitchen's work tree, so
 # never inherit one from a Paseo terminal.
 launch() { local provider=$1; shift; env -u PASEO_AGENT_CWD "order-up-cook-$provider" "$@"; }
 

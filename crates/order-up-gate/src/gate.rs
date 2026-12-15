@@ -1,6 +1,5 @@
 //! Run a gate in the shared builder pool. Unknown and large jobs run exclusively.
 //!
-//! Ports `factory/lab_gate.py` and `factory/gate_entrypoint.py`.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;

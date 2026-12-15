@@ -195,7 +195,7 @@ test("finished agents waiting on active verifying/queued builder gates are route
   );
 });
 
-test("pull queue orders live error -> permission -> stopped factory run / stale gate -> ready PR -> reply", () => {
+test("pull queue orders live error -> permission -> stopped kitchen run / stale gate -> ready PR -> reply", () => {
   const board = {
     projects: [
       {
@@ -516,7 +516,7 @@ test("unfiled run resolves to matching Paseo project by issueRef prefix instead 
         {
           issueRef: "DEMO-1",
           issueId: 8,
-          title: "Factory pilot",
+          title: "Kitchen pilot",
           stage: "shaping",
           track: { stage: "shaping", index: 0, stages: ["shaping"] },
           status: "active",
@@ -534,7 +534,7 @@ test("unfiled run resolves to matching Paseo project by issueRef prefix instead 
           key: "run:run-demo-1",
           issueRef: "DEMO-1",
           issueId: 8,
-          title: "Factory pilot",
+          title: "Kitchen pilot",
           stage: "needs_you",
           reason: "Verification stage gate failed.",
           action: "retry",
@@ -941,7 +941,7 @@ test("buildAndonBoard keeps both provider and model visible on active and queued
     title: "Fix provider screen",
   });
   const attentionAgent = agent("a2", "ws1", {
-    provider: "factory-claude",
+    provider: "kitchen-claude",
     model: "claude-opus-5",
     status: "idle",
     requiresAttention: true,
@@ -983,7 +983,7 @@ test("builder watcher escalations surface at priority 1 with WATCHER · ESCALATI
   const proj = project("p1", "lab");
   const ws = workspace("ws1", "p1", "builder");
   const watcherAgent = agent("ag-watch", "ws1", {
-    provider: "factory-codex",
+    provider: "kitchen-codex",
     model: "gpt-6.2-astra",
     status: "idle",
     requiresAttention: true,

@@ -9,7 +9,7 @@ import { readLocalCredentialForTarget } from "@control@";
 const desired = JSON.parse(readFileSync("@manifest@", "utf8"));
 const [operation, provider, ...extra] = process.argv.slice(2);
 if (extra.length || !(operation === "apply" && !provider || operation === "check" && Object.hasOwn(desired, provider))) {
-  throw new Error("Expected apply or check <factory provider>");
+  throw new Error("Expected apply or check <kitchen provider>");
 }
 const target = "127.0.0.1:@port@";
 const credential = readLocalCredentialForTarget(join(homedir(), ".paseo"), target);

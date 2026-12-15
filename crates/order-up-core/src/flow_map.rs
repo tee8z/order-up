@@ -1,4 +1,4 @@
-//! Pure flow-map value-stream projection matching `factory/flow_map.py`.
+//! Pure flow-map value-stream projection.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -223,7 +223,7 @@ impl TargetCatalog {
         Self {
             plan: None,
             error: Some(
-                "order up has not read this repository’s stage manifest (.order-up.toml, .orderup.toml, or .factory.toml) yet."
+                "order up has not read this repository’s stage manifest (.order-up.toml, .orderup.toml, or .kitchen.toml) yet."
                     .to_owned(),
             ),
             read: None,

@@ -4,7 +4,7 @@ import {useRpc, type PluginScreenProps} from "@getpaseo/plugin/client";
 import {ExternalLink} from "@getpaseo/plugin/client/ui";
 import {useQuery, useMutation} from "@tanstack/react-query";
 import {orderUpSnapshot, orderUpDiscuss, orderUpIntake, responsibility, type DecisionNode} from "../shared/decisions";
-import {factoryRpc} from "../shared/contracts";
+import {kitchenRpc} from "../shared/contracts";
 import {DeliveryPanel} from "./delivery";
 import {SystemReport} from "./system-report";
 import {layoutGraph} from "./dependencies";
@@ -82,7 +82,7 @@ export function Workstreams(props:PluginScreenProps) {
 }
 function Board({host,theme,layout,navigation,params}:PluginScreenProps) {
   const c=theme.colors;
-  const snapshot=useRpc(orderUpSnapshot), discuss=useRpc(orderUpDiscuss), detailRpc=useRpc(factoryRpc);
+  const snapshot=useRpc(orderUpSnapshot), discuss=useRpc(orderUpDiscuss), detailRpc=useRpc(kitchenRpc);
   const intake=useRpc(orderUpIntake);
   const [history,setHistory]=useState<string[]>(params?.step?[params.step]:[]);
   const [expanded,setExpanded]=useState(false);

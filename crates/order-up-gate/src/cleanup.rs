@@ -1,6 +1,5 @@
 //! Drain one operator-owned gate cgroup, including its isolated verifier account.
 //!
-//! Ports `factory/gate_cleanup.py`.
 
 use std::ffi::CString;
 use std::io::Read;
@@ -151,7 +150,7 @@ mod tests {
     #[test]
     fn invalid_units_and_shapes_are_rejected() {
         assert!(is_valid_gate_unit("lab-gate-abc_123-def.service"));
-        assert!(!is_valid_gate_unit("paseo-factory.service"));
+        assert!(!is_valid_gate_unit("paseo-kitchen.service"));
         assert!(!is_valid_gate_unit("../lab-gate-x.service"));
         assert!(!is_valid_gate_unit("lab-gate-.service"));
 

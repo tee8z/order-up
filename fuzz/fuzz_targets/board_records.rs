@@ -26,7 +26,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = bundle_name(&val, "candidate");
         let _ = bundle_name(&val, "base");
 
-        let root = Path::new("/var/lib/paseo-factory/checks");
+        let root = Path::new("/var/lib/paseo-kitchen/checks");
         if let Ok(path) = workspace(root, &val, "verification", None) {
             assert!(path.starts_with(root));
             assert!(!path.components().any(|c| matches!(c, Component::ParentDir)));

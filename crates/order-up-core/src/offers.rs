@@ -1,5 +1,4 @@
-//! Pure version-offer proposal and input-flow check matching `factory/offers.py`
-//! and `factory/amendments.py::propose` / `check_flow`.
+//! Pure version-offer proposal and input-flow check.
 
 use std::collections::{HashMap, HashSet};
 

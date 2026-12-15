@@ -1,9 +1,9 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import { factoryRpc, result } from "../shared/contracts";
+import { kitchenRpc, result } from "../shared/contracts";
 import { extractErrorMessage, orderUpPost } from "./order-up-http";
 
 // Dispatches typed RPC calls to order-up-server over loopback HTTP (POST /api/v1/rpc).
-export async function request(input: RpcInput<typeof factoryRpc>) {
+export async function request(input: RpcInput<typeof kitchenRpc>) {
   let reply;
   try {
     reply = await orderUpPost("/api/v1/rpc", input, { timeoutMs: 45_000 });

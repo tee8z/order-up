@@ -601,19 +601,19 @@ in
       type = lib.types.nullOr (lib.types.listOf floorModule);
       default = null;
       description = ''
-        Review floor rules written to `/etc/paseo-factory/agents.toml`.
-        When `null`, the defaults from `factory/agents.toml` apply.
+        Review floor rules written to `/etc/paseo-kitchen/agents.toml`.
+        When `null`, the defaults from `kitchen/agents.toml` apply.
       '';
     };
     verifier = {
       projectsFile = lib.mkOption {
         type = lib.types.path;
-        default = ../factory/projects.toml;
+        default = ../kitchen/projects.toml;
         description = "Reviewed, non-secret project registry copied into the verifier package. Keep it identical to the controller registry.";
       };
       monitoringFile = lib.mkOption {
         type = lib.types.path;
-        default = ../factory/monitoring.toml;
+        default = ../kitchen/monitoring.toml;
         description = "Reviewed, non-secret monitoring configuration copied into the verifier package.";
       };
     };
@@ -701,10 +701,10 @@ in
       dbPath = lib.mkOption {
         type = lib.types.nullOr (lib.types.strMatching "^/.*$");
         default = null;
-        example = "/home/operator/.local/state/paseo-lific-factory/runs.sqlite3";
+        example = "/home/operator/.local/state/paseo-lific-kitchen/runs.sqlite3";
         description = ''
           Optional explicit path to order up's `runs.sqlite3`. Defaults to
-          `$HOME/.local/state/paseo-lific-factory/runs.sqlite3`.
+          `$HOME/.local/state/paseo-lific-kitchen/runs.sqlite3`.
         '';
       };
       forecastsDbPath = lib.mkOption {
@@ -718,7 +718,7 @@ in
       projectsFile = lib.mkOption {
         type = lib.types.nullOr (lib.types.strMatching "^/.*$");
         default = null;
-        example = "/home/operator/.local/share/homelab/factory/projects.toml";
+        example = "/home/operator/.local/share/homelab/kitchen/projects.toml";
         description = "Optional `projects.toml` path passed to `order-up-server --projects`.";
       };
       policyFile = lib.mkOption {
@@ -743,8 +743,8 @@ in
         description = ''
           Enable guarded read-write mode (`--read-write`) on `order-up-server`
           so it opens `runs.sqlite3` via `sole-writer` with mandatory browser
-          CSRF and loopback local-API guards. Keep `false` while Python
-          `paseo-factory.service` is still running as sole writer.
+          CSRF and loopback local-API guards. Keep `false` while another service
+          writes to this database.
         '';
       };
       controller = lib.mkOption {
@@ -756,13 +756,13 @@ in
           Prometheus textfile exporter, and `/api/v1/rpc` dispatcher inside
           `order-up-server` (`--controller --config`). Requires
           `readWrite = true` and `configFile != null`. Do not enable while
-          Python `paseo-factory.service` is active.
+          another writer is active.
         '';
       };
       configFile = lib.mkOption {
         type = lib.types.nullOr (lib.types.strMatching "^/.*$");
         default = null;
-        example = "/home/operator/.config/paseo-lific-factory/config.json";
+        example = "/home/operator/.config/paseo-lific-kitchen/config.json";
         description = ''
           Absolute path to `config.json` passed to `order-up-server --config`
           when `services.order-up.server.controller = true`.
@@ -791,8 +791,8 @@ in
       };
       pluginDir = lib.mkOption {
         type = lib.types.strMatching "^/.*$";
-        default = "/home/${config.services.order-up.user}/repos/paseo-lific-factory";
-        defaultText = lib.literalExpression ''"/home/''${config.services.order-up.user}/repos/paseo-lific-factory"'';
+        default = "/home/${config.services.order-up.user}/repos/paseo-lific-kitchen";
+        defaultText = lib.literalExpression ''"/home/''${config.services.order-up.user}/repos/paseo-lific-kitchen"'';
         description = "Absolute host directory where the Paseo lific-inbox plugin is installed.";
       };
       interval = lib.mkOption {

@@ -62,12 +62,12 @@ pub fn user_systemd_env(base: &HashMap<String, String>) -> HashMap<String, Strin
     env
 }
 
-/// Resolve `runs.sqlite3` from `~/.config/{order-up,orderup,paseo-lific-factory}/config.json` (or default state dir).
+/// Resolve `runs.sqlite3` from `~/.config/{order-up,orderup,paseo-lific-kitchen}/config.json` (or default state dir).
 pub fn resolve_runs_db_path(home: &Path) -> PathBuf {
     for rel in [
         ".config/order-up/config.json",
         ".config/orderup/config.json",
-        ".config/paseo-lific-factory/config.json",
+        ".config/paseo-lific-kitchen/config.json",
     ] {
         let cfg_path = home.join(rel);
         if let Ok(raw) = std::fs::read_to_string(&cfg_path)
@@ -78,7 +78,7 @@ pub fn resolve_runs_db_path(home: &Path) -> PathBuf {
             return expanded.join("runs.sqlite3");
         }
     }
-    home.join(".local/state/paseo-lific-factory/runs.sqlite3")
+    home.join(".local/state/paseo-lific-kitchen/runs.sqlite3")
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {

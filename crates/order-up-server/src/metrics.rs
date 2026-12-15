@@ -96,7 +96,7 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
         order_up_controller::worktree_hygiene::WorktreeHygieneState::from_setting(
             worktree_hygiene.ok().flatten(),
         );
-    // Uses `order_up_worktree_*` prefix (distinct from `factory_worktree_*` in factory.prom)
+    // Uses `order_up_worktree_*` prefix (distinct from `kitchen_worktree_*` in kitchen.prom)
     // so PromQL `sum(...)` never double-counts across scrape jobs.
     let worktree_metrics =
         order_up_controller::worktree_hygiene::format_prometheus_metrics(&worktree_hygiene_state);

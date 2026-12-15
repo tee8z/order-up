@@ -1,4 +1,4 @@
--- Drops the entire baseline Shipyard schema. Only reachable via `migrate down --to 0 --allow-data-loss`.
+-- Drops the entire baseline orderup schema. Only reachable via `migrate down --to 0 --allow-data-loss`.
 DROP TRIGGER IF EXISTS delivery_transition;
 DROP TRIGGER IF EXISTS delivery_start;
 DROP TRIGGER IF EXISTS record_stage;

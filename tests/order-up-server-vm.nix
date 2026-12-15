@@ -1,4 +1,4 @@
-{ pkgs, factoryModule }:
+{ pkgs, kitchenModule }:
 # Proves the NixOS module for order up's unified web server
 # (nix/order-up-server.nix): runs as a user service for services.order-up.user
 # outside paseo.service, enforces MemoryMax, binds loopback only, serves all
@@ -6,9 +6,9 @@
 # /ready, /metrics, and /api/v1/*, enforces --allow-host (421), and refuses
 # every non-GET/HEAD method (405) while keeping runs.sqlite3 strictly read-only.
 pkgs.testers.runNixOSTest {
-  name = "factory-server";
+  name = "kitchen-server";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = {
       enable = true;
       user = "operator";
@@ -17,7 +17,7 @@ pkgs.testers.runNixOSTest {
         port = 8741;
         allowedHosts = [ "order-up.lab.example" ];
         paseoUrl = "https://paseo.lab.example";
-        projectsFile = "/home/operator/.local/share/homelab/factory/projects.toml";
+        projectsFile = "/home/operator/.local/share/homelab/kitchen/projects.toml";
         memoryMax = "256M";
       };
     };
@@ -53,7 +53,7 @@ pkgs.testers.runNixOSTest {
     import json, pathlib, sqlite3, time
 
     home = pathlib.Path("/home/operator")
-    state = home / ".local/state/paseo-lific-factory"
+    state = home / ".local/state/paseo-lific-kitchen"
     state.mkdir(parents=True, exist_ok=True)
     db_path = state / "runs.sqlite3"
     conn = sqlite3.connect(db_path)
@@ -104,12 +104,12 @@ pkgs.testers.runNixOSTest {
     conn.commit()
     conn.close()
 
-    proj_dir = home / ".local/share/homelab/factory"
+    proj_dir = home / ".local/share/homelab/kitchen"
     proj_dir.mkdir(parents=True, exist_ok=True)
     (proj_dir / "projects.toml").write_text(
         'version = 2\n\n[targets.order-up]\nname = "order up"\nproject = "LAB"\n'
         'repository = "example/order-up"\nbranch = "main"\n'
-        'status_context = "factory/verification"\ndeployment = "Manual."\n'
+        'status_context = "kitchen/verification"\ndeployment = "Manual."\n'
     )
 
     pool = home / ".local/state/lab-build/pool"
@@ -253,7 +253,7 @@ pkgs.testers.runNixOSTest {
         "lific_url": "http://127.0.0.1:1",
         "key_file": str(key_file),
         "owner": "operator",
-        "projects_file": str(home / ".local/share/homelab/factory/projects.toml"),
+        "projects_file": str(home / ".local/share/homelab/kitchen/projects.toml"),
         "min_free_disk_bytes": 0,
         "tick_seconds": 60,
     }))

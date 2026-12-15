@@ -257,14 +257,14 @@ async fn run() -> Result<(), String> {
         controller_config
             .as_ref()
             .map(|cfg| cfg.state.join("runs.sqlite3"))
-            .unwrap_or_else(|| home.join(".local/state/paseo-lific-factory/runs.sqlite3"))
+            .unwrap_or_else(|| home.join(".local/state/paseo-lific-kitchen/runs.sqlite3"))
     });
     let forecasts_db_path = forecasts_db_path.or_else(|| {
         let candidate = db_path
             .parent()
             .map(|dir| dir.join("delivery-forecasts.sqlite3"))
             .unwrap_or_else(|| {
-                home.join(".local/state/paseo-lific-factory/delivery-forecasts.sqlite3")
+                home.join(".local/state/paseo-lific-kitchen/delivery-forecasts.sqlite3")
             });
         candidate.is_file().then_some(candidate)
     });

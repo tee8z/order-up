@@ -88,7 +88,7 @@ pub struct CreateIssueRequest {
 
 /// Issue tracker contract used by order up's controller and intake loops.
 ///
-/// Mirrors `factory/tracker.py::Tracker` so callers depend on typed variants
+/// Callers depend on typed variants
 /// (`Conflict`, `Unavailable`, `Refused`) rather than provider-specific wording.
 #[async_trait]
 pub trait Tracker: Send + Sync {

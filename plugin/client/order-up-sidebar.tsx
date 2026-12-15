@@ -218,7 +218,7 @@ function SavedThread({host, id, attempt, c, client, openSaved}:{host:string; id:
   const prefix = "Attempt " + attempt;
   const style = {color:c.foregroundMuted, paddingLeft:14};
   if (!agent) return <Text style={style}>{prefix} · {lookup.isPending ? "Loading thread…" : "Thread unavailable"}</Text>;
-  const family = agent.provider.replace(/^factory-/, "");
+  const family = agent.provider.replace(/^kitchen-/, "");
   const provider = family.charAt(0).toUpperCase() + family.slice(1);
   const role = agent.role === "review" || agent.role === "second-review" ? " · Review" : "";
   return <Pressable accessibilityRole="button" onPress={() => openSaved(id, host)}
@@ -231,7 +231,7 @@ function Thread({thread, c, open}:{thread:AgentRef; c:Colors; open:OpenAgent}) {
   const agent = useAgent(thread);
   if (!agent) return null;
   const number = agent.labels["order-up.attempt"];
-  const family = agent.provider.replace(/^factory-/, "");
+  const family = agent.provider.replace(/^kitchen-/, "");
   const shown = chip({...agent, provider:family.charAt(0).toUpperCase() + family.slice(1)});
   return <Pressable accessibilityRole="button" onPress={() => open(thread)}
     style={{minHeight:44, justifyContent:"center", paddingLeft:14}}>

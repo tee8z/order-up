@@ -20,8 +20,8 @@ pub const ACTIONS_APP_ID: u64 = 15368;
 /// Bounded tail window fetched from GitHub Actions job/step logs (64 KiB).
 pub const LOG_TAIL_BYTES: usize = 65_536;
 
-/// Branch prefixes owned by order up (current `order-up/` and legacy `orderup/`, `factory/`).
-pub const BRANCH_PREFIXES: [&str; 3] = ["order-up/", "orderup/", "factory/"];
+/// Branch prefixes owned by order up (`order-up/`, `orderup/`, `kitchen/`).
+pub const BRANCH_PREFIXES: [&str; 3] = ["order-up/", "orderup/", "kitchen/"];
 
 const BILLING_PREFIX: &str = "The job was not started because recent account payments have failed or your spending limit needs to be increased.";
 

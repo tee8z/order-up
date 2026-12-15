@@ -160,13 +160,13 @@ pub fn workspace_mounts(
 ) -> Result<Vec<String>> {
     let relative = path
         .strip_prefix(work_root)
-        .map_err(|_| anyhow!("Expected a factory session checkout"))?;
+        .map_err(|_| anyhow!("Expected a kitchen session checkout"))?;
     let parts: Vec<&str> = relative
         .components()
         .map(|c| c.as_os_str().to_str())
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| anyhow!("Invalid factory session checkout"))?;
-    ensure!(parts.len() == 4, "Expected a factory session checkout");
+        .ok_or_else(|| anyhow!("Invalid kitchen session checkout"))?;
+    ensure!(parts.len() == 4, "Expected a kitchen session checkout");
     let (run, attempt, role, session) = (parts[0], parts[1], parts[2], parts[3]);
     let run_uuid = Uuid::parse_str(run)
         .map(|u| u.hyphenated().to_string())
@@ -180,7 +180,7 @@ pub fn workspace_mounts(
             && sess_uuid == session
             && matches!(attempt, "1" | "2" | "3")
             && matches!(role, "implement" | "review" | "second-review"),
-        "Invalid factory session checkout"
+        "Invalid kitchen session checkout"
     );
     if collect {
         ensure!(

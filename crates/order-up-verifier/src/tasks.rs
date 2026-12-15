@@ -1,5 +1,4 @@
 //! Task definitions, Rust maintenance task validation, and deterministic cargo-task runner.
-//! Ports `factory/task_definitions.py`, `factory/cargo_tasks.py`, and `factory/task_verifier.py`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -802,7 +801,7 @@ pub fn is_regression_test_overlay_path(path: &str, workspace: &str) -> bool {
             | "flake.lock"
             | ".order-up.toml"
             | ".orderup.toml"
-            | ".factory.toml"
+            | ".kitchen.toml"
             | "AGENTS.md"
             | "CLAUDE.md"
             | "rust-toolchain.toml"
@@ -1515,7 +1514,7 @@ pub async fn execute_cargo_task(
         std::fs::symlink_metadata(&bundle).map_err(|_| anyhow!("Missing immutable task input"))?;
     ensure!(meta.file_type().is_file(), "Missing immutable task input");
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-factory/checks".to_owned());
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-kitchen/checks".to_owned());
     let path_env = std::env::var("PATH").unwrap_or_default();
     let mut env = BTreeMap::new();
     env.insert("HOME".into(), home);
@@ -1952,7 +1951,7 @@ mod tests {
 
     #[test]
     fn repository_task_definitions_validate_when_present() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../factory");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kitchen");
         if !root.join("tasks/skill-consolidate.toml").is_file() {
             return;
         }
@@ -1965,7 +1964,7 @@ mod tests {
             BOOTSTRAP_VERIFICATION,
         ] {
             let task = load_implementation(&root, kind)
-                .unwrap_or_else(|e| panic!("failed to load factory task `{kind}`: {e}"));
+                .unwrap_or_else(|e| panic!("failed to load kitchen task `{kind}`: {e}"));
             assert_eq!(task.kind, kind);
             if kind == SKILL_CONSOLIDATE {
                 assert_eq!(task.prompt_name, "skill-consolidate-v1.txt");

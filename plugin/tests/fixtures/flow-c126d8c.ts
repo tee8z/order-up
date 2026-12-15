@@ -4,7 +4,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-// One repository's factory as a flow map: the stations a task passes, the checks the
+// One repository's kitchen as a flow map: the stations a task passes, the checks the
 // repository declares at each, and the tasks at each station now. Built by the
 // controller's store reader; no tracker or GitHub read is involved.
 

@@ -132,7 +132,7 @@ const GLOBAL_IMPACT_FILES: &[&str] = &[
     "rust-toolchain.toml",
     ".order-up.toml",
     ".orderup.toml",
-    ".factory.toml",
+    ".kitchen.toml",
     "package.json",
     "package-lock.json",
 ];

@@ -18,11 +18,11 @@ const KNOWN_FAMILY_NAMES: Readonly<Record<string, string>> = {
 };
 
 export function bareProviderName(provider: string): string {
-  return provider.trim().replace(/^factory-/, "");
+  return provider.trim().replace(/^kitchen-/, "");
 }
 
 export function isIsolatedProvider(provider: string): boolean {
-  return provider.trim().startsWith("factory-");
+  return provider.trim().startsWith("kitchen-");
 }
 
 export function providerDisplayName(provider: string, label?: string | null): string {
@@ -36,7 +36,7 @@ export function providerDisplayName(provider: string, label?: string | null): st
 }
 
 /**
- * Normalize inconsistent isolated Paseo labels (`"Factory Claude"`, `"order up OpenRouter"`)
+ * Normalize inconsistent isolated Paseo labels (`"Kitchen Claude"`, `"order up OpenRouter"`)
  * into one consistent short display name (`"Claude"`, `"OpenRouter"`) while preserving
  * meaningful host custom labels (`"Muse Code"`, `"Grok"`).
  */
@@ -46,7 +46,7 @@ export function normalizedProviderDisplayName(
 ): string {
   const custom = label?.trim();
   if (custom) {
-    const stripped = custom.replace(/^(?:factory|order[\s-]?up)\s+/i, "").trim();
+    const stripped = custom.replace(/^(?:kitchen|order[\s-]?up)\s+/i, "").trim();
     if (stripped) {
       const known = KNOWN_PROVIDER_NAMES[stripped.toLowerCase()];
       return known ?? stripped;

@@ -18,19 +18,19 @@ const {
 } = await import("../client/provider-format.ts");
 
 test("providerDisplayName prefers explicit label and formats bare/isolated names", () => {
-  assert.equal(bareProviderName("factory-antigravity"), "antigravity");
-  assert.equal(providerDisplayName("factory-antigravity", "order up Antigravity"), "order up Antigravity");
-  assert.equal(providerDisplayName("factory-antigravity"), "Antigravity");
-  assert.equal(providerDisplayName("factory-claude"), "Claude");
-  assert.equal(providerDisplayName("factory-codex"), "Codex");
-  assert.equal(providerDisplayName("factory-openrouter"), "OpenRouter");
-  assert.equal(providerDisplayName("factory-gemini"), "Gemini");
+  assert.equal(bareProviderName("kitchen-antigravity"), "antigravity");
+  assert.equal(providerDisplayName("kitchen-antigravity", "order up Antigravity"), "order up Antigravity");
+  assert.equal(providerDisplayName("kitchen-antigravity"), "Antigravity");
+  assert.equal(providerDisplayName("kitchen-claude"), "Claude");
+  assert.equal(providerDisplayName("kitchen-codex"), "Codex");
+  assert.equal(providerDisplayName("kitchen-openrouter"), "OpenRouter");
+  assert.equal(providerDisplayName("kitchen-gemini"), "Gemini");
 });
 
 test("isGeminiProvider and providerFamilyLabel surface Google Gemini clearly", () => {
-  assert.equal(isGeminiProvider("factory-antigravity", "antigravity", "google", ["gemini-4-neon"]), true);
-  assert.equal(isGeminiProvider("factory-gemini", "gemini", "google", ["gemini-2.5-pro"]), true);
-  assert.equal(isGeminiProvider("factory-claude", "claude", "anthropic", ["claude-opus-5"]), false);
+  assert.equal(isGeminiProvider("kitchen-antigravity", "antigravity", "google", ["gemini-4-neon"]), true);
+  assert.equal(isGeminiProvider("kitchen-gemini", "gemini", "google", ["gemini-2.5-pro"]), true);
+  assert.equal(isGeminiProvider("kitchen-claude", "claude", "anthropic", ["claude-opus-5"]), false);
 
   assert.equal(providerFamilyLabel("google", "antigravity", ["gemini-4-neon"]), "Google · Gemini");
   assert.equal(providerFamilyLabel("google", "gemini", ["gemini-2.5-pro"]), "Google · Gemini");
@@ -41,10 +41,10 @@ test("isGeminiProvider and providerFamilyLabel surface Google Gemini clearly", (
 
 test("formatProviderModel preserves both provider and model without redundancy", () => {
   assert.equal(formatProviderModel("antigravity", "gemini-4-neon"), "Antigravity · gemini-4-neon");
-  assert.equal(formatProviderModel("factory-antigravity", "claude-opus-5-5"), "Antigravity · claude-opus-5-5");
-  assert.equal(formatProviderModel("factory-claude", "claude-opus-5"), "Claude · claude-opus-5");
+  assert.equal(formatProviderModel("kitchen-antigravity", "claude-opus-5-5"), "Antigravity · claude-opus-5-5");
+  assert.equal(formatProviderModel("kitchen-claude", "claude-opus-5"), "Claude · claude-opus-5");
   assert.equal(
-    formatProviderModel("factory-openrouter", "openrouter/kimi-k3-fireworks-us"),
+    formatProviderModel("kitchen-openrouter", "openrouter/kimi-k3-fireworks-us"),
     "OpenRouter · kimi-k3-fireworks-us",
   );
   assert.equal(formatProviderModel("gemini", "gemini"), "Gemini");
@@ -76,13 +76,13 @@ test("providerLiveStatusSpec and independenceLabel classify live builder states"
 });
 
 test("normalizedProviderDisplayName, providerHeaderFamilyLabel, and cleanActiveSessionTitle fix mixed branding and multi-vendor badges", () => {
-  assert.equal(normalizedProviderDisplayName("factory-claude", "Factory Claude"), "Claude");
-  assert.equal(normalizedProviderDisplayName("factory-openrouter", "order up OpenRouter"), "OpenRouter");
+  assert.equal(normalizedProviderDisplayName("kitchen-claude", "Kitchen Claude"), "Claude");
+  assert.equal(normalizedProviderDisplayName("kitchen-openrouter", "order up OpenRouter"), "OpenRouter");
   assert.equal(normalizedProviderDisplayName("muse", "Muse Code"), "Muse Code");
 
   assert.equal(
     providerHeaderFamilyLabel({
-      provider: "factory-openrouter",
+      provider: "kitchen-openrouter",
       family: "moonshotai",
       adapter: "opencode",
       models: ["openrouter/moonshotai/kimi-k2.5", "openrouter/deepseek/deepseek-r1"],
@@ -92,7 +92,7 @@ test("normalizedProviderDisplayName, providerHeaderFamilyLabel, and cleanActiveS
   );
   assert.equal(
     providerHeaderFamilyLabel({
-      provider: "factory-claude",
+      provider: "kitchen-claude",
       family: "anthropic",
       adapter: "claude",
       models: ["claude-sonnet-4-6"],

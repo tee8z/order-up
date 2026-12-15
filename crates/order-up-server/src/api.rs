@@ -823,7 +823,7 @@ pub async fn backfill_runs(
     }
 }
 
-/// `POST /api/v1/rpc` — loopback RPC dispatcher replacing `python3 factory.py rpc`.
+/// `POST /api/v1/rpc` — loopback RPC dispatcher.
 pub async fn controller_rpc(
     _actor: Actor,
     State(state): State<AppState>,
@@ -1157,7 +1157,7 @@ fn desk_error_to_answer(state: &AppState, err: order_up_db::OrderWriteError) -> 
     desk_refused(err.to_string(), moved)
 }
 
-/// `POST /api/v1/desk` — loopback order-desk dispatcher matching `factory/order_desk.py`
+/// `POST /api/v1/desk` — loopback order-desk dispatcher for
 /// (`detail`, `record`, `amend`, `retry_split`) returning `{detail}`, `{done}`, or `{refused}`.
 pub async fn order_desk(
     actor: Actor,
@@ -1962,14 +1962,14 @@ pub(crate) async fn compute_model_performance_report(
             .unwrap_or("unknown");
 
         // Prefer exact (provider, model) match; otherwise link bare provider (`claude`)
-        // to its isolated factory counterpart (`factory-claude`) when uniquely present.
+        // to its isolated kitchen counterpart (`kitchen-claude`) when uniquely present.
         let target_key = if perf
             .models
             .contains_key(&(provider_raw.to_owned(), model_name.clone()))
         {
             (provider_raw.to_owned(), model_name.clone())
         } else {
-            let isolated = format!("factory-{provider_raw}");
+            let isolated = format!("kitchen-{provider_raw}");
             if perf
                 .models
                 .contains_key(&(isolated.clone(), model_name.clone()))

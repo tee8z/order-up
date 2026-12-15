@@ -1,13 +1,13 @@
-{ pkgs, factoryModule }:
+{ pkgs, kitchenModule }:
 # Proves the NixOS module for order up's builder board (nix/order-up-board.nix):
 # runs as a user service for services.order-up.user outside paseo.service,
 # enforces its MemoryMax, binds loopback only, queries live systemd user units
 # and cgroup memory, enforces --allow-host against DNS rebinding, and stays
 # read-only.
 pkgs.testers.runNixOSTest {
-  name = "factory-board";
+  name = "kitchen-board";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = {
       enable = true;
       user = "operator";

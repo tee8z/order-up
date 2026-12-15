@@ -33,7 +33,7 @@ pub const PHASE_TELEMETRY_RETENTION_DAYS: i64 = 30;
 /// Maximum retained rows in `verification_phase_telemetry` so metrics and summaries stay bounded.
 pub const MAX_PHASE_TELEMETRY_ROWS: i64 = 50_000;
 
-/// Active (non-terminal) run stages matching `factory.py::ACTIVE`.
+/// Active (non-terminal) run stages.
 pub const ACTIVE_STAGES: &[&str] = &[
     "claiming",
     "queued",
@@ -52,7 +52,7 @@ pub const ACTIVE_STAGES: &[&str] = &[
     "pr_open",
 ];
 
-/// Terminal run stages matching `factory.py::TERMINAL`.
+/// Terminal run stages.
 pub const TERMINAL_STAGES: &[&str] = &[
     "done",
     "merged",
@@ -935,7 +935,7 @@ impl ControllerStore {
         }
 
         if req.issue_id > 0 && !req.initial_summary.is_empty() {
-            let marker = format!("factory:{run_id}:1:{}", req.initial_stage);
+            let marker = format!("kitchen:{run_id}:1:{}", req.initial_stage);
             let label = req.initial_stage.replace('_', " ");
             let content = format!(
                 "**order up · {label}**\n\n{}\n\n<!-- {marker} -->",
@@ -993,7 +993,7 @@ impl ControllerStore {
 
         if req.emit_outbox && run.issue_id > 0 {
             let notice = req.notice.as_deref().unwrap_or(&req.stage);
-            let marker = format!("factory:{}:{}:{notice}", req.run_id, run.attempt);
+            let marker = format!("kitchen:{}:{}:{notice}", req.run_id, run.attempt);
             let label = req.stage.replace('_', " ");
             let text = format!(
                 "**order up · {label}**\n\n{}\n\n<!-- {marker} -->",
@@ -1234,7 +1234,7 @@ impl ControllerStore {
             return Ok(true);
         }
         let marker = format!(
-            "factory:{}:{}:review_revision",
+            "kitchen:{}:{}:review_revision",
             req.run_id, req.from_attempt
         );
         let text = format!(
@@ -1305,7 +1305,7 @@ impl ControllerStore {
         Ok("Draft pull request queued for the tested commit.".to_owned())
     }
 
-    /// Reconcile interrupted executing runs at controller startup (`factory.py::recover`).
+    /// Reconcile interrupted executing runs at controller startup.
     pub async fn recover_interrupted_runs(
         &self,
         conn: &mut SqliteConnection,
@@ -1355,7 +1355,7 @@ impl ControllerStore {
                     if digest == &run.profile_hash {
                         let pub_branch = run.published_branch.clone().unwrap_or_else(|| {
                             format!(
-                                "factory/{}-{}",
+                                "kitchen/{}-{}",
                                 run.identifier.to_ascii_lowercase(),
                                 &run.id[..run.id.len().min(8)]
                             )
@@ -1999,7 +1999,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         let content = format!(
-            "A previously abandoned draft appeared on GitHub ({state_lower}): {url}\n\n<!-- factory:{}:{}:late-publication -->",
+            "A previously abandoned draft appeared on GitHub ({state_lower}): {url}\n\n<!-- kitchen:{}:{}:late-publication -->",
             run.id, run.attempt
         );
         sqlx::query("INSERT INTO outbox (issue_id, content) VALUES (?, ?)")
@@ -5171,7 +5171,7 @@ pub(crate) fn land_queue_from_row(
     }
 }
 
-/// Canonical verifier identity matching `factory.py::Store.verifier_identity`.
+/// Canonical verifier identity.
 pub fn verifier_identity(run: &RunRow) -> String {
     let mut map = serde_json::Map::new();
     map.insert("base".into(), json!(run.base));
