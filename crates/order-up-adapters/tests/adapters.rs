@@ -2132,3 +2132,44 @@ async fn review_pairing_reads_standard_revert_and_squash_subject() {
     assert_eq!(history[1].sha, sha);
     assert!(history[1].matches_pr(8));
 }
+
+#[tokio::test]
+async fn paseo_host_replaces_the_home_selector() {
+    let req = LaunchWatcherRequest {
+        run_id: Uuid::new_v4(),
+        provider: "codex".into(),
+        model: "test".into(),
+        mode: "read-only".into(),
+        cwd: "/tmp/state".into(),
+        prompt: "Check the builder".into(),
+        title: "Builder watcher".into(),
+        schema_path: "/tmp/schema.json".into(),
+        wait_timeout: "5m".into(),
+        extra_labels: vec![],
+    };
+    for (config, selector) in [
+        (
+            PaseoConfig::new("/tmp/home").with_host("127.0.0.1:6767"),
+            ["--host", "127.0.0.1:6767"],
+        ),
+        (PaseoConfig::new("/tmp/home"), ["--home", "/tmp/home"]),
+    ] {
+        let runner =
+            MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(b"not json".to_vec())]);
+        let client = PaseoCliClient::new(runner.clone(), config);
+        assert!(client.launch_builder_watcher(&req).await.is_err());
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        let args = &calls[0].args;
+        assert_eq!(
+            &args[args.len() - 3..],
+            ["--json", selector[0], selector[1]]
+        );
+        let other = if selector[0] == "--host" {
+            "--home"
+        } else {
+            "--host"
+        };
+        assert!(!args.iter().any(|arg| arg == other));
+    }
+}

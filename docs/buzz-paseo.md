@@ -122,7 +122,11 @@ Save the following as `/data/order-up/config.json`. Replace the owner and adjust
 }
 ```
 
-Mount the same `PASEO_HOME` in both containers. From the controller container, run `paseo provider ls --json`.
+Choose one daemon selector. The controller refuses to start if both `PASEO_HOME` and `PASEO_HOST` are nonempty.
+
+- For a shared home, mount the same `PASEO_HOME` in both containers. Run `paseo provider ls --json` from the controller.
+- For separate homes, clear `PASEO_HOME` on the controller. Set `PASEO_HOST=127.0.0.1:6767` and supply the daemon's `PASEO_PASSWORD`. Run `paseo provider ls --json --host "$PASEO_HOST"` from the controller.
+
 Confirm that the list includes providers from two model families for independent review.
 Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz).
 
