@@ -4,7 +4,7 @@
 //! transport/protocol errors, bounded timeouts, bounded output collection, and
 //! deterministic testability:
 //!
-//! - [`tracker`]: Lific HTTP tracker client (`Tracker` / `LificClient`).
+//! - [`tracker`]: Lific and Linear issue trackers (`Tracker`).
 //! - [`notify`]: Push notification channels (`NotifyChannel` / `NtfyClient`).
 //! - [`github`]: GitHub PR, CI rollup, owner review, and flake adapters (`GitHub` / `GhCliClient`).
 //! - [`paseo`]: Paseo agent daemon adapter and failure classifier (`Paseo` / `PaseoCliClient`).

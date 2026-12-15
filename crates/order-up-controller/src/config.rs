@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,11 @@ use order_up_adapters::buzz::{BuzzAgentConfig, BuzzConfig, DEFAULT_BUZZ_CLI};
 use order_up_adapters::cluster::{
     KubernetesClusterConfig, DEFAULT_K8S_CA_PATH, DEFAULT_K8S_TOKEN_PATH, DEFAULT_WORKER_POOL,
 };
+use order_up_adapters::command::CommandRunner;
 use order_up_adapters::notify::NtfyConfig;
+use order_up_adapters::tracker::{
+    LificClient, LificConfig, LinearBackend, LinearTracker, NoopTracker, Tracker,
+};
 use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode};
 
 /// Runtime configuration loaded from `config.json` (`~/.config/paseo-lific-kitchen/config.json`).
@@ -24,7 +29,7 @@ pub struct ControllerConfig {
     pub runtime: RuntimeMode,
     /// Optional Linear backend. Mutually exclusive with Lific credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linear: Option<order_up_adapters::linear::LinearConfig>,
+    pub linear: Option<LinearBackend>,
     /// Optional Lific tracker base URL. When omitted (alongside `key_file`), the controller
     /// uses `NoopTracker` so Land Queue, Test Health, and remote agent flows run without Lific.
     #[serde(default)]
@@ -581,11 +586,41 @@ fn default_nightly_interval_secs() -> u64 {
 }
 
 impl ControllerConfig {
+    pub(crate) fn production_tracker(
+        &self,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Result<Arc<dyn Tracker>> {
+        match (
+            &self.linear,
+            self.lific_url.as_deref(),
+            self.key_file.as_deref(),
+        ) {
+            (Some(LinearBackend::Command(config)), None, None) => Ok(Arc::new(
+                LinearTracker::from_command(config.clone(), runner)?,
+            )),
+            (Some(LinearBackend::Http(config)), None, None) => {
+                Ok(Arc::new(LinearTracker::new(config.clone())?))
+            }
+            (Some(_), _, _) => bail!("Choose either Linear or Lific credentials"),
+            (None, Some(url), Some(key))
+                if !url.trim().is_empty() && !key.as_os_str().is_empty() =>
+            {
+                Ok(Arc::new(LificClient::new(LificConfig::new(
+                    url.trim(),
+                    key,
+                ))?))
+            }
+            // Queue-only and hosted installations can intentionally omit intake.
+            (None, None, None) if self.default_task_project.is_none() => Ok(Arc::new(NoopTracker)),
+            _ => bail!("Configure exactly one tracker with linear or both lific_url and key_file"),
+        }
+    }
+
     pub fn from_json_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
         cfg.state = expand_tilde(&cfg.state);
-        if let Some(linear) = &mut cfg.linear {
+        if let Some(LinearBackend::Http(linear)) = &mut cfg.linear {
             linear.key_file = expand_tilde(&linear.key_file);
         }
         if let Some(ref p) = cfg.key_file {
@@ -1730,6 +1765,32 @@ impl AgentPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_tracker_selection_is_exclusive_for_task_projects() {
+        let runner = Arc::new(order_up_adapters::command::TokioCommandRunner::new());
+        let mut config: ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state":"state", "owner":"example", "default_task_project":"DEV",
+        }))
+        .unwrap();
+        assert!(config.production_tracker(runner.clone()).is_err());
+        config.lific_url = Some("http://127.0.0.1:1234".into());
+        assert!(config.production_tracker(runner.clone()).is_err());
+        config.key_file = Some("key".into());
+        assert!(config.production_tracker(runner.clone()).is_ok());
+        config.linear = Some(serde_json::from_value(serde_json::json!({"teams":["DEV"]})).unwrap());
+        assert!(config.production_tracker(runner.clone()).is_err());
+        config.key_file = None;
+        config.lific_url = None;
+        assert!(config.production_tracker(runner.clone()).is_ok());
+        config.linear = Some(
+            serde_json::from_value(serde_json::json!({
+                "teams":{"12340000-0000-4000-8000-000000000000":1}, "key_file":"key"
+            }))
+            .unwrap(),
+        );
+        assert!(config.production_tracker(runner).is_ok());
+    }
 
     #[test]
     fn select_reviewer_prefers_configured_review_model_unless_overridden() {

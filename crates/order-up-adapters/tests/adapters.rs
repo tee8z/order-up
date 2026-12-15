@@ -94,6 +94,277 @@ impl CommandRunner for MockCommandRunner {
     }
 }
 
+mod linear {
+    use super::*;
+    use order_up_adapters::tracker::{LinearSettings, LinearTracker};
+
+    const ID: i64 = (1 << 32) | 42;
+    const SEQ: i64 = 1_767_225_600_123;
+
+    fn fixture(data: Vec<Value>) -> (LinearTracker, Arc<MockCommandRunner>) {
+        let runner = MockCommandRunner::new(
+            data.into_iter()
+                .map(|d| MockCommandRunner::ok_stdout(json!({"data":d}).to_string()))
+                .collect(),
+        );
+        let client = LinearTracker::from_command(
+            LinearSettings {
+                teams: vec!["OPS".into(), "DEV".into()],
+                program: Some("linear-test".into()),
+            },
+            runner.clone(),
+        )
+        .unwrap();
+        (client, runner)
+    }
+
+    fn request(runner: &MockCommandRunner, i: usize) -> Value {
+        let spec = &runner.calls()[i];
+        assert_eq!(spec.program, "linear-test");
+        assert!(spec.args.is_empty());
+        assert!(spec.env.is_empty());
+        serde_json::from_slice(spec.stdin.as_deref().unwrap()).unwrap()
+    }
+
+    fn page(nodes: Value) -> Value {
+        json!({"nodes":nodes,"pageInfo":{"hasNextPage":false}})
+    }
+
+    fn row(number: u32, status: &str, description: &str) -> Value {
+        json!({"id":format!("uuid-{number}"), "number":number, "identifier":format!("DEV-{number}"),
+               "title":"Example","description":description,"team":{"key":"DEV","id":"dev-team"},
+               "state":{"type":status},"updatedAt":"2026-01-01T00:00:00.123456Z","labels":page(json!([]))})
+    }
+
+    fn details() -> Value {
+        let states = page(json!([
+            {"id":"backlog","type":"backlog","name":"Backlog","position":0},
+            {"id":"selected","type":"unstarted","name":"Selected","position":2},
+            {"id":"ready","type":"unstarted","name":"Ready","position":1}
+        ]));
+        json!({"teams":page(json!([{"key":"DEV","id":"dev-team","states":states}]))})
+    }
+
+    #[tokio::test]
+    async fn team_key_order_packs_id_and_filters_reads() {
+        let (tracker, runner) = fixture(vec![
+            json!({"teams":page(json!([{"key":"DEV","id":"dev-team","name":"Developer"}]))}),
+            json!({"issues":page(json!([row(42,"started","")]))}),
+        ]);
+        let projects = tracker.projects().await.unwrap();
+        assert_eq!(projects[0].id, 1);
+        assert_eq!(projects[0].identifier, "DEV");
+        let issue = tracker.issue(ID, Some(&projects)).await.unwrap();
+        assert_eq!(
+            (issue.id, issue.status.as_str(), issue.seq),
+            (ID, "active", Some(SEQ))
+        );
+        assert_eq!(
+            request(&runner, 1)["variables"]["filter"],
+            json!({"team":{"key":{"eq":"DEV"}},"number":{"eq":42}})
+        );
+        assert!(tracker.issue(ID, Some(&[])).await.unwrap_err().is_refused());
+        assert!(tracker.issue(2 << 32, None).await.unwrap_err().is_refused());
+    }
+
+    #[tokio::test]
+    async fn stale_revisions_block_status_and_description_writes() {
+        let issue = json!({"issues":page(json!([row(42,"started","")]))});
+        let (tracker, runner) = fixture(vec![details(), issue.clone(), issue]);
+        assert!(tracker
+            .update_status(ID, SEQ - 1, "todo")
+            .await
+            .unwrap_err()
+            .is_conflict());
+        assert!(tracker
+            .edit_issue(ID, SEQ - 1, "new", "body")
+            .await
+            .unwrap_err()
+            .is_conflict());
+        assert_eq!(runner.calls().len(), 3);
+        for i in 0..3 {
+            assert!(request(&runner, i)["query"]
+                .as_str()
+                .unwrap()
+                .starts_with("query"));
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_or_exact_workflow_state() {
+        for (name, wanted) in [("todo", "ready"), ("Selected", "selected")] {
+            let (tracker, runner) = fixture(vec![
+                details(),
+                json!({"issues":page(json!([row(42,"started","")]))}),
+                json!({"result":{"success":true}}),
+                json!({"issues":page(json!([row(42,"unstarted","")]))}),
+            ]);
+            let issue = tracker.update_status(ID, SEQ, name).await.unwrap();
+            assert_eq!(issue.status, "todo");
+            assert_eq!(
+                request(&runner, 2)["variables"],
+                json!({"id":"uuid-42","input":{"stateId":wanted}})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_and_edit_keep_the_source_footer() {
+        let text = "body\n\nOrder Up source: order-up:split:abc";
+        let issue = row(42, "backlog", text);
+        let (tracker, runner) = fixture(vec![
+            details(),
+            json!({"team":{"labels":page(json!([{"name":"incident","id":"incident-id"}]))}}),
+            json!({"result":{"success":true,"issue":issue}}),
+            json!({"issues":page(json!([issue]))}),
+            json!({"result":{"success":true}}),
+            json!({"issues":page(json!([row(42,"backlog","changed\n\nOrder Up source: order-up:split:abc")]))}),
+        ]);
+        let req = CreateIssueRequest {
+            project_id: 1,
+            title: "Example".into(),
+            description: "body".into(),
+            source: "order-up:split:abc".into(),
+            labels: vec!["incident".into()],
+        };
+        let made = tracker.create_issue(&req).await.unwrap();
+        assert_eq!(made.source.as_deref(), Some(req.source.as_str()));
+        assert_eq!(made.description.as_deref(), Some("body"));
+        assert_eq!(
+            request(&runner, 2)["variables"]["input"],
+            json!({
+                "title":"Example","teamId":"dev-team","stateId":"backlog","description":text,"labelIds":["incident-id"]
+            })
+        );
+        let changed = tracker
+            .edit_issue(made.id, SEQ, "Example", "changed")
+            .await
+            .unwrap();
+        assert_eq!(
+            request(&runner, 4)["variables"]["input"]["description"],
+            "changed\n\nOrder Up source: order-up:split:abc"
+        );
+        assert_eq!(changed.source, made.source);
+    }
+
+    #[tokio::test]
+    async fn created_with_requires_source_and_title_or_marker_across_pages() {
+        let mut renamed = row(43, "completed", "marker\n\nOrder Up source: auto");
+        renamed["title"] = json!("Renamed");
+        let mut different = renamed.clone();
+        different["description"] = json!("unrelated\n\nOrder Up source: auto");
+        let (tracker, runner) = fixture(vec![
+            json!({"issues":{"nodes":[row(41,"started","marker\n\nOrder Up source: other"),row(42,"backlog","body\n\nOrder Up source: auto")],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}),
+            json!({"issues":page(json!([renamed,different]))}),
+        ]);
+        let matches = tracker
+            .created_with(1, "auto", "Example", "marker")
+            .await
+            .unwrap();
+        assert_eq!(
+            matches.iter().map(|i| i.id).collect::<Vec<_>>(),
+            [ID, ID + 1]
+        );
+        assert_eq!(matches[1].status, "done");
+        assert_eq!(request(&runner, 1)["variables"]["after"], "next");
+        assert!(request(&runner, 0)["variables"]["filter"]
+            .get("state")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn link_checks_both_teams_and_uses_related_uuids() {
+        let from = json!({"issue":row(42,"started","")});
+        let to = json!({"issue":row(43,"started","")});
+        let mut outside = to.clone();
+        outside["issue"]["team"]["key"] = json!("OTHER");
+        let (tracker, runner) = fixture(vec![
+            from.clone(),
+            from.clone(),
+            to,
+            json!({"result":{"success":true}}),
+            from,
+            outside,
+        ]);
+        assert_eq!(tracker.resolve("DEV-42").await.unwrap()["id"], ID);
+        tracker.link("DEV-42", "DEV-43").await.unwrap();
+        assert_eq!(
+            request(&runner, 3)["variables"]["input"],
+            json!({
+                "issueId":"uuid-42","relatedIssueId":"uuid-43","type":"related"
+            })
+        );
+        assert!(tracker
+            .link("DEV-42", "DEV-43")
+            .await
+            .unwrap_err()
+            .is_refused());
+    }
+
+    #[tokio::test]
+    async fn command_preserves_transient_and_stale_graphql_errors() {
+        for code in [
+            "RATELIMITED",
+            "INTERNAL_SERVER_ERROR",
+            "SERVICE_UNAVAILABLE",
+            "CONFLICT",
+            "STALE",
+        ] {
+            let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+                json!({"errors":[{"extensions":{"code":code}}],"data":{"teams":page(json!([]))}})
+                    .to_string(),
+            )]);
+            let tracker = LinearTracker::from_command(
+                LinearSettings {
+                    teams: vec!["DEV".into()],
+                    program: None,
+                },
+                runner,
+            )
+            .unwrap();
+            let err = tracker.projects().await.unwrap_err();
+            if matches!(code, "CONFLICT" | "STALE") {
+                assert!(err.is_conflict(), "{code}");
+            } else {
+                assert!(err.is_retryable(), "{code}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_errors_refuse_partial_data_without_echoing_provider_text() {
+        let runner = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(
+                json!({"errors":[{"message":"private"}],"data":{"teams":page(json!([]))}})
+                    .to_string(),
+            ),
+            Ok(CommandOutput {
+                status_code: Some(1),
+                stdout: vec![],
+                stderr: b"private".to_vec(),
+            }),
+        ]);
+        let tracker = LinearTracker::from_command(
+            LinearSettings {
+                teams: vec!["DEV".into()],
+                program: None,
+            },
+            runner.clone(),
+        )
+        .unwrap();
+        let err = tracker.projects().await.unwrap_err();
+        assert!(err.is_refused());
+        assert!(!err.to_string().contains("private"));
+        assert!(!tracker
+            .projects()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("private"));
+        assert_eq!(runner.calls()[0].program, "order-up-linear");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Lific Tracker tests (mock HTTP server on 127.0.0.1:0)
 // ---------------------------------------------------------------------------

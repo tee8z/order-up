@@ -31,7 +31,7 @@ use order_up_adapters::paseo::{
     FindSessionQuery, LaunchWatcherRequest, ObservedSession, Paseo, PaseoCliClient, PaseoConfig,
     ProviderInfo, ProviderModel,
 };
-use order_up_adapters::tracker::{CreateIssueRequest, Issue, LificClient, LificConfig, Tracker};
+use order_up_adapters::tracker::{CreateIssueRequest, Issue, Tracker};
 use order_up_adapters::verifier::{KitchenCheckRunner, Verifier};
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
@@ -110,28 +110,7 @@ impl ControllerDeps {
     /// Construct production controller dependencies from `config.json`.
     pub fn production(config: ControllerConfig, db: Arc<OrderUpWriteDb>) -> Result<Self> {
         let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
-        let tracker: Arc<dyn Tracker> = if let Some(linear) = &config.linear {
-            if config.lific_url.is_some() || config.key_file.is_some() {
-                bail!("Choose either Linear or Lific credentials");
-            }
-            Arc::new(order_up_adapters::linear::LinearClient::new(
-                linear.clone(),
-            )?)
-        } else {
-            match (
-                config
-                    .lific_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                config.key_file.as_deref(),
-            ) {
-                (Some(url), Some(key_file)) => {
-                    Arc::new(LificClient::new(LificConfig::new(url, key_file))?)
-                }
-                _ => Arc::new(order_up_adapters::tracker::NoopTracker),
-            }
-        };
+        let tracker = config.production_tracker(runner.clone())?;
         let is_local = config.runtime == order_up_core::config::RuntimeMode::Local;
         let github: Arc<dyn GitHub> = if is_local {
             Arc::new(GhCliClient::new(runner.clone()))
@@ -1559,12 +1538,13 @@ impl Controller {
         // 10d. Periodic Paseo SDK release watch (every 6h with persisted backoff;
         // single-flight background task; skipped in inline tests and trackerless setups).
         if !inline_steps
-            && self
-                .deps
-                .config
-                .lific_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty())
+            && (self.deps.config.linear.is_some()
+                || self
+                    .deps
+                    .config
+                    .lific_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty()))
         {
             let now_secs = now.unix_timestamp();
             let maybe_due = {
@@ -4729,7 +4709,10 @@ impl Controller {
             .and_then(Value::as_i64)
             .ok_or_else(|| anyhow!("Missing seq"))?;
         let status = req_str(request, "status")?;
-        if !matches!(status, "backlog" | "todo" | "done" | "cancelled") {
+        if status.trim().is_empty()
+            || (self.deps.config.linear.is_none()
+                && !matches!(status, "backlog" | "todo" | "done" | "cancelled"))
+        {
             bail!("Invalid task status");
         }
         let issue = self.deps.tracker.issue(issue_id, None).await?;

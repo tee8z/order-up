@@ -1,5 +1,6 @@
 //! Opt-in Linear tracker. Each team has a permanent local numeric slot.
 use crate::{
+    command::{CommandRunner, CommandSpec},
     tracker::{CreateIssueRequest, Issue, Project, Tracker, WaitRecord},
     AdapterError as Error, AdapterResult as Result,
 };
@@ -9,6 +10,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -23,20 +25,82 @@ pub struct LinearConfig {
     pub question_label: Option<String>,
 }
 
-pub struct LinearClient {
-    client: reqwest::Client,
-    config: LinearConfig,
-    endpoint: String,
+/// Command-based installations assign slots by position. Append only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinearSettings {
+    pub teams: Vec<String>,
+    #[serde(default)]
+    pub program: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LinearBackend {
+    Command(LinearSettings),
+    Http(LinearConfig),
+}
+
+enum Transport {
+    Http {
+        client: reqwest::Client,
+        key_file: PathBuf,
+        endpoint: String,
+        question_label: String,
+    },
+    Command {
+        runner: Arc<dyn CommandRunner>,
+        program: String,
+    },
+}
+
+pub struct LinearClient {
+    teams: BTreeMap<String, u32>,
+    transport: Transport,
+}
+
+// Configured slots are bounded to 21 bits so packed IDs survive JS JSON round trips.
+fn packed_id(slot: u32, number: u32) -> i64 {
+    (i64::from(slot) << 32) | i64::from(number)
+}
+
+fn unpack_id(id: i64) -> (u32, u32) {
+    ((id >> 32) as u32, id as u32)
+}
+
+const SOURCE_PREFIX: &str = "Order Up source: ";
+
+fn with_source(description: &str, source: &str) -> Result<String> {
+    if source.is_empty() || source.contains(['\n', '\r']) {
+        return Err(Error::refused(None, "Invalid Linear issue source"));
+    }
+    Ok(format!("{description}\n\n{SOURCE_PREFIX}{source}"))
+}
+
+fn split_source(description: &str) -> (&str, Option<&str>) {
+    let description_end = description.trim_end_matches(['\r', '\n']);
+    // A provider can trim the leading blank lines of an empty description.
+    let (body, footer) = description_end
+        .rsplit_once("\n\n")
+        .unwrap_or(("", description_end));
+    if let Some(source) = footer
+        .strip_prefix(SOURCE_PREFIX)
+        .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+    {
+        return (body, Some(source));
+    }
+    (description, None)
+}
+
 const FIELDS: &str = "id number identifier title description updatedAt team { id key } state { type } assignee { displayName } labels(first:100) { nodes { name } pageInfo { hasNextPage } }";
 const COMMENTS: &str =
-    "query($id:String!,$n:Int!){issue(id:$id){team{id} comments(first:$n){nodes{id body createdAt user{displayName}}}}}";
+    "query($id:String!,$n:Int!){issue(id:$id){team{id key} comments(first:$n){nodes{id body createdAt user{displayName}}}}}";
 const ADD_COMMENT: &str =
     "mutation($input:CommentCreateInput!){result:commentCreate(input:$input){success}}";
 const TEAMS: &str =
-    "query($ids:[ID!]!){teams(first:100,filter:{id:{in:$ids}}){nodes{id key name} pageInfo{hasNextPage}}}";
+    "query($filter:TeamFilter!){teams(first:100,filter:$filter){nodes{id key name} pageInfo{hasNextPage}}}";
 const STATES_FOR_TEAM: &str =
-    "query($id:String!){team(id:$id){states(first:100){nodes{id type position} pageInfo{hasNextPage}}}}";
+    "query($id:String!){team(id:$id){states(first:100){nodes{id type position name} pageInfo{hasNextPage}}}}";
 const MOVE_ISSUE: &str =
     "mutation($id:String!,$input:IssueUpdateInput!){result:issueUpdate(id:$id,input:$input){success}}";
 const LABELS: &str =
@@ -45,6 +109,11 @@ const CREATE_LABEL: &str =
     "mutation($input:IssueLabelCreateInput!){result:issueLabelCreate(input:$input){success issueLabel{id}}}";
 const ADD_LABEL: &str =
     "mutation($id:String!,$label:String!){result:issueAddLabel(id:$id,labelId:$label){success}}";
+
+const TEAM_DETAILS: &str =
+    "query($filter:TeamFilter!){teams(first:1,filter:$filter){nodes{id key states(first:100){nodes{id type position name} pageInfo{hasNextPage}}} pageInfo{hasNextPage}}}";
+const LINK: &str =
+    "mutation($input:IssueRelationCreateInput!){result:issueRelationCreate(input:$input){success}}";
 
 const STATES: [(&str, &str); 6] = [
     ("triage", "backlog"),
@@ -141,30 +210,81 @@ impl LinearClient {
             .build()
             .map_err(|_| Error::unavailable("Cannot initialize Linear client"))?;
         Ok(Self {
-            client,
-            config,
-            endpoint: "https://api.linear.app/graphql".into(),
+            teams: config.teams,
+            transport: Transport::Http {
+                client,
+                key_file: config.key_file,
+                endpoint: "https://api.linear.app/graphql".into(),
+                question_label: config.question_label.unwrap_or_else(|| "needs-call".into()),
+            },
         })
     }
 
-    fn label(&self) -> &str {
-        self.config
-            .question_label
-            .as_deref()
-            .unwrap_or("needs-call")
+    pub fn from_command(config: LinearSettings, runner: Arc<dyn CommandRunner>) -> Result<Self> {
+        let program = config.program.unwrap_or_else(|| "order-up-linear".into());
+        let mut teams = BTreeMap::new();
+        if !(1..=100).contains(&config.teams.len()) || program.trim().is_empty() {
+            return Err(Error::refused(None, "Invalid Linear teams or program"));
+        }
+        for (index, key) in config.teams.into_iter().enumerate() {
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+                || teams.insert(key, index as u32).is_some()
+            {
+                return Err(Error::refused(None, "Invalid or duplicate Linear team key"));
+            }
+        }
+        Ok(Self {
+            teams,
+            transport: Transport::Command { runner, program },
+        })
+    }
+
+    fn team_field(&self) -> &'static str {
+        match self.transport {
+            Transport::Command { .. } => "key",
+            Transport::Http { .. } => "id",
+        }
     }
 
     async fn query(&self, query: &str, variables: Value) -> Result<Value> {
-        let key = tokio::fs::read_to_string(&self.config.key_file).await?;
+        let payload = json!({"query":query,"variables":variables});
+        let (client, endpoint, key_file) = match &self.transport {
+            Transport::Command { runner, program } => {
+                let spec = CommandSpec::new(program, vec![])
+                    .with_stdin(payload.to_string().into_bytes())
+                    .with_max_stdout(8 * 1024 * 1024)
+                    .with_timeout(Duration::from_secs(20));
+                let output = runner
+                    .run(spec)
+                    .await
+                    .map_err(|_| Error::unavailable("Linear command failed"))?;
+                if !output.success() {
+                    return Err(Error::unavailable("Linear command failed"));
+                }
+                let mut body: Value =
+                    serde_json::from_slice(&output.stdout).map_err(|_| invalid())?;
+                response(200, &body)?;
+                return Ok(body["data"].take());
+            }
+            Transport::Http {
+                client,
+                endpoint,
+                key_file,
+                ..
+            } => (client, endpoint, key_file),
+        };
+        let key = tokio::fs::read_to_string(key_file).await?;
         if key.trim().is_empty() {
             return Err(Error::refused(None, "Missing Linear key"));
         }
         let fail = || Error::unavailable("Linear transport failed");
-        let mut resp = self
-            .client
-            .post(&self.endpoint)
+        let mut resp = client
+            .post(endpoint.as_str())
             .header("Authorization", key.trim())
-            .json(&json!({"query":query,"variables":variables}))
+            .json(&payload)
             .send()
             .await
             .map_err(|_| fail())?;
@@ -182,19 +302,21 @@ impl LinearClient {
     }
 
     fn slot(&self, team: &Value) -> Result<i64> {
-        self.config
-            .teams
-            .get(field(team, "id")?)
+        self.teams
+            .get(field(team, self.team_field())?)
             .copied()
             .map(i64::from)
             .ok_or_else(outside)
     }
 
     fn team(&self, id: i64) -> Result<&str> {
-        self.config
-            .teams
+        self.team_by_slot(id >> 32)
+    }
+
+    fn team_by_slot(&self, project_id: i64) -> Result<&str> {
+        self.teams
             .iter()
-            .find(|(_, slot)| i64::from(**slot) == id >> 32)
+            .find(|(_, slot)| i64::from(**slot) == project_id)
             .map(|(key, _)| key.as_str())
             .ok_or_else(outside)
     }
@@ -206,9 +328,10 @@ impl LinearClient {
             .await?;
         Ok(data["issues"].take())
     }
-    // 21 slot bits plus 32 number bits round-trip exactly through JavaScript.
     async fn get(&self, id: i64) -> Result<Issue> {
-        let filter = json!({"team":{"id":{"eq":self.team(id)?}},"number":{"eq":id as u32}});
+        let (_, number) = unpack_id(id);
+        let filter =
+            json!({"team":{(self.team_field()):{"eq":self.team(id)?}},"number":{"eq":number}});
         let page = self.page(filter, None, 1).await?;
         let row = complete(&page)?
             .first()
@@ -226,20 +349,25 @@ impl LinearClient {
             .as_u64()
             .filter(|n| (1..=u32::MAX as u64).contains(n))
             .ok_or_else(invalid)?;
-        let id = (project_id << 32) | number as i64;
+        let id = packed_id(project_id as u32, number as u32);
         let uuid = field(row, "id")?;
         let updated = field(row, "updatedAt")?;
         let seq =
             time::OffsetDateTime::parse(updated, &time::format_description::well_known::Rfc3339)
                 .map_err(|_| invalid())?
                 .unix_timestamp_nanos()
-                / 1000;
+                / match self.transport {
+                    Transport::Command { .. } => 1_000_000,
+                    // Existing installations persist microsecond revisions.
+                    Transport::Http { .. } => 1_000,
+                };
         let labels = complete(&row["labels"])?
             .iter()
             .map(|l| field(l, "name").map(str::to_owned))
             .collect::<Result<Vec<_>>>()?;
         let mut waits = vec![];
-        if labels.iter().any(|l| l == self.label()) {
+        if matches!(&self.transport, Transport::Http { question_label, .. } if labels.contains(question_label))
+        {
             let comments = self.read_comments(uuid, 50).await?;
             let question = comments.iter().find_map(|c| {
                 let text = c["content"].as_str()?;
@@ -268,15 +396,22 @@ impl LinearClient {
             .map(|name| json!({"username":name}))
             .into_iter()
             .collect();
+        let (description, source) = match row["description"].as_str() {
+            Some(text) => {
+                let (body, source) = split_source(text);
+                (Some(body.to_owned()), source.map(str::to_owned))
+            }
+            None => (None, None),
+        };
         Ok(Issue {
             id,
             identifier: field(row, "identifier")?.into(),
             project_id,
             title: field(row, "title")?.into(),
-            description: row["description"].as_str().map(str::to_owned),
+            description,
             status: status.into(),
             seq: Some(seq.try_into().map_err(|_| invalid())?),
-            source: None,
+            source,
             labels,
             waits,
             extra: serde_json::Map::from_iter([
@@ -317,52 +452,7 @@ impl LinearClient {
         Ok(result.clone())
     }
 
-    async fn post(&self, uuid: &str, text: &str) -> Result<Value> {
-        let mut bytes = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            format!("order-up/comment/{uuid}/{text}").as_bytes(),
-        )
-        .into_bytes();
-        // Linear validates the UUID version on client-assigned comment IDs.
-        bytes[6] = (bytes[6] & 15) | 64;
-        let key = Uuid::from_bytes(bytes).to_string();
-        self.mutation(
-            ADD_COMMENT,
-            json!({"input":{"id":key,"issueId":uuid,"body":text}}),
-        )
-        .await?;
-        Ok(json!({"id":key,"content":text}))
-    }
-}
-fn uuid(issue: &Issue) -> Result<&str> {
-    issue
-        .extra
-        .get("linear_id")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)
-}
-
-#[async_trait]
-impl Tracker for LinearClient {
-    async fn projects(&self) -> Result<Vec<Project>> {
-        let keys: Vec<_> = self.config.teams.keys().collect();
-        let data = self.query(TEAMS, json!({"ids":keys})).await?;
-        complete(&data["teams"])?
-            .iter()
-            .map(|t| {
-                Ok(Project {
-                    id: self.slot(t)?,
-                    identifier: field(t, "key")?.into(),
-                    name: Some(field(t, "name")?.into()),
-                })
-            })
-            .collect()
-    }
-
-    async fn issues(&self) -> Result<Vec<Issue>> {
-        let keys: Vec<_> = self.config.teams.keys().collect();
-        let filter =
-            json!({"team":{"id":{"in":keys}},"state":{"type":{"nin":["completed","canceled"]}}});
+    async fn list(&self, filter: Value) -> Result<Vec<Issue>> {
         let mut cursor = None;
         let mut rows = vec![];
         for _ in 0..100 {
@@ -383,6 +473,106 @@ impl Tracker for LinearClient {
         Err(Error::refused(None, "Narrow the Linear team selection"))
     }
 
+    async fn lookup(&self, identifier: &str) -> Result<Issue> {
+        let query = format!("query($id:String!){{issue(id:$id){{{FIELDS}}}}}");
+        let data = self.query(&query, json!({"id":identifier})).await?;
+        let issue = self.record(&data["issue"]).await?;
+        if issue.identifier != identifier {
+            return Err(outside());
+        }
+        Ok(issue)
+    }
+
+    async fn details(&self, project: i64) -> Result<Value> {
+        let key = self.team_by_slot(project)?;
+        let filter = json!({(self.team_field()):{"eq":key}});
+        let data = self.query(TEAM_DETAILS, json!({"filter":filter})).await?;
+        let [team] = complete(&data["teams"])? else {
+            return Err(outside());
+        };
+        if self.slot(team)? != project {
+            return Err(outside());
+        }
+        Ok(team.clone())
+    }
+
+    async fn checked_issue(&self, id: i64, seq: i64) -> Result<Issue> {
+        let current = self.get(id).await?;
+        if current.seq != Some(seq) {
+            return Err(Error::conflict(Some(409), "Linear issue changed"));
+        }
+        Ok(current)
+    }
+
+    async fn post(&self, uuid: &str, text: &str) -> Result<Value> {
+        let mut bytes = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("order-up/comment/{uuid}/{text}").as_bytes(),
+        )
+        .into_bytes();
+        // Linear validates the UUID version on client-assigned comment IDs.
+        bytes[6] = (bytes[6] & 15) | 64;
+        let key = Uuid::from_bytes(bytes).to_string();
+        self.mutation(
+            ADD_COMMENT,
+            json!({"input":{"id":key,"issueId":uuid,"body":text}}),
+        )
+        .await?;
+        Ok(json!({"id":key,"content":text}))
+    }
+}
+fn state_id<'a>(team: &'a Value, status: &str) -> Result<&'a str> {
+    let states = complete(&team["states"])?;
+    let state = if let Some((wanted, _)) = STATES.iter().rev().find(|s| s.1 == status) {
+        states
+            .iter()
+            .filter(|s| s["type"] == *wanted)
+            .min_by(|a, b| {
+                a["position"]
+                    .as_f64()
+                    .unwrap_or_default()
+                    .total_cmp(&b["position"].as_f64().unwrap_or_default())
+            })
+    } else {
+        states.iter().find(|s| s["name"] == status)
+    }
+    .ok_or_else(unsupported)?;
+    field(state, "id")
+}
+
+fn uuid(issue: &Issue) -> Result<&str> {
+    issue
+        .extra
+        .get("linear_id")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)
+}
+
+#[async_trait]
+impl Tracker for LinearClient {
+    async fn projects(&self) -> Result<Vec<Project>> {
+        let keys: Vec<_> = self.teams.keys().collect();
+        let data = self
+            .query(TEAMS, json!({"filter":{(self.team_field()):{"in":keys}}}))
+            .await?;
+        complete(&data["teams"])?
+            .iter()
+            .map(|t| {
+                Ok(Project {
+                    id: self.slot(t)?,
+                    identifier: field(t, "key")?.into(),
+                    name: Some(field(t, "name")?.into()),
+                })
+            })
+            .collect()
+    }
+
+    async fn issues(&self) -> Result<Vec<Issue>> {
+        let keys: Vec<_> = self.teams.keys().collect();
+        let filter = json!({"team":{(self.team_field()):{"in":keys}},"state":{"type":{"nin":["completed","canceled"]}}});
+        self.list(filter).await
+    }
+
     async fn issue(&self, id: i64, projects: Option<&[Project]>) -> Result<Issue> {
         if projects.is_some_and(|ps| !ps.iter().any(|p| p.id == id >> 32)) {
             return Err(outside());
@@ -399,56 +589,60 @@ impl Tracker for LinearClient {
     }
 
     async fn update_status(&self, id: i64, seq: i64, status: &str) -> Result<Issue> {
-        let wanted = STATES
-            .iter()
-            .rev()
-            .find(|s| s.1 == status)
-            .ok_or_else(unsupported)?
-            .0;
-        let team = self.team(id)?;
-        let data = self.query(STATES_FOR_TEAM, json!({"id":team})).await?;
-        let state = complete(&data["team"]["states"])?
-            .iter()
-            .filter(|s| s["type"] == wanted)
-            .min_by(|a, b| {
-                a["position"]
-                    .as_f64()
-                    .unwrap_or_default()
-                    .total_cmp(&b["position"].as_f64().unwrap_or_default())
-            })
-            .ok_or_else(unsupported)?;
-        let current = self.get(id).await?;
-        if current.seq != Some(seq) {
-            return Err(Error::conflict(Some(409), "Linear issue changed"));
-        }
+        let team = match self.transport {
+            Transport::Command { .. } => self.details(id >> 32).await?,
+            Transport::Http { .. } => self
+                .query(STATES_FOR_TEAM, json!({"id":self.team(id)?}))
+                .await?["team"]
+                .take(),
+        };
+        let state = state_id(&team, status)?;
+        let current = self.checked_issue(id, seq).await?;
         self.mutation(
             MOVE_ISSUE,
-            json!({"id":uuid(&current)?,"input":{"stateId":field(state,"id")?}}),
+            json!({"id":uuid(&current)?,"input":{"stateId":state}}),
+        )
+        .await?;
+        self.get(id).await
+    }
+
+    async fn edit_issue(&self, id: i64, seq: i64, title: &str, description: &str) -> Result<Issue> {
+        let current = self.checked_issue(id, seq).await?;
+        let description = match current.source.as_deref() {
+            Some(source) => with_source(description, source)?,
+            None => description.to_owned(),
+        };
+        self.mutation(
+            MOVE_ISSUE,
+            json!({"id":uuid(&current)?, "input":{"title":title, "description":description}}),
         )
         .await?;
         self.get(id).await
     }
 
     async fn add_user_wait(&self, id: i64, user: &str, note: &str) -> Result<WaitRecord> {
+        let Transport::Http { question_label, .. } = &self.transport else {
+            return Err(unsupported());
+        };
         let user = user.trim().trim_start_matches('@');
         if user.is_empty() || user.contains(char::is_whitespace) || note.trim().is_empty() {
             return Err(Error::refused(None, "Missing Linear owner or question"));
         }
         let current = self.get(id).await?;
         let target = uuid(&current)?;
-        if !current.labels.iter().any(|l| l == self.label()) {
+        if !current.labels.contains(question_label) {
             let team = self.team(id)?;
             let labels = self.query(LABELS, json!({"id":team})).await?;
             let label = match complete(&labels["team"]["labels"])?
                 .iter()
-                .find(|l| l["name"] == self.label())
+                .find(|l| l["name"] == question_label.as_str())
             {
                 Some(l) => field(l, "id")?.to_owned(),
                 None => {
                     let made = self
                         .mutation(
                             CREATE_LABEL,
-                            json!({"input":{"name":self.label(),"teamId":team}}),
+                            json!({"input":{"name":question_label.as_str(),"teamId":team}}),
                         )
                         .await?;
                     field(&made["issueLabel"], "id")?.to_owned()
@@ -467,20 +661,79 @@ impl Tracker for LinearClient {
         })
     }
 
-    async fn create_issue(&self, _: &CreateIssueRequest) -> Result<Issue> {
-        Err(unsupported())
+    async fn create_issue(&self, req: &CreateIssueRequest) -> Result<Issue> {
+        let team = self.details(req.project_id).await?;
+        let team_id = field(&team, "id")?;
+        let mut input = json!({
+            "teamId":team_id,
+            "stateId":state_id(&team, "backlog")?,
+            "title":req.title,
+            "description":with_source(&req.description, &req.source)?,
+        });
+        if !req.labels.is_empty() {
+            let labels = self.query(LABELS, json!({"id":team_id})).await?;
+            let available = complete(&labels["team"]["labels"])?;
+            let ids = req
+                .labels
+                .iter()
+                .map(|label| {
+                    let item = available
+                        .iter()
+                        .find(|item| item["name"] == *label)
+                        .ok_or_else(|| Error::refused(None, "Linear team label missing"))?;
+                    field(item, "id")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            input["labelIds"] = json!(ids);
+        }
+        let query = format!("mutation($input:IssueCreateInput!){{result:issueCreate(input:$input){{success issue{{{FIELDS}}}}}}}");
+        let result = self.mutation(&query, json!({"input":input})).await?;
+        let issue = self.record(&result["issue"]).await?;
+        if issue.project_id != req.project_id {
+            return Err(outside());
+        }
+        Ok(issue)
     }
 
-    async fn resolve(&self, _: &str) -> Result<Value> {
-        Err(unsupported())
+    async fn resolve(&self, identifier: &str) -> Result<Value> {
+        Ok(json!(self.lookup(identifier).await?))
     }
 
-    async fn link(&self, _: &str, _: &str) -> Result<Value> {
-        Err(unsupported())
+    async fn link(&self, identifier: &str, other: &str) -> Result<Value> {
+        let from = self.lookup(identifier).await?;
+        let to = self.lookup(other).await?;
+        self.mutation(
+            LINK,
+            json!({"input":{
+                "issueId":uuid(&from)?,
+                "relatedIssueId":uuid(&to)?,
+                "type":"related"
+            }}),
+        )
+        .await
     }
 
-    async fn created_with(&self, _: i64, _: &str, _: &str, _: &str) -> Result<Vec<Issue>> {
-        Err(unsupported())
+    async fn created_with(
+        &self,
+        project_id: i64,
+        source: &str,
+        title: &str,
+        marker: &str,
+    ) -> Result<Vec<Issue>> {
+        let team = self.team_by_slot(project_id)?;
+        let filter = json!({"team":{(self.team_field()):{"eq":team}}, "description":{"contains":SOURCE_PREFIX}});
+        let mut issues = self.list(filter).await?;
+        issues.retain(|issue| {
+            issue.project_id == project_id
+                && issue.source.as_deref() == Some(source)
+                && (issue.title == title
+                    || (!marker.is_empty()
+                        && issue
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| d.contains(marker))))
+        });
+        Ok(issues)
     }
 }
 
@@ -490,6 +743,15 @@ mod tests {
     use axum::{http::HeaderMap, routing::post, Json, Router};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+    proptest::proptest! {
+        #[test]
+        fn packed_ids_round_trip(index in 0u32..(1 << 21), number in 1u32..=u32::MAX) {
+            let id = packed_id(index, number);
+            proptest::prop_assert_eq!(unpack_id(id), (index, number));
+            proptest::prop_assert_eq!(id as f64 as i64, id);
+        }
+    }
+
     const TEAM: &str = "12340000-0000-4000-8000-000000000000";
     const ID: i64 = (7 << 32) | 42;
     fn config() -> LinearConfig {
@@ -507,6 +769,13 @@ mod tests {
     fn row() -> Value {
         json!({"id":"issue-uuid","identifier":"DEV-42","team":{"id":TEAM,"key":"DEV"},"number":42,"title":"Example","updatedAt":"2026-01-01T00:00:00Z","state":{"type":"started"},"labels":page(json!([]))})
     }
+    #[test]
+    fn footer_survives_blank_description_and_ignores_body_text() {
+        assert_eq!(split_source("Order Up source: auto"), ("", Some("auto")));
+        let body = "An example\n\nOrder Up source: auto\nstill prose";
+        assert_eq!(split_source(body), (body, None));
+    }
+
     #[test]
     fn empty_or_ambiguous_team_mapping_fails_closed() {
         let mut cfg = config();
@@ -578,7 +847,10 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        client.endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let Transport::Http { endpoint, .. } = &mut client.transport else {
+            unreachable!()
+        };
+        *endpoint = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (client, dir, log)
     }

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::error::{AdapterError, AdapterResult};
+pub use crate::linear::{LinearBackend, LinearClient as LinearTracker, LinearSettings};
 
 const OPEN_STATUSES: [&str; 3] = ["backlog", "todo", "active"];
 const ISSUES_PAGE_LIMIT: usize = 200;

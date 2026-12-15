@@ -11,6 +11,9 @@
 
 The target key in `[targets.demo]` is the `target_id` for API requests. Keep credentials outside the registry.
 
+For [Linear intake](linear.md), set the registry project to the team key.
+Keep the team list in its original order so saved issue IDs continue to identify the same tasks.
+
 ## Accept signed Buzz requests
 
 Dispatch is off by default. Leave `ORDER_UP_DISPATCH_SCOPE` unset to keep it off.
