@@ -58,3 +58,16 @@ For example, a reviewer could compare the CSV export fix with the JSON exporter.
 This optional discovery pass proposes a repair in **Calls** and leaves the decision to the owner.
 
 Use [reviewer evaluations](review.md#compare-reviewers) to check whether a reviewer catches known faults while accepting correct changes.
+
+## Starter skills
+
+Order Up works with each repository's own `AGENTS.md` and `.agents/skills/` files. It does not require external skills.
+
+If a repository does not have skills yet, you can install optional reusable skills from [`tee8z/agent-skills`](https://github.com/tee8z/agent-skills). The pack covers Rust backend style, PR review, security audits, stacked PRs, CRAP scoring, and system docs.
+
+```sh
+npx skills add tee8z/agent-skills --list
+npx skills add tee8z/agent-skills --skill rust-backend-engineering --skill pr-review
+```
+
+Omit `--global` to install skills into the repository's `.agents/skills/` directory so your team can review and customize them. Add `--global` to install them once on a builder host.
