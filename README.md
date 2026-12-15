@@ -24,13 +24,18 @@ Check [readiness](http://127.0.0.1:8741/ready) for `"ready":true` and `"mode":"r
 
 ## How a ticket moves
 
-| Role | Responsibility |
-| --- | --- |
-| Head Chef | The controller assigns tickets and asks for decisions in **Calls**. |
-| Line Cook | An isolated coding agent prepares the change. |
-| Expeditor | The verifier runs checks against the candidate commit. |
-| Sous Chef | A different model family reviews the change. |
-| The Pass | The merge queue lands approved pull requests after required checks pass. |
+```mermaid
+flowchart TD
+    H["Head Chef assigns a ticket"] --> L["Line Cook prepares a patch"]
+    L --> E["Expeditor runs checks"]
+    E -->|Passed| S["Sous Chef reviews the change"]
+    E -->|Retry| L
+    S -->|Changes requested| L
+    S -->|Approved| P["Draft pull request"]
+    P -->|Ready and queued| Q["The Pass merges after required checks"]
+```
+
+The Sous Chef reviews independently using a different model family. If a decision needs you, the Head Chef flags it in **Calls**.
 
 **Kitchen Brigade** shows the worker pool. Open **Flow** to see where a ticket is waiting.
 Production releases require fresh human approval.

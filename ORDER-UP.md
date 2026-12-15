@@ -43,8 +43,32 @@ order-up-verifier plan --repo DIR --target ID
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
 
-A Line Cook prepares the patch. The Expeditor verifies it before the Sous Chef reviews it.
-Use separate model families for coding and review. Keep [provider policy](factory/agents.toml) and [review criteria](factory/review-schema.json) under review.
+## Local account boundaries
+
+On NixOS, the operator coordinates two isolated accounts. Only the operator needs permission to publish a pull request.
+
+```mermaid
+sequenceDiagram
+    participant Cook as order-up-cook
+    participant Chef as Operator
+    participant Expo as order-up-expo
+    participant GH as GitHub
+    Chef->>Cook: Start Line Cook session
+    Cook-->>Chef: Return the patch
+    Chef->>Chef: Sign and bundle candidate
+    Chef->>Expo: Verify signed bundle
+    Expo-->>Chef: Return check results
+    opt Checks pass
+        Chef->>Cook: Start Sous Chef session
+        Cook-->>Chef: Return verdict
+        opt Approved for publication
+            Chef->>GH: Open draft PR at verified commit
+        end
+    end
+```
+
+The coding account uses provider credentials for separate coding and review sessions. The verifier receives no provider or publishing credentials.
+See [provider policy](factory/agents.toml), [review criteria](factory/review-schema.json) and [hosted setup](docs/buzz-paseo.md) for remote workers.
 
 ## Merge through The Pass
 
