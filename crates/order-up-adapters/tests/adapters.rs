@@ -25,9 +25,9 @@ use order_up_adapters::notify::{
 use order_up_adapters::paseo::{
     carries_labels, classify_provider_failure, evaluate_verdict, evaluate_verdict_with_decisions,
     merge_dual_query_sessions, recover_verdict, session_label, verdict_schema,
-    verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, ObserveReviewQuery,
-    ObservedSession, Paseo, PaseoCliClient, PaseoConfig, ProviderFailure, SessionSummary,
-    LABEL_HEAD, LABEL_REVIEW, LABEL_ROLE, LABEL_RUN, LABEL_SESSION,
+    verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, LaunchWatcherRequest,
+    ObserveReviewQuery, ObservedSession, Paseo, PaseoCliClient, PaseoConfig, ProviderFailure,
+    SessionSummary, LABEL_HEAD, LABEL_REVIEW, LABEL_ROLE, LABEL_RUN, LABEL_SESSION,
 };
 use order_up_adapters::tracker::{
     validate_endpoint, CreateIssueRequest, Issue, LificClient, LificConfig, Project, Tracker,
@@ -1906,4 +1906,67 @@ async fn git_mirror_parity_checkout_fallback_and_atomic_bundle() {
     let mode = std::fs::metadata(&bundle).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
     run_plain(&checkout2, &["bundle", "verify", bundle.to_str().unwrap()]);
+}
+
+#[tokio::test]
+async fn watcher_reuses_only_its_background_workspace_across_runs() {
+    let req = LaunchWatcherRequest {
+        run_id: Uuid::new_v4(),
+        provider: "codex".into(),
+        model: "test".into(),
+        mode: "read-only".into(),
+        cwd: "/tmp/state".into(),
+        prompt: "Check the builder".into(),
+        title: "Builder watcher".into(),
+        schema_path: "/tmp/schema.json".into(),
+        wait_timeout: "5m".into(),
+        extra_labels: vec![],
+    };
+    let workspace = json!({
+        "workspaceId":"wks_watcher", "cwd":"/tmp/state",
+        "name":"Order Up builder watcher", "background":true
+    });
+    let others = json!([
+        {"workspaceId":"wks_user", "cwd":"/tmp/state", "name":"Order Up builder watcher", "background":false},
+        {"workspaceId":"wks_other", "cwd":"/tmp/other", "name":"Order Up builder watcher", "background":true},
+        {"workspaceId":"wks_worker", "cwd":"/tmp/state", "name":"worker", "background":true}
+    ]);
+    let response = |v: serde_json::Value| MockCommandRunner::ok_stdout(v.to_string());
+    let agent = json!({"agentId":Uuid::new_v4()});
+    let runner = MockCommandRunner::new(vec![
+        response(others.clone()),
+        response(workspace.clone()),
+        response(agent.clone()),
+        response(json!([workspace])),
+        response(agent),
+    ]);
+    // If a host ignores the background flag, never start a visible agent.
+    let rejected = MockCommandRunner::new(vec![response(json!([])), response(others[0].clone())]);
+    let client = PaseoCliClient::new(rejected.clone(), PaseoConfig::new("/tmp/home"));
+    assert!(client.launch_builder_watcher(&req).await.is_err());
+    assert_eq!(rejected.calls().len(), 2);
+
+    let client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+    client.launch_builder_watcher(&req).await.unwrap();
+    client
+        .launch_builder_watcher(&LaunchWatcherRequest {
+            run_id: Uuid::new_v4(),
+            ..req
+        })
+        .await
+        .unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 5);
+    for i in [0, 3] {
+        assert_eq!(&calls[i].args[..3], ["workspace", "ls", "--background"]);
+    }
+    assert_eq!(&calls[1].args[..2], ["workspace", "create"]);
+    assert!(calls[1].args.iter().any(|arg| arg == "--background"));
+    for i in [2, 4] {
+        assert!(calls[i]
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--workspace", "wks_watcher"]));
+        assert!(!calls[i].args.iter().any(|arg| arg == "--new-workspace"));
+    }
 }

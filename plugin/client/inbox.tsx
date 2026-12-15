@@ -3152,7 +3152,7 @@ function HostInbox({
                           const agentId = w.paseo_agent_id!;
                           if (navigation) navigation.openAgent({ agentId, serverId: host.id });
                           else void openPaseoAgent(host.id, agentId).catch(() =>
-                            setNotice(`Open Paseo and look for “${selectedIssue.identifier} · Needs your call”.`));
+                            setNotice("Could not open the chat. Reopen Order Up in Paseo and try again."));
                         }}
                       />
                     ) : (

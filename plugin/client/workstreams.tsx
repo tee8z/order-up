@@ -110,7 +110,7 @@ function Board({host,theme,layout,navigation,params}:PluginScreenProps) {
         try {
           await openPaseoAgent(host.id,thread.agentId);
         } catch {
-          throw new Error(`Open Paseo and look for “${node?.issueRef ?? key} · Needs your call”.`);
+          throw new Error("Could not open the chat. Reopen Order Up in Paseo and try again.");
         }
       }
       return thread;

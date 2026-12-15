@@ -1770,6 +1770,29 @@ pub struct PaseoCliClient {
     config: PaseoConfig,
 }
 
+const WATCHER_WORKSPACE: &str = "Order Up builder watcher";
+
+#[derive(Deserialize)]
+struct WorkspaceEntry {
+    #[serde(alias = "workspaceId", alias = "id")]
+    workspace_id: String,
+    cwd: PathBuf,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    background: bool,
+}
+
+impl WorkspaceEntry {
+    fn is_watcher(&self, cwd: &Path) -> bool {
+        self.background
+            && self.cwd == cwd
+            && self.name == WATCHER_WORKSPACE
+            && !self.workspace_id.trim().is_empty()
+            && !self.workspace_id.starts_with('-')
+    }
+}
+
 impl PaseoCliClient {
     pub fn new(runner: Arc<dyn CommandRunner>, config: PaseoConfig) -> Self {
         Self { runner, config }
@@ -1786,6 +1809,56 @@ impl PaseoCliClient {
         let out = run_checked(self.runner.as_ref(), spec).await?;
         serde_json::from_slice(&out.stdout)
             .map_err(|err| AdapterError::malformed(format!("invalid JSON from paseo: {err}")))
+    }
+
+    async fn list_workspaces(&self) -> AdapterResult<Vec<WorkspaceEntry>> {
+        let raw = self
+            .invoke(
+                vec!["workspace".into(), "ls".into(), "--background".into()],
+                self.config.timeout,
+            )
+            .await?;
+        serde_json::from_value(raw).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo workspace ls output: {err}"))
+        })
+    }
+
+    // The controller serializes watcher runs. Reuse the workspace even after
+    // a failed launch or controller restart, but never adopt a user workspace.
+    async fn watcher_workspace(&self, cwd: &Path) -> AdapterResult<String> {
+        if let Some(entry) = self
+            .list_workspaces()
+            .await?
+            .into_iter()
+            .find(|w| w.is_watcher(cwd))
+        {
+            return Ok(entry.workspace_id);
+        }
+        let raw = self
+            .invoke(
+                vec![
+                    "workspace".into(),
+                    "create".into(),
+                    "--isolation".into(),
+                    "local".into(),
+                    "--path".into(),
+                    cwd.to_string_lossy().into_owned(),
+                    "--title".into(),
+                    WATCHER_WORKSPACE.into(),
+                    "--background".into(),
+                ],
+                self.config.timeout,
+            )
+            .await?;
+        let workspace: WorkspaceEntry = serde_json::from_value(raw).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo workspace create output: {err}"))
+        })?;
+        if !workspace.is_watcher(cwd) {
+            return Err(AdapterError::malformed(
+                "Paseo did not create the requested background watcher workspace",
+            ));
+        }
+        Ok(workspace.workspace_id)
     }
 
     async fn sessions_with(
@@ -2525,8 +2598,8 @@ impl Paseo for PaseoCliClient {
             req.cwd.to_string_lossy().into_owned(),
             "--title".into(),
             req.title.clone(),
-            "--new-workspace".into(),
-            "local".into(),
+            "--workspace".into(),
+            self.watcher_workspace(&req.cwd).await?,
             "--label".into(),
             format!("{LABEL_RUN}={}", req.run_id),
             "--label".into(),
@@ -2551,7 +2624,7 @@ impl Paseo for PaseoCliClient {
             let mut wanted = BTreeMap::new();
             wanted.insert(LABEL_WATCHER_RUN.to_string(), req.run_id.to_string());
             if let Ok(sessions) = self
-                .query_sessions(&["--global", "--all"], &wanted, &wanted)
+                .query_sessions(&["--global", "--all", "--background"], &wanted, &wanted)
                 .await
             {
                 agent_id = sessions
@@ -2687,25 +2760,10 @@ impl Paseo for PaseoCliClient {
     }
 
     async fn workspaces_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
-        #[derive(Deserialize)]
-        struct WorkspaceEntry {
-            #[serde(alias = "workspaceId", alias = "id")]
-            workspace_id: String,
-            cwd: String,
-        }
-
-        let raw = self
-            .invoke(
-                vec!["workspace".into(), "ls".into(), "--background".into()],
-                self.config.timeout,
-            )
-            .await?;
-        let entries: Vec<WorkspaceEntry> = serde_json::from_value(raw).map_err(|err| {
-            AdapterError::malformed(format!("invalid paseo workspace ls output: {err}"))
-        })?;
+        let entries = self.list_workspaces().await?;
         Ok(entries
             .into_iter()
-            .filter(|entry| Path::new(&entry.cwd) == cwd)
+            .filter(|entry| entry.cwd == cwd)
             .map(|entry| entry.workspace_id)
             .collect())
     }

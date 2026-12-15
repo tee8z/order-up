@@ -34,8 +34,44 @@ async function privateHome(t) {
   return home;
 }
 
+function backgroundWorkspace(paseo, home) {
+  const path = join(home, ".local/state/order-up/discussions");
+  paseo.workspaces = {
+    async create(input) {
+      assert.deepEqual(input.source, { kind: "directory", path });
+      assert.equal(input.background, true);
+      assert.equal(input.idempotencyKey, "order-up-discussions-v1");
+      return { agents: { create(options) {
+        assert.equal(options.background, true);
+        assert.equal(options.cwd, undefined);
+        return paseo.agents.create({ ...options, cwd: path });
+      } } };
+    },
+  };
+}
+
+test("recovers an unlinked decision from its original workspace", async (t) => {
+  const home = await privateHome(t);
+  const rows = [{ issueId: 93, issueRef: "LAB-93",
+    decisionCalls: [{ waitId: 12, requestHash: "a".repeat(64), question: "Retry?" }] }];
+  let linked;
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    linked = JSON.parse(body).agent_id;
+    return new Response("{}", { status: 503 });
+  });
+  const agents = {
+    async list({ filter }) {
+      const key = filter.labels["order-up-decision"];
+      const cwd = join(home, ".local/state/order-up/discussions", key);
+      return { entries: [{ agent: { id: "legacy", labels: filter.labels, cwd } }] };
+    },
+  };
+  await reconcileDecisionCalls(rows, { paseo: { agents } });
+  assert.equal(linked, "legacy");
+});
+
 test("recreates a chat deleted before its initial Order Up link is saved", async (t) => {
-  await privateHome(t);
+  const home = await privateHome(t);
   const rows = [{
     issueId: 93, issueRef: "LAB-93",
     decisionCalls: [{ waitId: 12, requestHash: "b".repeat(64), question: "Quarantine this test?" }],
@@ -72,6 +108,7 @@ test("recreates a chat deleted before its initial Order Up link is saved", async
       };
     },
   } } };
+  backgroundWorkspace(context.paseo, home);
   assert.equal(await reconcileDecisionCalls(rows, context), false);
   const unlinkedAgentId = agent.id;
   assert.equal(rows[0].decisionCalls[0].agentId, undefined);
@@ -148,7 +185,7 @@ test("the Paseo question is posted once, and only an explicit user decision reso
   let failTimeline = false;
   let tailReads = 0;
   const context = { paseo: { agents: {
-    async list() { return { entries: existing ? [{ agent: existing }] : [] }; },
+    async list({ filter }) { return { entries: filter.includeBackground && existing ? [{ agent: existing }] : [] }; },
     async create(input) {
       creations.push(input);
       if (deleted && replacementCreationFailures > 0) {
@@ -213,6 +250,7 @@ test("the Paseo question is posted once, and only an explicit user decision reso
     },
   } } };
 
+  backgroundWorkspace(context.paseo, home);
   const [first, retry] = await Promise.all([
     reconcileDecisionCalls(rows, context),
     reconcileDecisionCalls(structuredClone(rows), context),
@@ -515,4 +553,40 @@ test("the Paseo question is posted once, and only an explicit user decision reso
   assert.equal(requests.at(-4).previous_agent_id, agentId);
   assert.equal(requests.at(-1).delivered, true);
   assert.equal(requests.at(-1).agent_id, nextAgentId);
+});
+
+test("topics share a hidden workspace but keep separate evidence and agent pointers", async (t) => {
+  const home = await privateHome(t);
+  const { discuss } = await import("../server/decisions.ts");
+  const plan = "PLAN-1";
+  const nodes = ["one", "two"].map(key => ({
+    key, title: key, label: key, status: "needs_call", requires: [], children: [],
+  }));
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    plan, observed: new Date().toISOString(), nodes, streams: [],
+  }));
+  const created = [];
+  const paseo = { agents: {
+    async list({ filter }) {
+      assert.equal(filter.includeBackground, true);
+      return { entries: [] };
+    },
+    async create(input) {
+      created.push(input);
+      return { id: input.title };
+    },
+    ref(id) { return { async refresh() { return { agent: { id } }; } }; },
+  } };
+  backgroundWorkspace(paseo, home);
+  for (const { key } of nodes) {
+    const thread = await discuss({ plan, key }, { paseo });
+    const { cwd, labels, config } = created.at(-1);
+    const topic = labels["order-up-topic"];
+    assert.ok(config.systemPrompt.includes(topic + "/evidence.json"));
+    assert.equal(JSON.parse(await readFile(join(cwd, topic, "evidence.json"), "utf8")).key, key);
+    assert.deepEqual(await discuss({ plan, key }, { paseo }), thread);
+  }
+  assert.equal(created.length, 2);
+  assert.equal(created[0].cwd, created[1].cwd);
+  assert.notEqual(created[0].idempotencyKey, created[1].idempotencyKey);
 });

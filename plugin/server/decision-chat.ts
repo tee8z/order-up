@@ -1,3 +1,4 @@
+import { createDiscussionAgent, discussionRoot, matchesDiscussion } from "./discussion-workspace";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -130,17 +131,16 @@ async function linkDecisionChat(issueId: number, issueRef: string, call: Decisio
   const previous = opening.get(key);
   if (previous) return previous;
   const result = (async () => {
-    const directory = join(homedir(), ".local/state/order-up/discussions", key);
+    const directory = join(discussionRoot(), key);
     await mkdir(directory, { mode: 0o700, recursive: true });
     const link = { issue_id: issueId, wait_id: call.waitId, request_hash: call.requestHash };
     const labels = { [decisionMetadata]: key };
     const findChat = async () => {
-      const matches = await paseo.agents.list({ filter: { labels, includeArchived: true } });
+      const matches = await paseo.agents.list({ filter: { labels, includeArchived: true, includeBackground: true } });
       return matches.entries.find(({ agent }) =>
-        agent.cwd === directory && agent.labels?.[decisionMetadata] === key)?.agent;
+        matchesDiscussion(agent.cwd, directory) && agent.labels?.[decisionMetadata] === key)?.agent;
     };
-    const createChat = (idempotencyKey: string) => paseo.agents.create({
-      cwd: directory,
+    const createChat = (idempotencyKey: string) => createDiscussionAgent(paseo, {
       title: `${issueRef} · Needs your call`,
       idempotencyKey,
       labels,
