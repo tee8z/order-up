@@ -65,6 +65,22 @@ fn minimal_kind(name: &str, version: i64) -> KeepKindVersionRequest {
     }
 }
 
+// Each generated case migrates a fresh database and commits several writes.
+// Keep WAL and locking semantics, but avoid competing with builds for disk I/O.
+fn property_db_dir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(dir) = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/dev/shm")
+        {
+            return dir;
+        }
+    }
+    tempfile::tempdir().expect("create temporary database directory")
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
@@ -78,7 +94,7 @@ proptest! {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = property_db_dir();
             let db_path = tmp.path().join("runs.sqlite3");
             let (db, writer) = OrderUpWriteDb::open(&db_path, DEFAULT_WRITE_CAPACITY, None)
                 .await
