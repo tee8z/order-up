@@ -3,9 +3,22 @@
 Order Up coordinates AI coding agents from a tracker ticket or Paseo task to a reviewed pull request.
 It checks each change, asks a different model family to review it, and sends requested fixes back to the coding agent.
 
-[Try it locally](#try-it-locally) · [Choose a setup](#architecture) · [Operations](docs/operations.md) · [Contribute](CONTRIBUTING.md)
+[Try it locally](#try-it-locally) · [Investigate a run](docs/observability.md) · [Choose a setup](#architecture) · [Operations](docs/operations.md) · [Contribute](CONTRIBUTING.md)
 
-![Orders dashboard in dark mode with an empty queue](docs/orders.png)
+## What Order Up does
+
+| Capability | What you can see or do |
+| --- | --- |
+| [Autonomous delivery](docs/delivery.md) | Follow a ticket through coding, review and the merge queue. Step in when an agent needs a decision. |
+| [Independent review](docs/review.md) | Compare assumptions from the coder and reviewer. Add specialist reviews for sensitive changes. |
+| [Self-correction](docs/self-correction.md) | Turn repeated mistakes into proposed skill updates or regression checks. |
+| [Automatic recovery](docs/recovery.md) | Detect an agent stuck in a loop and retry from a verified checkpoint when possible. |
+| [Verification](docs/verification.md) | See which checks ran on a specific commit and which checks the controller skipped. |
+| [Fleet visibility](docs/fleet.md) | Compare activity, test health and model evaluations across controllers. |
+
+![Orders dashboard with a decision, two drafts, active coding, review, verification and recent merges](docs/orders.png)
+
+*Example with synthetic tickets. The [read-only demo](#try-it-locally) starts with an empty queue.*
 
 ## Try it locally
 
@@ -76,6 +89,8 @@ Keep the dashboard private. Read the [security guide](SECURITY.md) before enabli
 [Local PR gate](docs/operations.md#replace-github-actions-with-a-local-pr-gate) · [Paseo plugin](plugin/OVERVIEW.md) · [Standalone board](crates/order-up-board/README.md)
 
 ## Search recent runs
+
+[Investigate a stalled run](docs/observability.md) with the dashboard, Builder Watcher and event history.
 
 With the controller enabled, register `order-up advisor-mcp` as a stdio server for a trusted owner client. You can also send one request from the shell. Replace `order-up` in the arguments with the target key from your projects file.
 
