@@ -180,6 +180,36 @@ impl MergeMethod {
     }
 }
 
+/// One operator-reviewed CI policy update, scoped to a single enrolled target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyReview {
+    pub pr: u64,
+    pub base: String,
+    pub head: String,
+}
+
+impl PolicyReview {
+    pub fn validate(&self) -> Result<()> {
+        let full_sha = |s: &str| {
+            s.len() == 40
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        if self.pr == 0 || self.base == self.head || !full_sha(&self.base) || !full_sha(&self.head)
+        {
+            return Err(OrderUpError::Config(
+                "policy_review requires a positive PR number and distinct full lowercase base and head SHAs".into()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, pr: u64, base: &str, head: &str) -> bool {
+        self.validate().is_ok() && self.pr == pr && self.base == base && self.head == head
+    }
+}
+
 /// One enrolled repository entry in `projects.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +235,9 @@ pub struct TargetProfile {
     /// Post the passing independent agent review summary as a GitHub PR comment on publication.
     #[serde(default)]
     pub post_review_comment: bool,
+    /// Set only in the trusted registry after reviewing both policies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_review: Option<PolicyReview>,
 }
 
 impl TargetProfile {
@@ -246,6 +279,9 @@ impl TargetProfile {
         if self.signoff {
             map.insert("signoff", serde_json::Value::Bool(true));
         }
+        if let Some(review) = &self.policy_review {
+            map.insert("policy_review", serde_json::json!(review));
+        }
         if self.post_review_comment {
             map.insert("post_review_comment", serde_json::Value::Bool(true));
         }
@@ -255,6 +291,9 @@ impl TargetProfile {
     }
 
     pub fn validate(&self, key: &str) -> Result<()> {
+        if let Some(review) = &self.policy_review {
+            review.validate()?;
+        }
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
                 "Invalid project target ID: {key}"
