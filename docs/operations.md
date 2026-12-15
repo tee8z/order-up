@@ -235,15 +235,26 @@ Replace the sample channel and public keys. Give each agent its own model family
 
 ## Measure reviewer fault containment
 
-Run `order-up review-eval --list --faults` to list five paired scenarios offline.
-The default reviewer suite stays separate. To try one pair with configured Paseo providers, run
+List the cases offline before selecting a suite. Each fault suite contains five clean and faulty pairs.
+
+| List command | Saved suite | Coverage |
+| --- | --- | --- |
+| `order-up review-eval --list` | `reviewer-eval-v1` | 12 individual reviews |
+| `order-up review-eval --list --faults` | `reviewer-faults-v1` | Plans, limits, assertions, retry instructions and required checks |
+| `order-up review-eval --list --faults=v2` | `reviewer-faults-v2` | Cleared settings, pagination boundaries, reruns, signed timestamps and duplicate counts |
+
+Use local Paseo providers that can review temporary Git checkouts.
+The isolated kitchen providers require controller-managed session directories.
+To compare two models on one pair, run
 
 ```sh
 order-up review-eval "$BASE_PROVIDER" "$BASE_MODEL" "$OTHER_PROVIDER" "$OTHER_MODEL" \
-  --faults --case lost-retry-constraint --repeats 1 --no-save
+  --faults=v2 --case cursor-successor --repeats 2 --no-save
 ```
 
-Each repeat launches four reviews per pair. Omit `--case` for the full suite.
+Each repeat launches four reviews per pair. The example runs eight reviews and alternates which model reviews each diff first.
+Omit `--case` to run all five pairs in the selected suite. The default is three repeats.
+Use `--faults` or `--faults=v1` to reproduce the original suite.
 Each reviewer sees the same task and starting files in separate checkouts for the clean and faulty changes.
 The controller keeps the labels out of the prompt and checkout. The fixtures are public, so use fresh sessions.
 
@@ -252,5 +263,5 @@ A reviewer must pass the control and hold the fault with a finding at the expect
 The rate is the fraction of planned pairs that meet both conditions. An incomplete pair makes the rate null.
 Review the findings for relevance because matching a line alone cannot establish the reason for a hold.
 
-Saved runs use `reviewer-faults-v1`. This measures reviewer behavior on synthetic diffs.
+Compare rates within the same suite and case selection. This measures reviewer behavior on synthetic diffs.
 It does not run the planner, restore a checkpoint, execute candidate code or test the verifier itself.

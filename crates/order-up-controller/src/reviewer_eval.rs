@@ -31,7 +31,7 @@ use crate::config::AgentPolicy;
 use crate::pipeline::review_prompt;
 
 const CORPUS: &str = include_str!("reviewer-eval.toml");
-const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--faults] [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list [--faults]\nWith --faults, --case ID selects both the control and the planted fault.";
+const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--faults[=v1|v2]] [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list [--faults[=v1|v2]]\n--faults selects v1. Use --faults=v2 for the second suite. Each --case ID selects both the control and the planted fault in a fault suite.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -636,10 +636,19 @@ pub async fn execute_review_eval(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suite {
     Standard,
-    Faults,
+    FaultsV1,
+    FaultsV2,
 }
 
 impl Suite {
+    fn from_fault_flag(flag: &str) -> Result<Self> {
+        match flag {
+            "--faults" | "--faults=v1" => Ok(Self::FaultsV1),
+            "--faults=v2" => Ok(Self::FaultsV2),
+            _ => bail!("Unknown fault suite {flag}. Use --faults=v1 or --faults=v2."),
+        }
+    }
+
     fn load(self, filter: Option<&str>) -> Result<Corpus> {
         match self {
             Self::Standard => {
@@ -650,14 +659,15 @@ impl Suite {
                     .retain(|case| filter.is_none_or(|id| case.id == id));
                 Ok(corpus)
             }
-            Self::Faults => faults::load(filter),
+            Self::FaultsV1 => faults::load(include_str!("reviewer_eval/faults.toml"), filter),
+            Self::FaultsV2 => faults::load(include_str!("reviewer_eval/faults-v2.toml"), filter),
         }
     }
 
     fn slug(self, version: u32) -> String {
         match self {
             Self::Standard => format!("reviewer-eval-v{version}"),
-            Self::Faults => format!("reviewer-faults-v{version}"),
+            Self::FaultsV1 | Self::FaultsV2 => format!("reviewer-faults-v{version}"),
         }
     }
 }
@@ -687,7 +697,7 @@ async fn execute_suite(
 
     ensure!(
         !cases.is_empty(),
-        "No matching case. Use --list or --list --faults to see case IDs."
+        "No matching case. Use --list with the same suite flag to see case IDs."
     );
 
     let available = paseo
@@ -802,7 +812,7 @@ async fn execute_suite(
     let total_elapsed_ms = (baseline_summary.total_review_ms + challenger_summary.total_review_ms)
         .min(i64::MAX as u128) as i64;
 
-    if suite == Suite::Faults {
+    if suite != Suite::Standard {
         for (profile, summary) in [
             ("baseline", &mut baseline_summary),
             ("challenger", &mut challenger_summary),
@@ -901,8 +911,8 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
             }
             return Ok(());
         }
-        [list, flag] if list == "--list" && flag == "--faults" => {
-            for case in Suite::Faults.load(None)?.cases {
+        [list, flag] if list == "--list" => {
+            for case in Suite::from_fault_flag(flag)?.load(None)?.cases {
                 if case.expected.is_some() {
                     println!("{}", case.id);
                 }
@@ -934,8 +944,13 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
     let mut i = 0;
     while i < options.len() {
         match options[i].as_str() {
-            "--faults" => {
-                suite = Suite::Faults;
+            flag if flag == "--faults" || flag.starts_with("--faults=") => {
+                let selected = Suite::from_fault_flag(flag)?;
+                ensure!(
+                    suite == Suite::Standard || suite == selected,
+                    "Select only one fault suite."
+                );
+                suite = selected;
                 i += 1;
             }
             "--no-save" => {
