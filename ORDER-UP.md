@@ -79,6 +79,37 @@ This opt-in command reads local agent logs. Review its output for sensitive deta
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
 
+## Discover related integration failures
+
+On a local controller, enable weekday triage and configure a Lific owner with Paseo decision chats.
+The controller account needs permission to create issues and person blockers.
+Use a trusted local review provider with read-only access to the repository.
+
+To opt in, add a table to `monitoring.toml` for each enrolled target.
+Replace `demo` with the target key from `projects.toml`.
+Map each integration to a separate source file or directory in that repository.
+
+```toml
+[discovery.demo]
+calendar = "src/integrations/calendar"
+contacts = "src/integrations/contacts"
+```
+
+Configure two to 32 nonoverlapping paths per target and at most three targets.
+Remove the table to stop future passes.
+Hosted controllers and Buzz relays skip discovery.
+
+After each new weekday report, a reviewer compares recent fixes with the other integrations in a temporary checkout.
+It receives up to ten PR titles and numbers per target from the latest 200 merged runs updated within seven days.
+Firing alerts and failed readiness checks from the same project provide context.
+The controller checks file locations and looks for a squash or merge subject containing the original PR number.
+
+Look in **Calls** for a proposed repair and in the linked backlog issue for code references and a regression test plan.
+Each pass can propose one repair per target.
+The controller suppresses repeat proposals for the same PR.
+If the owner call fails, the next pass retries it only while the issue remains unchanged.
+Discovery never queues coding, opens PRs or deploys changes.
+
 ## Turn recurring findings into regression checks
 
 In **Health**, open **Proposed regression checks** and compare the two linked runs.

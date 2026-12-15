@@ -77,7 +77,7 @@ pub struct Issue {
 }
 
 /// Request payload for creating a backlog issue carrying a creator `source`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateIssueRequest {
     pub project_id: i64,
     pub title: String,
@@ -138,6 +138,18 @@ pub trait Tracker: Send + Sync {
         Err(AdapterError::refused(
             None,
             "Editing tasks is not supported by this tracker.",
+        ))
+    }
+
+    async fn add_user_wait(
+        &self,
+        _issue_id: i64,
+        _user: &str,
+        _note: &str,
+    ) -> AdapterResult<WaitRecord> {
+        Err(AdapterError::refused(
+            None,
+            "This tracker does not support person blockers.",
         ))
     }
 
@@ -562,6 +574,23 @@ impl Tracker for LificClient {
         });
         self.call(Method::PUT, &format!("/issues/{issue_id}"), Some(&payload))
             .await
+    }
+
+    async fn add_user_wait(
+        &self,
+        issue_id: i64,
+        user: &str,
+        note: &str,
+    ) -> AdapterResult<WaitRecord> {
+        if issue_id <= 0 || user.trim().is_empty() || note.trim().is_empty() {
+            return Err(AdapterError::refused(None, "Invalid person blocker"));
+        }
+        self.call(
+            Method::POST,
+            &format!("/issues/{issue_id}/waits"),
+            Some(&json!({"user": user, "note": note})),
+        )
+        .await
     }
 
     async fn clear_wait(&self, issue_id: i64, wait_id: i64) -> AdapterResult<Value> {

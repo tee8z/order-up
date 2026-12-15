@@ -59,6 +59,9 @@ pub struct MonitoringConfig {
     pub dashboards: BTreeMap<String, String>,
     #[serde(default)]
     pub monitors: BTreeMap<String, MonitorSpec>,
+    /// Explicitly enrolled target -> integration name -> repository-relative source path.
+    #[serde(default)]
+    pub discovery: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +152,40 @@ pub async fn collect_and_render_report(
     config: &MonitoringConfig,
     collected_at: OffsetDateTime,
 ) -> String {
+    collect_report(config, collected_at).await.0
+}
+
+/// Only structured failures enter discovery. Never pass tracker prose, URLs or logs.
+#[derive(Default)]
+pub(crate) struct DiscoveryInputs {
+    pub targets: BTreeMap<String, BTreeMap<String, String>>,
+    pub signals: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl DiscoveryInputs {
+    fn observe(&mut self, mon: &MonitorSpec, key: &str, signal: &str) {
+        if let Some(project) = &mon.project {
+            let signals = self.signals.entry(project.clone()).or_default();
+            if signals.len() < 24
+                && key.len() <= 96
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                signals.insert(format!("{key}: {signal}"));
+            }
+        }
+    }
+}
+
+async fn collect_report(
+    config: &MonitoringConfig,
+    collected_at: OffsetDateTime,
+) -> (String, DiscoveryInputs) {
+    let mut inputs = DiscoveryInputs {
+        targets: config.discovery.clone(),
+        ..Default::default()
+    };
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
@@ -170,7 +207,10 @@ pub async fn collect_and_render_report(
                             let label = match code {
                                 200 => "ready",
                                 401 | 403 => "access restricted",
-                                c if c >= 500 => "check failed",
+                                500..=599 => {
+                                    inputs.observe(mon, key, &format!("HTTP {code}"));
+                                    "check failed"
+                                }
                                 _ => "check unavailable",
                             };
                             format!("{label} (HTTP {code})")
@@ -235,6 +275,14 @@ pub async fn collect_and_render_report(
                                             .pointer("/metric/severity")
                                             .and_then(Value::as_str)
                                             .unwrap_or("unspecified");
+                                        if state == "FIRING"
+                                            && aname.len() <= 96
+                                            && aname
+                                                .bytes()
+                                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                        {
+                                            inputs.observe(mon, key, aname);
+                                        }
                                         alerts.push(format!("  {state}: {aname} ({sev})."));
                                     }
                                 }
@@ -243,6 +291,7 @@ pub async fn collect_and_render_report(
                                 {
                                     "readiness passing".to_owned()
                                 } else if !probe_ok.is_empty() {
+                                    inputs.observe(mon, key, "readiness failed");
                                     "READINESS FAILING".to_owned()
                                 } else {
                                     "readiness not covered".to_owned()
@@ -313,7 +362,7 @@ pub async fn collect_and_render_report(
         out.push(String::new());
         out.extend(notes);
     }
-    out.join("\n")
+    (out.join("\n"), inputs)
 }
 
 /// File today's triage report if due and close earlier superseded reports.
@@ -326,6 +375,28 @@ pub async fn run_daily_triage(
     monitoring_file: Option<&Path>,
     now_utc: OffsetDateTime,
 ) -> Result<Option<String>> {
+    Ok(triage_with_discovery(
+        tracker,
+        schedule,
+        report_project,
+        owner,
+        health_message,
+        monitoring_file,
+        now_utc,
+    )
+    .await?
+    .map(|(day, _)| day))
+}
+
+pub(crate) async fn triage_with_discovery(
+    tracker: &dyn Tracker,
+    schedule: &TriageSchedule,
+    report_project: &str,
+    owner: &str,
+    health_message: &str,
+    monitoring_file: Option<&Path>,
+    now_utc: OffsetDateTime,
+) -> Result<Option<(String, DiscoveryInputs)>> {
     if !schedule.enabled {
         return Ok(None);
     }
@@ -357,9 +428,14 @@ pub async fn run_daily_triage(
     let issues = tracker.issues().await?;
 
     let already_exists = issues.iter().any(|i| is_triage_for_day(i, &day));
+    let mut inputs = DiscoveryInputs::default();
     if !already_exists {
         let observations = match monitoring_file.and_then(|p| load_monitoring_config(p).ok()) {
-            Some(cfg) => collect_and_render_report(&cfg, now_utc).await,
+            Some(cfg) => {
+                let (report, collected) = collect_report(&cfg, now_utc).await;
+                inputs = collected;
+                report
+            }
             None => format!(
                 "Live application observations · {}\nNo monitoring.toml configured.",
                 format_utc_seconds(now_utc)
@@ -397,5 +473,66 @@ pub async fn run_daily_triage(
             let _ = tracker.update_status(stale.id, seq, "done").await;
         }
     }
-    Ok(Some(day))
+    Ok(Some((day, inputs)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovery_uses_project_scoped_failures_without_access_errors_or_urls() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            for status in [
+                "403 Forbidden",
+                "503 Service Unavailable",
+                "500 Internal Server Error",
+            ] {
+                let (mut conn, _) = server.accept().unwrap();
+                let mut bytes = [0; 2048];
+                assert!(conn.read(&mut bytes).unwrap() > 0);
+                write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let config: MonitoringConfig = toml::from_str(&format!(
+            r#"
+version=1
+[monitors.access]
+name="Access"
+kind="readiness"
+project="DEMO"
+url="http://{address}/access"
+[monitors.calendar]
+name="Calendar"
+kind="readiness"
+project="DEMO"
+url="http://{address}/private"
+[monitors.other]
+name="Other"
+kind="readiness"
+project="OTHER"
+url="http://{address}/other"
+"#
+        ))
+        .unwrap();
+        let (report, inputs) = collect_report(&config, OffsetDateTime::now_utc()).await;
+        assert!(report.contains("access restricted"));
+        assert!(inputs.targets.is_empty());
+        assert_eq!(
+            inputs.signals["DEMO"],
+            BTreeSet::from(["calendar: HTTP 503".to_owned()])
+        );
+        assert_eq!(
+            inputs.signals["OTHER"],
+            BTreeSet::from(["other: HTTP 500".to_owned()])
+        );
+        worker.join().unwrap();
+    }
 }

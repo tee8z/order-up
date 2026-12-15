@@ -1327,14 +1327,14 @@ pub fn ensure_active_run_for_advisor(run: &RunRow) -> Result<()> {
     Ok(())
 }
 
-struct IsolatedReviewCheckout {
+pub(crate) struct IsolatedReviewCheckout {
     repo: PathBuf,
     cleanup_dir: PathBuf,
     _temp_root: Option<tempfile::TempDir>,
 }
 
 impl IsolatedReviewCheckout {
-    fn repo(&self) -> &Path {
+    pub(crate) fn repo(&self) -> &Path {
         &self.repo
     }
 }
@@ -1347,7 +1347,7 @@ impl Drop for IsolatedReviewCheckout {
 
 /// Clone `source_repo` into `<work_root>/<run_uuid>/<attempt>/review/<session_uuid>`,
 /// matching `order-up-verifier coder-launch`'s read-only (`--ro-bind-fd`) session layout.
-fn prepare_isolated_review_checkout(
+pub(crate) fn prepare_isolated_review_checkout(
     run_uuid: Uuid,
     attempt: i64,
     session_uuid: Uuid,
@@ -1422,7 +1422,7 @@ fn prepare_isolated_review_checkout(
     })
 }
 
-async fn cleanup_auxiliary_paseo_resources(
+pub(crate) async fn cleanup_auxiliary_paseo_resources(
     paseo: &dyn Paseo,
     run_uuid: Uuid,
     session_uuid: Uuid,

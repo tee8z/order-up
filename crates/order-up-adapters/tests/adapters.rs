@@ -264,6 +264,14 @@ async fn spawn_lific_mock() -> (String, LificMockState) {
             }),
         )
         .route(
+            "/api/issues/{id}/waits",
+            post(|AxumPath(id): AxumPath<i64>, Json(body): Json<Value>| async move {
+                assert_eq!(id,10);
+                assert_eq!(body,json!({"user":"operator","note":"Paseo decision\nPrepare a repair?"}));
+                Json(json!({"id":42,"kind":"user","state":"holding","username":body["user"],"note":body["note"]}))
+            }),
+        )
+        .route(
             "/api/issues/{id}/comments",
             get(|Query(query): Query<BTreeMap<String, String>>| async move {
                 match query.get("offset").map(String::as_str) {
@@ -343,6 +351,22 @@ fn lific_endpoint_validation_enforces_https_or_loopback() {
     assert!(validate_endpoint("ftp://127.0.0.1")
         .unwrap_err()
         .is_refused());
+}
+
+#[tokio::test]
+async fn discovery_posts_a_lific_person_blocker() {
+    let (base_url, _) = spawn_lific_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("lific.key");
+    std::fs::write(&key, "test-key").unwrap();
+    let client = LificClient::new(LificConfig::new(base_url, &key)).unwrap();
+    let note = "Paseo decision\nPrepare a repair?";
+    let wait = client.add_user_wait(10, "operator", note).await.unwrap();
+    assert_eq!(wait.id, Some(42));
+    assert_eq!(wait.username.as_deref(), Some("operator"));
+    assert_eq!(wait.note.as_deref(), Some(note));
+    assert!(client.add_user_wait(0, "operator", note).await.is_err());
+    assert!(client.add_user_wait(10, "", note).await.is_err());
 }
 
 #[tokio::test]
