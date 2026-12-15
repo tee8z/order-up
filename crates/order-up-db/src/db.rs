@@ -311,6 +311,21 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Eligible examples for rule promotion, including already consolidated evidence.
+    pub async fn promotion_lessons(
+        &self,
+        target_id: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<Vec<WorkLesson>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result = self
+            .store
+            .reusable_work_lessons(snap.conn(), target_id, 500, now, false)
+            .await;
+        snap.rollback().await;
+        result
+    }
+
     /// Summarizes structured work lessons inside a read-only SQLite snapshot.
     pub async fn summarize_work_lessons(
         &self,
@@ -498,10 +513,21 @@ impl OrderUpReadDb {
         target_id: Option<&str>,
         limit: i64,
     ) -> Result<ConsolidationBrief> {
+        self.consolidation_brief_at(target_id, limit, OffsetDateTime::now_utc())
+            .await
+    }
+
+    /// Keep the owner clock consistent across selection and aggregation.
+    pub async fn consolidation_brief_at(
+        &self,
+        target_id: Option<&str>,
+        limit: i64,
+        now: OffsetDateTime,
+    ) -> Result<ConsolidationBrief> {
         let mut snap = self.acquire_snapshot().await?;
         let res = self
             .store
-            .build_consolidation_brief(snap.conn(), target_id, limit)
+            .consolidation_brief_at(snap.conn(), target_id, limit, now)
             .await;
         snap.rollback().await;
         res

@@ -401,6 +401,7 @@ pub fn render_health(report: &HealthReport) -> Markup {
 
 #[allow(clippy::too_many_arguments)]
 fn render_self_correction_and_schedule(
+    promotion_lessons: &[WorkLesson],
     lessons_report: Option<&(WorkLessonSummary, Vec<WorkLesson>)>,
     brief: Option<&ConsolidationBrief>,
     advisor: Option<&AdvisorPerformanceSummary>,
@@ -437,8 +438,13 @@ fn render_self_correction_and_schedule(
         .collect();
     repeat_target_rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
 
-    // Complete per-target unconsolidated counts from aggregate SQL summary (unbounded by display limit).
-    let mut unconsolidated_targets: Vec<(&str, u64)> = lessons_summary
+    // Keep historical totals visible to readers. Action counts must match the eligible brief.
+    let target_summary = if can_queue {
+        brief.map(|b| &b.summary)
+    } else {
+        lessons_summary
+    };
+    let mut unconsolidated_targets: Vec<(&str, u64)> = target_summary
         .map(|s| {
             s.unconsolidated_by_target
                 .iter()
@@ -685,7 +691,7 @@ fn render_self_correction_and_schedule(
                 }
             }
 
-            (render_rule_promotions(lessons, can_queue))
+            (render_rule_promotions(promotion_lessons, can_queue))
 
             @if let Some(b) = brief {
                 @if !b.markdown.is_empty() {
@@ -934,15 +940,19 @@ pub async fn page(
     Query(query): Query<HealthQuery>,
 ) -> Response {
     let now = state.now();
-    let (report, lessons_res, brief_res, schedule_res, perf_res, land_res) = tokio::join!(
+    let (report, lessons_res, promotion_res, brief_res, schedule_res, perf_res, land_res) = tokio::join!(
         state.order_up_health(query.hours),
         state.db.lessons_report(None, false, 500),
-        state.db.build_consolidation_brief(None, 200),
+        state.db.promotion_lessons(None, now),
+        state.db.consolidation_brief_at(None, 200, now),
         state.db.schedule_snapshot_fast(now),
         state.db.model_performance_from_db(14, now),
         state.db.list_land_queue(None, None, None, false, 50),
     );
     let mut unavailable_notes = Vec::new();
+    if let Err(err) = &promotion_res {
+        unavailable_notes.push(format!("promotion lessons ({err})"));
+    }
     let lessons_report = match lessons_res {
         Ok(v) => Some(v),
         Err(err) => {
@@ -993,6 +1003,7 @@ pub async fn page(
     let body = html! {
         (render_health(&report))
         (render_self_correction_and_schedule(
+            promotion_res.as_deref().unwrap_or_default(),
             lessons_report.as_ref(),
             brief.as_ref(),
             advisor.as_ref(),

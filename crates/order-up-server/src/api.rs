@@ -1806,7 +1806,11 @@ pub async fn consolidation_brief(
     }
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
 
-    match state.db.build_consolidation_brief(target, limit).await {
+    match state
+        .db
+        .consolidation_brief_at(target, limit, state.now())
+        .await
+    {
         Ok(brief) => json_ok(brief),
         Err(err) => api_error(&state, err),
     }

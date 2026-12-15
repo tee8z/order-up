@@ -1323,7 +1323,8 @@ async fn lessons_endpoint_and_metrics_expose_repeat_violations_and_filters() {
 
 #[tokio::test]
 async fn lessons_consolidation_brief_endpoint_renders_and_filters_unconsolidated_lessons() {
-    let (tmp, state) = seed_fixture().await;
+    let (tmp, mut state) = seed_fixture().await;
+    state.fixed_now = Some(datetime!(2026-12-13 12:00 UTC));
 
     // Pre-0007 database without `work_lessons` degrades cleanly to an empty brief.
     let (status, _, body) = send(
@@ -1479,8 +1480,8 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
          (id, target_id, run_id, source_kind, explicitness, scope, rule_ref, repeat_violation,
           deterministic_check_candidate, summary, created_at, consolidated_at)
         VALUES
-         ('hl-1', 'order-up', 'older', 'review_finding', 'observed', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap', '2026-12-13T19:00:00Z', NULL),
-         ('hl-2', 'order-up', 'newer', 'review_finding', 'observed', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap again', '2026-12-13T19:05:00Z', NULL);",
+         ('hl-1', 'order-up', 'older', 'review_finding', 'observed', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap', '2026-12-09T17:00:00Z', NULL),
+         ('hl-2', 'order-up', 'newer', 'review_finding', 'observed', 'repo', 'no-unwrap', 1, 1, 'Avoid unwrap again', '2026-12-09T17:05:00Z', NULL);",
     )
     .await
     .unwrap();
@@ -1563,6 +1564,22 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
             );
         }
     }
+
+    // Historical counts remain visible after the evidence ages out of promotion.
+    let mut later = state.clone();
+    later.fixed_now = Some(state.now() + time::Duration::days(91));
+    let (status, _, body) = send(
+        &later,
+        Method::GET,
+        "/health",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("order-up: 2 unconsolidated"));
+    assert!(!html.contains("Proposed regression checks"));
 
     // Read-only mode refuses form POSTs to /evals/run and /health/consolidate with 405.
     for path in ["/evals/run", "/health/consolidate", "/health/promote-rule"] {

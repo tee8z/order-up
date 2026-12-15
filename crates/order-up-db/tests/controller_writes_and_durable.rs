@@ -924,6 +924,9 @@ async fn work_lessons_consolidation_brief_prioritizes_explicitness_before_sql_li
     let db_path = dir.path().join("lessons-explicitness-sql.sqlite3");
     let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
 
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-13 12:00 UTC)));
     // Seed older `instructed` and `stated` lessons, followed by 5 newer `observed` lessons.
     let mut batch = vec![
         RecordWorkLessonRequest {
@@ -1842,5 +1845,78 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
         .history(scope.0, scope.1, search("***"))
         .await
         .is_err());
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn lesson_reuse_filters_age_and_newer_decisions_without_erasing_history() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("fresh.sqlite3"), 32, None)
+        .await
+        .unwrap();
+    let now = datetime!(2026-12-13 12:00 UTC);
+    db.mutations().clock().pin(Some(now));
+    let lesson = |id: &str, explicitness: &str, rule: &str, days: i64| RecordWorkLessonRequest {
+        id: Some(id.into()),
+        target_id: "demo".into(),
+        run_id: Some(id.into()),
+        attempt: Some(1),
+        issue_ref: None,
+        pr_url: None,
+        source_kind: if explicitness == "instructed" {
+            "owner_decision"
+        } else {
+            "review_finding"
+        }
+        .into(),
+        explicitness: explicitness.into(),
+        scope: "repo".into(),
+        rule_ref: Some(rule.into()),
+        repeat_violation: explicitness == "observed",
+        deterministic_check_candidate: true,
+        summary: id.into(),
+        file_path: None,
+        created_at: Some(
+            (now - time::Duration::days(days))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    };
+    let mut other = lesson("other", "instructed", "fmt", 1);
+    other.target_id = "different".into();
+    db.record_work_lessons(vec![
+        lesson("retained", "stated", "docs", 400),
+        lesson("replaced", "observed", "lint", 3),
+        lesson("decision", "instructed", "lint", 2),
+        lesson("expired", "observed", "fmt", 91),
+        lesson("boundary", "observed", "fmt", 90),
+        lesson("guess", "inferred", "fmt", 31),
+        lesson("future", "instructed", "docs", -1),
+        other,
+    ])
+    .await
+    .unwrap();
+    let brief = db
+        .build_consolidation_brief(Some("demo"), 50)
+        .await
+        .unwrap();
+    assert_eq!(brief.total_unconsolidated, 3);
+    assert_eq!(brief.lesson_ids.len(), 3);
+    let rows = db
+        .read_handle()
+        .promotion_lessons(Some("demo"), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["decision", "boundary", "retained"]
+    );
+    assert_eq!(
+        db.list_work_lessons(Some("demo"), true, 50)
+            .await
+            .unwrap()
+            .len(),
+        7
+    );
     close_writer(writer).await;
 }

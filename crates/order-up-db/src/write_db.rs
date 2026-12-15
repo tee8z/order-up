@@ -1502,7 +1502,7 @@ impl OrderUpWriteDb {
         limit: i64,
     ) -> order_up_core::Result<ConsolidationBrief> {
         self.read_handle()
-            .build_consolidation_brief(target_id, limit)
+            .consolidation_brief_at(target_id, limit, self.now())
             .await
     }
 
