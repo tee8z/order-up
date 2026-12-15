@@ -19,8 +19,10 @@ use sole_writer::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod restore;
+
 const USAGE: &str = "usage:
-  order-up-server [--listen 127.0.0.1:PORT] --db PATH [--read-only | --read-write] [--controller --config FILE] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server [--listen 127.0.0.1:PORT] --db PATH [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
   order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8741";
@@ -76,6 +78,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut db_path: Option<PathBuf> = None;
+    let mut restore_from = None;
     let mut forecasts_db_path: Option<PathBuf> = None;
     let mut projects_file: Option<PathBuf> = None;
     let mut home = std::env::var_os("HOME").map(PathBuf::from);
@@ -108,6 +111,7 @@ async fn run() -> Result<(), String> {
         match arg.as_str() {
             "--listen" => listen = value(&mut args, &arg)?,
             "--db" => db_path = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--restore-from" => restore_from = Some(value(&mut args, &arg)?),
             "--read-only" => read_write = false,
             "--read-write" => read_write = true,
             "--controller" => controller_enabled = true,
@@ -229,6 +233,9 @@ async fn run() -> Result<(), String> {
         }
     }
 
+    if restore_from.is_some() && !controller_enabled {
+        return Err("--restore-from requires --controller".to_owned());
+    }
     if controller_enabled && !read_write {
         return Err("--controller requires --read-write".to_owned());
     }
@@ -286,6 +293,9 @@ async fn run() -> Result<(), String> {
             .map(|cfg| cfg.state.join("runs.sqlite3"))
             .unwrap_or_else(|| home.join(".local/state/paseo-lific-kitchen/runs.sqlite3"))
     });
+    if let Some(replica) = restore_from {
+        restore::restore_if_missing(&db_path, &replica, std::path::Path::new("litestream")).await?;
+    }
     let forecasts_db_path = forecasts_db_path.or_else(|| {
         let candidate = db_path
             .parent()

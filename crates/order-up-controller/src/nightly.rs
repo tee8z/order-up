@@ -18,7 +18,7 @@ use uuid::Uuid;
 use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::GitOps;
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierRequest};
 use order_up_core::config::{ProjectRegistry, TargetProfile};
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::PhaseTelemetrySource;
@@ -381,7 +381,12 @@ pub async fn run_target_trigger_stages(
     let verifier_started = Instant::now();
     match deps
         .verifier
-        .run(&req, &log_path, VerifierLimits::default(), cancel.clone())
+        .run(
+            &req,
+            &log_path,
+            deps.config.verifier_limits(&stages),
+            cancel.clone(),
+        )
         .await
     {
         Ok(VerificationOutcome::Passed(maybe_ev)) => {
@@ -622,7 +627,7 @@ mod tests {
     use async_trait::async_trait;
     use order_up_adapters::command::TokioCommandRunner;
     use order_up_adapters::error::AdapterResult;
-    use order_up_adapters::verifier::VerificationEvidence;
+    use order_up_adapters::verifier::{VerificationEvidence, VerifierLimits};
     use order_up_core::nightly::NIGHTLY_ERROR_BACKOFF_SECS;
 
     struct StubVerifier {

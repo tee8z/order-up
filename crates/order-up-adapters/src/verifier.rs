@@ -19,6 +19,9 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{AdapterError, AdapterResult};
 use crate::github::{CommitChecksReport, GitHub};
 
+mod sandbox;
+pub use sandbox::{RemoteSandboxVerifier, SandboxResult, SandboxTask};
+
 /// Verifier exit status denoting a clean repository stage failure (as opposed
 /// to verifier infrastructure failure).
 pub const STAGE_FAILED_EXIT_CODE: i32 = 20;

@@ -442,6 +442,32 @@ pub struct PipelineContext {
     pub enforce_secret_scan: bool,
 }
 
+/// Only the controller can publish a verdict to the configured forge.
+pub(crate) async fn sandbox_status(
+    config: &ControllerConfig,
+    github: &dyn GitHub,
+    profile: &TargetProfile,
+    head: &str,
+    state: &str,
+) {
+    if !config.sandbox_verification() || !config.github_write_enabled {
+        return;
+    }
+    if let Some(context) = profile.effective_status_context() {
+        let description = match state {
+            "success" => "Configured sandbox checks passed",
+            "pending" => "Running sandbox checks",
+            _ => "Sandbox verification failed",
+        };
+        if let Err(error) = github
+            .set_commit_status(&profile.repository, head, state, context, description)
+            .await
+        {
+            tracing::warn!(%error, head, "failed to post sandbox verification status");
+        }
+    }
+}
+
 impl PipelineContext {
     pub fn run_work_dir(&self, run_id: &str, attempt: i64) -> PathBuf {
         self.config
@@ -2748,6 +2774,7 @@ impl PipelineContext {
             "phase": if has_base_verification_gate { "verification" } else { "bootstrap-verify" },
             "has_base_verification_gate": has_base_verification_gate,
             "runtime": if self.config.runtime == order_up_core::config::RuntimeMode::Remote { "remote" } else { "local" },
+            "remote_verifier": self.config.remote_verifier,
             "quick_stages": quick_keys,
             "quick_skipped": quick_skipped,
             "stages": expected_stages,
@@ -2799,6 +2826,11 @@ impl PipelineContext {
             )
             .await?;
 
+        let status_profile =
+            target_profile.filter(|_| run.stage_id.is_empty() && has_base_verification_gate);
+        if let Some(profile) = status_profile {
+            sandbox_status(&self.config, self.github.as_ref(), profile, head, "pending").await;
+        }
         let mut base_payload = serde_json::Map::new();
         base_payload.insert("run_id".into(), json!(run.id));
         base_payload.insert("base".into(), json!(base));
@@ -2882,7 +2914,8 @@ impl PipelineContext {
                 .list_verifier_stage_receipts(&run.id, head, tree, &policy.hash, "quick")
                 .await
                 .unwrap_or_default();
-            let quick_replayed = !quick_digests.is_empty()
+            let quick_replayed = !self.config.sandbox_verification()
+                && !quick_digests.is_empty()
                 && quick_digests.iter().all(|(k, digest)| {
                     existing_quick.iter().any(|r| {
                         r.stage_name == *k && r.outcome == "pass" && r.inputs_digest == *digest
@@ -2935,7 +2968,7 @@ impl PipelineContext {
                     .run(
                         &quick_req,
                         &log_path,
-                        VerifierLimits::default(),
+                        self.config.verifier_limits(&quick_stages),
                         cancel.clone(),
                     )
                     .await?;
@@ -2945,6 +2978,16 @@ impl PipelineContext {
                 let quick_finished = format_utc_seconds(self.db.now());
                 match quick_outcome {
                     VerificationOutcome::StageFailed(ev) => {
+                        if let Some(profile) = status_profile {
+                            sandbox_status(
+                                &self.config,
+                                self.github.as_ref(),
+                                profile,
+                                head,
+                                "failure",
+                            )
+                            .await;
+                        }
                         let stage_name = ev.failed_stage.as_deref().unwrap_or("quick").to_owned();
                         let entries = crate::scope::build_phase_telemetry_requests(
                             &pipeline_telemetry_ctx,
@@ -3173,7 +3216,8 @@ impl PipelineContext {
                 .list_verifier_stage_receipts(&run.id, head, tree, &policy.hash, "verification")
                 .await
                 .unwrap_or_default();
-            let verif_replayed = !verif_digests.is_empty()
+            let verif_replayed = !self.config.sandbox_verification()
+                && !verif_digests.is_empty()
                 && verif_digests.iter().all(|(k, digest)| {
                     existing_verif.iter().any(|r| {
                         r.stage_name == *k && r.outcome == "pass" && r.inputs_digest == *digest
@@ -3231,7 +3275,12 @@ impl PipelineContext {
 
                 let outcome = self
                     .verifier
-                    .run(&req, &log_path, VerifierLimits::default(), cancel.clone())
+                    .run(
+                        &req,
+                        &log_path,
+                        self.config.verifier_limits(&stages_to_run),
+                        cancel.clone(),
+                    )
                     .await?;
                 let verif_elapsed_u64 =
                     verif_timer.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -3239,6 +3288,16 @@ impl PipelineContext {
 
                 match outcome {
                     VerificationOutcome::StageFailed(ev) => {
+                        if let Some(profile) = status_profile {
+                            sandbox_status(
+                                &self.config,
+                                self.github.as_ref(),
+                                profile,
+                                head,
+                                "failure",
+                            )
+                            .await;
+                        }
                         let stage_name = ev
                             .failed_stage
                             .as_deref()
@@ -3443,11 +3502,12 @@ impl PipelineContext {
                     )
                     .await
                     .unwrap_or_default();
-                let rp_replayed = existing_rp.iter().any(|r| {
-                    r.stage_name == "regression-proof"
-                        && r.outcome == "pass"
-                        && r.inputs_digest == rp_digest
-                });
+                let rp_replayed = !self.config.sandbox_verification()
+                    && existing_rp.iter().any(|r| {
+                        r.stage_name == "regression-proof"
+                            && r.outcome == "pass"
+                            && r.inputs_digest == rp_digest
+                    });
                 if rp_replayed {
                     let _ = self
                         .db
@@ -3506,6 +3566,16 @@ impl PipelineContext {
                     let rp_finished = format_utc_seconds(self.db.now());
                     match rp_outcome {
                         VerificationOutcome::StageFailed(ev) => {
+                            if let Some(profile) = status_profile {
+                                sandbox_status(
+                                    &self.config,
+                                    self.github.as_ref(),
+                                    profile,
+                                    head,
+                                    "failure",
+                                )
+                                .await;
+                            }
                             let ev_json = serde_json::to_string(&ev)?;
                             self.db
                                 .record_verifier_result(
@@ -3653,6 +3723,16 @@ impl PipelineContext {
                 let bv_finished = format_utc_seconds(self.db.now());
                 match bv_outcome {
                     VerificationOutcome::StageFailed(ev) => {
+                        if let Some(profile) = status_profile {
+                            sandbox_status(
+                                &self.config,
+                                self.github.as_ref(),
+                                profile,
+                                head,
+                                "failure",
+                            )
+                            .await;
+                        }
                         let ev_json = serde_json::to_string(&ev)?;
                         self.db
                             .record_verifier_result(
@@ -3809,6 +3889,7 @@ impl PipelineContext {
         } else {
             None
         };
+        let publish_status = receipt_req.is_some();
         self.db
             .complete_verification_pass(
                 verifier_result,
@@ -3828,6 +3909,9 @@ impl PipelineContext {
                 receipt_req,
             )
             .await?;
+        if let Some(profile) = status_profile.filter(|_| publish_status) {
+            sandbox_status(&self.config, self.github.as_ref(), profile, head, "success").await;
+        }
         Ok(())
     }
 

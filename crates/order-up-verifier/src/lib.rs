@@ -11,4 +11,5 @@ pub mod linode_monitor;
 pub mod opencode_probe;
 pub mod parts;
 pub mod projects;
+pub mod sandbox;
 pub mod tasks;

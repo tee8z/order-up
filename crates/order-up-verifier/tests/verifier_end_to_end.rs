@@ -334,6 +334,45 @@ argv = ["sh", "-c", "test \"$(cat state.txt)\" = ok && echo VERIFIED_OK"]
         "stderr3: {stderr3}"
     );
 
+    // Exercise the deployed worker against an anonymous read-only Git mirror.
+    // The worker must fetch exactly the requested commit and rederive its base policy.
+    for (request, expected) in [(&req1, 0), (&req2, STAGE_FAILED), (&req3, 1)] {
+        let mut request = request.clone();
+        request["repository"] = json!("example/demo");
+        let task = order_up_adapters::verifier::SandboxTask::new(
+            &serde_json::from_value(request).unwrap(),
+        )
+        .unwrap();
+        let result = tmp.path().join("termination-log");
+        let output = Command::new(bin())
+            .arg("sandbox")
+            .arg(&result)
+            .env("ORDER_UP_DATA_DIR", &data)
+            .env("ORDER_UP_VERIFY", serde_json::to_string(&task).unwrap())
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.{}.insteadOf", repo.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", &task.repository_url)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        if expected == 1 {
+            assert!(
+                stderr.contains("Verification policy changes require manual review"),
+                "{stderr}"
+            );
+        } else {
+            let receipt: Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+            assert_eq!(receipt["base"], base);
+            assert_eq!(receipt["stage_hash"], policy.hash);
+            assert_eq!(receipt["control"]["head"], task.request.head);
+            assert_eq!(receipt["control"]["passed"], expected == 0);
+        }
+    }
+
     // 4. Even with `task_kind: "skill-consolidate"`, `.order-up.toml` remains refused.
     let rid4 = Uuid::new_v4().hyphenated().to_string();
     let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
