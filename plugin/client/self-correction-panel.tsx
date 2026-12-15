@@ -143,7 +143,7 @@ function ActionButton({
  * Surfaces `work_lessons` repeat-violation rates, per-target repeated rules,
  * consolidation brief preview, deterministic-check promotion candidates,
  * `skill-consolidate` status/trigger (read-write only), Cross-Provider Advisor rescues,
- * and Land Queue self-correction summary (flaky retries & failure-card kinds).
+ * and The Pass self-correction summary (flaky retries & failure-card kinds).
  */
 export function SelfCorrectionPanel({
   hostId,
@@ -269,7 +269,7 @@ export function SelfCorrectionPanel({
     return [...map.values()].sort((a, b) => b.count - a.count || a.target.localeCompare(b.target));
   }, [lessons]);
 
-  // Land Queue self-correction summary (auto-retries + failure-card breakdown).
+  // The Pass self-correction summary (auto-retries + failure-card breakdown).
   const lqSummary = useMemo(() => {
     const lq = landQueueQuery.data;
     if (!lq || !lq.reachable) return null;
@@ -445,7 +445,7 @@ export function SelfCorrectionPanel({
         />
       </View>
 
-      {/* Top repeated rules (by target & consolidation brief) + Advisor checkpoints & Land Queue self-correction */}
+      {/* Top repeated rules (by target & consolidation brief) + Advisor checkpoints & The Pass self-correction */}
       <View style={{ flexDirection: compact ? "column" : "row", alignItems: "flex-start" }}>
         <View
           style={{
@@ -544,7 +544,7 @@ export function SelfCorrectionPanel({
               marginBottom: 6,
             }}
           >
-            ADVISOR CHECKPOINTS & LAND QUEUE SELF-CORRECTION
+            ADVISOR CHECKPOINTS & RECOVERY AT THE PASS
           </Text>
           {advisor && advisor.by_checkpoint.length > 0 ? (
             advisor.by_checkpoint.map((cp, idx) => (
@@ -585,7 +585,7 @@ export function SelfCorrectionPanel({
                   marginBottom: 4,
                 }}
               >
-                LAND QUEUE AUTO-RECOVERY
+                AUTOMATIC RECOVERY AT THE PASS
               </Text>
               <Text style={{ color: c.foreground, fontSize: 12 }}>
                 {lqSummary.merged} merged · {lqSummary.dequeued} dequeued · {lqSummary.totalRetries} auto-retr
@@ -840,7 +840,7 @@ export function AutomationSchedulePanel({
         </Text>
         {data && (
           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-            {data.controller_live ? "● Controller live" : "○ Read-only / offline"}
+            {data.controller_live ? "● Head Chef live" : "○ Read-only / offline"}
             {data.worker_ready === false ? " · verifier paused" : ""}
           </Text>
         )}

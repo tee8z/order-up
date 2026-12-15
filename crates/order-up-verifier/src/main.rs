@@ -169,7 +169,7 @@ async fn main() -> ExitCode {
         "coder-launch" => match run_coder_launch_cli(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("Factory coder launch refused: {e:#}");
+                eprintln!("Line Cook launch refused: {e:#}");
                 ExitCode::from(1)
             }
         },

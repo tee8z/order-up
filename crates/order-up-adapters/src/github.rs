@@ -437,7 +437,7 @@ pub trait GitHub: Send + Sync {
     /// Inspect GitHub check runs and combined commit statuses for a commit SHA.
     ///
     /// Used by `RemoteCiVerifier` in rootless/Buzz remote mode to wait for real
-    /// repository CI checks rather than running local `factory-check` stages.
+    /// repository CI checks rather than running local `order-up-expo` stages.
     async fn commit_checks(
         &self,
         _repository: &str,

@@ -1,5 +1,5 @@
 { pkgs, source, projectsFile ? source + "/projects.toml", monitoringFile ? source + "/monitoring.toml" }:
-# The isolated verifier: `paseo-factory-check` and `order-up-review-browser` run
+# The isolated verifier: `order-up-expo` and `order-up-review-browser` run
 # order up's compiled Rust `order-up-verifier` binary with reviewed data files
 # (projects.toml, monitoring.toml, types/, tasks/, prompts/) from `source`.
 let
@@ -15,7 +15,7 @@ let
     if [ -d ${source}/manifests ]; then
       cp -r ${source}/manifests $out/share/order-up/
     fi
-    cat > $out/bin/paseo-factory-check <<EOF
+    cat > $out/bin/order-up-expo <<EOF
 #!${pkgs.runtimeShell}
 export PATH=${runtimePath}
 export ORDER_UP_BROWSER_DRIVER=${browserDriver}
@@ -28,7 +28,7 @@ export PATH=${runtimePath}
 export ORDER_UP_BROWSER_DRIVER=${browserDriver}
 exec ${orderUpVerifier}/bin/order-up-verifier browser-target --data-dir $out/share/order-up "\$@"
 EOF
-    chmod +x $out/bin/paseo-factory-check $out/bin/order-up-review-browser
+    chmod +x $out/bin/order-up-expo $out/bin/order-up-review-browser
   '';
 in
 verifier

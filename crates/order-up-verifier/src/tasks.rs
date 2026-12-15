@@ -1519,8 +1519,8 @@ pub async fn execute_cargo_task(
     let path_env = std::env::var("PATH").unwrap_or_default();
     let mut env = BTreeMap::new();
     env.insert("HOME".into(), home);
-    env.insert("USER".into(), "factory-check".into());
-    env.insert("LOGNAME".into(), "factory-check".into());
+    env.insert("USER".into(), "order-up-expo".into());
+    env.insert("LOGNAME".into(), "order-up-expo".into());
     env.insert("PATH".into(), path_env);
     env.insert("LANG".into(), "C.UTF-8".into());
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());

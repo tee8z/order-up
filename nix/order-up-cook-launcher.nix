@@ -3,9 +3,9 @@ let
   inherit (pkgs) lib;
   providersLib = import ./providers-lib.nix { inherit lib; };
 
-  scope = pkgs.runCommandCC "factory-coder-ipc" { } ''
+  scope = pkgs.runCommandCC "order-up-cook-ipc" { } ''
     mkdir -p "$out/bin"
-    $CC -O2 -Wall -Werror ${./factory-coder-ipc.c} -o "$out/bin/factory-coder-ipc"
+    $CC -O2 -Wall -Werror ${./order-up-cook-ipc.c} -o "$out/bin/order-up-cook-ipc"
   '';
   tools = [ pkgs.bashInteractive pkgs.coreutils pkgs.gitMinimal pkgs.ripgrep pkgs.gnugrep pkgs.gnused pkgs.findutils pkgs.diffutils pkgs.bubblewrap pkgs.socat ];
 
@@ -23,10 +23,10 @@ let
     network_access = false
   '';
 
-  # Prevent main-thread Claude Code sessions inside factory-coder from pulling
+  # Prevent main-thread Claude Code sessions inside order-up-cook from pulling
   # base64 raster images into persistent context; subagents (`agent_id` set) may
   # inspect images directly and return a short text verdict.
-  claudeReadGuard = pkgs.writeShellScript "factory-coder-claude-read-guard" ''
+  claudeReadGuard = pkgs.writeShellScript "order-up-cook-claude-read-guard" ''
     set -euo pipefail
     input=$(${pkgs.coreutils}/bin/cat)
     tool_name=$(${pkgs.jq}/bin/jq -r '.tool_name // empty' <<<"$input")
@@ -34,7 +34,7 @@ let
       agent_id=$(${pkgs.jq}/bin/jq -r '.agent_id // empty' <<<"$input")
       file_path=$(${pkgs.jq}/bin/jq -r '.tool_input.file_path // empty' <<<"$input")
       if [[ -z $agent_id ]] && ${pkgs.gnugrep}/bin/grep -Eiq '\.(png|jpe?g|webp|gif)$' <<<"$file_path"; then
-        ${pkgs.jq}/bin/jq -n --arg reason "factory-coder: do not Read raster image files directly in the main thread (base64 image blocks persist across every later turn). Inspect images in a disposable subagent that returns a short text verdict." \
+        ${pkgs.jq}/bin/jq -n --arg reason "order-up-cook: do not Read raster image files directly in the main thread (base64 image blocks persist across every later turn). Inspect images in a disposable subagent that returns a short text verdict." \
           '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $reason}}'
         exit 0
       fi
@@ -42,7 +42,7 @@ let
     exit 0
   '';
 
-  # Factory coders hand off before verification, so they do not sit across
+  # Line Cooks hand off before verification, so they do not sit across
   # 5-15m lab-gate waits: keep 5m prompt cache TTL to avoid 1h's 2x cache-write
   # multiplier while matching tokenHygiene context, output, tool-search, and
   # subagent caps.
@@ -169,16 +169,16 @@ let
     }
   ) providers;
 
-  providersManifest = pkgs.writeText "factory-coder-launcher-providers.json" (builtins.toJSON providerEntries);
+  providersManifest = pkgs.writeText "order-up-cook-launcher-providers.json" (builtins.toJSON providerEntries);
 
   orderUpVerifier = pkgs.callPackage ./order-up-verifier-package.nix { };
 
-  launcherConfig = pkgs.writeText "factory-coder-launcher-config.json" (builtins.toJSON {
+  launcherConfig = pkgs.writeText "order-up-cook-launcher-config.json" (builtins.toJSON {
     inherit operator;
     collect = "${collect}";
     collectClosure = "${closureFor [ collect ]}/store-paths";
     providersManifest = "${providersManifest}";
-    ipcScope = "${scope}/bin/factory-coder-ipc";
+    ipcScope = "${scope}/bin/order-up-cook-ipc";
     bwrap = "${pkgs.bubblewrap}/bin/bwrap";
     bash = "${pkgs.bashInteractive}/bin/bash";
     envBin = "${pkgs.coreutils}/bin/env";
@@ -187,7 +187,7 @@ let
     proxy = "http://127.0.0.1:${proxyPort}";
   });
 
-  runner = pkgs.writeShellScriptBin "factory-coder-launch" ''
+  runner = pkgs.writeShellScriptBin "order-up-cook-launch" ''
     exec ${orderUpVerifier}/bin/order-up-verifier coder-launch \
       --config ${launcherConfig} \
       --collect ${collect} \
@@ -195,16 +195,16 @@ let
   '';
 
   # Each configured provider gets a fixed entry point.
-  frontend = name: pkgs.writeShellScriptBin "factory-coder-${name}" ''
-    exec /run/wrappers/bin/sudo -k -n -H -u factory-coder -- \
-      ${runner}/bin/factory-coder-launch ${lib.escapeShellArg name} "''${PASEO_AGENT_CWD:-}" "$@"
+  frontend = name: pkgs.writeShellScriptBin "order-up-cook-${name}" ''
+    exec /run/wrappers/bin/sudo -k -n -H -u order-up-cook -- \
+      ${runner}/bin/order-up-cook-launch ${lib.escapeShellArg name} "''${PASEO_AGENT_CWD:-}" "$@"
   '';
 in {
-  command = "${runner}/bin/factory-coder-launch";
+  command = "${runner}/bin/order-up-cook-launch";
   clients = map frontend (builtins.attrNames providers) ++ [
-    (pkgs.writeShellScriptBin "factory-coder-patch" ''
-      exec /run/wrappers/bin/sudo -k -n -H -u factory-coder -- \
-        ${runner}/bin/factory-coder-launch patch "$@"
+    (pkgs.writeShellScriptBin "order-up-cook-patch" ''
+      exec /run/wrappers/bin/sudo -k -n -H -u order-up-cook -- \
+        ${runner}/bin/order-up-cook-launch patch "$@"
     '')
   ];
 }

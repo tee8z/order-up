@@ -1,5 +1,5 @@
-//! Sandboxed coding-account launcher (`factory-coder-launch`).
-//! Ports `nix/factory-coder-run.py` to pure Rust with descriptor-pinned directory traversal
+//! Sandboxed coding-account launcher (`order-up-cook-launch`).
+//! Ports `nix/order-up-cook-run.py` to pure Rust with descriptor-pinned directory traversal
 //! (`O_PATH | O_DIRECTORY | O_NOFOLLOW`), `memfd_create` virtual files, `RLIMIT_AS` enforcement
 //! for patch collection, and Bubblewrap (`bwrap`) execution.
 
@@ -18,8 +18,8 @@ use regex::Regex;
 use serde::Deserialize;
 use uuid::Uuid;
 
-pub const DEFAULT_HOME: &str = "/var/lib/factory-coder/home";
-pub const DEFAULT_WORK: &str = "/var/lib/factory-coder/work";
+pub const DEFAULT_HOME: &str = "/var/lib/order-up-cook/home";
+pub const DEFAULT_WORK: &str = "/var/lib/order-up-cook/work";
 
 const DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
@@ -356,14 +356,14 @@ pub fn run_coder_launch(
 ) -> Result<()> {
     let home = Path::new(DEFAULT_HOME);
     let work = Path::new(DEFAULT_WORK);
-    let account = lookup_passwd("factory-coder")?;
+    let account = lookup_passwd("order-up-cook")?;
     let collect = provider == "patch";
 
     // SAFETY: reading process uid/euid.
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
     ensure!(
         account.uid == uid && euid == account.uid,
-        "Expected a fixed provider under the factory-coder account"
+        "Expected a fixed provider under the order-up-cook account"
     );
     if collect {
         ensure!(
@@ -475,7 +475,7 @@ pub fn run_coder_launch(
     args.extend(account_file(
         "passwd",
         &format!(
-            "factory-coder:x:{}:{}:Factory coder:{}:/bin/bash\n",
+            "order-up-cook:x:{}:{}:Line Cook:{}:/bin/bash\n",
             account.uid,
             account.gid,
             home.display()
@@ -484,15 +484,15 @@ pub fn run_coder_launch(
     )?);
     args.extend(account_file(
         "group",
-        &format!("factory-coder:x:{}:\n", account.gid),
+        &format!("order-up-cook:x:{}:\n", account.gid),
         &mut kept_fds,
     )?);
     args.extend(["--tmpfs".into(), home.to_string_lossy().into_owned()]);
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     env.insert("HOME".into(), home.to_string_lossy().into_owned());
-    env.insert("USER".into(), "factory-coder".into());
-    env.insert("LOGNAME".into(), "factory-coder".into());
+    env.insert("USER".into(), "order-up-cook".into());
+    env.insert("LOGNAME".into(), "order-up-cook".into());
     env.insert("PATH".into(), cfg.tool_path.clone());
     env.insert("SHELL".into(), "/bin/bash".into());
     env.insert("LANG".into(), "C.UTF-8".into());
@@ -641,7 +641,7 @@ pub fn run_coder_launch(
                         )?);
                     } else if arguments.first().map(String::as_str) != Some("--version") {
                         bail!(
-                            "No API key stored for {provider}; run factory-coder-login {provider}"
+                            "No API key stored for {provider}; run order-up-cook-login {provider}"
                         );
                     }
                 }

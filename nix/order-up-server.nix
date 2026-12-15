@@ -88,7 +88,7 @@ in
           RestartSec = "2s";
           TimeoutStopSec = if srv.controller then "30" else "10";
           MemoryMax = srv.memoryMax;
-          # Controller mode runs sudo -n -u factory-check paseo-factory-check and
+          # Controller mode runs sudo -n -u order-up-expo order-up-expo and
           # needs /run/wrappers/bin + /run/current-system/sw/bin on PATH.
           NoNewPrivileges = !srv.controller;
           UMask = "0077";

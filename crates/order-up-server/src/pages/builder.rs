@@ -37,7 +37,7 @@ fn render_builder_ops_footer(
     html! {
         @if !visible_land.is_empty() {
             section class="panel section" {
-                h2 { "Land queue (" (visible_land.len()) ")" }
+                h2 { "The Pass (" (visible_land.len()) ")" }
                 div class="grid-cards single" {
                     @for entry in &visible_land {
                         article class=(if entry.state.is_active() { "item-card moving" } else { "item-card stopped" }) {
@@ -93,7 +93,7 @@ fn render_builder_ops_footer(
                             thead {
                                 tr {
                                     th { "Stage" }
-                                    th { "Issue · Run" }
+                                    th { "Ticket · Run" }
                                     th { "Models" }
                                     th { "Telemetry" }
                                     th { "Updated" }
@@ -115,12 +115,12 @@ fn render_builder_ops_footer(
                                         }
                                         td class="mono small" {
                                             @if let Some(cp) = &run.coder_provider {
-                                                "Coder: " (cp)
+                                                "Line Cook: " (cp)
                                                 @if let Some(cm) = &run.coder_model { " · " (cm) }
                                             }
                                             @if let Some(rp) = &run.reviewer_provider {
                                                 br;
-                                                "Rev: " (rp)
+                                                "Sous Chef: " (rp)
                                                 @if let Some(rm) = &run.reviewer_model { " · " (rm) }
                                             }
                                         }

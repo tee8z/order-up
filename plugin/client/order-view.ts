@@ -107,21 +107,21 @@ export function confirmation(change:Change, facts:{station?:string; pipeline?:bo
         "the remaining stations of " + facts.kind + "; its stations before the order's place are recorded as " +
         "skipped. A run in flight is not touched.";
     case "split":
-      return "Create a new tracker issue" + (facts.project ? " in " + facts.project : "") + " and a linked " +
-        facts.kind + " order. The tracker is asked in the background; this screen does not wait. An issue it " +
+      return "Create a new tracker ticket" + (facts.project ? " in " + facts.project : "") + " and a linked " +
+        facts.kind + " order. The tracker is asked in the background; this screen does not wait. A ticket it " +
         "creates stays in the tracker even if you abandon the split later.";
     case "retry_split":
       return "Ask the tracker again for “" + facts.title + "”, a " + facts.kind + " order, with the details first " +
-        "asked. If the tracker already made the issue, Retry finds and links it rather than making a second one. " +
+        "asked. If the tracker already made the ticket, Retry finds and links it rather than making a second one. " +
         "Your reason is recorded with the split.";
     case "abandon_split":
       if (facts.rejected) {
-        return "Give up this split. The tracker refused it, so no issue exists. This revision is then free for a " +
+        return "Give up this split. The tracker refused it, so no ticket exists. This revision is then free for a " +
           "different split.";
       }
-      return "Stop waiting for the split's issue. " + (facts.issue
-        ? "Issue " + facts.issue + " stays in the tracker and belongs to no order; close it there if it is not wanted."
-        : "If the tracker made the issue, it stays there and belongs to no order.") +
+      return "Stop waiting for the split's ticket. " + (facts.issue
+        ? "Ticket " + facts.issue + " stays in the tracker and belongs to no order; close it there if it is not wanted."
+        : "If the tracker made the ticket, it stays there and belongs to no order.") +
         " Other changes to this order are possible again.";
     case "decline_version":
       return "Keep this order on version " + facts.fromVersion + ". The offer of version " + facts.version +

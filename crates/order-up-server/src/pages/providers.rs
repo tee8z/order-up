@@ -238,7 +238,7 @@ fn render_providers_page(
             div {
                 h1 { "Providers & model routing" }
                 p class="subtitle" {
-                    "Active Coding, Independent Review, Cross-Provider Advisor, and Recon assignments with live builder status and inline scorecards."
+                    "Choose a Line Cook for coding and a Sous Chef from a different model family for independent review."
                 }
             }
             a class="btn" href="/evals" { "View full Evals scorecard →" }
@@ -254,14 +254,14 @@ fn render_providers_page(
             h2 class="section-title" { "01 · Active routing assignments" }
             div class="grid-cards" {
                 (render_assignment_card(
-                    "Coding",
+                    "Line Cook",
                     agents.get("effective_coder").filter(|v| !v.is_null()),
                     agents.get("effective_coder_error").and_then(Value::as_str),
                     agents.get("coder").and_then(Value::as_str),
                     None,
                 ))
                 (render_assignment_card(
-                    "Independent Review",
+                    "Sous Chef",
                     agents.get("effective_reviewer").filter(|v| !v.is_null()),
                     agents.get("effective_reviewer_error").and_then(Value::as_str),
                     agents.get("reviewer").and_then(Value::as_str),

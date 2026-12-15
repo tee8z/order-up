@@ -587,7 +587,7 @@ export function ProvidersView({
           )}
           {readOnly && (
             <StatusPill
-              label={data.read_only !== false ? "Read-only" : "Controller offline — view only"}
+              label={data.read_only !== false ? "Read-only" : "Head Chef offline — view only"}
               color={c.foregroundMuted}
               c={c}
             />
@@ -648,7 +648,7 @@ export function ProvidersView({
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", marginRight: compact ? 0 : -8, marginBottom: 12 }}>
         <AssignmentTile
-          eyebrow="CODING"
+          eyebrow="LINE COOK"
           actor={prefs.effective_coder}
           error={prefs.effective_coder_error}
           overrideProvider={prefs.coder}
@@ -660,7 +660,7 @@ export function ProvidersView({
           c={c}
         />
         <AssignmentTile
-          eyebrow="INDEPENDENT REVIEW"
+          eyebrow="SOUS CHEF"
           actor={prefs.effective_reviewer}
           error={prefs.effective_reviewer_error}
           overrideProvider={prefs.reviewer}
@@ -836,8 +836,8 @@ export function ProvidersView({
                   {displayName}
                 </Text>
                 {familyBadge && <StatusPill label={familyBadge} color={PASS_BRASS} c={c} />}
-                {isCoder && <StatusPill label="Coding" color={c.accent} c={c} />}
-                {isReviewer && <StatusPill label="Review" color={c.statusSuccess} c={c} />}
+                {isCoder && <StatusPill label="Line Cook" color={c.accent} c={c} />}
+                {isReviewer && <StatusPill label="Sous Chef" color={c.statusSuccess} c={c} />}
                 {isAdvisor && <StatusPill label="Advisor" color={PASS_BRASS} c={c} />}
                 {isRecon && <StatusPill label="Recon" color={c.foregroundMuted} c={c} />}
                 {!enabled && <StatusPill label="Disabled" color={c.foregroundMuted} c={c} />}

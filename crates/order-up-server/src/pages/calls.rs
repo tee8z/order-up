@@ -210,7 +210,7 @@ pub(crate) async fn build_calls_markup_with_notice(
             @if !land_entries.is_empty() {
                 section class="section" {
                     div class="meta-row" {
-                        h2 { "Land queue" }
+                        h2 { "The Pass" }
                         span class="chip" { (land_entries.len()) }
                     }
                     div class="station-list" {

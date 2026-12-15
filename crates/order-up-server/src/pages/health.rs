@@ -442,7 +442,7 @@ fn render_self_correction_and_schedule(
         .unwrap_or_default();
     unconsolidated_targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-    // Land Queue self-correction summary (auto-retries + failure-card breakdown).
+    // Recovery at The Pass summary (auto-retries + failure-card breakdown).
     let lq_summary = land_entries.map(|entries| {
         let mut merged = 0u64;
         let mut dequeued = 0u64;
@@ -545,7 +545,7 @@ fn render_self_correction_and_schedule(
                 a href="/evals" { "View Evals & Model Scorecards →" }
             }
             p class="subtitle" {
-                "Work lessons, repeat-violation hotspots by target, consolidation brief, deterministic-check candidates, cross-provider advisor rescues, and Land Queue auto-recovery."
+                "Work lessons, repeat-violation hotspots by target, consolidation brief, deterministic-check candidates, cross-provider advisor rescues, and automatic recovery at The Pass."
             }
 
             @if !unavailable_notes.is_empty() {
@@ -610,7 +610,7 @@ fn render_self_correction_and_schedule(
                 }
 
                 article class="item-card" {
-                    strong { "Advisor checkpoints & Land Queue auto-recovery" }
+                    strong { "Advisor checkpoints & automatic recovery at The Pass" }
                     @if let Some(adv) = advisor {
                         @if adv.by_checkpoint.is_empty() {
                             p class="quiet-empty" { "No cross-provider advisor consultations in the last 14 days." }
@@ -640,7 +640,7 @@ fn render_self_correction_and_schedule(
 
                     @if let Some((merged, dequeued, total_retries, by_kind)) = &lq_summary {
                         div class="small" {
-                            strong { "Land Queue self-correction: " }
+                            strong { "Recovery at The Pass: " }
                             (merged) " merged · " (dequeued) " dequeued · " (total_retries) " auto-retries"
                         }
                         @if !by_kind.is_empty() {
@@ -752,7 +752,7 @@ fn render_self_correction_and_schedule(
                 div class="row-between" {
                     h2 { "Automation & schedule" }
                     @if sched.controller_live {
-                        (signal_chip(Tone::Done, "Controller live"))
+                        (signal_chip(Tone::Done, "Head Chef live"))
                     } @else {
                         (signal_chip(Tone::Idle, "Read-only / offline"))
                     }
@@ -814,8 +814,8 @@ pub async fn consolidate_form(
             &state,
             &headers,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Controller unavailable",
-            "Controller is not attached to this order-up-server instance.",
+            "Head Chef unavailable",
+            "The Head Chef is not attached to this order-up-server instance.",
         )
         .await;
     };
@@ -824,7 +824,7 @@ pub async fn consolidate_form(
             &state,
             &headers,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Controller offline",
+            "Head Chef offline",
             "The controller heartbeat is stale; skill consolidation is unavailable until the controller is live.",
         )
         .await;

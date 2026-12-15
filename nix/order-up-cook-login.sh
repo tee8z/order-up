@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Sign order up's isolated coding account (factory-coder) in to any configured
+# Sign order up's isolated coding account (order-up-cook) in to any configured
 # provider, through the same launcher, sandbox and model proxy that sessions use.
 #
-#   factory-coder-login <provider>   # sign in or store a key for <provider>
-#   factory-coder-login status       # one model turn per configured provider
+#   order-up-cook-login <provider>   # sign in or store a key for <provider>
+#   order-up-cook-login status       # one model turn per configured provider
 #
 # Run it on the builder as the operator, in an interactive terminal.
 # Credentials never go into Git, Nix, Lific or command arguments.
 set -euo pipefail
 
-# `manifest` is injected by factory-coder-login.nix.
-: "${manifest:?manifest path must be set by factory-coder-login.nix}"
-coder_home=/var/lib/factory-coder/home
+# `manifest` is injected by order-up-cook-login.nix.
+: "${manifest:?manifest path must be set by order-up-cook-login.nix}"
+coder_home=/var/lib/order-up-cook/home
 probe="Reply with exactly the word OK and nothing else."
 
-die() { printf '\nfactory-coder-login: %s\n' "$*" >&2; exit 1; }
+die() { printf '\norder-up-cook-login: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
 # The launcher refuses a session checkout outside the factory's work tree, so
 # never inherit one from a Paseo terminal.
-launch() { local provider=$1; shift; env -u PASEO_AGENT_CWD "factory-coder-$provider" "$@"; }
+launch() { local provider=$1; shift; env -u PASEO_AGENT_CWD "order-up-cook-$provider" "$@"; }
 
 provider_names() { jq -r 'keys[]' "$manifest"; }
 provider_has() { jq -e --arg p "$1" 'has($p)' "$manifest" >/dev/null; }
@@ -28,17 +28,17 @@ provider_field() { jq -r --arg p "$1" --arg f "$2" '.[$p][$f] // ""' "$manifest"
 usage() {
   local names
   names=$(provider_names | paste -sd'|' -)
-  echo "Usage: factory-coder-login ${names}|status" >&2
+  echo "Usage: order-up-cook-login ${names}|status" >&2
   exit 2
 }
 
 preflight() {
   [ "$(id -un)" != root ] || die "run as the operator account, not root"
-  getent passwd factory-coder >/dev/null || die "no factory-coder account here; apply the builder generation first"
+  getent passwd order-up-cook >/dev/null || die "no order-up-cook account here; apply the builder generation first"
   local name
   while IFS= read -r name; do
-    if ! command -v "factory-coder-$name" >/dev/null; then
-      die "launcher factory-coder-$name is missing; apply the builder generation first"
+    if ! command -v "order-up-cook-$name" >/dev/null; then
+      die "launcher order-up-cook-$name is missing; apply the builder generation first"
     fi
   done < <(provider_names)
   systemctl is-active --quiet squid || die "the model proxy is down: systemctl status squid"
@@ -54,13 +54,13 @@ model_turn() {
   errors=$(mktemp)
   case $adapter in
     codex)
-      answer=$(timeout 180 env -u PASEO_AGENT_CWD "factory-coder-$provider" exec --skip-git-repo-check "$probe" 2>"$errors" </dev/null) || status=$?
+      answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" exec --skip-git-repo-check "$probe" 2>"$errors" </dev/null) || status=$?
       ;;
     claude)
-      answer=$(timeout 180 env -u PASEO_AGENT_CWD "factory-coder-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
+      answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
       ;;
     antigravity)
-      answer=$(timeout 180 env -u PASEO_AGENT_CWD "factory-coder-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
+      answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
       ;;
     opencode)
       local client_bin
@@ -71,7 +71,7 @@ model_turn() {
       answer=$(order-up-verifier opencode-probe "$provider" "$client_bin" "$probe_model" "$probe" 2>"$errors") || status=$?
       ;;
     gemini)
-      answer=$(timeout 180 env -u PASEO_AGENT_CWD "factory-coder-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
+      answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
       ;;
     *)
       rm -f "$errors"
@@ -144,9 +144,9 @@ extract_claude_token() {
 
 save_credential() {
   local target_file=$1 value=$2
-  echo "Saving it for factory-coder (sudo asks for your password once)."
+  echo "Saving it for order-up-cook (sudo asks for your password once)."
   sudo -v || die "sudo did not authorize; nothing was saved."
-  printf '%s\n' "$value" | sudo -n install -o factory-coder -g factory-coder -m 0600 /dev/stdin "$target_file" \
+  printf '%s\n' "$value" | sudo -n install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin "$target_file" \
     || die "could not write $target_file"
 }
 

@@ -11,7 +11,7 @@ use crate::{OrderUpError, Result};
 /// Runtime execution substrate for `order-up-server` and `order-up-controller`.
 ///
 /// - `Local` (default): single-box Linux host using local `lab-gate`, systemd user units,
-///   and `sudo -u factory-check` (`builder`).
+///   and `sudo -u order-up-expo` (`builder`).
 /// - `Remote`: rootless container / hosted Paseo daemon sidecar (`NoNewPrivileges=true`),
 ///   using remote agents/CI verification and PVC-local state without systemd or `sudo`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

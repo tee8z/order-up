@@ -786,7 +786,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
 
       <Text style={{color:c.foregroundMuted, fontSize:12, marginTop:12}}>
         {builder.liveStream ? "● Builder SSE live · " : ""}
-        {!taskOverlay && tab === "Now" && observedLabel ? `Controller read ${observedLabel} · ` : ""}
+        {!taskOverlay && tab === "Now" && observedLabel ? `Head Chef read ${observedLabel} · ` : ""}
         Production releases always require your fresh approval of the exact tag and commit.
       </Text>
     </View>

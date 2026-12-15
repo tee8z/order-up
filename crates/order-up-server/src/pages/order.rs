@@ -1387,7 +1387,7 @@ fn render_order_detail(
 
                     @if !detail.soft_rules.is_empty() {
                         div {
-                            h2 class="section-title" { "Controller records (" (detail.soft_rules.len()) ")" }
+                            h2 class="section-title" { "Head Chef records (" (detail.soft_rules.len()) ")" }
                             div class="table-wrap" {
                                 table class="data" {
                                     thead {
@@ -1421,7 +1421,7 @@ fn render_order_detail(
                         tr {
                             th { "Status" }
                             th { "Title" }
-                            th { "Issue / Child" }
+                            th { "Ticket / Child" }
                             th { "Updated" }
                         }
                     }

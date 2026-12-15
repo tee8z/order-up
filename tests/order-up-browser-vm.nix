@@ -6,10 +6,10 @@ let
     import json, os, shutil, stat, subprocess, tempfile, threading, uuid
     from pathlib import Path
 
-    verifier = str(Path(shutil.which("paseo-factory-check")).resolve())
+    verifier = str(Path(shutil.which("order-up-expo")).resolve())
     review_target = str(Path(shutil.which("order-up-review-browser")).resolve())
     inputs = Path("/var/lib/paseo-factory/inputs")
-    shared_work = Path("/var/lib/factory-coder/work")
+    shared_work = Path("/var/lib/order-up-cook/work")
 
     def prepare_review_checkout(run_id, session, base, bundle):
         dest = shared_work / run_id / "1" / "review" / session
@@ -90,7 +90,7 @@ let
                 browser={"page": 2, "save": 4}, result_format=1,
             )
             proc = subprocess.run(
-                ["/run/wrappers/bin/sudo", "-k", "-n", "-u", "factory-check", verifier],
+                ["/run/wrappers/bin/sudo", "-k", "-n", "-u", "order-up-expo", verifier],
                 input=json.dumps(request), text=True, capture_output=True, timeout=180,
             )
             result = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -122,7 +122,7 @@ let
                     profile_hash=planned["profile_hash"], stage_hash=planned["stage_hash"],
                 )
                 target_proc = subprocess.Popen(
-                    ["/run/wrappers/bin/sudo", "-k", "-n", "-u", "factory-check", review_target],
+                    ["/run/wrappers/bin/sudo", "-k", "-n", "-u", "order-up-expo", review_target],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 target_proc.stdin.write(json.dumps(launch) + "\n")
@@ -157,7 +157,7 @@ let
                 try:
                     env = dict(os.environ, PASEO_AGENT_CWD=str(checkout))
                     response = subprocess.check_output(
-                        ["factory-coder-codex", "exercise-form"], env=env, text=True, timeout=150
+                        ["order-up-cook-codex", "exercise-form"], env=env, text=True, timeout=150
                     )
                     results = list(map(json.loads, response.splitlines()))
                     assert results[0] == results[1] == {"step": 0}, results
@@ -178,7 +178,7 @@ in pkgs.testers.runNixOSTest {
     services.order-up = { enable = true; user = "operator"; };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1792;
-    services.factory-coder.codex = pkgs.writeShellScriptBin "codex" ''
+    services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" ''
       set -eu
       ask() { bash .git/order-up-browser.sh "$1"; }
       test "$1" = exercise-form
@@ -190,7 +190,7 @@ in pkgs.testers.runNixOSTest {
       ask '{"op":"check","criterion":"save"}'
       ask '{"op":"try","steps":[{"open":"/"}],"inspect":"#result"}'
     '';
-    services.factory-coder.claude = pkgs.writeShellScriptBin "claude" "exit 1";
+    services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     users.users.operator.isNormalUser = true;
     environment.systemPackages = [ pkgs.git ];
     systemd.services.browser-host-listener = {

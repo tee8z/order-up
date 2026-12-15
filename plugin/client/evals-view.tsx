@@ -224,7 +224,7 @@ function ModelScorecardCard({
           {rev && (
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
               <Pill
-                label={`Reviewer Eval (${rev.role}): ${rev.false_holds} false hold · ${rev.defects_passed} missed defect`}
+                label={`Sous Chef Eval (${rev.role}): ${rev.false_holds} false hold · ${rev.defects_passed} missed defect`}
                 color={
                   revClean
                     ? c.statusSuccess
@@ -716,7 +716,7 @@ export function EvalsView({
           <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 8 }}>
             {(
               [
-                { id: "review_eval", label: "Reviewer Eval (12 labeled diffs)" },
+                { id: "review_eval", label: "Sous Chef Eval (12 labeled diffs)" },
                 { id: "benchmark", label: "Coding Benchmark (pinned-SHA tasks)" },
               ] as const
             ).map((opt) => {
@@ -947,7 +947,7 @@ export function EvalsView({
               {launchMutation.isPending
                 ? "Starting…"
                 : launchKind === "review_eval"
-                  ? "Start Reviewer Eval"
+                  ? "Start Sous Chef Eval"
                   : "Start Coding Benchmark"}
             </Text>
           </Pressable>
@@ -1088,7 +1088,7 @@ export function EvalsView({
           02 · <Text style={{ color: PASS_BRASS }}>CATALOG</Text> · WHAT THESE EVALS TEST
         </Text>
 
-        {/* Reviewer Eval Suite */}
+        {/* Sous Chef Eval Suite */}
         {reviewerCatalog && (
           <View
             style={{
@@ -1334,7 +1334,7 @@ export function EvalsView({
                           </Text>
                           <Pill label={p.topology} color={EXCLUSIVE_VIOLET} c={c} />
                           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                            Coder: {formatProviderModel(p.coder_provider, p.coder_model)}
+                            Line Cook: {formatProviderModel(p.coder_provider, p.coder_model)}
                             {p.advisor_provider
                               ? ` · Advisor: ${formatProviderModel(p.advisor_provider, p.advisor_model)}`
                               : ""}
@@ -1430,7 +1430,7 @@ export function EvalsView({
             {(
               [
                 { id: "all", label: "All" },
-                { id: "review_eval", label: "Reviewer" },
+                { id: "review_eval", label: "Sous Chef" },
                 { id: "benchmark", label: "Benchmark" },
               ] as const
             ).map((opt) => {

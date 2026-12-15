@@ -3,7 +3,7 @@ let
   agyHandshake = pkgs.writeText "agy-acp-handshake.py" ''
     import json, subprocess, sys
     proc = subprocess.Popen(
-        ["factory-coder-antigravity-real", "acp", "--disable-telemetry"],
+        ["order-up-cook-antigravity-real", "acp", "--disable-telemetry"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     def rpc(id_, method, params):
@@ -39,7 +39,7 @@ let
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     srv = subprocess.Popen(
-        ["factory-coder-opencode-real", "serve", "--hostname", "127.0.0.1", "--port", "0"],
+        ["order-up-cook-opencode-real", "serve", "--hostname", "127.0.0.1", "--port", "0"],
         stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, preexec_fn=attach_tty,
     )
     os.close(slave)
@@ -210,7 +210,7 @@ let
     print("v2 policy verified")
   '';
 in pkgs.testers.runNixOSTest {
-  name = "factory-coder-adapters";
+  name = "order-up-cook-adapters";
   nodes.machine = {
     imports = [ factoryModule ];
     services.order-up = {
@@ -321,7 +321,7 @@ in pkgs.testers.runNixOSTest {
     machine.wait_for_unit("squid.service")
     machine.wait_for_unit("nftables.service")
     machine.wait_for_unit("coder-test-tls.service")
-    machine.wait_for_unit("factory-coder-providers.service", timeout=150)
+    machine.wait_for_unit("order-up-cook-providers.service", timeout=150)
     machine.succeed("touch /run/host-marker")
 
     operator = "runuser -u operator -- "
@@ -330,89 +330,89 @@ in pkgs.testers.runNixOSTest {
     assert "v2 policy verified" in machine.succeed("${pkgs.python3}/bin/python3 ${policyCheck}")
 
     # 2. Antigravity sandbox, managed settings, and proxy allowlist.
-    ag = json.loads(machine.succeed(operator + "factory-coder-antigravity"))
+    ag = json.loads(machine.succeed(operator + "order-up-cook-antigravity"))
     assert ag["agy_file_storage"] == "1" and ag["ssh_connection"] is True
     assert ag["host_marker"] is False and ag["proxy"] == "http://127.0.0.1:841"
     ag_settings = json.loads(ag["agy_settings"])
     assert "read_url(*)" in ag_settings["permissions"]["deny"]
     assert ag_settings["enableTerminalSandbox"] is False
-    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-antigravity https-via-proxy www.googleapis.com")
-    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-antigravity https-via-proxy daily-cloudcode-pa.googleapis.com")
-    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-antigravity https-via-proxy aicode.googleapis.com")
-    machine.fail(operator + "factory-coder-antigravity https-via-proxy other.invalid")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-antigravity https-via-proxy www.googleapis.com")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-antigravity https-via-proxy daily-cloudcode-pa.googleapis.com")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-antigravity https-via-proxy aicode.googleapis.com")
+    machine.fail(operator + "order-up-cook-antigravity https-via-proxy other.invalid")
 
     # 3. OpenCode refuses launch without key (except --version), then runs once key is stored.
-    assert "opencode probe" in machine.succeed(operator + "factory-coder-openrouter --version")
-    no_key = machine.fail(operator + "factory-coder-openrouter 2>&1")
+    assert "opencode probe" in machine.succeed(operator + "order-up-cook-openrouter --version")
+    no_key = machine.fail(operator + "order-up-cook-openrouter 2>&1")
     assert "No API key stored" in no_key, no_key
-    machine.succeed("printf 'sk-or-fixture-key\\n' | install -o factory-coder -g factory-coder -m 0600 /dev/stdin /var/lib/factory-coder/home/openrouter-api-key")
-    oc = json.loads(machine.succeed(operator + "factory-coder-openrouter"))
+    machine.succeed("printf 'sk-or-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/openrouter-api-key")
+    oc = json.loads(machine.succeed(operator + "order-up-cook-openrouter"))
     assert oc["opencode_key"] == "sk-or-fixture-key"
     assert oc["opencode_disable_fetch"] == "true" and oc["no_proxy"] == "127.0.0.1,localhost"
     oc_cfg = json.loads(oc["opencode_config"])
     assert oc_cfg["providers"]["openrouter"]["settings"]["apiKey"] == "{file:/etc/opencode-api-key}"
     assert "kimi-k3-fireworks-us" in oc_cfg["providers"]["openrouter"]["models"]
     assert oc_cfg["share"] == "disabled" and oc_cfg["update"] == "disable" and oc_cfg["agents"]["title"]["disabled"] is True
-    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-openrouter https-via-proxy openrouter.ai")
-    machine.fail(operator + "factory-coder-openrouter https-via-proxy other.invalid")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-openrouter https-via-proxy openrouter.ai")
+    machine.fail(operator + "order-up-cook-openrouter https-via-proxy other.invalid")
 
-    # 4. OpenCode loopback rule: operator can connect to factory-coder's listener,
-    #    while factory-coder still cannot initiate outbound connections to operator's port.
+    # 4. OpenCode loopback rule: operator can connect to order-up-cook's listener,
+    #    while order-up-cook still cannot initiate outbound connections to operator's port.
     machine.succeed("rm -f /tmp/oc-port")
-    # Put port file inside a checkout where operator and factory-coder can share it.
-    ws = "/var/lib/factory-coder/work/00000000-0000-4000-8000-000000000021/1/implement/00000000-0000-4000-8000-000000000022"
+    # Put port file inside a checkout where operator and order-up-cook can share it.
+    ws = "/var/lib/order-up-cook/work/00000000-0000-4000-8000-000000000021/1/implement/00000000-0000-4000-8000-000000000022"
     machine.succeed(operator + f"sh -c 'umask 027; mkdir -p {ws}/.git; chmod 2770 {ws}'")
-    machine.succeed(f"runuser -u operator -- env PASEO_AGENT_CWD={ws} sh -c 'factory-coder-openrouter listen-check {ws}/port >/dev/null 2>&1 &'")
+    machine.succeed(f"runuser -u operator -- env PASEO_AGENT_CWD={ws} sh -c 'order-up-cook-openrouter listen-check {ws}/port >/dev/null 2>&1 &'")
     machine.wait_until_succeeds(f"test -s {ws}/port", timeout=15)
     oc_port = machine.succeed(f"cat {ws}/port").strip()
     assert machine.succeed(operator + f"curl -sSf http://127.0.0.1:{oc_port}/") == "opencode-loopback-ok"
-    # Outbound from factory-coder to a port opened by operator must still be dropped.
+    # Outbound from order-up-cook to a port opened by operator must still be dropped.
     machine.succeed("runuser -u operator -- ${pkgs.python3}/bin/python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",18999)); s.listen(1); time.sleep(10)' >/dev/null 2>&1 &")
     machine.wait_until_succeeds("${pkgs.iproute2}/bin/ss -tln | grep -q 18999", timeout=10)
-    machine.fail(operator + "factory-coder-openrouter tcp-probe 127.0.0.1 18999")
+    machine.fail(operator + "order-up-cook-openrouter tcp-probe 127.0.0.1 18999")
 
     # 5. Gemini CLI adapter settings, key env, and proxy allowlist.
-    machine.succeed("printf 'gm-fixture-key\\n' | install -o factory-coder -g factory-coder -m 0600 /dev/stdin /var/lib/factory-coder/home/gemini-api-key")
-    gm = json.loads(machine.succeed(operator + "factory-coder-gemini"))
+    machine.succeed("printf 'gm-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/gemini-api-key")
+    gm = json.loads(machine.succeed(operator + "order-up-cook-gemini"))
     assert gm["gemini_key"] == "gm-fixture-key" and gm["no_browser"] == "1"
     gm_settings = json.loads(gm["gemini_settings"])
     assert "google_web_search" in gm_settings["tools"]["exclude"] and gm_settings["telemetry"]["enabled"] is False
-    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-gemini https-via-proxy generativelanguage.googleapis.com")
-    machine.fail(operator + "factory-coder-gemini https-via-proxy other.invalid")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-gemini https-via-proxy generativelanguage.googleapis.com")
+    machine.fail(operator + "order-up-cook-gemini https-via-proxy other.invalid")
 
     # 6. Paseo registration and env-conflict refusal (LAB-67 reconciler fix).
     stored = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
     assert stored["factory-antigravity"]["extends"] == "acp"
-    assert stored["factory-antigravity"]["command"] == ["/run/current-system/sw/bin/factory-coder-antigravity", "acp", "--disable-telemetry"]
+    assert stored["factory-antigravity"]["command"] == ["/run/current-system/sw/bin/order-up-cook-antigravity", "acp", "--disable-telemetry"]
     assert stored["factory-antigravity"]["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
     assert stored["factory-antigravity"]["options"]["auto_accept"] is True
     assert stored["factory-openrouter"]["extends"] == "opencode"
     assert stored["factory-openrouter"]["options"]["permission"]["webfetch"] == "deny"
     assert stored["factory-openrouter"]["models"] == [], stored["factory-openrouter"]
     assert stored["factory-gemini"]["extends"] == "acp" and stored["factory-gemini"]["enabled"] is False
-    machine.succeed(operator + "factory-coder-providers check factory-antigravity")
-    machine.succeed(operator + "factory-coder-providers check factory-openrouter")
-    machine.fail(operator + "factory-coder-providers check factory-gemini")
+    machine.succeed(operator + "order-up-cook-providers check factory-antigravity")
+    machine.succeed(operator + "order-up-cook-providers check factory-openrouter")
+    machine.fail(operator + "order-up-cook-providers check factory-gemini")
 
     # Inject an unmanaged env key and nested options.permission key, reload Paseo so live
     # and persisted configs match, and confirm apply refuses BEFORE patching.
     machine.succeed(operator + "${pkgs.nodejs}/bin/node ${paseoPatchFixture}")
     machine.succeed("systemctl restart paseo.service")
     machine.wait_until_succeeds(operator + "${daemon}/bin/paseo provider ls --json >/dev/null", timeout=60)
-    conflict = machine.fail(operator + "factory-coder-providers apply 2>&1")
+    conflict = machine.fail(operator + "order-up-cook-providers apply 2>&1")
     assert "Review conflicting settings on factory-" in conflict, conflict
     after_all = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
     assert after_all["factory-antigravity"]["env"].get("EXTRA_OPERATOR_VAR") == "1", after_all
     assert after_all["factory-openrouter"]["options"]["permission"].get("bash") == "allow", after_all
 
     # 7. Real antigravity-cli and opencode binaries initialize cleanly inside bwrap.
-    assert "${antigravity.version}" in machine.succeed(operator + "factory-coder-antigravity-real --version", timeout=60)
+    assert "${antigravity.version}" in machine.succeed(operator + "order-up-cook-antigravity-real --version", timeout=60)
     agy_out = machine.succeed(operator + f"env PASEO_AGENT_CWD={ws} timeout 60s ${pkgs.python3}/bin/python3 ${agyHandshake} {ws}", timeout=75)
     assert "agy real acp ok:" in agy_out, agy_out
-    assert "${opencode.version}" in machine.succeed(operator + "factory-coder-opencode-real --version", timeout=60)
-    machine.succeed("printf 'sk-or-fixture-key\\n' | install -o factory-coder -g factory-coder -m 0600 /dev/stdin /var/lib/factory-coder/home/opencode-real-api-key")
+    assert "${opencode.version}" in machine.succeed(operator + "order-up-cook-opencode-real --version", timeout=60)
+    machine.succeed("printf 'sk-or-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/opencode-real-api-key")
     # opencode serve must refuse without OPENCODE_PASSWORD.
-    no_pw = machine.fail(operator + f"env PASEO_AGENT_CWD={ws} factory-coder-opencode-real serve --hostname 127.0.0.1 --port 0 2>&1")
+    no_pw = machine.fail(operator + f"env PASEO_AGENT_CWD={ws} order-up-cook-opencode-real serve --hostname 127.0.0.1 --port 0 2>&1")
     assert "requires OPENCODE_PASSWORD" in no_pw, no_pw
     # Launch opencode serve under a PTY (--port 0), query models, and verify clean Ctrl-C teardown through setuid sudo.
     oc_out = machine.succeed(operator + f"env PASEO_AGENT_CWD={ws} timeout 70s ${pkgs.python3}/bin/python3 ${ocHandshake}", timeout=80)

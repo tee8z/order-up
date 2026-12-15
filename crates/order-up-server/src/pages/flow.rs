@@ -244,7 +244,7 @@ fn render_flow_fragment(
     let shared = &map.shared;
     let capacity_stats = [
         StatItem {
-            label: "Controller coding",
+            label: "Line Cook slots",
             value: format!("{} / {}", shared.coding.running, shared.coding.limit),
             sub: Some(if shared.coding.cleanup > 0 {
                 format!("managed slots · {} cleanup", shared.coding.cleanup)
@@ -258,13 +258,16 @@ fn render_flow_fragment(
             },
         },
         StatItem {
-            label: "Controller verify slot",
+            label: "Expeditor slots",
             value: format!(
                 "{} / {}",
                 shared.builder.checking.len(),
                 shared.builder.limit
             ),
-            sub: Some(format!("{} queued (controller)", shared.builder.waiting)),
+            sub: Some(format!(
+                "{} queued for verification",
+                shared.builder.waiting
+            )),
             class: if shared.builder.waiting > 0 {
                 "warn"
             } else {
@@ -321,6 +324,7 @@ fn render_flow_fragment(
                 }
             }
 
+            h2 class="section-title" { "Kitchen Brigade" }
             (stat_strip(&capacity_stats))
 
             @if map.targets.is_empty() {

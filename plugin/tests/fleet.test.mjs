@@ -262,10 +262,10 @@ test("fleet formatting and URL sanitization helpers work cleanly", () => {
   assert.equal(formatCompactTokens(840), "840");
   assert.equal(formatCompactTokens(12_400), "12.4k");
   assert.equal(formatCompactTokens(1_500_000), "1.5M");
-  assert.equal(formatTopologyLabel("coder_advisor"), "coder + advisor");
-  assert.equal(formatTopologyLabel("recon_coder_advisor"), "recon + coder + advisor");
+  assert.equal(formatTopologyLabel("coder_advisor"), "Line Cook + advisor");
+  assert.equal(formatTopologyLabel("recon_coder_advisor"), "recon + Line Cook + advisor");
   assert.equal(formatTopologyLabel(""), null);
-  assert.equal(formatEvalKindLabel("review_eval"), "Reviewer Eval");
+  assert.equal(formatEvalKindLabel("review_eval"), "Sous Chef Eval");
   assert.equal(formatEvalKindLabel("benchmark"), "Benchmark");
 });
 

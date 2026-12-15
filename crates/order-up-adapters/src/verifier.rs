@@ -34,7 +34,7 @@ pub const MAX_DIAGNOSTIC_TAIL_LINES: usize = 200;
 
 /// Default sudo wrapper and verifier symlink on NixOS `builder`.
 pub const DEFAULT_SUDO_BIN: &str = "/run/wrappers/bin/sudo";
-pub const DEFAULT_VERIFIER_LINK: &str = "/run/current-system/sw/bin/paseo-factory-check";
+pub const DEFAULT_VERIFIER_LINK: &str = "/run/current-system/sw/bin/order-up-expo";
 pub const DEFAULT_SYSTEMD_RUN_BIN: &str = "/run/current-system/sw/bin/systemd-run";
 pub const DEFAULT_SYSTEMCTL_BIN: &str = "/run/current-system/sw/bin/systemctl";
 pub const DEFAULT_GATE_CLEANUP_BIN: &str = "/run/current-system/sw/bin/lab-gate-cleanup";
@@ -60,7 +60,7 @@ const GATE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 static VERIFIER_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Resolve the sudoers-matching immutable store path of `paseo-factory-check`
+/// Resolve the sudoers-matching immutable store path of `order-up-expo`
 /// (`factory.py::verifier_command`).
 pub fn resolve_default_verifier_argv() -> AdapterResult<Vec<String>> {
     let resolved = std::fs::canonicalize(DEFAULT_VERIFIER_LINK)?;
@@ -69,7 +69,7 @@ pub fn resolve_default_verifier_argv() -> AdapterResult<Vec<String>> {
         "-k".to_string(),
         "-n".to_string(),
         "-u".to_string(),
-        "factory-check".to_string(),
+        "order-up-expo".to_string(),
         resolved.to_string_lossy().into_owned(),
     ])
 }
@@ -265,7 +265,7 @@ async fn probe_user_systemd_manager(systemctl_bin: &str, timeout: Duration) -> b
 /// Requires `systemd-run`, `systemctl`, and `lab-gate-cleanup` to be resolvable
 /// and the user systemd manager to be reachable; otherwise falls back to direct
 /// execution. Uses `lab-gate-verifier-<id>.service` so `lab-gate-cleanup` can
-/// drain cross-UID `factory-check` descendants on `ExecStopPost` and teardown.
+/// drain cross-UID `order-up-expo` descendants on `ExecStopPost` and teardown.
 fn wrap_verifier_argv_with(
     argv: &[String],
     env: SystemdWrapperEnv<'_>,
@@ -406,7 +406,7 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
     )
 }
 
-/// Request envelope serialized to `paseo-factory-check` over stdin.
+/// Request envelope serialized to `order-up-expo` over stdin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifierRequest {
     pub head: String,
@@ -1106,7 +1106,7 @@ fn parse_optional_u64(val: Option<&Value>) -> AdapterResult<Option<u64>> {
     }
 }
 
-/// Async trait abstracting privileged `paseo-factory-check` execution.
+/// Async trait abstracting privileged `order-up-expo` execution.
 #[async_trait]
 pub trait Verifier: Send + Sync {
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>>;
@@ -1120,7 +1120,7 @@ pub trait Verifier: Send + Sync {
     ) -> AdapterResult<VerificationOutcome>;
 }
 
-/// Production verifier runner invoking `/run/wrappers/bin/sudo -k -n -u factory-check <verifier>`
+/// Production verifier runner invoking `/run/wrappers/bin/sudo -k -n -u order-up-expo <verifier>`
 /// (or a custom argv in tests).
 #[derive(Debug, Clone)]
 pub struct FactoryCheckRunner {
@@ -1475,7 +1475,7 @@ impl Default for RemoteCiVerifierConfig {
 
 /// Rootless / cloud-runtime verifier for hosted Paseo daemons (`runtime = "remote"`).
 ///
-/// Avoids host-specific `sudo -u factory-check` calls. When constructed with a
+/// Avoids host-specific `sudo -u order-up-expo` calls. When constructed with a
 /// [`GitHub`] client via [`RemoteCiVerifier::with_github`], polls GitHub check runs
 /// and commit statuses for the candidate commit SHA and returns real
 /// [`VerificationOutcome::Passed`] or [`VerificationOutcome::StageFailed`] evidence
@@ -1833,7 +1833,7 @@ async fn stop_transient_verifier_unit(transient: &TransientVerifierUnit) -> bool
     };
 
     // Always invoke the privileged gate cleanup helper to drain any cross-UID
-    // `factory-check` descendants that user `systemd` cannot signal directly.
+    // `order-up-expo` descendants that user `systemd` cannot signal directly.
     let cleanup_args = [
         "-k",
         "-n",
@@ -1960,7 +1960,7 @@ async fn terminate_verifier(
     }
 
     // 2. Now that the launcher is reaped, stop the transient unit and drain
-    //    any cross-UID `factory-check` descendants from its cgroup.
+    //    any cross-UID `order-up-expo` descendants from its cgroup.
     match transient {
         Some(transient) => stop_transient_verifier_unit(transient).await,
         None => true,
@@ -2514,8 +2514,8 @@ mod systemd_slice_tests {
             "-k".to_string(),
             "-n".to_string(),
             "-u".to_string(),
-            "factory-check".to_string(),
-            "/nix/store/abc-paseo-factory-check/bin/paseo-factory-check".to_string(),
+            "order-up-expo".to_string(),
+            "/nix/store/abc-order-up-expo/bin/order-up-expo".to_string(),
         ]
     }
 
@@ -2588,8 +2588,8 @@ mod systemd_slice_tests {
                 "-k",
                 "-n",
                 "-u",
-                "factory-check",
-                "/nix/store/abc-paseo-factory-check/bin/paseo-factory-check",
+                "order-up-expo",
+                "/nix/store/abc-order-up-expo/bin/order-up-expo",
             ]
         );
 

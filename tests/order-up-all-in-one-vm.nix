@@ -26,8 +26,8 @@ pkgs.testers.runNixOSTest {
       ("# site registry\n" + builtins.readFile ../factory/projects.toml);
     services.order-up.verifier.monitoringFile = pkgs.writeText "site-monitoring.toml"
       ("# site monitors\n" + builtins.readFile ../factory/monitoring.toml);
-    services.factory-coder.codex = pkgs.writeShellScriptBin "codex" "exit 1";
-    services.factory-coder.claude = pkgs.writeShellScriptBin "claude" "exit 1";
+    services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" "exit 1";
+    services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     system.stateVersion = "26.05";
 
     environment.systemPackages = [ pkgs.curl pkgs.sqlite ];
@@ -39,7 +39,18 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
 
-    verifier = machine.succeed("readlink -f $(command -v paseo-factory-check)").strip()
+    # Each role owns a private directory that the other cannot enter.
+    cook_uid = machine.succeed("id -u order-up-cook").strip()
+    expo_uid = machine.succeed("id -u order-up-expo").strip()
+    assert cook_uid != expo_uid and "0" not in (cook_uid, expo_uid)
+    for user, own, other in [
+        ("order-up-cook", "/var/lib/order-up-cook/home", "/var/lib/paseo-factory/checks"),
+        ("order-up-expo", "/var/lib/paseo-factory/checks", "/var/lib/order-up-cook/home"),
+    ]:
+        machine.succeed(f"runuser -u {user} -- test -w {own}")
+        machine.fail(f"runuser -u {user} -- test -x {other}")
+
+    verifier = machine.succeed("readlink -f $(command -v order-up-expo)").strip()
     data = verifier.rsplit("/", 2)[0] + "/share/order-up"
     machine.succeed(f"grep -Fx '# site registry' {data}/projects.toml")
     machine.succeed(f"grep -Fx '# site monitors' {data}/monitoring.toml")

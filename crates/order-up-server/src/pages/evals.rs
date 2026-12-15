@@ -207,7 +207,7 @@ fn render_evals_page(
                     div class="grid-cards" {
                         form class="item-card" method="post" action="/evals/run" {
                             input type="hidden" name="kind" value="review_eval";
-                            strong { "Reviewer Eval (" (catalog.reviewer_eval.cases.len()) " labeled diffs)" }
+                            strong { "Sous Chef Eval (" (catalog.reviewer_eval.cases.len()) " labeled diffs)" }
                             p class="muted small" { "Compare baseline vs challenger reviewer across the labeled diff corpus (all 4 provider/model fields required)." }
                             label class="small" {
                                 "Baseline provider"
@@ -229,7 +229,7 @@ fn render_evals_page(
                                 "Single case ID (optional)"
                                 input type="text" name="case_id" placeholder="blank runs full corpus";
                             }
-                            button class="btn primary" type="submit" { "Start Reviewer Eval" }
+                            button class="btn primary" type="submit" { "Start Sous Chef Eval" }
                         }
 
                         form class="item-card" method="post" action="/evals/run" {
@@ -269,10 +269,10 @@ fn render_evals_page(
                             tr {
                                 th { "Provider · Model" }
                                 th { "Live coding" }
-                                th { "Independent review" }
+                                th { "Sous Chef review" }
                                 th { "Builder gates" }
                                 th { "Advisor" }
-                                th { "Latest Reviewer Eval" }
+                                th { "Latest Sous Chef Eval" }
                                 th { "Benchmarks (by topology)" }
                             }
                         }
@@ -466,7 +466,7 @@ fn render_evals_page(
                                         tr {
                                             th { "Profile" }
                                             th { "Topology" }
-                                            th { "Coder" }
+                                            th { "Line Cook" }
                                             th { "Advisor / Recon" }
                                             th { "Description" }
                                         }
@@ -534,7 +534,7 @@ fn render_evals_page(
                 h2 { "03 · Persisted eval run history" }
                 div class="tabs" {
                     a class=(if kind_filter.is_none() { "tab active" } else { "tab" }) href=(format!("/evals?days={}", report.window_days)) { "All" }
-                    a class=(if kind_filter == Some(EvalKind::ReviewEval) { "tab active" } else { "tab" }) href=(format!("/evals?days={}&kind=review_eval", report.window_days)) { "Reviewer Eval" }
+                    a class=(if kind_filter == Some(EvalKind::ReviewEval) { "tab active" } else { "tab" }) href=(format!("/evals?days={}&kind=review_eval", report.window_days)) { "Sous Chef Eval" }
                     a class=(if kind_filter == Some(EvalKind::Benchmark) { "tab active" } else { "tab" }) href=(format!("/evals?days={}&kind=benchmark", report.window_days)) { "Benchmark" }
                 }
             }
@@ -791,8 +791,8 @@ pub async fn launch_form(
             &state,
             &headers,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Controller unavailable",
-            "Controller is not attached to this order-up-server instance.",
+            "Head Chef unavailable",
+            "The Head Chef is not attached to this order-up-server instance.",
         )
         .await;
     };
@@ -801,7 +801,7 @@ pub async fn launch_form(
             &state,
             &headers,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Controller offline",
+            "Head Chef offline",
             "The controller heartbeat is stale; evaluation launches are unavailable until the controller is live.",
         )
         .await;

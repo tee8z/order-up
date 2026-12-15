@@ -274,7 +274,7 @@ fn render_orders_board(
                     table class="data" {
                         thead {
                             tr {
-                                th { "Order / Issue" }
+                                th { "Order / Ticket" }
                                 th { "Title" }
                                 th class="col-status-desktop" { "Status" }
                                 th class="col-secondary" { "Kind" }
@@ -339,7 +339,7 @@ fn render_orders_board(
                     table class="data" {
                         thead {
                             tr {
-                                th { "Order / Issue" }
+                                th { "Order / Ticket" }
                                 th { "Title" }
                                 th class="col-status-desktop" { "Outcome" }
                                 th class="col-secondary" { "PR" }

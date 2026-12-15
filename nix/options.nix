@@ -142,7 +142,7 @@ let
         default = providersLib.defaultCredentialFile name config.adapter;
         defaultText = lib.literalExpression "default credential file name for the chosen adapter";
         description = ''
-          Filename under `/var/lib/factory-coder/home` for file-backed API keys
+          Filename under `/var/lib/order-up-cook/home` for file-backed API keys
           or setup tokens, or `null` when the adapter keeps its sign-in inside
           its own state directory.
         '';
@@ -190,7 +190,7 @@ in
       default = false;
       description = ''
         Install order up's host parts: the isolated verifier account and
-        `paseo-factory-check`, the gate cleanup helper, the isolated coding
+        `order-up-expo`, the gate cleanup helper, the isolated coding
         account with its launcher and model proxy, browser review, and the
         provider registry (when `services.order-up.paseo.package` is set).
       '';
@@ -244,8 +244,8 @@ in
       };
       package = lib.mkOption {
         type = lib.types.nullOr lib.types.package;
-        default = config.services.factory-coder.daemonPackage;
-        defaultText = lib.literalExpression "config.services.factory-coder.daemonPackage";
+        default = config.services.order-up-cook.daemonPackage;
+        defaultText = lib.literalExpression "config.services.order-up-cook.daemonPackage";
         description = ''
           The local Paseo daemon package. The provider registry loads its client
           and its local credential reader. Without it, no registry is installed.
@@ -578,7 +578,7 @@ in
         Model providers configured by the runner of order up. Each entry selects
         a reviewed agent CLI adapter (`codex`, `claude`, `antigravity`, `opencode`,
         or `gemini`), pins its models and model families, and lists the proxy
-        hosts it may reach. When empty, the legacy `services.factory-coder`
+        hosts it may reach. When empty, the legacy `services.order-up-cook`
         options (`codex`, `claude`, `enabledProviders`) apply.
       '';
     };
