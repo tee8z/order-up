@@ -97,12 +97,20 @@ Keep the dashboard private. Read the [security guide](SECURITY.md) before enabli
 With the controller enabled, register `order-up advisor-mcp` as a stdio server for a trusted owner client. You can also send one request from the shell. Replace `order-up` in the arguments with the target key from your projects file.
 
 ```sh
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"history_search","arguments":{"target_id":"order-up","query":"clippy failed"}}}' | order-up advisor-mcp
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"history_search","arguments":{"target_id":"order-up","query":"PR 16"}}}' | order-up advisor-mcp
 ```
 
-Use `history_read` with the same `target_id` and a hit’s `run_id`, `attempt` and `seq` to inspect nearby events and related lesson IDs. Use `history_query` with the target and optional run or attempt filters to compare stage failures, fresh passes and replays. A verifier event may include the commit prefix it checked. Always verify the current change independently.
+Use `history_read` with the same `target_id` and the citation from a hit.
 
-The owner bridge can read any configured target. Each call matches the current target profile, so changing that profile can hide older runs. Search rebuilds a private SQLite FTS5 index in memory from scrubbed controller and verifier summaries. It samples up to 1,024 eligible events from the latest 512 events per run across the 64 most recently inserted runs. Counts describe this sample. Raw agent messages and tool calls are excluded.
+| Citation | What it shows |
+| --- | --- |
+| `receipt_id` | PR, revision and verified stages. A carried receipt is marked `reused`. |
+| `queue_id` | Recorded verification or check failure for a dequeued PR. Log tails and retry commands stay private. |
+| `run_id`, `attempt`, `seq` | Nearby agent-run events and related lesson IDs. |
+
+`history_query` lists up to 25 recent PR records separately from agent attempts. A run or attempt filter limits the response to agent history. A passing receipt does not prove that the PR merged. Always verify the current change independently.
+
+The owner bridge can read any configured target. Receipts require the current target, repository and profile digest. Queue failures record only target and repository. The in-memory index includes up to 256 receipts, 128 queue failures and 1,024 scrubbed events from the last 512 events per run across 64 runs. Standalone failures without a stored failure card are unavailable. Raw agent messages and tool calls are excluded.
 
 ## License
 

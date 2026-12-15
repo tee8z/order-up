@@ -1676,6 +1676,7 @@ async fn replayable_harness_degrades_gracefully_on_pre_0013_database() {
     let unavailable = read_db
         .history(
             "demo",
+            "example/demo",
             "hash",
             order_up_db::history::HistoryRequest::Search {
                 query: "test".into(),
@@ -1684,6 +1685,8 @@ async fn replayable_harness_degrades_gracefully_on_pre_0013_database() {
         .await
         .unwrap();
     assert_eq!(unavailable["available"], false);
+    assert_eq!(unavailable["attempt_events_available"], false);
+    assert_eq!(unavailable["sample_verifications"], 0);
     assert!(read_db
         .list_attempt_events("r-old", Some(1), 10)
         .await
@@ -1776,13 +1779,15 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
         .unwrap();
     }
     let search = |q: &str| Search { query: q.into() };
-    let read = |id: &str, seq| Read {
-        run_id: id.into(),
-        attempt: 1,
-        seq,
+    let read = |id: &str, seq| {
+        Read(order_up_db::history::Citation::Event {
+            run_id: id.into(),
+            attempt: 1,
+            seq,
+        })
     };
     let hits = reader
-        .history(scope.0, scope.1, search("clippy failed"))
+        .history(scope.0, "example/demo", scope.1, search("clippy failed"))
         .await
         .unwrap();
     let hits = hits["result"]["hits"].as_array().unwrap();
@@ -1792,12 +1797,15 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
     assert_eq!(hits[0]["head_prefix"], "0123456789ab");
     assert!(!hits[0].to_string().contains("hiddenvalue"));
     for q in ["hiddenvalue", "transcript"] {
-        let result = reader.history(scope.0, scope.1, search(q)).await.unwrap();
+        let result = reader
+            .history(scope.0, "example/demo", scope.1, search(q))
+            .await
+            .unwrap();
         assert_eq!(result["result"]["hits"], serde_json::json!([]));
     }
     for (id, seq) in [("other", 1), ("retargeted", 1), ("mine", 2), ("missing", 1)] {
         let result = reader
-            .history(scope.0, scope.1, read(id, seq))
+            .history(scope.0, "example/demo", scope.1, read(id, seq))
             .await
             .unwrap();
         assert_eq!(result["result"]["events"], serde_json::json!([]));
@@ -1813,7 +1821,7 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
     .await
     .unwrap();
     let result = reader
-        .history(scope.0, scope.1, read("mine", 1))
+        .history(scope.0, "example/demo", scope.1, read("mine", 1))
         .await
         .unwrap();
     let window = &result["result"]["events"];
@@ -1826,6 +1834,7 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
     let result = reader
         .history(
             scope.0,
+            "example/demo",
             scope.1,
             Query {
                 run_id: None,
@@ -1840,9 +1849,12 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
     assert_eq!(rows[0]["stage_passes"], 1);
     assert_eq!(rows[0]["replayed"], 1);
     assert_eq!(rows[1]["stage_failures"], 1);
-    assert!(reader.history(scope.0, "", search("test")).await.is_err());
     assert!(reader
-        .history(scope.0, scope.1, search("***"))
+        .history(scope.0, "example/demo", "", search("test"))
+        .await
+        .is_err());
+    assert!(reader
+        .history(scope.0, "example/demo", scope.1, search("***"))
         .await
         .is_err());
     close_writer(writer).await;
@@ -1919,4 +1931,135 @@ async fn lesson_reuse_filters_age_and_newer_decisions_without_erasing_history() 
         7
     );
     close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn history_cites_scoped_pr_evidence_without_agent_attempts() {
+    use order_up_db::history::{Citation, HistoryRequest};
+    use serde_json::json;
+    use sqlx::ConnectOptions as _;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pr-history.sqlite3");
+    order_up_db::migrations::execute(order_up_db::migrations::Command {
+        action: order_up_db::migrations::Action::Up,
+        path: path.clone(),
+        target: Some(12),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let head = "a".repeat(40);
+    for (id, target, repo, profile, source) in [
+        (1, "demo", "org/demo", "current", "pr_verify"),
+        (2, "demo", "org/demo", "current", "land_queue"),
+        (3, "demo", "org/private", "current", "land_queue"),
+        (4, "other", "org/demo", "current", "pr_verify"),
+        (5, "demo", "org/demo", "previous", "pr_verify"),
+    ] {
+        let scope = if id == 2 {
+            json!({"carry_from_receipt_id":1})
+        } else {
+            json!({"private":"excluded"})
+        };
+        sqlx::query(
+            "INSERT INTO verification_receipts
+          (id,target_id,repository,profile_hash,source,commit_sha,pr_number,scope_json,
+           base_sha,tree_sha,policy_hash,tier,verified_at,changed_paths_json,passed_stages_json)
+          VALUES (?,?,?,?,?,?,16,?,'base','tree','policy','pr','2026-12-15T00:01:00+00:00',?,?)",
+        )
+        .bind(id)
+        .bind(target)
+        .bind(repo)
+        .bind(profile)
+        .bind(source)
+        .bind(&head)
+        .bind(scope.to_string())
+        .bind(r#"["excluded.rs"]"#)
+        .bind(r#"["fmt","clippy","ghp_excluded"]"#)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    for (id, repo, kind) in [
+        (1, "org/demo", "verification_failed"),
+        (2, "org/secret", "checks_failed"),
+        (3, "org/demo", "conflict"),
+    ] {
+        let card =
+            json!({"kind":kind,"stage":"clippy","tail":"excluded","retry_command":"excluded"});
+        sqlx::query("INSERT INTO land_queue
+          (id,repository,target_id,pr_number,pr_url,branch,base_branch,queued_head,state,queued_at,updated_at,failure_card)
+          VALUES (?,?,'demo',16,'private','branch','main',?,'dequeued','ts','2026-12-15T00:00:00+00:00',?)")
+          .bind(id).bind(repo).bind(&head).bind(card.to_string()).execute(&mut conn).await.unwrap();
+    }
+    let reader = order_up_db::OrderUpReadDb::open(&path).await.unwrap();
+    let history = |request| reader.history("demo", "org/demo", "current", request);
+    let results = history(HistoryRequest::Search {
+        query: "PR #16 clippy".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(results["sample_events"], 0);
+    assert_eq!(results["sample_verifications"], 3);
+    let hits = results["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert!(!results.to_string().contains("excluded"));
+    for hit in hits {
+        assert_eq!(hit["pr_number"], 16);
+        assert_eq!(hit["revision"], head);
+        assert!(hit.get("attempt").is_none());
+        assert!(hit.get("run_id").is_none());
+    }
+    for (id, outcome) in [(1, "passed"), (2, "reused")] {
+        let result = history(HistoryRequest::Read(Citation::Receipt { receipt_id: id }))
+            .await
+            .unwrap();
+        assert_eq!(result["result"]["verification"]["outcome"], outcome);
+        assert!(!result.to_string().contains("excluded"));
+    }
+    let failure = history(HistoryRequest::Read(Citation::Failure { queue_id: 1 }))
+        .await
+        .unwrap();
+    assert_eq!(failure["result"]["verification"]["outcome"], "failed");
+    for citation in [
+        Citation::Receipt { receipt_id: 3 },
+        Citation::Receipt { receipt_id: 4 },
+        Citation::Receipt { receipt_id: 5 },
+        Citation::Failure { queue_id: 2 },
+        Citation::Failure { queue_id: 3 },
+    ] {
+        let denied = history(HistoryRequest::Read(citation)).await.unwrap();
+        assert_eq!(denied["result"], json!({"verification":null}));
+    }
+    let summary = history(HistoryRequest::Query {
+        run_id: None,
+        attempt: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary["result"]["attempts"], json!([]));
+    assert_eq!(
+        summary["result"]["verifications"].as_array().unwrap().len(),
+        3
+    );
+    let filtered = history(HistoryRequest::Query {
+        run_id: Some("missing".into()),
+        attempt: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(filtered["sample_verifications"], 0);
+    assert!(filtered["result"].get("verifications").is_none());
+    assert!(serde_json::from_value::<HistoryRequest>(
+        json!({"history_read":{"queue_id":1,"receipt_id":2}})
+    )
+    .is_err());
 }
