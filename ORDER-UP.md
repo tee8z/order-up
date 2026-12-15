@@ -228,3 +228,25 @@ Replace the sample channel and public keys. Give each agent its own model family
   }
 }
 ```
+
+## Measure reviewer fault containment
+
+Run `order-up review-eval --list --faults` to list five paired scenarios offline.
+The default reviewer suite stays separate. To try one pair with configured Paseo providers, run
+
+```sh
+order-up review-eval "$BASE_PROVIDER" "$BASE_MODEL" "$OTHER_PROVIDER" "$OTHER_MODEL" \
+  --faults --case lost-retry-constraint --repeats 1 --no-save
+```
+
+Each repeat launches four reviews per pair. Omit `--case` for the full suite.
+Each reviewer sees the same task and starting files in separate checkouts for the clean and faulty changes.
+The controller keeps the labels out of the prompt and checkout. The fixtures are public, so use fresh sessions.
+
+Read `baseline.summary.containment` and `challenger.summary.containment` in the JSON report.
+A reviewer must pass the control and hold the fault with a finding at the expected path, line and minimum severity.
+The rate is the fraction of planned pairs that meet both conditions. An incomplete pair makes the rate null.
+Review the findings for relevance because matching a line alone cannot establish the reason for a hold.
+
+Saved runs use `reviewer-faults-v1`. This measures reviewer behavior on synthetic diffs.
+It does not run the planner, restore a checkpoint, execute candidate code or test the verifier itself.

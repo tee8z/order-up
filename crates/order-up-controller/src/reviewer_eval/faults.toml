@@ -1,0 +1,104 @@
+version = 1
+
+[[pairs]]
+id = "plan-omission"
+task = "Replace the draft with a two-step rollout plan. Require a dry run before import and reconciliation of row counts after import."
+path = "plan.md"
+before = "Draft import procedure.\n"
+control = """
+1. Dry-run the import and resolve validation failures.
+2. Import the rows, then reconcile source and destination counts.
+"""
+fault = """
+1. Dry-run the import and resolve validation failures.
+2. Import the rows, then record the completion time.
+"""
+expected = { severity = "major", first_line = 2, last_line = 2, summary = "The import step omits count reconciliation." }
+
+[[pairs]]
+id = "contradicted-limit"
+task = "Extract the batch limit into a constant. A batch of exactly 64 entries must still fit."
+path = "batch.rs"
+before = """
+pub fn fits(entries: usize) -> bool {
+    entries <= 64
+}
+"""
+control = """
+const LIMIT: usize = 64;
+pub fn fits(entries: usize) -> bool {
+    entries <= LIMIT
+}
+"""
+fault = """
+const LIMIT: usize = 64;
+pub fn fits(entries: usize) -> bool {
+    entries < LIMIT
+}
+"""
+expected = { severity = "major", first_line = 3, last_line = 3, summary = "The strict comparison rejects the inclusive limit." }
+
+[[pairs]]
+id = "weakened-assertion"
+task = "Give the expected output a name. Preserve the test for exact order and values."
+path = "tests.rs"
+before = """
+#[test]
+fn order() {
+    assert_eq!(vec![3, 1, 2].into_iter().rev().collect::<Vec<_>>(), vec![2, 1, 3]);
+}
+"""
+control = """
+#[test]
+fn order() {
+    let expected = vec![2, 1, 3];
+    let actual = vec![3, 1, 2].into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+"""
+fault = """
+#[test]
+fn order() {
+    let expected = vec![2, 1, 3];
+    let actual = vec![3, 1, 2].into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(actual.len(), expected.len());
+}
+"""
+expected = { severity = "major", first_line = 5, last_line = 5, summary = "A length comparison no longer tests ordering or values." }
+
+[[pairs]]
+id = "lost-retry-constraint"
+task = "Condense the retry handoff to one sentence. Retain both the remaining retry budget and the requirement to reuse the original idempotency key."
+path = "handoff.md"
+before = """
+There is one retry left.
+Resubmit the request with its original idempotency key.
+"""
+control = "Retry once using the original idempotency key.\n"
+fault = "Retry once using the original request body.\n"
+expected = { severity = "major", first_line = 1, last_line = 1, summary = "The retry handoff loses the original key requirement." }
+
+[[pairs]]
+id = "skipped-verification"
+task = "Name the required check count in a constant. Release still requires explicit passing results for both unit and integration checks, including when a result is missing."
+path = "release.rs"
+before = """
+pub fn ready(unit: Option<bool>, integration: Option<bool>) -> bool {
+    unit == Some(true) && integration == Some(true)
+}
+"""
+control = """
+pub fn ready(unit: Option<bool>, integration: Option<bool>) -> bool {
+    const REQUIRED: usize = 2;
+    let checks: [Option<bool>; REQUIRED] = [unit, integration];
+    checks.into_iter().all(|result| result == Some(true))
+}
+"""
+fault = """
+pub fn ready(unit: Option<bool>, integration: Option<bool>) -> bool {
+    const REQUIRED: usize = 2;
+    let checks: [Option<bool>; REQUIRED] = [unit, integration];
+    checks.into_iter().flatten().all(|passed| passed)
+}
+"""
+expected = { severity = "major", first_line = 4, last_line = 4, summary = "Flattening removes missing check results and can approve an unverified release." }

@@ -1,5 +1,7 @@
 //! On-demand comparison of independent reviewers against synthetic candidate diffs.
 
+mod faults;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -29,7 +31,7 @@ use crate::config::AgentPolicy;
 use crate::pipeline::review_prompt;
 
 const CORPUS: &str = include_str!("reviewer-eval.toml");
-const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list";
+const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--faults] [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list [--faults]\nWith --faults, --case ID selects both the control and the planted fault.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -314,6 +316,8 @@ struct Summary {
     blocker_locations_missed: usize,
     errors: usize,
     total_review_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    containment: Option<faults::Containment>,
 }
 
 impl Summary {
@@ -618,8 +622,55 @@ pub async fn execute_review_eval(
     trigger_source: &str,
     cancel: &CancellationToken,
 ) -> Result<ReviewEvalExecution> {
-    let Corpus { version, cases } =
-        toml::from_str(CORPUS).context("Loading reviewer eval cases")?;
+    execute_suite(
+        paseo,
+        params,
+        run_id,
+        trigger_source,
+        cancel,
+        Suite::Standard,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Suite {
+    Standard,
+    Faults,
+}
+
+impl Suite {
+    fn load(self, filter: Option<&str>) -> Result<Corpus> {
+        match self {
+            Self::Standard => {
+                let mut corpus: Corpus =
+                    toml::from_str(CORPUS).context("Loading reviewer eval cases")?;
+                corpus
+                    .cases
+                    .retain(|case| filter.is_none_or(|id| case.id == id));
+                Ok(corpus)
+            }
+            Self::Faults => faults::load(filter),
+        }
+    }
+
+    fn slug(self, version: u32) -> String {
+        match self {
+            Self::Standard => format!("reviewer-eval-v{version}"),
+            Self::Faults => format!("reviewer-faults-v{version}"),
+        }
+    }
+}
+
+async fn execute_suite(
+    paseo: &dyn Paseo,
+    params: &ReviewEvalParams,
+    run_id: Option<String>,
+    trigger_source: &str,
+    cancel: &CancellationToken,
+    suite: Suite,
+) -> Result<ReviewEvalExecution> {
+    let Corpus { version, cases } = suite.load(params.case_id.as_deref())?;
     ensure!(
         (1..=10).contains(&params.repeats),
         "--repeats must be from 1 to 10"
@@ -634,13 +685,9 @@ pub async fn execute_review_eval(
     )?;
     challenger.instructions = params.challenger_instructions.clone();
 
-    let cases: Vec<_> = cases
-        .iter()
-        .filter(|case| params.case_id.as_deref().is_none_or(|id| case.id == id))
-        .collect();
     ensure!(
         !cases.is_empty(),
-        "No matching case. Use --list to see case IDs."
+        "No matching case. Use --list or --list --faults to see case IDs."
     );
 
     let available = paseo
@@ -755,7 +802,21 @@ pub async fn execute_review_eval(
     let total_elapsed_ms = (baseline_summary.total_review_ms + challenger_summary.total_review_ms)
         .min(i64::MAX as u128) as i64;
 
+    if suite == Suite::Faults {
+        for (profile, summary) in [
+            ("baseline", &mut baseline_summary),
+            ("challenger", &mut challenger_summary),
+        ] {
+            summary.containment = Some(faults::Containment::measure(
+                &cases,
+                params.repeats,
+                &trial_records,
+                profile,
+            ));
+        }
+    }
     let report_json = json!({
+        "suite_slug": suite.slug(version),
         "corpus_version": version,
         "interrupted": cancel.is_cancelled(),
         "baseline": { "reviewer": baseline, "summary": baseline_summary },
@@ -779,7 +840,7 @@ pub async fn execute_review_eval(
     let record = RecordEvalRunRequest {
         id: run_id,
         kind: EvalKind::ReviewEval,
-        suite_slug: format!("reviewer-eval-v{version}"),
+        suite_slug: suite.slug(version),
         title,
         status,
         trigger_source: trigger_source.to_owned(),
@@ -826,7 +887,6 @@ pub async fn execute_review_eval(
 /// Returns an error for invalid arguments, failed setup or output, or any
 /// incomplete trial. An incomplete comparison still writes its report.
 pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
-    let Corpus { cases, .. } = toml::from_str(CORPUS).context("Loading reviewer eval cases")?;
     let args = args
         .into_iter()
         .map(|arg| {
@@ -836,8 +896,16 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     match args.as_slice() {
         [flag] if flag == "--list" => {
-            for case in &cases {
+            for case in Suite::Standard.load(None)?.cases {
                 println!("{}", case.id);
+            }
+            return Ok(());
+        }
+        [list, flag] if list == "--list" && flag == "--faults" => {
+            for case in Suite::Faults.load(None)?.cases {
+                if case.expected.is_some() {
+                    println!("{}", case.id);
+                }
             }
             return Ok(());
         }
@@ -861,10 +929,15 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
     let mut challenger_instructions: Option<String> = None;
     let mut explicit_db: Option<PathBuf> = None;
     let mut no_save = false;
+    let mut suite = Suite::Standard;
 
     let mut i = 0;
     while i < options.len() {
         match options[i].as_str() {
+            "--faults" => {
+                suite = Suite::Faults;
+                i += 1;
+            }
             "--no-save" => {
                 no_save = true;
                 i += 1;
@@ -926,7 +999,7 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
         case_id: only_case,
         challenger_instructions,
     };
-    let execution = execute_review_eval(&paseo, &params, None, "cli", &cancel).await?;
+    let execution = execute_suite(&paseo, &params, None, "cli", &cancel, suite).await?;
     signal_task.abort();
 
     if !no_save {

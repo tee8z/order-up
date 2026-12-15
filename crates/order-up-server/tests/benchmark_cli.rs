@@ -232,3 +232,33 @@ fn migrate_subcommand_remains_intact() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn reviewer_fault_pairs_are_opt_in_and_listed_without_a_provider() {
+    let list = |args: &[&str]| {
+        let output = Command::new(order_up_bin())
+            .arg("review-eval")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let standard = list(&["--list"]);
+    assert_eq!(standard.lines().count(), 12);
+    assert!(!standard.contains("lost-retry-constraint"));
+    assert_eq!(
+        list(&["--list", "--faults"]).lines().collect::<Vec<_>>(),
+        [
+            "plan-omission",
+            "contradicted-limit",
+            "weakened-assertion",
+            "lost-retry-constraint",
+            "skipped-verification"
+        ]
+    );
+}
