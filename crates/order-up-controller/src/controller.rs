@@ -7279,7 +7279,7 @@ impl crate::advisor_mcp::AdvisorMcpBackend for Controller {
             .deps
             .db
             .read_handle()
-            .history(target, &profile.digest(), request)
+            .history(target, &profile.repository, &profile.digest(), request)
             .await?;
         Ok(json!({"repository":profile.repository, "history":data}))
     }
