@@ -12,22 +12,41 @@ Run one Order Up controller alongside each developer's daemon. In Kubernetes, th
 flowchart TD
     App["Paseo app"] <-->|Encrypted connection| Relay["Paseo relay"]
     subgraph Pod["One pod per developer"]
-        Daemon["Paseo daemon · assistant and plugin"]
-        Controller["Order Up controller"]
-        Daemon -->|Tasks and status queries over loopback| Controller
-        Controller -->|Start and follow agent sessions| Daemon
+        subgraph Paseo["Paseo container"]
+            Daemon["Paseo daemon · assistant and plugin"]
+            Daemon <-->|Agent Client Protocol| Bridge["Buzz ACP bridge"]
+        end
+        subgraph OrderUp["Order Up container"]
+            Controller["Order Up controller"] <-->|Commands and results| CLI["Paseo CLI"]
+        end
+        Daemon -->|Tasks and status queries over HTTP| Controller
+        CLI <-->|Agent sessions| Daemon
     end
     Relay <--> Daemon
     Controller -->|Run history| DB[("Persistent SQLite volume")]
-    Daemon <-->|Thread messages| Buzz["Buzz relay"]
-    Buzz <-->|Code and review tasks| Agents["Buzz agent sandboxes"]
+    Bridge <-->|Thread messages| Buzz["Buzz relay"]
+    Buzz <-->|Tasks and replies| Agents["Buzz agent sandboxes"]
     Agents -->|Coding agent pushes branch and opens draft| GH["GitHub"]
     Controller -->|Read branch, pull request and checks| GH
 ```
 
 Keep the controller API on the pod's loopback interface. Only the Paseo daemon needs to reach it.
 Give each developer a separate persistent volume so the run history survives pod replacement.
-The Buzz relay carries agent messages. The sandbox manager starts or resumes a sandbox for each thread.
+
+## How Order Up controls Buzz agents
+
+**Task intake.** The Paseo assistant submits your task to Order Up over the pod's local HTTP API.
+The plugin uses the same API to show run status.
+
+**Agent control.** Order Up calls back into the same Paseo daemon through the Paseo CLI.
+It runs `paseo run` with the selected Buzz provider to start a coding or review session.
+The daemon launches `buzz acp-bridge`, which translates Agent Client Protocol (ACP) requests into Buzz thread messages.
+The sandbox manager starts or resumes a sandbox for the thread.
+
+**Results.** Agent replies travel back through the Buzz relay and bridge to the Paseo daemon.
+Order Up uses `paseo agent inspect` to check session state. It reads commit checks separately from GitHub.
+
+This path uses [Paseo providers](#configure-the-controller). The optional [direct Buzz CLI adapter](../ORDER-UP.md#remote-paseo-daemon-mode-buzz) bypasses Paseo for agent communication.
 
 ## Follow a task from Paseo to GitHub
 
