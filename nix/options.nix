@@ -172,9 +172,9 @@ let
         description = "Require a second independent review on these targets.";
       };
       below_other_provider = lib.mkOption {
-        type = lib.types.enum [ "two-fresh-reviews" ];
+        type = lib.types.enum [ "two-fresh-reviews" "mixed" ];
         default = "two-fresh-reviews";
-        description = "Fallback policy when no cross-family reviewer is available.";
+        description = "Use two fresh sessions below cross-family independence, or request mixed reviews on every matching change.";
       };
     };
   };
