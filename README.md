@@ -3,9 +3,13 @@
 Order Up coordinates AI coding agents from a tracker ticket or Paseo task to a reviewed pull request.
 It checks each change, asks a different model family to review it, and sends requested fixes back to the coding agent.
 
-> Built and tested primarily for **Rust workspaces** (native Cargo dependency-graph scoping, dead-dependency checks and regression proofs) and **Nix flakes**. Other stacks can define custom `.order-up.toml` stages, though non-Rust repositories are not yet battle-tested.
+> Built in Rust and battle-tested on **Rust workspaces** (native Cargo dependency-graph scoping, dead-dependency checks and regression proofs) and **Nix flakes**. Any repository can enroll with custom `.order-up.toml` stages, though non-Rust stacks are less tested.
 
 [Try it locally](#try-it-locally) · [Investigate a run](docs/observability.md) · [Choose a setup](#architecture) · [Operations](docs/operations.md) · [Contribute](CONTRIBUTING.md)
+
+https://github.com/user-attachments/assets/af3dc55f-700a-445d-b301-11dd8638e237
+
+*60-second walkthrough of a single-developer local controller with synthetic tickets: Orders dashboard, Cargo dependency-graph change detection, The Pass speculative merge queue, cross-model assumptions, Calls, and self-improving Dreams.*
 
 ## What Order Up does
 
