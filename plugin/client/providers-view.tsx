@@ -26,6 +26,7 @@ import {
   cleanActiveSessionTitle,
   formatProviderModel,
   independenceLabel,
+  interactiveProviderStatus,
   normalizedProviderDisplayName,
   providerFamilyLabel,
   providerHeaderFamilyLabel,
@@ -1159,8 +1160,9 @@ export function ProvidersView({
                           : null,
                     entry.provider,
                   );
-                  const spec = providerLiveStatusSpec(entry.status, true);
                   const usage = activeByProvider.get(entry.provider);
+                  const spec = interactiveProviderStatus(entry, !!usage);
+                  const muted = spec.tone === "muted";
                   return (
                     <View
                       key={entry.provider}
@@ -1191,7 +1193,7 @@ export function ProvidersView({
                           <Text
                             numberOfLines={1}
                             style={{
-                              color: c.foreground,
+                              color: muted ? c.foregroundMuted : c.foreground,
                               fontSize: 13.5,
                               fontWeight: "700",
                               marginRight: 6,
@@ -1200,7 +1202,7 @@ export function ProvidersView({
                           >
                             {name}
                           </Text>
-                          {fam && <StatusPill label={fam} color={PASS_BRASS} c={c} />}
+                          {fam && <StatusPill label={fam} color={muted ? c.foregroundMuted : PASS_BRASS} c={c} />}
                           {usage && (
                             <StatusPill
                               label={`${usage.count} active${usage.models.length ? ` · ${usage.models.join(", ")}` : ""}`}
@@ -1215,9 +1217,9 @@ export function ProvidersView({
                           c={c}
                         />
                       </View>
-                      {!!entry.error_detail && (
+                      {!!spec.detail && (
                         <Text style={{ color: c.statusDanger, fontSize: 11.5, marginTop: 3 }}>
-                          {entry.error_detail}
+                          {spec.detail}
                         </Text>
                       )}
                     </View>
