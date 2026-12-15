@@ -1484,10 +1484,13 @@ impl AgentPolicy {
         }
     }
 
+    /// Return the Paseo mode for a role. An empty string selects a modeless
+    /// provider. The Buzz ACP bridge delegates execution to its remote worker.
     pub fn mode_for_role(&self, provider: &str, role: &str) -> Result<&'static str> {
         let adapter = self.adapter_name(provider);
         match role {
             "implement" => Ok(match adapter {
+                "paseo-buzz" => "",
                 "claude" => "bypassPermissions",
                 "codex" => "workspace-write",
                 "opencode" => "build",
@@ -1496,6 +1499,7 @@ impl AgentPolicy {
                 _ => "workspace-write",
             }),
             "review" | "second-review" | "advisor" | "recon" => Ok(match adapter {
+                "paseo-buzz" => "",
                 "claude" => "plan",
                 "codex" => "read-only",
                 "opencode" => "plan",
@@ -2245,6 +2249,10 @@ review_model = "gemini-2.5-pro"
         let coder = policy
             .select_coder(&prefs, &avail, &BTreeSet::new())
             .expect("coder");
+        for role in ["implement", "review", "second-review", "advisor", "recon"] {
+            assert_eq!(policy.mode_for_role("tyr", role).unwrap(), "");
+        }
+        assert!(policy.mode_for_role("tyr", "unknown").is_err());
         assert_eq!(coder.provider, "tyr");
         assert_eq!(coder.model, "buzz");
         let (reviewer, ind) = policy

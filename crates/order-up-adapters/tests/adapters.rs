@@ -1490,6 +1490,54 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
     assert!(calls[1].args.iter().any(|arg| arg == "--background"));
 }
 
+#[tokio::test]
+async fn hosted_launch_omits_only_an_unset_mode() {
+    let agent_id = Uuid::new_v4();
+    let runner = MockCommandRunner::new(
+        (0..2)
+            .map(|_| MockCommandRunner::ok_stdout(json!({"agentId": agent_id}).to_string()))
+            .collect(),
+    );
+    let client = PaseoCliClient::new(runner.clone(), PaseoConfig::hosted("/tmp/home"));
+    let req = LaunchCoderRequest {
+        run_id: Uuid::new_v4(),
+        attempt: 1,
+        session: Uuid::new_v4(),
+        provider: "helper".into(),
+        model: "buzz".into(),
+        mode: String::new(),
+        cwd: "/tmp/work".into(),
+        prompt: "Implement feature".into(),
+        title: "Test".into(),
+        identifier: None,
+        project_name: None,
+        task_title: None,
+        extra_env: vec![],
+        resume: None,
+    };
+    assert_eq!(client.launch_coder(&req).await.unwrap(), agent_id);
+    client
+        .launch_coder(&LaunchCoderRequest {
+            mode: "workspace-write".into(),
+            ..req
+        })
+        .await
+        .unwrap();
+    let calls = runner.calls();
+    assert_eq!(
+        &calls[0].args[2..6],
+        ["--provider", "helper", "--model", "buzz"]
+    );
+    assert!(!calls[0]
+        .args
+        .iter()
+        .any(|arg| arg == "--mode" || arg.is_empty()));
+    assert!(calls[1]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--mode", "workspace-write"]));
+}
+
 #[test]
 fn paseo_provider_info_parses_live_cli_status_and_enabled_strings() {
     let raw = json!([
@@ -2028,6 +2076,30 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         .args
         .iter()
         .any(|arg| arg == "--new-workspace"));
+
+    assert!(review_calls[1]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--mode", "read-only"]));
+
+    let hosted_runner = MockCommandRunner::new(vec![response(json!({"verdict": "pass"}))]);
+    let hosted = PaseoCliClient::new(hosted_runner.clone(), PaseoConfig::hosted("/tmp/home"));
+    hosted
+        .launch_structured_review(&LaunchReviewRequest {
+            role: "review".into(),
+            provider: "helper".into(),
+            model: "buzz".into(),
+            mode: String::new(),
+            ..review_req
+        })
+        .await
+        .unwrap();
+    let calls = hosted_runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0]
+        .args
+        .iter()
+        .any(|arg| arg == "--mode" || arg.is_empty()));
 
     // Structured turns use background workspaces and include --background when recovering agent IDs.
     let turn_run_id = Uuid::new_v4();
