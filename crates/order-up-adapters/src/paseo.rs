@@ -1884,6 +1884,23 @@ impl PaseoCliClient {
         Self { runner, config }
     }
 
+    fn run_args(&self, prompt: String, provider: &str, model: &str, mode: &str) -> Vec<String> {
+        let mut args = vec![
+            "run".into(),
+            prompt,
+            "--provider".into(),
+            provider.into(),
+            "--model".into(),
+            model.into(),
+        ];
+        // Hosted Buzz bridges advertise no modes. Paseo rejects even an empty
+        // --mode before dispatch. Preserve every explicitly requested mode.
+        if !self.config.remote_mode || !mode.is_empty() {
+            args.extend(["--mode".into(), mode.into()]);
+        }
+        args
+    }
+
     async fn invoke(&self, mut args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
         args.push("--json".into());
         match &self.config.host {
@@ -2452,16 +2469,7 @@ impl Paseo for PaseoCliClient {
         } else {
             req.cwd.as_path()
         };
-        let mut args = vec![
-            "run".into(),
-            prompt,
-            "--provider".into(),
-            req.provider.clone(),
-            "--model".into(),
-            req.model.clone(),
-            "--mode".into(),
-            req.mode.clone(),
-        ];
+        let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
         for (k, v) in &req.extra_env {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
@@ -2621,16 +2629,7 @@ impl Paseo for PaseoCliClient {
         } else {
             req.cwd.as_path()
         };
-        let mut args = vec![
-            "run".into(),
-            prompt,
-            "--provider".into(),
-            req.provider.clone(),
-            "--model".into(),
-            req.model.clone(),
-            "--mode".into(),
-            req.mode.clone(),
-        ];
+        let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
         for (k, v) in &req.extra_env {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
@@ -2701,15 +2700,8 @@ impl Paseo for PaseoCliClient {
         &self,
         req: &LaunchWatcherRequest,
     ) -> AdapterResult<WatcherSessionResult> {
-        let mut args = vec![
-            "run".into(),
-            req.prompt.clone(),
-            "--provider".into(),
-            req.provider.clone(),
-            "--model".into(),
-            req.model.clone(),
-            "--mode".into(),
-            req.mode.clone(),
+        let mut args = self.run_args(req.prompt.clone(), &req.provider, &req.model, &req.mode);
+        args.extend([
             "--cwd".into(),
             req.cwd.to_string_lossy().into_owned(),
             "--title".into(),
@@ -2726,7 +2718,7 @@ impl Paseo for PaseoCliClient {
             req.schema_path.to_string_lossy().into_owned(),
             "--wait-timeout".into(),
             req.wait_timeout.clone(),
-        ];
+        ]);
         for (key, value) in &req.extra_labels {
             args.push("--label".into());
             args.push(format!("{key}={value}"));
@@ -2782,15 +2774,8 @@ impl Paseo for PaseoCliClient {
         } else {
             req.prompt.clone()
         };
-        let mut args = vec![
-            "run".into(),
-            prompt,
-            "--provider".into(),
-            req.provider.clone(),
-            "--model".into(),
-            req.model.clone(),
-            "--mode".into(),
-            req.mode.clone(),
+        let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
+        args.extend([
             "--cwd".into(),
             effective_cwd.to_string_lossy().into_owned(),
             "--title".into(),
@@ -2803,7 +2788,7 @@ impl Paseo for PaseoCliClient {
             format!("{LABEL_ROLE}={role}"),
             "--wait-timeout".into(),
             req.wait_timeout.clone(),
-        ];
+        ]);
         if !self.config.remote_mode {
             let workspace_id = self
                 .create_background_workspace(effective_cwd, &req.title)
