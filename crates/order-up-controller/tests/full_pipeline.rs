@@ -8533,7 +8533,7 @@ async fn remote_runtime_initializes_without_lific_or_sudo_verifier() {
     let controller = Controller::new(deps);
     assert!(
         controller.verifier_ready().await,
-        "remote runtime must report verifier ready without invoking sudo -u factory-check"
+        "remote runtime must report verifier ready without invoking sudo -u order-up-expo"
     );
     assert!(controller.tracker().projects().await.unwrap().is_empty());
 

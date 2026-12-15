@@ -79,8 +79,8 @@ pkgs.testers.runNixOSTest {
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1536;
     virtualisation.cores = 2;
-    services.factory-coder.codex = pkgs.writeShellScriptBin "codex" "exit 1";
-    services.factory-coder.claude = pkgs.writeShellScriptBin "claude" "exit 1";
+    services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" "exit 1";
+    services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     users.users.operator = { isNormalUser = true; homeMode = "0700"; };
     users.users.other = { isNormalUser = true; homeMode = "0700"; };
     environment.systemPackages = [ pkgs.git pkgs.python3 fakePaseo ];

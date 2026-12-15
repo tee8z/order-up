@@ -1072,7 +1072,7 @@ async fn api_v1_land_queue_filters_and_calls_page_renders_with_strict_csp() {
         send(&state, Method::GET, "/calls", Some("127.0.0.1:8741"), false).await;
     assert_eq!(status, StatusCode::OK);
     let html = String::from_utf8(html_bytes).unwrap();
-    assert!(html.contains("Land queue"), "expected Land queue section");
+    assert!(html.contains("The Pass"), "expected The Pass section");
     assert!(
         html.contains("example/order-up#180"),
         "expected active PR #180"

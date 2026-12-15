@@ -88,7 +88,7 @@
       # The provider reconciler the registry fills with pkgs.replaceVars. Other
       # modules that register Paseo providers (host-flake's paseo-antigravity.nix
       # and paseo-openrouter.nix) can use the same file.
-      lib.providerReconciler = ./nix/factory-coder-register.mjs;
+      lib.providerReconciler = ./nix/order-up-cook-register.mjs;
 
       packages.${system} =
         let
@@ -114,7 +114,7 @@
           plugin = pkgs.runCommand "order-up-plugin" { } "cp -r ${./plugin} $out";
           verifier = import ./nix/verifier.nix { inherit pkgs; source = ./factory; };
           browser-driver = import ./nix/factory-browser.nix { inherit pkgs; source = ./factory; };
-          coder-login = import ./nix/factory-coder-login.nix { inherit pkgs; };
+          coder-login = import ./nix/order-up-cook-login.nix { inherit pkgs; };
           inherit order-up-board order-up-server order-up-verifier order-up-autodeploy order-up-gate order-up-fleet lab-gate lific;
           paseo = daemon;
           # Legacy package aliases kept during the Orderup -> order-up host transition.
@@ -197,8 +197,8 @@
                   boot.loader.grub.enable = false;
                   system.stateVersion = "26.05";
                   users.users.operator = { isNormalUser = true; group = "users"; };
-                  services.factory-coder.codex = pkgs.writeShellScriptBin "codex" "exit 1";
-                  services.factory-coder.claude = pkgs.writeShellScriptBin "claude" "exit 1";
+                  services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" "exit 1";
+                  services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
                 }
               ] ++ modules;
             };

@@ -32,7 +32,7 @@ let
             time.sleep(0.2)
         raise AssertionError(f"Unit {unit} cgroup remained populated")
 
-    verifier = str(Path(shutil.which("paseo-factory-check")).resolve())
+    verifier = str(Path(shutil.which("order-up-expo")).resolve())
     cleanup = str(Path(shutil.which("lab-gate-cleanup")).resolve())
     inputs = Path("/var/lib/paseo-factory/inputs")
 
@@ -54,7 +54,7 @@ let
             first = "\n".join([
                 "import os, pwd, subprocess, time",
                 "from pathlib import Path",
-                "assert pwd.getpwuid(os.getuid()).pw_name == 'factory-check'",
+                "assert pwd.getpwuid(os.getuid()).pw_name == 'order-up-expo'",
                 "assert 'OPERATOR_SECRET_FIXTURE' not in os.environ",
                 f"denied = subprocess.run(['/run/wrappers/bin/sudo', '-n', {cleanup!r}], input='{{\"unit\":\"lab-gate-denied-fixture.service\"}}', text=True, capture_output=True, timeout=5)",
                 "assert denied.returncode != 0, 'repository code could invoke privileged gate cleanup'",
@@ -147,7 +147,7 @@ let
                     "-p", "CPUQuota=100%", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=15s",
                     "-p", "BindsTo=paseo-factory.service", "-p", "After=paseo-factory.service",
                     "-p", f"ExecStopPost=-/run/wrappers/bin/sudo -k -n {cleanup} --unit {unit}",
-                    "--", "/run/wrappers/bin/sudo", "-k", "-n", "-u", "factory-check", verifier,
+                    "--", "/run/wrappers/bin/sudo", "-k", "-n", "-u", "order-up-expo", verifier,
                 ]
                 proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 proc.stdin.write(json.dumps(req))
@@ -203,8 +203,8 @@ pkgs.testers.runNixOSTest {
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1536;
     virtualisation.cores = 2;
-    services.factory-coder.codex = pkgs.writeShellScriptBin "codex" "exit 1";
-    services.factory-coder.claude = pkgs.writeShellScriptBin "claude" "exit 1";
+    services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" "exit 1";
+    services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     users.users.operator = { isNormalUser = true; homeMode = "0700"; };
     environment.systemPackages = [ pkgs.git pkgs.python3 ];
     systemd.user.services.paseo-factory = {

@@ -174,7 +174,7 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
 
             @if let Some(hold) = &snap.hold {
                 div class="banner bad" {
-                    strong { "Controller queue hold active: " }
+                    strong { "Head Chef paused the queue: " }
                     span { (hold) }
                 }
             }

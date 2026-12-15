@@ -39,7 +39,7 @@ const DEFAULT_PROMPTS_DIR: &str = "factory/prompts";
 const DEFAULT_TYPES_DIR: &str = "factory/types";
 const DEFAULT_PROJECTS_FILE: &str = "factory/projects.toml";
 const DEFAULT_VERIFIER_INPUTS_DIR: &str = "/var/lib/paseo-factory/inputs";
-const DEFAULT_CODER_WORK_ROOT: &str = "/var/lib/factory-coder/work";
+const DEFAULT_CODER_WORK_ROOT: &str = "/var/lib/order-up-cook/work";
 
 const USAGE: &str = "\
 Usage:
@@ -55,7 +55,7 @@ Options for `run`:
   --types-dir DIR         Directory containing project types (default: factory/types if present)
   --projects-file FILE    Path to projects.toml registry (default: factory/projects.toml if present)
   --inputs-dir DIR        Directory for staged verifier candidate bundles (default: /var/lib/paseo-factory/inputs if present)
-  --work-root DIR         Root for factory-coder session checkouts (default: /var/lib/factory-coder/work if present)
+  --work-root DIR         Root for order-up-cook session checkouts (default: /var/lib/order-up-cook/work if present)
   --profile ID            Filter to one routing profile (repeatable)
   --task SLUG             Filter to one task slug (repeatable)
   --repeats N             Override suite repeats per (task, profile)

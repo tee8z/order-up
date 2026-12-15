@@ -1,4 +1,4 @@
-//! Credential-free isolated verifier (`paseo-factory-check`).
+//! Credential-free isolated verifier (`order-up-expo`).
 //! Ports `factory/check.py` and `factory/verification_result.py`.
 
 use std::collections::BTreeMap;
@@ -462,7 +462,7 @@ impl Drop for SccacheServerGuard {
     }
 }
 
-/// Configure an isolated `factory-check`-owned `sccache` cache for verifier runs
+/// Configure an isolated `order-up-expo`-owned `sccache` cache for verifier runs
 /// (including phased parts). Fails closed without setting `RUSTC_WRAPPER` unless
 /// a per-run UDS socket path fits within `UNIX_PATH_MAX` so compiler daemons
 /// always stay inside the current verifier unit's cgroup and shut down on drop.
@@ -1046,8 +1046,8 @@ pub async fn verify_request(
         "HOME".into(),
         std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-factory/checks".to_owned()),
     );
-    environment.insert("USER".into(), "factory-check".into());
-    environment.insert("LOGNAME".into(), "factory-check".into());
+    environment.insert("USER".into(), "order-up-expo".into());
+    environment.insert("LOGNAME".into(), "order-up-expo".into());
     environment.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
     environment.insert("LANG".into(), "C.UTF-8".into());
     environment.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());

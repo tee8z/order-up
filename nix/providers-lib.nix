@@ -44,7 +44,7 @@ let
   effectiveProviders = config:
     let
       configured = config.services.order-up.providers;
-      legacy = config.services.factory-coder;
+      legacy = config.services.order-up-cook;
     in
     if configured != { } then configured
     else {

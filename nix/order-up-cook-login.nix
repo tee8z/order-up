@@ -23,16 +23,16 @@ let
     } // lib.optionalAttrs (spec.adapter == "opencode") {
       clientBin = lib.getExe' spec.package "opencode";
     }) providers;
-  manifest = pkgs.writeText "factory-coder-login-providers.json" (builtins.toJSON entries);
+  manifest = pkgs.writeText "order-up-cook-login-providers.json" (builtins.toJSON entries);
   orderUpVerifier = pkgs.callPackage ./order-up-verifier-package.nix { };
 in
 # Signs the coding account in through the same launchers, sandbox and proxy
 # its sessions use, and checks one model turn per provider.
 pkgs.writeShellApplication {
-  name = "factory-coder-login";
+  name = "order-up-cook-login";
   runtimeInputs = [ pkgs.coreutils pkgs.gawk pkgs.gnused pkgs.getent pkgs.jq orderUpVerifier ];
   text = ''
     manifest=${manifest}
-    ${builtins.readFile ./factory-coder-login.sh}
+    ${builtins.readFile ./order-up-cook-login.sh}
   '';
 }

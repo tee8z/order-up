@@ -415,7 +415,7 @@ pub fn build(
         .collect();
     // Dual-station visibility: if a workstream has a gate running/waiting AND a separate
     // active/attention/error agent not driving that gate, keep that companion agent visible
-    // on the Coding bench too.
+    // on the Kitchen Brigade too.
     for unit in &work_units {
         if unit.station == "coding" || unit.agents.len() <= 1 {
             continue;
@@ -2615,7 +2615,7 @@ mod tests {
         assert_eq!(board.paseo_memory_gb, Some(6.5));
         assert_eq!(board.paseo_memory_max_gb, Some(10.0));
 
-        // Coding bench sorts Stopped -> Decision -> Moving.
+        // Kitchen Brigade sorts Stopped -> Decision -> Moving.
         assert_eq!(board.coding[0].signal, SignalState::Stopped);
         assert_eq!(board.coding[1].signal, SignalState::Decision);
         assert_eq!(board.coding[1].issue_ref.as_deref(), Some("LAB-84"));
@@ -2996,7 +2996,7 @@ mod tests {
             slots[0].as_ref().unwrap().paseo_app_url.as_deref(),
             Some("paseo://h/srv_test123/agent/agent-gate")
         );
-        // Companion active/attention agent is projected onto Coding bench too.
+        // Companion active/attention agent is projected onto Kitchen Brigade too.
         assert_eq!(board.coding_count, 1);
         assert_eq!(board.coding[0].agents[0].id, "agent-companion");
         assert_eq!(board.coding[0].factory_run.as_deref(), Some("run-42"));

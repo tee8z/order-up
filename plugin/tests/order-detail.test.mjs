@@ -128,8 +128,8 @@ test("a decision's options: the screen and the schema keep the same limits, in p
 test("a retry and an abandon of a refused split name their effect", () => {
   assert.match(confirmation("retry_split", {title:"Excel export", kind:"Refit"}),
     /Ask the tracker again for “Excel export”, a Refit order.*finds and links it/);
-  assert.match(confirmation("abandon_split", {rejected:true}), /refused it, so no issue exists/);
-  assert.match(confirmation("abandon_split", {issue:"DEMO-100"}), /Issue DEMO-100 stays in the tracker/);
+  assert.match(confirmation("abandon_split", {rejected:true}), /refused it, so no ticket exists/);
+  assert.match(confirmation("abandon_split", {issue:"DEMO-100"}), /Ticket DEMO-100 stays in the tracker/);
 });
 
 test("kind chips show only when the repository has an order drawn", () => {

@@ -27,9 +27,9 @@ let
             profile_hash=planned["profile_hash"], stage_hash=planned["stage_hash"],
             head=head, base=head, expected_stages=["widget"], result_format=1,
         )
-        helper = str(Path(shutil.which("paseo-factory-check")).resolve())
+        helper = str(Path(shutil.which("order-up-expo")).resolve())
         proc = subprocess.run(
-            ["/run/wrappers/bin/sudo", "-k", "-n", "-u", "factory-check", helper],
+            ["/run/wrappers/bin/sudo", "-k", "-n", "-u", "order-up-expo", helper],
             input=json.dumps(request), text=True, capture_output=True, timeout=60,
         )
         assert proc.returncode == 20, (proc.returncode, proc.stdout, proc.stderr)
@@ -71,7 +71,7 @@ in pkgs.testers.runNixOSTest {
     system.stateVersion = "26.05";
     users.users.operator.isNormalUser = true;
     virtualisation.memorySize = 2048;
-    services.factory-coder = {
+    services.order-up-cook = {
       inherit codex claude;
       enabledProviders = [ "codex" ];
     };
@@ -90,7 +90,7 @@ in pkgs.testers.runNixOSTest {
   testScript = ''
     import json
     machine.start()
-    machine.wait_for_unit("factory-coder-providers.service", timeout=150)
+    machine.wait_for_unit("order-up-cook-providers.service", timeout=150)
     settings = "/home/operator/.paseo/config.json"
     stored = json.loads(machine.succeed("cat " + settings))
     assert stored["pluginsEnabled"] is False
@@ -99,15 +99,15 @@ in pkgs.testers.runNixOSTest {
     for name in ("codex", "claude"):
         spec = overrides["factory-" + name]
         assert spec["enabled"] == (name == "codex") and spec["extends"] == name
-        assert spec["command"] == ["/run/current-system/sw/bin/factory-coder-" + name]
+        assert spec["command"] == ["/run/current-system/sw/bin/order-up-cook-" + name]
         assert spec["paseoTools"] == {"enabled": False} and "WebSearch" in spec["disallowedTools"]
         assert len(spec["models"]) == 2
     assert overrides["factory-codex"]["options"]["web_search"] == "disabled"
     before = machine.succeed("systemctl show paseo -p MainPID --value; stat -c '%i %y' " + settings)
-    machine.succeed("systemctl restart factory-coder-providers.service")
+    machine.succeed("systemctl restart order-up-cook-providers.service")
     assert machine.succeed("systemctl show paseo -p MainPID --value; stat -c '%i %y' " + settings) == before
     operator = "runuser -u operator -- "
-    register = operator + "factory-coder-providers "
+    register = operator + "order-up-cook-providers "
     machine.succeed(register + "check factory-codex")
     machine.fail(register + "check factory-claude")
     machine.succeed(operator + "env PATH=${pkgs.git}/bin:$PATH ${pkgs.python3}/bin/python3 ${verifierResult}")
@@ -124,18 +124,18 @@ in pkgs.testers.runNixOSTest {
     assert json.loads(machine.succeed(command + "inspect")) == "Operator Codex"
     assert json.loads(machine.succeed("cat " + settings))["agents"]["providers"]["codex"]["label"] == "Operator pending"
     machine.succeed(command + "disable")
-    machine.succeed(operator + f"sed -i 's|/run/current-system/sw/bin/factory-coder-claude|/bin/false|' {settings}")
+    machine.succeed(operator + f"sed -i 's|/run/current-system/sw/bin/order-up-cook-claude|/bin/false|' {settings}")
     machine.fail(register + "apply", register + "check factory-codex")
     disk = json.loads(machine.succeed("cat " + settings))["agents"]["providers"]
     assert disk["factory-claude"]["command"] == ["/bin/false"] and disk["factory-codex"]["enabled"] is False
-    machine.succeed(operator + f"sed -i 's|/bin/false|/run/current-system/sw/bin/factory-coder-claude|' {settings}")
+    machine.succeed(operator + f"sed -i 's|/bin/false|/run/current-system/sw/bin/order-up-cook-claude|' {settings}")
     machine.succeed(command + "conflict")
     machine.fail(register + "apply", register + "check factory-codex")
     assert json.loads(machine.succeed("cat " + settings))["agents"]["providers"]["factory-codex"]["command"] == ["/bin/false"]
     machine.succeed(operator + "mkdir -p /tmp/registry-other/.paseo",
                     """echo '{"listen":"127.0.0.1:7777"}' > /tmp/registry-other/.paseo/paseo.pid""")
     machine.succeed("echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' > /tmp/registry-other/.paseo/local-credential")
-    failed = machine.fail(operator + "env HOME=/tmp/registry-other factory-coder-providers apply 2>&1")
+    failed = machine.fail(operator + "env HOME=/tmp/registry-other order-up-cook-providers apply 2>&1")
     assert "no matching instance credential" in failed, failed
   '';
 }

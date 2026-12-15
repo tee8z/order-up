@@ -6,7 +6,7 @@ let
 
     operation, role, run, session, base = sys.argv[1:]
     os.umask(0o077)
-    shared = Path("/var/lib/factory-coder/work")
+    shared = Path("/var/lib/order-up-cook/work")
     dest = shared / run / "1" / role / session
     bundle = Path("/var/lib/paseo-factory/inputs") / (run + "-1-base.bundle")
     if operation == "prepare":
@@ -46,7 +46,7 @@ let
         os.chmod(dest, dmode)
         print(dest)
     else:
-        patch = subprocess.check_output(["/run/current-system/sw/bin/factory-coder-patch", str(dest)])
+        patch = subprocess.check_output(["/run/current-system/sw/bin/order-up-cook-patch", str(dest)])
         sys.stdout.buffer.write(patch)
   '';
   providerProbe = provider: pkgs.writeScriptBin provider ''
@@ -122,14 +122,14 @@ let
         }))
   '';
 in pkgs.testers.runNixOSTest {
-  name = "factory-coder-isolation";
+  name = "order-up-cook-isolation";
   nodes.machine = { config, ... }: {
     imports = [ factoryModule ];
     services.order-up = { enable = true; user = "operator"; };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 768;
-    services.factory-coder.codex = providerProbe "codex";
-    services.factory-coder.claude = providerProbe "claude";
+    services.order-up-cook.codex = providerProbe "codex";
+    services.order-up-cook.claude = providerProbe "claude";
     users.users.operator = { isNormalUser = true; homeMode = "0700"; };
     environment.systemPackages = [ pkgs.curl pkgs.openssl pkgs.util-linux pkgs.gitMinimal ];
     # Serve the real policy names entirely inside the test VM.
@@ -173,14 +173,14 @@ in pkgs.testers.runNixOSTest {
     machine.wait_for_unit("coder-test-http.service")
     machine.wait_for_open_port(8080)
 
-    account = machine.succeed("getent passwd factory-coder").strip().split(":")
-    assert account[5] == "/var/lib/factory-coder/home" and account[6].endswith("/nologin"), account
-    groups = machine.succeed("id -Gn factory-coder").split()
-    assert set(groups) == {"factory-coder", "factory-work", "factory-read"}, groups
-    coder = "runuser -u factory-coder -- "
+    account = machine.succeed("getent passwd order-up-cook").strip().split(":")
+    assert account[5] == "/var/lib/order-up-cook/home" and account[6].endswith("/nologin"), account
+    groups = machine.succeed("id -Gn order-up-cook").split()
+    assert set(groups) == {"order-up-cook", "factory-work", "factory-read"}, groups
+    coder = "runuser -u order-up-cook -- "
     operator = "runuser -u operator -- "
     inputs = "/var/lib/paseo-factory/inputs"
-    work = "/var/lib/factory-coder/work"
+    work = "/var/lib/order-up-cook/work"
     machine.succeed(f"{operator} install -m 0640 /dev/null {inputs}/sample.bundle")
     machine.succeed(f"{coder} test -r {inputs}/sample.bundle")
     machine.fail(f"{coder} test -w {inputs}/sample.bundle", f"{coder} test -w {inputs}")
@@ -214,9 +214,9 @@ in pkgs.testers.runNixOSTest {
     readonly = checkout("review")
     coder_uid = int(account[2])
     def launch(provider, path):
-        return operator + f"env ORDER_UP_OPERATOR_FIXTURE=private PASEO_AGENT_CWD={path} factory-coder-{provider} "
+        return operator + f"env ORDER_UP_OPERATOR_FIXTURE=private PASEO_AGENT_CWD={path} order-up-cook-{provider} "
     for provider in ("codex", "claude"):
-        assert machine.succeed(operator + f"factory-coder-{provider} --version").strip() == provider + " probe"
+        assert machine.succeed(operator + f"order-up-cook-{provider} --version").strip() == provider + " probe"
         request = launch(provider, writable)
         details = json.loads(machine.succeed("echo stdio-fixture | " + request + "edit"))
         assert details == {"uid": coder_uid, "cwd": writable, "proxy":"http://127.0.0.1:841",
@@ -236,7 +236,7 @@ in pkgs.testers.runNixOSTest {
         machine.succeed(f"test ! -s {checkout_path}/.git/fixture", f"test ! -e {checkout_path}/.git/config.lock",
                         f"test ! -e {checkout_path}/.git/config.worktree")
     machine.succeed(f"test ! -e {readonly}/result")
-    machine.fail(f"{operator}test -r {writable}/result/private.bin", f"{operator}factory-coder-patch {readonly}")
+    machine.fail(f"{operator}test -r {writable}/result/private.bin", f"{operator}order-up-cook-patch {readonly}")
     machine.succeed(f"{fixture} result implement {run_id} {session} {base} > /tmp/candidate.patch")
     machine.succeed(f"{operator}git -C {source} apply --index /tmp/candidate.patch")
     assert machine.succeed(f"{operator}cat {source}/base.txt {source}/result/answer.txt").split() == ["updated", "stdio-fixture"]
@@ -246,7 +246,7 @@ in pkgs.testers.runNixOSTest {
     # second exhausts scratch while Git is still adding its objects.
     for size, diagnostic in [(9, "Patch exceeds 8 MiB"), (66, "Could not stage changes in the 64 MiB temporary filesystem")]:
         machine.succeed(f"{operator}dd if=/dev/urandom of={writable}/large.bin bs=1M count={size} status=none")
-        machine.fail(f"{operator}factory-coder-patch {writable} >/tmp/oversize.patch 2>/tmp/oversize.err", timeout=50)
+        machine.fail(f"{operator}order-up-cook-patch {writable} >/tmp/oversize.patch 2>/tmp/oversize.err", timeout=50)
         machine.succeed("test ! -s /tmp/oversize.patch")
         error = machine.succeed("cat /tmp/oversize.err")
         assert diagnostic in error, error
@@ -257,14 +257,14 @@ in pkgs.testers.runNixOSTest {
     # across 24 cores. This VM has one core, so it cannot reproduce the exhaustion
     # at any index size; the guard is that every Git call disables the preload.
     runner = machine.succeed(
-        "grep -o '/nix/store/[^ ]*/bin/factory-coder-launch' "
-        "$(readlink -f $(command -v factory-coder-patch)) | head -1").strip()
+        "grep -o '/nix/store/[^ ]*/bin/order-up-cook-launch' "
+        "$(readlink -f $(command -v order-up-cook-patch)) | head -1").strip()
     collect = machine.succeed(
         f"grep -o '/nix/store/[^ \"]*-factory-collect-patch' {runner} | head -1").strip()
     assert int(machine.succeed(f"grep -c 'core.preloadIndex=false' {collect}")) == 4
     machine.succeed(f"{operator}mkdir -p {writable}/many")
     machine.succeed(f"{operator}sh -c 'for i in $(seq 1 1500); do echo $i > {writable}/many/f$i.txt; done'")
-    machine.succeed(f"{operator}factory-coder-patch {writable} > /tmp/many.patch 2>/tmp/many.err", timeout=120)
+    machine.succeed(f"{operator}order-up-cook-patch {writable} > /tmp/many.patch 2>/tmp/many.err", timeout=120)
     machine.succeed("test -s /tmp/many.patch")
     assert int(machine.succeed("grep -c '^diff --git' /tmp/many.patch")) >= 1500
     machine.succeed(f"{operator}rm -r {writable}/many")
@@ -278,7 +278,7 @@ in pkgs.testers.runNixOSTest {
     machine.succeed(f"{git} add bulk", f"{git} commit -qm bulk", f"{git} repack -adq")
     machine.succeed(f"{operator}sh -c 'echo refreshed >> {writable}/base.txt'")
     machine.succeed(f"{coder}mkdir -p {writable}/.claude/.cc-writes", f"{coder}sh -c 'echo journal > {writable}/.claude/.cc-writes/entry'")
-    machine.succeed(f"{operator}factory-coder-patch {writable} > /tmp/bulk.patch 2>/tmp/bulk.err", timeout=120)
+    machine.succeed(f"{operator}order-up-cook-patch {writable} > /tmp/bulk.patch 2>/tmp/bulk.err", timeout=120)
     # Earlier steps left base.txt and result/ changed, so those are expected too.
     paths = [line.split()[2][2:] for line in machine.succeed("grep '^diff --git' /tmp/bulk.patch").splitlines()]
     assert "base.txt" in paths and not any(p.startswith((".claude/", "bulk/")) for p in paths), paths
@@ -337,7 +337,7 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("systemctl daemon-reload && systemctl restart squid")
     wait_for_proxy()
     require_proxy_denial("https://chatgpt.com/health.txt")
-    rules = machine.succeed("nft -n list chain inet factory-coder output")
+    rules = machine.succeed("nft -n list chain inet order-up-cook output")
     import re
     assert re.search(r"counter packets [1-9][0-9]* bytes .* drop", rules), rules
   '';

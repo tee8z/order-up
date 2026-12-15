@@ -789,7 +789,7 @@ pub async fn advisor_budget_for_run(
 /// Execute a budget-checked, cross-provider advisor consultation for an active run.
 ///
 /// Always clones an isolated `review`-role checkout under `<work_root>/<run_id>/<attempt>/review/<session_id>`
-/// (matching `factory-coder-launch` read-only mount validation), completes all fallible
+/// (matching `order-up-cook-launch` read-only mount validation), completes all fallible
 /// setup before reserving advisor budget in SQLite, and archives ephemeral Paseo agents,
 /// workspaces, and projects on both success and failure.
 #[allow(clippy::too_many_arguments)]
@@ -1306,7 +1306,7 @@ pub fn resolve_run_checkout_dir(state_dir: &Path, run: &RunRow) -> PathBuf {
         .join(run.attempt.to_string())
 }
 
-const DEFAULT_FACTORY_CODER_WORK_ROOT: &str = "/var/lib/factory-coder/work";
+const DEFAULT_COOK_WORK_ROOT: &str = "/var/lib/order-up-cook/work";
 
 /// Only active in-flight coding/verification runs may invoke `consult_advisor`.
 pub fn ensure_active_run_for_advisor(run: &RunRow) -> Result<()> {
@@ -1354,7 +1354,7 @@ fn prepare_isolated_review_checkout(
     source_repo: &Path,
 ) -> Result<IsolatedReviewCheckout> {
     let clamped_attempt = attempt.clamp(1, 3);
-    let default_root = Path::new(DEFAULT_FACTORY_CODER_WORK_ROOT);
+    let default_root = Path::new(DEFAULT_COOK_WORK_ROOT);
     let (work_root, temp_root) = if default_root.is_dir()
         && std::fs::metadata(default_root)
             .map(|m| !m.permissions().readonly())
@@ -1644,7 +1644,7 @@ mod tests {
                 &self,
                 req: &LaunchStructuredTurnRequest,
             ) -> AdapterResult<StructuredTurnResult> {
-                // Verify isolated checkout matches `factory-coder-launch` read-only layout:
+                // Verify isolated checkout matches `order-up-cook-launch` read-only layout:
                 // `<work_root>/<run_uuid>/<attempt>/review/<session_uuid>`.
                 let parts: Vec<&str> = req
                     .cwd

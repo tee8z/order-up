@@ -513,7 +513,7 @@ fn pipeline_graph(
                             span class="graph-step" { "01" }
                             span class="andon-label" {
                                 span class="brigade-tag" { "Prep" }
-                                " · Coding bench"
+                                " · Kitchen Brigade"
                             }
                         }
                         div class="graph-val-row" {
@@ -976,7 +976,7 @@ fn collect_flow_threads<'a>(board: &'a Board) -> Vec<FlowThreadRow<'a>> {
         });
     }
 
-    // 3. Coding bench units that aren't already represented by a running/waiting gate with the same issue/project
+    // 3. Kitchen Brigade units that aren't already represented by a running/waiting gate with the same issue/project
     for unit in &board.coding {
         let already_shown = rows.iter().any(|r| {
             (unit.issue_ref.is_some() && r.issue_ref == unit.issue_ref.as_deref())
@@ -1196,7 +1196,7 @@ fn coding_bench(board: &Board) -> Markup {
                     span class="station-step" aria-hidden="true" { "01" }
                     p class="station-name" {
                         span class="brigade-tag" { "Prep" }
-                        " · Coding bench"
+                        " · Kitchen Brigade"
                     }
                     (signal_badge(board.coding_signal))
                     @if compact_idle {
@@ -1338,8 +1338,8 @@ fn gate_pool(board: &Board, link_runs: bool) -> Markup {
                     p class="station-name" {
                         span class="brigade-tag" { "The Range" }
                         @match &board.layout {
-                            Layout::Exclusive { .. } => { " · Verification · Whole builder lane" }
-                            Layout::Shared { .. } => { " · Verification · Shared lanes" }
+                            Layout::Exclusive { .. } => { " · Expeditor · Whole builder lane" }
+                            Layout::Shared { .. } => { " · Expeditor · Shared lanes" }
                         }
                     }
                     (signal_badge(board.gate_signal))
@@ -2335,7 +2335,7 @@ mod tests {
         }];
         let html = fragment(&shown).into_string();
         for text in [
-            "Coding bench",
+            "Kitchen Brigade",
             "! Your call",
             "! 1 at the pass",
             "agents ",

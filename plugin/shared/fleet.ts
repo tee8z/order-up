@@ -415,11 +415,11 @@ export function formatTopologyLabel(topology: string | null | undefined): string
     case "single":
       return "single";
     case "coder_advisor":
-      return "coder + advisor";
+      return "Line Cook + advisor";
     case "recon_coder":
-      return "recon + coder";
+      return "recon + Line Cook";
     case "recon_coder_advisor":
-      return "recon + coder + advisor";
+      return "recon + Line Cook + advisor";
     default:
       return clean.replace(/_/g, " ");
   }
@@ -428,7 +428,7 @@ export function formatTopologyLabel(topology: string | null | undefined): string
 export function formatEvalKindLabel(kind: string): string {
   switch (kind.trim().toLowerCase()) {
     case "review_eval":
-      return "Reviewer Eval";
+      return "Sous Chef Eval";
     case "benchmark":
       return "Benchmark";
     default:

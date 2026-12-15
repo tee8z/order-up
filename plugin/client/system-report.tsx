@@ -111,7 +111,7 @@ function Reading({item,row,issues,discuss,bring,c}: {
     </Pressable> : heading}
     {(hasLink || !row || !discuss) && <Line text={item.headline} c={c}/>}
     {choosing && row && <>
-      <Text style={{color:c.foregroundMuted,marginTop:8}}>Issues linked to this report</Text>
+      <Text style={{color:c.foregroundMuted,marginTop:8}}>Tickets linked to this report</Text>
       {candidates.map(issue=><Pressable accessibilityRole="button" key={issue.key} disabled={busy}
         style={targetStyle} onPress={()=>void openChat(issue.key)}>
         <Text style={{color:c.accent}}>{issue.key} · {issue.title} ›</Text>

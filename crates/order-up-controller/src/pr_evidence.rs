@@ -473,7 +473,7 @@ pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
     }
     if has_bootstrap_verify {
         limitations.push(
-            "Drafted `.order-up.toml` commands were statically validated (never auto-executed as `factory-check` prior to human review); inspect the manifest diff and run a manual trial before merging."
+            "Drafted `.order-up.toml` commands were statically validated (never auto-executed as `order-up-expo` prior to human review); inspect the manifest diff and run a manual trial before merging."
                 .to_owned(),
         );
     }

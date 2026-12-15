@@ -6215,7 +6215,7 @@ mod stack_plan_tests {
         )
         .unwrap();
         let err = AdapterError::CommandFailed {
-            program: "paseo-factory-check".into(),
+            program: "order-up-expo".into(),
             code: Some(1),
             stderr_tail: "Verification failed. The latest output is in this task's run log.".into(),
         };
@@ -6228,7 +6228,7 @@ mod stack_plan_tests {
         let transient_log = dir.path().join("transient.log");
         std::fs::write(&transient_log, "error: out of memory\n").unwrap();
         let err2 = AdapterError::CommandFailed {
-            program: "paseo-factory-check".into(),
+            program: "order-up-expo".into(),
             code: Some(1),
             stderr_tail: "Verification failed.".into(),
         };

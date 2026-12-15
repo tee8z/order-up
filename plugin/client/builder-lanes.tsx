@@ -1580,7 +1580,7 @@ function ManagedRunsPanel({
                     }}
                   >
                     <Text style={{ color: c.foreground, fontSize: 11, fontWeight: "600" }}>
-                      Coder · {coder}
+                      Line Cook · {coder}
                     </Text>
                   </View>
                 )}
@@ -1598,7 +1598,7 @@ function ManagedRunsPanel({
                     }}
                   >
                     <Text style={{ color: c.statusSuccess, fontSize: 11, fontWeight: "600" }}>
-                      Rev · {reviewer}
+                      Sous Chef · {reviewer}
                     </Text>
                   </View>
                 )}
@@ -1816,7 +1816,7 @@ function LandQueuePanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
-          <Text style={{ color: PASS_BRASS }}>LAND QUEUE</Text> ·{" "}
+          <Text style={{ color: PASS_BRASS }}>THE PASS</Text> ·{" "}
           {snapshot.activeCount > 0 ? `${snapshot.activeCount} ACTIVE` : "RECENT DEQUEUES"}
           {snapshot.activeSpeculativeLanes > 0
             ? ` · ${snapshot.activeSpeculativeLanes} SPECULATIVE`
@@ -2242,7 +2242,7 @@ export function BuilderLanes({
             }}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700" }}>
-              03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · LANES
+              03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · EXPEDITOR LANES
             </Text>
             <Text style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
               {exclusive
@@ -2457,7 +2457,7 @@ export function BuilderLanes({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
             >
-              01 · <Text style={{ color: PASS_BRASS }}>PREP</Text> · CODING BENCH ({builder.codingUnits.length})
+              01 · <Text style={{ color: PASS_BRASS }}>PREP</Text> · KITCHEN BRIGADE ({builder.codingUnits.length})
             </Text>
             {builder.codingUnits.length === 0 && (
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>No agents coding</Text>
@@ -2522,7 +2522,7 @@ export function BuilderLanes({
               accessibilityRole="header"
               style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
             >
-              03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · {exclusive ? "WHOLE BUILDER LANE" : "SHARED LANES"}
+              03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · EXPEDITOR · {exclusive ? "WHOLE BUILDER LANE" : "SHARED LANES"}
             </Text>
             {builder.paseoMemoryGb !== null && (
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
@@ -2614,7 +2614,7 @@ export function BuilderLanes({
         </View>
       </View>
 
-      {/* Land Queue (shown when active or recently dequeued PRs exist) */}
+      {/* The Pass (shown when active or recently dequeued PRs exist) */}
       <LandQueuePanel snapshot={landQueueQuery.data} openUrl={openUrl} c={c} />
 
       {/* Managed Runs & Recent History (fast /api/v1/runs) */}

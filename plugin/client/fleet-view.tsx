@@ -311,7 +311,7 @@ export function FleetView({
         )}
       </View>
 
-      {/* Active Fleet Land Queue & Recent PRs/Merges */}
+      {/* Fleet activity at The Pass & Recent PRs/Merges */}
       {(activeLandQueue.length > 0 || recentShipped.length > 0) && (
         <View style={{ marginBottom: 16 }}>
           {activeLandQueue.length > 0 && (
@@ -320,7 +320,7 @@ export function FleetView({
                 accessibilityRole="header"
                 style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 6 }}
               >
-                <Text style={{ color: PASS_BRASS }}>LAND QUEUE</Text> · ACTIVE ({activeLandQueue.length})
+                <Text style={{ color: PASS_BRASS }}>THE PASS</Text> · ACTIVE ({activeLandQueue.length})
               </Text>
               <View
                 style={{

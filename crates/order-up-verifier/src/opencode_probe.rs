@@ -1,6 +1,6 @@
-//! PTY-supervised `opencode` login probe (`nix/factory-coder-login.sh`).
+//! PTY-supervised `opencode` login probe (`nix/order-up-cook-login.sh`).
 //!
-//! Runs `factory-coder-<provider> serve --hostname 127.0.0.1 --port 0` under a
+//! Runs `order-up-cook-<provider> serve --hostname 127.0.0.1 --port 0` under a
 //! pseudo-terminal so sending Ctrl-C (`0x03`) / closing the master relays SIGINT
 //! cleanly through setuid `sudo` without `kill(2)` `EPERM`, reads the bound
 //! `http://127.0.0.1:<port>` URL, runs `<client_bin> --server <url> run -m <model> <prompt>`
@@ -67,7 +67,7 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
     let slave_out = slave_fd.try_clone().context("dup PTY slave stdout")?;
     let slave_err = slave_fd;
 
-    let mut srv_cmd = Command::new(format!("factory-coder-{provider}"));
+    let mut srv_cmd = Command::new(format!("order-up-cook-{provider}"));
     srv_cmd
         .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env_remove("PASEO_AGENT_CWD")
@@ -91,7 +91,7 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
 
     let mut srv = srv_cmd
         .spawn()
-        .with_context(|| format!("spawning factory-coder-{provider} serve"))?;
+        .with_context(|| format!("spawning order-up-cook-{provider} serve"))?;
 
     let master_raw = master_fd.as_raw_fd();
     static URL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();

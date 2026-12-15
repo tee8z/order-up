@@ -24,17 +24,17 @@ let
     in
     if spec.adapter == "codex" then base // {
       extends = "codex";
-      command = [ "/run/current-system/sw/bin/factory-coder-${name}" ];
+      command = [ "/run/current-system/sw/bin/order-up-cook-${name}" ];
       options = { web_search = "disabled"; };
     }
     else if spec.adapter == "claude" then base // {
       extends = "claude";
-      command = [ "/run/current-system/sw/bin/factory-coder-${name}" ];
+      command = [ "/run/current-system/sw/bin/order-up-cook-${name}" ];
       options = { };
     }
     else if spec.adapter == "antigravity" then base // {
       extends = "acp";
-      command = [ "/run/current-system/sw/bin/factory-coder-${name}" "acp" "--disable-telemetry" ];
+      command = [ "/run/current-system/sw/bin/order-up-cook-${name}" "acp" "--disable-telemetry" ];
       env = {
         AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
         SSH_CONNECTION = sshPlaceholder;
@@ -43,7 +43,7 @@ let
     }
     else if spec.adapter == "opencode" then base // {
       extends = "opencode";
-      command = [ "/run/current-system/sw/bin/factory-coder-${name}" ];
+      command = [ "/run/current-system/sw/bin/order-up-cook-${name}" ];
       options = {
         auto_accept = true;
         permission = {
@@ -55,7 +55,7 @@ let
     }
     else if spec.adapter == "gemini" then base // {
       extends = "acp";
-      command = [ "/run/current-system/sw/bin/factory-coder-${name}" "--acp" ];
+      command = [ "/run/current-system/sw/bin/order-up-cook-${name}" "--acp" ];
       options = { auto_accept = true; };
     }
     else throw "Unknown order up provider adapter: ${spec.adapter}";
@@ -64,7 +64,7 @@ let
     lib.nameValuePair "factory-${name}" (paseoRecord name spec)
   ) effective;
 
-  manifest = pkgs.writeText "factory-coder-providers.json" (builtins.toJSON providersManifest);
+  manifest = pkgs.writeText "order-up-cook-providers.json" (builtins.toJSON providersManifest);
 
   policyProvider = spec:
     if legacyOnly then {
@@ -97,19 +97,19 @@ let
     inherit floors enrolled;
   };
 
-  reconcile = pkgs.replaceVars ./factory-coder-register.mjs {
+  reconcile = pkgs.replaceVars ./order-up-cook-register.mjs {
     inherit manifest;
     client = "${daemon}/lib/paseo/packages/client/dist/node/index.js";
     control = "${daemon}/lib/paseo/packages/server/dist/server/server/daemon-instance.js";
     version = daemon.version;
     port = toString orderUp.paseo.port;
   };
-  registry = pkgs.writeShellScriptBin "factory-coder-providers" ''
+  registry = pkgs.writeShellScriptBin "order-up-cook-providers" ''
     exec ${pkgs.nodejs}/bin/node ${reconcile} "$@"
   '';
 in {
   imports = [ ./options.nix ];
-  options.services.factory-coder = {
+  options.services.order-up-cook = {
     daemonPackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
@@ -125,7 +125,7 @@ in {
     environment.etc."paseo-factory/agents.toml".source =
       (pkgs.formats.toml { }).generate "factory-isolated-agents.toml" isolatedPolicy;
     environment.systemPackages = [ registry ];
-    systemd.services.factory-coder-providers = {
+    systemd.services.order-up-cook-providers = {
       description = "Register isolated coding providers with the local daemon";
       wantedBy = [ "multi-user.target" ];
       after = [ "paseo.service" ];
@@ -134,7 +134,7 @@ in {
         User = orderUp.user;
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${registry}/bin/factory-coder-providers apply";
+        ExecStart = "${registry}/bin/order-up-cook-providers apply";
         TimeoutStartSec = 60;
         Restart = "on-failure";
         RestartSec = 15;

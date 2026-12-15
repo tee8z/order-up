@@ -49,7 +49,7 @@ pub struct BenchmarkRunOptions {
     /// Directory where candidate bundles are staged for `order-up-verifier`
     /// (`<inputs_dir>/<run_id>-<attempt>-candidate.bundle`).
     pub inputs_dir: Option<PathBuf>,
-    /// Session checkout root matching `factory-coder-launch` layout
+    /// Session checkout root matching `order-up-cook-launch` layout
     /// (`<work_root>/<run_id>/<attempt>/<role>/<session_id>`).
     pub work_root: Option<PathBuf>,
     pub profile_filter: Vec<String>,
@@ -310,7 +310,7 @@ async fn run_single_trial(
     let mut spawned_cwds: BTreeSet<PathBuf> = BTreeSet::new();
     let mut staged_bundles: Vec<PathBuf> = Vec::new();
 
-    // Prepare workspace roots (session checkout layout matches `factory-coder-launch`
+    // Prepare workspace roots (session checkout layout matches `order-up-cook-launch`
     // `<work_root>/<run_id>/<attempt>/<role>/<session_id>` and verifier `<inputs_dir>`).
     let (work_root, _temp_work_root) =
         match resolve_dir_or_temp(opts.work_root.as_deref(), "order-up-bench-work-") {
@@ -2367,7 +2367,7 @@ hours = 1
         }
 
         async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
-            // Verify checkout path conforms to `factory-coder-launch` layout:
+            // Verify checkout path conforms to `order-up-cook-launch` layout:
             // `<work_root>/<run_id>/<attempt>/implement/<session_id>`.
             let rel_components: Vec<&str> = req
                 .cwd

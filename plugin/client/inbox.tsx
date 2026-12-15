@@ -53,7 +53,7 @@ const stageName: Record<string, string> = {
   verification_queued: "Waiting for verification",
   review_queued: "Waiting for review",
   checking: "Running checks",
-  reviewing: "Independent review",
+  reviewing: "Sous Chef review",
   ready: "Ready for review",
   publish_queued: "Preparing pull request",
   publishing: "Publishing draft",
@@ -605,12 +605,12 @@ function HostInbox({
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
             {coderBadge && (
               <View style={{ marginRight: 6, marginBottom: 4 }}>
-                <StatusPill label={`Coder · ${coderBadge}`} color={c.accent} c={c} />
+                <StatusPill label={`Line Cook · ${coderBadge}`} color={c.accent} c={c} />
               </View>
             )}
             {reviewerBadge && (
               <View style={{ marginRight: 6, marginBottom: 4 }}>
-                <StatusPill label={`Reviewer · ${reviewerBadge}`} color={c.statusSuccess} c={c} />
+                <StatusPill label={`Sous Chef · ${reviewerBadge}`} color={c.statusSuccess} c={c} />
               </View>
             )}
           </View>
@@ -1267,7 +1267,7 @@ function HostInbox({
             <>
               <View style={{ marginRight: 8 }}>
                 <StatusPill
-                  label={controllerReady ? "● Controller ready" : "! Degraded"}
+                  label={controllerReady ? "● Head Chef ready" : "! Degraded"}
                   color={controllerReady ? c.statusSuccess : c.statusWarning}
                   c={c}
                 />
@@ -1278,7 +1278,7 @@ function HostInbox({
             </>
           ) : (
             <Text style={{ color: c.foregroundMuted, fontSize: 12.5 }}>
-              {snapshot.isLoading ? "Connecting to order up controller…" : "Controller status"}
+              {snapshot.isLoading ? "Connecting to the Head Chef…" : "Head Chef status"}
             </Text>
           )}
         </View>
@@ -1928,12 +1928,12 @@ function HostInbox({
                             )}
                             {prefs.coder === provider && (
                               <View style={{ marginRight: 6 }}>
-                                <StatusPill label="Coder" color={c.accent} c={c} />
+                                <StatusPill label="Line Cook" color={c.accent} c={c} />
                               </View>
                             )}
                             {prefs.reviewer === provider && (
                               <View style={{ marginRight: 6 }}>
-                                <StatusPill label="Reviewer" color={c.statusSuccess} c={c} />
+                                <StatusPill label="Sous Chef" color={c.statusSuccess} c={c} />
                               </View>
                             )}
                             {activeUsage && (

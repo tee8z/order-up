@@ -13,11 +13,11 @@ int main(int argc, char **argv) {
     int fd = syscall(SYS_landlock_create_ruleset, &rules, sizeof(rules), 0);
     if (fd < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
         syscall(SYS_landlock_restrict_self, fd, 0) < 0) {
-        perror("factory-coder: cannot isolate session IPC");
+        perror("order-up-cook: cannot isolate session IPC");
         return 1;
     }
     close(fd);
     execv(argv[1], argv + 1);
-    perror("factory-coder: cannot start provider");
+    perror("order-up-cook: cannot start provider");
     return 1;
 }

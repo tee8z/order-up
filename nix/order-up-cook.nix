@@ -6,13 +6,13 @@ let
   providerNames = builtins.attrNames providers;
   order = providersLib.effectiveOrder config;
   proxyPort = "841";
-  launcher = import ./factory-coder-launcher.nix {
+  launcher = import ./order-up-cook-launcher.nix {
     inherit pkgs proxyPort providers;
     operator = orderUp.user;
   };
   modelHosts = providersLib.allProxyHosts providers;
   hasOpencode = providersLib.hasAdapter "opencode" providers;
-  login = import ./factory-coder-login.nix { inherit pkgs providers; };
+  login = import ./order-up-cook-login.nix { inherit pkgs providers; };
   # Retain the original CONNECT authority before Squid parses the TLS hello.
   # Indexed ACL names are injective for every valid DNS hostname.
   hostRules = lib.concatStringsSep "\n" (lib.imap0 (idx: host:
@@ -130,7 +130,7 @@ let
       }
       {
         assertion = p.credentialFile == null || builtins.match providersLib.fileRegex p.credentialFile != null;
-        message = "services.order-up.providers.${name}: credentialFile must be a plain filename under /var/lib/factory-coder/home.";
+        message = "services.order-up.providers.${name}: credentialFile must be a plain filename under /var/lib/order-up-cook/home.";
       }
       {
         assertion = p.adapter != "opencode" || builtins.match providersLib.providerNameRegex p.opencodeProvider != null;
@@ -139,16 +139,16 @@ let
     ]) providers);
 in
 {
-  imports = [ ./options.nix ./factory-coder-registry.nix ];
-  options.services.factory-coder = {
+  imports = [ ./options.nix ./order-up-cook-registry.nix ];
+  options.services.order-up-cook = {
     codex = lib.mkPackageOption pkgs "codex" { };
     claude = lib.mkPackageOption pkgs "claude-code" { };
   };
   config = lib.mkIf orderUp.enable {
     assertions = [
       {
-        assertion = !(orderUp.providers != { } && config.services.factory-coder.enabledProviders != [ ]);
-        message = "Do not mix services.order-up.providers with legacy services.factory-coder.enabledProviders; set enable on each entry under services.order-up.providers.";
+        assertion = !(orderUp.providers != { } && config.services.order-up-cook.enabledProviders != [ ]);
+        message = "Do not mix services.order-up.providers with legacy services.order-up-cook.enabledProviders; set enable on each entry under services.order-up.providers.";
       }
       {
         assertion = builtins.length (lib.unique order) == builtins.length order
@@ -158,28 +158,28 @@ in
       }
     ] ++ providerAssertions;
 
-    users.groups.factory-coder = { };
+    users.groups.order-up-cook = { };
     users.groups.factory-work = { };
     users.users.${orderUp.user}.extraGroups = [ "factory-work" ];
-    users.users.factory-coder = {
+    users.users.order-up-cook = {
       isSystemUser = true;
-      group = "factory-coder";
+      group = "order-up-cook";
       extraGroups = [ "factory-read" "factory-work" ];
-      home = "/var/lib/factory-coder/home";
+      home = "/var/lib/order-up-cook/home";
     };
 
     # Keep the shared checkout root outside either user's writable home.
     systemd.tmpfiles.rules = [
-      "d /var/lib/factory-coder 0710 root factory-work -"
-      "d /var/lib/factory-coder/home 0700 factory-coder factory-coder -"
-    ] ++ map (name: "d /var/lib/factory-coder/home/.${name} 0700 factory-coder factory-coder -") providerNames ++ [
-      "d /var/lib/factory-coder/work 3770 root factory-work -"
+      "d /var/lib/order-up-cook 0710 root factory-work -"
+      "d /var/lib/order-up-cook/home 0700 order-up-cook order-up-cook -"
+    ] ++ map (name: "d /var/lib/order-up-cook/home/.${name} 0700 order-up-cook order-up-cook -") providerNames ++ [
+      "d /var/lib/order-up-cook/work 3770 root factory-work -"
     ];
 
     environment.systemPackages = launcher.clients ++ [ login ];
     security.sudo.extraRules = [{
       users = [ orderUp.user ];
-      runAs = "factory-coder";
+      runAs = "order-up-cook";
       commands = [{ command = launcher.command; options = [ "NOPASSWD" "NOSETENV" ]; }];
     }];
     # Paseo authenticates to each OpenCode v2 helper server with a per-process
@@ -216,22 +216,22 @@ in
     '';
 
     networking.nftables.enable = true;
-    networking.nftables.tables.factory-coder = {
+    networking.nftables.tables.order-up-cook = {
       family = "inet";
       content = ''
         chain output {
           type filter hook output priority filter; policy accept;
-          oifname "lo" ip daddr 127.0.0.1 tcp dport ${proxyPort} meta skuid "factory-coder" accept
+          oifname "lo" ip daddr 127.0.0.1 tcp dport ${proxyPort} meta skuid "order-up-cook" accept
           oifname "lo" ip daddr 127.0.0.1 tcp dport ${proxyPort} reject
-          ${lib.optionalString hasOpencode ''oifname "lo" ip daddr 127.0.0.1 meta l4proto tcp ct state established meta skuid "factory-coder" accept''}
-          meta skuid "factory-coder" counter drop
+          ${lib.optionalString hasOpencode ''oifname "lo" ip daddr 127.0.0.1 meta l4proto tcp ct state established meta skuid "order-up-cook" accept''}
+          meta skuid "order-up-cook" counter drop
         }
       '';
     };
     # The build sandbox has no target passwd database. nft resolves the actual
     # account on the host during activation; the VM check exercises that rule.
     networking.nftables.preCheckRuleset = ''
-      sed -i 's/meta skuid "factory-coder"/meta skuid 65534/g' ruleset.conf
+      sed -i 's/meta skuid "order-up-cook"/meta skuid 65534/g' ruleset.conf
     '';
   };
 }
