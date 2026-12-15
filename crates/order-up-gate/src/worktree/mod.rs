@@ -2018,6 +2018,9 @@ mod tests {
         fs::create_dir_all(&main).unwrap();
         git(&main, &["init", "-q", "-b", "main"]);
         git(&main, &["config", "commit.gpgsign", "false"]);
+        // Detached maintenance can keep a fixture worktree busy after a commit.
+        // The prune tests create their own live processes and open files.
+        git(&main, &["config", "maintenance.auto", "false"]);
         fs::write(main.join(".gitignore"), "target/\n.env\n").unwrap();
         fs::write(main.join("README.md"), "hello\n").unwrap();
         git(&main, &["add", "."]);
