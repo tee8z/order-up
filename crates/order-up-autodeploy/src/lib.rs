@@ -13,7 +13,7 @@ pub mod health;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::os::unix::io::AsRawFd;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -192,6 +192,22 @@ pub struct AutoDeployer {
     state: State,
 }
 
+struct DeploymentLock(fs::File);
+
+impl DeploymentLock {
+    fn set_target(&mut self, target: &str) -> std::io::Result<()> {
+        self.0.write_all(target.as_bytes())
+    }
+}
+
+impl Drop for DeploymentLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        // End ownership here even when another descriptor still references it.
+        let _ = self.0.unlock();
+    }
+}
+
 impl AutoDeployer {
     pub fn new(opts: Options) -> Result<Self> {
         fs::create_dir_all(&opts.state_dir)
@@ -244,8 +260,12 @@ impl AutoDeployer {
         atomic_write_json(&self.state_path(), &self.state)
     }
 
-    fn acquire_lock(&self) -> Result<fs::File> {
-        let lock_path = self.opts.state_dir.join("autodeploy.lock");
+    fn lock_path(&self) -> PathBuf {
+        self.opts.state_dir.join("autodeploy.lock")
+    }
+
+    fn acquire_lock(&mut self) -> Result<Option<DeploymentLock>> {
+        let lock_path = self.lock_path();
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -253,15 +273,32 @@ impl AutoDeployer {
             .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
-        // SAFETY: flock on a live file descriptor owned by `file`.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            bail!(
-                "another order-up-autodeploy process holds {}",
-                lock_path.display()
-            );
+        match file.try_lock() {
+            Ok(()) => {
+                file.set_len(0)?;
+                // Another process may have finished since this CLI loaded state.
+                self.state = Self::load_state(&self.opts.state_dir);
+                Ok(Some(DeploymentLock(file)))
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(err)) => Err(err).context("lock deployment"),
         }
-        Ok(file)
+    }
+
+    // The lock's contents are meaningful only while a writer owns it. A killed
+    // process releases its lock even if it never updated state.json.
+    fn active_deployment(&self) -> Option<String> {
+        let path = self.lock_path();
+        let file = fs::File::open(&path).ok()?;
+        if !matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+            return None;
+        }
+        let target = fs::read_to_string(path).unwrap_or_default();
+        Some(if validate_sha(&target).is_ok() || target == "rollback" {
+            target
+        } else {
+            "busy".into()
+        })
     }
 
     fn cleanup_stale_workdirs(&self) {
@@ -404,6 +441,7 @@ impl AutoDeployer {
             return Ok(cached);
         }
 
+        let gated = custom_cmd.is_empty() && !self.opts.no_gate;
         let cmd_args: Vec<String> = if !custom_cmd.is_empty() {
             custom_cmd
                 .iter()
@@ -423,10 +461,10 @@ impl AutoDeployer {
                 "--print-out-paths".to_string(),
                 format!("path:{}#{attr}", work_dir.display()),
             ];
-            if self.opts.no_gate {
+            if !gated {
                 nix_cmd
             } else {
-                let mut gated = vec![
+                let mut gate_args = vec![
                     self.opts.lab_gate_bin.clone(),
                     "--project".to_string(),
                     "example/order-up".to_string(),
@@ -435,12 +473,14 @@ impl AutoDeployer {
                     "4".to_string(),
                     "--jobs".to_string(),
                     "4".to_string(),
+                    "--timeout".to_string(),
+                    self.opts.build_timeout_secs.to_string(),
                     "--label".to_string(),
                     format!("autodeploy {kind} {}", &sha[..12]),
                     "--".to_string(),
                 ];
-                gated.append(&mut nix_cmd);
-                gated
+                gate_args.append(&mut nix_cmd);
+                gate_args
             }
         };
 
@@ -449,11 +489,13 @@ impl AutoDeployer {
             &cmd_args,
             work_dir,
             &self.opts.env,
-            Duration::from_secs(self.opts.build_timeout_secs),
+            // lab-gate starts its own watchdog after admission. Killing the
+            // launcher while queued can leave its systemd worker running.
+            (!gated).then(|| Duration::from_secs(self.opts.build_timeout_secs)),
         )
         .map_err(|e| DeployError::Wait(format!("{kind} build tool unavailable: {e}")))?;
 
-        if timed_out {
+        if timed_out || (gated && rc == 124) {
             return Err(DeployError::Wait(format!("{kind} build timed out")));
         }
         if rc == 75 {
@@ -635,8 +677,20 @@ impl AutoDeployer {
     }
 
     pub async fn deploy_commit(&mut self, sha: &str, force: bool) -> Result<Outcome> {
+        let lock = self
+            .acquire_lock()?
+            .context("another deployment is active")?;
+        self.deploy_locked(lock, sha, force).await
+    }
+
+    async fn deploy_locked(
+        &mut self,
+        mut lock: DeploymentLock,
+        sha: &str,
+        force: bool,
+    ) -> Result<Outcome> {
         validate_sha(sha)?;
-        let _lock = self.acquire_lock()?;
+        lock.set_target(sha)?;
         let (host_rev, nix_pending) = compute_nix_pending(
             &self.mirror_path(),
             &self.opts.host_revision_file,
@@ -818,6 +872,10 @@ impl AutoDeployer {
     }
 
     pub async fn run_pass(&mut self) -> Result<Outcome> {
+        let Some(lock) = self.acquire_lock()? else {
+            Self::log("waiting: another deployment is active");
+            return Ok(Outcome::Waiting);
+        };
         let sha = match fetch_branch(
             &self.mirror_path(),
             &self.opts.repo,
@@ -830,21 +888,27 @@ impl AutoDeployer {
                 return Ok(Outcome::Waiting);
             }
         };
-        self.deploy_commit(&sha, false).await
+        self.deploy_locked(lock, &sha, false).await
     }
 
     pub async fn retry(&mut self) -> Result<Outcome> {
+        let lock = self
+            .acquire_lock()?
+            .context("another deployment is active")?;
         let sha = fetch_branch(
             &self.mirror_path(),
             &self.opts.repo,
             &self.opts.branch,
             &self.opts.env,
         )?;
-        self.deploy_commit(&sha, true).await
+        self.deploy_locked(lock, &sha, true).await
     }
 
     pub async fn rollback(&mut self, force: bool) -> Result<()> {
-        let _lock = self.acquire_lock()?;
+        let mut lock = self
+            .acquire_lock()?
+            .context("another deployment is active")?;
+        lock.set_target("rollback")?;
         let last_good = self.backups_dir().join("last-good");
         if !last_good.join("meta.json").is_file() {
             bail!("no previous generation available to roll back to");
@@ -882,13 +946,15 @@ impl AutoDeployer {
         let current_board = validate_binary_package(&self.current_board_link(), BOARD_BIN_NAMES)
             .map(|p| p.to_string_lossy().to_string());
         let rollback_available = self.backups_dir().join("last-good/meta.json").is_file();
+        let active = self.active_deployment();
         serde_json::json!({
             "repo": self.opts.repo,
             "branch": self.opts.branch,
             "deployed": self.state.deployed,
             "previous": self.state.previous,
             "last_attempt": self.state.last_attempt,
-            "waiting": self.state.waiting,
+            "waiting": self.state.waiting.as_ref().filter(|_| active.is_none()),
+            "active": active,
             "current_server": current_server,
             "current_board": current_board,
             "rollback_available": rollback_available,
@@ -919,7 +985,9 @@ impl AutoDeployer {
         } else {
             out.push_str("deployed: none\n");
         }
-        if let Some(ref w) = self.state.waiting {
+        if let Some(active) = val["active"].as_str() {
+            out.push_str(&format!("active: {active}\n"));
+        } else if let Some(ref w) = self.state.waiting {
             out.push_str(&format!(
                 "waiting: {} ({})\n",
                 &w.revision[..12.min(w.revision.len())],
@@ -946,7 +1014,7 @@ fn run_with_timeout(
     argv: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<(i32, String, String, bool)> {
     let Some((prog, args)) = argv.split_first() else {
         bail!("empty build command");
@@ -960,30 +1028,25 @@ fn run_with_timeout(
         .spawn()
         .with_context(|| format!("spawn {prog}"))?;
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(_status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
-            let code = out.status.code().unwrap_or(1);
-            return Ok((
-                code,
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-                false,
-            ));
+    let mut timed_out = false;
+    if let Some(timeout) = timeout {
+        let start = Instant::now();
+        while child.try_wait()?.is_none() {
+            if start.elapsed() >= timeout {
+                child.kill()?;
+                timed_out = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let out = child.wait_with_output()?;
-            return Ok((
-                124,
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-                true,
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
+    let out = child.wait_with_output()?;
+    Ok((
+        out.status.code().unwrap_or(1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        timed_out,
+    ))
 }
 
 fn last_lines(stderr: &str, stdout: &str, max_lines: usize) -> String {
@@ -1031,6 +1094,91 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn overlapping_timer_defers_before_fetch_and_reports_live_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = Options::with_defaults(tmp.path().into());
+        opts.state_dir = tmp.path().join("state");
+        opts.repo = tmp.path().join("missing").display().to_string();
+        let mut owner = AutoDeployer::new(opts.clone()).unwrap();
+        let mut lock = owner.acquire_lock().unwrap().unwrap();
+        owner
+            .record_waiting(&"a".repeat(40), "old blocker")
+            .unwrap();
+        let target = "b".repeat(40);
+        lock.set_target(&target).unwrap();
+        let mut timer = AutoDeployer::new(opts).unwrap();
+        assert_eq!(timer.run_pass().await.unwrap(), Outcome::Waiting);
+        assert!(!timer.mirror_path().exists());
+        assert_eq!(timer.status_value()["active"], target);
+        assert!(timer.status_value()["waiting"].is_null());
+        let text = timer.format_status(false).unwrap();
+        assert!(text.contains(&target));
+        assert!(!text.contains("old blocker"));
+        assert!(timer.retry().await.is_err());
+        // Model a forked sibling holding a copy across the owner's return.
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(timer.status_value()["active"].is_null());
+        assert_eq!(timer.status_value()["waiting"]["reason"], "old blocker");
+        assert!(timer.acquire_lock().unwrap().is_some());
+        drop(inherited);
+    }
+
+    #[test]
+    fn admission_wait_does_not_consume_build_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = tmp.path().join("gate");
+        fs::write(
+            &gate,
+            r#"#!/bin/sh
+case " $* " in
+  *" --timeout 1 "*) ;;
+  *) exit 2 ;;
+esac
+sleep 1.2 || exit 3
+echo "queue full" >&2
+exit 75
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut opts = Options::with_defaults(tmp.path().into());
+        opts.state_dir = tmp.path().join("state");
+        opts.lab_gate_bin = gate.display().to_string();
+        opts.build_timeout_secs = 1;
+        let deployer = AutoDeployer::new(opts).unwrap();
+        let build = || {
+            deployer.build_nix_package(
+                tmp.path(),
+                &"a".repeat(40),
+                "server",
+                "order-up-server",
+                SERVER_BIN_NAMES,
+                &[],
+            )
+        };
+        assert!(matches!(build(), Err(DeployError::Wait(msg)) if msg.contains("queue full")));
+        fs::write(&gate, "#!/bin/sh\nexit 124\n").unwrap();
+        assert!(matches!(build(), Err(DeployError::Wait(msg)) if msg == "server build timed out"));
+        fs::write(&gate, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(matches!(build(), Err(DeployError::Failure(_))));
+    }
+
+    #[test]
+    fn direct_command_keeps_its_local_timeout() {
+        let (_, _, _, timed_out) = run_with_timeout(
+            &["sleep".into(), "10".into()],
+            Path::new("."),
+            &HashMap::new(),
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+        assert!(timed_out);
     }
 
     #[tokio::test]
