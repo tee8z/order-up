@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod promotions;
+pub use promotions::{rule_promotions, RulePromotion};
+
 /// Task kind identifier for periodic Orderup skill consolidation runs.
 pub const SKILL_CONSOLIDATE_TASK: &str = "skill-consolidate";
 
@@ -735,6 +738,98 @@ mod tests {
             created_at: created_at.to_owned(),
             consolidated_at: None,
         }
+    }
+
+    #[test]
+    fn rule_promotions_require_independent_observed_reviews_on_the_same_target_and_rule() {
+        let first = sample_lesson(
+            "a",
+            "demo",
+            "review_finding",
+            "observed",
+            "area",
+            Some("avoid-unwrap"),
+            true,
+            true,
+            "Handle missing input",
+            "2026-12-10",
+        );
+        let second = WorkLesson {
+            id: "b".into(),
+            run_id: Some("run-2".into()),
+            scope: "repo".into(),
+            ..first.clone()
+        };
+        let rejected = [
+            WorkLesson {
+                target_id: "other".into(),
+                ..second.clone()
+            },
+            WorkLesson {
+                run_id: None,
+                ..second.clone()
+            },
+            WorkLesson {
+                run_id: Some("run-1".into()),
+                attempt: Some(3),
+                ..second.clone()
+            },
+            WorkLesson {
+                scope: "owner_profile".into(),
+                ..second.clone()
+            },
+            WorkLesson {
+                source_kind: "owner_decision".into(),
+                ..second.clone()
+            },
+            WorkLesson {
+                explicitness: "inferred".into(),
+                ..second.clone()
+            },
+            WorkLesson {
+                rule_ref: Some("other".into()),
+                ..second.clone()
+            },
+            WorkLesson {
+                rule_ref: None,
+                ..second.clone()
+            },
+            WorkLesson {
+                repeat_violation: false,
+                ..second.clone()
+            },
+            WorkLesson {
+                deterministic_check_candidate: false,
+                ..second.clone()
+            },
+            WorkLesson {
+                id: "review-efficiency:1".into(),
+                ..second.clone()
+            },
+        ];
+        for other in rejected {
+            assert!(
+                rule_promotions(&[first.clone(), other.clone()]).is_empty(),
+                "{other:?}"
+            );
+        }
+        let mut rows = [second.clone(), first.clone()];
+        let proposal_id = rule_promotions(&rows)[0].run_id();
+        rows[0].consolidated_at = Some("2026-12-15".into());
+        assert_eq!(rule_promotions(&rows)[0].run_id(), proposal_id);
+
+        let newest = WorkLesson {
+            id: "c".into(),
+            run_id: Some("run-3".into()),
+            summary: "💡".repeat(30_000),
+            ..first.clone()
+        };
+        let rows = [newest, second, first];
+        let proposals = rule_promotions(&rows);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].examples.map(|l| l.id.as_str()), ["c", "b"]);
+        assert_ne!(proposals[0].run_id(), proposal_id);
+        assert!(proposals[0].instructions().len() < 4096);
     }
 
     #[test]

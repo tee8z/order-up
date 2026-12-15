@@ -11,19 +11,25 @@ use order_up_board::health::{HealthReport, TimelineSpan};
 use order_up_board::web::HealthQuery;
 use order_up_core::evals::{AdvisorPerformanceSummary, ScheduleSnapshotResponse};
 use order_up_core::land_queue::{LandQueueEntry, LandQueueState};
-use order_up_core::lessons::{ConsolidationBrief, WorkLesson, WorkLessonSummary};
+use order_up_core::lessons::{rule_promotions, ConsolidationBrief, WorkLesson, WorkLessonSummary};
 use order_up_webkit::components::{pr_link, ref_badge, signal_chip, stat_strip, StatItem, Tone};
 use order_up_webkit::NavItem;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::actor::Actor;
-use crate::pages::{render_error, render_view};
+use crate::pages::{encode_segment, render_error, render_view};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct ConsolidateForm {
     pub target_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PromoteRuleForm {
+    target_id: String,
+    proposal_id: String,
 }
 
 fn fmt_mins(minutes: f64) -> String {
@@ -401,7 +407,7 @@ fn render_self_correction_and_schedule(
     land_entries: Option<&[LandQueueEntry]>,
     schedule: Option<&ScheduleSnapshotResponse>,
     unavailable_notes: &[String],
-    can_consolidate: bool,
+    can_queue: bool,
 ) -> Markup {
     let lessons_summary = lessons_report.map(|(s, _)| s);
     let lessons: &[WorkLesson] = lessons_report.map(|(_, l)| l.as_slice()).unwrap_or(&[]);
@@ -663,7 +669,7 @@ fn render_self_correction_and_schedule(
                     @if !unconsolidated_targets.is_empty() {
                         div class="meta-row" {
                             @for (target, count) in &unconsolidated_targets {
-                                @if can_consolidate {
+                                @if can_queue {
                                     form method="post" action="/health/consolidate" {
                                         input type="hidden" name="target_id" value=(target);
                                         button class="btn primary" type="submit" {
@@ -678,6 +684,8 @@ fn render_self_correction_and_schedule(
                     }
                 }
             }
+
+            (render_rule_promotions(lessons, can_queue))
 
             @if let Some(b) = brief {
                 @if !b.markdown.is_empty() {
@@ -802,12 +810,65 @@ fn render_self_correction_and_schedule(
     }
 }
 
+fn render_rule_promotions(lessons: &[WorkLesson], can_queue: bool) -> Markup {
+    let proposals = rule_promotions(lessons);
+    html! {
+        @if !proposals.is_empty() {
+            h3 { "Proposed regression checks" }
+            p class="small" {
+                "Reviewers flagged the same rule in two separate runs. Compare the examples before requesting a check."
+            }
+            @for proposal in proposals {
+                details class="small" {
+                    summary { (proposal.target_id) " · " (proposal.rule_ref) }
+                    ul {
+                        @for example in proposal.examples {
+                            li {
+                                @if let Some(id) = &example.run_id {
+                                    a href=(format!("/runs/{}", encode_segment(id))) { "Run " (id) }
+                                }
+                                @if let Some(path) = &example.file_path { " · " code { (path) } }
+                                " — " (example.summary)
+                            }
+                        }
+                    }
+                    @if can_queue {
+                        form method="post" action="/health/promote-rule" {
+                            input type="hidden" name="target_id" value=(proposal.target_id);
+                            input type="hidden" name="proposal_id" value=(proposal.run_id());
+                            button class="btn primary" type="submit" { "Queue or open upkeep run" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn promote_rule_form(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PromoteRuleForm>,
+) -> Response {
+    queue_maintenance(state, headers, &form.target_id, Some(&form.proposal_id)).await
+}
+
 /// `POST /health/consolidate` — CSRF-guarded HTML form handler to queue `skill-consolidate` for one target.
 pub async fn consolidate_form(
     _actor: Actor,
     State(state): State<AppState>,
     headers: HeaderMap,
     Form(form): Form<ConsolidateForm>,
+) -> Response {
+    queue_maintenance(state, headers, &form.target_id, None).await
+}
+
+async fn queue_maintenance(
+    state: AppState,
+    headers: HeaderMap,
+    target_id: &str,
+    proposal_id: Option<&str>,
 ) -> Response {
     let Some(ref controller) = state.controller else {
         return render_error(
@@ -825,11 +886,11 @@ pub async fn consolidate_form(
             &headers,
             StatusCode::SERVICE_UNAVAILABLE,
             "Head Chef offline",
-            "The controller heartbeat is stale; skill consolidation is unavailable until the controller is live.",
+            "The controller heartbeat is stale. Wait for the controller to reconnect.",
         )
         .await;
     }
-    let target = form.target_id.trim();
+    let target = target_id.trim();
     if target.is_empty() || target.len() > 64 {
         return render_error(
             &state,
@@ -841,17 +902,23 @@ pub async fn consolidate_form(
         .await;
     }
     state.metrics.inc_writes();
-    match controller
-        .handle_rpc(json!({ "action": "consolidate_skills", "target_id": target }))
-        .await
-    {
-        Ok(_) => Redirect::to("/health").into_response(),
+    let request = match proposal_id {
+        Some(id) => json!({ "action": "promote_rule", "target_id": target, "proposal_id": id }),
+        None => json!({ "action": "consolidate_skills", "target_id": target }),
+    };
+    match controller.handle_rpc(request).await {
+        Ok(result) => {
+            if let (Some(_), Some(run_id)) = (proposal_id, result["run_id"].as_str()) {
+                return Redirect::to(&format!("/runs/{}", encode_segment(run_id))).into_response();
+            }
+            Redirect::to("/health").into_response()
+        }
         Err(err) => {
             render_error(
                 &state,
                 &headers,
                 StatusCode::BAD_REQUEST,
-                "Could not queue skill consolidation",
+                "Could not queue maintenance",
                 &err.to_string(),
             )
             .await
@@ -897,10 +964,10 @@ pub async fn page(
             None
         }
     };
-    let mut can_consolidate = false;
+    let mut can_queue = false;
     if let Some(ref controller) = state.controller {
         let health = controller.health().await;
-        can_consolidate = !state.is_read_only() && health.controller_live;
+        can_queue = !state.is_read_only() && health.controller_live;
         if let Some(ref mut snap) = schedule {
             snap.read_only = state.is_read_only();
             snap.controller_live = health.controller_live;
@@ -932,7 +999,7 @@ pub async fn page(
             land_entries.as_deref(),
             schedule.as_ref(),
             &unavailable_notes,
-            can_consolidate,
+            can_queue,
         ))
     };
     render_view(&state, &headers, "Health", Some(NavItem::Health), &[], body).await
@@ -954,4 +1021,41 @@ pub async fn json(
         Json(report),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_promotion_form_posts_only_target_and_evidence_id() {
+        let finding = |run: &str| WorkLesson {
+            id: format!("finding-{run}"),
+            target_id: "demo".into(),
+            run_id: Some(run.into()),
+            attempt: Some(1),
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".into(),
+            explicitness: "observed".into(),
+            scope: "repo".into(),
+            rule_ref: Some("avoid-unwrap".into()),
+            repeat_violation: true,
+            deterministic_check_candidate: true,
+            summary: "Handle <missing> input".into(),
+            file_path: None,
+            created_at: "2026-12-12T12:00:00Z".into(),
+            consolidated_at: None,
+        };
+        let lessons = [finding("b"), finding("a")];
+        let id = rule_promotions(&lessons)[0].run_id();
+        let html = render_rule_promotions(&lessons, true).into_string();
+        assert!(html.contains("Handle &lt;missing&gt; input"));
+        let (_, form) = html.split_once(r#"action="/health/promote-rule""#).unwrap();
+        assert_eq!(form.matches("<input ").count(), 2);
+        assert!(form.contains(r#"name="target_id" value="demo""#));
+        assert!(form.contains(&format!(r#"name="proposal_id" value="{id}""#)));
+        assert!(!form.contains("avoid-unwrap"));
+        assert!(!form.contains("missing"));
+    }
 }
