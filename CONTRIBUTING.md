@@ -25,6 +25,11 @@ If you push a new commit, ask the maintainer to verify it again.
 
 ## Running quality checks
 
+For pull requests, Order Up runs Clippy and tests on changed crates and their downstream dependents.
+Run `order-up-pr plan --base origin/main` to inspect the selection.
+Changes to manifests, the lockfile or the toolchain trigger workspace checks. Tests also use the whole workspace when kitchen fixtures change or the changed-file list is truncated.
+Use `just check` for a full local Rust pass. Both `just check` and `just qa` accept a property case count and run each suite once.
+
 The benchmark CLI tests use the historical commits pinned in `benchmarks/order-up-core/tasks/` when available. If only some commits are present, fetch the full history before testing.
 
 Source archives and fresh repositories without any pinned commits use a temporary Git fixture. This exercises the CLI and stage manifest. Reproducing the original benchmark results still requires the original commits.

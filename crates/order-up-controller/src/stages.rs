@@ -1732,13 +1732,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    #[test]
-    fn repository_stage_manifest_is_valid_when_present() {
+    fn repository_plan() -> Option<(PathBuf, StagePlan)> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest = root.join(MANIFEST);
         let types_dir = root.join("kitchen/types");
         if !manifest.is_file() || !types_dir.is_dir() {
-            return;
+            return None;
         }
         let raw = std::fs::read_to_string(&manifest).expect("read .order-up.toml");
         let plan = parse_manifest(
@@ -1749,6 +1748,97 @@ mod tests {
             Some(&types_dir),
         )
         .expect("parse repository .order-up.toml");
+        Some((root, plan))
+    }
+
+    #[test]
+    fn repository_rust_stages_apply_the_planned_packages_or_run_the_workspace() {
+        let Some((root, plan)) = repository_plan() else {
+            return;
+        };
+        // Run the actual manifest shell with a stand-in for Cargo. This catches
+        // stages that select correctly but then discard the package arguments.
+        let cargo_args = |stage: &str, tier: &str, paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
+            let scope = crate::scope::resolve_scope(&plan, Some(&root), Some(&paths), tier);
+            assert!(scope.selected_stages.iter().any(|s| s == stage));
+            let script = plan.stages[stage]["argv"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let output = std::process::Command::new("bash")
+                .arg("-ec")
+                .arg(format!(
+                    r#"cargo() {{ printf '%s\n' "$@"; }}
+{script}"#
+                ))
+                .envs(scope.to_env_vars())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+
+        let webkit = "crates/order-up-webkit/src/lib.rs";
+        for (stage, tier, prefix, suffix) in [
+            (
+                "clippy",
+                "quick",
+                "clippy|--locked|--all-targets",
+                "|--|-D|warnings",
+            ),
+            ("test", "verification", "test|--locked", ""),
+        ] {
+            assert_eq!(
+                cargo_args(stage, tier, &[webkit]),
+                format!("{prefix}|-p|order-up-server|-p|order-up-webkit{suffix}")
+            );
+            assert_eq!(
+                cargo_args(stage, tier, &["Cargo.lock"]),
+                format!("{prefix}|--workspace{suffix}")
+            );
+        }
+        // Sorted crate paths can consume the environment budget before the
+        // kitchen path is exported, even though Cargo still knows the packages.
+        let mut large_diff: Vec<_> = (0..1024)
+            .map(|i| format!("crates/order-up-webkit/src/changed_{i}.rs"))
+            .collect();
+        large_diff.push("kitchen/projects.toml".to_owned());
+        let scope =
+            crate::scope::resolve_scope(&plan, Some(&root), Some(&large_diff), "verification");
+        let env = scope.to_env_vars();
+        assert!(!env["ORDER_UP_CARGO_P_ARGS"].is_empty());
+        assert!(!env["ORDER_UP_CHANGED_FILES"].contains("kitchen/"));
+        let large_paths: Vec<_> = large_diff.iter().map(String::as_str).collect();
+        for paths in [
+            large_paths,
+            vec!["kitchen/projects.toml"],
+            vec!["justfile"],
+            vec![webkit, "kitchen/projects.toml"],
+        ] {
+            assert_eq!(
+                cargo_args("test", "verification", &paths),
+                "test|--locked|--workspace"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_stage_manifest_is_valid_when_present() {
+        let Some((_, plan)) = repository_plan() else {
+            return;
+        };
         assert!(!plan.runnable("quick").is_empty());
         assert!(!plan
             .verification_stages()
@@ -1779,7 +1869,6 @@ mod tests {
             .expect("scoped verification");
         assert_eq!(stage_names(&verif_sel), ["dependencies"]);
         assert!(verif_skip.contains(&"test".to_owned()));
-        assert!(verif_skip.contains(&"properties".to_owned()));
         assert!(verif_skip.contains(&"nix-eval".to_owned()));
 
         // A flake lock change triggers every verification stage.
@@ -1789,7 +1878,7 @@ mod tests {
             .expect("flake always_on");
         assert_eq!(
             stage_names(&verif_all),
-            ["test", "properties", "dependencies", "nix-eval"]
+            ["test", "dependencies", "nix-eval"]
         );
         assert!(verif_none.is_empty());
     }

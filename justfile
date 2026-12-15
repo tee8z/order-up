@@ -5,14 +5,14 @@ default:
     @just --list
 
 # Format check, strict clippy, and full workspace unit/integration/property tests.
-check:
+check $PROPTEST_CASES=env_var_or_default("PROPTEST_CASES", "256"):
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo test --locked --workspace
 
 # Run property-based test suites across all workspace crates with configurable case count (default: 256).
-proptest cases="256":
-    PROPTEST_CASES={{cases}} cargo test --locked --workspace --test properties
+proptest $PROPTEST_CASES="256":
+    cargo test --locked --workspace --test properties
 
 # Run dependency hygiene, license, and RustSec advisory checks.
 audit:
@@ -49,7 +49,7 @@ flake-all:
     nix flake check --no-update-lock-file --max-jobs 1
 
 # Run the complete local quality suite: Rust checks, property tests, dependency audit, docs, audit scan, and plugin tests.
-qa cases="256": check (proptest cases) audit doc-check audit-scan plugin
+qa cases="256": (check cases) audit doc-check audit-scan plugin
 
 # Type-check all libFuzzer targets in fuzz/ (run inside a nightly shell with cargo-fuzz).
 fuzz-check:
