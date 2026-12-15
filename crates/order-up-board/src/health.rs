@@ -12,6 +12,9 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+mod scheduling;
+pub use scheduling::{QueueGroup, Scheduling, StartEstimate};
+
 pub const DEFAULT_WINDOW_HOURS: u32 = 48;
 pub const TIMELINE_HOURS: u32 = 2;
 const MAX_WAIT_CAUSES: usize = 8;
@@ -129,6 +132,7 @@ pub struct ProjectHealthRow {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HealthReport {
+    pub scheduling: Scheduling,
     pub window_hours: u32,
     pub now: f64,
     pub total_gates: usize,
@@ -166,6 +170,9 @@ struct Admission<'a> {
     admitted_at: Option<f64>,
     end: Option<&'a Event>,
     wait_reasons: Vec<&'a str>,
+    transitions: Vec<&'a Event>,
+    shadow: Option<&'a Event>,
+    backfill: Option<&'a Event>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,6 +312,9 @@ fn parse_admissions<'a>(events: &'a [Event]) -> Vec<Admission<'a>> {
                         admitted_at: None,
                         end: None,
                         wait_reasons: Vec::new(),
+                        transitions: Vec::new(),
+                        shadow: None,
+                        backfill: None,
                     });
                 }
             }
@@ -313,13 +323,22 @@ fn parse_admissions<'a>(events: &'a [Event]) -> Vec<Admission<'a>> {
                 {
                     if admissions[idx].end.is_none() {
                         admissions[idx].wait_reasons.push(reason);
+                        admissions[idx].transitions.push(event);
                     }
+                }
+            }
+            "backfill_shadow" => {
+                if let Some(&idx) = open_index.get(owner) {
+                    admissions[idx].shadow.get_or_insert(event);
                 }
             }
             "admitted" => {
                 if let Some(&idx) = open_index.get(owner) {
                     if admissions[idx].end.is_none() {
                         admissions[idx].admitted_at = Some(event.at);
+                        if event.backfilled {
+                            admissions[idx].backfill = Some(event);
+                        }
                     }
                 }
             }
@@ -1029,6 +1048,7 @@ pub fn build(
     let timeline = build_timeline(&admissions, ledger, now);
 
     HealthReport {
+        scheduling: scheduling::report(&admissions, ledger, now, window_start),
         window_hours,
         now,
         total_gates,

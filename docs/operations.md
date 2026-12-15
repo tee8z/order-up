@@ -128,6 +128,41 @@ with the base policy first, then with the proposed policy in fresh workspaces.
 The verifier independently checks the registry, commits, file modes and policy
 hashes. Neither pass alone grants a status or a reusable verification receipt.
 
+## Measure and enable gate backfill
+
+Open **Health** at `/health` and check **Gate scheduling**. The JSON report at
+`/builder/api/health.json` includes the same data under `scheduling`.
+Queue estimates follow priority and arrival order. Unknown or overdue durations can leave later start times blank.
+The capacity display uses shared pool limits. A free slot can still have a lock or memory constraint.
+
+Set the top-level `backfill` key before the first table in the gate policy file.
+The default file is `/etc/order-up/gate-policy.toml`. Validate changes with `order-up-gate validate-policy PATH`.
+
+| Mode | Effect |
+| --- | --- |
+| `shadow` (default) | Record the first opportunity per ticket and keep the existing queue order. |
+| `reserved` | Admit a small job early only if older jobs retain capacity for every possible release order. |
+| `timed` | Also allow a job that should finish at least 30 seconds before the earliest predicted release. |
+| `off` | Disable backfill decisions and keep ordinary gate telemetry. |
+
+Only ordinary jobs of at most 4 GiB and four jobs can pass waiting work.
+All affected tickets must belong to the normal default class and share its priority.
+Each older ticket can be passed once. Resource locks, background reservations and whole-builder execution still apply.
+
+The gate uses the latest 30 consecutive successful runs from seven UTC day files.
+It matches the project, class, lane, resource request and redacted command. Clipped commands and fewer than five samples yield no forecast.
+Timed admission compares the candidate's 90th percentile with each active job's 10th percentile.
+The estimates do not shorten execution timeouts. A job that runs long can delay an older ticket.
+
+Collect several days of shadow data before enabling timed admission.
+Check median runtime error, the share meeting the 90th percentile estimate, and candidate runtimes against predicted openings.
+Shadow opportunities can overlap. They count individual decisions and do not measure time saved.
+Use per-project and per-class wait percentiles to check for regressions. Return to `shadow` to stop new early admissions.
+
+The gate samples the payload cgroup's peak memory once per second. Short runs can lack a sample or miss a final peak.
+Health compares requests and peaks for the same runs.
+After a recorded out-of-memory failure, a matching request gets a suggested budget. The gate leaves the configured limits unchanged.
+
 ## Find repeated setup steps
 
 Run `order-up-worktree suggest --repo DIR` to find setup commands that recur across worktrees.

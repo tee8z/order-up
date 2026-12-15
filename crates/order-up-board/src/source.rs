@@ -47,6 +47,7 @@ pub struct Record {
     pub caller: Option<String>,
     pub paseo_agent: Option<String>,
     pub order_up_run: Option<Value>,
+    pub typical_secs: Option<u64>,
     pub admitted_at: Option<f64>,
     pub queued_at: Option<f64>,
     pub order: Option<Value>,
@@ -93,6 +94,7 @@ impl Record {
                 .get("order_up_run")
                 .filter(|run| !run.is_null())
                 .cloned(),
+            typical_secs: whole(object, "typical_secs"),
             admitted_at: number(object, "admitted_at"),
             queued_at: number(object, "queued_at"),
             order: object.get("order").cloned(),
@@ -182,6 +184,14 @@ pub fn read_ledger(home: &Path) -> Ledger {
 /// One line of the event history (`gate_history.record`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Event {
+    pub class: Option<String>,
+    pub mem_gb: Option<f64>,
+    pub memory_peak_bytes: Option<u64>,
+    pub memory_advice: Option<String>,
+    pub late_secs: Option<u64>,
+    pub typical_secs: Option<u64>,
+    pub window_secs: Option<u64>,
+    pub backfilled: bool,
     pub event: String,
     pub at: f64,
     pub owner: Option<String>,
@@ -223,6 +233,17 @@ impl Event {
     pub fn from_value(value: &Value) -> Option<Event> {
         let object = value.as_object()?;
         Some(Event {
+            class: text(object, "class"),
+            mem_gb: number(object, "mem_gb"),
+            memory_peak_bytes: whole(object, "memory_peak_bytes"),
+            memory_advice: text(object, "memory_advice"),
+            late_secs: whole(object, "late_secs"),
+            typical_secs: whole(object, "typical_secs"),
+            window_secs: whole(object, "window_secs"),
+            backfilled: object
+                .get("backfilled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             event: text(object, "event")?,
             at: number(object, "at")?,
             owner: text(object, "owner"),

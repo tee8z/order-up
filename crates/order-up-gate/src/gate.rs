@@ -283,6 +283,16 @@ pub fn run_supervised_with_tests(
     marker: Option<&Path>,
     watchdog: Option<&WatchdogConfig>,
 ) -> Result<(RunOutcome, Vec<String>)> {
+    supervise(argv, env, marker, watchdog, &mut None)
+}
+
+fn supervise(
+    argv: &[String],
+    env: &HashMap<String, String>,
+    marker: Option<&Path>,
+    watchdog: Option<&WatchdogConfig>,
+    peak: &mut Option<u64>,
+) -> Result<(RunOutcome, Vec<String>)> {
     if argv.is_empty() {
         bail!("Empty gate command");
     }
@@ -331,7 +341,19 @@ pub fn run_supervised_with_tests(
     let mut last_log_poll = started;
     let mut last_hung_check = started;
 
+    let mut sampled = started - Duration::from_secs(1);
     let outcome = loop {
+        // The transient cgroup may disappear immediately upon process exit.
+        if sampled.elapsed() >= Duration::from_secs(1) {
+            sampled = Instant::now();
+            if let Some(dir) = &cgroup_dir
+                && let Ok(raw) = std::fs::read_to_string(dir.join("memory.peak"))
+                && let Ok(value) = raw.trim().parse::<u64>()
+                && value > 0
+            {
+                *peak = Some(peak.unwrap_or_default().max(value));
+            }
+        }
         if STOPPING.load(Ordering::SeqCst) {
             stop_supervised(
                 &mut child,
@@ -1124,6 +1146,11 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
         admission.insert(k.clone(), v.clone());
     }
 
+    crate::forecast::annotate(&home, unix_timestamp_f64(), &project, &mut admission);
+    if let Some(advice) = admission.get("memory_advice").and_then(Value::as_str) {
+        eprintln!("lab-gate: {project}: {advice}");
+    }
+    gate_fields.clone_from(&admission);
     let marker = if classification.bumpable {
         Some(bump_marker(&home, &owner_unit))
     } else {
@@ -1155,6 +1182,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
             queued_fields.insert("project".to_string(), Value::String(project.clone()));
             history::record(&home, "queued", &owner_unit, queued_fields);
 
+            let mut shadowed = false;
             let mut asked = false;
             let mut reason: Option<String> = None;
 
@@ -1186,6 +1214,23 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                             let mut f = Map::new();
                             f.insert("reason".to_string(), Value::String(msg));
                             history::record(&home, "waiting", &owner_unit, f);
+                        }
+                        sleep_interruptible(Duration::from_secs(1));
+                        continue;
+                    }
+                    Err(AdmitError::Shadow(window)) => {
+                        if !shadowed {
+                            let mut fields = Map::new();
+                            fields.insert("window_secs".into(), json!(window));
+                            history::record(&home, "backfill_shadow", &owner_unit, fields);
+                            shadowed = true;
+                        }
+                        let msg = "An older gate request is waiting for capacity";
+                        if reason.as_deref() != Some(msg) {
+                            reason = Some(msg.into());
+                            let mut fields = Map::new();
+                            fields.insert("reason".into(), json!(msg));
+                            history::record(&home, "waiting", &owner_unit, fields);
                         }
                         sleep_interruptible(Duration::from_secs(1));
                         continue;
@@ -1236,6 +1281,10 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                 }
                 adm_fields.insert("jobs".to_string(), json!(width));
                 adm_fields.insert("timeout_seconds".to_string(), json!(timeout_secs));
+                if budget.backfilled {
+                    adm_fields.insert("backfilled".into(), json!(true));
+                    adm_fields.insert("window_secs".into(), json!(budget.window_secs));
+                }
                 history::record(&home, "admitted", &owner_unit, adm_fields);
 
                 during = "running";
@@ -1243,6 +1292,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                     let _ = std::fs::remove_file(marker_path);
                 }
 
+                let mut peak = None;
                 let (outcome, failed_tests, payload_unit) = {
                     let bounded = BoundedCommand::new(
                         &args.command,
@@ -1259,11 +1309,12 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                         payload_unit: payload_unit.clone(),
                         forward_output: true,
                     };
-                    let (outcome, failed_tests) = run_supervised_with_tests(
+                    let (outcome, failed_tests) = supervise(
                         bounded.argv(),
                         &child_env,
                         marker.as_deref(),
                         Some(&watchdog),
+                        &mut peak,
                     )?;
                     (outcome, failed_tests, payload_unit)
                 };
@@ -1279,6 +1330,9 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                             eprintln!("lab-gate: {project}: {summary}");
                             let _ = std::io::stderr().flush();
                             let mut fin = Map::new();
+                            if let Some(bytes) = peak {
+                                fin.insert("memory_peak_bytes".into(), json!(bytes));
+                            }
                             fin.insert("exit".to_string(), json!(OOM_EXIT_CODE));
                             fin.insert("oom_killed".to_string(), json!(true));
                             fin.insert("memory_limit_gb".to_string(), json!(mem));
@@ -1290,6 +1344,9 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                             return Ok(GateExit::Code(OOM_EXIT_CODE));
                         }
                         let mut fin = Map::new();
+                        if let Some(bytes) = peak {
+                            fin.insert("memory_peak_bytes".into(), json!(bytes));
+                        }
                         fin.insert("exit".to_string(), json!(code));
                         if code != 0 && !failed_tests.is_empty() {
                             fin.insert("failed_tests".to_string(), json!(failed_tests));
@@ -1329,6 +1386,9 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                         let _ = std::io::stderr().flush();
 
                         let mut fin = Map::new();
+                        if let Some(bytes) = peak {
+                            fin.insert("memory_peak_bytes".into(), json!(bytes));
+                        }
                         fin.insert("exit".to_string(), json!(TIMEOUT_EXIT_CODE));
                         fin.insert("timed_out".to_string(), json!(true));
                         fin.insert(

@@ -462,7 +462,7 @@ pub fn unix_timestamp_f64() -> f64 {
         .as_secs_f64()
 }
 
-fn format_utc_day(unix_secs: f64) -> Option<String> {
+pub(crate) fn format_utc_day(unix_secs: f64) -> Option<String> {
     static DAY_FMT: &[FormatItem<'_>] = format_description!("[year]-[month]-[day]");
     let dt = OffsetDateTime::from_unix_timestamp(unix_secs.floor() as i64).ok()?;
     dt.format(DAY_FMT).ok()
