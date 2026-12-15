@@ -100,7 +100,13 @@ Remove the table to stop future passes.
 Hosted controllers and Buzz relays skip discovery.
 
 After each new weekday report, a reviewer compares recent fixes with the other integrations in a temporary checkout.
-It receives up to ten PR titles and numbers per target from the latest 200 merged runs updated within seven days.
+It receives up to ten PR titles and numbers per target from the last seven days.
+Discovery first checks the latest 200 merged runs.
+It fills remaining slots with merged Land Queue PRs that changed a configured integration.
+It checks up to 200 queue entries and 200 verification receipts per repository.
+The target, repository, branch, PR and verified commit must match.
+The last 200 first-parent commits must contain a matching PR subject, parent and verified tree.
+Queue-only matches supply a Git title and PR number. They carry no review assumptions.
 For each PR, discovery can include one assumption from a passing independent review of the same run, attempt and commit.
 The cited file must belong to a configured integration. A carried review retains its original commit and line number.
 The reviewer uses this hint to guide the search and verifies the behavior in Git history and the current code.
