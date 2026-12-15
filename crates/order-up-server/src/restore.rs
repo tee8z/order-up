@@ -154,16 +154,23 @@ mod tests {
 
     fn mock(dir: &Path, action: &str, list: &str) -> PathBuf {
         let path = dir.join("litestream");
+        // Nix provides a shell on PATH, but no /usr/bin/env for generated scripts.
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sh"))
+            .find(|sh| sh.is_absolute() && sh.is_file())
+            .expect("restore tests require sh on PATH");
         let script = format!(
-            r#"#!/usr/bin/env bash
+            r#"#!{shell}
 set -eu
-if [[ $# == 5 && "$1" == ltx && "$2" == -level && "$3" == all && "$4" == -json && "$5" == "{REPLICA}" ]]; then
+[ "$#" -eq 5 ] && [ "$5" = "{REPLICA}" ] || exit 70
+if [ "$1" = ltx ] && [ "$2" = -level ] && [ "$3" = all ] && [ "$4" = -json ]; then
     {list}
     exit 0
 fi
-[[ $# == 5 && "$1" == restore && "$2" == -if-replica-exists && "$3" == -o && "$5" == "{REPLICA}" ]] || exit 70
+[ "$1" = restore ] && [ "$2" = -if-replica-exists ] && [ "$3" = -o ] || exit 70
 {action}
-"#
+"#,
+            shell = shell.display()
         );
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -237,7 +244,10 @@ fi
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("runs.sqlite3");
             let program = mock(dir.path(), "exit 0", list);
-            assert!(restore_if_missing(&db, REPLICA, &program).await.is_err());
+            let err = restore_if_missing(&db, REPLICA, &program)
+                .await
+                .unwrap_err();
+            assert!(err.contains("could not confirm an empty replica"), "{err}");
             assert!(!db.exists());
         }
     }
