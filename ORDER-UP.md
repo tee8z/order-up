@@ -34,6 +34,37 @@ Inspect the resolved plan before submitting work.
 order-up-verifier plan --repo DIR --target ID
 ```
 
+## Replace GitHub Actions with a local PR gate
+
+Order Up runs checks on your builder and posts a commit status to GitHub. GitHub enforces that status before merging.
+
+1. [Enroll the repository](#enroll-a-repository) and [define its checks](#define-checks) on the base branch. Merge the checks you plan to keep before switching.
+2. Set `status_context = "order-up/verification"` under the target in both registries, as in [the demo target](kitchen/projects.toml). Activate the updated configuration on the controller and verifier.
+3. Let the controller read the repository and pull requests and write commit statuses. Keep GitHub credentials off the [verifier](SECURITY.md#separate-coding-verification-and-publishing).
+4. Choose a reviewed draft PR that targets the enrolled branch and exercises a configured check. Use a branch in the same repository.
+
+```sh
+# Run on the builder with your repository and PR number.
+repo=example/demo
+pr=42
+order-up-pr verify "$pr" --repo "$repo"
+
+# Check progress without queuing a merge.
+order-up-pr receipts "$pr" --repo "$repo"
+order-up-pr status "$pr" --repo "$repo"
+```
+
+Verification runs asynchronously and leaves the PR open. Confirm GitHub shows a passing `order-up/verification` status on the latest commit before switching.
+
+5. Edit the [branch protection rule](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/managing-a-branch-protection-rule) for `main`. Require a pull request, an up-to-date branch and `order-up/verification`. Remove only the checks you replaced.
+6. If no other workflows need Actions, [disable it for the repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository).
+7. [Queue a reviewed PR](#merge-through-the-pass). Confirm the new status passes before the merge.
+
+Use a separate, manually reviewed PR for changes to `.order-up.toml` or `.github/`, including workflow removal. The automatic verifier refuses those paths.
+
+If a receipt exists but GitHub still blocks the PR, check the commit SHA and the controller’s status permissions.
+The status name must match exactly in both registries and the branch rule.
+
 ## Find repeated setup steps
 
 Run `order-up-worktree suggest --repo DIR` to find setup commands that recur across worktrees.

@@ -43,6 +43,8 @@ Expect distinct user IDs and `"mode":"controller"`. Configure two independent mo
 Run `order-up-cook-login status` to test access. This sends one request per provider and may incur charges.
 Use a disposable repository and confirm the draft PR matches the verified commit.
 
+For GitHub repositories, [test the local PR gate](../ORDER-UP.md#replace-github-actions-with-a-local-pr-gate) before replacing required checks.
+
 ## Upgrade safely
 
 The Line Cook uses `/var/lib/order-up-cook/home` for provider credentials. The Expeditor owns `/var/lib/paseo-kitchen/checks`.
