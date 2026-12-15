@@ -2029,6 +2029,7 @@ async fn history_cites_scoped_pr_evidence_without_agent_attempts() {
         .await
         .unwrap();
     assert_eq!(failure["result"]["verification"]["outcome"], "failed");
+    assert_eq!(failure["result"]["verification"]["queue_state"], "dequeued");
     for citation in [
         Citation::Receipt { receipt_id: 3 },
         Citation::Receipt { receipt_id: 4 },
@@ -2062,4 +2063,37 @@ async fn history_cites_scoped_pr_evidence_without_agent_attempts() {
         json!({"history_read":{"queue_id":1,"receipt_id":2}})
     )
     .is_err());
+
+    // Reconciliation retains failure cards but can overwrite the rebased head.
+    let later_head = "b".repeat(40);
+    for (id, state, kind, failed_head) in [
+        (4, "merged", "verification_failed", Some(&head)),
+        (5, "cancelled", "checks_failed", None),
+        (6, "merged", "pushed_after_queue", None),
+    ] {
+        let card = json!({"kind":kind,"head":failed_head,"tail":"excluded"});
+        sqlx::query("INSERT INTO land_queue
+          (id,repository,target_id,pr_number,pr_url,branch,base_branch,queued_head,rebased_head,state,queued_at,updated_at,failure_card)
+          VALUES (?,'org/demo','demo',17,'private','branch','main',?,?,?,'ts','2026-12-15T00:02:00+00:00',?)")
+          .bind(id).bind(&later_head).bind(&later_head).bind(state).bind(card.to_string())
+          .execute(&mut conn).await.unwrap();
+    }
+    let results = history(HistoryRequest::Search {
+        query: "PR 17 failed".into(),
+    })
+    .await
+    .unwrap();
+    let hits = results["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(!results.to_string().contains("excluded"));
+    for (id, state, revision) in [(4, "merged", json!(head)), (5, "cancelled", json!(null))] {
+        assert!(hits.iter().any(|hit| hit["queue_id"] == id));
+        let read = history(HistoryRequest::Read(Citation::Failure { queue_id: id }))
+            .await
+            .unwrap();
+        let record = &read["result"]["verification"];
+        assert_eq!(record["outcome"], "failed");
+        assert_eq!(record["queue_state"], state);
+        assert_eq!(record["revision"], revision);
+    }
 }

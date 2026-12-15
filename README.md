@@ -105,8 +105,10 @@ Use `history_read` with the same `target_id` and the citation from a hit.
 | Citation | What it shows |
 | --- | --- |
 | `receipt_id` | PR, revision and verified stages. A carried receipt is marked `reused`. |
-| `queue_id` | Recorded verification or check failure for a dequeued PR. Log tails and retry commands stay private. |
+| `queue_id` | A failed check or verification, even if the PR later merged or closed. Log tails and retry commands stay private. |
 | `run_id`, `attempt`, `seq` | Nearby agent-run events and related lesson IDs. |
+
+For a queue failure, `outcome` describes the failed attempt. `queue_state` and `ts` show the entry’s current state and last update. After a PR merges or closes, `revision` is null if the failure card omitted the failed commit.
 
 `history_query` lists up to 25 recent PR records separately from agent attempts. A run or attempt filter limits the response to agent history. A passing receipt does not prove that the PR merged. Always verify the current change independently.
 
