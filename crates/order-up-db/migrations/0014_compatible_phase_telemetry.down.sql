@@ -1,0 +1,3 @@
+DROP INDEX IF EXISTS idx_verification_phase_telemetry_stage_phase;
+DROP INDEX IF EXISTS idx_verification_phase_telemetry_target_recorded;
+DROP TABLE IF EXISTS verification_phase_telemetry;

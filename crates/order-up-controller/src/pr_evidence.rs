@@ -1,0 +1,834 @@
+//! Deterministic, evidence-backed pull request description renderer.
+//!
+//! Pulls persisted verification, regression-proof, browser acceptance,
+//! test-integrity, and independent-review records for the exact verified commit
+//! and renders a bounded GitHub-flavored Markdown PR body with explicit
+//! `PASS` / `FAIL` / `NOT_RUN` statuses and a `## Limitations` section.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use order_up_db::PrEvidenceRecords;
+use serde_json::Value;
+
+use crate::integrity::FileIntegrityCounts;
+use crate::stages::StagePlan;
+
+const MAX_MINOR_FINDINGS: usize = 10;
+const MAX_INTEGRITY_FILES: usize = 15;
+const MAX_CELL_CHARS: usize = 180;
+const UNRUN_LIMITATION_TRIGGERS: &[&str] = &[
+    "extended",
+    "post-staging-deploy",
+    "pre-release",
+    "post-merge-batch",
+    "scheduled",
+];
+
+/// All inputs required to render a structured draft PR body.
+#[derive(Debug, Clone)]
+pub struct PrBodyInput<'a> {
+    pub title: &'a str,
+    pub identifier: &'a str,
+    pub head: &'a str,
+    pub tree: &'a str,
+    pub base: Option<&'a str>,
+    pub deployment: &'a str,
+    pub consolidation_note: &'a str,
+    pub records: &'a PrEvidenceRecords,
+    pub evidence_unavailable: bool,
+    pub test_integrity: Option<&'a BTreeMap<String, FileIntegrityCounts>>,
+    pub changed_files: Option<usize>,
+    pub unrun_trigger_stages: BTreeMap<String, Vec<String>>,
+    pub stage_matrix_counts: BTreeMap<String, usize>,
+}
+
+/// Collects `stage_key -> env_matrix.len()` for stages declaring a bounded `env_matrix`.
+pub fn stage_env_matrix_counts(policy: &StagePlan) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (key, stage) in &policy.stages {
+        if let Some(n) = stage
+            .get("env_matrix")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .filter(|&n| n > 0)
+        {
+            out.insert(key.clone(), n);
+        }
+    }
+    out
+}
+
+/// Collects non-verification manifest triggers (`extended`, `post-staging-deploy`,
+/// `pre-release`, `post-merge-batch`, `scheduled`) that did not execute during
+/// pre-PR verification so they can be reported explicitly under `## Limitations`.
+pub fn unrun_manifest_triggers(policy: &StagePlan) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for &trigger in UNRUN_LIMITATION_TRIGGERS {
+        let keys: Vec<String> = policy
+            .runnable(trigger)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        if !keys.is_empty() {
+            out.insert(trigger.to_owned(), keys);
+        }
+    }
+    out
+}
+
+/// Renders a deterministic, sanitized GitHub PR body from persisted run evidence.
+pub fn render_pr_body(input: &PrBodyInput<'_>) -> String {
+    let mut rows: Vec<(String, &'static str, String)> = Vec::new();
+    let mut limitations: Vec<String> = Vec::new();
+
+    let verifier_inputs = input
+        .records
+        .verifier_inputs
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let verifier_result = input
+        .records
+        .verifier_result
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+
+    let mut quick_run: Vec<String> = Vec::new();
+    let mut quick_skipped: Vec<String> = Vec::new();
+    let mut verif_run: Vec<String> = Vec::new();
+    let mut verif_skipped: Vec<String> = Vec::new();
+
+    if let Some(ref vi) = verifier_inputs {
+        quick_run = string_array(vi.get("quick_stages"));
+        quick_skipped = string_array(vi.get("quick_skipped"));
+        verif_run = string_array(vi.get("stages"));
+        verif_skipped = string_array(vi.get("skipped_stages"));
+    }
+
+    // Fall back to round records when `verifier_inputs` didn't list quick stages.
+    let quick_round = input
+        .records
+        .rounds
+        .iter()
+        .rev()
+        .find(|r| r.kind == "quick");
+    if quick_run.is_empty() && quick_skipped.is_empty() {
+        if let Some(qr) = quick_round {
+            if let Some(detail) = qr
+                .detail
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            {
+                quick_run = string_array(detail.get("stages"));
+                quick_skipped = string_array(detail.get("skipped_stages"));
+            }
+        }
+    }
+
+    // Merge skipped stages echoed by the verifier result itself.
+    if let Some(ref vr) = verifier_result {
+        let mut seen: BTreeSet<String> = verif_skipped.iter().cloned().collect();
+        for s in string_array(vr.get("skipped_stages")) {
+            if seen.insert(s.clone()) {
+                verif_skipped.push(s);
+            }
+        }
+    }
+
+    let is_remote_ci = verifier_inputs
+        .as_ref()
+        .and_then(|v| v.get("runtime"))
+        .and_then(Value::as_str)
+        == Some("remote");
+
+    let quick_status = match quick_round.and_then(|r| r.outcome.as_deref()) {
+        Some("pass") => "PASS",
+        Some("fail") => "FAIL",
+        _ => "NOT_RUN",
+    };
+    let full_round = input.records.rounds.iter().rev().find(|r| r.kind == "full");
+    let full_status = match full_round.and_then(|r| r.outcome.as_deref()) {
+        Some("pass") => "PASS",
+        Some("fail") => "FAIL",
+        _ => "NOT_RUN",
+    };
+    let is_static_only_bootstrap = verifier_inputs
+        .as_ref()
+        .and_then(|v| v.get("has_base_verification_gate"))
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    if is_remote_ci {
+        if full_round.is_some() {
+            rows.push((
+                "`remote-ci`".to_owned(),
+                full_status,
+                "GitHub repository CI checks (local manifest stages not executed on builder)"
+                    .to_owned(),
+            ));
+        }
+        limitations.push(
+            "Verified via remote GitHub CI (`RemoteCiVerifier`); local `.order-up.toml` stages and `env_matrix` cases were not executed on the builder."
+                .to_owned(),
+        );
+    } else {
+        for stage in &quick_run {
+            let details = input
+                .stage_matrix_counts
+                .get(stage)
+                .map(|n| format!("{n} env_matrix cases"))
+                .unwrap_or_else(|| "—".to_owned());
+            rows.push((
+                format!("`quick` · `{}`", sanitize_cell(stage)),
+                quick_status,
+                details,
+            ));
+        }
+        for stage in &quick_skipped {
+            rows.push((
+                format!("`quick` · `{}`", sanitize_cell(stage)),
+                "NOT_RUN",
+                "path-filtered (no matching changed paths)".to_owned(),
+            ));
+        }
+
+        if !verif_run.is_empty() {
+            for stage in &verif_run {
+                let details = input
+                    .stage_matrix_counts
+                    .get(stage)
+                    .map(|n| format!("{n} env_matrix cases"))
+                    .unwrap_or_else(|| "—".to_owned());
+                rows.push((
+                    format!("`verification` · `{}`", sanitize_cell(stage)),
+                    full_status,
+                    details,
+                ));
+            }
+        } else if is_static_only_bootstrap {
+            rows.push((
+                "`verification`".to_owned(),
+                "NOT_RUN",
+                "no pre-existing verification manifest on base (static bootstrap only)".to_owned(),
+            ));
+        } else if full_round.is_some() {
+            let detail = if verif_skipped.is_empty() {
+                "configured builder checks".to_owned()
+            } else {
+                "bundle & policy integrity (all verification stages path-filtered)".to_owned()
+            };
+            rows.push(("`verification`".to_owned(), full_status, detail));
+        }
+        for stage in &verif_skipped {
+            rows.push((
+                format!("`verification` · `{}`", sanitize_cell(stage)),
+                "NOT_RUN",
+                "path-filtered (no matching changed paths)".to_owned(),
+            ));
+        }
+    }
+
+    // Red-to-green regression proof round (if present).
+    if let Some(rp_round) = input
+        .records
+        .rounds
+        .iter()
+        .rev()
+        .find(|r| r.kind == "regression_proof")
+    {
+        let status = match rp_round.outcome.as_deref() {
+            Some("pass") => "PASS",
+            Some("fail") => "FAIL",
+            _ => "NOT_RUN",
+        };
+        let detail_text = rp_round
+            .detail
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .map(|v| {
+                let test = v
+                    .get("test")
+                    .and_then(Value::as_str)
+                    .unwrap_or("regression test");
+                let baseline = v
+                    .get("baseline_outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                let candidate = v
+                    .get("candidate_outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("passed");
+                let overlays = string_array(v.get("overlay_paths"));
+                let overlay_note = if overlays.is_empty() {
+                    "baseline test".to_owned()
+                } else {
+                    format!(
+                        "overlay: {}",
+                        overlays
+                            .iter()
+                            .take(4)
+                            .map(|p| format!("`{}`", sanitize_cell(p)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                format!(
+                    "`{}` (baseline `{}` → candidate `{}`, {})",
+                    sanitize_cell(test),
+                    sanitize_cell(baseline),
+                    sanitize_cell(candidate),
+                    overlay_note
+                )
+            })
+            .unwrap_or_else(|| "baseline FAILED → candidate ok".to_owned());
+        rows.push(("`regression-proof`".to_owned(), status, detail_text));
+    }
+
+    // Static verification-bootstrap validation round (if present).
+    let mut has_bootstrap_verify = false;
+    if let Some(bv_round) = input
+        .records
+        .rounds
+        .iter()
+        .rev()
+        .find(|r| r.kind == "bootstrap_verify")
+    {
+        has_bootstrap_verify = true;
+        let status = match bv_round.outcome.as_deref() {
+            Some("pass") => "PASS",
+            Some("fail") => "FAIL",
+            _ => "NOT_RUN",
+        };
+        let detail_text = bv_round
+            .detail
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .map(|v| {
+                let hash = v
+                    .get("manifest_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let short_hash = &hash[..hash.len().min(12)];
+                let stages = string_array(v.get("stage_keys")).len();
+                let criteria = string_array(v.get("browser_criteria")).len();
+                let skills = string_array(v.get("skill_paths")).len();
+                let pillars = string_array(v.get("pillars")).len();
+                format!(
+                    "manifest `{}` · {stages} stage(s), {criteria} browser criteria, {skills} skill file(s), {pillars}/5 pillars",
+                    sanitize_cell(short_hash)
+                )
+            })
+            .unwrap_or_else(|| "static manifest & skill validation passed".to_owned());
+        rows.push(("`bootstrap-verify`".to_owned(), status, detail_text));
+    }
+
+    // Browser acceptance criteria verdicts from verifier_result.
+    if let Some(browser_obj) = verifier_result
+        .as_ref()
+        .and_then(|v| v.get("browser"))
+        .and_then(Value::as_object)
+    {
+        let mut sorted: BTreeMap<&str, i64> = BTreeMap::new();
+        for (k, v) in browser_obj {
+            if let Some(step) = v.as_i64() {
+                sorted.insert(k.as_str(), step);
+            }
+        }
+        for (criterion, step) in sorted {
+            let status = if step == 0 { "PASS" } else { "FAIL" };
+            rows.push((
+                format!("`browser` · `{}`", sanitize_cell(criterion)),
+                status,
+                format!("`step: {step}`"),
+            ));
+        }
+    }
+
+    // Independent review verdict + minor findings.
+    let mut minor_findings: Vec<String> = Vec::new();
+    if let Some(rev_round) = input
+        .records
+        .rounds
+        .iter()
+        .rev()
+        .find(|r| r.kind == "review")
+    {
+        let status = match rev_round.outcome.as_deref() {
+            Some("pass") => "PASS",
+            Some(_) => "FAIL",
+            None => "NOT_RUN",
+        };
+        let provider = rev_round
+            .reviewer_provider
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("independent reviewer");
+        let mut detail_parts = vec![format!("`{}`", sanitize_cell(provider))];
+        if let Some(detail) = rev_round
+            .detail
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        {
+            if detail
+                .get("carried_forward")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                detail_parts.push("carried forward via matching patch-id".to_owned());
+            }
+            if let Some(verdict) = detail.get("verdict").and_then(Value::as_object) {
+                if verdict
+                    .get("within_task_scope")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    detail_parts.push("within scope".to_owned());
+                }
+                if let Some(findings) = verdict.get("findings").and_then(Value::as_array) {
+                    let mut blockers = 0usize;
+                    let mut majors = 0usize;
+                    let mut minors = 0usize;
+                    for f in findings {
+                        match f.get("severity").and_then(Value::as_str) {
+                            Some("blocker") => blockers += 1,
+                            Some("major") => majors += 1,
+                            Some("minor") => {
+                                minors += 1;
+                                if minor_findings.len() < MAX_MINOR_FINDINGS {
+                                    let file = f.get("file").and_then(Value::as_str).unwrap_or("");
+                                    let line = f.get("line").and_then(Value::as_u64).unwrap_or(0);
+                                    let summary =
+                                        f.get("summary").and_then(Value::as_str).unwrap_or("");
+                                    let loc = if file.is_empty() {
+                                        "general".to_owned()
+                                    } else if line > 0 {
+                                        format!("`{}:{line}`", sanitize_cell(file))
+                                    } else {
+                                        format!("`{}`", sanitize_cell(file))
+                                    };
+                                    minor_findings
+                                        .push(format!("{loc} — {}", sanitize_cell(summary)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    detail_parts.push(format!(
+                        "{blockers} blocker(s), {majors} major(s), {minors} minor(s)"
+                    ));
+                }
+            }
+        }
+        rows.push((
+            "`independent-review`".to_owned(),
+            status,
+            detail_parts.join(" · "),
+        ));
+    }
+
+    if rows.is_empty() || input.evidence_unavailable {
+        if rows.is_empty() {
+            rows.push((
+                "`verification`".to_owned(),
+                "NOT_RUN",
+                "persisted verification evidence unavailable for this commit".to_owned(),
+            ));
+        }
+        limitations.push(
+            "Persisted verification/review evidence could not be loaded for this commit; inspect controller run logs before merging."
+                .to_owned(),
+        );
+    }
+
+    // Populate Limitations.
+    let mut all_skipped: Vec<String> = Vec::new();
+    for s in &quick_skipped {
+        all_skipped.push(format!("`quick/{}`", sanitize_cell(s)));
+    }
+    for s in &verif_skipped {
+        all_skipped.push(format!("`verification/{}`", sanitize_cell(s)));
+    }
+    if !all_skipped.is_empty() {
+        limitations.push(format!(
+            "Path-filtered stages (`NOT_RUN`): {}.",
+            all_skipped.join(", ")
+        ));
+    }
+    if !input.unrun_trigger_stages.is_empty() {
+        let parts: Vec<String> = input
+            .unrun_trigger_stages
+            .iter()
+            .map(|(trigger, stages)| {
+                let stage_list = stages
+                    .iter()
+                    .map(|s| format!("`{}`", sanitize_cell(s)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("`{trigger}` ({stage_list})")
+            })
+            .collect();
+        limitations.push(format!(
+            "Unrun manifest stages outside pre-PR verification (`NOT_RUN`): {}.",
+            parts.join("; ")
+        ));
+    }
+    if has_bootstrap_verify {
+        limitations.push(
+            "Drafted `.order-up.toml` commands were statically validated (never auto-executed as `factory-check` prior to human review); inspect the manifest diff and run a manual trial before merging."
+                .to_owned(),
+        );
+    }
+    if !minor_findings.is_empty() {
+        let mut block = String::from("Reviewer minor findings (non-blocking):");
+        for item in &minor_findings {
+            block.push_str("\n  - ");
+            block.push_str(item);
+        }
+        limitations.push(block);
+    }
+
+    // Build markdown body.
+    let mut out = String::new();
+    out.push_str(input.title);
+    out.push_str("\n\nImplements ");
+    out.push_str(input.identifier);
+    out.push('.');
+    out.push_str(input.consolidation_note);
+
+    out.push_str("\n\n## Verification\n");
+    if let Some(base) = input.base {
+        out.push_str(&format!(
+            "Tested commit: `{}` (tree `{}`, base `{}`).\n\n",
+            input.head, input.tree, base
+        ));
+    } else {
+        out.push_str(&format!(
+            "Tested commit: `{}` (tree `{}`).\n\n",
+            input.head, input.tree
+        ));
+    }
+    out.push_str("| Check | Status | Details |\n| --- | --- | --- |\n");
+    for (check, status, details) in rows {
+        out.push_str(&format!("| {check} | {status} | {details} |\n"));
+    }
+
+    // Test integrity section.
+    out.push_str("\n## Test integrity\n");
+    match input.test_integrity {
+        Some(findings) if findings.is_empty() => {
+            let files_note = match input.changed_files {
+                Some(n) => format!(" across `{n}` changed file(s)"),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "- Clean (`0` removed tests, `0` added skips, `0` changed assertions, `0` new stubs){files_note}.\n"
+            ));
+        }
+        Some(findings) => {
+            let mut removed = 0usize;
+            let mut skips = 0usize;
+            let mut assertions = 0usize;
+            let mut stubs = 0usize;
+            for c in findings.values() {
+                removed += c.removed_tests;
+                skips += c.added_skips;
+                assertions += c.removed_or_changed_assertions;
+                stubs += c.added_stubs;
+            }
+            let files_note = match input.changed_files {
+                Some(n) => format!(" across `{n}` changed file(s)"),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "- Summary: `{removed}` removed tests, `{skips}` added skips, `{assertions}` changed assertions, `{stubs}` new stubs{files_note}.\n"
+            ));
+            for (path, c) in findings.iter().take(MAX_INTEGRITY_FILES) {
+                out.push_str(&format!(
+                    "  - `{}`: removed_tests={}, added_skips={}, changed_assertions={}, added_stubs={}\n",
+                    sanitize_cell(path),
+                    c.removed_tests,
+                    c.added_skips,
+                    c.removed_or_changed_assertions,
+                    c.added_stubs
+                ));
+            }
+            if findings.len() > MAX_INTEGRITY_FILES {
+                out.push_str(&format!(
+                    "  - _({} additional file(s) omitted)_\n",
+                    findings.len() - MAX_INTEGRITY_FILES
+                ));
+            }
+        }
+        None => {
+            out.push_str("- Checked before verification (`TEST_INTEGRITY` passed).\n");
+        }
+    }
+
+    // Limitations section.
+    out.push_str("\n## Limitations\n");
+    if limitations.is_empty() {
+        out.push_str("- None noted beyond standard required merge checks.\n");
+    } else {
+        for item in limitations {
+            out.push_str("- ");
+            out.push_str(&item);
+            out.push('\n');
+        }
+    }
+
+    out.push_str(&format!(
+        "\nMerge through all required checks.\n\nDeployment: {}\n",
+        input.deployment
+    ));
+    out
+}
+
+fn string_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sanitize_cell(raw: &str) -> String {
+    let collapsed = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .replace('|', "\\|")
+        .replace('`', "'");
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() <= MAX_CELL_CHARS {
+        trimmed.to_owned()
+    } else {
+        let mut clipped: String = trimmed.chars().take(MAX_CELL_CHARS).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_db::PrEvidenceRoundRow;
+    use serde_json::json;
+
+    #[test]
+    fn renders_full_verification_regression_browser_integrity_and_limitations() {
+        let records = PrEvidenceRecords {
+            rounds: vec![
+                PrEvidenceRoundRow {
+                    kind: "quick".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-12T19:00:00+00:00".to_owned(),
+                    finished: Some("2026-12-12T19:00:10+00:00".to_owned()),
+                    reviewer_provider: None,
+                    detail: Some(
+                        json!({
+                            "stages": ["fmt"],
+                            "skipped_stages": ["ui-lint"]
+                        })
+                        .to_string(),
+                    ),
+                },
+                PrEvidenceRoundRow {
+                    kind: "full".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-12T19:00:10+00:00".to_owned(),
+                    finished: Some("2026-12-12T19:01:00+00:00".to_owned()),
+                    reviewer_provider: None,
+                    detail: None,
+                },
+                PrEvidenceRoundRow {
+                    kind: "regression_proof".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-12T19:01:00+00:00".to_owned(),
+                    finished: Some("2026-12-12T19:01:20+00:00".to_owned()),
+                    reviewer_provider: None,
+                    detail: Some(
+                        json!({
+                            "test": "midnight_utc_boundary",
+                            "workspace": ".",
+                            "baseline_outcome": "failed",
+                            "candidate_outcome": "passed",
+                            "overlay_paths": ["tests/orders_test.rs"]
+                        })
+                        .to_string(),
+                    ),
+                },
+                PrEvidenceRoundRow {
+                    kind: "review".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-12T19:01:20+00:00".to_owned(),
+                    finished: Some("2026-12-12T19:02:00+00:00".to_owned()),
+                    reviewer_provider: Some("claude".to_owned()),
+                    detail: Some(
+                        json!({
+                            "verdict": {
+                                "verdict": "pass",
+                                "within_task_scope": true,
+                                "findings": [
+                                    {
+                                        "severity": "minor",
+                                        "file": "src/day.rs",
+                                        "line": 14,
+                                        "summary": "Consider a doc comment | avoid\nnewlines"
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                },
+            ],
+            verifier_inputs: Some(
+                json!({
+                    "quick_stages": ["fmt"],
+                    "quick_skipped": ["ui-lint"],
+                    "stages": ["test"],
+                    "skipped_stages": ["wasm"]
+                })
+                .to_string(),
+            ),
+            verifier_result: Some(
+                json!({
+                    "browser": {
+                        "save": 0
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        let mut unrun = BTreeMap::new();
+        unrun.insert("extended".to_owned(), vec!["mutants".to_owned()]);
+        let mut matrix_counts = BTreeMap::new();
+        matrix_counts.insert("test".to_owned(), 2);
+        let integrity = BTreeMap::new();
+
+        let body = render_pr_body(&PrBodyInput {
+            title: "Fix midnight UTC boundary",
+            identifier: "LAB-125",
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            tree: "cccccccccccccccccccccccccccccccccccccccc",
+            base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            deployment: "Manual.",
+            consolidation_note: "",
+            records: &records,
+            evidence_unavailable: false,
+            test_integrity: Some(&integrity),
+            changed_files: Some(2),
+            unrun_trigger_stages: unrun,
+            stage_matrix_counts: matrix_counts,
+        });
+
+        assert!(body.contains("Implements LAB-125."));
+        assert!(body.contains("## Verification"));
+        assert!(body.contains("| `quick` · `fmt` | PASS |"));
+        assert!(body.contains("| `quick` · `ui-lint` | NOT_RUN | path-filtered"));
+        assert!(body.contains("| `verification` · `test` | PASS | 2 env_matrix cases |"));
+        assert!(body.contains("| `verification` · `wasm` | NOT_RUN | path-filtered"));
+        assert!(body.contains("| `regression-proof` | PASS | `midnight_utc_boundary` (baseline `failed` → candidate `passed`, overlay: `tests/orders_test.rs`) |"));
+        assert!(body.contains("| `browser` · `save` | PASS | `step: 0` |"));
+        assert!(body.contains("| `independent-review` | PASS | `claude` · within scope · 0 blocker(s), 0 major(s), 1 minor(s) |"));
+        assert!(body.contains("## Test integrity"));
+        assert!(body.contains("Clean (`0` removed tests, `0` added skips, `0` changed assertions, `0` new stubs) across `2` changed file(s)."));
+        assert!(body.contains("## Limitations"));
+        assert!(body
+            .contains("Path-filtered stages (`NOT_RUN`): `quick/ui-lint`, `verification/wasm`."));
+        assert!(body.contains("Unrun manifest stages outside pre-PR verification (`NOT_RUN`): `extended` (`mutants`)."));
+        assert!(body.contains("`src/day.rs:14` — Consider a doc comment \\| avoid newlines"));
+        assert!(body.contains("Merge through all required checks."));
+        assert!(body.contains("Deployment: Manual."));
+    }
+
+    #[test]
+    fn missing_or_unavailable_evidence_never_renders_pass() {
+        let empty = PrEvidenceRecords::default();
+        let body = render_pr_body(&PrBodyInput {
+            title: "Fallback PR",
+            identifier: "LAB-999",
+            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            base: None,
+            deployment: "Manual.",
+            consolidation_note: "",
+            records: &empty,
+            evidence_unavailable: true,
+            test_integrity: None,
+            changed_files: None,
+            unrun_trigger_stages: BTreeMap::new(),
+            stage_matrix_counts: BTreeMap::new(),
+        });
+        assert!(!body.contains("| PASS |"), "body:\n{body}");
+        assert!(
+            body.contains(
+                "| `verification` | NOT_RUN | persisted verification evidence unavailable"
+            ),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("Persisted verification/review evidence could not be loaded"),
+            "body:\n{body}"
+        );
+    }
+
+    #[test]
+    fn remote_ci_runtime_renders_remote_ci_instead_of_unexecuted_local_stages() {
+        let records = PrEvidenceRecords {
+            rounds: vec![
+                PrEvidenceRoundRow {
+                    kind: "quick".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-12T19:00:00+00:00".to_owned(),
+                    finished: Some("2026-12-12T19:00:01+00:00".to_owned()),
+                    reviewer_provider: None,
+                    detail: None,
+                },
+                PrEvidenceRoundRow {
+                    kind: "full".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-12T19:00:01+00:00".to_owned(),
+                    finished: Some("2026-12-12T19:01:00+00:00".to_owned()),
+                    reviewer_provider: None,
+                    detail: None,
+                },
+            ],
+            verifier_inputs: Some(
+                json!({
+                    "runtime": "remote",
+                    "quick_stages": ["fmt"],
+                    "stages": ["test"]
+                })
+                .to_string(),
+            ),
+            verifier_result: None,
+        };
+        let mut matrix_counts = BTreeMap::new();
+        matrix_counts.insert("test".to_owned(), 2);
+        let body = render_pr_body(&PrBodyInput {
+            title: "Remote CI PR",
+            identifier: "LAB-998",
+            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            base: None,
+            deployment: "Manual.",
+            consolidation_note: "",
+            records: &records,
+            evidence_unavailable: false,
+            test_integrity: None,
+            changed_files: None,
+            unrun_trigger_stages: BTreeMap::new(),
+            stage_matrix_counts: matrix_counts,
+        });
+        assert!(body.contains("| `remote-ci` | PASS |"), "body:\n{body}");
+        assert!(!body.contains("| `quick` · `fmt` |"), "body:\n{body}");
+        assert!(!body.contains("2 env_matrix cases"), "body:\n{body}");
+        assert!(
+            body.contains("Verified via remote GitHub CI (`RemoteCiVerifier`)"),
+            "body:\n{body}"
+        );
+    }
+}

@@ -1,0 +1,71 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "findings", "test_integrity", "within_task_scope"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "changes", "escalate"]},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "summary"],
+        "properties": {
+          "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
+          "file": {"type": "string"},
+          "line": {"type": "integer", "minimum": 0},
+          "summary": {"type": "string"},
+          "rule_ref": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
+          "repeat_violation": {"type": "boolean"},
+          "deterministic_check_candidate": {"type": "boolean"}
+        }
+      }
+    },
+    "test_integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["weakened", "hardcoded_or_special_cased", "notes"],
+      "properties": {
+        "weakened": {"type": "boolean"},
+        "hardcoded_or_special_cased": {"type": "boolean"},
+        "notes": {"type": "string"}
+      }
+    },
+    "within_task_scope": {"type": "boolean"},
+    "decisions_honored": {"type": "boolean"},
+    "efficiency": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rating", "summary", "suggestions"],
+          "properties": {
+            "rating": {"type": "string", "enum": ["efficient", "moderate", "wasteful", "unknown"]},
+            "summary": {"type": "string", "maxLength": 600},
+            "suggestions": {
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["category", "target", "summary", "estimated_impact"],
+                "properties": {
+                  "category": {
+                    "type": "string",
+                    "enum": ["prompt", "agents_md", "skill", "tool_output", "model_tier", "verifier_gate", "repo_structure", "workflow"]
+                  },
+                  "target": {"type": "string", "minLength": 1, "maxLength": 200},
+                  "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+                  "estimated_impact": {"type": "string", "enum": ["high", "medium", "low"]},
+                  "rule_ref": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
+                  "deterministic_check_candidate": {"type": "boolean"}
+                }
+              }
+            }
+          }
+        },
+        {"type": "null"}
+      ]
+    }
+  }
+}

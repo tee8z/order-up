@@ -1,0 +1,6520 @@
+//! Controller-owned per-repository Land Queue (`queued -> rebasing -> verifying
+//! -> waiting_checks -> merging -> merged | dequeued`).
+//!
+//! Absorbs the agent rebase-and-re-gate loop on `builder`:
+//! - Strict per-repository serialization (one active landing operation per target).
+//! - Rebases queued PRs onto the latest `origin/<base>`, pushes with `--force-with-lease`,
+//!   verifies the exact rebased SHA through the credential-free `order-up-verifier`
+//!   (scoped `quick` + `verification`), posts the required commit status, waits for
+//!   GitHub checks, and merges via the normal branch-protected merge API (never `--admin`).
+//! - Optional small-batch mode (`land_batch_size` 2..=4) stacks consecutive queued PRs
+//!   for one verification run and automatically falls back via binary bisection on failure.
+//! - Dequeues cleanly with structured `reason` + `failing_checks` if a PR receives new
+//!   commits after queueing ("stop pushing once queued"), hits a rebase conflict, fails
+//!   verification, or fails required checks.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use order_up_adapters::command::CommandRunner;
+use order_up_adapters::error::AdapterError;
+use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
+use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
+use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_core::config::{MergeMethod, ProjectRegistry, TargetProfile};
+use order_up_core::format_utc_seconds;
+use order_up_core::land_queue::{
+    bisect_batch, can_land_verified_batch_member, can_promote_speculative_lane,
+    can_promote_verification_receipt, coalesce_decision, decide_blocked_child,
+    decide_exec_error_retry, plan_culprit, plan_land_batch, plan_speculative_train,
+    resolve_speculative_train, retry_command_for_stage, scrub_secrets, uncovered_batch_stages,
+    CoalesceDecision, CulpritPlan, ExecErrorDecision, FailureCard, FailureKind, LandQueueEntry,
+    LandQueueState, ParentPrState, SpeculativeLaneOutcome, SpeculativeLaneState, StackDecision,
+    VerificationReceiptSource, VerificationTier,
+};
+use order_up_core::test_health::{
+    decide_flaky_retry, extract_failing_tests_from_log, summarize_test_health, FlakyRetryDecision,
+    TestHealthStatus,
+};
+use order_up_db::{
+    OrderUpWriteDb, RecordSpeculativeLaneRequest, RecordTestOutcomeRequest,
+    RecordVerificationReceiptRequest, UpdateLandQueueStateRequest,
+};
+
+use crate::config::ControllerConfig;
+use crate::stages::{glob_match, plan_from_repo_with_fallback};
+use crate::worktree_hygiene::{spawn_post_merge_prune, WorktreeHygieneRuntime};
+
+fn to_pr_merge_method(method: MergeMethod) -> PrMergeMethod {
+    match method {
+        MergeMethod::Squash => PrMergeMethod::Squash,
+        MergeMethod::Merge => PrMergeMethod::Merge,
+        MergeMethod::Rebase => PrMergeMethod::Rebase,
+    }
+}
+
+/// Dependencies required by the Land Queue processor.
+#[derive(Clone)]
+pub struct LandQueueDeps {
+    pub config: ControllerConfig,
+    pub db: Arc<OrderUpWriteDb>,
+    pub github: Arc<dyn GitHub>,
+    pub verifier: Arc<dyn Verifier>,
+    pub git: GitOps,
+    pub runner: Arc<dyn CommandRunner>,
+    pub inputs_dir: PathBuf,
+    pub enforce_signing: bool,
+    pub worktree_hygiene: Arc<WorktreeHygieneRuntime>,
+}
+
+/// Summary of one Land Queue tick across all enrolled repositories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandQueueTickReport {
+    pub merged: usize,
+    pub dequeued: usize,
+    pub advanced: usize,
+}
+
+const DEQUEUED_RECONCILE_LIMIT: i64 = 20;
+const DEQUEUED_RECONCILE_MIN_AGE_SECS: i64 = 60;
+const DEQUEUED_RECONCILE_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
+const DEQUEUED_RECONCILE_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Maximum number of distinct repositories that may run landing tasks concurrently.
+pub const MAX_CONCURRENT_LAND_REPOS: usize = 3;
+
+/// One repository's queued landing work (one or more enrolled targets referencing the same
+/// canonical repository, executed sequentially within the repository task).
+pub struct RepositoryLandWork {
+    pub repo_key: String,
+    pub target_ids: BTreeSet<String>,
+    pub entry_ids: BTreeSet<i64>,
+    target_work: Vec<(String, Option<TargetProfile>, Vec<LandQueueEntry>)>,
+}
+
+/// Filter describing live in-flight landing tasks across repositories, target IDs, and entry IDs
+/// so a registry reload (`projects.toml`) can never double-dispatch an active landing operation.
+#[derive(Debug, Default)]
+pub struct InFlightLandFilter {
+    pub repos: BTreeSet<String>,
+    pub targets: BTreeSet<String>,
+    pub entries: BTreeSet<i64>,
+}
+
+impl InFlightLandFilter {
+    pub fn is_in_flight(&self, entry: &LandQueueEntry) -> bool {
+        self.repos.contains(&canonical_entry_repository(entry))
+            || self.targets.contains(&entry.target_id)
+            || self.entries.contains(&entry.id)
+    }
+}
+
+fn dequeued_reconcile_cache() -> &'static Mutex<HashMap<i64, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Reconcile recent `dequeued` entries against GitHub so PRs merged or closed outside
+/// the land queue transition cleanly to `merged` / `cancelled` instead of lingering as stale alerts.
+pub async fn reconcile_dequeued_entries(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    cancel: CancellationToken,
+) -> Result<usize> {
+    reconcile_dequeued_entries_with_policy(
+        deps,
+        registry,
+        cancel,
+        DEQUEUED_RECONCILE_MIN_AGE_SECS,
+        DEQUEUED_RECONCILE_COOLDOWN,
+    )
+    .await
+}
+
+/// Immediate unthrottled variant of [`reconcile_dequeued_entries`] for deterministic tests.
+#[doc(hidden)]
+pub async fn reconcile_dequeued_entries_now(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    cancel: CancellationToken,
+) -> Result<usize> {
+    reconcile_dequeued_entries_with_policy(deps, registry, cancel, 0, Duration::ZERO).await
+}
+
+async fn reconcile_dequeued_entries_with_policy(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    cancel: CancellationToken,
+    min_age_secs: i64,
+    cooldown: Duration,
+) -> Result<usize> {
+    let entries = deps
+        .db
+        .recent_dequeued_land_queue(DEQUEUED_RECONCILE_LIMIT)
+        .await?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    let now_utc = OffsetDateTime::now_utc();
+    let now_mono = Instant::now();
+    let mut reconciled = 0usize;
+
+    for entry in entries {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if !registry.targets.contains_key(&entry.target_id) {
+            continue;
+        }
+        if let Ok(updated) = OffsetDateTime::parse(&entry.updated_at, &Rfc3339) {
+            let age_secs = (now_utc - updated).whole_seconds();
+            if age_secs < min_age_secs || age_secs > DEQUEUED_RECONCILE_MAX_AGE_SECS {
+                continue;
+            }
+        }
+        if !cooldown.is_zero() {
+            let mut cache = dequeued_reconcile_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache
+                .get(&entry.id)
+                .is_some_and(|last| now_mono.saturating_duration_since(*last) < cooldown)
+            {
+                continue;
+            }
+            cache.insert(entry.id, now_mono);
+        }
+
+        let info = match deps
+            .github
+            .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+            .await
+        {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::debug!(
+                    entry_id = entry.id,
+                    repo = %entry.repository,
+                    pr = entry.pr_number,
+                    error = %err,
+                    "order-up land queue: dequeued PR reconciliation check skipped"
+                );
+                continue;
+            }
+        };
+
+        let transition = match info.state {
+            PullRequestState::Merged => Some((
+                LandQueueState::Merged,
+                Some(info.head_ref_oid),
+                "Merged externally after dequeue.".to_owned(),
+            )),
+            PullRequestState::Closed => Some((
+                LandQueueState::Cancelled,
+                None,
+                "PR closed after dequeue.".to_owned(),
+            )),
+            PullRequestState::Open => None,
+        };
+
+        if let Some((new_state, rebased_head, reason)) = transition {
+            if deps
+                .db
+                .reconcile_dequeued_land_entry(entry.id, new_state, rebased_head, reason)
+                .await
+                .unwrap_or(false)
+            {
+                reconciled += 1;
+                if let Ok(mut cache) = dequeued_reconcile_cache().lock() {
+                    cache.remove(&entry.id);
+                }
+            }
+        }
+    }
+
+    Ok(reconciled)
+}
+
+/// Canonical lowercase repository key for an active land-queue entry.
+///
+/// Keyed by the immutable `entry.repository` stored in SQLite rather than `projects.toml`
+/// so registry reloads while a landing task is in flight cannot shift an entry's bucket.
+pub fn canonical_entry_repository(entry: &LandQueueEntry) -> String {
+    entry.repository.to_ascii_lowercase()
+}
+
+/// Sort due repository work items fairly: never-dispatched (`None`) first, then
+/// least-recently-dispatched (`Some(seq)`), tie-breaking deterministically by `repo_key`.
+pub(crate) fn order_repositories_fairly(
+    work_items: &mut [RepositoryLandWork],
+    last_dispatched: &BTreeMap<String, u64>,
+) {
+    work_items.sort_by(|a, b| {
+        let a_seq = last_dispatched.get(&a.repo_key).copied();
+        let b_seq = last_dispatched.get(&b.repo_key).copied();
+        a_seq.cmp(&b_seq).then_with(|| a.repo_key.cmp(&b.repo_key))
+    });
+}
+
+/// Plan per-repository landing work for repositories not currently in flight.
+///
+/// Purely SQLite-backed (performs no GitHub network calls) so `Controller::run_tick`
+/// never blocks on network I/O while scheduling idle repositories.
+pub async fn plan_idle_repository_land_work(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    in_flight: &InFlightLandFilter,
+) -> Result<Vec<RepositoryLandWork>> {
+    let active = deps.db.active_land_queue().await?;
+    let idle_active: Vec<LandQueueEntry> = active
+        .into_iter()
+        .filter(|e| !in_flight.is_in_flight(e))
+        .collect();
+    if idle_active.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let by_repo = group_entries_by_repository(idle_active);
+    Ok(by_repo
+        .into_iter()
+        .map(|(repo_key, target_groups)| {
+            let mut target_ids = BTreeSet::new();
+            let mut entry_ids = BTreeSet::new();
+            let target_work = target_groups
+                .into_iter()
+                .map(|(target_id, entries)| {
+                    target_ids.insert(target_id.clone());
+                    for entry in &entries {
+                        entry_ids.insert(entry.id);
+                    }
+                    let profile = registry.targets.get(&target_id).cloned();
+                    (target_id, profile, entries)
+                })
+                .collect();
+            RepositoryLandWork {
+                repo_key,
+                target_ids,
+                entry_ids,
+                target_work,
+            }
+        })
+        .collect())
+}
+
+/// Execute all target queues belonging to a single repository strictly sequentially,
+/// reconciling any `blocked` stack children for this repository first.
+pub async fn run_repository_land_work(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    work: RepositoryLandWork,
+    cancel: CancellationToken,
+) -> LandQueueTickReport {
+    let mut repo_report = LandQueueTickReport::default();
+    let has_blocked = work
+        .target_work
+        .iter()
+        .any(|(_, _, entries)| entries.iter().any(|e| e.state == LandQueueState::Blocked));
+    let target_work = if has_blocked && !cancel.is_cancelled() {
+        let repo_entries: Vec<LandQueueEntry> = work
+            .target_work
+            .iter()
+            .flat_map(|(_, _, entries)| entries.iter().cloned())
+            .collect();
+        let changed =
+            reconcile_blocked_children(deps, registry, &repo_entries, &mut repo_report).await;
+        if changed {
+            match deps.db.active_land_queue().await {
+                Ok(active) => {
+                    let refreshed: Vec<LandQueueEntry> = active
+                        .into_iter()
+                        .filter(|e| {
+                            work.entry_ids.contains(&e.id)
+                                && canonical_entry_repository(e) == work.repo_key
+                        })
+                        .collect();
+                    group_entries_by_repository(refreshed)
+                        .remove(&work.repo_key)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(target_id, entries)| {
+                            let profile = registry.targets.get(&target_id).cloned();
+                            (target_id, profile, entries)
+                        })
+                        .collect()
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %work.repo_key,
+                        error = %err,
+                        "order-up land queue: failed to reload active entries after blocked-child reconciliation"
+                    );
+                    work.target_work
+                }
+            }
+        } else {
+            work.target_work
+        }
+    } else {
+        work.target_work
+    };
+
+    for (target_id, profile, entries) in target_work {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let sub =
+            process_target_land_queue(deps, &target_id, profile.as_ref(), entries, cancel.clone())
+                .await;
+        if sub.merged > 0 && !cancel.is_cancelled() {
+            if let Some(ref prof) = profile {
+                let _ = spawn_post_merge_prune(
+                    &deps.config,
+                    Arc::clone(&deps.db),
+                    Arc::clone(&deps.worktree_hygiene),
+                    &target_id,
+                    prof,
+                );
+            }
+        }
+        repo_report.merged += sub.merged;
+        repo_report.dequeued += sub.dequeued;
+        repo_report.advanced += sub.advanced;
+    }
+    repo_report
+}
+
+/// Process at most one active landing operation per enrolled repository, running distinct
+/// repositories concurrently up to [`MAX_CONCURRENT_LAND_REPOS`].
+pub async fn process_land_queue_tick(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    cancel: CancellationToken,
+) -> Result<LandQueueTickReport> {
+    let _ = reconcile_dequeued_entries(deps, registry, cancel.clone()).await;
+    let work_items =
+        plan_idle_repository_land_work(deps, registry, &InFlightLandFilter::default()).await?;
+    let mut report = LandQueueTickReport::default();
+    if work_items.is_empty() {
+        return Ok(report);
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LAND_REPOS));
+    let mut join_set = tokio::task::JoinSet::new();
+    for work in work_items {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let deps_c = deps.clone();
+        let registry_c = registry.clone();
+        let cancel_c = cancel.clone();
+        let sem_c = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let permit = tokio::select! {
+                _ = cancel_c.cancelled() => return LandQueueTickReport::default(),
+                permit = sem_c.acquire_owned() => permit,
+            };
+            let Ok(_permit) = permit else {
+                return LandQueueTickReport::default();
+            };
+            run_repository_land_work(&deps_c, &registry_c, work, cancel_c).await
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(repo_report) => {
+                report.merged += repo_report.merged;
+                report.dequeued += repo_report.dequeued;
+                report.advanced += repo_report.advanced;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "order-up land queue: repository landing task panicked"
+                );
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Group active entries by canonical lowercase `entry.repository`, then by `target_id`.
+fn group_entries_by_repository(
+    active: Vec<LandQueueEntry>,
+) -> BTreeMap<String, Vec<(String, Vec<LandQueueEntry>)>> {
+    let mut by_repo_and_target: BTreeMap<String, BTreeMap<String, Vec<LandQueueEntry>>> =
+        BTreeMap::new();
+    for entry in active {
+        let repo_key = canonical_entry_repository(&entry);
+        by_repo_and_target
+            .entry(repo_key)
+            .or_default()
+            .entry(entry.target_id.clone())
+            .or_default()
+            .push(entry);
+    }
+
+    by_repo_and_target
+        .into_iter()
+        .map(|(repo_key, by_target)| (repo_key, by_target.into_iter().collect()))
+        .collect()
+}
+
+/// Process at most one active landing operation for a single enrolled repository target.
+async fn process_target_land_queue(
+    deps: &LandQueueDeps,
+    target_id: &str,
+    profile: Option<&TargetProfile>,
+    entries: Vec<LandQueueEntry>,
+    cancel: CancellationToken,
+) -> LandQueueTickReport {
+    let mut report = LandQueueTickReport::default();
+    if cancel.is_cancelled() {
+        return report;
+    }
+    let Some(profile) = profile else {
+        // Target no longer enrolled: dequeue waiting entries cleanly.
+        for entry in entries {
+            dequeue_entry(
+                deps,
+                &entry,
+                FailureKind::Other,
+                format!("Target `{target_id}` is no longer enrolled"),
+                Vec::new(),
+                false,
+            )
+            .await;
+            report.dequeued += 1;
+        }
+        return report;
+    };
+
+    // 1. If any entry is already in `waiting_checks`, advance it first.
+    if let Some(waiting) = entries
+        .iter()
+        .find(|e| e.state == LandQueueState::WaitingChecks)
+    {
+        match advance_waiting_checks(deps, profile, waiting).await {
+            Ok(AdvanceOutcome::Merged) => report.merged += 1,
+            Ok(AdvanceOutcome::Dequeued) => report.dequeued += 1,
+            Ok(AdvanceOutcome::Requeued) => report.advanced += 1,
+            Ok(AdvanceOutcome::Waiting | AdvanceOutcome::Cancelled) => {}
+            Err(err) => {
+                if handle_waiting_checks_poll_error(
+                    deps,
+                    waiting,
+                    err,
+                    &cancel,
+                    "waiting_checks poll",
+                )
+                .await
+                    == AdvanceOutcome::Dequeued
+                {
+                    report.dequeued += 1;
+                }
+            }
+        }
+        return report;
+    }
+
+    // 2. Recover any interrupted `rebasing` / `verifying` / `merging` entry by checking
+    //    whether it merged externally, otherwise returning it to `queued`.
+    if let Some(in_progress) = entries.iter().find(|e| {
+        matches!(
+            e.state,
+            LandQueueState::Rebasing | LandQueueState::Verifying | LandQueueState::Merging
+        )
+    }) {
+        if let Ok(info) = deps
+            .github
+            .inspect_pr_for_landing(&in_progress.repository, in_progress.pr_number)
+            .await
+        {
+            if info.state == PullRequestState::Merged {
+                if deps
+                    .db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: in_progress.id,
+                        state: LandQueueState::Merged,
+                        rebased_head: Some(info.head_ref_oid),
+                        patch_id: None,
+                        reason: Some("Merged on GitHub.".to_owned()),
+                        failing_checks: None,
+                        batch_id: None,
+                        failure_card: None,
+                    })
+                    .await
+                    .unwrap_or(false)
+                {
+                    clear_batch_waiting_receipt(deps, in_progress.id).await;
+                }
+                clear_exec_error_count(deps, in_progress.id).await;
+                clear_pending_push_head(deps, in_progress.id).await;
+                report.merged += 1;
+                return report;
+            }
+        }
+        let _ = deps
+            .db
+            .invalidate_interrupted_speculative_lanes_for_repo(
+                in_progress.repository.clone(),
+                "Recovered interrupted landing attempt; invalidating in-flight speculative lanes."
+                    .to_owned(),
+            )
+            .await;
+        if deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: in_progress.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some("Recovered interrupted landing attempt; retrying.".to_owned()),
+                failing_checks: None,
+                batch_id: Some(None),
+                failure_card: None,
+            })
+            .await
+            .unwrap_or(false)
+        {
+            clear_batch_waiting_receipt(deps, in_progress.id).await;
+        }
+        report.advanced += 1;
+        return report;
+    }
+
+    // 3. If the leading queued entry already has a `passed` speculative lane receipt,
+    //    promote consecutive ready entries in order before launching a new wave.
+    let queued_entries: Vec<LandQueueEntry> = entries
+        .iter()
+        .filter(|e| e.state == LandQueueState::Queued)
+        .cloned()
+        .collect();
+    if let Some(first_queued) = queued_entries.first() {
+        if deps
+            .db
+            .latest_passed_speculative_lane(first_queued.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            for candidate in &queued_entries {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let has_receipt = deps
+                    .db
+                    .latest_passed_speculative_lane(candidate.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !has_receipt {
+                    break;
+                }
+                match run_single_entry_with_retry(
+                    deps,
+                    profile,
+                    candidate,
+                    cancel.clone(),
+                    &mut report,
+                    "speculative promotion step",
+                )
+                .await
+                {
+                    SingleRunOutcome::Merged => {}
+                    SingleRunOutcome::Dequeued
+                    | SingleRunOutcome::Waiting
+                    | SingleRunOutcome::Requeued => break,
+                }
+            }
+            return report;
+        }
+    }
+
+    // 3b. If any queued entry has an unreconciled `land_pending_push:{id}` from an earlier
+    //     ambiguous `force_push_lease`, route the leading entry serially before batch or
+    //     speculative-train planning so it is reconciled rather than falsely dequeued.
+    if let Some(first_queued) = queued_entries.first() {
+        let mut has_pending_push = false;
+        for candidate in &queued_entries {
+            if load_pending_push_head(deps, candidate.id).await.is_some() {
+                has_pending_push = true;
+                break;
+            }
+        }
+        if has_pending_push {
+            let _ = run_single_entry_with_retry(
+                deps,
+                profile,
+                first_queued,
+                cancel.clone(),
+                &mut report,
+                "pending-push reconciliation step",
+            )
+            .await;
+            return report;
+        }
+    }
+
+    // 4. Optional speculative parallel landing lanes (opt-in for Kubernetes / high-capacity
+    //    hosts via `land_speculative_lanes` 2..=8; defaults to 1 on single-host builders).
+    //    Resumed stack children (`stack_base`) never join batches or trains: they land
+    //    serially so their stack boundary is handled by the single-entry path.
+    let plannable = plannable_entries(&entries);
+    let spec_lanes = deps.config.land_speculative_lanes.clamp(1, 8);
+    if spec_lanes >= 2 {
+        let train_indices = plan_speculative_train(&plannable, spec_lanes);
+        if train_indices.len() >= 2 {
+            let train: Vec<LandQueueEntry> = train_indices
+                .into_iter()
+                .map(|idx| plannable[idx].clone())
+                .collect();
+            match process_speculative_train(deps, profile, &train, cancel.clone()).await {
+                Ok(sub) => {
+                    report.merged += sub.merged;
+                    report.dequeued += sub.dequeued;
+                    report.advanced += sub.advanced;
+                }
+                Err(err) if cancel.is_cancelled() => {
+                    tracing::info!(
+                        target = %target_id,
+                        error = %err,
+                        "order-up land queue: speculative train interrupted by controller shutdown; preserving active entries"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target = %target_id,
+                        error = %err,
+                        "order-up land queue: speculative train failed; resetting pending entries"
+                    );
+                    let _ = deps
+                        .db
+                        .invalidate_interrupted_speculative_lanes_for_repo(
+                            train[0].repository.clone(),
+                            format!("Speculative train errored: {err}"),
+                        )
+                        .await;
+                    reset_non_settled_entries(
+                        deps,
+                        &train,
+                        "Speculative train errored; returned to queue.",
+                    )
+                    .await;
+                    report.advanced += 1;
+                }
+            }
+            return report;
+        }
+    }
+
+    // 5. Plan next serial entry or optional small batch (batch_size 1..=4).
+    let batch_size = deps.config.land_batch_size.clamp(1, 4);
+    let batch_indices = plan_land_batch(&plannable, batch_size);
+    if batch_indices.is_empty() {
+        return report;
+    }
+    if let CoalesceDecision::Wait { remaining_secs } = coalesce_decision(
+        &plannable,
+        batch_size,
+        deps.config.land_coalesce_secs,
+        OffsetDateTime::now_utc(),
+    ) {
+        tracing::debug!(
+            target = %target_id,
+            remaining_secs,
+            "order-up land queue: coalescing short batch"
+        );
+        return report;
+    }
+    let batch: Vec<LandQueueEntry> = batch_indices
+        .into_iter()
+        .map(|idx| plannable[idx].clone())
+        .collect();
+
+    if batch.len() >= 2 {
+        match process_batch(deps, profile, &batch, cancel.clone()).await {
+            Ok(sub) => {
+                report.merged += sub.merged;
+                report.dequeued += sub.dequeued;
+                report.advanced += sub.advanced;
+            }
+            Err(err) if cancel.is_cancelled() => {
+                tracing::info!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up land queue: batch execution interrupted by controller shutdown; preserving active entries"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up land queue: batch execution failed; falling back to single-PR landing"
+                );
+                reset_non_settled_entries(
+                    deps,
+                    &batch,
+                    "Batch check errored; split into individual landing runs.",
+                )
+                .await;
+                report.advanced += 1;
+            }
+        }
+    } else {
+        let _ = run_single_entry_with_retry(
+            deps,
+            profile,
+            &batch[0],
+            cancel.clone(),
+            &mut report,
+            "single-PR landing step",
+        )
+        .await;
+    }
+
+    report
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdvanceOutcome {
+    Merged,
+    Dequeued,
+    Waiting,
+    Cancelled,
+    Requeued,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleRunOutcome {
+    Merged,
+    Dequeued,
+    Waiting,
+    Requeued,
+}
+
+const POLICY_REFUSAL_MARKERS: &[&str] = &[
+    "Verification policy changes require manual review",
+    "Verification policy changed",
+    "Controller and verifier stage policies differ",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LandExecErrorClass {
+    Cancelled,
+    PolicyRefusal,
+    Conflict,
+    Transient,
+}
+
+fn classify_land_exec_error(err: &anyhow::Error, cancel: &CancellationToken) -> LandExecErrorClass {
+    if cancel.is_cancelled()
+        || err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<AdapterError>(),
+                Some(AdapterError::Cancelled { .. })
+            )
+        })
+    {
+        return LandExecErrorClass::Cancelled;
+    }
+    let full_msg = format!("{err:#}");
+    if full_msg.contains("REBASE_CONFLICT:") {
+        return LandExecErrorClass::Conflict;
+    }
+    if err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<AdapterError>(),
+            Some(AdapterError::Refused { .. })
+        )
+    }) || POLICY_REFUSAL_MARKERS.iter().any(|m| full_msg.contains(m))
+    {
+        return LandExecErrorClass::PolicyRefusal;
+    }
+    LandExecErrorClass::Transient
+}
+
+fn detect_policy_refusal_in_log(log_path: &Path) -> Option<&'static str> {
+    let mut file = std::fs::File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(8192);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    POLICY_REFUSAL_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| text.contains(marker))
+}
+
+fn map_verifier_run_error(err: AdapterError, log_path: &Path) -> AdapterError {
+    if matches!(
+        err,
+        AdapterError::Refused { .. } | AdapterError::Cancelled { .. }
+    ) {
+        return err;
+    }
+    if let Some(marker) = detect_policy_refusal_in_log(log_path) {
+        return AdapterError::refused(None, marker);
+    }
+    err
+}
+
+fn exec_error_setting_key(entry_id: i64) -> String {
+    format!("land_exec_errors:{entry_id}")
+}
+
+fn pending_push_setting_key(entry_id: i64) -> String {
+    format!("land_pending_push:{entry_id}")
+}
+
+async fn load_pending_push_head(deps: &LandQueueDeps, entry_id: i64) -> Option<String> {
+    deps.db
+        .setting_value(&pending_push_setting_key(entry_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+}
+
+async fn store_pending_push_head(deps: &LandQueueDeps, entry_id: i64, head: &str) -> Result<()> {
+    deps.db
+        .set_setting(pending_push_setting_key(entry_id), json!(head))
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to persist pending push head: {err}"))
+}
+
+async fn clear_pending_push_head(deps: &LandQueueDeps, entry_id: i64) {
+    let _ = deps
+        .db
+        .delete_setting(pending_push_setting_key(entry_id))
+        .await;
+}
+
+/// Remove transient per-entry Land Queue settings (`land_exec_errors:{id}`,
+/// `land_pending_push:{id}`, and `land_batch_waiting_receipt:{id}`) when an entry
+/// is cancelled externally.
+pub(crate) async fn clear_entry_transient_state(db: &OrderUpWriteDb, entry_id: i64) {
+    let _ = db.delete_setting(exec_error_setting_key(entry_id)).await;
+    let _ = db.delete_setting(pending_push_setting_key(entry_id)).await;
+    let _ = db.delete_setting(batch_waiting_receipt_key(entry_id)).await;
+}
+
+async fn load_exec_error_count(deps: &LandQueueDeps, entry: &LandQueueEntry) -> Result<u32> {
+    let key = exec_error_setting_key(entry.id);
+    let Some(val) = deps.db.setting_value(&key).await? else {
+        return Ok(0);
+    };
+    let stored_head = val.get("head").and_then(|v| v.as_str()).unwrap_or_default();
+    if stored_head != entry.queued_head {
+        return Ok(0);
+    }
+    Ok(val
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0))
+}
+
+async fn store_exec_error_count(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    count: u32,
+) -> Result<()> {
+    let key = exec_error_setting_key(entry.id);
+    deps.db
+        .set_setting(
+            key,
+            json!({
+                "head": entry.queued_head,
+                "count": count,
+            }),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to persist land exec error count: {err}"))
+}
+
+async fn clear_exec_error_count(deps: &LandQueueDeps, entry_id: i64) {
+    let _ = deps
+        .db
+        .delete_setting(exec_error_setting_key(entry_id))
+        .await;
+}
+
+async fn dequeue_exec_error_fail_closed(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    scrubbed_err: &str,
+    persistence_note: &str,
+    retries_spent: u32,
+) -> SingleRunOutcome {
+    let reason = format!(
+        "Landing execution error (retry accounting unavailable; dequeued fail-closed): {scrubbed_err}"
+    );
+    let mut card = FailureCard::new(
+        FailureKind::Other,
+        reason.clone(),
+        requeue_command_for(entry),
+    );
+    card.head = Some(
+        entry
+            .rebased_head
+            .clone()
+            .unwrap_or_else(|| entry.queued_head.clone()),
+    );
+    card.retries = retries_spent;
+    card.notes = Some(persistence_note.to_owned());
+    dequeue_entry_with_card(deps, entry, reason, Vec::new(), true, card).await;
+    SingleRunOutcome::Dequeued
+}
+
+async fn reload_entry_for_card(deps: &LandQueueDeps, entry: &LandQueueEntry) -> LandQueueEntry {
+    deps.db
+        .latest_land_entry_for_pr(&entry.repository, entry.pr_number)
+        .await
+        .ok()
+        .flatten()
+        .filter(|latest| latest.id == entry.id)
+        .unwrap_or_else(|| entry.clone())
+}
+
+async fn handle_single_entry_error(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    err: anyhow::Error,
+    cancel: &CancellationToken,
+    context: &str,
+) -> SingleRunOutcome {
+    let latest = reload_entry_for_card(deps, entry).await;
+    let class = classify_land_exec_error(&err, cancel);
+    let scrubbed_err = scrub_secrets(&format!("{err:#}"));
+    match class {
+        LandExecErrorClass::Cancelled => {
+            tracing::info!(
+                entry_id = latest.id,
+                pr = latest.pr_number,
+                context,
+                "order-up land queue: landing interrupted; returning entry to queued"
+            );
+            let _ = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: latest.id,
+                    state: LandQueueState::Queued,
+                    rebased_head: None,
+                    patch_id: None,
+                    reason: Some("Landing interrupted; returned to queue.".to_owned()),
+                    failing_checks: None,
+                    batch_id: Some(None),
+                    failure_card: None,
+                })
+                .await;
+            SingleRunOutcome::Requeued
+        }
+        LandExecErrorClass::Conflict => {
+            tracing::warn!(
+                entry_id = latest.id,
+                pr = latest.pr_number,
+                context,
+                error = %scrubbed_err,
+                "order-up land queue: permanent conflict; dequeuing"
+            );
+            dequeue_entry(
+                deps,
+                &latest,
+                FailureKind::Conflict,
+                scrubbed_err,
+                Vec::new(),
+                true,
+            )
+            .await;
+            SingleRunOutcome::Dequeued
+        }
+        LandExecErrorClass::PolicyRefusal => {
+            tracing::warn!(
+                entry_id = latest.id,
+                pr = latest.pr_number,
+                context,
+                error = %scrubbed_err,
+                "order-up land queue: permanent policy refusal; dequeuing immediately"
+            );
+            let reason = format!("POLICY_REFUSAL: {scrubbed_err}");
+            let mut card = FailureCard::new(
+                FailureKind::Other,
+                reason.clone(),
+                requeue_command_for(&latest),
+            );
+            card.head = Some(
+                latest
+                    .rebased_head
+                    .clone()
+                    .unwrap_or_else(|| latest.queued_head.clone()),
+            );
+            card.notes = Some(
+                "Permanent policy refusal; manual review required before re-queueing.".to_owned(),
+            );
+            dequeue_entry_with_card(deps, &latest, reason, Vec::new(), true, card).await;
+            SingleRunOutcome::Dequeued
+        }
+        LandExecErrorClass::Transient => {
+            let prior_errors = match load_exec_error_count(deps, &latest).await {
+                Ok(count) => count,
+                Err(db_err) => {
+                    tracing::warn!(
+                        entry_id = latest.id,
+                        pr = latest.pr_number,
+                        context,
+                        db_error = %db_err,
+                        error = %scrubbed_err,
+                        "order-up land queue: failed to read retry counter; dequeuing fail-closed"
+                    );
+                    return dequeue_exec_error_fail_closed(
+                        deps,
+                        &latest,
+                        &scrubbed_err,
+                        "Could not read execution-error retry count from database; dequeued fail-closed.",
+                        0,
+                    )
+                    .await;
+                }
+            };
+            match decide_exec_error_retry(prior_errors, deps.config.land_exec_error_retries) {
+                ExecErrorDecision::Requeue {
+                    attempt,
+                    max_attempts,
+                } => {
+                    // Persist the incremented retry counter BEFORE returning the entry to `queued`
+                    // so a persistence failure can never cause unbounded retries.
+                    if let Err(db_err) = store_exec_error_count(deps, &latest, attempt).await {
+                        tracing::warn!(
+                            entry_id = latest.id,
+                            pr = latest.pr_number,
+                            context,
+                            db_error = %db_err,
+                            error = %scrubbed_err,
+                            "order-up land queue: failed to persist retry counter; dequeuing fail-closed"
+                        );
+                        return dequeue_exec_error_fail_closed(
+                            deps,
+                            &latest,
+                            &scrubbed_err,
+                            "Could not persist execution-error retry count; dequeued fail-closed.",
+                            prior_errors,
+                        )
+                        .await;
+                    }
+                    match deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: latest.id,
+                            state: LandQueueState::Queued,
+                            rebased_head: None,
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Transient landing execution error (attempt {attempt}/{max_attempts}); requeued for automatic retry: {scrubbed_err}"
+                            )),
+                            failing_checks: None,
+                            batch_id: Some(None),
+                            failure_card: None,
+                        })
+                        .await
+                    {
+                        Ok(true) => {
+                            tracing::warn!(
+                                entry_id = latest.id,
+                                pr = latest.pr_number,
+                                context,
+                                attempt,
+                                max_attempts,
+                                error = %scrubbed_err,
+                                "order-up land queue: transient execution error; requeuing for automatic retry"
+                            );
+                            SingleRunOutcome::Requeued
+                        }
+                        Ok(false) => {
+                            // Entry was concurrently cancelled or settled; do not keep stale retry state.
+                            clear_exec_error_count(deps, latest.id).await;
+                            clear_pending_push_head(deps, latest.id).await;
+                            SingleRunOutcome::Waiting
+                        }
+                        Err(db_err) => {
+                            // Keep the incremented retry count (fail-closed) since the entry
+                            // remains retryable on the next tick.
+                            tracing::warn!(
+                                entry_id = latest.id,
+                                pr = latest.pr_number,
+                                context,
+                                attempt,
+                                max_attempts,
+                                db_error = %db_err,
+                                error = %scrubbed_err,
+                                "order-up land queue: failed to transition entry back to queued; retaining incremented retry count"
+                            );
+                            SingleRunOutcome::Waiting
+                        }
+                    }
+                }
+                ExecErrorDecision::Dequeue { retries_spent } => {
+                    tracing::warn!(
+                        entry_id = latest.id,
+                        pr = latest.pr_number,
+                        context,
+                        retries_spent,
+                        error = %scrubbed_err,
+                        "order-up land queue: execution error retries exhausted; dequeuing"
+                    );
+                    let reason = if retries_spent > 0 {
+                        format!(
+                            "Landing execution error after {retries_spent} automatic retries: {scrubbed_err}"
+                        )
+                    } else {
+                        format!("Landing execution error: {scrubbed_err}")
+                    };
+                    let mut card = FailureCard::new(
+                        FailureKind::Other,
+                        reason.clone(),
+                        requeue_command_for(&latest),
+                    );
+                    card.head = Some(
+                        latest
+                            .rebased_head
+                            .clone()
+                            .unwrap_or_else(|| latest.queued_head.clone()),
+                    );
+                    card.retries = retries_spent;
+                    if retries_spent > 0 {
+                        card.notes = Some(format!(
+                            "Automatic execution-error retries spent: {retries_spent}; transient error persisted."
+                        ));
+                    }
+                    dequeue_entry_with_card(deps, &latest, reason, Vec::new(), true, card).await;
+                    SingleRunOutcome::Dequeued
+                }
+            }
+        }
+    }
+}
+
+async fn handle_waiting_checks_poll_error(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    err: anyhow::Error,
+    cancel: &CancellationToken,
+    context: &str,
+) -> AdvanceOutcome {
+    let class = classify_land_exec_error(&err, cancel);
+    let scrubbed_err = scrub_secrets(&format!("{err:#}"));
+    match class {
+        LandExecErrorClass::Cancelled => {
+            tracing::info!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                context,
+                "order-up land queue: waiting_checks poll interrupted; keeping waiting_checks"
+            );
+            AdvanceOutcome::Waiting
+        }
+        LandExecErrorClass::PolicyRefusal | LandExecErrorClass::Conflict => {
+            if handle_single_entry_error(deps, entry, err, cancel, context).await
+                == SingleRunOutcome::Dequeued
+            {
+                AdvanceOutcome::Dequeued
+            } else {
+                AdvanceOutcome::Waiting
+            }
+        }
+        LandExecErrorClass::Transient => {
+            let latest = reload_entry_for_card(deps, entry).await;
+            let prior_errors = match load_exec_error_count(deps, &latest).await {
+                Ok(count) => count,
+                Err(db_err) => {
+                    tracing::warn!(
+                        entry_id = latest.id,
+                        pr = latest.pr_number,
+                        context,
+                        db_error = %db_err,
+                        error = %scrubbed_err,
+                        "order-up land queue: failed to read waiting_checks retry counter; dequeuing fail-closed"
+                    );
+                    dequeue_exec_error_fail_closed(
+                        deps,
+                        &latest,
+                        &scrubbed_err,
+                        "Could not read execution-error retry count from database; dequeued fail-closed.",
+                        0,
+                    )
+                    .await;
+                    return AdvanceOutcome::Dequeued;
+                }
+            };
+            match decide_exec_error_retry(prior_errors, deps.config.land_exec_error_retries) {
+                ExecErrorDecision::Requeue {
+                    attempt,
+                    max_attempts,
+                } => {
+                    if let Err(db_err) = store_exec_error_count(deps, &latest, attempt).await {
+                        tracing::warn!(
+                            entry_id = latest.id,
+                            pr = latest.pr_number,
+                            context,
+                            db_error = %db_err,
+                            error = %scrubbed_err,
+                            "order-up land queue: failed to persist waiting_checks retry counter; dequeuing fail-closed"
+                        );
+                        dequeue_exec_error_fail_closed(
+                            deps,
+                            &latest,
+                            &scrubbed_err,
+                            "Could not persist execution-error retry count; dequeued fail-closed.",
+                            prior_errors,
+                        )
+                        .await;
+                        return AdvanceOutcome::Dequeued;
+                    }
+                    let reason = format!(
+                        "Transient waiting_checks poll error (attempt {attempt}/{max_attempts}); will retry on next tick: {scrubbed_err}"
+                    );
+                    match deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: latest.id,
+                            state: LandQueueState::WaitingChecks,
+                            rebased_head: None,
+                            patch_id: None,
+                            reason: Some(reason),
+                            failing_checks: None,
+                            batch_id: None,
+                            failure_card: None,
+                        })
+                        .await
+                    {
+                        Ok(true) => {
+                            tracing::warn!(
+                                entry_id = latest.id,
+                                pr = latest.pr_number,
+                                context,
+                                attempt,
+                                max_attempts,
+                                error = %scrubbed_err,
+                                "order-up land queue: transient waiting_checks poll error; retrying on next tick"
+                            );
+                            AdvanceOutcome::Waiting
+                        }
+                        Ok(false) => {
+                            clear_exec_error_count(deps, latest.id).await;
+                            AdvanceOutcome::Waiting
+                        }
+                        Err(db_err) => {
+                            // Keep the incremented retry count (fail-closed) since the entry
+                            // remains in `waiting_checks` and will be retried on the next tick.
+                            tracing::warn!(
+                                entry_id = latest.id,
+                                pr = latest.pr_number,
+                                context,
+                                attempt,
+                                max_attempts,
+                                db_error = %db_err,
+                                error = %scrubbed_err,
+                                "order-up land queue: failed to update waiting_checks reason; retaining incremented retry count"
+                            );
+                            AdvanceOutcome::Waiting
+                        }
+                    }
+                }
+                ExecErrorDecision::Dequeue { retries_spent } => {
+                    tracing::warn!(
+                        entry_id = latest.id,
+                        pr = latest.pr_number,
+                        context,
+                        retries_spent,
+                        error = %scrubbed_err,
+                        "order-up land queue: waiting_checks poll retries exhausted; dequeuing"
+                    );
+                    let reason = if retries_spent > 0 {
+                        format!(
+                            "Landing execution error after {retries_spent} automatic retries: {scrubbed_err}"
+                        )
+                    } else {
+                        format!("Landing execution error: {scrubbed_err}")
+                    };
+                    let mut card = FailureCard::new(
+                        FailureKind::Other,
+                        reason.clone(),
+                        requeue_command_for(&latest),
+                    );
+                    card.head = Some(
+                        latest
+                            .rebased_head
+                            .clone()
+                            .unwrap_or_else(|| latest.queued_head.clone()),
+                    );
+                    card.retries = retries_spent;
+                    if retries_spent > 0 {
+                        card.notes = Some(format!(
+                            "Automatic execution-error retries spent: {retries_spent}; transient error persisted."
+                        ));
+                    }
+                    dequeue_entry_with_card(deps, &latest, reason, Vec::new(), true, card).await;
+                    AdvanceOutcome::Dequeued
+                }
+            }
+        }
+    }
+}
+
+async fn run_single_entry_with_retry(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    cancel: CancellationToken,
+    report: &mut LandQueueTickReport,
+    context: &str,
+) -> SingleRunOutcome {
+    match process_single_entry(deps, profile, entry, cancel.clone()).await {
+        Ok(AdvanceOutcome::Merged) => {
+            clear_exec_error_count(deps, entry.id).await;
+            clear_pending_push_head(deps, entry.id).await;
+            report.merged += 1;
+            SingleRunOutcome::Merged
+        }
+        Ok(AdvanceOutcome::Dequeued) => {
+            report.dequeued += 1;
+            SingleRunOutcome::Dequeued
+        }
+        Ok(AdvanceOutcome::Requeued) => {
+            report.advanced += 1;
+            SingleRunOutcome::Requeued
+        }
+        Ok(AdvanceOutcome::Waiting | AdvanceOutcome::Cancelled) => SingleRunOutcome::Waiting,
+        Err(err) => match handle_single_entry_error(deps, entry, err, &cancel, context).await {
+            SingleRunOutcome::Requeued => {
+                report.advanced += 1;
+                SingleRunOutcome::Requeued
+            }
+            SingleRunOutcome::Dequeued => {
+                report.dequeued += 1;
+                SingleRunOutcome::Dequeued
+            }
+            other => other,
+        },
+    }
+}
+
+async fn initial_waiting_checks_poll(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    updated: &LandQueueEntry,
+    cancel: &CancellationToken,
+    context: &str,
+) -> Result<AdvanceOutcome> {
+    match advance_waiting_checks(deps, profile, updated).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => Ok(handle_waiting_checks_poll_error(deps, updated, err, cancel, context).await),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchWaitingReceipt {
+    expected_base_tree: String,
+    policy_hash: String,
+    batch_id: String,
+}
+
+fn batch_waiting_receipt_key(entry_id: i64) -> String {
+    format!("land_batch_waiting_receipt:{entry_id}")
+}
+
+async fn save_batch_waiting_receipt(
+    deps: &LandQueueDeps,
+    entry_id: i64,
+    receipt: &BatchWaitingReceipt,
+) -> Result<()> {
+    deps.db
+        .set_setting(
+            batch_waiting_receipt_key(entry_id),
+            serde_json::to_value(receipt)?,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn clear_batch_waiting_receipt(deps: &LandQueueDeps, entry_id: i64) {
+    let _ = deps
+        .db
+        .delete_setting(batch_waiting_receipt_key(entry_id))
+        .await;
+}
+
+enum WaitingReceiptCheck {
+    NotBatch,
+    Valid,
+    Requeue { batch_id: String },
+}
+
+/// Revalidate a persisted `BatchWaitingReceipt` against live `origin/<profile.branch>`
+/// and current `.order-up.toml` policy right before merging a `WaitingChecks` batch PR.
+/// Fails closed if a batch entry (`entry.batch_id.is_some()`) is missing its receipt
+/// or has a malformed/drifted receipt.
+async fn revalidate_batch_waiting_receipt(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+) -> Result<WaitingReceiptCheck> {
+    let Some(raw) = deps
+        .db
+        .setting_value(&batch_waiting_receipt_key(entry.id))
+        .await?
+    else {
+        return match &entry.batch_id {
+            Some(batch_id) => Ok(WaitingReceiptCheck::Requeue {
+                batch_id: batch_id.clone(),
+            }),
+            None => Ok(WaitingReceiptCheck::NotBatch),
+        };
+    };
+    let Ok(receipt) = serde_json::from_value::<BatchWaitingReceipt>(raw) else {
+        return Ok(WaitingReceiptCheck::Requeue {
+            batch_id: entry.batch_id.clone().unwrap_or_default(),
+        });
+    };
+    if receipt.expected_base_tree.len() != 40 || receipt.policy_hash.is_empty() {
+        return Ok(WaitingReceiptCheck::Requeue {
+            batch_id: receipt.batch_id,
+        });
+    }
+
+    let remote_url = deps
+        .config
+        .repositories
+        .get(&entry.target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+    let work_dir = deps
+        .config
+        .state
+        .join("land")
+        .join(&entry.target_id)
+        .join(format!("wait-check-{}", entry.id));
+    if work_dir.exists() {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+    let _work_dir_guard = WorkDirGuard(work_dir.clone());
+    deps.git
+        .prepare_checkout(
+            &deps.config.state,
+            &entry.target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote_url,
+            &work_dir,
+        )
+        .await?;
+    let live_base = deps.git.rev_parse(&work_dir, "HEAD").await?;
+    let live_base_tree = deps
+        .git
+        .rev_parse(&work_dir, &format!("{live_base}^{{tree}}"))
+        .await?;
+    let fallback = deps.config.resolve_target_manifest(profile);
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let live_policy = plan_from_repo_with_fallback(
+        deps.runner.as_ref(),
+        &work_dir,
+        &live_base,
+        deps.config.types_dir.as_deref(),
+        fallback_ref,
+    )
+    .await?;
+
+    if live_base_tree == receipt.expected_base_tree && live_policy.hash == receipt.policy_hash {
+        Ok(WaitingReceiptCheck::Valid)
+    } else {
+        Ok(WaitingReceiptCheck::Requeue {
+            batch_id: receipt.batch_id,
+        })
+    }
+}
+
+enum WaitingPrStatus {
+    Settled(AdvanceOutcome),
+    PendingChecks,
+    ReadyToMerge,
+}
+
+/// Validate live GitHub PR metadata for a `WaitingChecks` entry.
+/// Returns `ReadyToMerge` when the PR is open, unmoved, targeting `profile.branch`,
+/// non-conflicting, and all required checks are green; `PendingChecks` when checks are
+/// still pending; or `Settled(outcome)` when merged/dequeued.
+async fn validate_waiting_pr_info(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    info: order_up_adapters::github::LandingPrInfo,
+) -> Result<WaitingPrStatus> {
+    if info.state == PullRequestState::Merged {
+        if let Err(err) = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Merged,
+                rebased_head: Some(info.head_ref_oid),
+                patch_id: None,
+                reason: Some("Merged on GitHub.".to_owned()),
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+        {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: PR already merged on GitHub but persisting Merged state failed; will retry on next tick"
+            );
+            return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Waiting));
+        }
+        clear_batch_waiting_receipt(deps, entry.id).await;
+        let _ = deps
+            .db
+            .invalidate_speculative_lanes_for_entry(entry.id, "PR merged on GitHub.".to_owned())
+            .await;
+        clear_exec_error_count(deps, entry.id).await;
+        clear_pending_push_head(deps, entry.id).await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Merged));
+    }
+    if info.state == PullRequestState::Closed {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Other,
+            "PR was closed.".to_owned(),
+            Vec::new(),
+            false,
+        )
+        .await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.is_draft {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Other,
+            "PR was converted back to draft.".to_owned(),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.base_ref_name != entry.base_branch || info.base_ref_name != profile.branch {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Other,
+            format!(
+                "PR base branch changed to `{}` (expected `{}`); retarget to `{}` and re-queue.",
+                info.base_ref_name, profile.branch, profile.branch
+            ),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.head_ref_oid != expected_head {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::PushedAfterQueue,
+            format!(
+                "Branch received new commits after queueing (expected {}, found {}); re-queue when ready.",
+                &expected_head[..expected_head.len().min(8)],
+                &info.head_ref_oid[..info.head_ref_oid.len().min(8)]
+            ),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if !info.checks.failed.is_empty() {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::ChecksFailed,
+            "CHECKS_FAILED: required checks failed on rebased commit.".to_owned(),
+            info.checks.failed,
+            true,
+        )
+        .await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.mergeable.eq_ignore_ascii_case("CONFLICTING") {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Conflict,
+            "PR has merge conflicts against base branch; restack locally and re-queue.".to_owned(),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.checks.pending > 0 {
+        return Ok(WaitingPrStatus::PendingChecks);
+    }
+    Ok(WaitingPrStatus::ReadyToMerge)
+}
+
+async fn requeue_drifted_waiting_batch_entry(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    drifted_batch_id: String,
+) -> Result<AdvanceOutcome> {
+    // Persist the `Queued` transition BEFORE deleting the waiting receipt so a transient DB
+    // write error leaves the receipt intact for the next tick rather than unguarding the entry.
+    deps.db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: LandQueueState::Queued,
+            rebased_head: Some(expected_head.to_owned()),
+            patch_id: None,
+            reason: Some(
+                "Base branch or verification policy drifted while waiting for checks; returning to queue for fresh verification."
+                    .to_owned(),
+            ),
+            failing_checks: Some(Vec::new()),
+            batch_id: Some((!drifted_batch_id.is_empty()).then_some(drifted_batch_id)),
+            failure_card: None,
+        })
+        .await?;
+    clear_batch_waiting_receipt(deps, entry.id).await;
+    Ok(AdvanceOutcome::Requeued)
+}
+
+async fn advance_waiting_checks(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+) -> Result<AdvanceOutcome> {
+    let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+    let info = deps
+        .github
+        .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+        .await?;
+    let status = validate_waiting_pr_info(deps, profile, entry, expected_head, info).await?;
+    match status {
+        WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+        WaitingPrStatus::PendingChecks => {
+            clear_exec_error_count(deps, entry.id).await;
+            // Revalidate batch receipt even while required checks are pending so a stale
+            // candidate whose base or policy already drifted requeues immediately rather
+            // than blocking subsequent PRs behind pending checks.
+            if let WaitingReceiptCheck::Requeue {
+                batch_id: drifted_batch_id,
+            } = revalidate_batch_waiting_receipt(deps, profile, entry).await?
+            {
+                return requeue_drifted_waiting_batch_entry(
+                    deps,
+                    entry,
+                    expected_head,
+                    drifted_batch_id,
+                )
+                .await;
+            }
+            return Ok(AdvanceOutcome::Waiting);
+        }
+        WaitingPrStatus::ReadyToMerge => {}
+    }
+
+    // Revalidate persisted batch base tree + policy hash right before merging so a
+    // `WaitingChecks` PR can never merge against a base or policy that drifted while waiting.
+    match revalidate_batch_waiting_receipt(deps, profile, entry).await? {
+        WaitingReceiptCheck::NotBatch => {}
+        WaitingReceiptCheck::Valid => {
+            // Re-check live PR metadata after git fetch / policy evaluation so a retarget,
+            // draft toggle, close, or new push during revalidation is caught before merging.
+            let fresh = deps
+                .github
+                .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+                .await?;
+            match validate_waiting_pr_info(deps, profile, entry, expected_head, fresh).await? {
+                WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                WaitingPrStatus::PendingChecks => {
+                    clear_exec_error_count(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Waiting);
+                }
+                WaitingPrStatus::ReadyToMerge => {}
+            }
+        }
+        WaitingReceiptCheck::Requeue {
+            batch_id: drifted_batch_id,
+        } => {
+            return requeue_drifted_waiting_batch_entry(
+                deps,
+                entry,
+                expected_head,
+                drifted_batch_id,
+            )
+            .await;
+        }
+    }
+
+    // All checks green and head matches exact verified SHA: merge via normal GitHub path (never --admin).
+    let entered_merging = deps
+        .db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: LandQueueState::Merging,
+            rebased_head: Some(expected_head.to_owned()),
+            patch_id: None,
+            reason: Some("All checks passed; merging via GitHub.".to_owned()),
+            failing_checks: Some(Vec::new()),
+            batch_id: None,
+            failure_card: None,
+        })
+        .await?;
+    if !entered_merging {
+        clear_batch_waiting_receipt(deps, entry.id).await;
+        return Ok(AdvanceOutcome::Waiting);
+    }
+
+    match deps
+        .github
+        .merge_pr(
+            &entry.repository,
+            entry.pr_number,
+            expected_head,
+            to_pr_merge_method(profile.effective_merge_method()),
+        )
+        .await
+    {
+        Ok(()) => {
+            if let Err(err) = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Merged,
+                    rebased_head: Some(expected_head.to_owned()),
+                    patch_id: None,
+                    reason: Some(format!("Merged verified commit `{expected_head}`.")),
+                    failing_checks: Some(Vec::new()),
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await
+            {
+                tracing::warn!(
+                    entry_id = entry.id,
+                    pr = entry.pr_number,
+                    error = %err,
+                    "order-up land queue: GitHub merge succeeded but persisting Merged state failed; will reconcile on next tick"
+                );
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_exec_error_count(deps, entry.id).await;
+            clear_pending_push_head(deps, entry.id).await;
+            Ok(AdvanceOutcome::Merged)
+        }
+        Err(err) => {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                format!("MERGE_FAILED: {err}"),
+                Vec::new(),
+                true,
+            )
+            .await;
+            Ok(AdvanceOutcome::Dequeued)
+        }
+    }
+}
+
+async fn process_single_entry(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    cancel: CancellationToken,
+) -> Result<AdvanceOutcome> {
+    let info = deps
+        .github
+        .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+        .await?;
+    if info.state == PullRequestState::Merged {
+        if let Err(err) = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Merged,
+                rebased_head: Some(info.head_ref_oid),
+                patch_id: None,
+                reason: Some("Already merged on GitHub.".to_owned()),
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+        {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: PR already merged on GitHub but persisting Merged state failed; will retry on next tick"
+            );
+            return Ok(AdvanceOutcome::Waiting);
+        }
+        clear_exec_error_count(deps, entry.id).await;
+        clear_pending_push_head(deps, entry.id).await;
+        return Ok(AdvanceOutcome::Merged);
+    }
+    if info.state == PullRequestState::Closed {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Other,
+            "PR was closed.".to_owned(),
+            Vec::new(),
+            false,
+        )
+        .await;
+        return Ok(AdvanceOutcome::Dequeued);
+    }
+    if info.is_draft {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Other,
+            "PR is still a draft; mark ready for review and re-queue.".to_owned(),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(AdvanceOutcome::Dequeued);
+    }
+    if info.base_ref_name != entry.base_branch || info.base_ref_name != profile.branch {
+        dequeue_entry(
+            deps,
+            entry,
+            FailureKind::Other,
+            format!(
+                "PR base branch changed to `{}` (expected `{}`); retarget to `{}` and re-queue.",
+                info.base_ref_name, profile.branch, profile.branch
+            ),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(AdvanceOutcome::Dequeued);
+    }
+    let mut current_entry = entry.clone();
+    let mut pending_push = load_pending_push_head(deps, entry.id).await;
+    let mut expected_initial_head = current_entry
+        .rebased_head
+        .as_deref()
+        .unwrap_or(&current_entry.queued_head)
+        .to_owned();
+    if info.head_ref_oid != expected_initial_head {
+        if pending_push.as_deref() == Some(info.head_ref_oid.as_str()) {
+            // Prior ambiguous `force_push_lease` actually updated the remote branch:
+            // persist `rebased_head` first, and clear the pending marker only once persisted.
+            let persisted = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: entry.state,
+                    rebased_head: Some(info.head_ref_oid.clone()),
+                    patch_id: None,
+                    reason: None,
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await?;
+            clear_pending_push_head(deps, entry.id).await;
+            if !persisted {
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            pending_push = None;
+            current_entry.rebased_head = Some(info.head_ref_oid.clone());
+            expected_initial_head = info.head_ref_oid;
+        } else {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::PushedAfterQueue,
+                format!(
+                    "Branch received new commits after queueing (queued {}, current {}); re-queue when ready.",
+                    &expected_initial_head[..expected_initial_head.len().min(8)],
+                    &info.head_ref_oid[..info.head_ref_oid.len().min(8)]
+                ),
+                Vec::new(),
+                true,
+            )
+            .await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
+    }
+
+    let entered_rebasing = deps
+        .db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: LandQueueState::Rebasing,
+            rebased_head: None,
+            patch_id: None,
+            reason: Some(format!(
+                "Rebasing `{}` onto `{}`.",
+                entry.branch, profile.branch
+            )),
+            failing_checks: Some(Vec::new()),
+            // Clear any prior batch_id now that this PR is landing on the single-entry path
+            // so `advance_waiting_checks` does not expect a batch waiting receipt.
+            batch_id: Some(None),
+            failure_card: None,
+        })
+        .await?;
+    if !entered_rebasing {
+        return Ok(AdvanceOutcome::Waiting);
+    }
+
+    let remote_url = deps
+        .config
+        .repositories
+        .get(&entry.target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+
+    let work_dir = deps
+        .config
+        .state
+        .join("land")
+        .join(&entry.target_id)
+        .join(format!("entry-{}", entry.id));
+    if work_dir.exists() {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+    let _work_dir_guard = WorkDirGuard(work_dir.clone());
+    deps.git
+        .prepare_checkout(
+            &deps.config.state,
+            &entry.target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote_url,
+            &work_dir,
+        )
+        .await?;
+    let latest_base = deps.git.rev_parse(&work_dir, "HEAD").await?;
+    let pr_head = deps
+        .git
+        .fetch_branch(&work_dir, &remote_url, &entry.branch)
+        .await?;
+    if pr_head != expected_initial_head {
+        if pending_push.as_deref() == Some(pr_head.as_str()) {
+            // GitHub API returned a stale head while `git fetch` observes our prior ambiguous push:
+            // persist `rebased_head` first, and clear the pending marker only once persisted.
+            let persisted = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Rebasing,
+                    rebased_head: Some(pr_head.clone()),
+                    patch_id: None,
+                    reason: None,
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await?;
+            clear_pending_push_head(deps, entry.id).await;
+            if !persisted {
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            current_entry.rebased_head = Some(pr_head.clone());
+        } else {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::PushedAfterQueue,
+                "Remote PR branch moved while starting rebase; re-queue when ready.".to_owned(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
+    } else if pending_push.is_some() {
+        clear_pending_push_head(deps, entry.id).await;
+    }
+
+    let old_base =
+        stack_aware_old_base(deps, &work_dir, &latest_base, &pr_head, &current_entry).await?;
+    let pre_rebase_tree = deps
+        .git
+        .rev_parse(&work_dir, &format!("{pr_head}^{{tree}}"))
+        .await?;
+    let patch_id = deps.git.patch_id(&work_dir, &old_base, &pr_head).await?;
+
+    let active_head = if old_base == latest_base {
+        deps.git.checkout_detach(&work_dir, &pr_head).await?;
+        pr_head.clone()
+    } else {
+        match deps
+            .git
+            .rebase_onto(
+                &work_dir,
+                RebaseRequest {
+                    onto: &latest_base,
+                    upstream_base: &old_base,
+                    head: &pr_head,
+                    sign: deps.enforce_signing,
+                    signing_key: deps.config.signing_key.as_deref(),
+                    signoff: profile.signoff,
+                },
+            )
+            .await?
+        {
+            RebaseOutcome::Clean { new_head } => {
+                if new_head != pr_head {
+                    // Re-verify active state immediately before pushing so a concurrently
+                    // cancelled PR branch is never force-pushed on GitHub.
+                    let still_active = deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::Rebasing,
+                            rebased_head: None,
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Pushing rebased commit `{}` to `{}`.",
+                                &new_head[..new_head.len().min(8)],
+                                entry.branch
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: None,
+                            failure_card: None,
+                        })
+                        .await?;
+                    if !still_active {
+                        return Ok(AdvanceOutcome::Waiting);
+                    }
+                    // Record the intended push SHA durably BEFORE pushing so an ambiguous
+                    // `force_push_lease` failure (e.g., disconnect after remote ref update)
+                    // is recognized on the retry tick rather than dequeued as `PushedAfterQueue`.
+                    store_pending_push_head(deps, entry.id, &new_head).await?;
+                    deps.git
+                        .force_push_lease(&work_dir, &new_head, &entry.branch, &pr_head)
+                        .await?;
+                    // Persist `rebased_head` immediately after push; retain `land_pending_push`
+                    // if persisting `rebased_head` fails so the retry tick still recognizes `new_head`.
+                    let persisted = deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::Rebasing,
+                            rebased_head: Some(new_head.clone()),
+                            patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                            reason: None,
+                            failing_checks: None,
+                            batch_id: None,
+                            failure_card: None,
+                        })
+                        .await?;
+                    clear_pending_push_head(deps, entry.id).await;
+                    if !persisted {
+                        return Ok(AdvanceOutcome::Waiting);
+                    }
+                }
+                new_head
+            }
+            RebaseOutcome::Conflict { detail } => {
+                dequeue_entry(
+                    deps,
+                    entry,
+                    FailureKind::Conflict,
+                    format!("REBASE_CONFLICT: {detail}"),
+                    Vec::new(),
+                    true,
+                )
+                .await;
+                return Ok(AdvanceOutcome::Dequeued);
+            }
+        }
+    };
+
+    // Ensure HEAD points at active_head before checking receipts or bundling.
+    let current_head = deps.git.rev_parse(&work_dir, "HEAD").await?;
+    if current_head != active_head {
+        deps.git.checkout_detach(&work_dir, &active_head).await?;
+    }
+
+    let actual_tree = deps
+        .git
+        .rev_parse(&work_dir, &format!("{active_head}^{{tree}}"))
+        .await?;
+    let fallback = deps.config.resolve_target_manifest(profile);
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let current_policy = plan_from_repo_with_fallback(
+        deps.runner.as_ref(),
+        &work_dir,
+        &latest_base,
+        deps.config.types_dir.as_deref(),
+        fallback_ref,
+    )
+    .await?;
+    let profile_hash = profile.digest();
+
+    // Cryptographic fail-closed speculative lane promotion: if a previously `Passed`
+    // speculative lane verified the exact same git tree SHA and `.order-up.toml` policy
+    // digest for this `(entry_id, queued_head)`, promote directly without re-running verification.
+    if let Ok(Some(spec_lane)) = deps.db.latest_passed_speculative_lane(entry.id).await {
+        if can_promote_speculative_lane(&spec_lane, entry, &actual_tree, &current_policy.hash) {
+            let still_active = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Verifying,
+                    rebased_head: Some(active_head.clone()),
+                    patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                    reason: Some(format!(
+                        "Promoting verified speculative lane #{} (tree `{}`).",
+                        spec_lane.lane_index,
+                        &actual_tree[..actual_tree.len().min(8)]
+                    )),
+                    failing_checks: Some(Vec::new()),
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await?;
+            if !still_active {
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            if let Some(status_context) = profile.effective_status_context() {
+                deps.github
+                    .set_commit_status(
+                        &profile.repository,
+                        &active_head,
+                        "success",
+                        status_context,
+                        "Configured builder checks passed (speculative lane promoted)",
+                    )
+                    .await?;
+            }
+            let entered_waiting = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::WaitingChecks,
+                    rebased_head: Some(active_head.clone()),
+                    patch_id: None,
+                    reason: Some(format!(
+                        "Promoted verified speculative lane #{} (tree `{}`); waiting for required GitHub checks.",
+                        spec_lane.lane_index,
+                        &actual_tree[..actual_tree.len().min(8)]
+                    )),
+                    failing_checks: Some(Vec::new()),
+                    batch_id: None, failure_card: None, })
+                .await?;
+            if !entered_waiting {
+                clear_exec_error_count(deps, entry.id).await;
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            // Promotion succeeded; reset any prior verification/promotion error count before
+            // starting bounded `waiting_checks` polling.
+            clear_exec_error_count(deps, entry.id).await;
+            let _ = deps
+                .db
+                .update_speculative_lane_state(
+                    spec_lane.id,
+                    SpeculativeLaneState::Promoted,
+                    format!(
+                        "Promoted rebased commit `{active_head}` matching tree `{actual_tree}`."
+                    ),
+                )
+                .await;
+            let mut updated = entry.clone();
+            updated.rebased_head = Some(active_head);
+            updated.state = LandQueueState::WaitingChecks;
+            updated.batch_id = None;
+            return initial_waiting_checks_poll(
+                deps,
+                profile,
+                &updated,
+                &cancel,
+                "speculative promotion",
+            )
+            .await;
+        } else {
+            let _ = deps
+                .db
+                .update_speculative_lane_state(
+                    spec_lane.id,
+                    SpeculativeLaneState::Invalidated,
+                    "Base branch or verification policy drifted before promotion; re-verifying."
+                        .to_owned(),
+                )
+                .await;
+        }
+    }
+
+    // Cryptographic fail-closed unified receipt promotion (LAB-165): if any trusted
+    // Order Up verification path (pipeline, `order-up-pr verify`, prior Land Queue run,
+    // batch, or speculative lane) already verified this exact `(target_id, base_sha,
+    // tree_sha, policy_hash, profile_hash)` at `Pr` or `Full` tier, and the diff touches
+    // no protected verification-policy paths, promote immediately without re-running
+    // the verifier from scratch.
+    let diff_paths_for_receipt = deps
+        .git
+        .diff_name_only(&work_dir, &latest_base, &active_head)
+        .await?;
+    let has_protected_paths =
+        !crate::integrity::protected_paths(&diff_paths_for_receipt).is_empty();
+    if !has_protected_paths {
+        if let Ok(Some(receipt)) = deps
+            .db
+            .latest_verification_receipt(
+                &entry.target_id,
+                &latest_base,
+                &actual_tree,
+                &current_policy.hash,
+                &profile_hash,
+            )
+            .await
+        {
+            if crate::integrity::protected_paths(&receipt.changed_paths).is_empty()
+                && can_promote_verification_receipt(
+                    &receipt,
+                    &entry.target_id,
+                    &latest_base,
+                    &actual_tree,
+                    &current_policy.hash,
+                    &profile_hash,
+                    VerificationTier::Pr,
+                )
+            {
+                let short_tree = &actual_tree[..actual_tree.len().min(8)];
+                let still_active = deps
+                    .db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::Verifying,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                        reason: Some(format!(
+                            "Promoting verified receipt #{} ({}; tree `{short_tree}`).",
+                            receipt.id,
+                            receipt.source.as_str(),
+                        )),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    })
+                    .await?;
+                if !still_active {
+                    return Ok(AdvanceOutcome::Waiting);
+                }
+                if let Some(status_context) = profile.effective_status_context() {
+                    deps.github
+                        .set_commit_status(
+                            &profile.repository,
+                            &active_head,
+                            "success",
+                            status_context,
+                            "Configured builder checks passed (verified receipt promoted)",
+                        )
+                        .await?;
+                }
+                let entered_waiting = deps
+                    .db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::WaitingChecks,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: None,
+                        reason: Some(format!(
+                            "Promoted verified receipt #{} ({}; tree `{short_tree}`); waiting for required GitHub checks.",
+                            receipt.id,
+                            receipt.source.as_str(),
+                        )),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    })
+                    .await?;
+                if !entered_waiting {
+                    clear_exec_error_count(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Waiting);
+                }
+                clear_exec_error_count(deps, entry.id).await;
+                let mut updated = entry.clone();
+                updated.rebased_head = Some(active_head);
+                updated.state = LandQueueState::WaitingChecks;
+                updated.batch_id = None;
+                return initial_waiting_checks_poll(
+                    deps,
+                    profile,
+                    &updated,
+                    &cancel,
+                    "receipt promotion",
+                )
+                .await;
+            }
+        }
+        // Fail-closed delta `--carry` receipt promotion (LAB-167): when `main` moved
+        // from `old_base` to `latest_base` under a PR that already holds a passing receipt
+        // on `(old_base, pre_rebase_tree, current_policy.hash, profile_hash)`, carry the
+        // receipt onto `(latest_base, actual_tree)` ONLY when `old_base` is an ancestor of
+        // `latest_base`, `git merge-tree --write-tree` is conflict-free and matches
+        // `actual_tree`, zero protected paths changed on either side, and both scopes are
+        // non-truncated, non-escalated, and strictly disjoint.
+        if old_base != latest_base {
+            let carried = match try_carry_verification_receipt(
+                deps,
+                entry,
+                &work_dir,
+                &old_base,
+                &latest_base,
+                &pr_head,
+                &pre_rebase_tree,
+                &actual_tree,
+                &diff_paths_for_receipt,
+                &current_policy,
+                &profile_hash,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(
+                        entry_id = entry.id,
+                        pr = entry.pr_number,
+                        error = %err,
+                        "order-up land queue: delta --carry check errored; falling back to full verification"
+                    );
+                    None
+                }
+            };
+            if let Some((prior_receipt, carried_scope_json)) = carried {
+                let short_old_base = &old_base[..old_base.len().min(8)];
+                let short_old_tree = &pre_rebase_tree[..pre_rebase_tree.len().min(8)];
+                let short_new_tree = &actual_tree[..actual_tree.len().min(8)];
+                let still_active = deps
+                    .db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::Verifying,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                        reason: Some(format!(
+                            "Promoting delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`).",
+                            prior_receipt.id,
+                        )),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    })
+                    .await?;
+                if !still_active {
+                    return Ok(AdvanceOutcome::Waiting);
+                }
+                if let Err(err) = deps
+                    .db
+                    .record_verification_receipt(RecordVerificationReceiptRequest {
+                        target_id: entry.target_id.clone(),
+                        repository: profile.repository.clone(),
+                        base_sha: latest_base.clone(),
+                        commit_sha: active_head.clone(),
+                        tree_sha: actual_tree.clone(),
+                        policy_hash: current_policy.hash.clone(),
+                        profile_hash: profile_hash.clone(),
+                        tier: VerificationTier::Pr,
+                        source: VerificationReceiptSource::LandQueue,
+                        patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                        changed_paths: diff_paths_for_receipt.clone(),
+                        passed_stages: prior_receipt.passed_stages.clone(),
+                        scope_json: carried_scope_json,
+                        run_id: entry.run_id.clone(),
+                        pr_number: Some(entry.pr_number),
+                    })
+                    .await
+                {
+                    tracing::warn!(
+                        entry_id = entry.id,
+                        pr = entry.pr_number,
+                        carry_from_receipt_id = prior_receipt.id,
+                        error = %err,
+                        "order-up land queue: failed to persist delta-carried verification receipt"
+                    );
+                }
+                tracing::info!(
+                    entry_id = entry.id,
+                    pr = entry.pr_number,
+                    repository = %profile.repository,
+                    carry_from_receipt_id = prior_receipt.id,
+                    carry_from_base_sha = %old_base,
+                    carry_from_tree_sha = %pre_rebase_tree,
+                    base_sha = %latest_base,
+                    tree_sha = %actual_tree,
+                    "order-up land queue: promoted delta-carried verification receipt"
+                );
+                if let Some(status_context) = profile.effective_status_context() {
+                    deps.github
+                        .set_commit_status(
+                            &profile.repository,
+                            &active_head,
+                            "success",
+                            status_context,
+                            "Configured builder checks passed (verified receipt delta-carried)",
+                        )
+                        .await?;
+                }
+                let entered_waiting = deps
+                    .db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::WaitingChecks,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: None,
+                        reason: Some(format!(
+                            "Promoted delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`); waiting for required GitHub checks.",
+                            prior_receipt.id,
+                        )),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    })
+                    .await?;
+                if !entered_waiting {
+                    clear_exec_error_count(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Waiting);
+                }
+                clear_exec_error_count(deps, entry.id).await;
+                let mut updated = entry.clone();
+                updated.rebased_head = Some(active_head);
+                updated.state = LandQueueState::WaitingChecks;
+                updated.batch_id = None;
+                return initial_waiting_checks_poll(
+                    deps,
+                    profile,
+                    &updated,
+                    &cancel,
+                    "receipt delta-carry promotion",
+                )
+                .await;
+            }
+        }
+    }
+
+    let entered_verifying = deps
+        .db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: LandQueueState::Verifying,
+            rebased_head: Some(active_head.clone()),
+            patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+            reason: Some(format!(
+                "Verifying rebased commit `{}` against `{}`.",
+                &active_head[..active_head.len().min(8)],
+                &latest_base[..latest_base.len().min(8)]
+            )),
+            failing_checks: Some(Vec::new()),
+            batch_id: None,
+            failure_card: None,
+        })
+        .await?;
+    if !entered_verifying {
+        return Ok(AdvanceOutcome::Waiting);
+    }
+
+    match verify_land_commit(
+        deps,
+        profile,
+        entry,
+        &[entry.id],
+        CancelWatchMode::AllTerminal,
+        &work_dir,
+        &latest_base,
+        &active_head,
+        cancel.clone(),
+    )
+    .await?
+    {
+        LandVerifyResult::Passed {
+            policy_hash,
+            quick_stages,
+            verif_stages,
+            tree_sha,
+            changed_paths,
+            scope_json,
+        } => {
+            let mut passed_stages = quick_stages;
+            passed_stages.extend(verif_stages);
+            if crate::integrity::protected_paths(&changed_paths).is_empty() {
+                if let Err(err) = deps
+                    .db
+                    .record_verification_receipt(RecordVerificationReceiptRequest {
+                        target_id: entry.target_id.clone(),
+                        repository: profile.repository.clone(),
+                        base_sha: latest_base.clone(),
+                        commit_sha: active_head.clone(),
+                        tree_sha,
+                        policy_hash,
+                        profile_hash: profile_hash.clone(),
+                        tier: VerificationTier::Pr,
+                        source: VerificationReceiptSource::LandQueue,
+                        patch_id: (!patch_id.is_empty()).then_some(patch_id),
+                        changed_paths,
+                        passed_stages,
+                        scope_json,
+                        run_id: entry.run_id.clone(),
+                        pr_number: Some(entry.pr_number),
+                    })
+                    .await
+                {
+                    tracing::warn!(
+                        entry_id = entry.id,
+                        pr = entry.pr_number,
+                        error = %err,
+                        "order-up land queue: failed to persist verification receipt after pass"
+                    );
+                }
+            }
+            let still_active = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Verifying,
+                    rebased_head: Some(active_head.clone()),
+                    patch_id: None,
+                    reason: Some("Verification passed; posting commit status.".to_owned()),
+                    failing_checks: Some(Vec::new()),
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await?;
+            if !still_active {
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            if let Some(status_context) = profile.effective_status_context() {
+                deps.github
+                    .set_commit_status(
+                        &profile.repository,
+                        &active_head,
+                        "success",
+                        status_context,
+                        "Configured builder checks passed (land queue)",
+                    )
+                    .await?;
+            }
+            let entered_waiting = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::WaitingChecks,
+                    rebased_head: Some(active_head.clone()),
+                    patch_id: None,
+                    reason: Some(
+                        "Verification passed; waiting for required GitHub checks.".to_owned(),
+                    ),
+                    failing_checks: Some(Vec::new()),
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await?;
+            if !entered_waiting {
+                clear_exec_error_count(deps, entry.id).await;
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            // Verification succeeded; reset any prior verification error count before
+            // starting bounded `waiting_checks` polling.
+            clear_exec_error_count(deps, entry.id).await;
+
+            // Immediately check if GitHub checks are already green so merge completes promptly.
+            let mut updated = entry.clone();
+            updated.rebased_head = Some(active_head);
+            updated.state = LandQueueState::WaitingChecks;
+            updated.batch_id = None;
+            initial_waiting_checks_poll(deps, profile, &updated, &cancel, "post-verification").await
+        }
+        LandVerifyResult::Cancelled => {
+            tracing::info!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                repo = %entry.repository,
+                "order-up land queue: verification cancelled because entry is no longer active"
+            );
+            Ok(AdvanceOutcome::Cancelled)
+        }
+        LandVerifyResult::Failed {
+            stage,
+            tail,
+            log_path,
+            retry_command,
+            flaky_retries,
+            ..
+        } => {
+            let failed_tests = extract_failing_tests_from_log(&tail);
+            if !failed_tests.is_empty() {
+                let observed_at = format_utc_seconds(deps.db.now());
+                let records: Vec<RecordTestOutcomeRequest> = failed_tests
+                    .iter()
+                    .map(|t| RecordTestOutcomeRequest {
+                        repository: profile.repository.clone(),
+                        test_name: t.clone(),
+                        source: "land_queue_verifier_fail".to_owned(),
+                        outcome: "fail".to_owned(),
+                        head: Some(active_head.clone()),
+                        branch: Some(entry.branch.clone()),
+                        run_id: entry.run_id.clone(),
+                        detail_url: Some(entry.pr_url.clone()),
+                        observed_at: observed_at.clone(),
+                    })
+                    .collect();
+                let _ = deps.db.record_test_outcomes(records).await;
+            }
+            let mut failing_checks = vec![format!("stage:{stage}")];
+            let failed_tests_for_card = failed_tests.clone();
+            failing_checks.extend(failed_tests);
+            let mut summary =
+                format!("VERIFICATION_FAILED: stage `{stage}` failed on rebased commit.");
+            summary.push_str(&flaky_retry_note(flaky_retries));
+            let mut card = verification_failure_card(
+                entry,
+                summary.clone(),
+                VerifyFailureDetail {
+                    stage: &stage,
+                    tail: &tail,
+                    failed_tests: failed_tests_for_card,
+                    base: Some(latest_base.clone()),
+                    head: Some(active_head.clone()),
+                    log_path,
+                    retry_command,
+                },
+            );
+            card.retries = flaky_retries;
+            dequeue_entry_with_card(deps, entry, summary, failing_checks, true, card).await;
+            Ok(AdvanceOutcome::Dequeued)
+        }
+    }
+}
+
+struct StackedBatchMember {
+    entry: LandQueueEntry,
+    orig_head: String,
+    old_base: String,
+    stack_parent: String,
+    rebased_head: String,
+    expected_tree: String,
+}
+
+async fn return_batch_remainder_to_queued(
+    deps: &LandQueueDeps,
+    remainder: &[StackedBatchMember],
+    batch_id: &str,
+    reason: String,
+) -> Result<()> {
+    // Trailing PRs keep the batch id: a queued entry with a batch id already
+    // passed a coalesced batch and must not wait a second coalescing window.
+    for member in remainder {
+        let _ = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: member.entry.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some(reason.clone()),
+                failing_checks: None,
+                batch_id: Some(Some(batch_id.to_owned())),
+                failure_card: None,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Optional small-batch landing (`land_batch_size` 2..=4): stacks multiple queued PRs
+/// onto latest base, verifies the combined tip ONCE, lands all verified PRs in order
+/// (re-checking base tree, candidate tree, policy hash, and PR head before each merge,
+/// including across GitHub squash-merges), and bisects via `bisect_batch` if the
+/// combined batch fails so innocent PRs still land cleanly.
+async fn process_batch(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    initial_batch: &[LandQueueEntry],
+    cancel: CancellationToken,
+) -> Result<LandQueueTickReport> {
+    let mut report = LandQueueTickReport::default();
+    let mut current_batch: Vec<LandQueueEntry> = initial_batch.to_vec();
+
+    while current_batch.len() >= 2 {
+        let batch_id = Uuid::new_v4().hyphenated().to_string();
+        let remote_url = deps
+            .config
+            .repositories
+            .get(&current_batch[0].target_id)
+            .cloned()
+            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+
+        let work_dir = deps
+            .config
+            .state
+            .join("land")
+            .join(&current_batch[0].target_id)
+            .join(format!("batch-{}", &batch_id[..8]));
+        if work_dir.exists() {
+            let _ = std::fs::remove_dir_all(&work_dir);
+        }
+        let _work_dir_guard = WorkDirGuard(work_dir.clone());
+        deps.git
+            .prepare_checkout(
+                &deps.config.state,
+                &current_batch[0].target_id,
+                &profile.repository,
+                &profile.branch,
+                &remote_url,
+                &work_dir,
+            )
+            .await?;
+        let latest_base = deps.git.rev_parse(&work_dir, "HEAD").await?;
+        let base_tree = deps
+            .git
+            .rev_parse(&work_dir, &format!("{latest_base}^{{tree}}"))
+            .await?;
+
+        // Stack each valid PR locally onto the current batch tip without modifying
+        // `rebased_head` in the DB until a commit is actually pushed to GitHub.
+        let mut stacked: Vec<StackedBatchMember> = Vec::new();
+        let mut stack_tip = latest_base.clone();
+
+        for entry in &current_batch {
+            let info = deps
+                .github
+                .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+                .await?;
+            if info.state == PullRequestState::Merged {
+                deps.db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::Merged,
+                        rebased_head: Some(info.head_ref_oid),
+                        patch_id: None,
+                        reason: Some("Already merged on GitHub.".to_owned()),
+                        failing_checks: None,
+                        batch_id: Some(None),
+                        failure_card: None,
+                    })
+                    .await?;
+                report.merged += 1;
+                continue;
+            }
+            let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+            if info.state != PullRequestState::Open
+                || info.is_draft
+                || info.base_ref_name != entry.base_branch
+                || info.base_ref_name != profile.branch
+                || info.head_ref_oid != expected_head
+            {
+                let reason = if info.base_ref_name != entry.base_branch
+                    || info.base_ref_name != profile.branch
+                {
+                    format!(
+                        "PR base branch changed to `{}` (expected `{}`); retarget to `{}` and re-queue.",
+                        info.base_ref_name, profile.branch, profile.branch
+                    )
+                } else {
+                    "PR state or head changed after queueing; removed from batch.".to_owned()
+                };
+                dequeue_entry(
+                    deps,
+                    entry,
+                    if info.head_ref_oid != expected_head {
+                        FailureKind::PushedAfterQueue
+                    } else {
+                        FailureKind::Other
+                    },
+                    reason,
+                    Vec::new(),
+                    info.state == PullRequestState::Open,
+                )
+                .await;
+                report.dequeued += 1;
+                continue;
+            }
+
+            let pr_head = deps
+                .git
+                .fetch_branch(&work_dir, &remote_url, &entry.branch)
+                .await?;
+            if pr_head != expected_head {
+                dequeue_entry(
+                    deps,
+                    entry,
+                    FailureKind::PushedAfterQueue,
+                    "Remote PR branch moved while starting batch; re-queue when ready.".to_owned(),
+                    Vec::new(),
+                    true,
+                )
+                .await;
+                report.dequeued += 1;
+                continue;
+            }
+            let old_base =
+                stack_aware_old_base(deps, &work_dir, &latest_base, &pr_head, entry).await?;
+            let patch_id = deps.git.patch_id(&work_dir, &old_base, &pr_head).await?;
+
+            match deps
+                .git
+                .rebase_onto(
+                    &work_dir,
+                    RebaseRequest {
+                        onto: &stack_tip,
+                        upstream_base: &old_base,
+                        head: &pr_head,
+                        sign: deps.enforce_signing,
+                        signing_key: deps.config.signing_key.as_deref(),
+                        signoff: profile.signoff,
+                    },
+                )
+                .await?
+            {
+                RebaseOutcome::Clean { new_head } => {
+                    let expected_tree = deps
+                        .git
+                        .rev_parse(&work_dir, &format!("{new_head}^{{tree}}"))
+                        .await?;
+                    let entered = deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::Verifying,
+                            rebased_head: None,
+                            patch_id: (!patch_id.is_empty()).then_some(patch_id),
+                            reason: Some(format!("Verifying inside batch `{}`.", &batch_id[..8])),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: Some(Some(batch_id.clone())),
+                            failure_card: None,
+                        })
+                        .await?;
+                    if !entered {
+                        continue;
+                    }
+                    let stack_parent = stack_tip.clone();
+                    stack_tip = new_head.clone();
+                    stacked.push(StackedBatchMember {
+                        entry: entry.clone(),
+                        orig_head: pr_head,
+                        old_base,
+                        stack_parent,
+                        rebased_head: new_head,
+                        expected_tree,
+                    });
+                }
+                RebaseOutcome::Conflict { detail } => {
+                    dequeue_entry(
+                        deps,
+                        entry,
+                        FailureKind::Conflict,
+                        format!("REBASE_CONFLICT in batch: {detail}"),
+                        Vec::new(),
+                        true,
+                    )
+                    .await;
+                    report.dequeued += 1;
+                }
+            }
+        }
+
+        if stacked.is_empty() {
+            return Ok(report);
+        }
+        if stacked.len() == 1 {
+            let only = stacked.remove(0).entry;
+            deps.db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: only.id,
+                    state: LandQueueState::Queued,
+                    rebased_head: None,
+                    patch_id: None,
+                    reason: Some("Batch reduced to 1 PR; verifying individually.".to_owned()),
+                    failing_checks: None,
+                    batch_id: Some(None),
+                    failure_card: None,
+                })
+                .await?;
+            let _ = run_single_entry_with_retry(
+                deps,
+                profile,
+                &only,
+                cancel,
+                &mut report,
+                "single-PR fallback from reduced batch",
+            )
+            .await;
+            return Ok(report);
+        }
+
+        // Ensure `HEAD` points at `stack_tip` before resolving Cargo workspace scope
+        // and bundling/verifying even if a trailing candidate was skipped/cancelled
+        // after rebasing in `work_dir`.
+        deps.git.checkout_detach(&work_dir, &stack_tip).await?;
+
+        // Ensure the combined net diff `latest_base..stack_tip` covers every scoped
+        // quick/verification stage, phase, affected Cargo package, and full-crate
+        // (un-narrowed) requirement of each individual member diff.
+        // Computing required scopes per member before unioning preserves empty-diff
+        // "match all stages" semantics for any empty-diff member, and catches cancelling
+        // diffs where a later member reverts a file touched by an earlier member.
+        let fallback_pre = deps.config.resolve_target_manifest(profile);
+        let fallback_pre_ref = fallback_pre
+            .as_ref()
+            .map(|(l, p)| (l.as_str(), p.as_path()));
+        let base_policy = plan_from_repo_with_fallback(
+            deps.runner.as_ref(),
+            &work_dir,
+            &latest_base,
+            deps.config.types_dir.as_deref(),
+            fallback_pre_ref,
+        )
+        .await?;
+        let all_quick = base_policy.runnable("quick");
+        let all_verif = base_policy.verification_stages()?;
+        let mut union_quick_set: BTreeSet<String> = BTreeSet::new();
+        let mut union_verif_set: BTreeSet<String> = BTreeSet::new();
+        let mut member_quick_scopes = Vec::with_capacity(stacked.len());
+        let mut member_verif_scopes = Vec::with_capacity(stacked.len());
+        let mut prev_diff_tip = latest_base.clone();
+        for member in &stacked {
+            let member_paths = deps
+                .git
+                .diff_name_only(&work_dir, &prev_diff_tip, &member.rebased_head)
+                .await?;
+            let mq_scope = crate::scope::resolve_scope_for_stages(
+                &base_policy,
+                &all_quick,
+                Some(&work_dir),
+                Some(&member_paths),
+                "quick",
+            );
+            let mv_scope = crate::scope::resolve_scope_for_stages(
+                &base_policy,
+                &all_verif,
+                Some(&work_dir),
+                Some(&member_paths),
+                "verification",
+            );
+            union_quick_set.extend(mq_scope.selected_stages.iter().cloned());
+            union_verif_set.extend(mv_scope.selected_stages.iter().cloned());
+            member_quick_scopes.push(mq_scope);
+            member_verif_scopes.push(mv_scope);
+            prev_diff_tip = member.rebased_head.clone();
+        }
+        let net_paths = deps
+            .git
+            .diff_name_only(&work_dir, &latest_base, &stack_tip)
+            .await?;
+        let net_quick_scope = crate::scope::resolve_scope_for_stages(
+            &base_policy,
+            &all_quick,
+            Some(&work_dir),
+            Some(&net_paths),
+            "quick",
+        );
+        let net_verif_scope = crate::scope::resolve_scope_for_stages(
+            &base_policy,
+            &all_verif,
+            Some(&work_dir),
+            Some(&net_paths),
+            "verification",
+        );
+        let union_quick_keys: Vec<String> = union_quick_set.into_iter().collect();
+        let union_verif_keys: Vec<String> = union_verif_set.into_iter().collect();
+        let mut uncovered_stages =
+            uncovered_batch_stages(&net_quick_scope.selected_stages, &union_quick_keys);
+        uncovered_stages.extend(uncovered_batch_stages(
+            &net_verif_scope.selected_stages,
+            &union_verif_keys,
+        ));
+        uncovered_stages.extend(crate::scope::uncovered_batch_scope(
+            &base_policy,
+            &net_quick_scope,
+            &member_quick_scopes,
+        ));
+        uncovered_stages.extend(crate::scope::uncovered_batch_scope(
+            &base_policy,
+            &net_verif_scope,
+            &member_verif_scopes,
+        ));
+        uncovered_stages.sort();
+        uncovered_stages.dedup();
+        if !uncovered_stages.is_empty() {
+            let reason = format!(
+                "Batch `{}` has cancelling diffs that would skip scoped stages ({}); verifying individually.",
+                &batch_id[..8],
+                uncovered_stages.join(", ")
+            );
+            for member in &stacked {
+                let _ = deps
+                    .db
+                    .update_land_queue_state(UpdateLandQueueStateRequest {
+                        id: member.entry.id,
+                        state: LandQueueState::Queued,
+                        rebased_head: None,
+                        patch_id: None,
+                        reason: Some(reason.clone()),
+                        failing_checks: None,
+                        batch_id: Some(None),
+                        failure_card: None,
+                    })
+                    .await?;
+            }
+            let head_entry = stacked.remove(0).entry;
+            let _ = run_single_entry_with_retry(
+                deps,
+                profile,
+                &head_entry,
+                cancel,
+                &mut report,
+                "single-PR fallback from cancelling batch diffs",
+            )
+            .await;
+            return Ok(report);
+        }
+
+        // Verify the combined batch tip ONCE.
+        let tip_entry = &stacked.last().expect("non-empty stacked batch").entry;
+        let batch_entry_ids: Vec<i64> = stacked.iter().map(|m| m.entry.id).collect();
+        match verify_land_commit(
+            deps,
+            profile,
+            tip_entry,
+            &batch_entry_ids,
+            CancelWatchMode::AllTerminal,
+            &work_dir,
+            &latest_base,
+            &stack_tip,
+            cancel.clone(),
+        )
+        .await?
+        {
+            LandVerifyResult::Passed {
+                policy_hash: verified_policy_hash,
+                quick_stages: executed_quick_stages,
+                verif_stages: executed_verif_stages,
+                tree_sha: verified_tree_sha,
+                changed_paths: verified_changed_paths,
+                scope_json: verified_scope_json,
+            } => {
+                // Bind batch stage coverage to the exact verified policy hash: if an out-of-tree
+                // manifest changed between `base_policy` planning and `verify_land_commit`,
+                // reject full-batch promotion and fall back to fresh verification.
+                if base_policy.hash != verified_policy_hash {
+                    return_batch_remainder_to_queued(
+                        deps,
+                        &stacked,
+                        &batch_id,
+                        format!(
+                            "Batch `{}` verification policy changed between planning and verification; returning to queue for fresh verification.",
+                            &batch_id[..8]
+                        ),
+                    )
+                    .await?;
+                    report.advanced += 1;
+                    return Ok(report);
+                }
+                // Belt-and-suspenders: confirm the stages actually executed on `stack_tip`
+                // still cover every member's changed paths under the verified policy.
+                let mut post_uncovered =
+                    uncovered_batch_stages(&executed_quick_stages, &union_quick_keys);
+                post_uncovered.extend(uncovered_batch_stages(
+                    &executed_verif_stages,
+                    &union_verif_keys,
+                ));
+                if !post_uncovered.is_empty() {
+                    return_batch_remainder_to_queued(
+                        deps,
+                        &stacked,
+                        &batch_id,
+                        format!(
+                            "Batch `{}` did not execute required scoped stages ({}); returning to queue for individual verification.",
+                            &batch_id[..8],
+                            post_uncovered.join(", ")
+                        ),
+                    )
+                    .await?;
+                    report.advanced += 1;
+                    return Ok(report);
+                }
+                // Combined batch passed: record tip receipt, then land all verified PRs in order
+                // without re-verifying, enforcing exact base-tree, candidate-tree, policy-hash,
+                // and PR-head checks before each merge (fail closed on any external drift or mid-batch change).
+                let mut batch_passed_stages = executed_quick_stages;
+                batch_passed_stages.extend(executed_verif_stages);
+                if crate::integrity::protected_paths(&verified_changed_paths).is_empty() {
+                    let _ = deps
+                        .db
+                        .record_verification_receipt(RecordVerificationReceiptRequest {
+                            target_id: tip_entry.target_id.clone(),
+                            repository: profile.repository.clone(),
+                            base_sha: latest_base.clone(),
+                            commit_sha: stack_tip.clone(),
+                            tree_sha: verified_tree_sha,
+                            policy_hash: verified_policy_hash.clone(),
+                            profile_hash: profile.digest(),
+                            tier: VerificationTier::Pr,
+                            source: VerificationReceiptSource::Batch,
+                            patch_id: None,
+                            changed_paths: verified_changed_paths,
+                            passed_stages: batch_passed_stages,
+                            scope_json: verified_scope_json,
+                            run_id: tip_entry.run_id.clone(),
+                            pr_number: Some(tip_entry.pr_number),
+                        })
+                        .await;
+                }
+                let mut prev_expected_tree = base_tree.clone();
+                let batch_len = stacked.len();
+                for idx in 0..batch_len {
+                    if cancel.is_cancelled() {
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[idx..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` landing interrupted; returned to queue for fresh verification.",
+                                &batch_id[..8]
+                            ),
+                        )
+                        .await?;
+                        report.advanced += 1;
+                        return Ok(report);
+                    }
+
+                    let member = &stacked[idx];
+                    let info = deps
+                        .github
+                        .inspect_pr_for_landing(&member.entry.repository, member.entry.pr_number)
+                        .await?;
+                    if info.state == PullRequestState::Merged {
+                        deps.db
+                            .update_land_queue_state(UpdateLandQueueStateRequest {
+                                id: member.entry.id,
+                                state: LandQueueState::Merged,
+                                rebased_head: Some(info.head_ref_oid),
+                                patch_id: None,
+                                reason: Some("Already merged on GitHub.".to_owned()),
+                                failing_checks: None,
+                                batch_id: Some(Some(batch_id.clone())),
+                                failure_card: None,
+                            })
+                            .await?;
+                        report.merged += 1;
+                        prev_expected_tree = member.expected_tree.clone();
+                        continue;
+                    }
+                    if info.state == PullRequestState::Closed {
+                        dequeue_entry(
+                            deps,
+                            &member.entry,
+                            FailureKind::Other,
+                            "PR was closed.".to_owned(),
+                            Vec::new(),
+                            false,
+                        )
+                        .await;
+                        report.dequeued += 1;
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} was closed; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+                    if info.is_draft {
+                        dequeue_entry(
+                            deps,
+                            &member.entry,
+                            FailureKind::Other,
+                            "PR was converted back to draft.".to_owned(),
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                        report.dequeued += 1;
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} became draft; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+                    if info.base_ref_name != member.entry.base_branch
+                        || info.base_ref_name != profile.branch
+                    {
+                        dequeue_entry(
+                            deps,
+                            &member.entry,
+                            FailureKind::Other,
+                            format!(
+                                "PR base branch changed to `{}` (expected `{}`); retarget to `{}` and re-queue.",
+                                info.base_ref_name, profile.branch, profile.branch
+                            ),
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                        report.dequeued += 1;
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} was retargeted to `{}`; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number,
+                                info.base_ref_name
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+                    if info.head_ref_oid != member.orig_head {
+                        dequeue_entry(
+                            deps,
+                            &member.entry,
+                            FailureKind::PushedAfterQueue,
+                            format!(
+                                "Branch received new commits while landing batch (expected {}, found {}); re-queue when ready.",
+                                &member.orig_head[..member.orig_head.len().min(8)],
+                                &info.head_ref_oid[..info.head_ref_oid.len().min(8)]
+                            ),
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                        report.dequeued += 1;
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} received new commits; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+
+                    let live_pr_head = deps
+                        .git
+                        .fetch_branch(&work_dir, &remote_url, &member.entry.branch)
+                        .await?;
+                    if live_pr_head != member.orig_head {
+                        dequeue_entry(
+                            deps,
+                            &member.entry,
+                            FailureKind::PushedAfterQueue,
+                            "Remote PR branch moved while landing batch; re-queue when ready."
+                                .to_owned(),
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                        report.dequeued += 1;
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} branch moved; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+
+                    let live_base = deps
+                        .git
+                        .fetch_branch(&work_dir, &remote_url, &profile.branch)
+                        .await?;
+                    let live_base_tree = deps
+                        .git
+                        .rev_parse(&work_dir, &format!("{live_base}^{{tree}}"))
+                        .await?;
+                    let fallback = deps.config.resolve_target_manifest(profile);
+                    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+                    let live_policy = plan_from_repo_with_fallback(
+                        deps.runner.as_ref(),
+                        &work_dir,
+                        &live_base,
+                        deps.config.types_dir.as_deref(),
+                        fallback_ref,
+                    )
+                    .await?;
+
+                    if live_base_tree != prev_expected_tree
+                        || live_policy.hash != verified_policy_hash
+                    {
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[idx..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped before PR #{}: base branch or verification policy drifted; returned to queue for fresh verification.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        report.advanced += 1;
+                        return Ok(report);
+                    }
+
+                    // Reuse the already-stacked signed commit on fast-forward/rebase merges;
+                    // rebase onto live_base when a squash-merge or merge-commit minted a new SHA.
+                    let push_head = if live_base == member.stack_parent {
+                        member.rebased_head.clone()
+                    } else {
+                        match deps
+                            .git
+                            .rebase_onto(
+                                &work_dir,
+                                RebaseRequest {
+                                    onto: &live_base,
+                                    upstream_base: &member.old_base,
+                                    head: &live_pr_head,
+                                    sign: deps.enforce_signing,
+                                    signing_key: deps.config.signing_key.as_deref(),
+                                    signoff: profile.signoff,
+                                },
+                            )
+                            .await?
+                        {
+                            RebaseOutcome::Clean { new_head } => new_head,
+                            RebaseOutcome::Conflict { .. } => {
+                                return_batch_remainder_to_queued(
+                                    deps,
+                                    &stacked[idx..],
+                                    &batch_id,
+                                    format!(
+                                        "Batch `{}` stopped before PR #{}: rebase onto updated base conflicted; returned to queue for fresh verification.",
+                                        &batch_id[..8],
+                                        member.entry.pr_number
+                                    ),
+                                )
+                                .await?;
+                                report.advanced += 1;
+                                return Ok(report);
+                            }
+                        }
+                    };
+
+                    let actual_member_tree = deps
+                        .git
+                        .rev_parse(&work_dir, &format!("{push_head}^{{tree}}"))
+                        .await?;
+                    if !can_land_verified_batch_member(
+                        &prev_expected_tree,
+                        &live_base_tree,
+                        &member.expected_tree,
+                        &actual_member_tree,
+                        &verified_policy_hash,
+                        &live_policy.hash,
+                        &member.orig_head,
+                        &live_pr_head,
+                    ) {
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[idx..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped before PR #{}: rebased tree did not match verified batch tree; returned to queue for fresh verification.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        report.advanced += 1;
+                        return Ok(report);
+                    }
+
+                    let still_active = deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: member.entry.id,
+                            state: LandQueueState::Rebasing,
+                            rebased_head: None,
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Batch `{}` passed; pushing verified PR #{} ({}/{}).",
+                                &batch_id[..8],
+                                member.entry.pr_number,
+                                idx + 1,
+                                batch_len
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: Some(Some(batch_id.clone())),
+                            failure_card: None,
+                        })
+                        .await?;
+                    if !still_active {
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} is no longer active; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+
+                    // Persist verified base tree + policy hash BEFORE force-pushing so a failed
+                    // receipt write aborts without mutating the remote branch, and any subsequent
+                    // tick resuming `advance_waiting_checks` always revalidates live `origin/<base>`
+                    // and policy before merging.
+                    save_batch_waiting_receipt(
+                        deps,
+                        member.entry.id,
+                        &BatchWaitingReceipt {
+                            expected_base_tree: prev_expected_tree.clone(),
+                            policy_hash: verified_policy_hash.clone(),
+                            batch_id: batch_id.clone(),
+                        },
+                    )
+                    .await?;
+
+                    if push_head != member.orig_head {
+                        store_pending_push_head(deps, member.entry.id, &push_head).await?;
+                        deps.git
+                            .force_push_lease(
+                                &work_dir,
+                                &push_head,
+                                &member.entry.branch,
+                                &member.orig_head,
+                            )
+                            .await?;
+                    }
+
+                    let entered_waiting = deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: member.entry.id,
+                            state: LandQueueState::WaitingChecks,
+                            rebased_head: Some(push_head.clone()),
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Batch `{}` passed; landing PR #{} ({}/{}).",
+                                &batch_id[..8],
+                                member.entry.pr_number,
+                                idx + 1,
+                                batch_len
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: Some(Some(batch_id.clone())),
+                            failure_card: None,
+                        })
+                        .await?;
+                    clear_pending_push_head(deps, member.entry.id).await;
+                    if !entered_waiting {
+                        clear_batch_waiting_receipt(deps, member.entry.id).await;
+                        return_batch_remainder_to_queued(
+                            deps,
+                            &stacked[(idx + 1)..],
+                            &batch_id,
+                            format!(
+                                "Batch `{}` stopped because PR #{} is no longer active; re-verifying remaining PRs.",
+                                &batch_id[..8],
+                                member.entry.pr_number
+                            ),
+                        )
+                        .await?;
+                        return Ok(report);
+                    }
+
+                    if let Some(status_context) = profile.effective_status_context() {
+                        deps.github
+                            .set_commit_status(
+                                &profile.repository,
+                                &push_head,
+                                "success",
+                                status_context,
+                                "Configured builder checks passed (land batch)",
+                            )
+                            .await?;
+                    }
+
+                    let mut updated = member.entry.clone();
+                    updated.rebased_head = Some(push_head);
+                    updated.state = LandQueueState::WaitingChecks;
+                    updated.batch_id = Some(batch_id.clone());
+                    match initial_waiting_checks_poll(
+                        deps,
+                        profile,
+                        &updated,
+                        &cancel,
+                        "batch landing",
+                    )
+                    .await?
+                    {
+                        AdvanceOutcome::Merged => {
+                            report.merged += 1;
+                            prev_expected_tree = member.expected_tree.clone();
+                        }
+                        AdvanceOutcome::Dequeued => {
+                            report.dequeued += 1;
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` stopped after PR #{} was dequeued; re-verifying remaining PRs.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
+                        AdvanceOutcome::Requeued => {
+                            report.advanced += 1;
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` stopped before PR #{}: base branch or verification policy drifted; re-verifying remaining PRs.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
+                        AdvanceOutcome::Waiting | AdvanceOutcome::Cancelled => {
+                            report.advanced += 1;
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` passed; waiting behind PR #{}.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
+                    }
+                }
+                return Ok(report);
+            }
+            LandVerifyResult::Cancelled => {
+                tracing::info!(
+                    batch_id = %&batch_id[..8],
+                    repo = %profile.repository,
+                    "order-up land queue: batch verification cancelled because all batch entries are no longer active"
+                );
+                return Ok(report);
+            }
+            LandVerifyResult::Failed {
+                stage,
+                tail,
+                log_path,
+                retry_command,
+                stage_scope,
+                flaky_retries,
+            } => {
+                // Path-scoped culprit selection: when exactly one member could have
+                // triggered the failed stage, dequeue it and re-verify the rest on the
+                // new tip; otherwise bisect the failing batch: return all members to `queued` and isolate the
+                // left half immediately so batches of size 2..=4 converge without looping.
+                // A member whose diff cannot be read is unknown evidence: bisect instead.
+                let mut member_paths: Option<Vec<Vec<String>>> =
+                    Some(Vec::with_capacity(stacked.len()));
+                let mut prev_tip = latest_base.clone();
+                for member in &stacked {
+                    match deps
+                        .git
+                        .diff_name_only(&work_dir, &prev_tip, &member.rebased_head)
+                        .await
+                    {
+                        Ok(paths) => {
+                            if let Some(m) = member_paths.as_mut() {
+                                m.push(paths);
+                            }
+                        }
+                        Err(_) => member_paths = None,
+                    }
+                    prev_tip = member.rebased_head.clone();
+                }
+                let failed_tests = extract_failing_tests_from_log(&tail);
+                let plan = match &member_paths {
+                    Some(m) => plan_culprit(stage_scope.as_deref(), &failed_tests, m, glob_match),
+                    None => CulpritPlan::Bisect,
+                };
+                if let CulpritPlan::Suspect(idx) = plan {
+                    let mut remainder: Vec<LandQueueEntry> = Vec::new();
+                    let mut suspect: Option<LandQueueEntry> = None;
+                    for (i, member) in stacked.into_iter().enumerate() {
+                        if i == idx {
+                            suspect = Some(member.entry);
+                            continue;
+                        }
+                        deps.db
+                            .update_land_queue_state(UpdateLandQueueStateRequest {
+                                id: member.entry.id,
+                                state: LandQueueState::Queued,
+                                rebased_head: None,
+                                patch_id: None,
+                                reason: Some(format!(
+                                    "Batch `{}` failed at `{stage}`; suspect PR isolated, re-verifying remainder.",
+                                    &batch_id[..8]
+                                )),
+                                failing_checks: None,
+                                batch_id: Some(None),
+                                failure_card: None,
+                            })
+                            .await?;
+                        remainder.push(member.entry);
+                    }
+                    let suspect = suspect.expect("suspect index within stacked batch");
+                    let mut summary = format!(
+                        "VERIFICATION_FAILED: batch stage `{stage}` failed; PR #{} is the suspected culprit by path-scoped selection.",
+                        suspect.pr_number
+                    );
+                    summary.push_str(&flaky_retry_note(flaky_retries));
+                    let mut failing_checks = vec![format!("stage:{stage}")];
+                    failing_checks.extend(failed_tests.clone());
+                    let mut card = verification_failure_card(
+                        &suspect,
+                        summary.clone(),
+                        VerifyFailureDetail {
+                            stage: &stage,
+                            tail: &tail,
+                            failed_tests,
+                            base: Some(latest_base.clone()),
+                            head: Some(stack_tip.clone()),
+                            log_path,
+                            retry_command,
+                        },
+                    );
+                    card.retries = flaky_retries;
+                    card.notes = Some(
+                        "Suspect chosen by path-scoped culprit selection (not individually verified); re-queue if you believe it is innocent."
+                            .to_owned(),
+                    );
+                    dequeue_entry_with_card(deps, &suspect, summary, failing_checks, true, card)
+                        .await;
+                    report.dequeued += 1;
+                    if remainder.len() == 1 {
+                        let _ = run_single_entry_with_retry(
+                            deps,
+                            profile,
+                            &remainder[0],
+                            cancel,
+                            &mut report,
+                            "single-PR remainder after culprit isolation",
+                        )
+                        .await;
+                        return Ok(report);
+                    }
+                    current_batch = remainder;
+                    continue;
+                }
+                let entries_only: Vec<LandQueueEntry> =
+                    stacked.into_iter().map(|m| m.entry).collect();
+                for entry in &entries_only {
+                    deps.db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::Queued,
+                            rebased_head: None,
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Batch `{}` failed at `{stage}`; bisecting to isolate culprit.",
+                                &batch_id[..8]
+                            )),
+                            failing_checks: None,
+                            batch_id: Some(None),
+                            failure_card: None,
+                        })
+                        .await?;
+                }
+                let Some((left, _right)) = bisect_batch(&entries_only) else {
+                    return Ok(report);
+                };
+                if left.len() == 1 {
+                    let _ = run_single_entry_with_retry(
+                        deps,
+                        profile,
+                        &left[0],
+                        cancel,
+                        &mut report,
+                        "single-PR bisect left half",
+                    )
+                    .await;
+                    return Ok(report);
+                }
+                // Strictly smaller left half (len >= 2): continue bisecting iteratively.
+                current_batch = left;
+                report.advanced += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+struct WorkDirGuard(PathBuf);
+
+/// Fail-closed evaluator deciding whether a passing verification receipt from
+/// `(old_base, pre_rebase_tree)` can be delta-carried onto `(latest_base, actual_tree)`.
+///
+/// Never propagates git/DB probe errors (logs a warning and returns `Ok(None)`) so
+/// normal verification runs fail-closed without triggering a `POLICY_REFUSAL` dequeue.
+#[allow(clippy::too_many_arguments)]
+async fn try_carry_verification_receipt(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    work_dir: &Path,
+    old_base: &str,
+    latest_base: &str,
+    pr_head: &str,
+    pre_rebase_tree: &str,
+    actual_tree: &str,
+    rebased_changed_paths: &[String],
+    current_policy: &crate::stages::StagePlan,
+    profile_hash: &str,
+) -> Result<Option<(order_up_core::land_queue::VerificationReceipt, String)>> {
+    try_carry_verification_receipt_with(
+        &deps.git,
+        deps.db.as_ref(),
+        entry,
+        work_dir,
+        old_base,
+        latest_base,
+        pr_head,
+        pre_rebase_tree,
+        actual_tree,
+        rebased_changed_paths,
+        current_policy,
+        profile_hash,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_carry_verification_receipt_with(
+    git: &GitOps,
+    db: &OrderUpWriteDb,
+    entry: &LandQueueEntry,
+    work_dir: &Path,
+    old_base: &str,
+    latest_base: &str,
+    pr_head: &str,
+    pre_rebase_tree: &str,
+    actual_tree: &str,
+    rebased_changed_paths: &[String],
+    current_policy: &crate::stages::StagePlan,
+    profile_hash: &str,
+) -> Result<Option<(order_up_core::land_queue::VerificationReceipt, String)>> {
+    match git.is_ancestor(work_dir, old_base, latest_base).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(err) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: delta --carry denied (is_ancestor probe errored; falling back to verification)"
+            );
+            return Ok(None);
+        }
+    }
+    let prior = match db
+        .latest_verification_receipt(
+            &entry.target_id,
+            old_base,
+            pre_rebase_tree,
+            &current_policy.hash,
+            profile_hash,
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: delta --carry denied (receipt lookup errored; falling back to verification)"
+            );
+            return Ok(None);
+        }
+    };
+    if !crate::integrity::protected_paths(&prior.changed_paths).is_empty()
+        || !can_promote_verification_receipt(
+            &prior,
+            &entry.target_id,
+            old_base,
+            pre_rebase_tree,
+            &current_policy.hash,
+            profile_hash,
+            VerificationTier::Pr,
+        )
+    {
+        return Ok(None);
+    }
+
+    // Cryptographically verify a conflict-free 3-way merge of `old_base -> (latest_base, pr_head)`
+    // reproduces the exact rebased candidate tree SHA (`actual_tree`).
+    let merged_tree = match git
+        .merge_tree_clean(work_dir, old_base, latest_base, pr_head)
+        .await
+    {
+        Ok(Some(tree)) => tree,
+        Ok(None) => {
+            tracing::info!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                "order-up land queue: delta --carry denied (git merge-tree reported conflicts)"
+            );
+            return Ok(None);
+        }
+        Err(err) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: delta --carry denied (git merge-tree failed)"
+            );
+            return Ok(None);
+        }
+    };
+    if merged_tree != actual_tree {
+        tracing::info!(
+            entry_id = entry.id,
+            pr = entry.pr_number,
+            merged_tree = %merged_tree,
+            actual_tree = %actual_tree,
+            "order-up land queue: delta --carry denied (merge-tree SHA differs from rebased tree)"
+        );
+        return Ok(None);
+    }
+
+    let moved_paths = match git.diff_name_only(work_dir, old_base, latest_base).await {
+        Ok(paths) => paths,
+        Err(err) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: delta --carry denied (diff_name_only errored; falling back to verification)"
+            );
+            return Ok(None);
+        }
+    };
+    let moved_scope = crate::scope::resolve_scope(
+        current_policy,
+        Some(work_dir),
+        Some(&moved_paths),
+        "verification",
+    );
+    let rebased_pr_scope = crate::scope::resolve_scope(
+        current_policy,
+        Some(work_dir),
+        Some(rebased_changed_paths),
+        "verification",
+    );
+
+    match crate::scope::evaluate_receipt_carry(
+        current_policy,
+        Some(work_dir),
+        &prior.scope_json,
+        &prior.changed_paths,
+        rebased_changed_paths,
+        &rebased_pr_scope,
+        &moved_paths,
+        &moved_scope,
+    ) {
+        crate::scope::CarryEligibility::Eligible => {
+            let Some(carried_scope_json) = crate::scope::attach_carry_metadata_to_scope_json(
+                &rebased_pr_scope,
+                prior.id,
+                old_base,
+                pre_rebase_tree,
+            ) else {
+                tracing::info!(
+                    entry_id = entry.id,
+                    pr = entry.pr_number,
+                    "order-up land queue: delta --carry denied (carried scope_json would truncate)"
+                );
+                return Ok(None);
+            };
+            Ok(Some((prior, carried_scope_json)))
+        }
+        crate::scope::CarryEligibility::Denied { reason } => {
+            tracing::info!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                reason = %reason,
+                "order-up land queue: delta --carry denied; running full verification"
+            );
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+enum LandVerifyResult {
+    Passed {
+        policy_hash: String,
+        quick_stages: Vec<String>,
+        verif_stages: Vec<String>,
+        tree_sha: String,
+        changed_paths: Vec<String>,
+        scope_json: String,
+    },
+    /// Verification was cancelled because all watched land-queue entries became terminal
+    /// (e.g. `cancelled`, `merged`, or `dequeued`) while verification was in flight.
+    Cancelled,
+    Failed {
+        stage: String,
+        tail: String,
+        log_path: Option<String>,
+        retry_command: Option<String>,
+        /// Failed stage's `paths` + `always_on` globs; `None` when unscoped.
+        stage_scope: Option<Vec<String>>,
+        /// Known-flaky re-runs already spent on this verification.
+        flaky_retries: u32,
+    },
+}
+
+const ENTRY_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelWatchMode {
+    /// Cancel once every watched entry is terminal (single entries and batches).
+    AllTerminal,
+    /// Cancel as soon as any watched entry becomes terminal (speculative lanes watching
+    /// themselves and all cumulative upstream predecessors).
+    AnyTerminal,
+}
+
+/// Watches SQLite while a land-queue verification is running and cancels a child
+/// [`CancellationToken`] promptly according to [`CancelWatchMode`]. Aborts its watcher
+/// task on [`Drop`] so no tasks leak.
+struct EntryCancelWatch {
+    child_cancel: CancellationToken,
+    entry_cancelled: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EntryCancelWatch {
+    fn spawn(
+        db: Arc<OrderUpWriteDb>,
+        watched_ids: Vec<i64>,
+        mode: CancelWatchMode,
+        parent_cancel: &CancellationToken,
+    ) -> Self {
+        let child_cancel = parent_cancel.child_token();
+        let entry_cancelled = Arc::new(AtomicBool::new(false));
+        let watch_cancel = child_cancel.clone();
+        let flag = Arc::clone(&entry_cancelled);
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(ENTRY_CANCEL_POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = watch_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        if watched_entries_triggered_cancel(&db, &watched_ids, mode).await {
+                            flag.store(true, Ordering::SeqCst);
+                            watch_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            child_cancel,
+            entry_cancelled,
+            task: Some(task),
+        }
+    }
+
+    fn token(&self) -> CancellationToken {
+        self.child_cancel.clone()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.child_cancel.is_cancelled() || self.entry_cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for EntryCancelWatch {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn watched_entries_triggered_cancel(
+    db: &OrderUpWriteDb,
+    watched_ids: &[i64],
+    mode: CancelWatchMode,
+) -> bool {
+    if watched_ids.is_empty() {
+        return false;
+    }
+    match mode {
+        CancelWatchMode::AllTerminal => {
+            for &id in watched_ids {
+                match db.get_land_queue_entry(id).await {
+                    Ok(Some(entry)) if entry.state.is_active() => return false,
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+        CancelWatchMode::AnyTerminal => {
+            for &id in watched_ids {
+                match db.get_land_queue_entry(id).await {
+                    Ok(Some(entry)) if !entry.state.is_active() => return true,
+                    Ok(None) => return true,
+                    Ok(Some(_)) | Err(_) => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Neutral dequeue-reason suffix describing automatic known-flaky retries spent.
+fn flaky_retry_note(retries: u32) -> String {
+    match retries {
+        0 => String::new(),
+        n => format!(" Automatic known-flaky retries spent: {n}; the final failure persisted."),
+    }
+}
+
+/// Current health verdict per test for `repository` over the 14-day window.
+async fn flaky_health_map(
+    deps: &LandQueueDeps,
+    repository: &str,
+) -> BTreeMap<String, TestHealthStatus> {
+    let since = format_utc_seconds(deps.db.now() - time::Duration::days(14));
+    let Ok((observations, proposals)) = deps
+        .db
+        .read_handle()
+        .test_health_inputs(Some(repository), &since, 2000)
+        .await
+    else {
+        return BTreeMap::new();
+    };
+    summarize_test_health(
+        &observations,
+        &proposals,
+        Some(repository),
+        None,
+        None,
+        14,
+        usize::MAX,
+    )
+    .tests
+    .into_iter()
+    .map(|t| (t.test_name, t.health_status))
+    .collect()
+}
+
+/// Verify, re-running the same head up to `land_flaky_retries` times when every failing
+/// test is known-flaky (see `decide_flaky_retry`). A pass after a retry records the
+/// failed tests as `flaky`; failures are recorded by the caller as before.
+#[allow(clippy::too_many_arguments)]
+async fn verify_land_commit(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    watched_ids: &[i64],
+    watch_mode: CancelWatchMode,
+    work_dir: &Path,
+    base: &str,
+    head: &str,
+    cancel: CancellationToken,
+) -> Result<LandVerifyResult> {
+    let watch = EntryCancelWatch::spawn(
+        Arc::clone(&deps.db),
+        watched_ids.to_vec(),
+        watch_mode,
+        &cancel,
+    );
+    let max_retries = deps.config.land_flaky_retries;
+    let mut retries = 0u32;
+    let mut recovered: BTreeSet<String> = BTreeSet::new();
+    let final_result = loop {
+        if watch.is_cancelled() {
+            break Ok(LandVerifyResult::Cancelled);
+        }
+        let result =
+            match verify_land_commit_once(deps, profile, entry, work_dir, base, head, &watch).await
+            {
+                Ok(res) => res,
+                Err(err) => break Err(err),
+            };
+        let LandVerifyResult::Failed {
+            stage,
+            tail,
+            log_path,
+            retry_command,
+            stage_scope,
+            ..
+        } = result
+        else {
+            if matches!(result, LandVerifyResult::Passed { .. }) && !recovered.is_empty() {
+                let observed_at = format_utc_seconds(deps.db.now());
+                let records = recovered
+                    .iter()
+                    .map(|t| RecordTestOutcomeRequest {
+                        repository: profile.repository.clone(),
+                        test_name: t.clone(),
+                        source: "land_queue_flaky_retry".to_owned(),
+                        outcome: "flaky".to_owned(),
+                        head: Some(head.to_owned()),
+                        branch: Some(entry.branch.clone()),
+                        run_id: entry.run_id.clone(),
+                        detail_url: Some(entry.pr_url.clone()),
+                        observed_at: observed_at.clone(),
+                    })
+                    .collect();
+                let _ = deps.db.record_test_outcomes(records).await;
+            }
+            break Ok(result);
+        };
+        if watch.is_cancelled() {
+            break Ok(LandVerifyResult::Cancelled);
+        }
+        let failed_tests = extract_failing_tests_from_log(&tail);
+        let retry = max_retries > 0
+            && !watch.is_cancelled()
+            && !failed_tests.is_empty()
+            && retries < max_retries
+            && {
+                let health = flaky_health_map(deps, &profile.repository).await;
+                decide_flaky_retry(
+                    &failed_tests,
+                    |t| health.get(t).copied().unwrap_or(TestHealthStatus::Unknown),
+                    retries,
+                    max_retries,
+                ) == FlakyRetryDecision::Retry
+            };
+        if !retry {
+            break Ok(LandVerifyResult::Failed {
+                stage,
+                tail,
+                log_path,
+                retry_command,
+                stage_scope,
+                flaky_retries: retries,
+            });
+        }
+        retries += 1;
+        recovered.extend(failed_tests);
+    };
+    watch.stop().await;
+    final_result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_land_commit_once(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    work_dir: &Path,
+    base: &str,
+    head: &str,
+    watch: &EntryCancelWatch,
+) -> Result<LandVerifyResult> {
+    if watch.is_cancelled() {
+        return Ok(LandVerifyResult::Cancelled);
+    }
+    let fallback = deps.config.resolve_target_manifest(profile);
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let policy = plan_from_repo_with_fallback(
+        deps.runner.as_ref(),
+        work_dir,
+        base,
+        deps.config.types_dir.as_deref(),
+        fallback_ref,
+    )
+    .await?;
+    let changed_paths = deps.git.diff_name_only(work_dir, base, head).await?;
+    let tree_sha = deps
+        .git
+        .rev_parse(work_dir, &format!("{head}^{{tree}}"))
+        .await?;
+    let all_quick = policy.runnable("quick");
+    let quick_scope = crate::scope::resolve_scope_for_stages(
+        &policy,
+        &all_quick,
+        Some(work_dir),
+        Some(&changed_paths),
+        "quick",
+    );
+    let (quick_stages, _) = crate::scope::partition_stages_by_scope(all_quick, &quick_scope);
+    let all_verif = policy.verification_stages()?;
+    let verif_scope = crate::scope::resolve_scope_for_stages(
+        &policy,
+        &all_verif,
+        Some(work_dir),
+        Some(&changed_paths),
+        "verification",
+    );
+    let (verif_stages, _) = crate::scope::partition_stages_by_scope(all_verif, &verif_scope);
+    let scope_json = verif_scope.to_receipt_json();
+    let quick_keys: Vec<String> = quick_stages.iter().map(|(k, _)| k.clone()).collect();
+    let verif_keys: Vec<String> = verif_stages.iter().map(|(k, _)| k.clone()).collect();
+
+    let land_uuid = Uuid::new_v4().hyphenated().to_string();
+    let bundle_name = format!("{land_uuid}-1-candidate.bundle");
+    let bundle_path = deps
+        .git
+        .create_bundle_atomic(work_dir, &deps.inputs_dir, &bundle_name)
+        .await?;
+    let log_path =
+        deps.config
+            .state
+            .join("logs")
+            .join(format!("land-{}-{}.log", entry.id, &land_uuid[..8]));
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("run_id".into(), json!(land_uuid));
+    payload.insert("base".into(), json!(base));
+    payload.insert("profile_hash".into(), json!(profile.digest()));
+    payload.insert("stage_hash".into(), json!(policy.hash));
+    payload.insert("bundle".into(), json!(bundle_path));
+    if let Some(ref m) = policy.manifest {
+        payload.insert("manifest".into(), json!(m));
+    }
+    if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
+        payload.insert("repository".into(), json!(profile.repository));
+    }
+
+    let telemetry_source = if entry.batch_id.is_some() {
+        order_up_core::land_queue::PhaseTelemetrySource::Batch
+    } else {
+        order_up_core::land_queue::PhaseTelemetrySource::LandQueue
+    };
+    let telemetry_ctx = crate::scope::PhaseTelemetryContext {
+        target_id: &entry.target_id,
+        repository: &profile.repository,
+        source: telemetry_source,
+        tier: &verif_scope.tier,
+        run_id: entry.run_id.as_deref(),
+        pr_number: Some(entry.pr_number),
+        head_sha: Some(head),
+    };
+
+    if !quick_keys.is_empty() {
+        if watch.is_cancelled() {
+            return Ok(LandVerifyResult::Cancelled);
+        }
+        let quick_req = VerifierRequest {
+            head: head.to_owned(),
+            phase: "quick".to_owned(),
+            target_id: Some(entry.target_id.clone()),
+            expected_stages: quick_keys.clone(),
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload: payload.clone(),
+        };
+        let quick_started = Instant::now();
+        match deps
+            .verifier
+            .run(
+                &quick_req,
+                &log_path,
+                VerifierLimits::default(),
+                watch.token(),
+            )
+            .await
+        {
+            Ok(VerificationOutcome::Passed(maybe_ev)) => {
+                let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let entries = crate::scope::build_phase_telemetry_requests(
+                    &telemetry_ctx,
+                    Some(&quick_scope),
+                    &quick_keys,
+                    maybe_ev.as_ref(),
+                    elapsed_ms,
+                    true,
+                    None,
+                );
+                let _ = deps.db.record_phase_telemetry(entries).await;
+            }
+            Ok(VerificationOutcome::StageFailed(ev)) => {
+                if watch.is_cancelled() {
+                    return Ok(LandVerifyResult::Cancelled);
+                }
+                let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let stage = ev
+                    .failed_stage
+                    .clone()
+                    .unwrap_or_else(|| "quick".to_owned());
+                let entries = crate::scope::build_phase_telemetry_requests(
+                    &telemetry_ctx,
+                    Some(&quick_scope),
+                    &quick_keys,
+                    Some(&ev),
+                    elapsed_ms,
+                    false,
+                    Some(&stage),
+                );
+                let _ = deps.db.record_phase_telemetry(entries).await;
+                return Ok(LandVerifyResult::Failed {
+                    retry_command: stage_retry_command(&policy, &profile.repository, &stage),
+                    log_path: Some(log_path.display().to_string()),
+                    stage_scope: stage_scope_globs(&policy, &stage),
+                    stage,
+                    tail: ev.tail,
+                    flaky_retries: 0,
+                });
+            }
+            Err(err) if watch.is_cancelled() => {
+                if !matches!(err, AdapterError::Cancelled { .. }) {
+                    tracing::debug!(
+                        entry_id = entry.id,
+                        phase = "quick",
+                        error = %err,
+                        "order-up land queue: verifier errored during cancellation"
+                    );
+                }
+                return Ok(LandVerifyResult::Cancelled);
+            }
+            Err(err) => return Err(map_verifier_run_error(err, &log_path).into()),
+        }
+    } else if !quick_scope.skipped_phases.is_empty() {
+        let entries = crate::scope::build_phase_telemetry_requests(
+            &telemetry_ctx,
+            Some(&quick_scope),
+            &[],
+            None,
+            0,
+            true,
+            None,
+        );
+        let _ = deps.db.record_phase_telemetry(entries).await;
+    }
+
+    if watch.is_cancelled() {
+        return Ok(LandVerifyResult::Cancelled);
+    }
+
+    let verif_req = VerifierRequest {
+        head: head.to_owned(),
+        phase: "verification".to_owned(),
+        target_id: Some(entry.target_id.clone()),
+        expected_stages: verif_keys.clone(),
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload,
+    };
+    let verif_started = Instant::now();
+    match deps
+        .verifier
+        .run(
+            &verif_req,
+            &log_path,
+            VerifierLimits::default(),
+            watch.token(),
+        )
+        .await
+    {
+        Ok(VerificationOutcome::Passed(maybe_ev)) => {
+            if watch.is_cancelled() {
+                Ok(LandVerifyResult::Cancelled)
+            } else {
+                let elapsed_ms = verif_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let entries = crate::scope::build_phase_telemetry_requests(
+                    &telemetry_ctx,
+                    Some(&verif_scope),
+                    &verif_keys,
+                    maybe_ev.as_ref(),
+                    elapsed_ms,
+                    true,
+                    None,
+                );
+                let _ = deps.db.record_phase_telemetry(entries).await;
+                Ok(LandVerifyResult::Passed {
+                    policy_hash: policy.hash,
+                    quick_stages: quick_keys,
+                    verif_stages: verif_keys,
+                    tree_sha,
+                    changed_paths,
+                    scope_json,
+                })
+            }
+        }
+        Ok(VerificationOutcome::StageFailed(ev)) => {
+            if watch.is_cancelled() {
+                return Ok(LandVerifyResult::Cancelled);
+            }
+            let elapsed_ms = verif_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let stage = ev
+                .failed_stage
+                .clone()
+                .unwrap_or_else(|| "verification".to_owned());
+            let entries = crate::scope::build_phase_telemetry_requests(
+                &telemetry_ctx,
+                Some(&verif_scope),
+                &verif_keys,
+                Some(&ev),
+                elapsed_ms,
+                false,
+                Some(&stage),
+            );
+            let _ = deps.db.record_phase_telemetry(entries).await;
+            Ok(LandVerifyResult::Failed {
+                retry_command: stage_retry_command(&policy, &profile.repository, &stage),
+                log_path: Some(log_path.display().to_string()),
+                stage_scope: stage_scope_globs(&policy, &stage),
+                stage,
+                tail: ev.tail,
+                flaky_retries: 0,
+            })
+        }
+        Err(err) if watch.is_cancelled() => {
+            if !matches!(err, AdapterError::Cancelled { .. }) {
+                tracing::debug!(
+                    entry_id = entry.id,
+                    phase = "verification",
+                    error = %err,
+                    "order-up land queue: verifier errored during cancellation"
+                );
+            }
+            Ok(LandVerifyResult::Cancelled)
+        }
+        Err(err) => Err(map_verifier_run_error(err, &log_path).into()),
+    }
+}
+
+/// Failed stage's path scope (`paths` + `always_on`); `None` when unscoped or unknown.
+fn stage_scope_globs(policy: &crate::stages::StagePlan, stage: &str) -> Option<Vec<String>> {
+    let def = policy.stages.get(stage)?;
+    let list = |key: &str| -> Vec<String> {
+        def.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut globs = list("paths");
+    if globs.is_empty() {
+        return None;
+    }
+    globs.extend(list("always_on"));
+    Some(globs)
+}
+
+/// Dequeue with a default card derived from the entry and `kind`.
+/// Exact local reproduction of a manifest stage: its argv under `lab-gate`.
+fn stage_retry_command(
+    policy: &crate::stages::StagePlan,
+    repository: &str,
+    stage: &str,
+) -> Option<String> {
+    if stage == order_up_adapters::verifier::DEAD_DEPENDENCY_ITEMS_STAGE_NAME {
+        return Some("order-up-pr dead-deps --mode fail".to_owned());
+    }
+    let def = policy.stages.get(stage)?;
+    let cwd = def.get("cwd").and_then(|v| v.as_str());
+    let env: Vec<(String, String)> = def
+        .get("env")
+        .and_then(|v| v.as_object())
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let argv: Vec<String> = def
+        .get("argv")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    retry_command_for_stage(repository, &argv, cwd, &env)
+}
+
+/// Entries eligible for batch/train planning. Resumed stack children (`stack_base`) land
+/// serially: if one heads the queue it is planned alone, otherwise they are excluded.
+fn plannable_entries(entries: &[LandQueueEntry]) -> Vec<LandQueueEntry> {
+    match entries.iter().find(|e| e.state == LandQueueState::Queued) {
+        Some(first) if first.stack_base.is_some() => vec![first.clone()],
+        _ => entries
+            .iter()
+            .filter(|e| e.stack_base.is_none())
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Rebase upstream for `entry`: the parent head it was stacked on when it is a resumed
+/// stack child that has not yet been rebased and pushed onto the default branch (so the
+/// parent's already-merged commits are not replayed), otherwise the merge-base with the
+/// latest default branch.
+async fn stack_aware_old_base(
+    deps: &LandQueueDeps,
+    dir: &Path,
+    latest_base: &str,
+    pr_head: &str,
+    entry: &LandQueueEntry,
+) -> Result<String> {
+    // Once the controller has already rebased and pushed this entry (`rebased_head == pr_head`),
+    // the parent's commits have already been stripped; subsequent retries (e.g. after a transient
+    // verifier error) must use the normal merge-base against `latest_base` rather than the
+    // pre-rebase parent head (which is no longer an ancestor after a squash-merged parent).
+    if entry.rebased_head.as_deref() != Some(pr_head) {
+        if let Some(bases) = entry.stack_base.as_deref() {
+            for candidate in bases.split_whitespace() {
+                if let Ok(mb) = deps.git.merge_base(dir, candidate, pr_head).await {
+                    if mb == candidate {
+                        return Ok(mb);
+                    }
+                }
+            }
+            anyhow::bail!(
+                "REBASE_CONFLICT: no recorded parent head is an ancestor of `{}`; restack the PR directly on its parent's head and re-queue",
+                entry.branch
+            );
+        }
+    }
+    Ok(deps.git.merge_base(dir, latest_base, pr_head).await?)
+}
+
+/// Evaluate every `blocked` stack child against its parent (pure decision in
+/// `order_up_core::land_queue::decide_blocked_child`). Returns true if any row changed.
+async fn reconcile_blocked_children(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    active: &[LandQueueEntry],
+    report: &mut LandQueueTickReport,
+) -> bool {
+    let mut changed = false;
+    for child in active.iter().filter(|e| e.state == LandQueueState::Blocked) {
+        let Some(profile) = registry.targets.get(&child.target_id) else {
+            continue;
+        };
+        let Some(parent_pr) = child.depends_on_pr else {
+            dequeue_entry(
+                deps,
+                child,
+                FailureKind::Other,
+                "Blocked entry has no parent PR recorded.".to_owned(),
+                Vec::new(),
+                false,
+            )
+            .await;
+            report.dequeued += 1;
+            changed = true;
+            continue;
+        };
+        let parent_entry = deps
+            .db
+            .latest_land_entry_for_pr(&child.repository, parent_pr)
+            .await
+            .ok()
+            .flatten();
+        let parent_queue = parent_entry.as_ref().map(|e| e.state);
+        let mut parent_head = None;
+        let mut parent_base: Option<String> = parent_entry
+            .as_ref()
+            .filter(|e| e.state == LandQueueState::Merged)
+            .map(|e| e.base_branch.clone());
+        // Only consult GitHub when the queue cannot already answer (queue-owned parents
+        // are settled by their own tick).
+        let parent_gh =
+            if parent_queue.is_some_and(|s| s.is_active() || s == LandQueueState::Merged) {
+                ParentPrState::Open
+            } else {
+                match deps
+                    .github
+                    .inspect_pr_for_landing(&child.repository, parent_pr)
+                    .await
+                {
+                    Ok(info) => {
+                        parent_head = Some(info.head_ref_oid.clone());
+                        parent_base = Some(info.base_ref_name.clone());
+                        match info.state {
+                            PullRequestState::Open => ParentPrState::Open,
+                            PullRequestState::Merged => ParentPrState::Merged,
+                            PullRequestState::Closed => ParentPrState::Closed,
+                        }
+                    }
+                    Err(_) => ParentPrState::Unknown,
+                }
+            };
+        let merged_into_target = parent_base.as_deref().is_none_or(|b| b == profile.branch);
+        match decide_blocked_child(parent_pr, parent_queue, parent_gh, merged_into_target) {
+            StackDecision::Wait { reason } => {
+                if child.reason != reason {
+                    let _ = deps
+                        .db
+                        .update_land_queue_state(UpdateLandQueueStateRequest {
+                            id: child.id,
+                            state: LandQueueState::Blocked,
+                            rebased_head: None,
+                            patch_id: None,
+                            reason: Some(reason),
+                            failing_checks: None,
+                            batch_id: None,
+                            failure_card: None,
+                        })
+                        .await;
+                    changed = true;
+                }
+            }
+            StackDecision::Dequeue { reason } => {
+                dequeue_entry(deps, child, FailureKind::Other, reason, Vec::new(), true).await;
+                report.dequeued += 1;
+                changed = true;
+            }
+            StackDecision::Resume => {
+                match resume_stack_child(deps, profile, child, parent_entry.as_ref(), parent_head)
+                    .await
+                {
+                    Ok(true) => {
+                        report.advanced += 1;
+                        changed = true;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            entry_id = child.id,
+                            pr = child.pr_number,
+                            error = %err,
+                            "order-up land queue: stack child resume failed; will retry"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Retarget a stack child to the default branch (if GitHub did not already) and return
+/// it to `queued`. `Ok(false)` means the child settled some other way.
+async fn resume_stack_child(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    child: &LandQueueEntry,
+    parent_entry: Option<&LandQueueEntry>,
+    parent_gh_head: Option<String>,
+) -> Result<bool> {
+    let info = deps
+        .github
+        .inspect_pr_for_landing(&child.repository, child.pr_number)
+        .await?;
+    match info.state {
+        PullRequestState::Merged => {
+            deps.db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: child.id,
+                    state: LandQueueState::Merged,
+                    rebased_head: Some(info.head_ref_oid),
+                    patch_id: None,
+                    reason: Some("Already merged on GitHub.".to_owned()),
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await?;
+            return Ok(true);
+        }
+        PullRequestState::Closed => {
+            dequeue_entry(
+                deps,
+                child,
+                FailureKind::Other,
+                "PR was closed.".to_owned(),
+                Vec::new(),
+                false,
+            )
+            .await;
+            return Ok(true);
+        }
+        PullRequestState::Open => {}
+    }
+    if info.head_ref_oid != child.queued_head {
+        dequeue_entry(
+            deps,
+            child,
+            FailureKind::PushedAfterQueue,
+            format!(
+                "Branch received new commits after queueing (queued {}, current {}); re-queue when ready.",
+                &child.queued_head[..child.queued_head.len().min(8)],
+                &info.head_ref_oid[..info.head_ref_oid.len().min(8)]
+            ),
+            Vec::new(),
+            true,
+        )
+        .await;
+        return Ok(true);
+    }
+    if info.base_ref_name != profile.branch {
+        deps.github
+            .update_pr_base(&child.repository, child.pr_number, &profile.branch)
+            .await?;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    // Every head the parent PR was ever queued with: the child may be stacked on an
+    // earlier head if the parent was dequeued, force-pushed and re-queued.
+    let history = deps
+        .db
+        .read_handle()
+        .list_land_queue(
+            Some(&child.repository),
+            Some(child.depends_on_pr.unwrap_or_default()),
+            None,
+            false,
+            50,
+        )
+        .await
+        .unwrap_or_default();
+    for p in history.iter().chain(parent_entry) {
+        candidates.extend(p.rebased_head.clone());
+        candidates.push(p.queued_head.clone());
+    }
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|c| seen.insert(c.clone()));
+    candidates.extend(parent_gh_head);
+    candidates.retain(|c| !c.is_empty());
+    let stack_base = (!candidates.is_empty()).then(|| candidates.join(" "));
+    let parent_pr = child.depends_on_pr.unwrap_or_default();
+    Ok(deps
+        .db
+        .resume_blocked_land_entry(
+            child.id,
+            profile.branch.clone(),
+            child.queued_head.clone(),
+            stack_base,
+            format!(
+                "Parent PR #{parent_pr} merged; retargeted to `{}` and queued.",
+                profile.branch
+            ),
+        )
+        .await?)
+}
+
+async fn dequeue_entry(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    kind: FailureKind,
+    reason: String,
+    failing_checks: Vec<String>,
+    post_comment: bool,
+) {
+    let mut card = FailureCard::new(kind, reason.clone(), requeue_command_for(entry));
+    card.head = Some(
+        entry
+            .rebased_head
+            .clone()
+            .unwrap_or_else(|| entry.queued_head.clone()),
+    );
+    if kind == FailureKind::ChecksFailed && !failing_checks.is_empty() {
+        card.notes = Some(format!("failing checks: {}", failing_checks.join(", ")));
+    }
+    dequeue_entry_with_card(deps, entry, reason, failing_checks, post_comment, card).await;
+}
+
+fn requeue_command_for(entry: &LandQueueEntry) -> String {
+    format!(
+        "order-up-pr queue add {} --repo {}",
+        entry.pr_number, entry.repository
+    )
+}
+
+/// Verifier stage failure details used to build a `verification_failed` card.
+struct VerifyFailureDetail<'a> {
+    stage: &'a str,
+    tail: &'a str,
+    failed_tests: Vec<String>,
+    base: Option<String>,
+    head: Option<String>,
+    log_path: Option<String>,
+    retry_command: Option<String>,
+}
+
+fn verification_failure_card(
+    entry: &LandQueueEntry,
+    summary: String,
+    d: VerifyFailureDetail<'_>,
+) -> FailureCard {
+    let mut card = FailureCard::new(
+        FailureKind::VerificationFailed,
+        summary,
+        requeue_command_for(entry),
+    );
+    card.stage = Some(d.stage.to_owned());
+    card.tail = d.tail.to_owned();
+    card.failed_tests = d.failed_tests;
+    card.base = d.base;
+    card.head = d.head;
+    card.log_path = d.log_path;
+    card.retry_command = d.retry_command;
+    card
+}
+
+async fn dequeue_entry_with_card(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    reason: String,
+    failing_checks: Vec<String>,
+    post_comment: bool,
+    card: FailureCard,
+) {
+    let card = card.enforce_bound();
+    let updated = deps
+        .db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: LandQueueState::Dequeued,
+            rebased_head: None,
+            patch_id: None,
+            reason: Some(reason.clone()),
+            failing_checks: Some(failing_checks.clone()),
+            batch_id: Some(None),
+            failure_card: Some(card.clone()),
+        })
+        .await
+        .unwrap_or(false);
+    if updated {
+        clear_exec_error_count(deps, entry.id).await;
+        clear_pending_push_head(deps, entry.id).await;
+        clear_batch_waiting_receipt(deps, entry.id).await;
+        let _ = deps
+            .db
+            .invalidate_speculative_lanes_for_entry(entry.id, format!("Dequeued: {reason}"))
+            .await;
+    }
+    if updated && post_comment {
+        let mut msg = format!(
+            "order up removed PR #{} from the land queue.\n\n- **Reason:** {reason}",
+            entry.pr_number
+        );
+        if !failing_checks.is_empty() {
+            msg.push_str(&format!(
+                "\n- **Failing checks:** {}",
+                failing_checks.join(", ")
+            ));
+        }
+        for line in card.render_lines() {
+            msg.push_str(&format!("\n- {line}"));
+        }
+        if !card.tail.is_empty() {
+            msg.push_str(&format!(
+                "\n\n<details><summary>Log tail</summary>\n\n````\n{}\n````\n</details>",
+                card.tail.replace("````", "'''")
+            ));
+        }
+        msg.push_str("\n\nFix the cause, push, and re-queue with `order-up-pr queue add`.");
+        let _ = deps
+            .github
+            .comment_pr(&entry.repository, entry.pr_number, &msg)
+            .await;
+    }
+}
+
+async fn reset_non_settled_entries(deps: &LandQueueDeps, entries: &[LandQueueEntry], reason: &str) {
+    let resettable: std::collections::BTreeSet<i64> = deps
+        .db
+        .active_land_queue()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e.state,
+                LandQueueState::Queued | LandQueueState::Rebasing | LandQueueState::Verifying
+            )
+        })
+        .map(|e| e.id)
+        .collect();
+    for entry in entries {
+        if !resettable.contains(&entry.id) {
+            continue;
+        }
+        if deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some(reason.to_owned()),
+                failing_checks: None,
+                batch_id: Some(None),
+                failure_card: None,
+            })
+            .await
+            .unwrap_or(false)
+        {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+        }
+    }
+}
+
+/// `lane_index -> (log_path, retry_command)` shared between lane tasks and the dequeue step.
+type LaneFailureExtras =
+    std::sync::Arc<std::sync::Mutex<BTreeMap<usize, (Option<String>, Option<String>, u32)>>>;
+
+/// Verified metadata captured from a passing speculative lane task.
+struct SpeculativePassMeta {
+    policy_hash: String,
+    tree_sha: String,
+    changed_paths: Vec<String>,
+    passed_stages: Vec<String>,
+    scope_json: String,
+}
+
+/// `lane_index -> SpeculativePassMeta` shared between lane tasks and receipt recording.
+type LanePassMetaMap = Arc<Mutex<HashMap<usize, SpeculativePassMeta>>>;
+
+struct PreparedSpeculativeLane {
+    lane_id: i64,
+    lane_index: usize,
+    entry: LandQueueEntry,
+    spec_head: String,
+    spec_tree: String,
+    work_dir: PathBuf,
+    _guard: WorkDirGuard,
+}
+
+/// Opt-in speculative parallel landing lanes (`land_speculative_lanes` 2..=8, designed
+/// for Kubernetes or high-capacity multi-node hosts).
+///
+/// Builds cumulative stacks (`base + PR_0`, `base + PR_0 + PR_1`, ..., `base + PR_0..PR_{N-1}`),
+/// fans out isolated concurrent `verify_land_commit` runs via `JoinSet`, immediately cancels
+/// downstream lanes if an upstream lane fails, persists cryptographic `(speculative_tree,
+/// policy_hash)` receipts, and promotes the contiguous passing prefix in strict order.
+async fn process_speculative_train(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    candidates: &[LandQueueEntry],
+    cancel: CancellationToken,
+) -> Result<LandQueueTickReport> {
+    let mut report = LandQueueTickReport::default();
+    let train_id = Uuid::new_v4().hyphenated().to_string();
+    let remote_url = deps
+        .config
+        .repositories
+        .get(&candidates[0].target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+
+    let stage_dir = deps
+        .config
+        .state
+        .join("land")
+        .join(&candidates[0].target_id)
+        .join(format!("train-{}-stage", &train_id[..8]));
+    if stage_dir.exists() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+    let _stage_guard = WorkDirGuard(stage_dir.clone());
+    deps.git
+        .prepare_checkout(
+            &deps.config.state,
+            &candidates[0].target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote_url,
+            &stage_dir,
+        )
+        .await?;
+    let latest_base = deps.git.rev_parse(&stage_dir, "HEAD").await?;
+    let fallback = deps.config.resolve_target_manifest(profile);
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let base_policy = plan_from_repo_with_fallback(
+        deps.runner.as_ref(),
+        &stage_dir,
+        &latest_base,
+        deps.config.types_dir.as_deref(),
+        fallback_ref,
+    )
+    .await?;
+
+    // Build cumulative speculative stacks without mutating `land_queue.rebased_head`.
+    let mut stacked: Vec<(LandQueueEntry, String, String, String)> = Vec::new();
+    let mut stack_tip = latest_base.clone();
+
+    for entry in candidates {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let info = deps
+            .github
+            .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+            .await?;
+        if info.state == PullRequestState::Merged {
+            deps.db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Merged,
+                    rebased_head: Some(info.head_ref_oid),
+                    patch_id: None,
+                    reason: Some("Already merged on GitHub.".to_owned()),
+                    failing_checks: None,
+                    batch_id: Some(None),
+                    failure_card: None,
+                })
+                .await?;
+            report.merged += 1;
+            continue;
+        }
+        let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+        if info.state != PullRequestState::Open
+            || info.is_draft
+            || info.head_ref_oid != expected_head
+        {
+            dequeue_entry(
+                deps,
+                entry,
+                if info.head_ref_oid != expected_head {
+                    FailureKind::PushedAfterQueue
+                } else {
+                    FailureKind::Other
+                },
+                "PR state or head changed after queueing; removed from speculative train."
+                    .to_owned(),
+                Vec::new(),
+                info.state == PullRequestState::Open,
+            )
+            .await;
+            report.dequeued += 1;
+            continue;
+        }
+
+        let pr_head = deps
+            .git
+            .fetch_branch(&stage_dir, &remote_url, &entry.branch)
+            .await?;
+        if pr_head != expected_head {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::PushedAfterQueue,
+                "Remote PR branch moved while preparing speculative train; re-queue when ready."
+                    .to_owned(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            report.dequeued += 1;
+            continue;
+        }
+        let old_base =
+            stack_aware_old_base(deps, &stage_dir, &latest_base, &pr_head, entry).await?;
+        let patch_id = deps.git.patch_id(&stage_dir, &old_base, &pr_head).await?;
+
+        match deps
+            .git
+            .rebase_onto(
+                &stage_dir,
+                RebaseRequest {
+                    onto: &stack_tip,
+                    upstream_base: &old_base,
+                    head: &pr_head,
+                    sign: deps.enforce_signing,
+                    signing_key: deps.config.signing_key.as_deref(),
+                    signoff: profile.signoff,
+                },
+            )
+            .await?
+        {
+            RebaseOutcome::Clean { new_head } => {
+                let spec_tree = deps
+                    .git
+                    .rev_parse(&stage_dir, &format!("{new_head}^{{tree}}"))
+                    .await?;
+                stack_tip = new_head.clone();
+                stacked.push((entry.clone(), new_head, spec_tree, patch_id));
+            }
+            RebaseOutcome::Conflict { detail } => {
+                if stacked.is_empty() {
+                    // Direct conflict against real `origin/<base>`: dequeue cleanly and keep going.
+                    dequeue_entry(
+                        deps,
+                        entry,
+                        FailureKind::Conflict,
+                        format!("REBASE_CONFLICT: {detail}"),
+                        Vec::new(),
+                        true,
+                    )
+                    .await;
+                    report.dequeued += 1;
+                } else {
+                    // Conflict against a speculative predecessor: stop extending the train here
+                    // without falsely blaming this PR (predecessor might fail verification).
+                    break;
+                }
+            }
+        }
+    }
+
+    if stacked.is_empty() {
+        return Ok(report);
+    }
+    if stacked.len() == 1 {
+        let (only, _, _, _) = stacked.remove(0);
+        let _ = run_single_entry_with_retry(
+            deps,
+            profile,
+            &only,
+            cancel,
+            &mut report,
+            "single-PR fallback from reduced speculative train",
+        )
+        .await;
+        return Ok(report);
+    }
+
+    // Clone one isolated workdir per speculative lane and persist active `verifying` records.
+    let mut lanes: Vec<PreparedSpeculativeLane> = Vec::with_capacity(stacked.len());
+    let mut predecessor_ids: Vec<i64> = Vec::new();
+    for (idx, (entry, spec_head, spec_tree, patch_id)) in stacked.into_iter().enumerate() {
+        let entered = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Verifying,
+                rebased_head: None,
+                patch_id: (!patch_id.is_empty()).then_some(patch_id),
+                reason: Some(format!(
+                    "Speculative lane #{idx} (train `{}`) verifying in parallel.",
+                    &train_id[..8]
+                )),
+                failing_checks: Some(Vec::new()),
+                batch_id: Some(Some(train_id.clone())),
+                failure_card: None,
+            })
+            .await?;
+        if !entered {
+            // Entry was cancelled concurrently; truncate the speculative chain here so
+            // downstream lanes do not speculate on top of a cancelled PR.
+            break;
+        }
+        let lane_dir = deps
+            .config
+            .state
+            .join("land")
+            .join(&entry.target_id)
+            .join(format!("train-{}-lane-{idx}", &train_id[..8]));
+        let guard = WorkDirGuard(lane_dir.clone());
+        deps.git
+            .clone_local_commit(&stage_dir, &lane_dir, &spec_head)
+            .await?;
+        let Some(lane_id) = deps
+            .db
+            .record_speculative_lane(RecordSpeculativeLaneRequest {
+                train_id: train_id.clone(),
+                entry_id: entry.id,
+                repository: entry.repository.clone(),
+                pr_number: entry.pr_number,
+                lane_index: idx,
+                base_sha: latest_base.clone(),
+                queued_head: entry.queued_head.clone(),
+                speculative_head: spec_head.clone(),
+                speculative_tree: spec_tree.clone(),
+                policy_hash: base_policy.hash.clone(),
+                predecessor_entry_ids: predecessor_ids.clone(),
+                detail: format!("Verifying speculative stack for PR #{}.", entry.pr_number),
+            })
+            .await?
+        else {
+            // Entry was concurrently cancelled during `clone_local_commit`; truncate train here.
+            break;
+        };
+        predecessor_ids.push(entry.id);
+        lanes.push(PreparedSpeculativeLane {
+            lane_id,
+            lane_index: idx,
+            entry,
+            spec_head,
+            spec_tree,
+            work_dir: lane_dir,
+            _guard: guard,
+        });
+    }
+
+    if lanes.is_empty() {
+        return Ok(report);
+    }
+    if lanes.len() == 1 {
+        let only = lanes.remove(0);
+        let _ = deps
+            .db
+            .update_speculative_lane_state(
+                only.lane_id,
+                SpeculativeLaneState::Invalidated,
+                "Speculative train reduced to 1 PR; verifying individually.".to_owned(),
+            )
+            .await;
+        let _ = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: only.entry.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some(
+                    "Speculative train reduced to 1 PR; verifying individually.".to_owned(),
+                ),
+                failing_checks: None,
+                batch_id: Some(None),
+                failure_card: None,
+            })
+            .await;
+        let _ = run_single_entry_with_retry(
+            deps,
+            profile,
+            &only.entry,
+            cancel,
+            &mut report,
+            "single-PR fallback from reduced speculative lanes",
+        )
+        .await;
+        return Ok(report);
+    }
+
+    // Fan out all lanes concurrently with per-lane child cancellation tokens so an upstream
+    // failure cancels downstream wasted work immediately. Each lane watches itself plus all
+    // cumulative upstream predecessors so cancelling an upstream entry even after its own
+    // verification finished still cancels downstream verifiers promptly.
+    let lane_tokens: Vec<CancellationToken> =
+        (0..lanes.len()).map(|_| cancel.child_token()).collect();
+    // Per-lane `(log_path, retry_command)` for failure cards (outcome type lives in core).
+    let lane_failure_extras: LaneFailureExtras = std::sync::Arc::default();
+    let lane_pass_meta: LanePassMetaMap = Arc::default();
+    let mut join_set = tokio::task::JoinSet::new();
+    for lane in &lanes {
+        let extras_c = lane_failure_extras.clone();
+        let pass_meta_c = lane_pass_meta.clone();
+        let deps_c = deps.clone();
+        let profile_c = profile.clone();
+        let entry_c = lane.entry.clone();
+        let work_dir_c = lane.work_dir.clone();
+        let base_c = latest_base.clone();
+        let head_c = lane.spec_head.clone();
+        let token_c = lane_tokens[lane.lane_index].clone();
+        let lane_idx = lane.lane_index;
+        let watched_entry_ids: Vec<i64> = lanes[..=lane_idx].iter().map(|l| l.entry.id).collect();
+        join_set.spawn(async move {
+            if token_c.is_cancelled() {
+                return (lane_idx, SpeculativeLaneOutcome::Cancelled);
+            }
+            match verify_land_commit(
+                &deps_c,
+                &profile_c,
+                &entry_c,
+                &watched_entry_ids,
+                CancelWatchMode::AnyTerminal,
+                &work_dir_c,
+                &base_c,
+                &head_c,
+                token_c.clone(),
+            )
+            .await
+            {
+                Ok(LandVerifyResult::Passed {
+                    policy_hash,
+                    quick_stages,
+                    verif_stages,
+                    tree_sha,
+                    changed_paths,
+                    scope_json,
+                }) => {
+                    if token_c.is_cancelled() {
+                        (lane_idx, SpeculativeLaneOutcome::Cancelled)
+                    } else {
+                        let mut passed_stages = quick_stages;
+                        passed_stages.extend(verif_stages);
+                        if let Ok(mut m) = pass_meta_c.lock() {
+                            m.insert(
+                                lane_idx,
+                                SpeculativePassMeta {
+                                    policy_hash,
+                                    tree_sha,
+                                    changed_paths,
+                                    passed_stages,
+                                    scope_json,
+                                },
+                            );
+                        }
+                        (lane_idx, SpeculativeLaneOutcome::Passed)
+                    }
+                }
+                Ok(LandVerifyResult::Cancelled) => (lane_idx, SpeculativeLaneOutcome::Cancelled),
+                Ok(LandVerifyResult::Failed {
+                    stage,
+                    tail,
+                    log_path,
+                    retry_command,
+                    flaky_retries,
+                    ..
+                }) => {
+                    if token_c.is_cancelled() {
+                        (lane_idx, SpeculativeLaneOutcome::Cancelled)
+                    } else {
+                        if let Ok(mut m) = extras_c.lock() {
+                            m.insert(lane_idx, (log_path, retry_command, flaky_retries));
+                        }
+                        (lane_idx, SpeculativeLaneOutcome::Failed { stage, tail })
+                    }
+                }
+                Err(err) => {
+                    if token_c.is_cancelled() {
+                        (lane_idx, SpeculativeLaneOutcome::Cancelled)
+                    } else {
+                        (lane_idx, SpeculativeLaneOutcome::Errored(err.to_string()))
+                    }
+                }
+            }
+        });
+    }
+
+    let mut outcomes: Vec<SpeculativeLaneOutcome> =
+        vec![SpeculativeLaneOutcome::Cancelled; lanes.len()];
+    while let Some(joined) = join_set.join_next().await {
+        let (idx, outcome) = match joined {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "order-up land queue: speculative lane task panicked"
+                );
+                continue;
+            }
+        };
+        outcomes[idx] = outcome.clone();
+        match &outcome {
+            SpeculativeLaneOutcome::Passed => {
+                let verified_meta = lane_pass_meta.lock().ok().and_then(|mut m| m.remove(&idx));
+                let drift = match verified_meta.as_ref() {
+                    Some(meta) => {
+                        meta.policy_hash != base_policy.hash
+                            || meta.tree_sha != lanes[idx].spec_tree
+                    }
+                    None => true,
+                };
+                if drift {
+                    outcomes[idx] = SpeculativeLaneOutcome::Cancelled;
+                    let _ = deps
+                        .db
+                        .update_speculative_lane_state(
+                            lanes[idx].lane_id,
+                            SpeculativeLaneState::Invalidated,
+                            "Verification policy or tree drifted between planning and speculative verification.".to_owned(),
+                        )
+                        .await;
+                    for downstream in lane_tokens.iter().skip(idx + 1) {
+                        downstream.cancel();
+                    }
+                } else {
+                    let meta = verified_meta.expect("checked non-empty above");
+                    let short_tree = &meta.tree_sha[..meta.tree_sha.len().min(8)];
+                    let marked_passed = deps
+                        .db
+                        .update_speculative_lane_state(
+                            lanes[idx].lane_id,
+                            SpeculativeLaneState::Passed,
+                            format!("Speculative lane #{idx} verified tree `{short_tree}`."),
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if !marked_passed {
+                        // Parent entry was cancelled concurrently; invalidate this lane and cancel downstream.
+                        outcomes[idx] = SpeculativeLaneOutcome::Cancelled;
+                        let _ = deps
+                            .db
+                            .update_speculative_lane_state(
+                                lanes[idx].lane_id,
+                                SpeculativeLaneState::Invalidated,
+                                "Parent land queue entry was cancelled during verification."
+                                    .to_owned(),
+                            )
+                            .await;
+                        for downstream in lane_tokens.iter().skip(idx + 1) {
+                            downstream.cancel();
+                        }
+                    } else if crate::integrity::protected_paths(&meta.changed_paths).is_empty() {
+                        let _ = deps
+                            .db
+                            .record_verification_receipt(RecordVerificationReceiptRequest {
+                                target_id: lanes[idx].entry.target_id.clone(),
+                                repository: profile.repository.clone(),
+                                base_sha: latest_base.clone(),
+                                commit_sha: lanes[idx].spec_head.clone(),
+                                tree_sha: meta.tree_sha,
+                                policy_hash: meta.policy_hash,
+                                profile_hash: profile.digest(),
+                                tier: VerificationTier::Pr,
+                                source: VerificationReceiptSource::SpeculativeLane,
+                                patch_id: None,
+                                changed_paths: meta.changed_paths,
+                                passed_stages: meta.passed_stages,
+                                scope_json: meta.scope_json,
+                                run_id: lanes[idx].entry.run_id.clone(),
+                                pr_number: Some(lanes[idx].entry.pr_number),
+                            })
+                            .await;
+                    }
+                }
+            }
+            SpeculativeLaneOutcome::Failed { stage, .. } => {
+                let _ = deps
+                    .db
+                    .update_speculative_lane_state(
+                        lanes[idx].lane_id,
+                        SpeculativeLaneState::Failed,
+                        format!("Speculative lane #{idx} failed at stage `{stage}`."),
+                    )
+                    .await;
+                for downstream in lane_tokens.iter().skip(idx + 1) {
+                    downstream.cancel();
+                }
+            }
+            SpeculativeLaneOutcome::Cancelled => {
+                let _ = deps
+                    .db
+                    .update_speculative_lane_state(
+                        lanes[idx].lane_id,
+                        SpeculativeLaneState::Invalidated,
+                        "Cancelled after an upstream lane failed or entry was cancelled."
+                            .to_owned(),
+                    )
+                    .await;
+                for downstream in lane_tokens.iter().skip(idx + 1) {
+                    downstream.cancel();
+                }
+            }
+            SpeculativeLaneOutcome::Errored(msg) => {
+                let _ = deps
+                    .db
+                    .update_speculative_lane_state(
+                        lanes[idx].lane_id,
+                        SpeculativeLaneState::Invalidated,
+                        format!("Speculative lane errored: {msg}"),
+                    )
+                    .await;
+                for downstream in lane_tokens.iter().skip(idx + 1) {
+                    downstream.cancel();
+                }
+            }
+        }
+    }
+
+    let resolution = resolve_speculative_train(&outcomes);
+
+    // 1. Invalidate all downstream lanes (no blame, return cleanly to `queued`).
+    for idx in &resolution.invalidate_indices {
+        let lane = &lanes[*idx];
+        let _ = deps
+            .db
+            .update_speculative_lane_state(
+                lane.lane_id,
+                SpeculativeLaneState::Invalidated,
+                "Invalidated by upstream failure or interruption; re-queued cleanly.".to_owned(),
+            )
+            .await;
+        let _ = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: lane.entry.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some(format!(
+                    "Speculative lane #{idx} invalidated after upstream lane stopped; waiting for next wave."
+                )),
+                failing_checks: None,
+                batch_id: Some(None), failure_card: None, })
+            .await;
+    }
+
+    // 2. Dequeue the first failing lane (every predecessor passed, so this PR is proven guilty).
+    if let Some(bad_idx) = resolution.dequeue_index {
+        let bad = &lanes[bad_idx];
+        let (stage, tail) = match &outcomes[bad_idx] {
+            SpeculativeLaneOutcome::Failed { stage, tail } => (stage.clone(), tail.clone()),
+            _ => ("verification".to_owned(), String::new()),
+        };
+        let failed_tests = extract_failing_tests_from_log(&tail);
+        if !failed_tests.is_empty() {
+            let observed_at = format_utc_seconds(deps.db.now());
+            let records: Vec<RecordTestOutcomeRequest> = failed_tests
+                .iter()
+                .map(|t| RecordTestOutcomeRequest {
+                    repository: profile.repository.clone(),
+                    test_name: t.clone(),
+                    source: "land_queue_speculative_fail".to_owned(),
+                    outcome: "fail".to_owned(),
+                    head: Some(bad.spec_head.clone()),
+                    branch: Some(bad.entry.branch.clone()),
+                    run_id: bad.entry.run_id.clone(),
+                    detail_url: Some(bad.entry.pr_url.clone()),
+                    observed_at: observed_at.clone(),
+                })
+                .collect();
+            let _ = deps.db.record_test_outcomes(records).await;
+        }
+        let mut failing_checks = vec![format!("stage:{stage}")];
+        let failed_tests_for_card = failed_tests.clone();
+        failing_checks.extend(failed_tests);
+        let (log_path, retry_command, flaky_retries) = lane_failure_extras
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&bad_idx).cloned())
+            .unwrap_or_default();
+        let mut summary =
+            format!("VERIFICATION_FAILED: stage `{stage}` failed on speculative lane #{bad_idx}.");
+        summary.push_str(&flaky_retry_note(flaky_retries));
+        let mut card = verification_failure_card(
+            &bad.entry,
+            summary.clone(),
+            VerifyFailureDetail {
+                stage: &stage,
+                tail: &tail,
+                failed_tests: failed_tests_for_card,
+                base: Some(latest_base.clone()),
+                head: Some(bad.spec_head.clone()),
+                log_path,
+                retry_command,
+            },
+        );
+        card.retries = flaky_retries;
+        dequeue_entry_with_card(deps, &bad.entry, summary, failing_checks, true, card).await;
+        report.dequeued += 1;
+    }
+
+    // 3. Return the contiguous passing prefix to `queued` (keeping their `Passed` speculative
+    //    receipts in SQLite) and promote them in strict order!
+    for idx in &resolution.promote_indices {
+        let lane = &lanes[*idx];
+        let _ = deps
+            .db
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: lane.entry.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some(format!(
+                    "Speculative lane #{idx} passed; queued for ordered promotion."
+                )),
+                failing_checks: Some(Vec::new()),
+                batch_id: Some(None),
+                failure_card: None,
+            })
+            .await;
+    }
+
+    for idx in &resolution.promote_indices {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let lane = &lanes[*idx];
+        match run_single_entry_with_retry(
+            deps,
+            profile,
+            &lane.entry,
+            cancel.clone(),
+            &mut report,
+            "speculative train promotion step",
+        )
+        .await
+        {
+            SingleRunOutcome::Merged => {}
+            SingleRunOutcome::Dequeued | SingleRunOutcome::Requeued => break,
+            SingleRunOutcome::Waiting => {
+                // Predecessor entered `waiting_checks` (pending external checks) or was
+                // concurrently cancelled: remaining `Passed` lanes stay durable in SQLite
+                // and promote automatically once this PR settles.
+                report.advanced += 1;
+                break;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Outcome of a standalone `order-up-pr verify` run (`LAB-165`).
+#[derive(Debug, Clone)]
+pub(crate) enum PrVerifyOutcome {
+    AlreadyVerified {
+        receipt_id: i64,
+        base_sha: String,
+        tree_sha: String,
+    },
+    Passed {
+        receipt_id: Option<i64>,
+        base_sha: String,
+        tree_sha: String,
+        passed_stages: Vec<String>,
+    },
+    Failed {
+        stage: String,
+        detail: String,
+    },
+    Cancelled,
+}
+
+/// Run Order Up's isolated verifier for an open PR branch (`order-up-pr verify`),
+/// minting a trusted `VerificationReceipt` (`source = pr_verify`, `tier = pr`) on pass
+/// so Land Queue can promote the exact `(target_id, base_sha, tree_sha, policy_hash,
+/// profile_hash)` directly without re-running the verifier from scratch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_standalone_pr_verify(
+    deps: &LandQueueDeps,
+    target_id: &str,
+    profile: &TargetProfile,
+    pr_number: u64,
+    branch: &str,
+    expected_head: &str,
+    log_path: &Path,
+    cancel: CancellationToken,
+) -> Result<PrVerifyOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(PrVerifyOutcome::Cancelled);
+    }
+    let verify_uuid = Uuid::new_v4().hyphenated().to_string();
+    let remote_url = deps
+        .config
+        .repositories
+        .get(target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+    let work_dir = deps
+        .config
+        .state
+        .join("verify")
+        .join(target_id)
+        .join(format!("pr-{pr_number}-{}", &verify_uuid[..8]));
+    if work_dir.exists() {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+    let _work_dir_guard = WorkDirGuard(work_dir.clone());
+    deps.git
+        .prepare_checkout(
+            &deps.config.state,
+            target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote_url,
+            &work_dir,
+        )
+        .await?;
+    let latest_base = deps.git.rev_parse(&work_dir, "HEAD").await?;
+    let pr_head = deps
+        .git
+        .fetch_branch(&work_dir, &remote_url, branch)
+        .await?;
+    if pr_head != expected_head {
+        anyhow::bail!(
+            "PR #{pr_number} moved before verification started (expected {}, fetched {})",
+            &expected_head[..expected_head.len().min(8)],
+            &pr_head[..pr_head.len().min(8)]
+        );
+    }
+    deps.git.checkout_detach(&work_dir, &pr_head).await?;
+
+    let base_sha = deps
+        .git
+        .merge_base(&work_dir, &latest_base, &pr_head)
+        .await?;
+    let tree_sha = deps
+        .git
+        .rev_parse(&work_dir, &format!("{pr_head}^{{tree}}"))
+        .await?;
+    let patch_id = deps
+        .git
+        .patch_id(&work_dir, &base_sha, &pr_head)
+        .await
+        .unwrap_or_default();
+    let changed_paths = deps
+        .git
+        .diff_name_only(&work_dir, &base_sha, &pr_head)
+        .await?;
+    let protected = crate::integrity::protected_paths(&changed_paths);
+    if !protected.is_empty() {
+        anyhow::bail!(
+            "Verification policy changes require manual review ({})",
+            protected.join(", ")
+        );
+    }
+
+    let fallback = deps.config.resolve_target_manifest(profile);
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let policy = plan_from_repo_with_fallback(
+        deps.runner.as_ref(),
+        &work_dir,
+        &base_sha,
+        deps.config.types_dir.as_deref(),
+        fallback_ref,
+    )
+    .await?;
+    let profile_hash = profile.digest();
+
+    if let Ok(Some(existing)) = deps
+        .db
+        .latest_verification_receipt(target_id, &base_sha, &tree_sha, &policy.hash, &profile_hash)
+        .await
+    {
+        if crate::integrity::protected_paths(&existing.changed_paths).is_empty()
+            && can_promote_verification_receipt(
+                &existing,
+                target_id,
+                &base_sha,
+                &tree_sha,
+                &policy.hash,
+                &profile_hash,
+                VerificationTier::Pr,
+            )
+        {
+            if let Some(status_context) = profile.effective_status_context() {
+                let _ = deps
+                    .github
+                    .set_commit_status(
+                        &profile.repository,
+                        &pr_head,
+                        "success",
+                        status_context,
+                        "Configured builder checks passed (verified receipt reused)",
+                    )
+                    .await;
+            }
+            return Ok(PrVerifyOutcome::AlreadyVerified {
+                receipt_id: existing.id,
+                base_sha,
+                tree_sha,
+            });
+        }
+    }
+
+    let all_quick = policy.runnable("quick");
+    let quick_scope = crate::scope::resolve_scope_for_stages(
+        &policy,
+        &all_quick,
+        Some(work_dir.as_path()),
+        Some(&changed_paths),
+        "quick",
+    );
+    let (quick_stages, _) = crate::scope::partition_stages_by_scope(all_quick, &quick_scope);
+    let all_verif = policy.verification_stages()?;
+    let verif_scope = crate::scope::resolve_scope_for_stages(
+        &policy,
+        &all_verif,
+        Some(work_dir.as_path()),
+        Some(&changed_paths),
+        "verification",
+    );
+    let (verif_stages, _) = crate::scope::partition_stages_by_scope(all_verif, &verif_scope);
+    let scope_json = verif_scope.to_receipt_json();
+    let quick_keys: Vec<String> = quick_stages.iter().map(|(k, _)| k.clone()).collect();
+    let verif_keys: Vec<String> = verif_stages.iter().map(|(k, _)| k.clone()).collect();
+    let mut passed_stages = quick_keys.clone();
+    passed_stages.extend(verif_keys.iter().cloned());
+
+    let bundle_name = format!("{verify_uuid}-1-candidate.bundle");
+    let bundle_path = deps
+        .git
+        .create_bundle_atomic(&work_dir, &deps.inputs_dir, &bundle_name)
+        .await?;
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("run_id".into(), json!(verify_uuid));
+    payload.insert("base".into(), json!(base_sha));
+    payload.insert("profile_hash".into(), json!(profile_hash));
+    payload.insert("stage_hash".into(), json!(policy.hash));
+    payload.insert("bundle".into(), json!(bundle_path));
+    if let Some(ref m) = policy.manifest {
+        payload.insert("manifest".into(), json!(m));
+    }
+    if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
+        payload.insert("repository".into(), json!(profile.repository));
+    }
+
+    let pr_telemetry_ctx = crate::scope::PhaseTelemetryContext {
+        target_id,
+        repository: &profile.repository,
+        source: order_up_core::land_queue::PhaseTelemetrySource::PrVerify,
+        tier: &verif_scope.tier,
+        run_id: None,
+        pr_number: Some(pr_number),
+        head_sha: Some(&pr_head),
+    };
+
+    if !quick_keys.is_empty() {
+        if cancel.is_cancelled() {
+            return Ok(PrVerifyOutcome::Cancelled);
+        }
+        let quick_req = VerifierRequest {
+            head: pr_head.clone(),
+            phase: "quick".to_owned(),
+            target_id: Some(target_id.to_owned()),
+            expected_stages: quick_keys.clone(),
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload: payload.clone(),
+        };
+        let quick_started = Instant::now();
+        match deps
+            .verifier
+            .run(
+                &quick_req,
+                log_path,
+                VerifierLimits::default(),
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(VerificationOutcome::Passed(maybe_ev)) => {
+                let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let entries = crate::scope::build_phase_telemetry_requests(
+                    &pr_telemetry_ctx,
+                    Some(&quick_scope),
+                    &quick_keys,
+                    maybe_ev.as_ref(),
+                    elapsed_ms,
+                    true,
+                    None,
+                );
+                let _ = deps.db.record_phase_telemetry(entries).await;
+            }
+            Ok(VerificationOutcome::StageFailed(ev)) => {
+                let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let stage = ev
+                    .failed_stage
+                    .clone()
+                    .unwrap_or_else(|| "quick".to_owned());
+                let entries = crate::scope::build_phase_telemetry_requests(
+                    &pr_telemetry_ctx,
+                    Some(&quick_scope),
+                    &quick_keys,
+                    Some(&ev),
+                    elapsed_ms,
+                    false,
+                    Some(&stage),
+                );
+                let _ = deps.db.record_phase_telemetry(entries).await;
+                return Ok(PrVerifyOutcome::Failed {
+                    stage,
+                    detail: ev.tail,
+                });
+            }
+            Err(_) if cancel.is_cancelled() => return Ok(PrVerifyOutcome::Cancelled),
+            Err(err) => return Err(map_verifier_run_error(err, log_path).into()),
+        }
+    } else if !quick_scope.skipped_phases.is_empty() {
+        let entries = crate::scope::build_phase_telemetry_requests(
+            &pr_telemetry_ctx,
+            Some(&quick_scope),
+            &[],
+            None,
+            0,
+            true,
+            None,
+        );
+        let _ = deps.db.record_phase_telemetry(entries).await;
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(PrVerifyOutcome::Cancelled);
+    }
+
+    let verif_req = VerifierRequest {
+        head: pr_head.clone(),
+        phase: "verification".to_owned(),
+        target_id: Some(target_id.to_owned()),
+        expected_stages: verif_keys.clone(),
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload,
+    };
+    let verif_started = Instant::now();
+    match deps
+        .verifier
+        .run(
+            &verif_req,
+            log_path,
+            VerifierLimits::default(),
+            cancel.clone(),
+        )
+        .await
+    {
+        Ok(VerificationOutcome::Passed(maybe_ev)) => {
+            if cancel.is_cancelled() {
+                return Ok(PrVerifyOutcome::Cancelled);
+            }
+            let elapsed_ms = verif_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let entries = crate::scope::build_phase_telemetry_requests(
+                &pr_telemetry_ctx,
+                Some(&verif_scope),
+                &verif_keys,
+                maybe_ev.as_ref(),
+                elapsed_ms,
+                true,
+                None,
+            );
+            let _ = deps.db.record_phase_telemetry(entries).await;
+            let receipt_id = deps
+                .db
+                .record_verification_receipt(RecordVerificationReceiptRequest {
+                    target_id: target_id.to_owned(),
+                    repository: profile.repository.clone(),
+                    base_sha: base_sha.clone(),
+                    commit_sha: pr_head.clone(),
+                    tree_sha: tree_sha.clone(),
+                    policy_hash: policy.hash,
+                    profile_hash,
+                    tier: VerificationTier::Pr,
+                    source: VerificationReceiptSource::PrVerify,
+                    patch_id: (!patch_id.is_empty()).then_some(patch_id),
+                    changed_paths,
+                    passed_stages: passed_stages.clone(),
+                    scope_json,
+                    run_id: None,
+                    pr_number: Some(pr_number),
+                })
+                .await?;
+            if let Some(status_context) = profile.effective_status_context() {
+                let _ = deps
+                    .github
+                    .set_commit_status(
+                        &profile.repository,
+                        &pr_head,
+                        "success",
+                        status_context,
+                        "Configured builder checks passed (order-up-pr verify)",
+                    )
+                    .await;
+            }
+            Ok(PrVerifyOutcome::Passed {
+                receipt_id,
+                base_sha,
+                tree_sha,
+                passed_stages,
+            })
+        }
+        Ok(VerificationOutcome::StageFailed(ev)) => {
+            let elapsed_ms = verif_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let stage = ev
+                .failed_stage
+                .clone()
+                .unwrap_or_else(|| "verification".to_owned());
+            let entries = crate::scope::build_phase_telemetry_requests(
+                &pr_telemetry_ctx,
+                Some(&verif_scope),
+                &verif_keys,
+                Some(&ev),
+                elapsed_ms,
+                false,
+                Some(&stage),
+            );
+            let _ = deps.db.record_phase_telemetry(entries).await;
+            Ok(PrVerifyOutcome::Failed {
+                stage,
+                detail: ev.tail,
+            })
+        }
+        Err(_) if cancel.is_cancelled() => Ok(PrVerifyOutcome::Cancelled),
+        Err(err) => Err(map_verifier_run_error(err, log_path).into()),
+    }
+}
+
+#[cfg(test)]
+mod stack_plan_tests {
+    use super::*;
+
+    fn entry(pr: u64, stack_base: Option<&str>) -> LandQueueEntry {
+        LandQueueEntry {
+            id: pr as i64,
+            repository: "o/r".into(),
+            target_id: "t".into(),
+            pr_number: pr,
+            pr_url: String::new(),
+            branch: format!("b{pr}"),
+            base_branch: "main".into(),
+            queued_head: "h".into(),
+            rebased_head: None,
+            patch_id: None,
+            run_id: None,
+            state: LandQueueState::Queued,
+            reason: String::new(),
+            failing_checks: Vec::new(),
+            batch_id: None,
+            queued_by: "u".into(),
+            queued_at: String::new(),
+            updated_at: String::new(),
+            depends_on_pr: None,
+            stack_base: stack_base.map(str::to_owned),
+            failure_card: None,
+        }
+    }
+
+    #[test]
+    fn stack_child_is_excluded_from_planning_when_not_first() {
+        let v = plannable_entries(&[entry(1, None), entry(2, Some("a")), entry(3, None)]);
+        assert_eq!(
+            v.iter().map(|e| e.pr_number).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn stack_child_at_head_is_planned_alone() {
+        let v = plannable_entries(&[entry(2, Some("a")), entry(1, None), entry(3, None)]);
+        assert_eq!(v.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn plain_queue_is_unchanged() {
+        let v = plannable_entries(&[entry(1, None), entry(3, None)]);
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn classify_land_exec_error_distinguishes_permanent_and_transient() {
+        let cancel = CancellationToken::new();
+        let transient = anyhow::Error::new(AdapterError::unavailable("GitHub 503"));
+        assert_eq!(
+            classify_land_exec_error(&transient, &cancel),
+            LandExecErrorClass::Transient
+        );
+
+        let refused = anyhow::Error::new(AdapterError::refused(
+            None,
+            "Verification policy changes require manual review",
+        ));
+        assert_eq!(
+            classify_land_exec_error(&refused, &cancel),
+            LandExecErrorClass::PolicyRefusal
+        );
+
+        let policy_msg = anyhow::anyhow!("Verification policy changes require manual review");
+        assert_eq!(
+            classify_land_exec_error(&policy_msg, &cancel),
+            LandExecErrorClass::PolicyRefusal
+        );
+
+        let conflict = anyhow::anyhow!("REBASE_CONFLICT: no recorded parent head is an ancestor");
+        assert_eq!(
+            classify_land_exec_error(&conflict, &cancel),
+            LandExecErrorClass::Conflict
+        );
+
+        let cancelled_err = anyhow::Error::new(AdapterError::Cancelled {
+            operation: "verification".into(),
+        });
+        assert_eq!(
+            classify_land_exec_error(&cancelled_err, &cancel),
+            LandExecErrorClass::Cancelled
+        );
+
+        cancel.cancel();
+        assert_eq!(
+            classify_land_exec_error(&transient, &cancel),
+            LandExecErrorClass::Cancelled
+        );
+    }
+
+    #[test]
+    fn map_verifier_run_error_detects_policy_refusal_from_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("verifier.log");
+        std::fs::write(
+            &log_path,
+            "running check...\nVerification policy changes require manual review\n",
+        )
+        .unwrap();
+        let err = AdapterError::CommandFailed {
+            program: "paseo-factory-check".into(),
+            code: Some(1),
+            stderr_tail: "Verification failed. The latest output is in this task's run log.".into(),
+        };
+        let mapped = map_verifier_run_error(err, &log_path);
+        assert!(
+            matches!(mapped, AdapterError::Refused { ref message, .. } if message.contains("Verification policy changes require manual review")),
+            "expected Refused, got {mapped:?}"
+        );
+
+        let transient_log = dir.path().join("transient.log");
+        std::fs::write(&transient_log, "error: out of memory\n").unwrap();
+        let err2 = AdapterError::CommandFailed {
+            program: "paseo-factory-check".into(),
+            code: Some(1),
+            stderr_tail: "Verification failed.".into(),
+        };
+        let mapped2 = map_verifier_run_error(err2, &transient_log);
+        assert!(matches!(mapped2, AdapterError::CommandFailed { .. }));
+    }
+
+    #[test]
+    fn group_entries_by_repository_buckets_same_repo_targets_case_insensitively() {
+        let mut e1 = entry(1, None);
+        e1.target_id = "shared-main".into();
+        e1.repository = "Owner/Shared".into();
+
+        let mut e2 = entry(2, None);
+        e2.target_id = "shared-release".into();
+        e2.repository = "owner/shared".into();
+
+        let mut e3 = entry(3, None);
+        e3.target_id = "other".into();
+        e3.repository = "owner/other".into();
+
+        let mut e4 = entry(4, None);
+        e4.target_id = "removed-target".into();
+        e4.repository = "OWNER/SHARED".into();
+
+        let grouped = group_entries_by_repository(vec![e1, e2, e3, e4]);
+        assert_eq!(grouped.len(), 2);
+        let shared_targets: Vec<&str> = grouped["owner/shared"]
+            .iter()
+            .map(|(tid, _)| tid.as_str())
+            .collect();
+        assert_eq!(
+            shared_targets,
+            vec!["removed-target", "shared-main", "shared-release"]
+        );
+        let other_targets: Vec<&str> = grouped["owner/other"]
+            .iter()
+            .map(|(tid, _)| tid.as_str())
+            .collect();
+        assert_eq!(other_targets, vec!["other"]);
+    }
+
+    #[test]
+    fn order_repositories_fairly_puts_unscheduled_and_oldest_first() {
+        let mk = |repo: &str| RepositoryLandWork {
+            repo_key: repo.into(),
+            target_ids: BTreeSet::new(),
+            entry_ids: BTreeSet::new(),
+            target_work: Vec::new(),
+        };
+        let mut items = vec![
+            mk("owner/repo-a"),
+            mk("owner/repo-b"),
+            mk("owner/repo-c"),
+            mk("owner/repo-d"),
+        ];
+        let mut last = BTreeMap::new();
+        last.insert("owner/repo-a".to_owned(), 3);
+        last.insert("owner/repo-b".to_owned(), 1);
+        last.insert("owner/repo-c".to_owned(), 2);
+        // `owner/repo-d` has never been dispatched (`None`).
+        order_repositories_fairly(&mut items, &last);
+        let order: Vec<&str> = items.iter().map(|w| w.repo_key.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "owner/repo-d",
+                "owner/repo-b",
+                "owner/repo-c",
+                "owner/repo-a"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn try_carry_verification_receipt_uses_real_merge_tree_and_falls_back_ok_none_on_errors()
+    {
+        use order_up_adapters::command::TokioCommandRunner;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_cmd = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let write_repo = |rel: &str, body: &str| {
+            let p = repo.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        };
+        let commit_all = |msg: &str| -> String {
+            git_cmd(&["add", "-A"]);
+            git_cmd(&["commit", "-q", "--no-gpg-sign", "-m", msg]);
+            git_cmd(&["rev-parse", "HEAD"])
+        };
+
+        git_cmd(&["init", "-q", "-b", "main"]);
+        git_cmd(&["config", "user.name", "Test"]);
+        git_cmd(&["config", "user.email", "test@example.com"]);
+        let manifest = r#"version = 2
+
+[scope]
+cargo_workspace = true
+
+[stages.test]
+name = "Workspace tests"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+"#;
+        write_repo(".order-up.toml", manifest);
+        write_repo("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        write_repo(
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_repo("crates/b/src/lib.rs", "pub fn b() -> i32 { 1 }\n");
+        write_repo(
+            "crates/c/Cargo.toml",
+            "[package]\nname = \"pkg-c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_repo("crates/c/src/lib.rs", "pub fn c() -> i32 { 1 }\n");
+        let old_base = commit_all("chore: seed workspace");
+
+        // PR branch edits disjoint crate `pkg-b`.
+        git_cmd(&["checkout", "-q", "-b", "pr-branch", &old_base]);
+        write_repo("crates/b/src/lib.rs", "pub fn b() -> i32 { 2 }\n");
+        let pr_head = commit_all("feat(b): update b");
+        let pre_rebase_tree = git_cmd(&["rev-parse", &format!("{pr_head}^{{tree}}")]);
+
+        // Main moves ahead on disjoint crate `pkg-c`.
+        git_cmd(&["checkout", "-q", "main"]);
+        write_repo("crates/c/src/lib.rs", "pub fn c() -> i32 { 2 }\n");
+        let latest_base = commit_all("feat(c): update c");
+
+        // Rebase pr-branch onto latest_base to get the true rebased tree.
+        git_cmd(&["checkout", "-q", "-b", "rebased", &pr_head]);
+        git_cmd(&["rebase", "-q", "--no-gpg-sign", &latest_base]);
+        let actual_tree = git_cmd(&["rev-parse", "HEAD^{tree}"]);
+
+        let policy = crate::stages::parse_manifest(
+            Some(manifest),
+            None,
+            Some(crate::stages::MANIFEST),
+            None,
+            None,
+        )
+        .unwrap();
+        let pr_paths = vec!["crates/b/src/lib.rs".to_owned()];
+        let pr_scope =
+            crate::scope::resolve_scope(&policy, Some(&repo), Some(&pr_paths), "verification");
+
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 32, None)
+            .await
+            .unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_cancel_bg = writer_cancel.clone();
+        let writer_handle = tokio::spawn(async move {
+            let _ = writer.run(writer_cancel_bg).await;
+        });
+
+        let profile_hash = "profile-hash-1";
+        let receipt_id = db
+            .record_verification_receipt(RecordVerificationReceiptRequest {
+                target_id: "t".to_owned(),
+                repository: "o/r".to_owned(),
+                base_sha: old_base.clone(),
+                commit_sha: pr_head.clone(),
+                tree_sha: pre_rebase_tree.clone(),
+                policy_hash: policy.hash.clone(),
+                profile_hash: profile_hash.to_owned(),
+                tier: VerificationTier::Pr,
+                source: VerificationReceiptSource::PrVerify,
+                patch_id: None,
+                changed_paths: pr_paths.clone(),
+                passed_stages: vec!["test".to_owned()],
+                scope_json: pr_scope.to_receipt_json(),
+                run_id: None,
+                pr_number: Some(11),
+            })
+            .await
+            .unwrap();
+
+        let git = GitOps::new(Arc::new(TokioCommandRunner));
+        let e = entry(11, None);
+
+        // 1. Real clean `git merge-tree` + disjoint crates -> Ok(Some((prior, carried_scope_json))).
+        let ok = try_carry_verification_receipt_with(
+            &git,
+            &db,
+            &e,
+            &repo,
+            &old_base,
+            &latest_base,
+            &pr_head,
+            &pre_rebase_tree,
+            &actual_tree,
+            &pr_paths,
+            &policy,
+            profile_hash,
+        )
+        .await
+        .expect("clean merge-tree carry must not error");
+        let (prior, carried_json) = ok.expect("disjoint clean merge-tree must be eligible");
+        assert_eq!(Some(prior.id), receipt_id);
+        let (carry_base, carry_tree) =
+            order_up_core::land_queue::parse_carry_metadata_from_scope_json(&carried_json);
+        assert_eq!(carry_base.as_deref(), Some(old_base.as_str()));
+        assert_eq!(carry_tree.as_deref(), Some(pre_rebase_tree.as_str()));
+
+        // 2. Conflicting `git merge-tree` -> Ok(None).
+        git_cmd(&["checkout", "-q", "main"]);
+        write_repo("crates/b/src/lib.rs", "pub fn b() -> i32 { 999 }\n");
+        let conflicting_base = commit_all("feat(b): conflict on main");
+        let conflict_res = try_carry_verification_receipt_with(
+            &git,
+            &db,
+            &e,
+            &repo,
+            &old_base,
+            &conflicting_base,
+            &pr_head,
+            &pre_rebase_tree,
+            &actual_tree,
+            &pr_paths,
+            &policy,
+            profile_hash,
+        )
+        .await
+        .expect("conflict must return Ok(None), never Err");
+        assert!(conflict_res.is_none());
+
+        // 3. Error fallback (`is_ancestor` fails on bogus non-repo dir) -> Ok(None), never Err!
+        let missing_dir = tmp.path().join("does-not-exist");
+        let git_err_res = try_carry_verification_receipt_with(
+            &git,
+            &db,
+            &e,
+            &missing_dir,
+            &old_base,
+            &latest_base,
+            &pr_head,
+            &pre_rebase_tree,
+            &actual_tree,
+            &pr_paths,
+            &policy,
+            profile_hash,
+        )
+        .await
+        .expect("is_ancestor error must fall back to Ok(None), never Err");
+        assert!(git_err_res.is_none());
+
+        // 4. Error fallback (DB writer closed -> receipt lookup fails) -> Ok(None), never Err!
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+        let db_err_res = try_carry_verification_receipt_with(
+            &git,
+            &db,
+            &e,
+            &repo,
+            &old_base,
+            &latest_base,
+            &pr_head,
+            &pre_rebase_tree,
+            &actual_tree,
+            &pr_paths,
+            &policy,
+            profile_hash,
+        )
+        .await
+        .expect("DB lookup error must fall back to Ok(None), never Err");
+        assert!(db_err_res.is_none());
+    }
+}

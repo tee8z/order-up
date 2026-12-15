@@ -1,0 +1,556 @@
+//! Open PR lifecycle observer, CI diagnostics, owner feedback refresher, and
+//! late abandoned-publication watcher (`pipeline.py::watch_open_prs` &
+//! `watch_abandoned_publication`).
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use order_up_adapters::github::{detect_successful_rerun, parse_pr_url, GitHub, PullRequestState};
+use order_up_adapters::tracker::{CreateIssueRequest, Tracker};
+use order_up_core::config::ProjectRegistry;
+use order_up_core::format_utc_seconds;
+use order_up_db::{
+    OrderUpWriteDb, PrFlakeCheckRequest, RecordTerminalPrRequest, RecordTestOutcomeRequest,
+    RecordWorkLessonRequest, UpdateRunFieldsRequest, UpsertDeliveryPrRequest,
+    UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
+};
+
+use crate::pipeline::{clip_lesson_summary, lesson_scope_for_file};
+
+/// Inspect all runs currently in `pr_open`: settle merged/closed PRs atomically,
+/// refresh owner reviews + required CI diagnostics, and record flaky test reruns.
+pub async fn watch_open_prs(
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    tracker: &dyn Tracker,
+    registry: &ProjectRegistry,
+    owner: &str,
+    now: OffsetDateTime,
+) -> Result<usize> {
+    let open_runs = db.runs_in_stages(&["pr_open"]).await?;
+    let mut settled = 0usize;
+    let observed_str = format_utc_seconds(now);
+    let now_unix = now.unix_timestamp() as f64;
+    let mut cached_projects: Option<BTreeMap<String, i64>> = None;
+
+    for run in open_runs {
+        let Some(ref url) = run.pr_url else {
+            continue;
+        };
+        let Ok(pr) = github.view_pr(url).await else {
+            continue;
+        };
+
+        if pr.state == PullRequestState::Open {
+            let tracked_head = run
+                .published_head
+                .as_deref()
+                .or(run.head.as_deref())
+                .unwrap_or_default();
+            if tracked_head.len() != 40 {
+                continue;
+            }
+            let Ok((repo_lower, number)) = parse_pr_url(url) else {
+                continue;
+            };
+            let Some(profile) = registry.targets.get(&run.target_id) else {
+                continue;
+            };
+            if !profile.repository.eq_ignore_ascii_case(&repo_lower) {
+                continue;
+            }
+
+            if pr.head_ref_oid.len() == 40 {
+                let observed_head = pr.head_ref_oid.as_str();
+                if observed_head != tracked_head {
+                    // PR was cleanly rebased (or updated); keep tracking its live tip instead
+                    // of going blind on CI diagnostics, owner feedback, and flake detection.
+                    let _ = db
+                        .update_run_fields(UpdateRunFieldsRequest {
+                            run_id: run.id.clone(),
+                            published_head: Some(observed_head.to_owned()),
+                            ..Default::default()
+                        })
+                        .await;
+                }
+                let tracked_head = observed_head;
+                if let Ok(feedback) = github
+                    .owner_reviews(&profile.repository, number, tracked_head, owner)
+                    .await
+                {
+                    let reviews_json = serde_json::to_string(&feedback.reviews)?;
+                    let _ = db
+                        .upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
+                            run_id: run.id.clone(),
+                            attempt: run.attempt,
+                            head: tracked_head.to_owned(),
+                            pr_url: url.clone(),
+                            owner: owner.to_owned(),
+                            observed: observed_str.clone(),
+                            reviews_json,
+                        })
+                        .await;
+
+                    let mut pr_lessons = Vec::new();
+                    for review in &feedback.reviews {
+                        let explicitness = if review.state.eq_ignore_ascii_case("CHANGES_REQUESTED")
+                        {
+                            "instructed"
+                        } else {
+                            "stated"
+                        };
+                        let created_at = (!review.submitted_at.trim().is_empty()).then(|| {
+                            OffsetDateTime::parse(
+                                review.submitted_at.trim(),
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .map(format_utc_seconds)
+                            .unwrap_or_else(|_| review.submitted_at.trim().to_owned())
+                        });
+                        let review_body = clip_lesson_summary(&review.body, 800);
+                        if !review_body.is_empty() {
+                            pr_lessons.push(RecordWorkLessonRequest {
+                                id: Some(format!(
+                                    "pr-review:{}:{}:{}",
+                                    run.id, run.attempt, review.id
+                                )),
+                                target_id: run.target_id.clone(),
+                                run_id: Some(run.id.clone()),
+                                attempt: Some(run.attempt),
+                                issue_ref: (!run.identifier.is_empty())
+                                    .then(|| run.identifier.clone()),
+                                pr_url: Some(url.clone()),
+                                source_kind: "pr_comment".to_owned(),
+                                explicitness: explicitness.to_owned(),
+                                scope: "repo".to_owned(),
+                                rule_ref: None,
+                                repeat_violation: false,
+                                deterministic_check_candidate: false,
+                                summary: format!("PR review ({}): {review_body}", review.state),
+                                file_path: None,
+                                created_at: created_at.clone(),
+                            });
+                        }
+                        for comment in &review.comments {
+                            let body = clip_lesson_summary(&comment.body, 800);
+                            if body.is_empty() {
+                                continue;
+                            }
+                            let scope = comment
+                                .path
+                                .as_deref()
+                                .map(lesson_scope_for_file)
+                                .unwrap_or("repo")
+                                .to_owned();
+                            pr_lessons.push(RecordWorkLessonRequest {
+                                id: Some(format!(
+                                    "pr-comment:{}:{}:{}",
+                                    run.id, run.attempt, comment.id
+                                )),
+                                target_id: run.target_id.clone(),
+                                run_id: Some(run.id.clone()),
+                                attempt: Some(run.attempt),
+                                issue_ref: (!run.identifier.is_empty())
+                                    .then(|| run.identifier.clone()),
+                                pr_url: Some(url.clone()),
+                                source_kind: "pr_comment".to_owned(),
+                                explicitness: explicitness.to_owned(),
+                                scope,
+                                rule_ref: None,
+                                repeat_violation: false,
+                                deterministic_check_candidate: false,
+                                summary: body,
+                                file_path: comment.path.clone(),
+                                created_at: created_at.clone(),
+                            });
+                        }
+                    }
+                    if !pr_lessons.is_empty() {
+                        if let Err(err) = db.record_work_lessons(pr_lessons).await {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                %err,
+                                "failed to record pr_comment work lessons"
+                            );
+                        }
+                    }
+                }
+
+                if let Ok(ci_report) = github
+                    .required_ci_checks(&profile.repository, number, tracked_head)
+                    .await
+                {
+                    let mut checks: BTreeMap<String, Value> = BTreeMap::new();
+                    for check in &ci_report.single_job_failures {
+                        let reason = github
+                            .diagnose_ci_failure(&profile.repository, tracked_head, check)
+                            .await
+                            .ok()
+                            .flatten();
+                        let name_clipped: String = check.name.chars().take(150).collect();
+                        checks.insert(
+                            check.database_id.to_string(),
+                            json!({
+                                "completed": check.completed_at,
+                                "name": name_clipped,
+                                "url": check.details_url,
+                                "reason": reason.map(|r| r.as_str()),
+                                "retry_after": if reason.is_some() { 0.0 } else { now.unix_timestamp() as f64 + 900.0 },
+                            }),
+                        );
+                    }
+                    let checks_json = serde_json::to_string(&checks)?;
+                    let _ = db
+                        .upsert_pr_ci_observation(UpsertPrCiObservationRequest {
+                            run_id: run.id.clone(),
+                            attempt: run.attempt,
+                            head: tracked_head.to_owned(),
+                            pr_url: url.clone(),
+                            observed: observed_str.clone(),
+                            checks_json,
+                        })
+                        .await;
+
+                    // Detect tests that failed on attempt N-1 and passed on rerun N.
+                    for jobs in ci_report.groups.values() {
+                        let Some(passed) = detect_successful_rerun(jobs) else {
+                            continue;
+                        };
+                        let check_id = passed.database_id as i64;
+                        let job_attempt = passed.run_attempt.unwrap_or(0) as i64;
+                        if let Ok(Some(retry_after)) = db
+                            .pr_flake_check_retry_after(
+                                &run.id,
+                                run.attempt,
+                                tracked_head,
+                                check_id,
+                                job_attempt,
+                            )
+                            .await
+                        {
+                            if retry_after == 0.0 || now_unix < retry_after {
+                                continue;
+                            }
+                        }
+
+                        match github
+                            .investigate_flaky_rerun(&profile.repository, tracked_head, passed)
+                            .await
+                        {
+                            Err(_) => {
+                                let _ = db
+                                    .upsert_pr_flake_check(PrFlakeCheckRequest {
+                                        run_id: run.id.clone(),
+                                        attempt: run.attempt,
+                                        head: tracked_head.to_owned(),
+                                        check_id,
+                                        job_attempt,
+                                        retry_after: now_unix + 900.0,
+                                    })
+                                    .await;
+                            }
+                            Ok(matches) => {
+                                let _ = db
+                                    .upsert_pr_flake_check(PrFlakeCheckRequest {
+                                        run_id: run.id.clone(),
+                                        attempt: run.attempt,
+                                        head: tracked_head.to_owned(),
+                                        check_id,
+                                        job_attempt,
+                                        retry_after: 0.0,
+                                    })
+                                    .await;
+                                if matches.is_empty() {
+                                    continue;
+                                }
+
+                                let outcomes: Vec<RecordTestOutcomeRequest> = matches
+                                    .iter()
+                                    .map(|m| RecordTestOutcomeRequest {
+                                        repository: profile.repository.clone(),
+                                        test_name: m.test.clone(),
+                                        source: "github_rerun_flake".to_owned(),
+                                        outcome: "flaky".to_owned(),
+                                        head: Some(tracked_head.to_owned()),
+                                        branch: run.published_branch.clone(),
+                                        run_id: Some(run.id.clone()),
+                                        detail_url: Some(m.passed_job_url.clone()),
+                                        observed_at: observed_str.clone(),
+                                    })
+                                    .collect();
+                                let _ = db.record_test_outcomes(outcomes).await;
+
+                                for m in &matches {
+                                    let source_key = format!(
+                                        "order-up:flake:{}:{}",
+                                        profile.repository.to_ascii_lowercase(),
+                                        m.test
+                                    );
+                                    if let Ok(Some(existing)) =
+                                        db.pr_flake_proposal(&source_key).await
+                                    {
+                                        if existing.issue.as_deref().is_some_and(|s| !s.is_empty())
+                                            || now_unix < existing.retry_after
+                                        {
+                                            continue;
+                                        }
+                                    }
+
+                                    let proposal_json = serde_json::to_string(&json!({
+                                        "repository": profile.repository,
+                                        "target_id": run.target_id,
+                                        "project": profile.project,
+                                        "profile_name": profile.name,
+                                        "source_issue": run.identifier,
+                                        "test": m.test,
+                                        "head": tracked_head,
+                                        "pr_url": url,
+                                        "failed_job_url": m.failed_job_url,
+                                        "passed_job_url": m.passed_job_url,
+                                        "attempt": m.attempt,
+                                    }))?;
+
+                                    if cached_projects.is_none() {
+                                        if let Ok(projects) = tracker.projects().await {
+                                            let map: BTreeMap<String, i64> = projects
+                                                .into_iter()
+                                                .map(|p| (p.identifier.to_ascii_uppercase(), p.id))
+                                                .collect();
+                                            cached_projects = Some(map);
+                                        }
+                                    }
+                                    let project_id = cached_projects.as_ref().and_then(|map| {
+                                        map.get(&profile.project.to_ascii_uppercase()).copied()
+                                    });
+
+                                    let mut created_ref: Option<String> = None;
+                                    let mut retry_after = now_unix + 900.0;
+                                    if let Some(pid) = project_id {
+                                        let req = CreateIssueRequest {
+                                            project_id: pid,
+                                            title: format!(
+                                                "Fix flaky test `{}` ({})",
+                                                m.test, profile.name
+                                            ),
+                                            description: format!(
+                                                "Detected flaky test `{}` in `{}`.\n\n\
+                                                 - Commit: `{}`\n\
+                                                 - Pull request: {}\n\
+                                                 - Source issue: {}\n\
+                                                 - Failed attempt: {}\n\
+                                                 - Passed rerun (attempt {}): {}\n",
+                                                m.test,
+                                                profile.repository,
+                                                tracked_head,
+                                                url,
+                                                run.identifier,
+                                                m.failed_job_url,
+                                                m.attempt,
+                                                m.passed_job_url,
+                                            ),
+                                            source: source_key.clone(),
+                                            labels: vec!["factory-proposed".to_owned()],
+                                        };
+                                        if let Ok(created) = tracker.create_issue(&req).await {
+                                            created_ref = Some(created.identifier);
+                                            retry_after = 0.0;
+                                        }
+                                    }
+                                    let _ = db
+                                        .upsert_pr_flake_proposal(
+                                            source_key,
+                                            proposal_json,
+                                            created_ref,
+                                            retry_after,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // PR reached terminal state (MERGED or CLOSED).
+        let terminal_stage = match pr.state {
+            PullRequestState::Merged => "merged",
+            PullRequestState::Closed => "closed",
+            PullRequestState::Open => unreachable!(),
+        };
+        let (Some(opened), Some(finished)) = (
+            pr.created_at,
+            if terminal_stage == "merged" {
+                pr.merged_at
+            } else {
+                pr.closed_at
+            },
+        ) else {
+            continue;
+        };
+
+        let delivery = parse_pr_url(url)
+            .ok()
+            .map(|(repo_lower, number)| UpsertDeliveryPrRequest {
+                issue_ref: run.identifier.clone(),
+                repository: repo_lower,
+                number: number as i64,
+                opened_at: format_utc_seconds(opened),
+                merged_at: pr.merged_at.map(format_utc_seconds),
+                closed_at: pr.closed_at.map(format_utc_seconds),
+                url: url.clone(),
+                observed_at: observed_str.clone(),
+            });
+
+        let accepted = db
+            .settle_terminal_pr(
+                RecordTerminalPrRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    expected_stage: run.stage.clone(),
+                    expected_pr_url: run.pr_url.clone(),
+                    terminal_stage: terminal_stage.to_owned(),
+                    pr_url: url.clone(),
+                    opened_at: format_utc_seconds(opened),
+                    finished_at: format_utc_seconds(finished),
+                },
+                delivery,
+            )
+            .await?;
+
+        if accepted {
+            settled += 1;
+        }
+    }
+
+    // Independently retry any transiently failed flake issue proposals once `retry_after` elapses.
+    if let Ok(due) = db.due_pr_flake_proposals(now_unix).await {
+        for row in due {
+            let Ok(val) = serde_json::from_str::<Value>(&row.proposal) else {
+                continue;
+            };
+            let (Some(repo), Some(test_name)) = (
+                val.get("repository").and_then(Value::as_str),
+                val.get("test").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let target_id = val
+                .get("target_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let project_code = val
+                .get("project")
+                .and_then(Value::as_str)
+                .or_else(|| registry.targets.get(target_id).map(|p| p.project.as_str()));
+            let Some(project_code) = project_code else {
+                continue;
+            };
+            if cached_projects.is_none() {
+                if let Ok(projects) = tracker.projects().await {
+                    let map: BTreeMap<String, i64> = projects
+                        .into_iter()
+                        .map(|p| (p.identifier.to_ascii_uppercase(), p.id))
+                        .collect();
+                    cached_projects = Some(map);
+                }
+            }
+            let Some(pid) = cached_projects
+                .as_ref()
+                .and_then(|map| map.get(&project_code.to_ascii_uppercase()).copied())
+            else {
+                let _ = db
+                    .upsert_pr_flake_proposal(row.source, row.proposal, None, now_unix + 900.0)
+                    .await;
+                continue;
+            };
+            let profile_name = val
+                .get("profile_name")
+                .and_then(Value::as_str)
+                .or_else(|| registry.targets.get(target_id).map(|p| p.name.as_str()))
+                .unwrap_or(repo);
+            let req = CreateIssueRequest {
+                project_id: pid,
+                title: format!("Fix flaky test `{test_name}` ({profile_name})"),
+                description: format!(
+                    "Detected flaky test `{test_name}` in `{repo}`.\n\n\
+                     - Commit: `{}`\n\
+                     - Pull request: {}\n\
+                     - Source issue: {}\n\
+                     - Failed attempt: {}\n\
+                     - Passed rerun (attempt {}): {}\n",
+                    val.get("head").and_then(Value::as_str).unwrap_or_default(),
+                    val.get("pr_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    val.get("source_issue")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    val.get("failed_job_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    val.get("attempt").and_then(Value::as_u64).unwrap_or(2),
+                    val.get("passed_job_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
+                source: row.source.clone(),
+                labels: vec!["factory-proposed".to_owned()],
+            };
+            match tracker.create_issue(&req).await {
+                Ok(created) => {
+                    let _ = db
+                        .upsert_pr_flake_proposal(
+                            row.source,
+                            row.proposal,
+                            Some(created.identifier),
+                            0.0,
+                        )
+                        .await;
+                }
+                Err(_) => {
+                    let _ = db
+                        .upsert_pr_flake_proposal(row.source, row.proposal, None, now_unix + 900.0)
+                        .await;
+                }
+            }
+        }
+    }
+
+    Ok(settled)
+}
+
+/// Inspect the oldest due abandoned publication for a late-appearing PR on GitHub.
+pub async fn watch_abandoned_publication(
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    now_unix: f64,
+) -> Result<bool> {
+    let Some(claim) = db.next_due_abandoned_publication(now_unix - 60.0).await? else {
+        return Ok(false);
+    };
+    db.mark_abandoned_checked(claim.run_id.clone(), now_unix)
+        .await?;
+    if let Some(found) = github
+        .find_branch_pr(
+            &claim.repository,
+            &claim.base_ref,
+            &claim.branch,
+            &claim.head,
+        )
+        .await?
+    {
+        db.record_late_abandoned_pr(
+            claim.run_id,
+            found.url,
+            found.state.as_str().to_ascii_lowercase(),
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}

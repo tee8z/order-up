@@ -1,0 +1,2196 @@
+//! Loopback read-only JSON API (`/api/v1/*`) for Paseo sidebar counts and read views.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use order_up_core::delivery::OrderRunsOverview;
+use order_up_core::evals::{
+    EvalCatalogResponse, EvalKind, EvalRunRecord, EvalRunSummary, ModelPerformanceReport,
+    ModelPerformanceRow,
+};
+use order_up_core::format_utc_seconds;
+use order_up_core::model::{OrderState, OrderSummary};
+use order_up_core::OrderUpError;
+use order_up_db::OrderLookup;
+use serde::{Deserialize, Serialize};
+
+use crate::actor::Actor;
+use crate::signals::collect_signals;
+use crate::state::AppState;
+
+fn json_ok<T: Serialize>(value: T) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(value),
+    )
+        .into_response()
+}
+
+fn api_error(state: &AppState, err: OrderUpError) -> Response {
+    let status = match &err {
+        OrderUpError::NotFound(_) => StatusCode::NOT_FOUND,
+        OrderUpError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        OrderUpError::Conflict(_) => StatusCode::CONFLICT,
+        _ => {
+            state.metrics.inc_errors();
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Serialize)]
+pub struct SummaryResponse {
+    #[serde(rename = "needsYouCount")]
+    pub needs_you_count: usize,
+    #[serde(rename = "activeRuns")]
+    pub active_runs: usize,
+    #[serde(rename = "openOrders")]
+    pub open_orders: usize,
+    #[serde(rename = "signalsCount")]
+    pub signals_count: usize,
+    #[serde(rename = "nightlyFailures")]
+    pub nightly_failures: usize,
+    #[serde(rename = "builderCoding")]
+    pub builder_coding: usize,
+    #[serde(rename = "builderRunning")]
+    pub builder_running: usize,
+    #[serde(rename = "builderWaiting")]
+    pub builder_waiting: usize,
+    pub hold: Option<String>,
+    pub observed: String,
+    #[serde(rename = "hostAlias", skip_serializing_if = "Option::is_none")]
+    pub host_alias: Option<String>,
+    #[serde(rename = "publicUrl", skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(rename = "fleetEnabled")]
+    pub fleet_enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DigestQuery {
+    pub hours: Option<u32>,
+    /// Optional comma-separated repository allowlist (`owner/repo,owner/repo2`).
+    /// When present, filtering is fail-closed: only runs mapped to listed repos are returned.
+    pub repos: Option<String>,
+}
+
+/// `GET /api/v1/digest` — read-only, non-sensitive rolling activity digest for
+/// this OrderUp instance, suitable for multi-instance / Litestream centralizer aggregation.
+pub async fn digest(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<DigestQuery>,
+) -> Response {
+    let now = state.now();
+    let window_hours = order_up_core::digest::clamp_window_hours(query.hours);
+    let allowed_repos: Option<std::collections::BTreeSet<String>> = query.repos.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    let registry = state.load_registry();
+    let runs = match state.db.all_runs().await {
+        Ok(r) => r,
+        Err(e) => return api_error(&state, e),
+    };
+    let payload = order_up_core::digest::build_activity_digest(
+        &runs,
+        &registry,
+        state.host_alias.as_deref(),
+        state.public_url.as_deref(),
+        now,
+        window_hours,
+        allowed_repos.as_ref(),
+    );
+    json_ok(payload)
+}
+
+/// `GET /api/v1/summary` — compact counts for Paseo sidebar badges.
+pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
+    let now = state.now();
+    let now_unix = now.unix_timestamp() as f64;
+    let registry = state.load_registry();
+    let (overview_res, open_orders_res, stored_res, flow_res, board, nightly_res) = tokio::join!(
+        state.db.runs_overview(now_unix),
+        state.db.list_orders(Some(OrderState::Open)),
+        state.db.stored_workstreams_board(),
+        state
+            .db
+            .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
+        state.order_up_board(),
+        state.db.nightly_sweep_state(),
+    );
+    let overview = match overview_res {
+        Ok(o) => o,
+        Err(e) => return api_error(&state, e),
+    };
+    let open_orders = match open_orders_res {
+        Ok(o) => o.len(),
+        Err(e) => return api_error(&state, e),
+    };
+    let stored_needs = stored_res
+        .ok()
+        .filter(|b| !b.pending)
+        .map_or(0, |b| b.needs_you_count);
+    let (hold, open_offers, observed) = match flow_res {
+        Ok(f) => {
+            let offers = f
+                .targets
+                .iter()
+                .flat_map(|t| &t.stations)
+                .flat_map(|s| &s.tickets)
+                .filter(|t| t.offer.is_some())
+                .count();
+            (f.shared.hold, offers, f.observed)
+        }
+        Err(_) => (None, 0, order_up_core::format_utc_seconds(now)),
+    };
+    let nightly_failures = nightly_res.ok().map_or(0, |n| n.failing_targets().len());
+    let needs_you_count = (overview.needs_call_count + open_offers).max(stored_needs);
+    let signals_count = overview.needs_call_count
+        + open_offers
+        + board.error_count
+        + board.attention_count
+        + board.stale.len()
+        + nightly_failures
+        + usize::from(hold.is_some());
+    json_ok(SummaryResponse {
+        needs_you_count,
+        active_runs: overview.active_count,
+        open_orders,
+        signals_count,
+        nightly_failures,
+        builder_coding: board.coding_count,
+        builder_running: board.running_count,
+        builder_waiting: board.waiting_count,
+        hold,
+        observed,
+        host_alias: state.host_alias.clone(),
+        public_url: state.public_url.clone(),
+        fleet_enabled: state.fleet.is_some(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct OverviewApiResponse {
+    pub runs: OrderRunsOverview,
+    #[serde(rename = "openOrders")]
+    pub open_orders: Vec<OrderSummary>,
+    pub observed: String,
+}
+
+/// `GET /api/v1/overview` — latest runs per issue plus open work orders.
+pub async fn overview(_actor: Actor, State(state): State<AppState>) -> Response {
+    let now = state.now();
+    let now_unix = now.unix_timestamp() as f64;
+    let (runs_res, orders_res) = tokio::join!(
+        state.db.runs_overview(now_unix),
+        state.db.list_orders(Some(OrderState::Open)),
+    );
+    let runs = match runs_res {
+        Ok(r) => r,
+        Err(e) => return api_error(&state, e),
+    };
+    let open_orders = match orders_res {
+        Ok(o) => o,
+        Err(e) => return api_error(&state, e),
+    };
+    json_ok(OverviewApiResponse {
+        runs,
+        open_orders,
+        observed: order_up_core::format_utc_seconds(now),
+    })
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FlowQuery {
+    pub target: Option<String>,
+    pub kind: Option<String>,
+}
+
+/// `GET /api/v1/flow` — value-stream flow map matching `flow_map.py::flow`.
+pub async fn flow(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<FlowQuery>,
+) -> Response {
+    let now = state.now();
+    let registry = state.load_registry();
+    let mut map = match state
+        .db
+        .flow_map(&registry, &state.limits, now, 7, &state.live_environments)
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => return api_error(&state, e),
+    };
+    if let Some(target_filter) = query.target.as_deref().filter(|s| !s.is_empty()) {
+        map.targets
+            .retain(|t| t.id == target_filter || t.name == target_filter);
+    }
+    if let Some(kind_filter) = query.kind.as_deref().filter(|s| !s.is_empty()) {
+        for target in &mut map.targets {
+            target
+                .routes
+                .retain(|r| r.kind.as_deref() == Some(kind_filter));
+            for st in &mut target.stations {
+                st.tickets
+                    .retain(|t| t.kind.as_deref() == Some(kind_filter));
+            }
+        }
+    }
+    json_ok(map)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OrdersQuery {
+    pub state: Option<String>,
+}
+
+/// `GET /api/v1/orders` — lists work orders, optionally filtered by `?state=open|done|cancelled`.
+pub async fn list_orders(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<OrdersQuery>,
+) -> Response {
+    let filter = match query.state.as_deref().filter(|s| !s.is_empty()) {
+        None => None,
+        Some("open") => Some(OrderState::Open),
+        Some("done") => Some(OrderState::Done),
+        Some("cancelled") => Some(OrderState::Cancelled),
+        Some(other) => {
+            return api_error(
+                &state,
+                OrderUpError::InvalidInput(format!("unknown order state: {other}")),
+            )
+        }
+    };
+    match state.db.list_orders(filter).await {
+        Ok(orders) => json_ok(orders),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/orders/{id}` — complete work-order detail matching `order_desk.py::detail`.
+pub async fn order_detail(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state
+        .db
+        .order_detail(OrderLookup::OrderId(id), &state.live_environments)
+        .await
+    {
+        Ok(detail) => json_ok(detail),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/orders/by-run/{run_id}` — complete work-order detail looked up by run ID.
+pub async fn order_detail_by_run(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match state
+        .db
+        .order_detail(OrderLookup::RunId(run_id), &state.live_environments)
+        .await
+    {
+        Ok(detail) => json_ok(detail),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/runs/{id}` — complete run detail (logbook, events, verdict, linked order).
+pub async fn run_detail(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_detail(&id, &state.live_environments).await {
+        Ok(Some(detail)) => json_ok(detail),
+        Ok(None) => api_error(&state, OrderUpError::NotFound(format!("run {id}"))),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/runs/{id}/checkpoints` — durable harness checkpoints and recent
+/// structured `attempt_events` for a run (`LAB-173`).
+pub async fn run_checkpoints(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_by_id(&id).await {
+        Ok(None) => return api_error(&state, OrderUpError::NotFound(format!("run {id}"))),
+        Err(e) => return api_error(&state, e),
+        Ok(Some(_)) => {}
+    }
+    let checkpoints = match state.db.list_run_checkpoints(&id, 25).await {
+        Ok(v) => v,
+        Err(e) => return api_error(&state, e),
+    };
+    let events = match state.db.list_attempt_events(&id, None, 100).await {
+        Ok(v) => v,
+        Err(e) => return api_error(&state, e),
+    };
+    let recon_rounds = state
+        .db
+        .rounds_for_run_kind(&id, "recon")
+        .await
+        .unwrap_or_default();
+    let replan_rounds = state
+        .db
+        .rounds_for_run_kind(&id, "replan")
+        .await
+        .unwrap_or_default();
+    let step_plan = order_up_controller::advisor::extract_latest_step_plan(&recon_rounds);
+    let replan = order_up_controller::checkpoints::extract_latest_replan(&replan_rounds);
+    json_ok(serde_json::json!({
+        "run_id": id,
+        "checkpoints": checkpoints,
+        "events": events,
+        "step_plan": step_plan,
+        "replan": replan,
+    }))
+}
+
+/// `GET /api/v1/workstreams` — stored workstreams board (`settings['order_up_board']`).
+pub async fn workstreams(_actor: Actor, State(state): State<AppState>) -> Response {
+    match state.db.stored_workstreams_board().await {
+        Ok(board) => json_ok(board),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/workstreams/{issue_ref}` — store-only attempt & transition history for one issue.
+pub async fn workstream_history(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(issue_ref): Path<String>,
+) -> Response {
+    let now = state.now();
+    match state.db.workstream_history(&issue_ref, now).await {
+        Ok(Some(history)) => json_ok(history),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("workstream {issue_ref}")),
+        ),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/signals` — unified operational signals snapshot.
+pub async fn signals(_actor: Actor, State(state): State<AppState>) -> Response {
+    match collect_signals(&state).await {
+        Ok(snap) => json_ok(snap),
+        Err(e) => api_error(&state, e),
+    }
+}
+
+/// `GET /api/v1/builder` — live `builder-board` JSON snapshot.
+pub async fn builder(_actor: Actor, State(state): State<AppState>) -> Response {
+    json_ok(state.order_up_board().await)
+}
+
+/// `GET /api/v1/operations/{id}` — inspect a `sole-writer` durable operation receipt
+/// (`queued`, `succeeded`, or `rejected`) across retries or restarts.
+pub async fn operation_status(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let op_id = match uuid::Uuid::parse_str(&id) {
+        Ok(u) if !u.is_nil() => u,
+        _ => {
+            return api_error(
+                &state,
+                OrderUpError::InvalidInput(format!("invalid durable operation ID: {id}")),
+            )
+        }
+    };
+    let receipt_res = if let Some(writer) = state.writer.as_ref() {
+        writer
+            .durable_operation_status(op_id)
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))
+    } else {
+        state.db.durable_operation_receipt(op_id).await
+    };
+    match receipt_res {
+        Ok(Some(receipt)) => json_ok(receipt),
+        Ok(None) => api_error(&state, OrderUpError::NotFound(format!("operation {op_id}"))),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback JSON write endpoints (gated by --read-write + loopback + X-Order-Up-Local)
+// ---------------------------------------------------------------------------
+
+fn api_write_error(state: &AppState, err: &order_up_db::OrderWriteError) -> Response {
+    use order_up_db::OrderWriteError;
+    use sole_writer::durable::SubmitError;
+    use sole_writer::WriteError;
+
+    if err.is_unavailable() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::RETRY_AFTER, "1"),
+            ],
+            Json(serde_json::json!({
+                "error": "write queue temporarily full; retry shortly",
+                "retryable": true,
+            })),
+        )
+            .into_response();
+    }
+
+    let (status, moved) = match err {
+        OrderWriteError::Domain(OrderUpError::RouteMoved(_)) => (StatusCode::CONFLICT, true),
+        OrderWriteError::Domain(OrderUpError::Forbidden(_)) => (StatusCode::FORBIDDEN, false),
+        OrderWriteError::Domain(OrderUpError::Conflict(_))
+        | OrderWriteError::Durable(SubmitError::Conflict) => (StatusCode::CONFLICT, false),
+        OrderWriteError::Domain(OrderUpError::NotFound(_)) => (StatusCode::NOT_FOUND, false),
+        OrderWriteError::Domain(OrderUpError::InvalidInput(_))
+        | OrderWriteError::Durable(SubmitError::Invalid) => (StatusCode::BAD_REQUEST, false),
+        OrderWriteError::Write(WriteError::OutcomeUnknown)
+        | OrderWriteError::Durable(SubmitError::Storage) => {
+            (StatusCode::SERVICE_UNAVAILABLE, false)
+        }
+        _ => {
+            state.metrics.inc_errors();
+            (StatusCode::INTERNAL_SERVER_ERROR, false)
+        }
+    };
+
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "error": err.to_string(),
+            "moved": moved,
+        })),
+    )
+        .into_response()
+}
+
+fn read_only_api_response() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [
+            (header::ALLOW, "GET, HEAD"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(serde_json::json!({ "error": "order-up-server is running in --read-only mode" })),
+    )
+        .into_response()
+}
+
+fn parse_request_actor(
+    explicit: Option<&str>,
+    fallback: &Actor,
+) -> Result<order_up_core::Actor, Response> {
+    let raw = explicit.unwrap_or_else(|| fallback.label());
+    order_up_core::Actor::parse(raw).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response()
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateOrderBody {
+    pub kind: String,
+    #[serde(default = "default_one")]
+    pub version: i64,
+    pub issue_id: i64,
+    pub identifier: String,
+    #[serde(default)]
+    pub target_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub split_from: Option<String>,
+}
+
+fn default_one() -> i64 {
+    1
+}
+
+/// `POST /api/v1/orders` — create a new work order from a recorded kind version.
+pub async fn create_order(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(body): Json<CreateOrderBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer
+        .create_order(order_up_db::CreateOrderRequest {
+            kind: body.kind,
+            version: body.version,
+            issue_id: body.issue_id,
+            identifier: body.identifier,
+            target_id: body.target_id,
+            title: body.title,
+            split_from: body.split_from,
+            order_id: None,
+        })
+        .await
+    {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(outcome),
+        )
+            .into_response(),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordStationBody {
+    pub station: String,
+    #[serde(default = "default_record_entry")]
+    pub entry: order_up_core::amendments::RecordEntry,
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub reason: String,
+    #[serde(default = "default_empty_obj")]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub expected_rev: Option<i64>,
+}
+
+fn default_record_entry() -> order_up_core::amendments::RecordEntry {
+    order_up_core::amendments::RecordEntry::Produced
+}
+
+fn default_empty_obj() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// `POST /api/v1/orders/{id}/record` — record station evidence or a decision (`Actor::permits` enforced).
+pub async fn record_station(
+    actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RecordStationBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let domain_actor = match parse_request_actor(body.actor.as_deref(), &actor) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    match writer
+        .record_station(order_up_db::RecordStationRequest {
+            order_id: id,
+            station_key: body.station,
+            entry: body.entry,
+            actor: domain_actor,
+            reason: body.reason,
+            payload: body.payload,
+            expected_rev: body.expected_rev,
+            live_environments: state.live_environments.clone(),
+        })
+        .await
+    {
+        Ok(outcome) => json_ok(outcome),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AmendRouteBody {
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub reason: String,
+    pub expected_rev: i64,
+    #[serde(flatten)]
+    pub action: order_up_db::AmendmentAction,
+}
+
+/// `POST /api/v1/orders/{id}/amend` — amend an order's route atomically at `expected_rev`.
+pub async fn amend_route(
+    actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AmendRouteBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let domain_actor = match parse_request_actor(body.actor.as_deref(), &actor) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    match writer
+        .amend_route(order_up_db::AmendRouteRequest {
+            order_id: id,
+            actor: domain_actor,
+            reason: body.reason,
+            expected_rev: body.expected_rev,
+            action: body.action,
+            live_environments: state.live_environments.clone(),
+        })
+        .await
+    {
+        Ok(outcome) => json_ok(outcome),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DecideOfferBody {
+    pub version: i64,
+    pub decision: order_up_db::OfferDecision,
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub reason: String,
+    pub expected_rev: i64,
+}
+
+/// `POST /api/v1/orders/{id}/offers/decide` — accept or decline an open version offer.
+pub async fn decide_offer(
+    actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DecideOfferBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let domain_actor = match parse_request_actor(body.actor.as_deref(), &actor) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    match writer
+        .decide_offer(order_up_db::DecideOfferRequest {
+            order_id: id,
+            version: body.version,
+            decision: body.decision,
+            actor: domain_actor,
+            reason: body.reason,
+            expected_rev: body.expected_rev,
+            live_environments: state.live_environments.clone(),
+        })
+        .await
+    {
+        Ok(outcome) => json_ok(outcome),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BeginSplitBody {
+    pub expected_rev: i64,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub project_id: i64,
+    pub parent_identifier: String,
+    pub reason: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+/// `POST /api/v1/orders/{id}/splits/begin` — durably journal and claim a split receipt.
+pub async fn begin_split(
+    actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<BeginSplitBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let domain_actor = match parse_request_actor(body.actor.as_deref(), &actor) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    match writer
+        .begin_split(order_up_db::BeginSplitRequest {
+            order_id: id,
+            expected_rev: body.expected_rev,
+            kind: body.kind,
+            title: body.title,
+            description: body.description,
+            project_id: body.project_id,
+            parent_identifier: body.parent_identifier,
+            reason: body.reason,
+            actor: domain_actor,
+        })
+        .await
+    {
+        Ok(receipt) => json_ok(receipt),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FinishSplitBody {
+    pub expected_rev: i64,
+    pub issue_id: i64,
+    pub identifier: String,
+    pub reason: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+/// `POST /api/v1/orders/{id}/splits/finish` — durably complete a split and create its child order.
+pub async fn finish_split(
+    actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<FinishSplitBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let domain_actor = match parse_request_actor(body.actor.as_deref(), &actor) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    match writer
+        .finish_split(order_up_db::FinishSplitRequest {
+            order_id: id,
+            expected_rev: body.expected_rev,
+            issue_id: body.issue_id,
+            identifier: body.identifier,
+            actor: domain_actor,
+            reason: body.reason,
+            live_environments: state.live_environments.clone(),
+        })
+        .await
+    {
+        Ok(receipt) => json_ok(receipt),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct BackfillBody {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// `POST /api/v1/backfill` — run one-time work-order backfill for pre-order runs.
+pub async fn backfill_runs(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(body): Json<BackfillBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer.backfill_runs(body.force).await {
+        Ok(outcome) => json_ok(outcome),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+/// `POST /api/v1/rpc` — loopback RPC dispatcher replacing `python3 factory.py rpc`.
+pub async fn controller_rpc(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(mut payload): Json<serde_json::Value>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up controller RPC is not enabled on this server instance."
+            })),
+        )
+            .into_response();
+    };
+    state.metrics.inc_writes();
+    if let Some(body) = payload.as_object_mut() {
+        body.remove("_paseo_thread");
+        if body.get("action").and_then(serde_json::Value::as_str) == Some("resolve_decision_chat") {
+            let server_id = state.paseo_server_id();
+            let link = body
+                .get("agent_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|agent| {
+                    order_up_board::board::paseo_thread_url(
+                        state.paseo_url.as_deref(),
+                        server_id.as_deref(),
+                        agent,
+                    )
+                    .or_else(|| {
+                        order_up_board::board::paseo_app_deep_link(server_id.as_deref(), agent)
+                    })
+                });
+            if let Some(link) = link {
+                body.insert("_paseo_thread".to_owned(), serde_json::Value::String(link));
+            }
+        }
+    }
+    match controller.handle_rpc(payload).await {
+        Ok(result) => json_ok(result),
+        Err(err) => {
+            if let Some(write_err) = err.downcast_ref::<order_up_db::OrderWriteError>() {
+                return api_write_error(&state, write_err);
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /api/v1/runs` — trackerless PA / orchestrator run intake (`enqueue_run`).
+pub async fn enqueue_run(
+    actor: Actor,
+    State(state): State<AppState>,
+    Json(mut payload): Json<serde_json::Value>,
+) -> Response {
+    let Some(obj) = payload.as_object_mut() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": "Expected a JSON object payload." })),
+        )
+            .into_response();
+    };
+    obj.insert("action".to_owned(), serde_json::json!("enqueue_run"));
+    controller_rpc(actor, State(state), Json(payload)).await
+}
+
+/// `POST /api/v1/runs/attach` — adopt an existing Paseo / Buzz sub-agent session (`attach_session`).
+pub async fn attach_run_session(
+    actor: Actor,
+    State(state): State<AppState>,
+    Json(mut payload): Json<serde_json::Value>,
+) -> Response {
+    let Some(obj) = payload.as_object_mut() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": "Expected a JSON object payload." })),
+        )
+            .into_response();
+    };
+    obj.insert("action".to_owned(), serde_json::json!("attach_session"));
+    controller_rpc(actor, State(state), Json(payload)).await
+}
+
+/// `GET /api/v1/cluster` — live Kubernetes Sandbox, worker claim, quota, and gate snapshot.
+pub async fn cluster_status(_actor: Actor, State(state): State<AppState>) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return json_ok(serde_json::json!({ "configured": false }));
+    };
+    match controller.cluster_snapshot().await {
+        Ok(Some(snapshot)) => json_ok(serde_json::json!({
+            "configured": true,
+            "snapshot": snapshot,
+        })),
+        Ok(None) => json_ok(serde_json::json!({ "configured": false })),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn cluster_controller_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "error": "order up controller is not enabled on this server instance."
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/cluster/sandboxes/{name}/stop` — stop/delete a Sandbox in the dev's namespace.
+pub async fn stop_cluster_sandbox(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return cluster_controller_unavailable();
+    };
+    state.metrics.inc_writes();
+    match controller.stop_cluster_sandbox(&name).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true, "sandbox": name })),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v1/cluster/workers/spawn` — dispatch a headless K8s `agent-worker` SandboxClaim.
+pub async fn spawn_cluster_worker(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_controller::cluster::WorkerTaskRequest>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return cluster_controller_unavailable();
+    };
+    state.metrics.inc_writes();
+    match controller.spawn_cluster_worker(&req).await {
+        Ok(handle) => json_ok(handle),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v1/cluster/workers/{name}/cancel` — cancel a headless K8s worker SandboxClaim.
+pub async fn cancel_cluster_worker(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return cluster_controller_unavailable();
+    };
+    state.metrics.inc_writes();
+    match controller.cancel_cluster_worker(&name).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true, "claim": name })),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v1/phase/activity` — record active post-staging-deploy phase process.
+pub async fn record_phase_activity(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_db::PhaseActivityRequest>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer.record_phase_activity(req).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+/// `DELETE /api/v1/phase/activity` — clear finished post-staging-deploy phase process.
+pub async fn clear_phase_activity(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_db::PhaseActivityRequest>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer.clear_phase_activity(req).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+/// `POST /api/v1/phase/deployment` — record verified post-staging deployment observation.
+pub async fn record_phase_deployment(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_db::RecordDeploymentRequest>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer.record_delivery_deployment(req).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+/// `POST /api/v1/browser-review/reply` — persist idempotent browser review command/reply.
+pub async fn record_browser_review_reply(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_db::BrowserReviewReplyRequest>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer.record_browser_review_reply(req).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+/// `POST /api/v1/mcp/advisor` — harness-agnostic MCP JSON-RPC 2.0 endpoint exposing
+/// `consult_advisor` and `advisor_budget` to coding CLIs (loopback + CSRF/token guarded).
+pub async fn advisor_mcp(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_controller::advisor_mcp::JsonRpcRequest>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(order_up_controller::advisor_mcp::JsonRpcResponse::err(
+                req.id.unwrap_or(serde_json::Value::Null),
+                -32000,
+                "order up controller is not enabled on this server instance.",
+            )),
+        )
+            .into_response();
+    };
+    let is_write_call = req.method == "tools/call"
+        && matches!(
+            req.params.get("name").and_then(serde_json::Value::as_str),
+            Some("consult_advisor" | "save_checkpoint")
+        );
+    if is_write_call {
+        state.metrics.inc_writes();
+    }
+    match order_up_controller::advisor_mcp::handle_rpc(controller.as_ref(), req).await {
+        Some(resp) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(resp),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v1/browser-review/check` — record reviewer browser criterion check outcome.
+pub async fn record_browser_review_check(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_db::BrowserReviewCheckRequest>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer.record_browser_review_check(req).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+fn desk_refused(message: impl Into<String>, moved: bool) -> Response {
+    json_ok(serde_json::json!({
+        "refused": {
+            "message": message.into(),
+            "moved": moved,
+        }
+    }))
+}
+
+fn desk_error_to_answer(state: &AppState, err: order_up_db::OrderWriteError) -> Response {
+    use order_up_db::OrderWriteError;
+    use sole_writer::durable::SubmitError;
+    use sole_writer::WriteError;
+
+    if err.is_unavailable()
+        || matches!(
+            err,
+            OrderWriteError::Write(WriteError::OutcomeUnknown)
+                | OrderWriteError::Durable(SubmitError::Storage)
+        )
+    {
+        return api_write_error(state, &err);
+    }
+    let moved = matches!(err, OrderWriteError::Domain(OrderUpError::RouteMoved(_)));
+    desk_refused(err.to_string(), moved)
+}
+
+/// `POST /api/v1/desk` — loopback order-desk dispatcher matching `factory/order_desk.py`
+/// (`detail`, `record`, `amend`, `retry_split`) returning `{detail}`, `{done}`, or `{refused}`.
+pub async fn order_desk(
+    actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let Some(action) = req.get("action").and_then(serde_json::Value::as_str) else {
+        return desk_refused("Missing order desk action", false);
+    };
+
+    if action == "detail" {
+        let lookup = if let Some(oid) = req.get("order_id").and_then(serde_json::Value::as_str) {
+            OrderLookup::OrderId(oid.to_owned())
+        } else if let Some(rid) = req.get("run_id").and_then(serde_json::Value::as_str) {
+            OrderLookup::RunId(rid.to_owned())
+        } else {
+            return desk_refused("Missing order_id or run_id", false);
+        };
+        return match state
+            .db
+            .order_detail(lookup, &state.live_environments)
+            .await
+        {
+            Ok(detail) => json_ok(serde_json::json!({ "detail": detail })),
+            Err(err) => desk_refused(err.to_string(), false),
+        };
+    }
+
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let domain_actor =
+        match parse_request_actor(req.get("actor").and_then(serde_json::Value::as_str), &actor) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+    let Some(order_id) = req
+        .get("order_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+    else {
+        return desk_refused("Missing order_id", false);
+    };
+    let reason = req
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let expected_rev = req.get("expected_rev").and_then(serde_json::Value::as_i64);
+
+    state.metrics.inc_writes();
+    match action {
+        "record" => {
+            let Some(station_key) = req
+                .get("station")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
+                return desk_refused("Missing station key", false);
+            };
+            let entry: order_up_core::amendments::RecordEntry = req
+                .get("entry")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or(order_up_core::amendments::RecordEntry::Produced);
+            let payload = req
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            match writer
+                .record_station(order_up_db::RecordStationRequest {
+                    order_id,
+                    station_key,
+                    entry,
+                    actor: domain_actor,
+                    reason,
+                    payload,
+                    expected_rev,
+                    live_environments: state.live_environments.clone(),
+                })
+                .await
+            {
+                Ok(out) => json_ok(serde_json::json!({ "done": { "message": out.message } })),
+                Err(err) => desk_error_to_answer(&state, err),
+            }
+        }
+        "retry_split" => {
+            let Some(rev) = expected_rev else {
+                return desk_refused("Missing expected_rev", false);
+            };
+            let Some(controller) = state.controller.as_ref() else {
+                return desk_refused(
+                    "Split retries require the order up controller to be active.",
+                    false,
+                );
+            };
+            match controller
+                .execute_split(order_up_controller::ExecuteSplitRequest {
+                    order_id,
+                    expected_rev: rev,
+                    actor: domain_actor,
+                    reason,
+                    kind: None,
+                    title: None,
+                    description: None,
+                })
+                .await
+            {
+                Ok(message) => json_ok(serde_json::json!({ "done": { "message": message } })),
+                Err(err) => match err.downcast::<order_up_db::OrderWriteError>() {
+                    Ok(write_err) => desk_error_to_answer(&state, write_err),
+                    Err(other) => desk_refused(other.to_string(), false),
+                },
+            }
+        }
+        "amend" => {
+            let Some(rev) = expected_rev else {
+                return desk_refused("Missing expected_rev", false);
+            };
+            let amendment_name = req
+                .get("amendment")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if amendment_name == "split" {
+                let Some(controller) = state.controller.as_ref() else {
+                    return desk_refused(
+                        "Order splits require the order up controller to be active.",
+                        false,
+                    );
+                };
+                let kind = req
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                let title = req
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                let description = req
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                return match controller
+                    .execute_split(order_up_controller::ExecuteSplitRequest {
+                        order_id,
+                        expected_rev: rev,
+                        actor: domain_actor,
+                        reason,
+                        kind,
+                        title,
+                        description,
+                    })
+                    .await
+                {
+                    Ok(message) => json_ok(serde_json::json!({ "done": { "message": message } })),
+                    Err(err) => match err.downcast::<order_up_db::OrderWriteError>() {
+                        Ok(write_err) => desk_error_to_answer(&state, write_err),
+                        Err(other) => desk_refused(other.to_string(), false),
+                    },
+                };
+            }
+            let parsed_action: order_up_db::AmendmentAction = match serde_json::from_value(req) {
+                Ok(a) => a,
+                Err(err) => {
+                    return desk_refused(format!("Invalid amendment payload: {err}"), false)
+                }
+            };
+            match writer
+                .amend_route(order_up_db::AmendRouteRequest {
+                    order_id,
+                    actor: domain_actor,
+                    reason,
+                    expected_rev: rev,
+                    action: parsed_action,
+                    live_environments: state.live_environments.clone(),
+                })
+                .await
+            {
+                Ok(out) => json_ok(serde_json::json!({ "done": { "message": out.message } })),
+                Err(err) => desk_error_to_answer(&state, err),
+            }
+        }
+        other => desk_refused(format!("Unknown order desk action: {other}"), false),
+    }
+}
+
+/// `GET /api/v1/board` — order up decision board snapshot.
+pub async fn board_snapshot(_actor: Actor, State(state): State<AppState>) -> Response {
+    if let Some(controller) = state.controller.as_ref() {
+        return match controller.board_snapshot().await {
+            Ok(doc) => json_ok(doc),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+    // Read-only fallback when controller is not attached: construct store-only board.
+    let now = state.now();
+    let now_unix = now.unix_timestamp() as f64;
+    let overview = match state.db.runs_overview(now_unix).await {
+        Ok(o) => o,
+        Err(e) => return api_error(&state, e),
+    };
+    let nodes: Vec<serde_json::Value> = overview
+        .runs
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "key": r.identifier,
+                "label": r.identifier,
+                "title": r.title,
+                "status": r.status,
+                "issueRef": r.identifier,
+                "issueId": r.issue_id,
+                "detail": r.summary,
+                "run": r.id,
+                "prUrl": r.pr_url,
+                "worker": r.worker,
+                "requires": [],
+                "children": [],
+            })
+        })
+        .collect();
+    let keys: Vec<String> = overview.runs.iter().map(|r| r.identifier.clone()).collect();
+    let active_keys: Vec<String> = overview
+        .runs
+        .iter()
+        .filter(|r| r.status == "active")
+        .map(|r| r.identifier.clone())
+        .collect();
+    let call_keys: Vec<String> = overview
+        .runs
+        .iter()
+        .filter(|r| r.status == "needs_call")
+        .map(|r| r.identifier.clone())
+        .collect();
+    json_ok(serde_json::json!({
+        "plan": "LAB-PLAN-1",
+        "observed": order_up_core::format_utc_seconds(now),
+        "done": overview.closed_count,
+        "total": nodes.len(),
+        "streams": [{
+            "key": "order-up",
+            "title": "order up workstreams",
+            "status": if !call_keys.is_empty() { "needs_call" } else if !active_keys.is_empty() { "active" } else { "planned" },
+            "keys": keys,
+            "activeKeys": active_keys,
+            "callKeys": call_keys,
+        }],
+        "nodes": nodes,
+    }))
+}
+
+/// `POST /api/v1/intake` — promote a watch finding into Lific.
+pub async fn promote_intake(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up intake requires the Rust controller to be enabled."
+            })),
+        )
+            .into_response();
+    };
+    state.metrics.inc_writes();
+    match controller.promote_intake(payload).await {
+        Ok(res) => json_ok(res),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v1/titles` — best-effort workspace title refresh hook.
+pub async fn refresh_titles(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(_payload): Json<serde_json::Value>,
+) -> Response {
+    if state.is_read_only() {
+        return read_only_api_response();
+    }
+    json_ok(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestsHealthQuery {
+    pub test: Option<String>,
+    pub repo: Option<String>,
+    pub status: Option<String>,
+    pub days: Option<u32>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/tests` — agent-queryable test health & flake classification
+/// merging `runs.sqlite3` (`test_outcomes` + `pr_flake_proposals`) with recent
+/// `lab-gate` history JSONL failure/hang records.
+pub async fn tests_health(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<TestsHealthQuery>,
+) -> Response {
+    if query.test.as_deref().is_some_and(|t| t.len() > 256) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("test query exceeds 256 bytes".to_owned()),
+        );
+    }
+    let status_filter = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match order_up_core::test_health::TestHealthStatus::parse(raw) {
+            Some(st) => Some(st),
+            None => {
+                return api_error(
+                    &state,
+                    OrderUpError::InvalidInput(format!(
+                        "invalid status `{raw}`; expected healthy, flaky, broken, or unknown"
+                    )),
+                );
+            }
+        },
+    };
+    let window_days = query.days.unwrap_or(14).clamp(1, 90);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let now = state.now();
+    let now_unix = now.unix_timestamp() as f64;
+    let since_iso =
+        order_up_core::format_utc_seconds(now - time::Duration::days(window_days as i64));
+
+    let (mut observations, open_proposals) = match state
+        .db
+        .test_health_inputs(query.repo.as_deref(), &since_iso, 2000)
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => return api_error(&state, err),
+    };
+
+    // Merge local `lab-gate` history records (failed_tests / hung_tests) from the last 8 days.
+    let history_home = state.builder.home.clone();
+    let history_days = (window_days as usize).clamp(1, 8);
+    let local_events = tokio::task::spawn_blocking(move || {
+        order_up_board::source::read_events_days(&history_home, now_unix, history_days)
+    })
+    .await
+    .unwrap_or_default();
+
+    // Index `admitted` events by owner so `finished` events inherit project/branch when omitted.
+    let mut owner_meta: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+        std::collections::HashMap::new();
+    for ev in &local_events {
+        if let Some(ref owner) = ev.owner {
+            if ev.project.is_some() || ev.branch.is_some() {
+                let entry = owner_meta.entry(owner.clone()).or_insert((None, None));
+                if ev.project.is_some() {
+                    entry.0 = ev.project.clone();
+                }
+                if ev.branch.is_some() {
+                    entry.1 = ev.branch.clone();
+                }
+            }
+        }
+    }
+
+    let cutoff_unix = now_unix - (window_days as f64) * 86_400.0;
+    for ev in local_events {
+        if ev.event != "finished" || ev.at < cutoff_unix {
+            continue;
+        }
+        if ev.failed_tests.is_empty() && ev.hung_tests.is_empty() {
+            continue;
+        }
+        let meta = ev.owner.as_deref().and_then(|o| owner_meta.get(o));
+        let Some(repo) = ev
+            .project
+            .clone()
+            .or_else(|| meta.and_then(|(p, _)| p.clone()))
+        else {
+            continue;
+        };
+        let branch = ev
+            .branch
+            .clone()
+            .or_else(|| meta.and_then(|(_, b)| b.clone()));
+        let observed_at = order_up_core::format_epoch_seconds(ev.at).unwrap_or_default();
+        for name in ev.hung_tests {
+            observations.push(order_up_core::test_health::TestOutcomeObservation {
+                repository: repo.clone(),
+                test_name: name,
+                source: "lab_gate_hung".to_owned(),
+                outcome: "hung".to_owned(),
+                head: None,
+                branch: branch.clone(),
+                run_id: ev.order_up_run.clone(),
+                detail_url: None,
+                observed_at: observed_at.clone(),
+            });
+        }
+        if ev.exit != Some(0) {
+            for name in ev.failed_tests {
+                observations.push(order_up_core::test_health::TestOutcomeObservation {
+                    repository: repo.clone(),
+                    test_name: name,
+                    source: "lab_gate_fail".to_owned(),
+                    outcome: "fail".to_owned(),
+                    head: None,
+                    branch: branch.clone(),
+                    run_id: ev.order_up_run.clone(),
+                    detail_url: None,
+                    observed_at: observed_at.clone(),
+                });
+            }
+        }
+    }
+
+    let report = order_up_core::test_health::summarize_test_health(
+        &observations,
+        &open_proposals,
+        query.repo.as_deref(),
+        query.test.as_deref(),
+        status_filter,
+        window_days,
+        limit,
+    );
+    json_ok(report)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LandQueueQuery {
+    pub repo: Option<String>,
+    pub pr: Option<u64>,
+    pub branch: Option<String>,
+    pub active_only: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerificationReceiptsQuery {
+    pub repo: Option<String>,
+    pub tree: Option<String>,
+    pub pr: Option<u64>,
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/v1/verification-receipts` — read-only inspection of trusted verification receipts
+/// and active `order-up-pr verify` background runs (`LAB-165`).
+pub async fn verification_receipts(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<VerificationReceiptsQuery>,
+) -> Response {
+    let repo = query
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tree = query
+        .tree
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let receipts = match state
+        .db
+        .list_verification_receipts(repo, tree, query.pr, limit)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return api_error(&state, err),
+    };
+    let in_flight = match state.controller.as_ref() {
+        Some(ctrl) => ctrl.active_pr_verify_jobs(repo).await,
+        None => Vec::new(),
+    };
+    json_ok(serde_json::json!({
+        "count": receipts.len(),
+        "receipts": receipts,
+        "in_flight": in_flight,
+    }))
+}
+
+/// `GET /api/v1/land-queue` — read-only inspection of the per-repository Land Queue
+/// (used by `order-up-pr queue show|list`, `pre-push` queued-branch guard, and UI views).
+pub async fn land_queue(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<LandQueueQuery>,
+) -> Response {
+    let repo = query
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let branch = query
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let active_only = query.active_only.unwrap_or(false);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    match state
+        .db
+        .list_land_queue(repo, query.pr, branch, active_only, limit)
+        .await
+    {
+        Ok(entries) => {
+            use order_up_core::land_queue::LandQueueState;
+            let speculative_lanes = match state
+                .db
+                .list_speculative_lanes(repo, None, active_only, 20)
+                .await
+            {
+                Ok(lanes) => lanes,
+                Err(err) => return api_error(&state, err),
+            };
+            let active_speculative_lanes = speculative_lanes
+                .iter()
+                .filter(|l| l.state.is_active())
+                .count();
+            let mut queued = 0usize;
+            let mut rebasing = 0usize;
+            let mut verifying = 0usize;
+            let mut waiting_checks = 0usize;
+            let mut merging = 0usize;
+            let mut blocked = 0usize;
+            let mut merged = 0usize;
+            let mut dequeued = 0usize;
+            let mut cancelled = 0usize;
+            for e in &entries {
+                match e.state {
+                    LandQueueState::Queued => queued += 1,
+                    LandQueueState::Rebasing => rebasing += 1,
+                    LandQueueState::Verifying => verifying += 1,
+                    LandQueueState::WaitingChecks => waiting_checks += 1,
+                    LandQueueState::Merging => merging += 1,
+                    LandQueueState::Blocked => blocked += 1,
+                    LandQueueState::Merged => merged += 1,
+                    LandQueueState::Dequeued => dequeued += 1,
+                    LandQueueState::Cancelled => cancelled += 1,
+                }
+            }
+            let active_count = queued + rebasing + verifying + waiting_checks + merging + blocked;
+            json_ok(serde_json::json!({
+                "active_count": active_count,
+                "active_speculative_lanes": active_speculative_lanes,
+                "counts": {
+                    "queued": queued,
+                    "rebasing": rebasing,
+                    "verifying": verifying,
+                    "waiting_checks": waiting_checks,
+                    "merging": merging,
+                    "blocked": blocked,
+                    "merged": merged,
+                    "dequeued": dequeued,
+                    "cancelled": cancelled,
+                },
+                "entries": entries,
+                "speculative_lanes": speculative_lanes,
+            }))
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LessonsQuery {
+    pub target: Option<String>,
+    pub unconsolidated: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LessonsResponse {
+    pub summary: order_up_db::WorkLessonSummary,
+    pub lessons: Vec<order_up_db::WorkLesson>,
+}
+
+/// `GET /api/lessons` (and `/api/v1/lessons`) — read-only inspection of Orderup
+/// work lessons, repeat-violation rates, top repeated rules, and deterministic-check
+/// candidates.
+pub async fn lessons(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<LessonsQuery>,
+) -> Response {
+    let target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if target.is_some_and(|t| t.len() > 128) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("target query exceeds 128 bytes".to_owned()),
+        );
+    }
+    let unconsolidated = query.unconsolidated.unwrap_or(false);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+
+    match state.db.lessons_report(target, unconsolidated, limit).await {
+        Ok((summary, lessons)) => json_ok(LessonsResponse { summary, lessons }),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConsolidationBriefQuery {
+    pub target: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/lessons/consolidation-brief` (and `/api/v1/lessons/consolidation-brief`) —
+/// read-only preview of the bounded Orderup skill-consolidation brief for
+/// unconsolidated work lessons.
+pub async fn consolidation_brief(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<ConsolidationBriefQuery>,
+) -> Response {
+    let target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if target.is_some_and(|t| t.len() > 128) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("target query exceeds 128 bytes".to_owned()),
+        );
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+
+    match state.db.build_consolidation_brief(target, limit).await {
+        Ok(brief) => json_ok(brief),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/evals/catalog` — self-explaining catalog of all embedded
+/// `review-eval` synthetic diff cases and discovered pinned-SHA `benchmark` suites.
+pub async fn evals_catalog(_actor: Actor, State(state): State<AppState>) -> Response {
+    let reviewer_eval = order_up_controller::reviewer_eval::catalog();
+    let search_dirs = state.benchmark_search_dirs();
+    let benchmark_suites = order_up_controller::benchmark::discover_catalog(&search_dirs, None);
+    json_ok(EvalCatalogResponse {
+        reviewer_eval,
+        benchmark_suites,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EvalRunsQuery {
+    pub kind: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EvalRunsResponse {
+    pub summary: EvalRunSummary,
+    pub runs: Vec<EvalRunRecord>,
+}
+
+/// `GET /api/v1/evals/runs` — paginated persisted eval & benchmark run history.
+pub async fn evals_runs(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<EvalRunsQuery>,
+) -> Response {
+    let kind = match query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match EvalKind::parse(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return api_error(
+                    &state,
+                    OrderUpError::InvalidInput(format!(
+                        "invalid eval kind `{raw}` (expected `review_eval` or `benchmark`)"
+                    )),
+                );
+            }
+        },
+        None => None,
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    match state.db.list_eval_runs(kind, limit).await {
+        Ok((summary, runs)) => json_ok(EvalRunsResponse { summary, runs }),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/evals/runs/{id}` — single persisted eval/benchmark run plus all trial rows.
+pub async fn eval_run_detail(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("invalid eval run id".to_owned()),
+        );
+    }
+    match state.db.eval_run_detail(trimmed).await {
+        Ok(Some(detail)) => json_ok(detail),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("eval run `{trimmed}` not found")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `POST /api/v1/evals/run` — write-guarded on-demand launcher for `review_eval`
+/// or `benchmark` runs (returns `202 Accepted` with the created `running` row).
+pub async fn launch_eval_run(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<order_up_controller::LaunchEvalRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Json(serde_json::json!({
+                "error": "Controller is not enabled on this order-up-server instance"
+            })),
+        )
+            .into_response();
+    };
+    state.metrics.inc_writes();
+    let search_dirs = state.benchmark_search_dirs();
+    match controller.launch_eval_run(req, &search_dirs).await {
+        Ok(record) => (
+            StatusCode::ACCEPTED,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Json(record),
+        )
+            .into_response(),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelsPerformanceQuery {
+    pub days: Option<i64>,
+    pub hours: Option<u32>,
+}
+
+/// Shared computation for `GET /api/v1/models/performance` and SSR `/evals` & `/providers` views.
+pub(crate) async fn compute_model_performance_report(
+    state: &AppState,
+    window_days: i64,
+    gate_hours: u32,
+) -> Result<ModelPerformanceReport, OrderUpError> {
+    let window_days = window_days.clamp(1, 365);
+    let gate_hours = gate_hours.clamp(1, 168);
+    let now = state.now();
+
+    let (db_res, health_report) = tokio::join!(
+        state.db.model_performance_from_db(window_days, now),
+        state.order_up_health(Some(gate_hours)),
+    );
+    let mut perf = db_res?;
+
+    for gm in health_report.models {
+        let model_name = gm.model.trim().to_owned();
+        if model_name.is_empty() {
+            continue;
+        }
+        let provider_raw = gm
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+
+        // Prefer exact (provider, model) match; otherwise link bare provider (`claude`)
+        // to its isolated factory counterpart (`factory-claude`) when uniquely present.
+        let target_key = if perf
+            .models
+            .contains_key(&(provider_raw.to_owned(), model_name.clone()))
+        {
+            (provider_raw.to_owned(), model_name.clone())
+        } else {
+            let isolated = format!("factory-{provider_raw}");
+            if perf
+                .models
+                .contains_key(&(isolated.clone(), model_name.clone()))
+            {
+                (isolated, model_name.clone())
+            } else {
+                (provider_raw.to_owned(), model_name.clone())
+            }
+        };
+
+        let entry = perf
+            .models
+            .entry(target_key.clone())
+            .or_insert_with(|| ModelPerformanceRow {
+                provider: target_key.0.clone(),
+                model: target_key.1.clone(),
+                coding_runs: 0,
+                coding_verified: 0,
+                coding_failed: 0,
+                coding_pass_rate_pct: None,
+                review_rounds: 0,
+                review_passed: 0,
+                review_held: 0,
+                review_pass_rate_pct: None,
+                advisor_rounds: 0,
+                advisor_succeeded: 0,
+                advisor_rescued_runs: 0,
+                advisor_rescue_rate_pct: None,
+                recon_rounds: 0,
+                recon_succeeded: 0,
+                gate_agents: 0,
+                gates: 0,
+                gate_pass_rate_pct: None,
+                avg_fails_per_agent: None,
+                hung_gates: 0,
+                gate_run_minutes: 0.0,
+                gate_wait_minutes: 0.0,
+                latest_review_eval: None,
+                latest_benchmark: None,
+                benchmark_profiles: Vec::new(),
+            });
+        entry.gate_agents += gm.agents as i64;
+        entry.gates += gm.gates as i64;
+        entry.hung_gates += gm.hung as i64;
+        entry.gate_run_minutes += gm.total_run_minutes;
+        entry.gate_wait_minutes += gm.total_wait_minutes;
+        if let Some(pct) = gm.pass_rate_pct {
+            entry.gate_pass_rate_pct = Some((pct * 10.0).round() / 10.0);
+        }
+        entry.avg_fails_per_agent = Some((gm.avg_fails_per_agent * 100.0).round() / 100.0);
+    }
+
+    let mut rows: Vec<ModelPerformanceRow> = perf.models.into_values().collect();
+    rows.sort_by(|a, b| {
+        let score_a = a.coding_runs
+            + a.review_rounds
+            + a.advisor_rounds
+            + a.gates
+            + i64::from(a.latest_review_eval.is_some()) * 5
+            + i64::from(a.latest_benchmark.is_some()) * 5;
+        let score_b = b.coding_runs
+            + b.review_rounds
+            + b.advisor_rounds
+            + b.gates
+            + i64::from(b.latest_review_eval.is_some()) * 5
+            + i64::from(b.latest_benchmark.is_some()) * 5;
+        score_b
+            .cmp(&score_a)
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    Ok(ModelPerformanceReport {
+        window_days,
+        gate_window_hours: gate_hours,
+        observed_at: format_utc_seconds(now),
+        eval_summary: perf.eval_summary,
+        advisor_summary: perf.advisor_summary,
+        models: rows,
+    })
+}
+
+/// `GET /api/v1/models/performance` — unified per-model & per-topology scorecard
+/// combining live coding/review/advisor/recon SQLite telemetry, builder gate stats,
+/// and latest persisted eval/benchmark scores.
+pub async fn models_performance(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<ModelsPerformanceQuery>,
+) -> Response {
+    let window_days = query.days.unwrap_or(14).clamp(1, 365);
+    let gate_hours = query.hours.unwrap_or(48).clamp(1, 168);
+    match compute_model_performance_report(&state, window_days, gate_hours).await {
+        Ok(report) => json_ok(report),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/schedule` — fast SQLite-only weekday triage, builder watcher,
+/// and `skill-consolidate` snapshot (zero Lific or Paseo calls).
+pub async fn schedule_snapshot(_actor: Actor, State(state): State<AppState>) -> Response {
+    match state.db.schedule_snapshot_fast(state.now()).await {
+        Ok(mut snap) => {
+            snap.read_only = state.is_read_only() || state.controller.is_none();
+            if let Some(ref controller) = state.controller {
+                let health = controller.health().await;
+                snap.controller_live = health.controller_live;
+                snap.worker_ready = Some(health.worker_ready);
+                snap.health_message = health.message;
+            }
+            json_ok(snap)
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListRunsQuery {
+    pub limit: Option<i64>,
+    pub stage: Option<String>,
+}
+
+/// `GET /api/v1/runs` — fast bounded SQLite-only list of active + recent runs
+/// with coder/reviewer/advisor/recon attribution and lesson counts.
+pub async fn list_runs(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<ListRunsQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let stage = query
+        .stage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if stage.is_some_and(|s| s.len() > 64) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("stage filter exceeds 64 bytes".to_owned()),
+        );
+    }
+    match state.db.recent_runs_fast(limit, stage, state.now()).await {
+        Ok(resp) => json_ok(resp),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProvidersQuery {
+    pub refresh: Option<bool>,
+}
+
+/// `GET /api/v1/providers` — fast cached provider, model-catalog, and active routing
+/// assignments (Coding, Review, Advisor, Recon) without blocking on Lific.
+pub async fn providers(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<ProvidersQuery>,
+) -> Response {
+    let refresh = query.refresh.unwrap_or(false);
+    if let Some(ref controller) = state.controller {
+        let mut payload = controller.providers_snapshot(refresh).await;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "read_only".to_owned(),
+                serde_json::json!(state.is_read_only()),
+            );
+        }
+        return json_ok(payload);
+    }
+    // Read-only fallback without controller: serve stored `agents` preferences from SQLite.
+    let stored = match state.db.setting_json("agents").await {
+        Ok(v) => v,
+        Err(err) => return api_error(&state, err),
+    };
+    json_ok(serde_json::json!({
+        "observed_at": format_utc_seconds(state.now()),
+        "read_only": true,
+        "health": {
+            "worker_ready": false,
+            "controller_live": false,
+            "message": "Read-only server mode (controller not attached).",
+        },
+        "agents": stored.unwrap_or_else(|| serde_json::json!({})),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UsageQuery {
+    pub target: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageResponse {
+    pub summary: order_up_db::SessionUsageSummary,
+    pub sessions: Vec<order_up_db::SessionUsageRecord>,
+}
+
+/// `GET /api/usage` (and `/api/v1/usage`) — read-only inspection of per-session
+/// token usage, USD cost, execution churn, and advisory reviewer efficiency ratings.
+pub async fn usage(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<UsageQuery>,
+) -> Response {
+    let target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if target.is_some_and(|t| t.len() > 128) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("target query exceeds 128 bytes".to_owned()),
+        );
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+
+    match state.db.usage_report(target, limit).await {
+        Ok((summary, sessions)) => json_ok(UsageResponse { summary, sessions }),
+        Err(err) => api_error(&state, err),
+    }
+}

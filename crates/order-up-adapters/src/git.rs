@@ -1,0 +1,768 @@
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use crate::command::{run_checked, CommandRunner, CommandSpec};
+use crate::error::{AdapterError, AdapterResult};
+
+/// Non-blocking `flock(2)` guard mirroring `pipeline.py::mirror_lock`.
+#[derive(Debug)]
+pub struct MirrorLock {
+    _file: File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorLockMode {
+    Shared,
+    Exclusive,
+}
+
+/// Result of attempting a clean rebase onto an updated base branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    Clean { new_head: String },
+    Conflict { detail: String },
+}
+
+/// Parameters for [`GitOps::rebase_onto`].
+#[derive(Debug, Clone, Copy)]
+pub struct RebaseRequest<'a> {
+    pub onto: &'a str,
+    pub upstream_base: &'a str,
+    pub head: &'a str,
+    pub sign: bool,
+    pub signing_key: Option<&'a Path>,
+    pub signoff: bool,
+}
+
+impl MirrorLock {
+    /// Acquire a non-blocking shared or exclusive lock on `<mirror>.lock`.
+    /// Returns [`AdapterError::Conflict`] immediately if another writer/reader
+    /// holds an incompatible lock.
+    pub fn try_acquire(mirror: &Path, mode: MirrorLockMode) -> AdapterResult<Self> {
+        let lock_path = mirror.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_path)?;
+        let op = match mode {
+            MirrorLockMode::Shared => libc::LOCK_SH | libc::LOCK_NB,
+            MirrorLockMode::Exclusive => libc::LOCK_EX | libc::LOCK_NB,
+        };
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(AdapterError::conflict(
+                    None,
+                    format!("mirror lock busy: {}", lock_path.display()),
+                ));
+            }
+            return Err(AdapterError::Io(err));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+/// Deterministic bare-mirror path matching `pipeline.py::mirror_path` byte-for-byte.
+///
+/// Python's `json.dumps([repository, branch])` uses `", "` separators, so we
+/// serialize the 2-element array with identical spacing before hashing with SHA-256.
+pub fn mirror_path(state_dir: &Path, target_id: &str, repository: &str, branch: &str) -> PathBuf {
+    let repo_json = serde_json::to_string(repository).expect("string serializes");
+    let branch_json = serde_json::to_string(branch).expect("string serializes");
+    let identity = format!("[{repo_json}, {branch_json}]");
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    state_dir
+        .join("mirrors")
+        .join(format!("{target_id}-{digest}.git"))
+}
+
+/// Hardened git operations for mirror caching, checkout preparation, bundle
+/// staging, and branch publication.
+#[derive(Clone)]
+pub struct GitOps {
+    runner: Arc<dyn CommandRunner>,
+    git_bin: String,
+    use_gh_credential_helper: bool,
+}
+
+impl GitOps {
+    pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            runner,
+            git_bin: "git".to_string(),
+            use_gh_credential_helper: true,
+        }
+    }
+
+    /// Disable `!gh auth git-credential` (useful for hermetic local-repo tests).
+    pub fn without_gh_credential_helper(mut self) -> Self {
+        self.use_gh_credential_helper = false;
+        self
+    }
+
+    async fn run_git(
+        &self,
+        repo: &Path,
+        extra_args: &[&str],
+        timeout: Duration,
+    ) -> AdapterResult<String> {
+        let mut args: Vec<String> = Vec::with_capacity(extra_args.len() + 8);
+        if self.use_gh_credential_helper {
+            args.push("-c".into());
+            args.push("credential.helper=!gh auth git-credential".into());
+        }
+        args.extend([
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+        ]);
+        args.extend(extra_args.iter().map(|s| (*s).to_string()));
+        let mut spec = CommandSpec::new(&self.git_bin, args).with_timeout(timeout);
+        if self.use_gh_credential_helper
+            && std::env::var_os("GH_TOKEN").is_none()
+            && std::env::var_os("GITHUB_TOKEN").is_none()
+        {
+            if let Ok(token) = std::env::var("GITHUB_READ_TOKEN") {
+                if !token.trim().is_empty() {
+                    spec = spec.with_env("GH_TOKEN", token);
+                }
+            }
+        }
+        let out = run_checked(self.runner.as_ref(), spec).await?;
+        Ok(out.stdout_utf8()?.trim().to_string())
+    }
+
+    pub async fn rev_parse(&self, repo: &Path, rev: &str) -> AdapterResult<String> {
+        self.run_git(
+            repo,
+            &["rev-parse", "--verify", rev],
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn status_porcelain(&self, repo: &Path) -> AdapterResult<String> {
+        self.run_git(repo, &["status", "--porcelain"], Duration::from_secs(30))
+            .await
+    }
+
+    /// Return the list of repository-relative file paths changed between `base` and `head`.
+    pub async fn diff_name_only(
+        &self,
+        repo: &Path,
+        base: &str,
+        head: &str,
+    ) -> AdapterResult<Vec<String>> {
+        let mut args: Vec<String> = Vec::with_capacity(14);
+        if self.use_gh_credential_helper {
+            args.push("-c".into());
+            args.push("credential.helper=!gh auth git-credential".into());
+        }
+        args.extend([
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "diff".into(),
+            "--name-only".into(),
+            "--no-renames".into(),
+            "-z".into(),
+            base.to_owned(),
+            head.to_owned(),
+        ]);
+        let spec = CommandSpec::new(&self.git_bin, args).with_timeout(Duration::from_secs(30));
+        let out = run_checked(self.runner.as_ref(), spec).await?;
+        let text = out.stdout_utf8()?;
+        Ok(text
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    pub async fn push_branch(&self, repo: &Path, head: &str, branch: &str) -> AdapterResult<()> {
+        let refspec = format!("{head}:refs/heads/{branch}");
+        self.run_git(
+            repo,
+            &["push", "origin", &refspec],
+            Duration::from_secs(120),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Force-push `head` to `refs/heads/<branch>` guarded by `--force-with-lease`
+    /// against `expected_remote_sha` so concurrent pushes to the PR branch are never clobbered.
+    pub async fn force_push_lease(
+        &self,
+        repo: &Path,
+        head: &str,
+        branch: &str,
+        expected_remote_sha: &str,
+    ) -> AdapterResult<()> {
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{expected_remote_sha}");
+        let refspec = format!("{head}:refs/heads/{branch}");
+        self.run_git(
+            repo,
+            &["push", &lease, "origin", &refspec],
+            Duration::from_secs(120),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn merge_base(&self, repo: &Path, a: &str, b: &str) -> AdapterResult<String> {
+        self.run_git(repo, &["merge-base", a, b], Duration::from_secs(30))
+            .await
+    }
+
+    /// Return `true` iff commit `ancestor` is an ancestor of `descendant` in `repo`.
+    pub async fn is_ancestor(
+        &self,
+        repo: &Path,
+        ancestor: &str,
+        descendant: &str,
+    ) -> AdapterResult<bool> {
+        let spec = CommandSpec::new(
+            &self.git_bin,
+            vec![
+                "-c".into(),
+                "core.hooksPath=/dev/null".into(),
+                "-c".into(),
+                "core.fsmonitor=false".into(),
+                "-C".into(),
+                repo.to_string_lossy().into_owned(),
+                "merge-base".into(),
+                "--is-ancestor".into(),
+                ancestor.to_owned(),
+                descendant.to_owned(),
+            ],
+        )
+        .with_timeout(Duration::from_secs(30));
+        let out = self.runner.run(spec).await?;
+        match out.status_code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            code => Err(AdapterError::refused(
+                None,
+                format!(
+                    "git merge-base --is-ancestor failed (exit {:?}): {}",
+                    code,
+                    out.stderr_tail()
+                ),
+            )),
+        }
+    }
+
+    /// Perform an in-memory 3-way merge (`git merge-tree --write-tree`) of `branch1` and
+    /// `branch2` using explicit `merge_base`.
+    ///
+    /// Returns `Ok(Some(tree_sha))` when the merge is completely conflict-free, `Ok(None)`
+    /// when `git merge-tree` reports conflicts (exit code 1), or `Err` on git errors.
+    pub async fn merge_tree_clean(
+        &self,
+        repo: &Path,
+        merge_base: &str,
+        branch1: &str,
+        branch2: &str,
+    ) -> AdapterResult<Option<String>> {
+        let spec = CommandSpec::new(
+            &self.git_bin,
+            vec![
+                "-c".into(),
+                "core.hooksPath=/dev/null".into(),
+                "-c".into(),
+                "core.fsmonitor=false".into(),
+                "-C".into(),
+                repo.to_string_lossy().into_owned(),
+                "merge-tree".into(),
+                "--write-tree".into(),
+                "--no-messages".into(),
+                format!("--merge-base={merge_base}"),
+                branch1.to_owned(),
+                branch2.to_owned(),
+            ],
+        )
+        .with_timeout(Duration::from_secs(60));
+        let out = self.runner.run(spec).await?;
+        match out.status_code {
+            Some(0) => {
+                let text = out.stdout_utf8()?;
+                let first_line = text.lines().next().unwrap_or_default().trim();
+                if first_line.len() == 40
+                    && first_line
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    Ok(Some(first_line.to_owned()))
+                } else {
+                    Err(AdapterError::malformed(format!(
+                        "git merge-tree returned unexpected tree SHA: `{first_line}`"
+                    )))
+                }
+            }
+            Some(1) => Ok(None),
+            code => Err(AdapterError::refused(
+                None,
+                format!(
+                    "git merge-tree --write-tree failed (exit {:?}): {}",
+                    code,
+                    out.stderr_tail()
+                ),
+            )),
+        }
+    }
+
+    pub async fn checkout_detach(&self, repo: &Path, rev: &str) -> AdapterResult<()> {
+        self.run_git(
+            repo,
+            &["checkout", "--detach", rev],
+            Duration::from_secs(30),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Create an isolated local checkout at `dest_repo` detached at commit `rev` from `src_repo`.
+    /// Used by speculative parallel landing lanes so each concurrent verifier has a private
+    /// object store and working tree without duplicating remote fetches.
+    pub async fn clone_local_commit(
+        &self,
+        src_repo: &Path,
+        dest_repo: &Path,
+        rev: &str,
+    ) -> AdapterResult<()> {
+        let dest_parent = dest_repo
+            .parent()
+            .ok_or_else(|| AdapterError::refused(None, "dest_repo must have a parent directory"))?;
+        std::fs::create_dir_all(dest_parent)?;
+        if dest_repo.exists() {
+            let _ = std::fs::remove_dir_all(dest_repo);
+        }
+        let export_ref = "refs/heads/__order_up_spec_export";
+        self.run_git(
+            src_repo,
+            &["update-ref", export_ref, rev],
+            Duration::from_secs(30),
+        )
+        .await?;
+        let clone_res = self
+            .run_git(
+                dest_parent,
+                &[
+                    "clone",
+                    "--local",
+                    "--no-hardlinks",
+                    "--no-checkout",
+                    "--",
+                    &src_repo.to_string_lossy(),
+                    &dest_repo.to_string_lossy(),
+                ],
+                Duration::from_secs(120),
+            )
+            .await;
+        let _ = self
+            .run_git(
+                src_repo,
+                &["update-ref", "-d", export_ref],
+                Duration::from_secs(30),
+            )
+            .await;
+        clone_res?;
+        self.checkout_detach(dest_repo, rev).await
+    }
+
+    /// Fetch a remote branch ref into `FETCH_HEAD` and return its commit SHA.
+    pub async fn fetch_branch(
+        &self,
+        repo: &Path,
+        remote_url: &str,
+        branch: &str,
+    ) -> AdapterResult<String> {
+        let refspec = format!("refs/heads/{branch}");
+        self.run_git(
+            repo,
+            &[
+                "fetch",
+                "--no-auto-maintenance",
+                "--no-tags",
+                "--no-recurse-submodules",
+                remote_url,
+                &refspec,
+            ],
+            Duration::from_secs(180),
+        )
+        .await?;
+        self.rev_parse(repo, "FETCH_HEAD").await
+    }
+
+    /// Compute the stable logical change identity (`git patch-id --stable`) of `base..head`.
+    /// Returns an empty string if the diff is empty.
+    pub async fn patch_id(&self, repo: &Path, base: &str, head: &str) -> AdapterResult<String> {
+        let mut diff_args: Vec<String> = Vec::with_capacity(14);
+        diff_args.extend([
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "diff".into(),
+            "--no-ext-diff".into(),
+            "--no-textconv".into(),
+            base.to_owned(),
+            head.to_owned(),
+        ]);
+        let diff_spec =
+            CommandSpec::new(&self.git_bin, diff_args).with_timeout(Duration::from_secs(60));
+        let diff_out = run_checked(self.runner.as_ref(), diff_spec).await?;
+        if diff_out.stdout.is_empty() {
+            return Ok(String::new());
+        }
+        let pid_spec = CommandSpec::new(&self.git_bin, vec!["patch-id".into(), "--stable".into()])
+            .with_stdin(diff_out.stdout)
+            .with_timeout(Duration::from_secs(30));
+        let pid_out = run_checked(self.runner.as_ref(), pid_spec).await?;
+        let text = pid_out.stdout_utf8()?;
+        let token = text
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if token.len() == 40
+            && token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            Ok(token)
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    /// Rebase commits `upstream_base..head` onto `onto` in a detached checkout.
+    /// Preserves SSH signing when `sign` is true and aborts cleanly on conflict.
+    pub async fn rebase_onto(
+        &self,
+        repo: &Path,
+        req: RebaseRequest<'_>,
+    ) -> AdapterResult<RebaseOutcome> {
+        self.run_git(
+            repo,
+            &["checkout", "--detach", req.head],
+            Duration::from_secs(30),
+        )
+        .await?;
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+        ];
+        if req.sign {
+            if let Some(key) = req.signing_key {
+                args.extend([
+                    "-c".into(),
+                    "gpg.format=ssh".into(),
+                    "-c".into(),
+                    format!("user.signingkey={}", key.display()),
+                ]);
+            }
+            args.extend(["-c".into(), "commit.gpgsign=true".into()]);
+        } else {
+            args.extend(["-c".into(), "commit.gpgsign=false".into()]);
+        }
+        args.push("rebase".into());
+        if req.signoff {
+            args.push("--signoff".into());
+        }
+        args.extend([
+            "--onto".into(),
+            req.onto.to_owned(),
+            req.upstream_base.to_owned(),
+        ]);
+        let mut spec = CommandSpec::new(&self.git_bin, args).with_timeout(Duration::from_secs(120));
+        if !req.sign {
+            spec = spec
+                .with_env("GIT_CONFIG_NOSYSTEM", "1")
+                .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .with_env("GIT_AUTHOR_NAME", "order up")
+                .with_env("GIT_AUTHOR_EMAIL", "order-up@local")
+                .with_env("GIT_COMMITTER_NAME", "order up")
+                .with_env("GIT_COMMITTER_EMAIL", "order-up@local");
+        }
+        match run_checked(self.runner.as_ref(), spec).await {
+            Ok(_) => {
+                let new_head = self.rev_parse(repo, "HEAD").await?;
+                Ok(RebaseOutcome::Clean { new_head })
+            }
+            Err(err) => {
+                let _ = self
+                    .run_git(repo, &["rebase", "--abort"], Duration::from_secs(30))
+                    .await;
+                Ok(RebaseOutcome::Conflict {
+                    detail: err.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Refresh or atomically initialize a bare mirror for `(target_id, repository, branch)`.
+    pub async fn refresh_mirror(
+        &self,
+        state_dir: &Path,
+        target_id: &str,
+        repository: &str,
+        branch: &str,
+        remote_url: &str,
+        expected_head: Option<&str>,
+    ) -> AdapterResult<PathBuf> {
+        let mirror = mirror_path(state_dir, target_id, repository, branch);
+        let mirrors_parent = mirror
+            .parent()
+            .expect("mirror path always has mirrors/ parent");
+        std::fs::create_dir_all(mirrors_parent)?;
+        let _ = std::fs::set_permissions(mirrors_parent, std::fs::Permissions::from_mode(0o700));
+
+        let branch_ref = format!("refs/heads/{branch}");
+        let fetch_refspec = format!("+{branch_ref}:{branch_ref}");
+        let repair = mirror.with_extension("repair");
+
+        let _guard = MirrorLock::try_acquire(&mirror, MirrorLockMode::Exclusive)?;
+        let mut rebuild = repair.exists() || !mirror.is_dir();
+        if !rebuild {
+            match self.rev_parse(&mirror, &branch_ref).await {
+                Ok(current) if expected_head == Some(current.as_str()) => return Ok(mirror),
+                Ok(_) => {}
+                Err(_) => rebuild = true,
+            }
+        }
+
+        if !rebuild {
+            self.run_git(
+                &mirror,
+                &[
+                    "fetch",
+                    "--no-auto-maintenance",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    remote_url,
+                    &fetch_refspec,
+                ],
+                Duration::from_secs(180),
+            )
+            .await?;
+            return Ok(mirror);
+        }
+
+        let scratch = tempfile::tempdir_in(mirrors_parent)?;
+        let staging = scratch.path().join("repo.git");
+        let init_branch = format!("--initial-branch={branch}");
+        self.run_git(
+            scratch.path(),
+            &["init", "--bare", &init_branch, &staging.to_string_lossy()],
+            Duration::from_secs(30),
+        )
+        .await?;
+        self.run_git(
+            &staging,
+            &[
+                "fetch",
+                "--no-auto-maintenance",
+                "--no-tags",
+                "--no-recurse-submodules",
+                remote_url,
+                &fetch_refspec,
+            ],
+            Duration::from_secs(180),
+        )
+        .await?;
+        if mirror.exists() {
+            std::fs::rename(&mirror, scratch.path().join("previous.git"))?;
+        }
+        std::fs::rename(&staging, &mirror)?;
+        let _ = std::fs::remove_file(&repair);
+        Ok(mirror)
+    }
+
+    /// Prepare a detached checkout at `dest_repo`, preferring a verified bare
+    /// mirror and falling back to a fresh clone if the mirror is missing, busy,
+    /// or corrupt (touching `<mirror>.repair` on fsck failure).
+    ///
+    /// Returns `Ok(true)` if the mirror was used, `Ok(false)` on cold-clone fallback.
+    pub async fn prepare_checkout(
+        &self,
+        state_dir: &Path,
+        target_id: &str,
+        repository: &str,
+        branch: &str,
+        remote_url: &str,
+        dest_repo: &Path,
+    ) -> AdapterResult<bool> {
+        let dest_parent = dest_repo
+            .parent()
+            .ok_or_else(|| AdapterError::refused(None, "dest_repo must have a parent directory"))?;
+        std::fs::create_dir_all(dest_parent)?;
+
+        let mirror = mirror_path(state_dir, target_id, repository, branch);
+        let repair = mirror.with_extension("repair");
+
+        if mirror.is_dir() && !repair.exists() {
+            if let Ok(used) = self
+                .try_checkout_from_mirror(&mirror, &repair, branch, remote_url, dest_repo)
+                .await
+            {
+                if used {
+                    return Ok(true);
+                }
+            }
+        }
+
+        self.run_git(
+            dest_parent,
+            &[
+                "clone",
+                "--no-local",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--",
+                remote_url,
+                &dest_repo.to_string_lossy(),
+            ],
+            Duration::from_secs(180),
+        )
+        .await?;
+        self.checkout_remote_base(dest_repo, remote_url, branch)
+            .await?;
+        Ok(false)
+    }
+
+    async fn try_checkout_from_mirror(
+        &self,
+        mirror: &Path,
+        repair: &Path,
+        branch: &str,
+        remote_url: &str,
+        dest_repo: &Path,
+    ) -> AdapterResult<bool> {
+        let dest_parent = dest_repo.parent().expect("checked parent");
+        let scratch = tempfile::tempdir_in(dest_parent)?;
+        let copy = scratch.path().join("checkout");
+        {
+            let _shared = MirrorLock::try_acquire(mirror, MirrorLockMode::Shared)?;
+            let mirror_res = async {
+                self.run_git(
+                    scratch.path(),
+                    &[
+                        "clone",
+                        "--local",
+                        "--no-hardlinks",
+                        "--no-checkout",
+                        "--",
+                        &mirror.to_string_lossy(),
+                        &copy.to_string_lossy(),
+                    ],
+                    Duration::from_secs(180),
+                )
+                .await?;
+                let remote_ref = format!("refs/remotes/origin/{branch}");
+                self.run_git(
+                    &copy,
+                    &["fsck", "--full", "--no-dangling", &remote_ref],
+                    Duration::from_secs(180),
+                )
+                .await?;
+                Ok::<(), AdapterError>(())
+            }
+            .await;
+
+            if let Err(err) = mirror_res {
+                let _ = OpenOptions::new().create(true).append(true).open(repair);
+                return Err(err);
+            }
+        }
+
+        self.checkout_remote_base(&copy, remote_url, branch).await?;
+        std::fs::rename(&copy, dest_repo)?;
+        Ok(true)
+    }
+
+    async fn checkout_remote_base(
+        &self,
+        repo: &Path,
+        remote_url: &str,
+        branch: &str,
+    ) -> AdapterResult<()> {
+        self.run_git(
+            repo,
+            &["remote", "set-url", "origin", remote_url],
+            Duration::from_secs(30),
+        )
+        .await?;
+        let fetch_refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        self.run_git(
+            repo,
+            &["fetch", "--no-tags", "origin", &fetch_refspec],
+            Duration::from_secs(120),
+        )
+        .await?;
+        let detach_ref = format!("refs/remotes/origin/{branch}");
+        self.run_git(
+            repo,
+            &["checkout", "--detach", &detach_ref],
+            Duration::from_secs(60),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Create a git bundle of `HEAD` inside a private temporary directory under
+    /// `output_dir`, set mode `0o640`, and atomically rename to `output_dir/bundle_name`
+    /// (`pipeline.py::public_input`).
+    pub async fn create_bundle_atomic(
+        &self,
+        repo: &Path,
+        output_dir: &Path,
+        bundle_name: &str,
+    ) -> AdapterResult<PathBuf> {
+        if bundle_name.is_empty()
+            || bundle_name.contains('/')
+            || bundle_name == "."
+            || bundle_name == ".."
+        {
+            return Err(AdapterError::refused(None, "Invalid bundle file name"));
+        }
+        std::fs::create_dir_all(output_dir)?;
+        let scratch = tempfile::tempdir_in(output_dir)?;
+        let staging = scratch.path().join(bundle_name);
+        let dest = output_dir.join(bundle_name);
+
+        self.run_git(
+            repo,
+            &["bundle", "create", &staging.to_string_lossy(), "HEAD"],
+            Duration::from_secs(120),
+        )
+        .await?;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::rename(&staging, &dest)?;
+        Ok(dest)
+    }
+}

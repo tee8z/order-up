@@ -1,0 +1,890 @@
+//! Fleet-wide scheduled nightly (`scheduled` / `pre-release`) verification runner (LAB-167).
+//!
+//! Runs each enrolled target's `.order-up.toml` stages carrying the `scheduled`
+//! trigger (e.g. `flake-check` / full suite) against `origin/<branch>` with
+//! `tier = "full"` (exporting `ORDER_UP_TIER=full`), persists per-target cadence
+//! and pass/fail state atomically in SQLite `settings["nightly_sweep_state"]`,
+//! and records per-phase duration telemetry (`0014_compatible_phase_telemetry`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{ensure, Result};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use order_up_adapters::command::CommandRunner;
+use order_up_adapters::error::AdapterError;
+use order_up_adapters::git::GitOps;
+use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_core::config::{ProjectRegistry, TargetProfile};
+use order_up_core::format_utc_seconds;
+use order_up_core::land_queue::PhaseTelemetrySource;
+use order_up_core::nightly::{
+    NightlyStatus, NightlySweepState, NightlyTargetRunUpdate, NIGHTLY_SWEEP_SETTING_KEY,
+};
+use order_up_db::OrderUpWriteDb;
+
+use crate::config::ControllerConfig;
+use crate::scope::{
+    build_phase_telemetry_requests, resolve_scope_for_scheduled_trigger, PhaseTelemetryContext,
+};
+use crate::stages::plan_from_repo_with_fallback;
+
+/// Dependencies needed to execute scheduled / pre-release branch-head stages.
+#[derive(Clone)]
+pub struct NightlyRunnerDeps {
+    pub config: ControllerConfig,
+    pub db: Arc<OrderUpWriteDb>,
+    pub verifier: Arc<dyn Verifier>,
+    pub git: GitOps,
+    pub runner: Arc<dyn CommandRunner>,
+    pub inputs_dir: PathBuf,
+}
+
+struct WorkDirGuard(PathBuf);
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+struct BundleFileGuard(PathBuf);
+
+impl Drop for BundleFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Outcome of executing `scheduled` (or `pre-release`) stages for one enrolled target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NightlyTargetRunOutcome {
+    NoScheduledStages {
+        target_id: String,
+    },
+    Passed {
+        target_id: String,
+        head: String,
+        stages: Vec<String>,
+        duration_ms: u64,
+    },
+    Failed {
+        target_id: String,
+        head: String,
+        stages: Vec<String>,
+        failed_stage: String,
+        summary: String,
+        duration_ms: u64,
+    },
+    Error {
+        target_id: String,
+        summary: String,
+        duration_ms: u64,
+    },
+    Cancelled {
+        target_id: String,
+    },
+}
+
+pub async fn load_nightly_sweep_state(db: &OrderUpWriteDb) -> NightlySweepState {
+    let stored = db
+        .setting_value(NIGHTLY_SWEEP_SETTING_KEY)
+        .await
+        .ok()
+        .flatten();
+    NightlySweepState::from_setting(stored)
+}
+
+pub async fn persist_nightly_target_run(
+    db: &OrderUpWriteDb,
+    update: NightlyTargetRunUpdate,
+) -> Result<NightlySweepState> {
+    let update_arc = Arc::new(update);
+    let updated = crate::retry_idempotent_write(|| {
+        let u = Arc::clone(&update_arc);
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            state.record_run((*u).clone());
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, state))
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+pub async fn persist_nightly_no_scheduled_stages(
+    db: &OrderUpWriteDb,
+    target_id: &str,
+    now_unix: i64,
+    interval_secs: i64,
+) -> Result<NightlySweepState> {
+    let tid = target_id.to_owned();
+    let updated = crate::retry_idempotent_write(|| {
+        let tid_inner = tid.clone();
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            state.record_no_scheduled_stages(&tid_inner, now_unix, interval_secs);
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, state))
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+/// Persists pruning of unenrolled targets from `NightlySweepState.targets` and
+/// `skipped_next_check_unix` so removed targets never stay red indefinitely.
+pub async fn persist_nightly_prune_targets(
+    db: &OrderUpWriteDb,
+    registry: &ProjectRegistry,
+) -> Result<NightlySweepState> {
+    let enrolled: Arc<Vec<String>> = Arc::new(registry.targets.keys().cloned().collect());
+    let updated = crate::retry_idempotent_write(|| {
+        let enrolled_inner = Arc::clone(&enrolled);
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            state.retain_enrolled_targets(enrolled_inner.iter().map(String::as_str));
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, state))
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+/// Persists bounded exponential backoff for a sweep-level nightly failure.
+pub async fn persist_nightly_sweep_error(
+    db: &OrderUpWriteDb,
+    now_unix: i64,
+    interval_secs: i64,
+    summary: &str,
+) -> Result<(NightlySweepState, i64)> {
+    let summary_arc = Arc::new(summary.to_owned());
+    let res = crate::retry_idempotent_write(|| {
+        let s = Arc::clone(&summary_arc);
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            let until = state.record_sweep_error(now_unix, interval_secs, &s);
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, (state, until)))
+        })
+    })
+    .await?;
+    Ok(res)
+}
+
+/// Clears persisted sweep-level error backoff after a sweep completes cleanly.
+pub async fn persist_nightly_clear_sweep_error(db: &OrderUpWriteDb) -> Result<NightlySweepState> {
+    let updated = crate::retry_idempotent_write(|| {
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            state.clear_sweep_error();
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, state))
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+/// Runs all `.order-up.toml` stages carrying `trigger` (`"scheduled"` or `"pre-release"`)
+/// for `target_id` against `origin/<profile.branch>` with `tier = "full"` (exporting
+/// `ORDER_UP_TIER=full` inside the isolated verifier).
+pub async fn run_target_trigger_stages(
+    deps: &NightlyRunnerDeps,
+    target_id: &str,
+    profile: &TargetProfile,
+    trigger: &str,
+    cancel: CancellationToken,
+) -> Result<NightlyTargetRunOutcome> {
+    ensure!(
+        matches!(trigger, "scheduled" | "pre-release"),
+        "unsupported scheduled runner trigger `{trigger}`"
+    );
+    if cancel.is_cancelled() {
+        return Ok(NightlyTargetRunOutcome::Cancelled {
+            target_id: target_id.to_owned(),
+        });
+    }
+
+    let started = Instant::now();
+    let run_uuid = Uuid::new_v4().hyphenated().to_string();
+    let remote_url = deps
+        .config
+        .repositories
+        .get(target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+    let work_dir = deps
+        .config
+        .state
+        .join("nightly")
+        .join(target_id)
+        .join(format!("{trigger}-{}", &run_uuid[..8]));
+    if work_dir.exists() {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+    let _work_dir_guard = WorkDirGuard(work_dir.clone());
+
+    if let Err(err) = deps
+        .git
+        .prepare_checkout(
+            &deps.config.state,
+            target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote_url,
+            &work_dir,
+        )
+        .await
+    {
+        if cancel.is_cancelled() {
+            return Ok(NightlyTargetRunOutcome::Cancelled {
+                target_id: target_id.to_owned(),
+            });
+        }
+        return Ok(NightlyTargetRunOutcome::Error {
+            target_id: target_id.to_owned(),
+            summary: format!("checkout failed: {err}"),
+            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        });
+    }
+
+    let head = match deps.git.rev_parse(&work_dir, "HEAD").await {
+        Ok(h) => h,
+        Err(err) => {
+            return Ok(NightlyTargetRunOutcome::Error {
+                target_id: target_id.to_owned(),
+                summary: format!("rev-parse HEAD failed: {err}"),
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            });
+        }
+    };
+
+    let fallback = deps.config.resolve_target_manifest(profile);
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let policy = match plan_from_repo_with_fallback(
+        deps.runner.as_ref(),
+        &work_dir,
+        &head,
+        deps.config.types_dir.as_deref(),
+        fallback_ref,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok(NightlyTargetRunOutcome::Error {
+                target_id: target_id.to_owned(),
+                summary: format!("stage manifest load failed: {err}"),
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            });
+        }
+    };
+
+    let stages = policy.runnable(trigger);
+    let dead_dep_scheduled_enabled = trigger == "scheduled"
+        && policy
+            .scope
+            .as_ref()
+            .is_some_and(|c| c.effective_dead_dependency_items_scheduled().is_enabled());
+    if stages.is_empty() && !dead_dep_scheduled_enabled {
+        return Ok(NightlyTargetRunOutcome::NoScheduledStages {
+            target_id: target_id.to_owned(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Ok(NightlyTargetRunOutcome::Cancelled {
+            target_id: target_id.to_owned(),
+        });
+    }
+
+    let stage_keys: Vec<String> = stages.iter().map(|(k, _)| k.clone()).collect();
+    let scope = resolve_scope_for_scheduled_trigger(
+        &policy,
+        &stages,
+        Some(&work_dir),
+        Some(&[]),
+        trigger,
+        "full",
+    );
+    let bundle_name = format!("{run_uuid}-1-candidate.bundle");
+    let bundle_path = match deps
+        .git
+        .create_bundle_atomic(&work_dir, &deps.inputs_dir, &bundle_name)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return Ok(NightlyTargetRunOutcome::Error {
+                target_id: target_id.to_owned(),
+                summary: format!("bundle creation failed: {err}"),
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            });
+        }
+    };
+    let _bundle_guard = BundleFileGuard(bundle_path.clone());
+
+    let log_dir = deps.config.state.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join(format!("nightly-{target_id}-{}.log", &run_uuid[..8]));
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("run_id".into(), json!(run_uuid));
+    payload.insert("base".into(), json!(head));
+    payload.insert("profile_hash".into(), json!(profile.digest()));
+    payload.insert("stage_hash".into(), json!(policy.hash));
+    payload.insert("bundle".into(), json!(bundle_path));
+    payload.insert("tier".into(), json!("full"));
+    if let Some(ref m) = policy.manifest {
+        payload.insert("manifest".into(), json!(m));
+    }
+    if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
+        payload.insert("repository".into(), json!(profile.repository));
+    }
+
+    let req = VerifierRequest {
+        head: head.clone(),
+        phase: trigger.to_owned(),
+        target_id: Some(target_id.to_owned()),
+        expected_stages: stage_keys.clone(),
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload,
+    };
+
+    let telemetry_ctx = PhaseTelemetryContext {
+        target_id,
+        repository: &profile.repository,
+        source: PhaseTelemetrySource::Nightly,
+        tier: "full",
+        run_id: Some(&run_uuid),
+        pr_number: None,
+        head_sha: Some(&head),
+    };
+
+    let verifier_started = Instant::now();
+    match deps
+        .verifier
+        .run(&req, &log_path, VerifierLimits::default(), cancel.clone())
+        .await
+    {
+        Ok(VerificationOutcome::Passed(maybe_ev)) => {
+            if cancel.is_cancelled() {
+                return Ok(NightlyTargetRunOutcome::Cancelled {
+                    target_id: target_id.to_owned(),
+                });
+            }
+            let verifier_ms = verifier_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let entries = build_phase_telemetry_requests(
+                &telemetry_ctx,
+                Some(&scope),
+                &stage_keys,
+                maybe_ev.as_ref(),
+                verifier_ms,
+                true,
+                None,
+            );
+            let _ = deps.db.record_phase_telemetry(entries).await;
+            Ok(NightlyTargetRunOutcome::Passed {
+                target_id: target_id.to_owned(),
+                head,
+                stages: stage_keys,
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            })
+        }
+        Ok(VerificationOutcome::StageFailed(ev)) => {
+            if cancel.is_cancelled() {
+                return Ok(NightlyTargetRunOutcome::Cancelled {
+                    target_id: target_id.to_owned(),
+                });
+            }
+            let verifier_ms = verifier_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let failed_stage = ev
+                .failed_stage
+                .clone()
+                .unwrap_or_else(|| trigger.to_owned());
+            let entries = build_phase_telemetry_requests(
+                &telemetry_ctx,
+                Some(&scope),
+                &stage_keys,
+                Some(&ev),
+                verifier_ms,
+                false,
+                Some(&failed_stage),
+            );
+            let _ = deps.db.record_phase_telemetry(entries).await;
+            let summary = ev
+                .tail
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_owned())
+                .unwrap_or_else(|| format!("scheduled stage `{failed_stage}` failed"));
+            Ok(NightlyTargetRunOutcome::Failed {
+                target_id: target_id.to_owned(),
+                head,
+                stages: stage_keys,
+                failed_stage,
+                summary,
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            })
+        }
+        Err(AdapterError::Cancelled { .. }) => Ok(NightlyTargetRunOutcome::Cancelled {
+            target_id: target_id.to_owned(),
+        }),
+        Err(_) if cancel.is_cancelled() => Ok(NightlyTargetRunOutcome::Cancelled {
+            target_id: target_id.to_owned(),
+        }),
+        Err(err) => Ok(NightlyTargetRunOutcome::Error {
+            target_id: target_id.to_owned(),
+            summary: format!("verifier execution error: {err}"),
+            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        }),
+    }
+}
+
+/// Runs one fleet-wide scheduled nightly sweep across all due enrolled targets,
+/// persisting pass/fail/error/no-stage outcomes into `settings["nightly_sweep_state"]`.
+pub async fn run_nightly_sweep(
+    deps: &NightlyRunnerDeps,
+    registry: &ProjectRegistry,
+    interval_secs: i64,
+    cancel: CancellationToken,
+) -> Result<(NightlySweepState, Vec<NightlyTargetRunOutcome>)> {
+    let mut state = load_nightly_sweep_state(&deps.db).await;
+    if state
+        .targets
+        .keys()
+        .chain(state.skipped_next_check_unix.keys())
+        .any(|tid| !registry.targets.contains_key(tid))
+    {
+        state = persist_nightly_prune_targets(&deps.db, registry).await?;
+    }
+    let mut outcomes = Vec::new();
+    let interval = interval_secs.max(1);
+
+    for (target_id, profile) in &registry.targets {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let now = deps.db.now();
+        let now_unix = now.unix_timestamp();
+        if !state.is_target_due(target_id, now_unix, interval) {
+            continue;
+        }
+        let outcome =
+            run_target_trigger_stages(deps, target_id, profile, "scheduled", cancel.clone())
+                .await?;
+        let finish_now = deps.db.now();
+        let finish_unix = finish_now.unix_timestamp();
+        let finish_iso = format_utc_seconds(finish_now);
+
+        match &outcome {
+            NightlyTargetRunOutcome::NoScheduledStages { .. } => {
+                state =
+                    persist_nightly_no_scheduled_stages(&deps.db, target_id, finish_unix, interval)
+                        .await?;
+            }
+            NightlyTargetRunOutcome::Passed {
+                head,
+                stages,
+                duration_ms,
+                ..
+            } => {
+                state = persist_nightly_target_run(
+                    &deps.db,
+                    NightlyTargetRunUpdate {
+                        target_id: target_id.clone(),
+                        repository: profile.repository.clone(),
+                        branch: profile.branch.clone(),
+                        status: NightlyStatus::Passed,
+                        head: Some(head.clone()),
+                        stages: stages.clone(),
+                        failed_stage: None,
+                        summary: None,
+                        duration_ms: Some(*duration_ms),
+                        log_path: None,
+                        now_unix: finish_unix,
+                        now_iso: finish_iso,
+                        interval_secs: interval,
+                    },
+                )
+                .await?;
+            }
+            NightlyTargetRunOutcome::Failed {
+                head,
+                stages,
+                failed_stage,
+                summary,
+                duration_ms,
+                ..
+            } => {
+                tracing::warn!(
+                    target_id = %target_id,
+                    repository = %profile.repository,
+                    head = %head,
+                    failed_stage = %failed_stage,
+                    summary = %summary,
+                    "order-up nightly runner: scheduled stage failed"
+                );
+                state = persist_nightly_target_run(
+                    &deps.db,
+                    NightlyTargetRunUpdate {
+                        target_id: target_id.clone(),
+                        repository: profile.repository.clone(),
+                        branch: profile.branch.clone(),
+                        status: NightlyStatus::Failed,
+                        head: Some(head.clone()),
+                        stages: stages.clone(),
+                        failed_stage: Some(failed_stage.clone()),
+                        summary: Some(summary.clone()),
+                        duration_ms: Some(*duration_ms),
+                        log_path: None,
+                        now_unix: finish_unix,
+                        now_iso: finish_iso,
+                        interval_secs: interval,
+                    },
+                )
+                .await?;
+            }
+            NightlyTargetRunOutcome::Error {
+                summary,
+                duration_ms,
+                ..
+            } => {
+                tracing::warn!(
+                    target_id = %target_id,
+                    repository = %profile.repository,
+                    summary = %summary,
+                    "order-up nightly runner: scheduled sweep errored"
+                );
+                state = persist_nightly_target_run(
+                    &deps.db,
+                    NightlyTargetRunUpdate {
+                        target_id: target_id.clone(),
+                        repository: profile.repository.clone(),
+                        branch: profile.branch.clone(),
+                        status: NightlyStatus::Error,
+                        head: None,
+                        stages: Vec::new(),
+                        failed_stage: None,
+                        summary: Some(summary.clone()),
+                        duration_ms: Some(*duration_ms),
+                        log_path: None,
+                        now_unix: finish_unix,
+                        now_iso: finish_iso,
+                        interval_secs: interval,
+                    },
+                )
+                .await?;
+            }
+            NightlyTargetRunOutcome::Cancelled { .. } => {
+                outcomes.push(outcome);
+                break;
+            }
+        }
+        outcomes.push(outcome);
+    }
+
+    if !cancel.is_cancelled()
+        && (state.sweep_consecutive_errors > 0
+            || state.sweep_backoff_until_unix.is_some()
+            || state.last_sweep_error.is_some())
+    {
+        state = persist_nightly_clear_sweep_error(&deps.db).await?;
+    }
+
+    Ok((state, outcomes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use order_up_adapters::command::TokioCommandRunner;
+    use order_up_adapters::error::AdapterResult;
+    use order_up_adapters::verifier::VerificationEvidence;
+    use order_up_core::nightly::NIGHTLY_ERROR_BACKOFF_SECS;
+
+    struct StubVerifier {
+        mode: Mutex<StubMode>,
+        requests: Mutex<Vec<VerifierRequest>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StubMode {
+        Pass,
+        Error,
+    }
+
+    impl StubVerifier {
+        fn new(mode: StubMode) -> Self {
+            Self {
+                mode: Mutex::new(mode),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Verifier for StubVerifier {
+        async fn probe(&self, _phase: &str) -> AdapterResult<Option<serde_json::Value>> {
+            Ok(Some(json!({ "ok": true })))
+        }
+
+        async fn run(
+            &self,
+            request: &VerifierRequest,
+            _log_path: &Path,
+            _limits: VerifierLimits,
+            _cancel: CancellationToken,
+        ) -> AdapterResult<VerificationOutcome> {
+            self.requests.lock().unwrap().push(request.clone());
+            match *self.mode.lock().unwrap() {
+                StubMode::Pass => Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
+                    head: request.head.clone(),
+                    phase: request.phase.clone(),
+                    passed: true,
+                    failed_stage: None,
+                    tail: String::new(),
+                    part: None,
+                    peak_bytes: None,
+                    staging_observed_at: None,
+                    browser: None,
+                    browser_error: None,
+                    browser_checkout: None,
+                    skipped_stages: Vec::new(),
+                    phase_durations_ms: BTreeMap::from([("nightly".to_owned(), 25)]),
+                    skipped_phases: Vec::new(),
+                    regression_proof: None,
+                    bootstrap_verify: None,
+                }))),
+                StubMode::Error => Err(AdapterError::unavailable("verifier daemon restarting")),
+            }
+        }
+    }
+
+    fn seed_bare_repo(root: &Path, manifest: &str) -> PathBuf {
+        let bare = root.join("demo.git");
+        let work = root.join("seed");
+        std::fs::create_dir_all(&work).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let out = std::process::Command::new("git")
+            .args(["init", "--bare", "-q", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        run(&work, &["init", "-q", "-b", "main"]);
+        run(&work, &["config", "user.name", "Test"]);
+        run(&work, &["config", "user.email", "test@example.com"]);
+        std::fs::write(work.join(".order-up.toml"), manifest).unwrap();
+        std::fs::write(work.join("README.md"), "hello\n").unwrap();
+        run(&work, &["add", "-A"]);
+        run(
+            &work,
+            &["commit", "-q", "--no-gpg-sign", "-m", "chore: init"],
+        );
+        run(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run(&work, &["push", "-q", "origin", "main"]);
+        bare
+    }
+
+    #[tokio::test]
+    async fn run_nightly_sweep_cleans_bundle_prunes_unenrolled_targets_and_persists_error_backoff()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = r#"version = 2
+
+[stages.nightly]
+name = "Nightly Phased"
+trigger = ["verification", "scheduled"]
+argv = ["true"]
+
+[stages.nightly.phases.soak]
+name = "Nightly soak"
+argv = ["true"]
+only_tiers = ["scheduled"]
+"#;
+        let bare = seed_bare_repo(tmp.path(), manifest);
+        let state_dir = tmp.path().join("state");
+        let inputs_dir = tmp.path().join("inputs");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&inputs_dir).unwrap();
+
+        let db_path = state_dir.join("runs.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_cancel_bg = writer_cancel.clone();
+        let writer_handle = tokio::spawn(async move {
+            let _ = writer.run(writer_cancel_bg).await;
+        });
+
+        // Pre-seed a stale failing unenrolled target, a stale skipped target, and a prior sweep error.
+        persist_nightly_target_run(
+            &db,
+            NightlyTargetRunUpdate {
+                target_id: "removed-red".into(),
+                repository: "example/removed".into(),
+                branch: "main".into(),
+                status: NightlyStatus::Failed,
+                head: None,
+                stages: vec!["flake-check".into()],
+                failed_stage: Some("flake-check".into()),
+                summary: Some("old red".into()),
+                duration_ms: Some(10),
+                log_path: None,
+                now_unix: 100,
+                now_iso: "2026-12-10T00:00:00+00:00".into(),
+                interval_secs: 86_400,
+            },
+        )
+        .await
+        .unwrap();
+        persist_nightly_no_scheduled_stages(&db, "removed-skip", 100, 86_400)
+            .await
+            .unwrap();
+        persist_nightly_sweep_error(&db, 100, 86_400, "previous transient sweep error")
+            .await
+            .unwrap();
+
+        let mut cfg: ControllerConfig = serde_json::from_value(json!({
+            "state": state_dir,
+            "owner": "example"
+        }))
+        .unwrap();
+        cfg.repositories
+            .insert("demo".to_owned(), bare.to_string_lossy().into_owned());
+
+        let verifier = Arc::new(StubVerifier::new(StubMode::Error));
+        let deps = NightlyRunnerDeps {
+            config: cfg,
+            db: Arc::new(db),
+            verifier: verifier.clone(),
+            git: GitOps::new(Arc::new(TokioCommandRunner)),
+            runner: Arc::new(TokioCommandRunner),
+            inputs_dir: inputs_dir.clone(),
+        };
+        let registry = ProjectRegistry::from_toml_str(
+            r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual merge and rollout."
+"#,
+        )
+        .unwrap();
+
+        // 1. Verifier error run: bundle is cleaned up, stale targets are pruned, prior sweep error
+        //    is cleared, and `demo` gets persisted 5m backoff (NOT 24h suppression!).
+        let (st_err, outcomes_err) =
+            run_nightly_sweep(&deps, &registry, 86_400, CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(outcomes_err.len(), 1);
+        assert!(matches!(
+            outcomes_err[0],
+            NightlyTargetRunOutcome::Error { .. }
+        ));
+        assert!(
+            !st_err.targets.contains_key("removed-red"),
+            "unenrolled red target must be pruned"
+        );
+        assert!(
+            !st_err.skipped_next_check_unix.contains_key("removed-skip"),
+            "unenrolled skipped target must be pruned"
+        );
+        assert_eq!(st_err.sweep_consecutive_errors, 0);
+        let demo_err = st_err.targets.get("demo").unwrap();
+        assert_eq!(demo_err.status, NightlyStatus::Error);
+        assert_eq!(demo_err.consecutive_errors, 1);
+        assert_eq!(
+            demo_err.next_run_unix - demo_err.last_run_unix,
+            NIGHTLY_ERROR_BACKOFF_SECS[0],
+            "first verifier error must persist 300s backoff rather than 24h"
+        );
+        let remaining_bundles: Vec<_> = std::fs::read_dir(&inputs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            remaining_bundles.is_empty(),
+            "candidate bundle must be cleaned up on error: {remaining_bundles:?}"
+        );
+
+        // 2. Flip verifier to Pass and force due by calling `run_target_trigger_stages`:
+        //    bundle cleaned up, `only_tiers = ["scheduled"]` phase is NOT recorded as skipped!
+        *verifier.mode.lock().unwrap() = StubMode::Pass;
+        let pass_outcome = run_target_trigger_stages(
+            &deps,
+            "demo",
+            registry.targets.get("demo").unwrap(),
+            "scheduled",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            pass_outcome,
+            NightlyTargetRunOutcome::Passed { .. }
+        ));
+        let remaining_after_pass: Vec<_> = std::fs::read_dir(&inputs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            remaining_after_pass.is_empty(),
+            "candidate bundle must be cleaned up on pass: {remaining_after_pass:?}"
+        );
+        let telemetry = deps
+            .db
+            .read_handle()
+            .list_phase_telemetry(Some("demo"), None, None, 20)
+            .await
+            .unwrap();
+        assert!(
+            !telemetry.iter().any(|r| r.phase_name == "soak"
+                && r.outcome == order_up_core::land_queue::PhaseTelemetryOutcome::Skipped),
+            "scheduled-only phase must NOT be skipped during scheduled nightly run: {telemetry:?}"
+        );
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+}

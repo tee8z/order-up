@@ -1,0 +1,1269 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use order_up_db::migrations::{
+    execute, later_migrator, verify_baseline_schema, Action, Command, BASELINE_VERSION,
+};
+use order_up_db::OrderUpReadDb;
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+    Connection, SqliteConnection,
+};
+use tempfile::TempDir;
+
+async fn connect_rw(path: &Path) -> SqliteConnection {
+    SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true),
+    )
+    .await
+    .expect("open sqlite rw")
+}
+
+async fn table_row_counts(conn: &mut SqliteConnection) -> BTreeMap<String, i64> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'
+         ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("list tables");
+
+    let mut counts = BTreeMap::new();
+    for table in tables {
+        // Table names come from sqlite_schema of our own test database.
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{table}\""
+        )))
+        .fetch_one(&mut *conn)
+        .await
+        .expect("count rows");
+        counts.insert(table, count);
+    }
+    counts
+}
+
+/// Seed a representative legacy Python-shaped `runs.sqlite3` (45 core tables,
+/// 12 indexes, 3 triggers, NO `_sqlx_migrations`, NO lazy tables) with rows
+/// across core tables to test adoption parity without requiring Python.
+async fn create_legacy_python_like_db(path: &Path) {
+    let mut conn = connect_rw(path).await;
+    // Execute 0001_baseline.up.sql then drop the 3 lazy tables to mirror a
+    // production Python Store database before first delivery_history / phase run.
+    let baseline_sql = include_str!("../migrations/0001_baseline.up.sql");
+    sqlx::raw_sql(baseline_sql)
+        .execute(&mut conn)
+        .await
+        .expect("create baseline objects");
+    for lazy in [
+        "yard_delivery_prs",
+        "yard_delivery_poll",
+        "delivery_phase_activity",
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {lazy}")))
+            .execute(&mut conn)
+            .await
+            .expect("drop lazy table");
+    }
+
+    sqlx::query(
+        "INSERT INTO kind_versions (kind, version, definition, sha256, recorded)
+         VALUES ('refit', 1, '{\"kind\":\"refit\",\"version\":1,\"stations\":[{\"id\":\"implement\",\"kind\":\"run\"}]}', 'abc123', '2026-12-09T00:00:00+00:00')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO orders (id, kind, kind_version, kind_sha256, inputs, target_id, title, state, route_rev, created, updated)
+         VALUES ('ord-1', 'refit', 1, 'abc123', '[]', 'order-up', 'Adopt baseline', 'open', 1, '2026-12-09T00:00:00+00:00', '2026-12-09T00:00:00+00:00')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO order_issues (order_id, issue_id, identifier, role)
+         VALUES ('ord-1', 89, 'LAB-89', 'primary')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO order_routes (order_id, rev, stations, created)
+         VALUES ('ord-1', 1, '[{\"key\":\"implement\",\"origin\":\"kind\",\"station\":{\"id\":\"implement\",\"kind\":\"run\"}}]', '2026-12-09T00:00:00+00:00')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO station_evidence (id, order_id, station_key, entry, payload, actor, reason, at)
+         VALUES ('ev-1', 'ord-1', 'implement', 'note', '{}', 'owner', 'seeded', '2026-12-09T00:01:00+00:00')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, order_id)
+         VALUES ('run-1', 89, 'LAB-89', 'Adopt baseline', 'do it', 'fp-1', 'queued', 1, '2026-12-09T00:00:00+00:00', '2026-12-09T00:00:00+00:00', 'order-up', 'ord-1')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Update stage once so record_stage and delivery_transition triggers fire.
+    sqlx::query(
+        "UPDATE runs SET stage = 'coding', updated = '2026-12-09T00:02:00+00:00' WHERE id = 'run-1'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rounds (id, run_id, attempt, round, kind, outcome)
+         VALUES (1, 'run-1', 1, 1, 'review', 'pass')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO review_handles (round_id, session, deadline)
+         VALUES (1, 'rev-sess-1', 1800000000.0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO coding_sessions (run_id, attempt, session, base, bundle, provider, model, preferences, deadline, coder_family)
+         VALUES ('run-1', 1, 'code-sess-1', 'main', '/tmp/b', 'codex', 'gpt', '{}', 1800000000.0, 'openai')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('orders_backfilled', '1')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    sqlx::query("INSERT INTO outbox (issue_id, content, sent) VALUES (89, 'hello', 0)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO route_offers (order_id, kind, from_version, to_version, proposed_rev, state, offered)
+         VALUES ('ord-1', 'refit', 1, 2, 2, 'offered', '2026-12-09T00:03:00+00:00')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("fresh.sqlite3");
+
+    // up without --create refuses a missing database.
+    let err = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("open database"));
+
+    // up --create --to 2 creates and applies 0001 and 0002 so baseline schema verifies cleanly,
+    // then `up` applies 0003 and renames legacy delivery tables + board setting.
+    let report = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: Some(2),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let applied = report["applied"].as_array().unwrap();
+    assert_eq!(applied.len(), 2);
+    assert_eq!(applied[0]["version"], 1);
+    assert_eq!(applied[1]["version"], 2);
+
+    // Verify full baseline schema + triggers + partial unique indexes + receipts constraints.
+    let mut conn = connect_rw(&db_path).await;
+    verify_baseline_schema(&mut conn, true).await.unwrap();
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('yard_board', '{\"projects\":[]}')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    // Now apply remaining migrations (0003..=0014) and confirm status + tables.
+    let report = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let applied = report["applied"].as_array().unwrap();
+    assert_eq!(applied.len(), 14);
+    assert_eq!(applied[2]["version"], 3);
+    assert_eq!(applied[3]["version"], 4);
+    assert_eq!(applied[4]["version"], 5);
+    assert_eq!(applied[5]["version"], 6);
+    assert_eq!(applied[6]["version"], 7);
+    assert_eq!(applied[7]["version"], 8);
+    assert_eq!(applied[8]["version"], 9);
+    assert_eq!(applied[9]["version"], 10);
+    assert_eq!(applied[10]["version"], 11);
+    assert_eq!(applied[11]["version"], 12);
+    assert_eq!(applied[12]["version"], 13);
+    assert_eq!(applied[13]["version"], 14);
+
+    // Status reports clean, no adoption needed.
+    let status = execute(Command {
+        action: Action::Status,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(status["needs_baseline_adoption"], false);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 14);
+
+    let mut conn = connect_rw(&db_path).await;
+    let renamed_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('order_up_delivery_prs', 'order_up_delivery_poll', 'work_lessons', 'eval_runs', 'eval_trials', 'session_usage', 'attempt_events', 'run_checkpoints', 'verifier_stage_receipts')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(renamed_tables, 9);
+    let lesson_indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'work_lessons' AND name IN ('idx_work_lessons_target_consolidated', 'idx_work_lessons_target_repeat_rule')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(lesson_indexes, 2);
+    let usage_indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'session_usage' AND name IN ('idx_session_usage_run_attempt', 'idx_session_usage_target_role')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(usage_indexes, 2);
+    let board_val: String =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'order_up_board'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(board_val, "{\"projects\":[]}");
+    conn.close().await.unwrap();
+
+    // Re-running adopt-baseline AFTER migration 0003 remains idempotent.
+    let post_rename_adopt = execute(Command {
+        action: Action::AdoptBaseline,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(post_rename_adopt["already_adopted"], true);
+    assert!(post_rename_adopt["backup"].is_null());
+
+    let mut conn = connect_rw(&db_path).await;
+
+    // Triggers: delivery_start, record_stage, delivery_transition
+    sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated)
+         VALUES ('r1', 100, 'LAB-100', 't', 'i', 'f', 'queued', 1, '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let ev_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM delivery_events WHERE run_id='r1'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(ev_count, 1);
+
+    sqlx::query("UPDATE runs SET stage='coding', updated='2026-12-09T00:05:00Z' WHERE id='r1'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let ev_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM delivery_events WHERE run_id='r1'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(ev_count, 2);
+    let tr_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM run_transitions WHERE run_id='r1'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(tr_count, 2);
+
+    // Partial unique index one_open_issue blocks duplicate open run on same issue_id.
+    let dup = sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated)
+         VALUES ('r2', 100, 'LAB-100', 't', 'i', 'f', 'queued', 1, '2026-12-09T00:01:00Z', '2026-12-09T00:01:00Z')",
+    )
+    .execute(&mut conn)
+    .await;
+    assert!(dup.is_err(), "one_open_issue must reject second active run");
+
+    // Feedback child is permitted alongside active parent run.
+    sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, feedback_parent)
+         VALUES ('r2-fb', 100, 'LAB-100', 't', 'i', 'f', 'queued', 1, '2026-12-09T00:01:00Z', '2026-12-09T00:01:00Z', 'r1')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Terminal stage releases the issue slot.
+    sqlx::query("UPDATE runs SET stage='merged', updated='2026-12-09T00:10:00Z' WHERE id='r1'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated)
+         VALUES ('r3', 100, 'LAB-100', 't', 'i', 'f', 'queued', 1, '2026-12-09T00:11:00Z', '2026-12-09T00:11:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Partial unique index one_open_offer blocks two offered rows for the same order.
+    sqlx::query(
+        "INSERT INTO route_offers (order_id, kind, from_version, to_version, state, offered)
+         VALUES ('o1', 'refit', 1, 2, 'offered', '2026-12-09T00:00:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query(
+            "INSERT INTO route_offers (order_id, kind, from_version, to_version, state, offered)
+             VALUES ('o1', 'repair', 1, 2, 'offered', '2026-12-09T00:01:00Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .is_err(),
+        "one_open_offer must reject second offered row for same order"
+    );
+
+    // write_operation_receipts enforces 32-byte payload_hash and valid state.
+    assert!(
+        sqlx::query(
+            "INSERT INTO write_operation_receipts (operation_id, queue, payload_hash, state, completed_at)
+             VALUES ('op-bad', 'splits', X'0102', 'succeeded', '2026-12-09T00:00:00Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .is_err()
+    );
+
+    // Insert a real receipt and verify down --to 1 refuses to drop non-empty receipts.
+    sqlx::query(
+        "INSERT INTO write_operation_receipts (operation_id, queue, payload_hash, state, completed_at)
+         VALUES ('op-1', 'splits', zeroblob(32), 'succeeded', '2026-12-09T00:00:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    assert!(
+        execute(Command {
+            action: Action::Down,
+            path: db_path.clone(),
+            target: Some(1),
+            create: false,
+            allow_data_loss: false,
+            backup: None,
+        })
+        .await
+        .is_err(),
+        "rolling back 0002 with stored receipts must fail"
+    );
+
+    // Clear the receipt, place a non-empty WAL in .queues, and verify ensure_rollback_safe refuses.
+    let mut conn = connect_rw(&db_path).await;
+    sqlx::query("DELETE FROM write_operation_receipts")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let queues_dir = dir.path().join("fresh.sqlite3.queues");
+    std::fs::create_dir_all(&queues_dir).unwrap();
+    let wal_file = queues_dir.join("splits.wal");
+    std::fs::write(&wal_file, b"pending-entry").unwrap();
+
+    let wal_err = execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(1),
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        wal_err.to_string().contains("drain durable queue journals"),
+        "unexpected error: {wal_err:#}"
+    );
+
+    // Truncate journal -> down --to 1 succeeds, then up reapplies 0002, then down --to 0 wipes cleanly.
+    std::fs::write(&wal_file, b"").unwrap();
+    let down1 = execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(1),
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(down1["applied"].as_array().unwrap().len(), 1);
+
+    let reup = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 14);
+
+    let down0 = execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(0),
+        create: false,
+        allow_data_loss: true,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert!(down0["applied"].as_array().unwrap().is_empty());
+
+    let mut conn = connect_rw(&db_path).await;
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("runs.sqlite3");
+    create_legacy_python_like_db(&db_path).await;
+
+    let mut conn = connect_rw(&db_path).await;
+    let before_counts = table_row_counts(&mut conn).await;
+    conn.close().await.unwrap();
+
+    // Status detects un-adopted legacy database.
+    let status = execute(Command {
+        action: Action::Status,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(status["needs_baseline_adoption"], true);
+    assert!(status["applied"].as_array().unwrap().is_empty());
+
+    // `migrate up` refuses to blindly run 0001_baseline on an un-adopted DB.
+    let up_err = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        up_err.to_string().contains("adopt-baseline"),
+        "expected adopt-baseline guidance, got: {up_err:#}"
+    );
+
+    // Run adopt-baseline.
+    let adopt = execute(Command {
+        action: Action::AdoptBaseline,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(adopt["already_adopted"], false);
+    let backup = PathBuf::from(adopt["backup"].as_str().unwrap());
+    assert!(backup.is_file(), "online backup must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backup permissions must be 0600");
+    }
+
+    // Verify the backup itself is a valid SQLite DB with exact pre-adoption row counts.
+    let mut backup_conn = connect_rw(&backup).await;
+    assert_eq!(table_row_counts(&mut backup_conn).await, before_counts);
+    backup_conn.close().await.unwrap();
+
+    // Created all 3 lazily-created baseline tables atomically.
+    let created_lazy: Vec<&str> = adopt["created_lazy_tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        created_lazy,
+        vec![
+            "yard_delivery_prs",
+            "yard_delivery_poll",
+            "delivery_phase_activity"
+        ]
+    );
+
+    // Re-running adopt-baseline is strictly idempotent (no second backup).
+    let adopt_again = execute(Command {
+        action: Action::AdoptBaseline,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(adopt_again["already_adopted"], true);
+    assert!(adopt_again["backup"].is_null());
+
+    // Now `migrate up` cleanly applies 0002 and 0003.
+    let up = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let applied = up["applied"].as_array().unwrap();
+    assert_eq!(applied.len(), 14);
+    assert_eq!(applied[0]["version"], BASELINE_VERSION);
+    assert_eq!(applied[1]["version"], 2);
+    assert_eq!(applied[2]["version"], 3);
+    assert_eq!(applied[3]["version"], 4);
+    assert_eq!(applied[4]["version"], 5);
+    assert_eq!(applied[5]["version"], 6);
+    assert_eq!(applied[6]["version"], 7);
+    assert_eq!(applied[7]["version"], 8);
+    assert_eq!(applied[8]["version"], 9);
+    assert_eq!(applied[9]["version"], 10);
+    assert_eq!(applied[10]["version"], 11);
+    assert_eq!(applied[11]["version"], 12);
+    assert_eq!(applied[12]["version"], 13);
+    assert_eq!(applied[13]["version"], 14);
+
+    // Assert every pre-existing table preserved 100% of its rows.
+    let mut conn = connect_rw(&db_path).await;
+    let after_counts = table_row_counts(&mut conn).await;
+    for (table, count) in &before_counts {
+        assert_eq!(
+            after_counts.get(table),
+            Some(count),
+            "row count drift in table {table}"
+        );
+    }
+    assert_eq!(after_counts.get("write_operation_receipts"), Some(&0));
+
+    // Verify triggers still fire after adoption + migration.
+    sqlx::query(
+        "UPDATE runs SET stage = 'ready', updated = '2026-12-09T00:05:00+00:00' WHERE id = 'run-1'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let evs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM delivery_events WHERE run_id = 'run-1'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(evs, 3);
+    conn.close().await.unwrap();
+
+    // Verify read-only OrderUpReadDb opens and reads the migrated DB cleanly.
+    let read_db = OrderUpReadDb::open(&db_path).await.unwrap();
+    read_db.check_health().await.unwrap();
+    let orders = read_db.list_orders(None).await.unwrap();
+    assert_eq!(orders.len(), 1);
+    let run = read_db.run_detail("run-1", &[]).await.unwrap().unwrap();
+    assert_eq!(run.run.stage, "ready");
+    read_db.close().await;
+}
+
+#[tokio::test]
+async fn adopt_baseline_rejects_drifted_or_incomplete_schema_without_modifying_db() {
+    let dir = TempDir::new().unwrap();
+
+    // Case 1: Missing trigger `record_stage`
+    let missing_trigger = dir.path().join("no-trigger.sqlite3");
+    create_legacy_python_like_db(&missing_trigger).await;
+    let mut conn = connect_rw(&missing_trigger).await;
+    sqlx::raw_sql("DROP TRIGGER record_stage")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let backup_path = dir.path().join("should-not-exist.bak");
+    let err = execute(Command {
+        action: Action::AdoptBaseline,
+        path: missing_trigger.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: Some(backup_path.clone()),
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("missing trigger record_stage"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !backup_path.exists(),
+        "must not create backup on failed validation"
+    );
+
+    // Case 2: Old pre-LAB-53 route_offers PK (order_id, to_version)
+    let old_offers = dir.path().join("old-offers.sqlite3");
+    create_legacy_python_like_db(&old_offers).await;
+    let mut conn = connect_rw(&old_offers).await;
+    sqlx::raw_sql(
+        "DROP INDEX one_open_offer;
+         DROP TABLE route_offers;
+         CREATE TABLE route_offers (
+             order_id TEXT NOT NULL, kind TEXT NOT NULL, from_version INTEGER NOT NULL,
+             to_version INTEGER NOT NULL, proposed_rev INTEGER, state TEXT NOT NULL DEFAULT 'offered',
+             offered TEXT NOT NULL, decided_by TEXT, decided_at TEXT, reason TEXT,
+             PRIMARY KEY(order_id, to_version)
+         );
+         CREATE UNIQUE INDEX one_open_offer ON route_offers(order_id) WHERE state='offered';",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let err = execute(Command {
+        action: Action::AdoptBaseline,
+        path: old_offers,
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("route_offers primary key mismatch"),
+        "unexpected error: {err:#}"
+    );
+
+    // Case 3: Missing ALTER'd column `coding_sessions.coder_family`
+    let old_coding = dir.path().join("old-coding.sqlite3");
+    create_legacy_python_like_db(&old_coding).await;
+    let mut conn = connect_rw(&old_coding).await;
+    sqlx::raw_sql(
+        "DROP TABLE coding_sessions;
+         CREATE TABLE coding_sessions (
+             run_id TEXT NOT NULL, attempt INTEGER NOT NULL, session TEXT NOT NULL UNIQUE,
+             base TEXT NOT NULL, bundle TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+             preferences TEXT NOT NULL, deadline REAL NOT NULL, agent_id TEXT,
+             PRIMARY KEY (run_id, attempt)
+         );",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let err = execute(Command {
+        action: Action::AdoptBaseline,
+        path: old_coding,
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("coding_sessions is missing column coder_family"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn later_migrator_allows_compatible_and_refuses_breaking_future_migrations() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("later.sqlite3");
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let mut conn = connect_rw(&db_path).await;
+    assert!(later_migrator(&mut conn).await.unwrap().is_none());
+
+    // Compatible future migration -> allowed with ignore_missing migrator.
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (99, 'compatible extra index', TRUE, zeroblob(48), 1)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(later_migrator(&mut conn).await.unwrap().is_some());
+
+    // Breaking future migration -> refused.
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (100, 'drop legacy column', TRUE, zeroblob(48), 1)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let err = later_migrator(&mut conn).await.unwrap_err();
+    assert!(err.to_string().contains("migration 100"));
+}
+
+#[tokio::test]
+async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("busy.sqlite3");
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: Some(1),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    // Hold a live write transaction open simulating a running controller.
+    let mut blocker = connect_rw(&db_path).await;
+    let mut tx = blocker.begin().await.unwrap();
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('lock_test', '1')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let err = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("database is in use"),
+        "expected lock refusal, got: {err:#}"
+    );
+
+    tx.rollback().await.unwrap();
+    blocker.close().await.unwrap();
+
+    // Once the client stops, migration succeeds cleanly.
+    let ok = execute(Command {
+        action: Action::Up,
+        path: db_path,
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 14);
+}
+
+#[tokio::test]
+async fn verification_receipts_migration_down_up_and_tier_precedence() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("receipts.sqlite3");
+
+    // Migrate to version 10 (pre-0011): read/write gracefully no-op without table.
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: Some(10),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let store = order_up_db::ControllerStore::new(
+        order_up_db::OrderUpReadStore,
+        order_up_db::OrderUpWriteStore::new(order_up_db::OrderUpReadStore),
+    );
+    let now = time::OffsetDateTime::now_utc();
+    let base = "1".repeat(40);
+    let commit = "2".repeat(40);
+    let tree = "3".repeat(40);
+    let pr_req = order_up_db::RecordVerificationReceiptRequest {
+        target_id: "demo".to_owned(),
+        repository: "example/demo".to_owned(),
+        base_sha: base.clone(),
+        commit_sha: commit.clone(),
+        tree_sha: tree.clone(),
+        policy_hash: "pol-1".to_owned(),
+        profile_hash: "prof-1".to_owned(),
+        tier: order_up_core::land_queue::VerificationTier::Pr,
+        source: order_up_core::land_queue::VerificationReceiptSource::PrVerify,
+        patch_id: None,
+        changed_paths: vec!["src/lib.rs".to_owned()],
+        passed_stages: vec!["test".to_owned()],
+        scope_json: "{}".to_owned(),
+        run_id: None,
+        pr_number: Some(2),
+    };
+    {
+        let mut conn = connect_rw(&db_path).await;
+        assert_eq!(
+            store
+                .record_verification_receipt(&mut conn, &pr_req, now)
+                .await
+                .unwrap(),
+            None
+        );
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .latest_verification_receipt(&pool, "demo", &base, &tree, "pol-1", "prof-1")
+                .await
+                .unwrap(),
+            None
+        );
+        pool.close().await;
+    }
+
+    // Migrate up to 11, persist a `full` receipt followed by a newer `pr` receipt, and confirm
+    // `latest_verification_receipt` prefers the stronger `full` tier.
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    {
+        let mut full_req = pr_req.clone();
+        full_req.tier = order_up_core::land_queue::VerificationTier::Full;
+        full_req.source = order_up_core::land_queue::VerificationReceiptSource::LandQueue;
+        let mut conn = connect_rw(&db_path).await;
+        let full_id = store
+            .record_verification_receipt(&mut conn, &full_req, now)
+            .await
+            .unwrap()
+            .expect("0011 table present");
+        let _pr_id = store
+            .record_verification_receipt(&mut conn, &pr_req, now)
+            .await
+            .unwrap()
+            .expect("0011 table present");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path))
+            .await
+            .unwrap();
+        let best = store
+            .latest_verification_receipt(&pool, "demo", &base, &tree, "pol-1", "prof-1")
+            .await
+            .unwrap()
+            .expect("receipt found");
+        assert_eq!(best.id, full_id);
+        assert_eq!(best.tier, order_up_core::land_queue::VerificationTier::Full);
+        pool.close().await;
+    }
+
+    // Roll back 11 -> 10 via 0011_compatible_verification_receipts.down.sql.
+    execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(10),
+        create: false,
+        allow_data_loss: true,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let mut conn = connect_rw(&db_path).await;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verification_receipts')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        !exists,
+        "0011 down migration must drop verification_receipts"
+    );
+}
+
+#[tokio::test]
+async fn replayable_harness_migration_up_and_down_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("harness.sqlite3");
+
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: Some(13),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    {
+        let mut conn = connect_rw(&db_path).await;
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('attempt_events', 'run_checkpoints', 'verifier_stage_receipts')",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(tables, 3);
+        conn.close().await.unwrap();
+    }
+
+    execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(12),
+        create: false,
+        allow_data_loss: true,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let mut conn = connect_rw(&db_path).await;
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('attempt_events', 'run_checkpoints', 'verifier_stage_receipts')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "0013 down migration must drop all harness tables"
+    );
+}
+
+#[tokio::test]
+async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("phase_telemetry.sqlite3");
+
+    // 1. Migrate to version 13 (pre-0014): read/write/metrics gracefully no-op without table.
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: Some(13),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let read_store = order_up_db::OrderUpReadStore;
+    let ctrl_store = order_up_db::ControllerStore::new(
+        order_up_db::OrderUpReadStore,
+        order_up_db::OrderUpWriteStore::new(order_up_db::OrderUpReadStore),
+    );
+    let now = time::OffsetDateTime::now_utc();
+    let sample_entries = vec![
+        order_up_db::RecordPhaseTelemetryRequest {
+            target_id: "demo".to_owned(),
+            repository: "example/demo".to_owned(),
+            source: order_up_core::land_queue::PhaseTelemetrySource::LandQueue,
+            tier: "scoped".to_owned(),
+            stage_key: "gate".to_owned(),
+            phase_name: "rust".to_owned(),
+            outcome: order_up_core::land_queue::PhaseTelemetryOutcome::Passed,
+            duration_ms: 4_250,
+            skip_reason: None,
+            run_id: Some("run-1".to_owned()),
+            pr_number: Some(42),
+            head_sha: Some("a".repeat(40)),
+        },
+        order_up_db::RecordPhaseTelemetryRequest {
+            target_id: "demo".to_owned(),
+            repository: "example/demo".to_owned(),
+            source: order_up_core::land_queue::PhaseTelemetrySource::LandQueue,
+            tier: "scoped".to_owned(),
+            stage_key: "gate".to_owned(),
+            phase_name: "ui".to_owned(),
+            outcome: order_up_core::land_queue::PhaseTelemetryOutcome::Skipped,
+            duration_ms: 0,
+            skip_reason: Some("no matching changed paths".to_owned()),
+            run_id: Some("run-1".to_owned()),
+            pr_number: Some(42),
+            head_sha: Some("a".repeat(40)),
+        },
+    ];
+    {
+        let mut conn = connect_rw(&db_path).await;
+        assert_eq!(
+            ctrl_store
+                .record_phase_telemetry(&mut conn, &sample_entries, now)
+                .await
+                .unwrap(),
+            0,
+            "pre-0014 write must gracefully no-op"
+        );
+        assert!(read_store
+            .list_phase_telemetry(&mut conn, Some("demo"), None, None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            read_store
+                .summarize_phase_telemetry(&mut conn, Some("demo"))
+                .await
+                .unwrap(),
+            order_up_core::land_queue::PhaseTelemetrySummary::default()
+        );
+        let snap = read_store.metrics_snapshot_data(&mut conn).await.unwrap();
+        assert!(snap.phase_telemetry.is_empty());
+    }
+
+    // 2. Migrate up to 14, persist executed + skipped rows, and verify queries & summary.
+    let up = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(up["applied"].as_array().unwrap().len(), 14);
+
+    {
+        let mut conn = connect_rw(&db_path).await;
+        assert_eq!(
+            ctrl_store
+                .record_phase_telemetry(&mut conn, &sample_entries, now)
+                .await
+                .unwrap(),
+            2
+        );
+        let rows = read_store
+            .list_phase_telemetry(&mut conn, Some("demo"), Some("run-1"), Some(42), 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let summary = read_store
+            .summarize_phase_telemetry(&mut conn, Some("demo"))
+            .await
+            .unwrap();
+        assert_eq!(summary.recorded_phases, 2);
+        assert_eq!(summary.passed_phases, 1);
+        assert_eq!(summary.failed_phases, 0);
+        assert_eq!(summary.skipped_phases, 1);
+        assert_eq!(summary.total_duration_ms, 4_250);
+
+        let snap = read_store.metrics_snapshot_data(&mut conn).await.unwrap();
+        assert_eq!(snap.phase_telemetry.len(), 2);
+    }
+
+    // 3. Roll back 14 -> 13 via 0014_compatible_phase_telemetry.down.sql and confirm drop.
+    execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(13),
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let mut conn = connect_rw(&db_path).await;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verification_phase_telemetry')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        !exists,
+        "0014 down migration must drop verification_phase_telemetry"
+    );
+}
+
+#[tokio::test]
+async fn phase_telemetry_caps_batch_and_prunes_old_and_excess_rows() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("phase_telemetry_bounds.sqlite3");
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let read_store = order_up_db::OrderUpReadStore;
+    let ctrl_store = order_up_db::ControllerStore::new(
+        order_up_db::OrderUpReadStore,
+        order_up_db::OrderUpWriteStore::new(order_up_db::OrderUpReadStore),
+    );
+    let now = time::OffsetDateTime::now_utc();
+    let mut conn = connect_rw(&db_path).await;
+
+    // 1. Insert an expired row (>30 days old) directly and verify recording a new batch prunes it.
+    let expired_at = order_up_core::format_utc_seconds(now - time::Duration::days(45));
+    sqlx::query(
+        "INSERT INTO verification_phase_telemetry
+         (target_id, repository, source, tier, stage_key, phase_name, outcome, duration_ms, recorded_at)
+         VALUES ('demo', 'example/demo', 'land_queue', 'scoped', 'gate', 'expired', 'passed', 999, ?)",
+    )
+    .bind(&expired_at)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // 2. Oversized batch (>256 entries) is capped at MAX_PHASE_TELEMETRY_BATCH (256).
+    let oversized: Vec<order_up_db::RecordPhaseTelemetryRequest> = (0..300)
+        .map(|i| order_up_db::RecordPhaseTelemetryRequest {
+            target_id: "demo".to_owned(),
+            repository: "example/demo".to_owned(),
+            source: order_up_core::land_queue::PhaseTelemetrySource::LandQueue,
+            tier: "scoped".to_owned(),
+            stage_key: "gate".to_owned(),
+            phase_name: format!("phase-{i}"),
+            outcome: order_up_core::land_queue::PhaseTelemetryOutcome::Passed,
+            duration_ms: 10,
+            skip_reason: None,
+            run_id: Some("run-cap".to_owned()),
+            pr_number: Some(7),
+            head_sha: None,
+        })
+        .collect();
+    let inserted = ctrl_store
+        .record_phase_telemetry(&mut conn, &oversized, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        inserted as usize,
+        order_up_db::controller_store::MAX_PHASE_TELEMETRY_BATCH
+    );
+
+    let summary = read_store
+        .summarize_phase_telemetry(&mut conn, Some("demo"))
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.recorded_phases as usize,
+        order_up_db::controller_store::MAX_PHASE_TELEMETRY_BATCH,
+        "expired >30d row must be pruned and batch capped at 256"
+    );
+
+    // 3. Row-count ceiling prunes oldest rows down to max_rows.
+    let pruned =
+        order_up_db::ControllerStore::prune_phase_telemetry_with_limits(&mut conn, now, 30, 10)
+            .await
+            .unwrap();
+    assert_eq!(pruned as usize, 256 - 10);
+    let summary_after = read_store
+        .summarize_phase_telemetry(&mut conn, Some("demo"))
+        .await
+        .unwrap();
+    assert_eq!(summary_after.recorded_phases, 10);
+}

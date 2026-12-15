@@ -1,0 +1,499 @@
+import {
+  consolidationBriefResult,
+  evalCatalogResult,
+  evalRunDetailResult,
+  evalRunRecord,
+  evalRunsResult,
+  fastRunsResult,
+  launchEvalResult,
+  lessonsResult,
+  modelsPerformanceResult,
+  providersSnapshotResult,
+  scheduleSnapshotResult,
+  type ConsolidationBriefResult,
+  type EvalCatalogResult,
+  type EvalKind,
+  type EvalRunDetailResult,
+  type EvalRunsResult,
+  type FastRunsResult,
+  type LaunchEvalResult,
+  type LessonsResult,
+  type ModelsPerformanceResult,
+  type ProvidersSnapshotResult,
+  type ScheduleSnapshotResult,
+} from "../shared/ops-api";
+import { extractErrorMessage, orderUpGet, orderUpPost } from "./order-up-http";
+
+const EMPTY_EVAL_SUMMARY = {
+  total_runs: 0,
+  review_eval_runs: 0,
+  benchmark_runs: 0,
+  running_runs: 0,
+  last_run_at: null,
+};
+
+const EMPTY_ADVISOR_SUMMARY = {
+  total_rounds: 0,
+  succeeded_rounds: 0,
+  error_rounds: 0,
+  consulted_runs: 0,
+  rescued_runs: 0,
+  rescue_rate_pct: null,
+  by_checkpoint: [],
+};
+
+const EMPTY_SKILL_CONSOLIDATE = {
+  unconsolidated_lessons: 0,
+  repeat_violations: 0,
+  deterministic_candidates: 0,
+  latest_run_id: null,
+  latest_run_stage: null,
+  latest_run_target: null,
+  latest_run_updated: null,
+  latest_run_pr_url: null,
+};
+
+const EMPTY_LESSON_SUMMARY = {
+  total_lessons: 0,
+  unconsolidated_lessons: 0,
+  review_findings: 0,
+  repeat_violations: 0,
+  repeat_rate: 0,
+  review_repeat_violations: 0,
+  review_repeat_rate: 0,
+  deterministic_check_candidates: 0,
+  by_source_kind: {},
+  unconsolidated_by_target: {},
+  top_repeated_rules: [],
+};
+
+async function getJson(
+  path: string,
+  timeoutMs = 8_000,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ ok: true; data: unknown } | { ok: false; error: string }> {
+  try {
+    const reply = await orderUpGet(path, { timeoutMs, env });
+    if (reply.status < 200 || reply.status >= 300) {
+      return {
+        ok: false,
+        error: extractErrorMessage(reply.body, `order-up-server returned HTTP ${reply.status}`),
+      };
+    }
+    try {
+      return { ok: true, data: JSON.parse(reply.body) };
+    } catch {
+      return { ok: false, error: `order-up-server returned invalid JSON for ${path}` };
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function readEvalCatalog(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<EvalCatalogResult> {
+  const res = await getJson("/api/v1/evals/catalog", 8_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      reviewer_eval: null,
+      benchmark_suites: [],
+    };
+  }
+  const parsed = evalCatalogResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected eval catalog payload from order-up-server.",
+      reviewer_eval: null,
+      benchmark_suites: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function readEvalRuns(
+  input: { kind?: EvalKind; limit?: number } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<EvalRunsResult> {
+  const params = new URLSearchParams();
+  if (input.kind) params.set("kind", input.kind);
+  if (input.limit) params.set("limit", String(Math.min(200, Math.max(1, input.limit))));
+  const qs = params.toString();
+  const path = qs ? `/api/v1/evals/runs?${qs}` : "/api/v1/evals/runs";
+  const res = await getJson(path, 8_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      summary: EMPTY_EVAL_SUMMARY,
+      runs: [],
+    };
+  }
+  const parsed = evalRunsResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected eval runs payload from order-up-server.",
+      summary: EMPTY_EVAL_SUMMARY,
+      runs: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function readEvalRunDetail(
+  input: { id: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<EvalRunDetailResult> {
+  const encoded = encodeURIComponent(input.id.trim());
+  const res = await getJson(`/api/v1/evals/runs/${encoded}`, 8_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      run: null,
+      trials: [],
+    };
+  }
+  const parsed = evalRunDetailResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected eval run detail payload from order-up-server.",
+      run: null,
+      trials: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function launchEvalRun(
+  input: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<LaunchEvalResult> {
+  try {
+    const reply = await orderUpPost("/api/v1/evals/run", input, { timeoutMs: 15_000, env });
+    if (reply.status < 200 || reply.status >= 300) {
+      return {
+        ok: false,
+        errorMessage: extractErrorMessage(
+          reply.body,
+          `order-up-server rejected eval launch (HTTP ${reply.status})`,
+        ),
+        run: null,
+      };
+    }
+    const raw = JSON.parse(reply.body);
+    const parsed = evalRunRecord.safeParse(raw);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        errorMessage: "Unexpected eval launch response from order-up-server.",
+        run: null,
+      };
+    }
+    return {
+      ok: true,
+      errorMessage: null,
+      run: parsed.data,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      run: null,
+    };
+  }
+}
+
+export async function readModelsPerformance(
+  input: { days?: number; hours?: number } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ModelsPerformanceResult> {
+  const params = new URLSearchParams();
+  if (input.days) params.set("days", String(Math.min(365, Math.max(1, input.days))));
+  if (input.hours) params.set("hours", String(Math.min(168, Math.max(1, input.hours))));
+  const qs = params.toString();
+  const path = qs ? `/api/v1/models/performance?${qs}` : "/api/v1/models/performance";
+  const res = await getJson(path, 10_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      window_days: input.days ?? 14,
+      gate_window_hours: input.hours ?? 48,
+      observed_at: null,
+      eval_summary: EMPTY_EVAL_SUMMARY,
+      advisor_summary: EMPTY_ADVISOR_SUMMARY,
+      models: [],
+    };
+  }
+  const parsed = modelsPerformanceResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected model performance payload from order-up-server.",
+      window_days: input.days ?? 14,
+      gate_window_hours: input.hours ?? 48,
+      observed_at: null,
+      eval_summary: EMPTY_EVAL_SUMMARY,
+      advisor_summary: EMPTY_ADVISOR_SUMMARY,
+      models: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function readScheduleSnapshot(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ScheduleSnapshotResult> {
+  const res = await getJson("/api/v1/schedule", 5_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      observed_at: null,
+      read_only: true,
+      controller_live: false,
+      worker_ready: null,
+      health_message: "",
+      schedule: null,
+      builder_watcher: null,
+      skill_consolidate: EMPTY_SKILL_CONSOLIDATE,
+    };
+  }
+  const raw = typeof res.data === "object" && res.data !== null ? (res.data as Record<string, unknown>) : {};
+  const parsed = scheduleSnapshotResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    observed_at: raw.observed_at ?? null,
+    read_only: raw.read_only ?? true,
+    controller_live: raw.controller_live ?? false,
+    worker_ready: raw.worker_ready ?? null,
+    health_message: raw.health_message ?? "",
+    schedule: raw.schedule && typeof raw.schedule === "object" && Object.keys(raw.schedule).length > 0 ? raw.schedule : null,
+    builder_watcher:
+      raw.builder_watcher &&
+      typeof raw.builder_watcher === "object" &&
+      "config" in raw.builder_watcher
+        ? raw.builder_watcher
+        : null,
+    skill_consolidate: raw.skill_consolidate ?? EMPTY_SKILL_CONSOLIDATE,
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected schedule payload from order-up-server.",
+      observed_at: null,
+      read_only: true,
+      controller_live: false,
+      worker_ready: null,
+      health_message: "",
+      schedule: null,
+      builder_watcher: null,
+      skill_consolidate: EMPTY_SKILL_CONSOLIDATE,
+    };
+  }
+  return parsed.data;
+}
+
+export async function readFastRuns(
+  input: { limit?: number; stage?: string } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FastRunsResult> {
+  const params = new URLSearchParams();
+  if (input.limit) params.set("limit", String(Math.min(200, Math.max(1, input.limit))));
+  if (input.stage?.trim()) params.set("stage", input.stage.trim());
+  const qs = params.toString();
+  const path = qs ? `/api/v1/runs?${qs}` : "/api/v1/runs";
+  const res = await getJson(path, 5_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      observed_at: null,
+      total_runs: 0,
+      active_runs: 0,
+      runs: [],
+    };
+  }
+  const parsed = fastRunsResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected runs payload from order-up-server.",
+      observed_at: null,
+      total_runs: 0,
+      active_runs: 0,
+      runs: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function readProvidersSnapshot(
+  input: { refresh?: boolean } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ProvidersSnapshotResult> {
+  const path = input.refresh ? "/api/v1/providers?refresh=true" : "/api/v1/providers";
+  const res = await getJson(path, input.refresh ? 15_000 : 6_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      observed_at: null,
+      read_only: true,
+      health: null,
+      agents: null,
+    };
+  }
+  const raw = typeof res.data === "object" && res.data !== null ? (res.data as Record<string, unknown>) : {};
+  const agentsRaw =
+    raw.agents && typeof raw.agents === "object" && "order" in raw.agents ? raw.agents : null;
+  const parsed = providersSnapshotResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    observed_at: raw.observed_at ?? null,
+    read_only: raw.read_only ?? true,
+    health: raw.health ?? null,
+    agents: agentsRaw,
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected providers payload from order-up-server.",
+      observed_at: null,
+      read_only: true,
+      health: null,
+      agents: null,
+    };
+  }
+  return parsed.data;
+}
+
+export async function readLessons(
+  input: { target?: string; unconsolidated?: boolean; limit?: number } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<LessonsResult> {
+  const params = new URLSearchParams();
+  if (input.target?.trim()) params.set("target", input.target.trim());
+  if (input.unconsolidated) params.set("unconsolidated", "true");
+  if (input.limit) params.set("limit", String(Math.min(500, Math.max(1, input.limit))));
+  const qs = params.toString();
+  const path = qs ? `/api/v1/lessons?${qs}` : "/api/v1/lessons";
+  const res = await getJson(path, 6_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      summary: EMPTY_LESSON_SUMMARY,
+      lessons: [],
+    };
+  }
+  const parsed = lessonsResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected lessons payload from order-up-server.",
+      summary: EMPTY_LESSON_SUMMARY,
+      lessons: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function readConsolidationBrief(
+  input: { target?: string; limit?: number } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ConsolidationBriefResult> {
+  const params = new URLSearchParams();
+  if (input.target?.trim()) params.set("target", input.target.trim());
+  if (input.limit) params.set("limit", String(Math.min(500, Math.max(1, input.limit))));
+  const qs = params.toString();
+  const path = qs
+    ? `/api/v1/lessons/consolidation-brief?${qs}`
+    : "/api/v1/lessons/consolidation-brief";
+  const res = await getJson(path, 6_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      target_id: input.target ?? null,
+      total_unconsolidated: 0,
+      included_lessons: 0,
+      truncated: false,
+      lesson_ids: [],
+      repeat_rules: [],
+      deterministic_candidate_count: 0,
+      owner_profile_count: 0,
+      summary: EMPTY_LESSON_SUMMARY,
+      markdown: "",
+    };
+  }
+  const parsed = consolidationBriefResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected consolidation brief payload from order-up-server.",
+      target_id: input.target ?? null,
+      total_unconsolidated: 0,
+      included_lessons: 0,
+      truncated: false,
+      lesson_ids: [],
+      repeat_rules: [],
+      deterministic_candidate_count: 0,
+      owner_profile_count: 0,
+      summary: EMPTY_LESSON_SUMMARY,
+      markdown: "",
+    };
+  }
+  return parsed.data;
+}
+
+export const evalCatalogHandler = () => readEvalCatalog();
+export const evalRunsHandler = (input: { kind?: EvalKind; limit?: number } = {}) => readEvalRuns(input);
+export const evalRunDetailHandler = (input: { id: string }) => readEvalRunDetail(input);
+export const launchEvalHandler = (input: Record<string, unknown>) => launchEvalRun(input);
+export const modelsPerformanceHandler = (input: { days?: number; hours?: number } = {}) =>
+  readModelsPerformance(input);
+export const scheduleSnapshotHandler = () => readScheduleSnapshot();
+export const fastRunsHandler = (input: { limit?: number; stage?: string } = {}) => readFastRuns(input);
+export const providersSnapshotHandler = (input: { refresh?: boolean } = {}) =>
+  readProvidersSnapshot(input);
+export const lessonsHandler = (
+  input: { target?: string; unconsolidated?: boolean; limit?: number } = {},
+) => readLessons(input);
+export const consolidationBriefHandler = (
+  input: { target?: string; limit?: number } = {},
+) => readConsolidationBrief(input);

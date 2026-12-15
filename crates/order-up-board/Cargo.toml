@@ -1,0 +1,25 @@
+[package]
+name = "order-up-board"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.85"
+description = "order up read-only builder gate admission queue board"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+maud = { version = "0.27.0", features = ["axum"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.54.1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-stream = "0.1"
+toml = "0.9"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+proptest.workspace = true
+sha2 = "0.10.9"
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

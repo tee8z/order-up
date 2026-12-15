@@ -1,0 +1,56 @@
+//! Pure domain models and derivation logic for order up.
+//!
+//! This crate has zero database or HTTP dependencies: it owns order up's
+//! domain vocabulary (work orders, kinds, station types, runs, actors, config)
+//! and pure projection functions that turn stored snapshots into the read models
+//! consumed by the web UI, Paseo loopback API, and parity tests.
+
+pub mod actor;
+pub mod amendments;
+pub mod config;
+pub mod delivery;
+pub mod digest;
+pub mod error;
+pub mod evals;
+pub mod flow_map;
+pub mod kinds;
+pub mod land_queue;
+pub mod lessons;
+pub mod model;
+pub mod nightly;
+pub mod offers;
+pub mod order_desk;
+pub mod stations;
+pub mod test_health;
+pub mod usage;
+pub mod workstreams;
+
+pub use actor::{permits, Actor, Decider};
+pub use config::{
+    normalize_host_alias, Limits, OrderUpConfig, ProjectRegistry, RuntimeMode, TargetProfile,
+};
+pub use error::{OrderUpError, Result};
+
+use time::{format_description::FormatItem, macros::format_description, OffsetDateTime, UtcOffset};
+
+const UTC_SECONDS_FORMAT: &[FormatItem<'static>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]+00:00");
+
+/// Formats an `OffsetDateTime` in Python's `datetime.isoformat(timespec='seconds')` UTC form
+/// (`YYYY-MM-DDTHH:MM:SS+00:00`).
+pub fn format_utc_seconds(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC)
+        .format(UTC_SECONDS_FORMAT)
+        .expect("UTC second-precision formatting never fails")
+}
+
+/// Formats a Unix epoch timestamp (floating seconds) using floor truncation, matching
+/// Python's `datetime.fromtimestamp(value, timezone.utc).isoformat(timespec='seconds')`.
+pub fn format_epoch_seconds(epoch: f64) -> Option<String> {
+    if !epoch.is_finite() {
+        return None;
+    }
+    let secs = epoch.floor() as i64;
+    let dt = OffsetDateTime::from_unix_timestamp(secs).ok()?;
+    Some(format_utc_seconds(dt))
+}

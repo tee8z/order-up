@@ -1,0 +1,34 @@
+[package]
+name = "order-up-verifier"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Isolated verifier, browser review target, sandboxed coder launcher, SQLite backup, and Linode monitoring snapshot CLI for order up"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+hex.workspace = true
+libc.workspace = true
+order-up-adapters = { path = "../order-up-adapters" }
+order-up-controller = { path = "../order-up-controller" }
+order-up-core = { path = "../order-up-core" }
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sole-writer.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

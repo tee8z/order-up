@@ -1,0 +1,1413 @@
+//! Read-only order up database facade wiring [`sole_writer::ReadOnlyDatabase`]
+//! with [`OrderUpReadStore`] and `order-up-core` derivations.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use sole_writer::durable::{Receipt, State as DurableState};
+use sole_writer::ReadOnlyDatabase;
+use sqlx::{Sqlite, SqliteConnection, Transaction};
+use time::{format_description::FormatItem, macros::format_description, OffsetDateTime, UtcOffset};
+use uuid::Uuid;
+
+use order_up_core::config::{Limits, ProjectRegistry};
+use order_up_core::delivery::{
+    canonical_pr_url, DeliveryLedger, OrderRunSummary, OrderRunsOverview, RunDetail,
+};
+use order_up_core::digest::{
+    FleetInstanceMeta, FLEET_META_SETTING_KEY, FLEET_SCHEMA_VERSION,
+    TARGET_REPOSITORIES_SETTING_KEY,
+};
+use order_up_core::evals::{
+    EvalKind, EvalRunDetail, EvalRunRecord, EvalRunSummary, FastRunsResponse,
+    ScheduleSnapshotResponse,
+};
+use order_up_core::flow_map::{
+    build_flow_map, BuilderCapacity, CodingCapacity, FlowMap, FlowMapInput, OrderMarks, PrCapacity,
+    SharedCapacity, StartsCapacity, TargetCatalog,
+};
+use order_up_core::lessons::ConsolidationBrief;
+use order_up_core::model::{OrderRecord, OrderState, OrderSummary, RunRow, SplitReceiptRow};
+use order_up_core::offers::{describe_open_offer, DescribeOfferInput};
+use order_up_core::order_desk::{build_order_detail, OrderDetail, OrderDetailInput};
+use order_up_core::stations::{
+    derive_order_status, is_finished_stage, OrderDerivationInput, OrderStatus, RunFacts,
+    RunFactsInput,
+};
+use order_up_core::workstreams::{
+    build_workstream_history, PaseoDecisionChat, StoredBoard, WorkstreamHistory,
+    PASEO_DECISION_CHATS,
+};
+use order_up_core::{OrderUpError, Result};
+
+use crate::durable_splits::ORDER_SPLITS_QUEUE;
+use crate::evals::DbModelPerformance;
+use crate::store::{MetricsSnapshotData, OrderUpReadStore, WorkLesson, WorkLessonSummary};
+
+const ISO_DAY_FORMAT: &[FormatItem<'static>] = format_description!("[year]-[month]-[day]");
+
+/// How callers identify an order when requesting [`OrderUpReadDb::order_detail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderLookup {
+    OrderId(String),
+    RunId(String),
+}
+
+#[derive(Clone)]
+enum ReadBackend {
+    ReadOnly(ReadOnlyDatabase),
+    ReadWrite(sole_writer::Database),
+}
+
+impl ReadBackend {
+    fn readers(&self) -> &sqlx::SqlitePool {
+        match self {
+            Self::ReadOnly(db) => db.readers(),
+            Self::ReadWrite(db) => db.readers(),
+        }
+    }
+
+    async fn ping(&self) -> std::result::Result<(), sqlx::Error> {
+        match self {
+            Self::ReadOnly(db) => db.ping().await,
+            Self::ReadWrite(db) => db.ping().await,
+        }
+    }
+
+    async fn is_ready(&self) -> bool {
+        match self {
+            Self::ReadOnly(db) => db.is_ready().await,
+            Self::ReadWrite(db) => db.is_ready().await,
+        }
+    }
+
+    fn stop_readiness(&self) {
+        match self {
+            Self::ReadOnly(db) => db.stop_readiness(),
+            Self::ReadWrite(db) => db.stop_readiness(),
+        }
+    }
+
+    async fn close(&self) {
+        if let Self::ReadOnly(db) = self {
+            db.close().await;
+        }
+    }
+}
+
+/// Strictly read-only handle over order up's `runs.sqlite3`.
+///
+/// Uses [`sole_writer::ReadOnlyDatabase`] (`read_only(true)`, `PRAGMA query_only = ON`,
+/// and a dedicated 1-connection health pool) in read-only mode, or shares the enforced
+/// read-only pool of a [`sole_writer::Database`] when write mode is active. Multi-table
+/// reads execute inside a single SQLite `BEGIN` / `ROLLBACK` snapshot so concurrent
+/// writes never produce torn views.
+#[derive(Clone)]
+pub struct OrderUpReadDb {
+    db: ReadBackend,
+    store: OrderUpReadStore,
+}
+
+impl OrderUpReadDb {
+    /// Opens an existing `runs.sqlite3` database strictly read-only.
+    pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        let db = ReadOnlyDatabase::open(path, sole_writer::DEFAULT_READER_MAX_CONNECTIONS).await?;
+        Ok(Self {
+            db: ReadBackend::ReadOnly(db),
+            store: OrderUpReadStore,
+        })
+    }
+
+    /// Wraps an already-opened [`ReadOnlyDatabase`] with the injected [`OrderUpReadStore`].
+    pub fn new(db: ReadOnlyDatabase, store: OrderUpReadStore) -> Self {
+        Self {
+            db: ReadBackend::ReadOnly(db),
+            store,
+        }
+    }
+
+    /// Shares the enforced read-only pool and health connection of a writable [`sole_writer::Database`].
+    pub fn from_writable(db: sole_writer::Database, store: OrderUpReadStore) -> Self {
+        Self {
+            db: ReadBackend::ReadWrite(db),
+            store,
+        }
+    }
+
+    /// Executes a raw readiness ping on the dedicated 1-connection health pool.
+    pub async fn check_health(&self) -> std::result::Result<(), sqlx::Error> {
+        self.db.ping().await
+    }
+
+    /// Returns `true` unless readiness has been stopped, the sole writer terminated, or the
+    /// dedicated health connection cannot answer `SELECT 1`.
+    pub async fn is_ready(&self) -> bool {
+        self.db.is_ready().await
+    }
+
+    /// Flips readiness to `false` immediately so `/ready` returns `503` while draining.
+    pub fn stop_readiness(&self) {
+        self.db.stop_readiness();
+    }
+
+    /// Closes the underlying read and health pools cleanly (no-op when sharing a writable
+    /// [`sole_writer::Database`], whose [`sole_writer::Writer`] owns shutdown).
+    pub async fn close(&self) {
+        self.db.close().await;
+    }
+
+    /// Exposes the read-only pool for diagnostics or test verification (always `query_only = ON`).
+    pub fn readers(&self) -> &sqlx::SqlitePool {
+        self.db.readers()
+    }
+
+    async fn acquire_snapshot(&self) -> Result<SnapshotGuard<'_>> {
+        let tx = self
+            .db
+            .readers()
+            .begin()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        Ok(SnapshotGuard { tx })
+    }
+
+    /// Reads all tables needed for Prometheus textfile metrics inside a single consistent
+    /// read-only SQLite snapshot so concurrent writes never produce torn metrics.
+    pub async fn metrics_snapshot_data(&self) -> Result<MetricsSnapshotData> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self.store.metrics_snapshot_data(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads recent test outcome rows and open flake proposals inside one consistent snapshot.
+    pub async fn test_health_inputs(
+        &self,
+        repo: Option<&str>,
+        since_iso: &str,
+        limit: i64,
+    ) -> Result<(
+        Vec<order_up_core::test_health::TestOutcomeObservation>,
+        std::collections::BTreeMap<(String, String), String>,
+    )> {
+        let mut snap = self.acquire_snapshot().await?;
+        let outcomes = self
+            .store
+            .recent_test_outcomes(snap.conn(), repo, since_iso, limit)
+            .await;
+        let proposals = match &outcomes {
+            Ok(_) => self.store.open_flake_proposals(snap.conn()).await,
+            Err(_) => Ok(std::collections::BTreeMap::new()),
+        };
+        snap.rollback().await;
+        Ok((outcomes?, proposals?))
+    }
+
+    /// Reads Land Queue entries inside a read-only SQLite snapshot.
+    pub async fn list_land_queue(
+        &self,
+        repo: Option<&str>,
+        pr_number: Option<u64>,
+        branch: Option<&str>,
+        active_only: bool,
+        limit: i64,
+    ) -> Result<Vec<order_up_core::land_queue::LandQueueEntry>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .list_land_queue(snap.conn(), repo, pr_number, branch, active_only, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads speculative parallel lane records inside a read-only SQLite snapshot.
+    pub async fn list_speculative_lanes(
+        &self,
+        repo: Option<&str>,
+        train_id: Option<&str>,
+        active_only: bool,
+        limit: i64,
+    ) -> Result<Vec<order_up_core::land_queue::SpeculativeLaneRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .list_speculative_lanes(snap.conn(), repo, train_id, active_only, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads trusted verification receipts inside a read-only SQLite snapshot.
+    pub async fn list_verification_receipts(
+        &self,
+        repo: Option<&str>,
+        tree_sha: Option<&str>,
+        pr_number: Option<u64>,
+        limit: i64,
+    ) -> Result<Vec<order_up_core::land_queue::VerificationReceipt>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .list_verification_receipts(snap.conn(), repo, tree_sha, pr_number, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the persisted fleet-wide scheduled nightly sweep state inside a read-only snapshot.
+    pub async fn nightly_sweep_state(&self) -> Result<order_up_core::nightly::NightlySweepState> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self.store.nightly_sweep_state(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads per-phase verification durations and skipped-phase rows inside a read-only snapshot.
+    pub async fn list_phase_telemetry(
+        &self,
+        target_id: Option<&str>,
+        run_id: Option<&str>,
+        pr_number: Option<u64>,
+        limit: i64,
+    ) -> Result<Vec<order_up_core::land_queue::PhaseTelemetryRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .list_phase_telemetry(snap.conn(), target_id, run_id, pr_number, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Summarizes per-phase verification durations and skipped phases inside a read-only snapshot.
+    pub async fn summarize_phase_telemetry(
+        &self,
+        target_id: Option<&str>,
+    ) -> Result<order_up_core::land_queue::PhaseTelemetrySummary> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .summarize_phase_telemetry(snap.conn(), target_id)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads structured work lessons inside a read-only SQLite snapshot.
+    pub async fn list_work_lessons(
+        &self,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+        limit: i64,
+    ) -> Result<Vec<WorkLesson>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .list_work_lessons(snap.conn(), target_id, unconsolidated_only, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Summarizes structured work lessons inside a read-only SQLite snapshot.
+    pub async fn summarize_work_lessons(
+        &self,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+    ) -> Result<WorkLessonSummary> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .summarize_work_lessons(snap.conn(), target_id, unconsolidated_only)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads per-session token usage rows inside a read-only SQLite snapshot.
+    pub async fn list_session_usage(
+        &self,
+        run_id: Option<&str>,
+        attempt: Option<i64>,
+        target_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<order_up_core::usage::SessionUsageRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .list_session_usage(snap.conn(), run_id, attempt, target_id, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Summarizes per-session token usage & efficiency telemetry inside a read-only SQLite snapshot.
+    pub async fn summarize_session_usage(
+        &self,
+        target_id: Option<&str>,
+    ) -> Result<order_up_core::usage::SessionUsageSummary> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .summarize_session_usage(snap.conn(), target_id)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads normalized attempt events for `run_id` inside a read-only SQLite snapshot.
+    pub async fn list_attempt_events(
+        &self,
+        run_id: &str,
+        attempt: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<crate::harness::AttemptEventRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::list_attempt_events(snap.conn(), run_id, attempt, limit).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Summarizes recorded intra-attempt coder loop-guard events for Prometheus metrics.
+    pub async fn summarize_loop_guard_events(
+        &self,
+    ) -> Result<crate::harness::LoopGuardMetricsSummary> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::summarize_loop_guard_events(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads recorded rounds of `kind` (e.g. `"recon"`, `"replan"`) for `run_id`.
+    pub async fn rounds_for_run_kind(
+        &self,
+        run_id: &str,
+        kind: &str,
+    ) -> Result<Vec<crate::controller_store::RoundRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::list_rounds_for_run_kind(snap.conn(), run_id, kind).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the latest checkpoint row for `run_id` inside a read-only SQLite snapshot.
+    pub async fn latest_run_checkpoint(
+        &self,
+        run_id: &str,
+        max_attempt: Option<i64>,
+    ) -> Result<Option<crate::harness::RunCheckpointRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::latest_run_checkpoint(snap.conn(), run_id, max_attempt).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads checkpoint rows for `run_id` (newest first) inside a read-only SQLite snapshot.
+    pub async fn list_run_checkpoints(
+        &self,
+        run_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::harness::RunCheckpointRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::list_run_checkpoints(snap.conn(), run_id, limit).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads stage replay receipts for `(run_id, head, tree, stage_hash, phase)`.
+    pub async fn list_verifier_stage_receipts(
+        &self,
+        run_id: &str,
+        head: &str,
+        tree: &str,
+        stage_hash: &str,
+        phase: &str,
+    ) -> Result<Vec<crate::harness::VerifierStageReceiptRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::list_verifier_stage_receipts(
+            snap.conn(),
+            run_id,
+            head,
+            tree,
+            stage_hash,
+            phase,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads both the usage summary and filtered session usage rows inside one consistent snapshot.
+    pub async fn usage_report(
+        &self,
+        target_id: Option<&str>,
+        limit: i64,
+    ) -> Result<(
+        order_up_core::usage::SessionUsageSummary,
+        Vec<order_up_core::usage::SessionUsageRecord>,
+    )> {
+        let mut snap = self.acquire_snapshot().await?;
+        let summary = self
+            .store
+            .summarize_session_usage(snap.conn(), target_id)
+            .await;
+        let sessions = match &summary {
+            Ok(_) => {
+                self.store
+                    .list_session_usage(snap.conn(), None, None, target_id, limit)
+                    .await
+            }
+            Err(_) => Ok(Vec::new()),
+        };
+        snap.rollback().await;
+        Ok((summary?, sessions?))
+    }
+
+    /// Reads both the lesson summary and filtered lesson rows inside one consistent
+    /// read-only SQLite snapshot so summary totals always match the returned rows.
+    pub async fn lessons_report(
+        &self,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+        limit: i64,
+    ) -> Result<(WorkLessonSummary, Vec<WorkLesson>)> {
+        let mut snap = self.acquire_snapshot().await?;
+        let summary = self
+            .store
+            .summarize_work_lessons(snap.conn(), target_id, unconsolidated_only)
+            .await;
+        let lessons = match &summary {
+            Ok(_) => {
+                self.store
+                    .list_work_lessons(snap.conn(), target_id, unconsolidated_only, limit)
+                    .await
+            }
+            Err(_) => Ok(Vec::new()),
+        };
+        snap.rollback().await;
+        Ok((summary?, lessons?))
+    }
+
+    /// Reads unconsolidated work lessons (ordered explicitness-first in SQL) and
+    /// their summary inside one consistent read-only SQLite snapshot and renders
+    /// a structured, bounded consolidation brief.
+    pub async fn build_consolidation_brief(
+        &self,
+        target_id: Option<&str>,
+        limit: i64,
+    ) -> Result<ConsolidationBrief> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .build_consolidation_brief(snap.conn(), target_id, limit)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Lists persisted eval/benchmark runs inside a read-only SQLite snapshot.
+    pub async fn list_eval_runs(
+        &self,
+        kind: Option<EvalKind>,
+        limit: i64,
+    ) -> Result<(EvalRunSummary, Vec<EvalRunRecord>)> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::evals::list_eval_runs(snap.conn(), kind, limit).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Fetches one persisted eval/benchmark run together with its trial rows.
+    pub async fn eval_run_detail(&self, id: &str) -> Result<Option<EvalRunDetail>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::evals::eval_run_detail(snap.conn(), id).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Computes live per-model coding/review/advisor/recon stats and latest persisted
+    /// eval/benchmark scores inside one read-only SQLite snapshot.
+    pub async fn model_performance_from_db(
+        &self,
+        window_days: i64,
+        now: OffsetDateTime,
+    ) -> Result<DbModelPerformance> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::evals::model_performance_from_db(snap.conn(), window_days, now).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Fast bounded SQLite-only runs snapshot (active first, then newest recent runs)
+    /// with coder/reviewer/advisor/recon attribution and lesson counts.
+    pub async fn recent_runs_fast(
+        &self,
+        limit: i64,
+        stage_filter: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<FastRunsResponse> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::evals::recent_runs_fast(snap.conn(), limit, stage_filter, now).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Fast SQLite-only schedule, builder-watcher, and `skill-consolidate` snapshot.
+    pub async fn schedule_snapshot_fast(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<ScheduleSnapshotResponse> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::evals::schedule_snapshot_fast(snap.conn(), now).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads one parsed JSON setting from `settings` strictly read-only.
+    pub async fn setting_json(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let raw = self.store.setting_raw(snap.conn(), key).await;
+        snap.rollback().await;
+        match raw? {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads all recorded runs matching a tracker issue reference (`identifier`).
+    pub async fn runs_for_issue_ref(&self, issue_ref: &str) -> Result<Vec<RunRow>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.runs_for_issue_ref(&mut conn, issue_ref).await
+    }
+
+    /// Looks up a committed durable receipt in `write_operation_receipts` strictly read-only.
+    pub async fn durable_operation_receipt(&self, operation_id: Uuid) -> Result<Option<Receipt>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        let row = self
+            .store
+            .durable_receipt(&mut conn, &operation_id.to_string(), ORDER_SPLITS_QUEUE)
+            .await?;
+        row.map(|(state_str, error_code)| {
+            let state = match state_str.as_str() {
+                "succeeded" => DurableState::Succeeded,
+                "rejected" => DurableState::Rejected,
+                other => {
+                    return Err(OrderUpError::InvalidData(format!(
+                        "invalid durable receipt state: {other}"
+                    )))
+                }
+            };
+            Ok(Receipt {
+                operation_id,
+                state,
+                error_code,
+            })
+        })
+        .transpose()
+    }
+
+    /// Lists work orders, optionally filtered by state (`open`, `done`, `cancelled`).
+    pub async fn list_orders(&self, state: Option<OrderState>) -> Result<Vec<OrderSummary>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self.store.list_orders(snap.conn(), state).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads one work order record by ID, if it exists.
+    pub async fn order(&self, order_id: &str) -> Result<Option<OrderRecord>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.order(&mut conn, order_id).await
+    }
+
+    /// Reads recorded split receipts (`order_splits`) for one work order.
+    pub async fn order_splits(&self, order_id: &str) -> Result<Vec<SplitReceiptRow>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.order_splits(&mut conn, order_id).await
+    }
+
+    /// Checks whether at least one kind version exists with `name`.
+    pub async fn has_usable_kind(&self, name: &str) -> Result<bool> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.has_kind(&mut conn, name).await
+    }
+
+    /// Derives one work order's status (`stations.py::derive`), inside a single snapshot.
+    pub async fn order_status(
+        &self,
+        order_id: &str,
+        live_environments: &[String],
+    ) -> Result<OrderStatus> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .derive_status_in_snapshot(snap.conn(), order_id, live_environments)
+            .await
+            .map(|(status, _, _)| status);
+        snap.rollback().await;
+        res
+    }
+
+    /// Complete work order detail view matching `order_desk.py::detail`.
+    pub async fn order_detail(
+        &self,
+        lookup: OrderLookup,
+        live_environments: &[String],
+    ) -> Result<OrderDetail> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .order_detail_in_snapshot(snap.conn(), lookup, live_environments)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Complete read-only run detail (logbook, delivery events, verifier verdict, and linked order).
+    pub async fn run_detail(
+        &self,
+        run_id: &str,
+        live_environments: &[String],
+    ) -> Result<Option<RunDetail>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = async {
+            let Some(run) = self.store.run_by_id(snap.conn(), run_id).await? else {
+                return Ok(None);
+            };
+            let run_ids = vec![run.id.clone()];
+            let transitions = self
+                .store
+                .transitions_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let delivery_events = self
+                .store
+                .delivery_events_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let verdict = self
+                .store
+                .verification_verdict(snap.conn(), &run.id, run.effective_attempt())
+                .await?;
+            let shipped_environments = if run.identifier.is_empty() {
+                Vec::new()
+            } else {
+                self.store
+                    .shipped_environments_for_issue(snap.conn(), &run.identifier)
+                    .await?
+            };
+            let order = if let Some(oid) = run.order_id.as_ref().filter(|s| !s.is_empty()) {
+                self.order_detail_in_snapshot(
+                    snap.conn(),
+                    OrderLookup::OrderId(oid.clone()),
+                    live_environments,
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            Ok(Some(RunDetail {
+                run,
+                transitions,
+                delivery_events,
+                verdict,
+                shipped_environments,
+                order,
+            }))
+        }
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Complete value-stream flow map matching `flow_map.py::flow`.
+    pub async fn flow_map(
+        &self,
+        targets: &ProjectRegistry,
+        limits: &Limits,
+        now: OffsetDateTime,
+        recent_days: i64,
+        live_environments: &[String],
+    ) -> Result<FlowMap> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .flow_map_in_snapshot(
+                snap.conn(),
+                targets,
+                limits,
+                now,
+                recent_days,
+                live_environments,
+            )
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the controller-built workstreams board from `settings['order_up_board']`.
+    pub async fn stored_workstreams_board(&self) -> Result<StoredBoard> {
+        let mut snap = self.acquire_snapshot().await?;
+        let saved = self.store.setting_json(snap.conn(), "order_up_board").await;
+        snap.rollback().await;
+        Ok(StoredBoard::from_setting(saved?))
+    }
+
+    /// Reads self-contained Fleet instance metadata from `settings['fleet_meta']`,
+    /// falling back to `settings['target_repositories']` when only the target map exists.
+    pub async fn fleet_meta(&self) -> Result<Option<FleetInstanceMeta>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = async {
+            if let Some(raw) = self
+                .store
+                .setting_json(snap.conn(), FLEET_META_SETTING_KEY)
+                .await?
+            {
+                let parsed: FleetInstanceMeta = serde_json::from_value(raw).map_err(|e| {
+                    OrderUpError::InvalidData(format!("settings[{FLEET_META_SETTING_KEY}]: {e}"))
+                })?;
+                return Ok(Some(parsed));
+            }
+            if let Some(raw) = self
+                .store
+                .setting_json(snap.conn(), TARGET_REPOSITORIES_SETTING_KEY)
+                .await?
+            {
+                let target_repositories: std::collections::BTreeMap<String, String> =
+                    serde_json::from_value(raw).map_err(|e| {
+                        OrderUpError::InvalidData(format!(
+                            "settings[{TARGET_REPOSITORIES_SETTING_KEY}]: {e}"
+                        ))
+                    })?;
+                return Ok(Some(FleetInstanceMeta {
+                    schema_version: FLEET_SCHEMA_VERSION,
+                    owner: None,
+                    host_alias: None,
+                    public_url: None,
+                    target_repositories,
+                    updated_at: None,
+                }));
+            }
+            Ok(None)
+        }
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn paseo_decision_chats(&self) -> Result<Vec<PaseoDecisionChat>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let saved = self
+            .store
+            .setting_json(snap.conn(), PASEO_DECISION_CHATS)
+            .await;
+        snap.rollback().await;
+        saved?
+            .map(serde_json::from_value)
+            .transpose()
+            .map(|chats| chats.unwrap_or_default())
+            .map_err(|err| OrderUpError::InvalidData(err.to_string()))
+    }
+
+    /// Store-only history for one tracker issue ref (`workstreams.py::history`).
+    pub async fn workstream_history(
+        &self,
+        issue_ref: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<WorkstreamHistory>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = async {
+            let runs = self
+                .store
+                .runs_for_issue_ref(snap.conn(), issue_ref)
+                .await?;
+            if runs.is_empty() {
+                return Ok(None);
+            }
+            let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+            let transitions = self
+                .store
+                .transitions_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let shipped = self
+                .store
+                .shipped_environments_for_issue(snap.conn(), issue_ref)
+                .await?;
+            let threads = self
+                .store
+                .agent_threads_for_issue(snap.conn(), issue_ref)
+                .await?;
+            Ok(build_workstream_history(
+                issue_ref,
+                &runs,
+                &transitions,
+                &shipped,
+                &threads,
+                now,
+            ))
+        }
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Latest run per tracker issue plus active coding/review agent sessions.
+    pub async fn runs_overview(&self, now_unix: f64) -> Result<OrderRunsOverview> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = async {
+            let workers = self.store.working_agents(snap.conn(), now_unix).await?;
+            let latest = self.store.latest_run_per_issue(snap.conn()).await?;
+            let mut active_count = 0usize;
+            let mut needs_call_count = 0usize;
+            let mut closed_count = 0usize;
+            let mut runs = Vec::with_capacity(latest.len());
+            for run in latest {
+                let status = OrderRunsOverview::classify_stage(&run.stage);
+                match status {
+                    "active" => active_count += 1,
+                    "needs_call" => needs_call_count += 1,
+                    _ => closed_count += 1,
+                }
+                let worker = workers.get(&run.id).and_then(Clone::clone);
+                runs.push(OrderRunSummary {
+                    id: run.id,
+                    identifier: run.identifier,
+                    issue_id: run.issue_id,
+                    title: run.title,
+                    stage: run.stage,
+                    status: status.to_owned(),
+                    summary: run.summary,
+                    updated: run.updated,
+                    pr_url: run.pr_url,
+                    worker,
+                });
+            }
+            Ok(OrderRunsOverview {
+                runs,
+                active_count,
+                needs_call_count,
+                closed_count,
+            })
+        }
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Lookup a single run row by ID.
+    pub async fn run_by_id(&self, run_id: &str) -> Result<Option<RunRow>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.run_by_id(&mut conn, run_id).await
+    }
+
+    /// Return all recorded runs ordered newest-first.
+    pub async fn all_runs(&self) -> Result<Vec<RunRow>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.all_runs(&mut conn).await
+    }
+
+    /// Delivery ledger for a set of issue refs (`delivery_times.py::read_ledger`).
+    pub async fn delivery_ledger(
+        &self,
+        issue_refs: &[String],
+        extra_pr_urls: &[String],
+    ) -> Result<DeliveryLedger> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = async {
+            let runs = self
+                .store
+                .runs_for_issue_refs(snap.conn(), issue_refs)
+                .await?;
+            let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+            let delivery_events = self
+                .store
+                .delivery_events_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let run_transitions = self
+                .store
+                .transitions_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let published_pr_times = self
+                .store
+                .published_pr_times_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let delivery_deployments = self
+                .store
+                .delivery_deployments_for_runs(snap.conn(), &run_ids)
+                .await?;
+            let imports = self
+                .store
+                .imported_prs_for_refs(snap.conn(), issue_refs)
+                .await?;
+
+            let mut urls = BTreeSet::new();
+            for raw in extra_pr_urls {
+                if let Some(u) = canonical_pr_url(raw) {
+                    urls.insert(u);
+                }
+            }
+            for r in &runs {
+                if let Some(ref raw) = r.pr_url {
+                    if let Some(u) = canonical_pr_url(raw) {
+                        urls.insert(u);
+                    }
+                }
+            }
+            for e in &delivery_events {
+                if let Some(ref raw) = e.pr_url {
+                    if let Some(u) = canonical_pr_url(raw) {
+                        urls.insert(u);
+                    }
+                }
+            }
+            for p in &imports {
+                if let Some(u) = canonical_pr_url(&p.url) {
+                    urls.insert(u);
+                }
+            }
+            let rollouts = self
+                .store
+                .scoped_rollouts(snap.conn(), &runs, &delivery_events, &urls)
+                .await?;
+            Ok(DeliveryLedger {
+                runs,
+                delivery_events,
+                run_transitions,
+                published_pr_times,
+                delivery_deployments,
+                imports,
+                rollouts,
+            })
+        }
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    // --- Internal snapshot helpers ---
+
+    async fn load_run_facts(
+        &self,
+        conn: &mut SqliteConnection,
+        run: &RunRow,
+        live_environments: &[String],
+    ) -> Result<RunFacts> {
+        load_run_facts_with(&self.store, conn, run, live_environments).await
+    }
+
+    async fn derive_status_in_snapshot(
+        &self,
+        conn: &mut SqliteConnection,
+        order_id: &str,
+        live_environments: &[String],
+    ) -> Result<(
+        OrderStatus,
+        order_up_core::model::OrderRecord,
+        Vec<order_up_core::kinds::RouteEntry>,
+    )> {
+        derive_status_with(&self.store, conn, order_id, live_environments).await
+    }
+
+    async fn describe_offer_in_snapshot(
+        &self,
+        conn: &mut SqliteConnection,
+        order: &order_up_core::model::OrderRecord,
+        route: &[order_up_core::kinds::RouteEntry],
+        status: &OrderStatus,
+        live_environments: &[String],
+    ) -> Result<(
+        Option<order_up_core::offers::DescribedOffer>,
+        Vec<order_up_core::model::OfferRow>,
+    )> {
+        let history = self.store.order_offers(conn, &order.id).await?;
+        let open_offer = self.store.order_open_offer(conn, &order.id).await?;
+        let Some(ref offer) = open_offer else {
+            return Ok((None, history));
+        };
+        if order.state != "open" || offer.kind != order.kind {
+            return Ok((None, history));
+        }
+        let target_kind = self
+            .store
+            .kind_version(conn, &order.kind, offer.to_version)
+            .await?;
+        let evidence = self.store.order_evidence(conn, &order.id).await?;
+        let keys_used = self.store.keys_used(conn, &order.id).await?;
+        let runs = self
+            .store
+            .order_implementation_runs(conn, &order.id)
+            .await?;
+        let earlier_len = runs.len().saturating_sub(1);
+        let mut earlier_facts = Vec::with_capacity(earlier_len);
+        for earlier_run in &runs[..earlier_len] {
+            earlier_facts.push(
+                self.load_run_facts(conn, earlier_run, live_environments)
+                    .await?,
+            );
+        }
+        let described = describe_open_offer(DescribeOfferInput {
+            order,
+            route,
+            status,
+            open_offer: Some(offer),
+            target_kind_version: target_kind.as_ref(),
+            evidence: &evidence,
+            keys_used: &keys_used,
+            earlier_facts: &earlier_facts,
+        });
+        Ok((described, history))
+    }
+
+    async fn order_detail_in_snapshot(
+        &self,
+        conn: &mut SqliteConnection,
+        lookup: OrderLookup,
+        live_environments: &[String],
+    ) -> Result<OrderDetail> {
+        let order_id = match lookup {
+            OrderLookup::OrderId(id) => id,
+            OrderLookup::RunId(run_id) => self
+                .store
+                .order_id_of_run(conn, &run_id)
+                .await?
+                .ok_or_else(|| OrderUpError::NotFound("This run has no work order.".to_owned()))?,
+        };
+        let (status, order, route) = self
+            .derive_status_in_snapshot(conn, &order_id, live_environments)
+            .await?;
+        let amendments = self.store.order_amendments(conn, &order_id).await?;
+        let (offer, offer_history) = self
+            .describe_offer_in_snapshot(conn, &order, &route, &status, live_environments)
+            .await?;
+        let first_route = self
+            .store
+            .order_route(conn, &order_id, 1)
+            .await?
+            .unwrap_or_default();
+        let station_names = self.store.station_names(conn, &order_id).await?;
+        let kinds_now = self.store.newest_kind_choices(conn).await?;
+        let receipts = self.store.order_splits(conn, &order_id).await?;
+        let waiting_split = OrderUpReadStore::waiting_split_from(&receipts);
+
+        Ok(build_order_detail(OrderDetailInput {
+            order,
+            status,
+            first_route,
+            amendments,
+            offer,
+            offer_history,
+            station_names,
+            kinds_now,
+            receipts,
+            waiting_split,
+        }))
+    }
+
+    async fn order_marks_in_snapshot(
+        &self,
+        conn: &mut SqliteConnection,
+        order_id: &str,
+        live_environments: &[String],
+    ) -> Option<OrderMarks> {
+        match self
+            .derive_status_in_snapshot(conn, order_id, live_environments)
+            .await
+        {
+            Ok((status, order, route)) => {
+                let amendments = match self.store.order_amendments(conn, order_id).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return Some(OrderMarks::unknown_fault(
+                            Some(order.kind),
+                            Some(order.kind_version),
+                            e.to_string(),
+                        ))
+                    }
+                };
+                let (offer, _) = match self
+                    .describe_offer_in_snapshot(conn, &order, &route, &status, live_environments)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        return Some(OrderMarks::unknown_fault(
+                            Some(order.kind),
+                            Some(order.kind_version),
+                            e.to_string(),
+                        ))
+                    }
+                };
+                Some(OrderMarks::from_derived(
+                    status,
+                    &amendments,
+                    offer.as_ref(),
+                ))
+            }
+            Err(OrderUpError::NotFound(_)) => None,
+            Err(error) => {
+                // Mirror flow_map.py::order_marks: keep kind/version if order row is readable.
+                match self.store.order(conn, order_id).await {
+                    Ok(None) => None,
+                    Ok(Some(order)) => Some(OrderMarks::unknown_fault(
+                        Some(order.kind),
+                        Some(order.kind_version),
+                        error.to_string(),
+                    )),
+                    Err(_) => Some(OrderMarks::unknown_fault(None, None, error.to_string())),
+                }
+            }
+        }
+    }
+
+    async fn flow_map_in_snapshot(
+        &self,
+        conn: &mut SqliteConnection,
+        targets: &ProjectRegistry,
+        limits: &Limits,
+        now: OffsetDateTime,
+        recent_days: i64,
+        live_environments: &[String],
+    ) -> Result<FlowMap> {
+        let runs = self.store.all_runs(conn).await?;
+        let steps_by_run = self.store.recorded_steps_for_runs(conn, &runs).await?;
+        let (verdicts, extended_verdicts) = self.store.all_verifier_verdicts(conn).await?;
+        let deployments_by_pr = self.store.all_deployments_by_pr(conn).await?;
+        let latest_events = self.store.latest_events_all(conn).await?;
+        let open_order_ids = self.store.open_order_ids(conn).await?;
+        let newest_kinds = self.store.all_newest_kinds(conn).await?;
+
+        let mut order_marks = HashMap::new();
+        for run in &runs {
+            if let Some(oid) = run.order_id.as_ref().filter(|s| !s.is_empty()) {
+                if !order_marks.contains_key(oid) {
+                    let marks = self
+                        .order_marks_in_snapshot(conn, oid, live_environments)
+                        .await;
+                    order_marks.insert(oid.clone(), marks);
+                }
+            }
+        }
+
+        let mut catalogs = HashMap::new();
+        for key in targets.targets.keys() {
+            let raw = self
+                .store
+                .setting_raw(conn, &format!("stage_catalog:{key}"))
+                .await?;
+            catalogs.insert(key.clone(), TargetCatalog::from_raw_json(raw.as_deref()));
+        }
+
+        let today = now
+            .to_offset(UtcOffset::UTC)
+            .format(ISO_DAY_FORMAT)
+            .expect("ISO date formatting never fails");
+        let coding = self.store.count_runs_in_stage(conn, "coding").await?;
+        let cleanup = self.store.count_pending_coder_cleanup(conn).await?;
+        let checking = self.store.checking_runs(conn).await?;
+        let waiting = self
+            .store
+            .count_runs_in_stage(conn, "verification_queued")
+            .await?;
+        let open_prs = self.store.count_open_prs(conn).await?;
+        let starts_today = self.store.count_starts_on_day(conn, &today).await?;
+        let hold_val = self.store.setting_json(conn, "execution_hold").await?;
+        let hold = hold_val.as_ref().and_then(|v| {
+            if v.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) {
+                let reason = v
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("The builder is reserved.");
+                Some(reason.to_owned())
+            } else {
+                None
+            }
+        });
+
+        let shared = SharedCapacity {
+            coding: CodingCapacity {
+                running: coding,
+                cleanup,
+                limit: limits.max_coding_sessions,
+            },
+            builder: BuilderCapacity {
+                checking,
+                waiting,
+                limit: 1,
+            },
+            prs: PrCapacity {
+                open: open_prs,
+                limit: limits.max_open_prs,
+            },
+            starts: StartsCapacity {
+                today: starts_today,
+                limit: limits.max_daily_starts,
+                day: today,
+            },
+            hold,
+        };
+
+        Ok(build_flow_map(FlowMapInput {
+            targets: targets.clone(),
+            limits: *limits,
+            now,
+            recent_days,
+            runs,
+            steps_by_run,
+            verdicts,
+            extended_verdicts,
+            deployments_by_pr,
+            latest_events,
+            open_order_ids,
+            order_marks,
+            newest_kinds,
+            catalogs,
+            shared,
+        }))
+    }
+}
+
+struct SnapshotGuard<'a> {
+    tx: Transaction<'a, Sqlite>,
+}
+
+impl SnapshotGuard<'_> {
+    fn conn(&mut self) -> &mut SqliteConnection {
+        &mut self.tx
+    }
+
+    async fn rollback(self) {
+        let _ = self.tx.rollback().await;
+    }
+}
+
+pub(crate) async fn load_run_facts_with(
+    store: &OrderUpReadStore,
+    conn: &mut SqliteConnection,
+    run: &RunRow,
+    live_environments: &[String],
+) -> Result<RunFacts> {
+    let events = store
+        .delivery_events_for_attempt(conn, &run.id, run.attempt)
+        .await?;
+    let transitions = store
+        .transition_stages_for_attempt(conn, &run.id, run.attempt)
+        .await?;
+    let passes = store
+        .round_passes(conn, &run.id, run.attempt, run.head.as_deref())
+        .await?;
+    let published = store
+        .published_pr_exists(conn, &run.id, run.attempt)
+        .await?;
+    let verdict = store
+        .verification_verdict(conn, &run.id, run.attempt)
+        .await?;
+
+    let reached_merged = is_finished_stage(&run.stage)
+        || events.iter().any(|e| e.stage == "merged")
+        || transitions.iter().any(|s| s == "merged");
+    let deployments = store
+        .deployments_for_run_facts(conn, run, reached_merged)
+        .await?;
+
+    Ok(RunFacts::from_rows(RunFactsInput {
+        run: run.clone(),
+        events,
+        transition_stages: transitions,
+        passes,
+        published,
+        verdict,
+        deployments: &deployments,
+        live_environments,
+    }))
+}
+
+pub(crate) async fn derive_status_with(
+    store: &OrderUpReadStore,
+    conn: &mut SqliteConnection,
+    order_id: &str,
+    live_environments: &[String],
+) -> Result<(
+    OrderStatus,
+    order_up_core::model::OrderRecord,
+    Vec<order_up_core::kinds::RouteEntry>,
+)> {
+    let order = store
+        .order(conn, order_id)
+        .await?
+        .ok_or_else(|| OrderUpError::NotFound("Order not found".to_owned()))?;
+    let route = store
+        .order_route(conn, order_id, order.route_rev)
+        .await?
+        .unwrap_or_default();
+    let evidence = store.order_evidence(conn, order_id).await?;
+    let runs = store.order_implementation_runs(conn, order_id).await?;
+    let latest_facts = match runs.last() {
+        Some(r) => Some(load_run_facts_with(store, conn, r, live_environments).await?),
+        None => None,
+    };
+    let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+    let all_run_events = store.delivery_events_for_runs(conn, &run_ids).await?;
+
+    let input = OrderDerivationInput {
+        order: order.clone(),
+        route: route.clone(),
+        evidence,
+        runs,
+        latest_facts,
+        all_run_events,
+    };
+    let status = derive_order_status(&input);
+    Ok((status, order, route))
+}
+
+pub(crate) async fn held_inputs_with(
+    store: &OrderUpReadStore,
+    conn: &mut SqliteConnection,
+    order_id: &str,
+    combined_routes: &[order_up_core::kinds::RouteEntry],
+    live_environments: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    let runs = store.order_implementation_runs(conn, order_id).await?;
+    let earlier_len = runs.len().saturating_sub(1);
+    let mut earlier_facts = Vec::with_capacity(earlier_len);
+    for earlier_run in &runs[..earlier_len] {
+        earlier_facts.push(load_run_facts_with(store, conn, earlier_run, live_environments).await?);
+    }
+    Ok(order_up_core::stations::held_outputs(
+        &earlier_facts,
+        combined_routes,
+    ))
+}

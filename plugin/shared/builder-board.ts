@@ -1,0 +1,287 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+import { normalizeHostAlias, sanitizeExternalUrl } from "./host";
+
+const boardUrl = z
+  .string()
+  .url()
+  .refine((value) => sanitizeExternalUrl(value) !== null, "Expected an http(s) URL without credentials");
+
+const signalEnum = z.enum(["stopped", "decision", "moving", "waiting", "idle"]);
+const phaseStateEnum = z.enum(["done", "failed", "stopped", "running", "waiting"]);
+
+export const builderPhase = z.object({
+  title: z.string(),
+  state: phaseStateEnum,
+  queuedMinutes: z.number().nonnegative().nullable().optional(),
+  ranMinutes: z.number().nonnegative().nullable().optional(),
+});
+
+export const builderWorkUnit = z.object({
+  key: z.string(),
+  agentIds: z.array(z.string()),
+  project: z.string().nullable(),
+  title: z.string(),
+  place: z.string().nullable(),
+  station: z.enum(["coding", "verifying", "queued"]),
+  signal: signalEnum,
+  gateLane: z.string().nullable(),
+  queuePosition: z.number().int().positive().nullable(),
+  waitReason: z.string().nullable(),
+  minutes: z.number().nonnegative().nullable(),
+  issueRef: z.string().nullable(),
+});
+
+export const builderGateItem = z.object({
+  project: z.string(),
+  lane: z.string(),
+  priority: z.number().int().default(50),
+  budgetGb: z.number().nonnegative().nullable(),
+  jobs: z.number().int().nonnegative().nullable(),
+  title: z.string(),
+  place: z.string().nullable(),
+  agentId: z.string().nullable(),
+  agentProvider: z.string().nullable().default(null),
+  agentModel: z.string().nullable(),
+  issueRef: z.string().nullable(),
+  signal: signalEnum,
+  attentionReason: z.string().nullable(),
+  minutes: z.number().nonnegative().nullable(),
+  queuedMinutes: z.number().nonnegative().nullable().optional(),
+  memoryGb: z.number().nonnegative().nullable(),
+  reason: z.string().nullable(),
+  displayReason: z.string().nullable(),
+  queuePosition: z.number().int().positive().nullable(),
+  wasRunning: z.boolean().default(false),
+  command: z.string().nullable().default(null),
+  caller: z.string().nullable().default(null),
+  run: z.string().nullable().default(null),
+  phases: z.array(builderPhase).default([]),
+});
+
+export const builderLayout = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("exclusive"),
+    items: z.array(builderGateItem),
+  }),
+  z.object({
+    mode: z.literal("shared"),
+    slots: z.array(builderGateItem.nullable()),
+    usedGb: z.number().nonnegative(),
+    usedJobs: z.number().int().nonnegative(),
+    limitGb: z.number().int().nonnegative(),
+    limitJobs: z.number().int().nonnegative(),
+  }),
+]);
+
+export const builderCodingAgent = z.object({
+  id: z.string(),
+  provider: z.string().nullable().default(null),
+  model: z.string().nullable(),
+  role: z.string().nullable(),
+  status: z.string(),
+  requiresAttention: z.boolean().default(false),
+  attentionReason: z.string().nullable().default(null),
+});
+
+export const builderCodingUnit = z.object({
+  key: z.string(),
+  project: z.string().nullable(),
+  issueRef: z.string().nullable(),
+  title: z.string(),
+  place: z.string().nullable(),
+  signal: signalEnum,
+  attentionReason: z.string().nullable(),
+  minutes: z.number().nonnegative().nullable(),
+  agents: z.array(builderCodingAgent).default([]),
+  phases: z.array(builderPhase).default([]),
+});
+
+export const builderRecentGate = z.object({
+  project: z.string(),
+  title: z.string(),
+  outcome: z.string(),
+  ok: z.boolean(),
+  queuedMinutes: z.number().nonnegative().nullable().optional(),
+  ranMinutes: z.number().nonnegative().nullable(),
+  agoMinutes: z.number().nonnegative(),
+  lane: z.string().nullable().default(null),
+  agentId: z.string().nullable().default(null),
+});
+
+export const builderRepeatFailure = z.object({
+  project: z.string(),
+  count: z.number().int().positive(),
+});
+
+export const builderStaleGate = z.object({
+  project: z.string(),
+  title: z.string(),
+  place: z.string().nullable(),
+  agentId: z.string().nullable(),
+  minutes: z.number().nonnegative().nullable(),
+  owner: z.string().nullable(),
+  wasRunning: z.boolean().default(false),
+});
+
+export const builderWitnessAlert = z.object({
+  kind: z.enum(["thrashing", "hung", "long_turn"]),
+  agentId: z.string(),
+  title: z.string(),
+  project: z.string().nullable(),
+  model: z.string().nullable(),
+  failStreak: z.number().int().nonnegative(),
+  minutes: z.number().nonnegative().nullable(),
+  summary: z.string(),
+});
+
+export const builderSummary = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  running: z.number().int().nonnegative(),
+  waiting: z.number().int().nonnegative(),
+  url: boardUrl.nullable().default(null),
+  coding: z.number().int().nonnegative().default(0),
+  attention: z.number().int().nonnegative().default(0),
+  errors: z.number().int().nonnegative().default(0),
+  gateFull: z.boolean().default(false),
+  gateBlocked: z.boolean().default(false),
+  nextWaitSummary: z.string().nullable().default(null),
+  queueOldestMinutes: z.number().nonnegative().nullable().default(null),
+  recentMedianWaitMinutes: z.number().nonnegative().nullable().optional(),
+  recentMedianRunMinutes: z.number().nonnegative().nullable().optional(),
+  poolGb: z.number().nonnegative().default(0),
+  poolJobs: z.number().int().nonnegative().default(0),
+  memTotalGb: z.number().nonnegative().default(0),
+  paseoMemoryGb: z.number().nonnegative().nullable().default(null),
+  paseoMemoryMaxGb: z.number().nonnegative().nullable().default(null),
+  agentsMemoryGb: z.number().nonnegative().nullable().default(null),
+  agentsMemoryMaxGb: z.number().nonnegative().nullable().default(null),
+  layout: builderLayout.nullable().default(null),
+  waitingGates: z.array(builderGateItem).default([]),
+  codingUnits: z.array(builderCodingUnit).default([]),
+  recentGates: z.array(builderRecentGate).default([]),
+  repeatFailures: z.array(builderRepeatFailure).default([]),
+  activeUnits: z.array(builderWorkUnit).default([]),
+  staleGates: z.array(builderStaleGate).default([]),
+  witnessAlerts: z.array(builderWitnessAlert).default([]),
+});
+
+export const orderUpBuilderBoard = defineRpc({
+  name: "order-up.builder",
+  input: z.object({}),
+  output: builderSummary,
+});
+
+export const orderUpBuilderStream = defineSubscription({
+  name: "order-up.builder.stream",
+  input: z.object({}),
+  event: builderSummary,
+});
+
+export type BuilderPhase = z.infer<typeof builderPhase>;
+export type BuilderWorkUnit = z.infer<typeof builderWorkUnit>;
+export type BuilderGateItem = z.infer<typeof builderGateItem>;
+export type BuilderLayout = z.infer<typeof builderLayout>;
+export type BuilderCodingAgent = z.infer<typeof builderCodingAgent>;
+export type BuilderCodingUnit = z.infer<typeof builderCodingUnit>;
+export type BuilderRecentGate = z.infer<typeof builderRecentGate>;
+export type BuilderRepeatFailure = z.infer<typeof builderRepeatFailure>;
+export type BuilderStaleGate = z.infer<typeof builderStaleGate>;
+export type BuilderWitnessAlert = z.infer<typeof builderWitnessAlert>;
+export type BuilderSummary = z.infer<typeof builderSummary>;
+
+export function orderUpWebUrl(url: string | null | undefined): string | null {
+  const safe = sanitizeExternalUrl(url);
+  if (!safe) return null;
+  const parsed = new URL(safe);
+  const stripped = parsed.pathname.replace(/\/builder\/?$/, "/");
+  parsed.pathname = stripped.endsWith("/") ? stripped : `${stripped}/`;
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+type PulseSource = Pick<BuilderSummary, "reachable" | "running" | "waiting"> & {
+  coding?: number;
+  codingUnits?: readonly Pick<BuilderCodingUnit, "signal">[];
+  gateBlocked?: boolean;
+  layout?: { mode: "exclusive" | "shared" } | null;
+};
+
+/**
+ * The builder at a glance: agents writing code, gates running in a slot, and gates
+ * queued for a slot. A workstream with a gate up and a second agent still coding
+ * counts in both places, because both are happening.
+ */
+export type BuilderPulse = {
+  coding: number;
+  gating: number;
+  queued: number;
+  blocked: boolean;
+  exclusive: boolean;
+};
+
+// The board's coding bench also holds agents that stopped with an error or wait on
+// the owner. Those are not coding; the order up row counts them as "at the pass".
+export function builderPulse(summary: PulseSource | null | undefined): BuilderPulse | null {
+  if (!summary || !summary.reachable) return null;
+  const held = (summary.codingUnits ?? []).filter(
+    (unit) => unit.signal === "stopped" || unit.signal === "decision",
+  ).length;
+  return {
+    coding: Math.max(0, (summary.coding ?? 0) - held),
+    gating: summary.running,
+    queued: summary.waiting,
+    blocked: Boolean(summary.gateBlocked),
+    exclusive: summary.layout?.mode === "exclusive",
+  };
+}
+
+/**
+ * `2 coding · 1 gating · 3 queued`; coding and gating always show, queued only when
+ * a gate waits. Exclusive runs label the gate count `whole`, and a blocked queue
+ * carries `⊘` so a stuck head-of-queue stands out at a glance.
+ */
+export function builderPulseLabel(pulse: BuilderPulse): string {
+  if (pulse.coding + pulse.gating + pulse.queued === 0) return "idle";
+  const gatingWord = pulse.exclusive && pulse.gating > 0 ? "whole" : "gating";
+  const parts = [`${pulse.coding} coding`, `${pulse.gating} ${gatingWord}`];
+  if (pulse.queued > 0) {
+    parts.push(`${pulse.blocked ? "⊘ " : ""}${pulse.queued} queued`);
+  }
+  return parts.join(" · ");
+}
+
+/** Spoken label for screen readers (avoids raw symbols like `⊘`). */
+export function builderPulseA11y(pulse: BuilderPulse): string {
+  if (pulse.coding + pulse.gating + pulse.queued === 0) return "Builder idle";
+  const gatingPart =
+    pulse.exclusive && pulse.gating > 0
+      ? `${pulse.gating} whole builder`
+      : `${pulse.gating} gating`;
+  const parts = [`${pulse.coding} coding`, gatingPart];
+  if (pulse.queued > 0) {
+    parts.push(`${pulse.queued} queued${pulse.blocked ? ", blocked" : ""}`);
+  }
+  return `Builder: ${parts.join(", ")}`;
+}
+
+// The sidebar row is narrow and its Cpu icon already names the builder, so live
+// counts drop the "Builder" prefix to keep all three numbers on one line.
+// In multi-host sessions, a short host alias keeps each host's footer row distinct.
+export function builderRowLabel(
+  summary: PulseSource | undefined,
+  failed = false,
+  hostAlias?: string | null,
+): string {
+  const alias = normalizeHostAlias(hostAlias);
+  const builderPrefix = alias ? `Builder · ${alias}` : "Builder";
+  if (failed) return `${builderPrefix}: unreachable`;
+  if (!summary) return builderPrefix;
+  const pulse = builderPulse(summary);
+  if (!pulse) return `${builderPrefix}: unreachable`;
+  const label = builderPulseLabel(pulse);
+  if (label === "idle") return `${builderPrefix}: idle`;
+  return alias ? `${alias} · ${label}` : label;
+}

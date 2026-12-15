@@ -1,0 +1,26 @@
+# Example daily triage monitors. Override with your installation's own
+# `monitoring.toml` alongside your `projects.toml`.
+version = 1
+
+[sources]
+prometheus = "http://127.0.0.1:9090"
+loki = "http://127.0.0.1:3100"
+
+[dashboards]
+"Operations Grafana" = "https://grafana.example.test/"
+
+[monitors.demo-staging]
+name = "Demo App staging"
+project = "DEMO"
+kind = "readiness"
+url = "https://staging.example.test/ready"
+
+[monitors.demo-production]
+name = "Demo App production"
+project = "DEMO"
+kind = "readiness"
+url = "https://app.example.test/ready"
+
+[monitors.autodeploy]
+name = "Host autodeploy journal"
+kind = "autodeploy"

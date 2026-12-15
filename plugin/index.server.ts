@@ -1,0 +1,95 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { orderUpDelivery } from "./shared/delivery";
+import { deliveryTimes } from "./server/delivery";
+import { factoryRpc } from "./shared/contracts";
+import { request } from "./server/bridge";
+import { orderUpSnapshot, orderUpDiscuss, orderUpIntake } from "./shared/decisions";
+import { decisionBoard, decisionTurnEnded, discuss, bringFinding } from "./server/decisions";
+import { addDecisionInstructions } from "./server/decision-chat";
+import { orderUpBoard, orderUpFileAgent, orderUpWorkstream } from "./shared/workstreams";
+import { fileAgent, orderUpBoardState, orderUpFlowMap, orderUpWorkstreamHistory } from "./server/workstreams";
+import { orderUpFlow } from "./shared/flow";
+import { orderChangeRpc, orderDetailRpc } from "./shared/orders";
+import { orderChange, orderDetailOf } from "./server/orders";
+import { orderUpBuilderBoard, orderUpBuilderStream } from "./shared/builder-board";
+import { builderBoardStream, builderBoardSummary } from "./server/builder-board";
+import { orderUpHealth } from "./shared/health";
+import { builderHealthHandler } from "./server/health";
+import { orderUpLandQueue } from "./shared/land-queue";
+import { landQueueHandler } from "./server/land-queue";
+import { orderUpTestsHealth } from "./shared/test-health";
+import { testHealthHandler } from "./server/test-health";
+import { orderUpHostInfo } from "./shared/host";
+import { hostInfoHandler } from "./server/host";
+import {
+  orderUpFleetAnalytics,
+  orderUpFleetDigest,
+  orderUpFleetStream,
+} from "./shared/fleet";
+import {
+  fleetAnalyticsHandler,
+  fleetDigestHandler,
+  fleetStreamHandler,
+} from "./server/fleet";
+import {
+  orderUpConsolidationBrief,
+  orderUpEvalCatalog,
+  orderUpEvalRunDetail,
+  orderUpEvalRuns,
+  orderUpLaunchEval,
+  orderUpLessons,
+  orderUpModelsPerformance,
+  orderUpProviders,
+  orderUpRuns,
+  orderUpSchedule,
+} from "./shared/ops-api";
+import {
+  consolidationBriefHandler,
+  evalCatalogHandler,
+  evalRunDetailHandler,
+  evalRunsHandler,
+  fastRunsHandler,
+  launchEvalHandler,
+  lessonsHandler,
+  modelsPerformanceHandler,
+  providersSnapshotHandler,
+  scheduleSnapshotHandler,
+} from "./server/ops-api";
+export default function contribute(server: PluginServerContext) {
+  server.handle(factoryRpc, request);
+  server.handle(orderUpDelivery, deliveryTimes);
+  server.handle(orderUpSnapshot, decisionBoard);
+  server.handle(orderUpBoard, orderUpBoardState);
+  server.handle(orderUpWorkstream, orderUpWorkstreamHistory);
+  server.handle(orderUpFlow, orderUpFlowMap);
+  server.handle(orderDetailRpc, orderDetailOf);
+  server.handle(orderChangeRpc, orderChange);
+  server.handle(orderUpFileAgent, fileAgent);
+  server.handle(orderUpDiscuss, discuss);
+  server.handle(orderUpIntake, bringFinding);
+  server.handle(orderUpBuilderBoard, builderBoardSummary);
+  server.handle(orderUpBuilderStream, builderBoardStream);
+  server.handle(orderUpHealth, builderHealthHandler);
+  server.handle(orderUpLandQueue, landQueueHandler);
+  server.handle(orderUpTestsHealth, testHealthHandler);
+  server.handle(orderUpHostInfo, hostInfoHandler);
+  server.handle(orderUpFleetDigest, fleetDigestHandler);
+  server.handle(orderUpFleetAnalytics, fleetAnalyticsHandler);
+  server.handle(orderUpFleetStream, fleetStreamHandler);
+  server.handle(orderUpEvalCatalog, evalCatalogHandler);
+  server.handle(orderUpEvalRuns, evalRunsHandler);
+  server.handle(orderUpEvalRunDetail, evalRunDetailHandler);
+  server.handle(orderUpLaunchEval, launchEvalHandler);
+  server.handle(orderUpModelsPerformance, modelsPerformanceHandler);
+  server.handle(orderUpSchedule, scheduleSnapshotHandler);
+  server.handle(orderUpRuns, fastRunsHandler);
+  server.handle(orderUpProviders, providersSnapshotHandler);
+  server.handle(orderUpLessons, lessonsHandler);
+  server.handle(orderUpConsolidationBrief, consolidationBriefHandler);
+  const stopDecisionInstructions = server.addHook("agent.open.before", addDecisionInstructions);
+  const stopRecordingDecisionTurns = server.addHook("agent.turn.after", decisionTurnEnded);
+  return () => {
+    stopDecisionInstructions();
+    stopRecordingDecisionTurns();
+  };
+}

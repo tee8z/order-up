@@ -1,0 +1,22 @@
+version: 1
+slug: gate-zram-swap-cushion
+title: Allow 4G zram swap cushion on non-exclusive Nix evals in order-up-gate
+starting_refs:
+  base: ad6223c48e381cb76ce00ea9b87c5a383164fb05
+instructions: |
+  Non-exclusive Nix evaluation runs under `order-up-gate` can briefly spike above their
+  strict RAM limit even when the host has zram swap available, causing avoidable OOM kills
+  under systemd cgroup memory limits.
+
+  Update `order-up-gate` (`crates/order-up-gate/src/gate.rs`, `crates/order-up-gate/src/runtime.rs`,
+  and relevant docs in `ORDER-UP.md` if applicable) to grant a bounded 4G zram swap cushion
+  for non-exclusive Nix evals while preserving hard limits for other workloads, and add unit
+  tests verifying the cgroup/swap configuration logic.
+success_criteria:
+  - Non-exclusive Nix evals receive the 4G swap cushion when configured/eligible, while non-Nix or exclusive workloads keep their existing limits.
+  - Unit tests in `order-up-gate` cover the swap-cushion eligibility and generated systemd/cgroup properties.
+  - `cargo test -p order-up-gate`, `cargo clippy`, and `cargo fmt --check` pass cleanly.
+tags:
+  - rust
+  - gate
+  - nix

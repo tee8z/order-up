@@ -1,0 +1,567 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { agentPreferences, builderWatcherState } from "./contracts";
+
+export const evalKind = z.enum(["review_eval", "benchmark"]);
+export type EvalKind = z.infer<typeof evalKind>;
+
+export const evalRunStatus = z.enum(["queued", "running", "completed", "failed", "cancelled"]);
+export type EvalRunStatus = z.infer<typeof evalRunStatus>;
+
+export const evalRunRecord = z.object({
+  id: z.string(),
+  kind: evalKind,
+  suite_slug: z.string(),
+  title: z.string(),
+  status: evalRunStatus,
+  trigger_source: z.string(),
+  baseline_provider: z.string().nullish(),
+  baseline_model: z.string().nullish(),
+  challenger_provider: z.string().nullish(),
+  challenger_model: z.string().nullish(),
+  target_id: z.string().nullish(),
+  repository: z.string().nullish(),
+  repeats: z.number().int(),
+  total_trials: z.number().int(),
+  passed_trials: z.number().int(),
+  failed_trials: z.number().int(),
+  error_trials: z.number().int(),
+  false_holds: z.number().int(),
+  defects_passed: z.number().int(),
+  blocker_misses: z.number().int(),
+  total_elapsed_ms: z.number().int(),
+  total_tokens: z.number().int(),
+  summary_json: z.unknown().default({}),
+  error_message: z.string().nullish(),
+  created_at: z.string(),
+  finished_at: z.string().nullish(),
+});
+export type EvalRunRecord = z.infer<typeof evalRunRecord>;
+
+export const evalTrialRecord = z.object({
+  id: z.string(),
+  eval_run_id: z.string(),
+  case_id: z.string(),
+  profile_id: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  topology: z.string().nullish(),
+  repeat_index: z.number().int(),
+  outcome: z.string(),
+  passed: z.boolean(),
+  false_hold: z.boolean(),
+  defect_passed: z.boolean(),
+  expected_location_missed: z.boolean().nullish(),
+  elapsed_ms: z.number().int(),
+  input_tokens: z.number().int(),
+  output_tokens: z.number().int(),
+  total_tokens: z.number().int(),
+  advisor_calls: z.number().int(),
+  advisor_rescued: z.boolean(),
+  detail_json: z.unknown().default({}),
+  created_at: z.string(),
+});
+export type EvalTrialRecord = z.infer<typeof evalTrialRecord>;
+
+export const evalRunSummary = z.object({
+  total_runs: z.number().int().default(0),
+  review_eval_runs: z.number().int().default(0),
+  benchmark_runs: z.number().int().default(0),
+  running_runs: z.number().int().default(0),
+  last_run_at: z.string().nullish(),
+});
+export type EvalRunSummary = z.infer<typeof evalRunSummary>;
+
+export const reviewerEvalExpectedSummary = z.object({
+  severity: z.string(),
+  first_line: z.number().int(),
+  last_line: z.number().int(),
+  summary: z.string(),
+});
+
+export const reviewerEvalCaseSummary = z.object({
+  id: z.string(),
+  kind: z.string(),
+  task: z.string(),
+  path: z.string(),
+  expected: reviewerEvalExpectedSummary.nullish(),
+});
+export type ReviewerEvalCaseSummary = z.infer<typeof reviewerEvalCaseSummary>;
+
+export const reviewerEvalCatalog = z.object({
+  suite_slug: z.string(),
+  version: z.number().int(),
+  name: z.string(),
+  description: z.string(),
+  clean_cases: z.number().int(),
+  defect_cases: z.number().int(),
+  cases: z.array(reviewerEvalCaseSummary).default([]),
+});
+export type ReviewerEvalCatalog = z.infer<typeof reviewerEvalCatalog>;
+
+export const benchmarkTaskCatalogEntry = z.object({
+  slug: z.string(),
+  title: z.string(),
+  base_sha: z.string(),
+  prompt_summary: z.string(),
+  tags: z.array(z.string()).default([]),
+});
+export type BenchmarkTaskCatalogEntry = z.infer<typeof benchmarkTaskCatalogEntry>;
+
+export const benchmarkProfileCatalogEntry = z.object({
+  id: z.string(),
+  description: z.string(),
+  topology: z.string(),
+  coder_provider: z.string(),
+  coder_model: z.string(),
+  advisor_provider: z.string().nullish(),
+  advisor_model: z.string().nullish(),
+  recon_provider: z.string().nullish(),
+  recon_model: z.string().nullish(),
+  prompt_version: z.string(),
+});
+export type BenchmarkProfileCatalogEntry = z.infer<typeof benchmarkProfileCatalogEntry>;
+
+export const benchmarkSuiteCatalogEntry = z.object({
+  slug: z.string(),
+  name: z.string(),
+  description: z.string(),
+  default_target: z.string().nullish(),
+  default_repository: z.string().nullish(),
+  tasks: z.array(benchmarkTaskCatalogEntry).default([]),
+  profiles: z.array(benchmarkProfileCatalogEntry).default([]),
+});
+export type BenchmarkSuiteCatalogEntry = z.infer<typeof benchmarkSuiteCatalogEntry>;
+
+export const evalCatalogResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  reviewer_eval: reviewerEvalCatalog.nullable().default(null),
+  benchmark_suites: z.array(benchmarkSuiteCatalogEntry).default([]),
+});
+export type EvalCatalogResult = z.infer<typeof evalCatalogResult>;
+
+export const evalRunsResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  summary: evalRunSummary,
+  runs: z.array(evalRunRecord).default([]),
+});
+export type EvalRunsResult = z.infer<typeof evalRunsResult>;
+
+export const evalRunDetailResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  run: evalRunRecord.nullable().default(null),
+  trials: z.array(evalTrialRecord).default([]),
+});
+export type EvalRunDetailResult = z.infer<typeof evalRunDetailResult>;
+
+export const launchEvalResult = z.object({
+  ok: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  run: evalRunRecord.nullable().default(null),
+});
+export type LaunchEvalResult = z.infer<typeof launchEvalResult>;
+
+export const modelReviewEvalScore = z.object({
+  eval_run_id: z.string(),
+  at: z.string(),
+  role: z.string(),
+  trials: z.number().int(),
+  clean_reviews: z.number().int(),
+  defect_reviews: z.number().int(),
+  false_holds: z.number().int(),
+  defects_passed: z.number().int(),
+  location_misses: z.number().int(),
+  errors: z.number().int(),
+  avg_elapsed_ms: z.number().int(),
+});
+export type ModelReviewEvalScore = z.infer<typeof modelReviewEvalScore>;
+
+export const modelBenchmarkScore = z.object({
+  eval_run_id: z.string(),
+  at: z.string(),
+  suite_slug: z.string(),
+  profile_id: z.string(),
+  topology: z.string().nullish(),
+  trials: z.number().int(),
+  passed: z.number().int(),
+  pass_rate_pct: z.number(),
+  avg_elapsed_ms: z.number().int(),
+  total_tokens: z.number().int(),
+  advisor_calls: z.number().int(),
+  advisor_rescued: z.number().int(),
+});
+export type ModelBenchmarkScore = z.infer<typeof modelBenchmarkScore>;
+
+export const modelPerformanceRow = z.object({
+  provider: z.string(),
+  model: z.string(),
+  coding_runs: z.number().int().default(0),
+  coding_verified: z.number().int().default(0),
+  coding_failed: z.number().int().default(0),
+  coding_pass_rate_pct: z.number().nullish(),
+  review_rounds: z.number().int().default(0),
+  review_passed: z.number().int().default(0),
+  review_held: z.number().int().default(0),
+  review_pass_rate_pct: z.number().nullish(),
+  advisor_rounds: z.number().int().default(0),
+  advisor_succeeded: z.number().int().default(0),
+  advisor_rescued_runs: z.number().int().default(0),
+  advisor_rescue_rate_pct: z.number().nullish(),
+  recon_rounds: z.number().int().default(0),
+  recon_succeeded: z.number().int().default(0),
+  gate_agents: z.number().int().default(0),
+  gates: z.number().int().default(0),
+  gate_pass_rate_pct: z.number().nullish(),
+  avg_fails_per_agent: z.number().nullish(),
+  hung_gates: z.number().int().default(0),
+  gate_run_minutes: z.number().default(0),
+  gate_wait_minutes: z.number().default(0),
+  latest_review_eval: modelReviewEvalScore.nullish(),
+  latest_benchmark: modelBenchmarkScore.nullish(),
+  benchmark_profiles: z.array(modelBenchmarkScore).default([]),
+});
+export type ModelPerformanceRow = z.infer<typeof modelPerformanceRow>;
+
+export const advisorCheckpointCount = z.object({
+  checkpoint: z.string(),
+  total: z.number().int(),
+  succeeded: z.number().int(),
+});
+
+export const advisorPerformanceSummary = z.object({
+  total_rounds: z.number().int().default(0),
+  succeeded_rounds: z.number().int().default(0),
+  error_rounds: z.number().int().default(0),
+  consulted_runs: z.number().int().default(0),
+  rescued_runs: z.number().int().default(0),
+  rescue_rate_pct: z.number().nullish(),
+  by_checkpoint: z.array(advisorCheckpointCount).default([]),
+});
+export type AdvisorPerformanceSummary = z.infer<typeof advisorPerformanceSummary>;
+
+export const modelsPerformanceResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  window_days: z.number().int().default(14),
+  gate_window_hours: z.number().int().default(48),
+  observed_at: z.string().nullable().default(null),
+  eval_summary: evalRunSummary,
+  advisor_summary: advisorPerformanceSummary,
+  models: z.array(modelPerformanceRow).default([]),
+});
+export type ModelsPerformanceResult = z.infer<typeof modelsPerformanceResult>;
+
+export const skillConsolidateSummary = z.object({
+  unconsolidated_lessons: z.number().int().default(0),
+  repeat_violations: z.number().int().default(0),
+  deterministic_candidates: z.number().int().default(0),
+  latest_run_id: z.string().nullish(),
+  latest_run_stage: z.string().nullish(),
+  latest_run_target: z.string().nullish(),
+  latest_run_updated: z.string().nullish(),
+  latest_run_pr_url: z.string().nullish(),
+});
+export type SkillConsolidateSummary = z.infer<typeof skillConsolidateSummary>;
+
+export const scheduleConfig = z.object({
+  enabled: z.boolean().default(false),
+  hour: z.number().int().min(0).max(23).default(9),
+  minute: z.number().int().min(0).max(59).default(0),
+  timezone: z.string().default("America/New_York"),
+  last: z.string().nullish(),
+});
+export type ScheduleConfig = z.infer<typeof scheduleConfig>;
+
+export const scheduleSnapshotResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  observed_at: z.string().nullable().default(null),
+  read_only: z.boolean().default(true),
+  controller_live: z.boolean().default(false),
+  worker_ready: z.boolean().nullable().default(null),
+  health_message: z.string().default(""),
+  schedule: scheduleConfig.nullable().default(null),
+  builder_watcher: builderWatcherState.nullable().default(null),
+  skill_consolidate: skillConsolidateSummary,
+});
+export type ScheduleSnapshotResult = z.infer<typeof scheduleSnapshotResult>;
+
+export const fastRunSummary = z.object({
+  id: z.string(),
+  issue_id: z.number().int(),
+  identifier: z.string(),
+  title: z.string(),
+  target_id: z.string(),
+  stage: z.string(),
+  attempt: z.number().int(),
+  active: z.boolean(),
+  created: z.string(),
+  updated: z.string(),
+  head: z.string().nullish(),
+  agent_id: z.string().nullish(),
+  summary: z.string().nullish(),
+  pr_url: z.string().nullish(),
+  order_id: z.string().nullish(),
+  task_kind: z.string().nullish(),
+  coder_provider: z.string().nullish(),
+  coder_model: z.string().nullish(),
+  reviewer_provider: z.string().nullish(),
+  reviewer_model: z.string().nullish(),
+  advisor_rounds: z.number().int().default(0),
+  recon_rounds: z.number().int().default(0),
+  lessons_count: z.number().int().default(0),
+});
+export type FastRunSummary = z.infer<typeof fastRunSummary>;
+
+export const fastRunsResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  observed_at: z.string().nullable().default(null),
+  total_runs: z.number().int().default(0),
+  active_runs: z.number().int().default(0),
+  runs: z.array(fastRunSummary).default([]),
+});
+export type FastRunsResult = z.infer<typeof fastRunsResult>;
+
+export const providersSnapshotResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  observed_at: z.string().nullable().default(null),
+  read_only: z.boolean().default(true),
+  health: z
+    .object({
+      worker_ready: z.boolean().default(false),
+      controller_live: z.boolean().default(false),
+      message: z.string().default(""),
+    })
+    .nullable()
+    .default(null),
+  agents: agentPreferences.nullable().default(null),
+});
+export type ProvidersSnapshotResult = z.infer<typeof providersSnapshotResult>;
+
+export const workLesson = z.object({
+  id: z.string(),
+  target_id: z.string(),
+  run_id: z.string().nullish(),
+  attempt: z.number().int().nullish(),
+  issue_ref: z.string().nullish(),
+  pr_url: z.string().nullish(),
+  source_kind: z.string(),
+  explicitness: z.string(),
+  scope: z.string(),
+  rule_ref: z.string().nullish(),
+  repeat_violation: z.boolean().default(false),
+  deterministic_check_candidate: z.boolean().default(false),
+  summary: z.string(),
+  file_path: z.string().nullish(),
+  created_at: z.string(),
+  consolidated_at: z.string().nullish(),
+});
+export type WorkLesson = z.infer<typeof workLesson>;
+
+export const repeatRuleStat = z.object({
+  rule_ref: z.string(),
+  count: z.number().int(),
+});
+
+export const workLessonSummary = z.object({
+  total_lessons: z.number().int().default(0),
+  unconsolidated_lessons: z.number().int().default(0),
+  review_findings: z.number().int().default(0),
+  repeat_violations: z.number().int().default(0),
+  repeat_rate: z.number().default(0),
+  review_repeat_violations: z.number().int().default(0),
+  review_repeat_rate: z.number().default(0),
+  deterministic_check_candidates: z.number().int().default(0),
+  by_source_kind: z.record(z.string(), z.number().int()).default({}),
+  unconsolidated_by_target: z.record(z.string(), z.number().int()).default({}),
+  top_repeated_rules: z.array(repeatRuleStat).default([]),
+});
+export type WorkLessonSummary = z.infer<typeof workLessonSummary>;
+
+export const lessonsResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  summary: workLessonSummary,
+  lessons: z.array(workLesson).default([]),
+});
+export type LessonsResult = z.infer<typeof lessonsResult>;
+
+export const repeatRuleBriefItem = z.object({
+  rule_ref: z.string(),
+  count: z.number().int(),
+  sample_findings: z.array(z.string()).default([]),
+});
+
+export const consolidationBriefResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  target_id: z.string().nullish(),
+  total_unconsolidated: z.number().int().default(0),
+  included_lessons: z.number().int().default(0),
+  truncated: z.boolean().default(false),
+  lesson_ids: z.array(z.string()).default([]),
+  repeat_rules: z.array(repeatRuleBriefItem).default([]),
+  deterministic_candidate_count: z.number().int().default(0),
+  owner_profile_count: z.number().int().default(0),
+  summary: workLessonSummary,
+  markdown: z.string().default(""),
+});
+export type ConsolidationBriefResult = z.infer<typeof consolidationBriefResult>;
+
+export const orderUpEvalCatalog = defineRpc({
+  name: "order-up.evals.catalog",
+  input: z.object({}),
+  output: evalCatalogResult,
+});
+
+export const orderUpEvalRuns = defineRpc({
+  name: "order-up.evals.runs",
+  input: z.object({
+    kind: evalKind.optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  }),
+  output: evalRunsResult,
+});
+
+export const orderUpEvalRunDetail = defineRpc({
+  name: "order-up.evals.detail",
+  input: z.object({
+    id: z.string().min(1).max(128),
+  }),
+  output: evalRunDetailResult,
+});
+
+export const orderUpLaunchEval = defineRpc({
+  name: "order-up.evals.launch",
+  input: z.object({
+    kind: evalKind,
+    baseline_provider: z.string().max(64).optional(),
+    baseline_model: z.string().max(128).optional(),
+    challenger_provider: z.string().max(64).optional(),
+    challenger_model: z.string().max(128).optional(),
+    case_id: z.string().max(128).optional(),
+    challenger_instructions: z.string().max(4000).optional(),
+    suite_slug: z.string().max(128).optional(),
+    target_id: z.string().max(64).optional(),
+    profile_filter: z.array(z.string().max(128)).max(16).optional(),
+    task_filter: z.array(z.string().max(128)).max(32).optional(),
+    repeats: z.number().int().min(1).max(5).optional(),
+    max_attempts: z.number().int().min(1).max(5).optional(),
+    run_review: z.boolean().optional(),
+  }),
+  output: launchEvalResult,
+});
+
+export const orderUpModelsPerformance = defineRpc({
+  name: "order-up.models.performance",
+  input: z.object({
+    days: z.number().int().min(1).max(365).optional(),
+    hours: z.number().int().min(1).max(168).optional(),
+  }),
+  output: modelsPerformanceResult,
+});
+
+export const orderUpSchedule = defineRpc({
+  name: "order-up.schedule",
+  input: z.object({}),
+  output: scheduleSnapshotResult,
+});
+
+export const orderUpRuns = defineRpc({
+  name: "order-up.runs",
+  input: z.object({
+    limit: z.number().int().min(1).max(200).optional(),
+    stage: z.string().max(64).optional(),
+  }),
+  output: fastRunsResult,
+});
+
+export const orderUpProviders = defineRpc({
+  name: "order-up.providers",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: providersSnapshotResult,
+});
+
+export const orderUpLessons = defineRpc({
+  name: "order-up.lessons",
+  input: z.object({
+    target: z.string().max(128).optional(),
+    unconsolidated: z.boolean().optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+  }),
+  output: lessonsResult,
+});
+
+export const orderUpConsolidationBrief = defineRpc({
+  name: "order-up.lessons.brief",
+  input: z.object({
+    target: z.string().max(128).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+  }),
+  output: consolidationBriefResult,
+});
+
+/**
+ * Match a `(provider, model)` pair against `ModelPerformanceRow[]`, restricted strictly
+ * to exact `(provider, model)` or isolated `factory-<provider>` <-> bare `<provider>` aliases
+ * so one provider never inherits another provider's metrics for the same model ID.
+ */
+export function findModelPerformance(
+  rows: readonly ModelPerformanceRow[] | null | undefined,
+  provider: string | null | undefined,
+  model: string | null | undefined,
+): ModelPerformanceRow | null {
+  if (!rows || rows.length === 0) return null;
+  const prov = provider?.trim().toLowerCase() ?? "";
+  const mod = model?.trim().toLowerCase() ?? "";
+  if (!prov || !mod) return null;
+
+  const exact = rows.find(
+    (r) => r.provider.trim().toLowerCase() === prov && r.model.trim().toLowerCase() === mod,
+  );
+  if (exact) return exact;
+
+  const bareProv = prov.replace(/^factory-/, "");
+  const isolatedProv = bareProv ? `factory-${bareProv}` : "";
+  return (
+    rows.find((r) => {
+      const rp = r.provider.trim().toLowerCase();
+      return (
+        r.model.trim().toLowerCase() === mod &&
+        (rp === bareProv || rp === isolatedProv)
+      );
+    }) ?? null
+  );
+}
+
+/** Compact latency formatter for eval/benchmark timings (ms -> s / m). */
+export function formatElapsedMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+/** Compact token formatter (e.g. `14.2k`, `1.3M`). */
+export function formatTokenCount(tokens: number | null | undefined): string {
+  if (tokens == null || !Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens < 1000) return String(Math.round(tokens));
+  if (tokens < 1_000_000) return `${(tokens / 1000).toFixed(1)}k`;
+  return `${(tokens / 1_000_000).toFixed(2)}M`;
+}
+
+/** Format a fractional rate (0..1) or percentage (0..100) cleanly. */
+export function formatPctValue(pct: number | null | undefined): string {
+  if (pct == null || !Number.isFinite(pct)) return "—";
+  return `${Math.round(pct)}%`;
+}

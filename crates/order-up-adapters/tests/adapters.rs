@@ -1,0 +1,1869 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec, TokioCommandRunner};
+use order_up_adapters::error::{AdapterError, AdapterResult};
+use order_up_adapters::git::{mirror_path, GitOps, MirrorLock, MirrorLockMode};
+use order_up_adapters::github::{
+    classify_ci_billing, classify_ci_runner_image, detect_successful_rerun,
+    extract_step_test_names, parse_pr_url, parse_rfc3339_utc, reduce_owner_reviews,
+    validate_pr_lifecycle, CheckRunSummary, CiFailureReason, GhCliClient, GitHub, PullRequestState,
+    RawInlineComment, RawOwnerReview, TestOutcome,
+};
+use order_up_adapters::notify::{
+    announce, Capability, Notification, NotifyChannel, NtfyClient, NtfyConfig,
+};
+use order_up_adapters::paseo::{
+    carries_labels, classify_provider_failure, evaluate_verdict, evaluate_verdict_with_decisions,
+    merge_dual_query_sessions, recover_verdict, session_label, verdict_schema,
+    verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, ObserveReviewQuery,
+    ObservedSession, Paseo, PaseoCliClient, PaseoConfig, ProviderFailure, SessionSummary,
+    LABEL_HEAD, LABEL_REVIEW, LABEL_ROLE, LABEL_RUN, LABEL_SESSION,
+};
+use order_up_adapters::tracker::{
+    validate_endpoint, CreateIssueRequest, Issue, LificClient, LificConfig, Project, Tracker,
+    WaitRecord,
+};
+use order_up_adapters::verifier::{
+    parse_browser_checkout_identity, strip_ansi_and_bound_tail, FactoryCheckRunner,
+    VerificationOutcome, Verifier, VerifierLimits, VerifierRequest,
+};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// Shared MockCommandRunner for deterministic CLI adapter tests
+// ---------------------------------------------------------------------------
+
+struct MockCommandRunner {
+    calls: Mutex<Vec<CommandSpec>>,
+    responses: Mutex<VecDeque<AdapterResult<CommandOutput>>>,
+}
+
+impl MockCommandRunner {
+    fn new(responses: Vec<AdapterResult<CommandOutput>>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+        })
+    }
+
+    fn ok_stdout(stdout: impl Into<Vec<u8>>) -> AdapterResult<CommandOutput> {
+        Ok(CommandOutput {
+            status_code: Some(0),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn calls(&self) -> Vec<CommandSpec> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CommandRunner for MockCommandRunner {
+    async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        self.calls.lock().unwrap().push(spec);
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("mock response queue exhausted")
+    }
+
+    async fn run_tail(&self, spec: CommandSpec, tail_bytes: usize) -> AdapterResult<CommandOutput> {
+        let mut out = self.run(spec).await?;
+        if out.stdout.len() > tail_bytes {
+            let start = out.stdout.len() - tail_bytes;
+            out.stdout = out.stdout[start..].to_vec();
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Lific Tracker tests (mock HTTP server on 127.0.0.1:0)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct LificMockState {
+    seen_auth: Arc<Mutex<Vec<String>>>,
+    flaky_get_hits: Arc<AtomicUsize>,
+    post_hits: Arc<AtomicUsize>,
+}
+
+async fn spawn_lific_mock() -> (String, LificMockState) {
+    let state = LificMockState {
+        seen_auth: Arc::new(Mutex::new(Vec::new())),
+        flaky_get_hits: Arc::new(AtomicUsize::new(0)),
+        post_hits: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let app = Router::new()
+        .route(
+            "/api/projects",
+            get(|State(s): State<LificMockState>, headers: HeaderMap| async move {
+                record_auth(&s, &headers);
+                let hit = s.flaky_get_hits.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "0")],
+                        Json(json!({"error": "temporary"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    [("retry-after", "0")],
+                    Json(json!([
+                        {"id": 1, "identifier": "LAB", "name": "Lab"}
+                    ])),
+                )
+            }),
+        )
+        .route(
+            "/api/issues",
+            get(
+                |State(s): State<LificMockState>,
+                 headers: HeaderMap,
+                 Query(params): Query<BTreeMap<String, String>>| async move {
+                    record_auth(&s, &headers);
+                    let status = params.get("status").map(String::as_str);
+                    let offset: usize = params
+                        .get("offset")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if offset > 0 {
+                        return (StatusCode::OK, Json(json!([])));
+                    }
+                    match status {
+                        Some("active") => (
+                            StatusCode::OK,
+                            Json(json!([{
+                                "id": 10,
+                                "identifier": "LAB-10",
+                                "project_id": 1,
+                                "title": "Active item",
+                                "description": "marker-abc",
+                                "status": "active",
+                                "seq": 3,
+                                "waits": [
+                                    {"kind": "user", "username": "operator", "note": "Approve deploy?"},
+                                    {"kind": "agent", "note": "ignored"}
+                                ]
+                            }])),
+                        ),
+                        None => (
+                            StatusCode::OK,
+                            Json(json!([
+                                {
+                                    "id": 10,
+                                    "identifier": "LAB-10",
+                                    "project_id": 1,
+                                    "title": "Other title",
+                                    "description": "contains marker-xyz",
+                                    "status": "backlog"
+                                },
+                                {
+                                    "id": 11,
+                                    "identifier": "LAB-11",
+                                    "project_id": 1,
+                                    "title": "Unrelated",
+                                    "description": "nope",
+                                    "status": "backlog"
+                                }
+                            ])),
+                        ),
+                        _ => (StatusCode::OK, Json(json!([]))),
+                    }
+                },
+            )
+            .post(|State(s): State<LificMockState>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                record_auth(&s, &headers);
+                s.post_hits.fetch_add(1, Ordering::SeqCst);
+                if body.get("title").and_then(Value::as_str) == Some("trigger-503") {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"})));
+                }
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "id": 42,
+                        "identifier": "LAB-42",
+                        "project_id": body["project_id"],
+                        "title": body["title"],
+                        "description": body["description"],
+                        "status": "backlog",
+                        "seq": 1,
+                        "source": body["source"],
+                        "labels": body.get("labels").cloned().unwrap_or_else(|| json!([]))
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/issues/{id}",
+            get(|State(s): State<LificMockState>, headers: HeaderMap, AxumPath(id): AxumPath<i64>| async move {
+                record_auth(&s, &headers);
+                match id {
+                    10 => (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": 10,
+                            "identifier": "LAB-10",
+                            "project_id": 1,
+                            "title": "Active item",
+                            "description": "contains marker-xyz",
+                            "status": "active",
+                            "seq": 3,
+                            "source": "order-up:ci-flake/deadbeef"
+                        })),
+                    ),
+                    99 => (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": 99,
+                            "identifier": "SECRET-99",
+                            "project_id": 999,
+                            "title": "Hidden project",
+                            "status": "todo",
+                            "seq": 1
+                        })),
+                    ),
+                    404 => (StatusCode::NOT_FOUND, Json(json!({"error": "missing"}))),
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "boom"}))),
+                }
+            })
+            .put(|State(s): State<LificMockState>, headers: HeaderMap, AxumPath(id): AxumPath<i64>, Json(body): Json<Value>| async move {
+                record_auth(&s, &headers);
+                if body.get("expected_seq").and_then(Value::as_i64) != Some(3) {
+                    return (StatusCode::CONFLICT, Json(json!({"error": "seq mismatch"})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": id,
+                        "identifier": format!("LAB-{id}"),
+                        "project_id": 1,
+                        "title": "Active item",
+                        "status": body["status"],
+                        "seq": 4
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/issues/{id}/comments",
+            get(|Query(query): Query<BTreeMap<String, String>>| async move {
+                match query.get("offset").map(String::as_str) {
+                    Some("1") => (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({
+                        "error": "comment 2 needs at least 5000000 bytes on its own, past the page budget, so no page can include it. Skip it with offset=2."
+                    }))),
+                    Some("2") => (StatusCode::OK, Json(json!([{ "id": 1, "content": "Earlier comment" }]))),
+                    _ => (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "Proxy request limit"}))),
+                }
+            }).post(|State(s): State<LificMockState>, headers: HeaderMap, AxumPath(id): AxumPath<i64>, Json(body): Json<Value>| async move {
+                record_auth(&s, &headers);
+                (StatusCode::CREATED, Json(json!({"issue_id": id, "content": body["content"]})))
+            }),
+        )
+        .route(
+            "/api/issues/resolve/{ident}",
+            get(|AxumPath(ident): AxumPath<String>| async move {
+                (StatusCode::OK, Json(json!({"identifier": ident, "id": 10})))
+            }),
+        )
+        .route(
+            "/api/issues/link",
+            post(|Json(body): Json<Value>| async move {
+                (StatusCode::OK, Json(body))
+            }),
+        )
+        .route(
+            "/api/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                (StatusCode::OK, Json(json!({"ok": true})))
+            }),
+        )
+        .route(
+            "/api/bad-json",
+            get(|| async { (StatusCode::OK, "not-valid-json{{{") }),
+        )
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), state)
+}
+
+fn record_auth(state: &LificMockState, headers: &HeaderMap) {
+    if let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        state.seen_auth.lock().unwrap().push(val.to_string());
+    }
+}
+
+#[test]
+fn lific_endpoint_validation_enforces_https_or_loopback() {
+    assert_eq!(
+        validate_endpoint("https://lific.example.test/").unwrap(),
+        "https://lific.example.test"
+    );
+    assert_eq!(
+        validate_endpoint("http://127.0.0.1:8080/").unwrap(),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        validate_endpoint("http://localhost:9000").unwrap(),
+        "http://localhost:9000"
+    );
+    assert_eq!(
+        validate_endpoint("http://[::1]:9000").unwrap(),
+        "http://[::1]:9000"
+    );
+
+    assert!(validate_endpoint("http://lific.example.test")
+        .unwrap_err()
+        .is_refused());
+    assert!(validate_endpoint("").unwrap_err().is_refused());
+    assert!(validate_endpoint("ftp://127.0.0.1")
+        .unwrap_err()
+        .is_refused());
+}
+
+#[tokio::test]
+async fn lific_client_retries_get_not_post_and_rotates_token() {
+    let (base_url, state) = spawn_lific_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("lific.key");
+    std::fs::write(&key_file, "token-v1\n").unwrap();
+
+    let mut cfg = LificConfig::new(base_url, &key_file);
+    cfg.retry_base_delay = Duration::from_millis(10);
+    cfg.request_timeout = Duration::from_millis(150);
+    let client = LificClient::new(cfg).unwrap();
+
+    assert!(matches!(
+        client.comments_page(10, 200, 0).await.unwrap_err(),
+        AdapterError::Refused {
+            status: Some(413),
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.comments_page(10, 200, 1).await.unwrap_err(),
+        AdapterError::OversizedTrackerComment
+    ));
+    assert_eq!(client.comments_page(10, 200, 2).await.unwrap()[0]["id"], 1);
+
+    // First GET hits 503 then retries and succeeds.
+    let projects = client.projects().await.unwrap();
+    assert_eq!(
+        projects,
+        vec![Project {
+            id: 1,
+            identifier: "LAB".into(),
+            name: Some("Lab".into())
+        }]
+    );
+    assert_eq!(state.flaky_get_hits.load(Ordering::SeqCst), 2);
+
+    // Rotate key on disk without rebuilding client.
+    std::fs::write(&key_file, "token-v2\n").unwrap();
+
+    let issues = client.issues().await.unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].identifier, "LAB-10");
+    let qs = client.questions(&issues[0]);
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].owner.as_deref(), Some("operator"));
+    assert_eq!(qs[0].note, "Approve deploy?");
+
+    // Verify rotated token arrived on later requests.
+    let auths = state.seen_auth.lock().unwrap().clone();
+    assert!(auths.iter().any(|h| h == "Bearer token-v1"));
+    assert!(auths.iter().any(|h| h == "Bearer token-v2"));
+
+    // Issue outside visible projects is refused.
+    let hidden_err = client.issue(99, Some(&projects)).await.unwrap_err();
+    assert!(hidden_err.is_refused());
+
+    // 404 maps to Refused with status 404.
+    let missing_err = client.issue(404, Some(&projects)).await.unwrap_err();
+    assert!(missing_err.is_refused());
+    assert_eq!(missing_err.status_code(), Some(404));
+
+    // Optimistic concurrency 409 maps to Conflict.
+    let conflict = client.update_status(10, 1, "done").await.unwrap_err();
+    assert!(conflict.is_conflict());
+    assert_eq!(conflict.status_code(), Some(409));
+
+    let updated = client.update_status(10, 3, "done").await.unwrap();
+    assert_eq!(updated.status, "done");
+    assert_eq!(updated.seq, Some(4));
+
+    // POST does NOT auto-retry on 503 (preventing duplicate issue creation).
+    let failed_post = client
+        .create_issue(&CreateIssueRequest {
+            project_id: 1,
+            title: "trigger-503".into(),
+            description: "desc".into(),
+            source: "order-up:test".into(),
+            labels: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(failed_post.is_retryable());
+    assert_eq!(failed_post.status_code(), Some(503));
+    assert_eq!(state.post_hits.load(Ordering::SeqCst), 1);
+
+    // Lost creation recovery via `created_with` fetches full issue only for candidate.
+    let found = client
+        .created_with(1, "order-up:ci-flake/deadbeef", "NonMatching", "marker-xyz")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, 10);
+
+    // Comment, resolve, link.
+    let c = client.comment(10, "hello").await.unwrap();
+    assert_eq!(c["content"], "hello");
+    let r = client.resolve("LAB-10").await.unwrap();
+    assert_eq!(r["identifier"], "LAB-10");
+    let l = client.link("LAB-42", "LAB-10").await.unwrap();
+    assert_eq!(l["relation_type"], "relates_to");
+
+    // Timeout and malformed JSON handling.
+    let timeout_err = client
+        .call::<Value>(reqwest::Method::GET, "/slow", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(timeout_err, AdapterError::Timeout { .. }));
+
+    let bad_json = client
+        .call::<Value>(reqwest::Method::GET, "/bad-json", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_json, AdapterError::Malformed { .. }));
+}
+
+#[test]
+fn lific_questions_default_note_and_empty_owner() {
+    let issue = Issue {
+        id: 1,
+        identifier: "LAB-1".into(),
+        project_id: 1,
+        title: "T".into(),
+        description: None,
+        status: "active".into(),
+        seq: Some(1),
+        source: None,
+        labels: vec![],
+        waits: vec![WaitRecord {
+            kind: Some("user".into()),
+            ..Default::default()
+        }],
+        extra: Default::default(),
+    };
+    let qs = order_up_adapters::tracker::extract_questions(&issue);
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].owner, None);
+    assert_eq!(qs[0].note, "A decision is waiting.");
+}
+
+#[test]
+fn wait_record_preserves_id_state_and_extra_fields() {
+    let raw = json!({
+        "id": 77,
+        "kind": "user",
+        "state": "holding",
+        "username": "alice",
+        "note": "Confirm target",
+        "created_at": "2026-12-10T10:00:00Z"
+    });
+    let wait: WaitRecord = serde_json::from_value(raw).unwrap();
+    assert_eq!(wait.id, Some(77));
+    assert_eq!(wait.state.as_deref(), Some("holding"));
+    assert_eq!(wait.username.as_deref(), Some("alice"));
+    assert_eq!(
+        wait.extra.get("created_at").and_then(Value::as_str),
+        Some("2026-12-10T10:00:00Z")
+    );
+    let roundtrip = serde_json::to_value(&wait).unwrap();
+    assert_eq!(roundtrip["id"], 77);
+    assert_eq!(roundtrip["state"], "holding");
+    assert_eq!(roundtrip["created_at"], "2026-12-10T10:00:00Z");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Ntfy notification channel tests
+// ---------------------------------------------------------------------------
+
+struct RecordOnlyChannel;
+
+#[async_trait]
+impl NotifyChannel for RecordOnlyChannel {
+    fn name(&self) -> &'static str {
+        "RecordOnly"
+    }
+    fn capabilities(&self) -> &'static [Capability] {
+        &[Capability::Record]
+    }
+    async fn notify(&self, _: &str, _: &Notification, _: Option<&str>) -> AdapterResult<bool> {
+        panic!("RecordOnly channel must not be asked to push")
+    }
+}
+
+#[tokio::test]
+async fn ntfy_headers_and_announce_failure_isolation() {
+    type ReceivedPush = (String, BTreeMap<String, String>, String);
+    let received: Arc<Mutex<Vec<ReceivedPush>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = received.clone();
+
+    let app = Router::new().route(
+        "/{topic}",
+        post(
+            move |AxumPath(topic): AxumPath<String>, headers: HeaderMap, body: String| {
+                let recv = recv_clone.clone();
+                async move {
+                    if topic == "broken" {
+                        return StatusCode::INTERNAL_SERVER_ERROR;
+                    }
+                    let mut map = BTreeMap::new();
+                    for (k, v) in &headers {
+                        if let Ok(s) = v.to_str() {
+                            map.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                        }
+                    }
+                    recv.lock().unwrap().push((topic, map, body));
+                    StatusCode::OK
+                }
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("ntfy.token");
+    std::fs::write(&token_file, "secret-ntfy-tok\n").unwrap();
+
+    let ok_channel: Arc<dyn NotifyChannel> = Arc::new(
+        NtfyClient::new(
+            NtfyConfig::new(format!("http://{addr}/"), "order-up-alerts")
+                .with_token_file(&token_file),
+        )
+        .unwrap(),
+    );
+    let bad_channel: Arc<dyn NotifyChannel> =
+        Arc::new(NtfyClient::new(NtfyConfig::new(format!("http://{addr}"), "broken")).unwrap());
+    let record_channel: Arc<dyn NotifyChannel> = Arc::new(RecordOnlyChannel);
+
+    let report = announce(
+        &[record_channel, bad_channel, ok_channel],
+        "operator",
+        &Notification::new("Needs decision", "Order #7 is waiting"),
+        Some("https://order-up.example.test/calls"),
+    )
+    .await;
+
+    assert_eq!(report.sent, 1);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].contains("NtfyChannel"));
+
+    let items = received.lock().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "order-up-alerts");
+    assert_eq!(
+        items[0].1.get("title").map(String::as_str),
+        Some("Needs decision")
+    );
+    assert_eq!(
+        items[0].1.get("tags").map(String::as_str),
+        Some("construction")
+    );
+    assert_eq!(
+        items[0].1.get("click").map(String::as_str),
+        Some("https://order-up.example.test/calls")
+    );
+    assert_eq!(
+        items[0].1.get("authorization").map(String::as_str),
+        Some("Bearer secret-ntfy-tok")
+    );
+    assert_eq!(items[0].2, "Order #7 is waiting");
+
+    // Empty config is refused.
+    assert!(NtfyClient::new(NtfyConfig::new("", "topic")).is_err());
+    assert!(NtfyClient::new(NtfyConfig::new("https://ntfy.sh", "")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 3. GitHub CLI adapter + CI / review / flake / lifecycle tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn github_url_and_lifecycle_validation() {
+    assert_eq!(
+        parse_pr_url("https://github.com/Example/order-up/pull/134/").unwrap(),
+        ("example/order-up".into(), 134)
+    );
+    assert!(parse_pr_url("https://github.com/operator/../pull/1").is_err());
+    assert!(parse_pr_url("https://gitlab.com/example/order-up/pull/1").is_err());
+
+    let observed = parse_rfc3339_utc("2026-12-09T20:00:00Z").unwrap();
+    let valid_merged = json!({
+        "number": 134,
+        "html_url": "https://github.com/example/order-up/pull/134",
+        "base": {"repo": {"full_name": "example/order-up"}},
+        "state": "closed",
+        "created_at": "2026-12-09T18:00:00Z",
+        "merged_at": "2026-12-09T19:00:00Z",
+        "closed_at": "2026-12-09T19:00:00Z"
+    });
+    let receipt = validate_pr_lifecycle("example/order-up", 134, &valid_merged, observed).unwrap();
+    assert!(receipt.merged_at.is_some());
+
+    // Reject merged > closed.
+    let bad_order = json!({
+        "number": 134,
+        "html_url": "https://github.com/example/order-up/pull/134",
+        "base": {"repo": {"full_name": "example/order-up"}},
+        "state": "closed",
+        "created_at": "2026-12-09T18:00:00Z",
+        "merged_at": "2026-12-09T19:05:00Z",
+        "closed_at": "2026-12-09T19:00:00Z"
+    });
+    assert!(validate_pr_lifecycle("example/order-up", 134, &bad_order, observed).is_err());
+
+    // Reject naive timestamp without UTC offset.
+    assert!(parse_rfc3339_utc("2026-12-09T18:00:00").is_err());
+}
+
+#[test]
+fn github_ci_classifiers_owner_reviews_and_flakes() {
+    assert!(
+        classify_ci_billing(
+            "\"The job was not started because recent account payments have failed or your spending limit needs to be increased.\"\n"
+        )
+        .unwrap()
+    );
+    assert!(!classify_ci_billing("\"Some unrelated failure\"\n").unwrap());
+
+    let step_start = parse_rfc3339_utc("2026-12-09T10:00:00Z").unwrap();
+    let step_end = parse_rfc3339_utc("2026-12-09T10:01:00Z").unwrap();
+    let runner_log = b"2026-12-09T10:00:15.123456Z ERROR: Playwright does not support chromium on ubuntu24.04-x64\n2026-12-09T10:00:15.200000Z ##[error]Process completed with exit code 1.\n";
+    assert!(classify_ci_runner_image(runner_log, step_start, step_end));
+    let outside_log = b"2026-12-09T10:05:15.123456Z ERROR: Playwright does not support chromium on ubuntu24.04-x64\n2026-12-09T10:05:15.200000Z ##[error]Process completed with exit code 1.\n";
+    assert!(!classify_ci_runner_image(outside_log, step_start, step_end));
+
+    // Owner reviews: later approval supersedes earlier CHANGES_REQUESTED, newer COMMENTED survives.
+    let summary = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 1,
+                body: Some("fix this".into()),
+                submitted_at: "2026-12-09T10:00:00Z".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+            RawOwnerReview {
+                id: 2,
+                body: Some("LGTM".into()),
+                submitted_at: "2026-12-09T11:00:00Z".into(),
+                state: "APPROVED".into(),
+            },
+            RawOwnerReview {
+                id: 3,
+                body: Some("".into()),
+                submitted_at: "2026-12-09T12:00:00Z".into(),
+                state: "COMMENTED".into(),
+            },
+            RawOwnerReview {
+                id: 4,
+                body: Some("   ".into()),
+                submitted_at: "2026-12-09T12:05:00Z".into(),
+                state: "COMMENTED".into(),
+            },
+        ],
+        vec![RawInlineComment {
+            id: 100,
+            review: Some(3),
+            body: Some("nit: rename variable".into()),
+            path: Some("src/lib.rs".into()),
+            line: Some(12),
+            side: Some("RIGHT".into()),
+            original_line: Some(12),
+        }],
+        5,
+    );
+    assert_eq!(summary.approved_at.as_deref(), Some("2026-12-09T11:00:00Z"));
+    assert_eq!(summary.ignored_non_owner, 5);
+    assert_eq!(summary.reviews.len(), 1);
+    assert_eq!(summary.reviews[0].id, 3);
+    assert_eq!(summary.reviews[0].comments.len(), 1);
+    assert_eq!(summary.reviews[0].comments[0].body, "nit: rename variable");
+
+    // Flaky rerun detection & step test name extraction.
+    let jobs = vec![
+        CheckRunSummary {
+            database_id: 101,
+            name: "rust".into(),
+            status: "COMPLETED".into(),
+            conclusion: Some("FAILURE".into()),
+            completed_at: Some("2026-12-09T10:00:00Z".into()),
+            details_url: "https://github.com/example/order-up/actions/runs/50/job/101".into(),
+            workflow_run_id: Some(50),
+            run_attempt: Some(1),
+        },
+        CheckRunSummary {
+            database_id: 102,
+            name: "rust".into(),
+            status: "COMPLETED".into(),
+            conclusion: Some("SUCCESS".into()),
+            completed_at: Some("2026-12-09T10:10:00Z".into()),
+            details_url: "https://github.com/example/order-up/actions/runs/50/job/102".into(),
+            workflow_run_id: Some(50),
+            run_attempt: Some(2),
+        },
+    ];
+    let rerun = detect_successful_rerun(&jobs).unwrap();
+    assert_eq!(rerun.database_id, 102);
+
+    let log = b"2026-12-09T10:00:05.111Z test db::wal::crash_replay ... FAILED\n2026-12-09T10:00:06.111Z test db::read::basic ... ok\n";
+    let failed = extract_step_test_names(log, step_start, step_end, TestOutcome::Failed);
+    assert!(failed.contains("db::wal::crash_replay"));
+    assert!(!failed.contains("db::read::basic"));
+}
+
+#[tokio::test]
+async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
+    let head = "a".repeat(40);
+    let page1 = json!({
+        "data": {"repository": {"pullRequest": {
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
+                    "nodes": [
+                        {
+                            "databaseId": 500,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                        },
+                        {
+                            "databaseId": 501,
+                            "name": "third-party",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://example.com/1",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
+                        }
+                    ]
+                }}
+            }}]}
+        }}}
+    });
+    let page2 = json!({
+        "data": {"repository": {"pullRequest": {
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": []
+                }}
+            }}]}
+        }}}
+    });
+    let job_resp = json!({
+        "id": 88,
+        "run_id": 77,
+        "head_sha": head,
+        "status": "completed",
+        "conclusion": "failure",
+        "check_run_url": "https://api.github.com/repos/example/order-up/check-runs/500",
+        "steps": []
+    });
+    let annotations = "\"The job was not started because recent account payments have failed or your spending limit needs to be increased.\"\n";
+
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&page1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&page2).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&job_resp).unwrap()),
+        MockCommandRunner::ok_stdout(annotations.as_bytes().to_vec()),
+    ]);
+    let gh = GhCliClient::new(runner.clone());
+
+    let report = gh
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap();
+    assert_eq!(report.single_job_failures.len(), 1);
+    assert_eq!(report.single_job_failures[0].database_id, 500);
+    assert!(!report.groups.contains_key("third-party"));
+
+    let reason = gh
+        .diagnose_ci_failure("example/order-up", &head, &report.single_job_failures[0])
+        .await
+        .unwrap();
+    assert_eq!(reason, Some(CiFailureReason::Billing));
+}
+
+#[tokio::test]
+async fn gh_cli_client_open_order_up_prs_and_branch_match() {
+    let head = "b".repeat(40);
+    let open_lines = format!(
+        "[\"example/order-up\",\"order-up/lab-91-abcd1234\",\"{head}\",\"main\",135]\n\
+         [null,\"order-up/deleted-fork\",\"{head}\",\"main\",136]\n\
+         [\"other/fork\",\"factory/legacy\",\"{head}\",\"main\",137]\n"
+    );
+    let pr_list = json!([
+        {"isCrossRepository": true, "headRefName": "order-up/lab-91-abcd1234", "headRefOid": head, "baseRefName": "main", "number": 1, "state": "OPEN"},
+        {"isCrossRepository": false, "headRefName": "order-up/lab-91-abcd1234", "headRefOid": head, "baseRefName": "main", "number": 135, "state": "OPEN"}
+    ]);
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(open_lines.into_bytes()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&pr_list).unwrap()),
+    ]);
+    let gh = GhCliClient::new(runner);
+
+    let open = gh.list_open_order_up_prs("example/order-up").await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].number, 135);
+
+    let found = gh
+        .find_branch_pr(
+            "example/order-up",
+            "main",
+            "order-up/lab-91-abcd1234",
+            &head,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.number, 135);
+    assert_eq!(found.state, PullRequestState::Open);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Paseo CLI adapter + verdict recovery + failure classifier tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn paseo_provider_failure_classification_and_labels() {
+    assert_eq!(
+        classify_provider_failure("error", "HTTP 401 Unauthorized: invalid_api_key"),
+        Some(ProviderFailure::Authentication)
+    );
+    assert_eq!(
+        classify_provider_failure("error", "You’ve hit your usage limit for today"),
+        Some(ProviderFailure::Quota)
+    );
+    assert_eq!(
+        classify_provider_failure("error", "429 Too Many Requests"),
+        Some(ProviderFailure::Quota)
+    );
+    // Idle status NEVER triggers cooldown even if agent text mentions quota!
+    assert_eq!(
+        classify_provider_failure("idle", "invalid_api_key insufficient_quota"),
+        None
+    );
+
+    let mut legacy = BTreeMap::new();
+    legacy.insert("factory.run".into(), "r1".into());
+    legacy.insert("factory.session".into(), "s1".into());
+    assert_eq!(session_label(&legacy, LABEL_RUN), Some("r1"));
+    let mut wanted = BTreeMap::new();
+    wanted.insert(LABEL_RUN.into(), "r1".into());
+    wanted.insert(LABEL_SESSION.into(), "s1".into());
+    assert!(carries_labels(&legacy, &wanted));
+
+    let merged = merge_dual_query_sessions(
+        vec![SessionSummary {
+            id: "a".into(),
+            labels: legacy.clone(),
+        }],
+        vec![
+            SessionSummary {
+                id: "a".into(),
+                labels: legacy.clone(),
+            },
+            SessionSummary {
+                id: "b".into(),
+                labels: legacy,
+            },
+        ],
+    );
+    assert_eq!(merged.len(), 2);
+}
+
+#[test]
+fn paseo_verdict_recovery_and_escalation_rules() {
+    let prompt = "Review this patch carefully.";
+    let schema = verdict_schema(&[]);
+    let full_prompt = format!(
+        "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
+        prompt,
+        serde_json::to_string_pretty(&schema).unwrap()
+    );
+    let good_verdict = json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true
+    });
+    let items = vec![
+        json!({"type": "user_message", "text": full_prompt}),
+        json!({"type": "assistant_message", "text": format!("```json\n{}\n```", serde_json::to_string(&good_verdict).unwrap())}),
+    ];
+    let recovered = recover_verdict(&items, prompt, &[]).unwrap();
+    let (_, decision) = evaluate_verdict(&recovered, &[]).unwrap();
+    assert_eq!(decision, "pass");
+
+    // Passing verdict with a major finding escalates.
+    let major_verdict = json!({
+        "verdict": "pass",
+        "findings": [{"severity": "major", "file": "src/lib.rs", "line": 42, "summary": "race"}],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+        "within_task_scope": true
+    });
+    let (_, esc) = evaluate_verdict(&major_verdict, &[]).unwrap();
+    assert_eq!(esc, "escalate");
+
+    // Weakened test integrity escalates.
+    let weakened = json!({
+        "verdict": "changes",
+        "findings": [],
+        "test_integrity": {"weakened": true, "hardcoded_or_special_cased": false, "notes": "removed assert"},
+        "within_task_scope": true
+    });
+    let (_, esc2) = evaluate_verdict(&weakened, &[]).unwrap();
+    assert_eq!(esc2, "escalate");
+
+    // Tampered prompt is rejected.
+    let bad_items = vec![
+        json!({"type": "user_message", "text": "wrong prompt"}),
+        json!({"type": "assistant_message", "text": serde_json::to_string(&good_verdict).unwrap()}),
+    ];
+    assert!(recover_verdict(&bad_items, prompt, &[]).is_err());
+
+    // Requiring decisions_honored adds it to schema `required` and enforces presence.
+    let req_schema = verdict_schema_with_decisions(&[], true);
+    let mut decision_items = items.clone();
+    decision_items[0]["text"] = json!(format!(
+        "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
+        prompt,
+        serde_json::to_string_pretty(&req_schema).unwrap()
+    ));
+    let mut respected = good_verdict.clone();
+    respected["decisions_honored"] = json!(true);
+    decision_items[1]["text"] = json!(respected.to_string());
+    let recovered = recover_verdict(&decision_items, prompt, &[]).unwrap();
+    assert_eq!(
+        evaluate_verdict_with_decisions(&recovered, &[], true)
+            .unwrap()
+            .1,
+        "pass"
+    );
+    assert!(recover_verdict(&decision_items, "another prompt", &[]).is_err());
+    let required: Vec<&str> = req_schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(required.contains(&"decisions_honored"));
+    assert!(evaluate_verdict_with_decisions(&good_verdict, &[], true).is_err());
+
+    // Passing verdict with decisions_honored=false deterministically escalates.
+    let unhonored_pass = json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true,
+        "decisions_honored": false
+    });
+    let (_, esc3) = evaluate_verdict_with_decisions(&unhonored_pass, &[], true).unwrap();
+    assert_eq!(esc3, "escalate");
+
+    // `changes` verdict with decisions_honored=false stays `changes` so bounded coder
+    // revision can apply the missed owner decision.
+    let unhonored_changes = json!({
+        "verdict": "changes",
+        "findings": [{"severity": "major", "file": "src/lib.rs", "line": 12, "summary": "missing owner decision"}],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true,
+        "decisions_honored": false
+    });
+    let (parsed_changes, chg) =
+        evaluate_verdict_with_decisions(&unhonored_changes, &[], true).unwrap();
+    assert_eq!(chg, "changes");
+    assert_eq!(parsed_changes.decisions_honored, Some(false));
+    for path in [
+        "/within_task_scope",
+        "/test_integrity/weakened",
+        "/test_integrity/hardcoded_or_special_cased",
+    ] {
+        let mut unsafe_change = unhonored_changes.clone();
+        *unsafe_change.pointer_mut(path).unwrap() = json!(path != "/within_task_scope");
+        let (_, decision) = evaluate_verdict_with_decisions(&unsafe_change, &[], true).unwrap();
+        assert_eq!(decision, "escalate", "{path}");
+    }
+}
+
+#[test]
+fn paseo_verdict_supports_legacy_and_repeat_violation_finding_fields() {
+    // Schema stays backward-compatible on `required` while advertising optional lesson fields.
+    let schema = verdict_schema(&[]);
+    let finding_schema = &schema["properties"]["findings"]["items"];
+    assert_eq!(
+        finding_schema["required"],
+        json!(["severity", "file", "line", "summary"])
+    );
+    assert_eq!(
+        finding_schema["properties"]["rule_ref"],
+        json!({"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]})
+    );
+    assert_eq!(
+        finding_schema["properties"]["repeat_violation"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        finding_schema["properties"]["deterministic_check_candidate"]["type"],
+        "boolean"
+    );
+
+    // Legacy verdict without the optional fields parses with safe defaults.
+    let legacy = json!({
+        "verdict": "changes",
+        "findings": [
+            {"severity": "minor", "file": "crates/order-up-db/src/store.rs", "line": 12, "summary": "missing doc"}
+        ],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true
+    });
+    let (parsed_legacy, dec_legacy) = evaluate_verdict(&legacy, &[]).unwrap();
+    assert_eq!(dec_legacy, "changes");
+    assert_eq!(parsed_legacy.findings.len(), 1);
+    assert_eq!(parsed_legacy.findings[0].rule_ref, None);
+    assert!(!parsed_legacy.findings[0].repeat_violation);
+    assert!(!parsed_legacy.findings[0].deterministic_check_candidate);
+
+    // Enriched verdict parses, trims `rule_ref`, and preserves boolean flags.
+    let enriched = json!({
+        "verdict": "changes",
+        "findings": [
+            {
+                "severity": "major",
+                "file": "crates/order-up-controller/src/pipeline.rs",
+                "line": 1280,
+                "summary": "Forgot to run cargo fmt before gate",
+                "rule_ref": "  AGENTS.md#gate-hygiene  ",
+                "repeat_violation": true,
+                "deterministic_check_candidate": true
+            },
+            {
+                "severity": "minor",
+                "file": "docs/quality.md",
+                "line": 10,
+                "summary": "Clarify trait boundary",
+                "rule_ref": null,
+                "repeat_violation": false
+            }
+        ],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true
+    });
+    let (parsed_enriched, dec_enriched) = evaluate_verdict(&enriched, &[]).unwrap();
+    assert_eq!(dec_enriched, "changes");
+    assert_eq!(parsed_enriched.findings.len(), 2);
+    assert_eq!(
+        parsed_enriched.findings[0].rule_ref.as_deref(),
+        Some("AGENTS.md#gate-hygiene")
+    );
+    assert!(parsed_enriched.findings[0].repeat_violation);
+    assert!(parsed_enriched.findings[0].deterministic_check_candidate);
+    assert_eq!(parsed_enriched.findings[1].rule_ref, None);
+    assert!(!parsed_enriched.findings[1].repeat_violation);
+    assert!(!parsed_enriched.findings[1].deterministic_check_candidate);
+
+    // Empty/whitespace `rule_ref` normalizes to `None` rather than aborting a valid review.
+    let empty_rule_ref = json!({
+        "verdict": "changes",
+        "findings": [
+            {
+                "severity": "minor",
+                "file": "src/lib.rs",
+                "line": 1,
+                "summary": "minor style note",
+                "rule_ref": "   "
+            }
+        ],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true
+    });
+    let (parsed_empty, dec_empty) = evaluate_verdict(&empty_rule_ref, &[]).unwrap();
+    assert_eq!(dec_empty, "changes");
+    assert_eq!(parsed_empty.findings[0].rule_ref, None);
+
+    // Overlong (>200 chars) `rule_ref` is rejected.
+    let too_long_rule_ref = json!({
+        "verdict": "changes",
+        "findings": [
+            {
+                "severity": "minor",
+                "file": "src/lib.rs",
+                "line": 1,
+                "summary": "bad",
+                "rule_ref": "a".repeat(201)
+            }
+        ],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true
+    });
+    assert!(evaluate_verdict(&too_long_rule_ref, &[]).is_err());
+
+    // Unknown fields inside findings remain rejected (`deny_unknown_fields`).
+    let unknown_field = json!({
+        "verdict": "changes",
+        "findings": [
+            {
+                "severity": "minor",
+                "file": "src/lib.rs",
+                "line": 1,
+                "summary": "bad",
+                "unexpected_extra": true
+            }
+        ],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true
+    });
+    assert!(evaluate_verdict(&unknown_field, &[]).is_err());
+}
+
+#[test]
+fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
+    // `factory/review-schema.json` stays in exact sync with `verdict_schema(&[])`.
+    let schema_file = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../factory/review-schema.json"),
+    )
+    .unwrap();
+    let on_disk: serde_json::Value = serde_json::from_str(&schema_file).unwrap();
+    assert_eq!(on_disk, verdict_schema(&[]));
+
+    // A passing verdict with `efficiency.rating == "wasteful"` and high-impact suggestions
+    // MUST still return decision `"pass"` (strictly advisory, never causes false holds).
+    let wasteful_pass = json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true,
+        "efficiency": {
+            "rating": "wasteful",
+            "summary": "  Coder re-read pipeline.rs four times and ran full workspace tests before cargo check.  ",
+            "suggestions": [
+                {
+                    "category": "prompt",
+                    "target": "  factory/prompts/implement-v2.txt  ",
+                    "summary": "  Remind coders to use rg + line ranges instead of whole-file reads.  ",
+                    "estimated_impact": "high",
+                    "rule_ref": "  AGENTS.md#read-hygiene  ",
+                    "deterministic_check_candidate": false
+                },
+                {
+                    "category": "verifier_gate",
+                    "target": "order-up-verifier",
+                    "summary": "Add pre-gate cargo fmt check.",
+                    "estimated_impact": "medium",
+                    "rule_ref": null,
+                    "deterministic_check_candidate": true
+                }
+            ]
+        }
+    });
+    let (parsed, decision) = evaluate_verdict(&wasteful_pass, &[]).unwrap();
+    assert_eq!(decision, "pass");
+    let eff = parsed.efficiency.expect("efficiency parsed");
+    assert_eq!(eff.rating, "wasteful");
+    assert_eq!(
+        eff.summary,
+        "Coder re-read pipeline.rs four times and ran full workspace tests before cargo check."
+    );
+    assert_eq!(eff.suggestions.len(), 2);
+    assert_eq!(
+        eff.suggestions[0].target,
+        "factory/prompts/implement-v2.txt"
+    );
+    assert_eq!(
+        eff.suggestions[0].rule_ref.as_deref(),
+        Some("AGENTS.md#read-hygiene")
+    );
+    assert!(eff.suggestions[1].deterministic_check_candidate);
+
+    // Malformed / oversized / unknown-field advisory `efficiency` payloads are sanitized
+    // or dropped defensively and MUST NEVER fail or hold a valid passing review.
+    let bad_rating = json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true,
+        "efficiency": {"rating": "terrible", "summary": "bad", "suggestions": []}
+    });
+    let (parsed_bad_rating, dec_bad_rating) = evaluate_verdict(&bad_rating, &[]).unwrap();
+    assert_eq!(dec_bad_rating, "pass");
+    assert!(parsed_bad_rating.efficiency.is_none());
+
+    let oversized_and_mixed = json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+        "within_task_scope": true,
+        "efficiency": {
+            "rating": "moderate",
+            "summary": "x".repeat(750),
+            "extra_llm_note": "ignored",
+            "suggestions": [
+                {
+                    "category": "unknown_cat",
+                    "target": "AGENTS.md",
+                    "summary": "dropped because category invalid",
+                    "estimated_impact": "low"
+                },
+                {
+                    "category": "prompt",
+                    "target": "factory/prompts/implement-v2.txt",
+                    "summary": "y".repeat(600),
+                    "estimated_impact": "high",
+                    "extra_field": 123
+                }
+            ]
+        }
+    });
+    let (parsed_mixed, dec_mixed) = evaluate_verdict(&oversized_and_mixed, &[]).unwrap();
+    assert_eq!(dec_mixed, "pass");
+    let eff_mixed = parsed_mixed
+        .efficiency
+        .expect("sanitized efficiency retained");
+    assert_eq!(eff_mixed.summary.chars().count(), 600);
+    assert_eq!(eff_mixed.suggestions.len(), 1);
+    assert_eq!(eff_mixed.suggestions[0].category, "prompt");
+    assert_eq!(eff_mixed.suggestions[0].summary.chars().count(), 500);
+}
+
+#[test]
+fn paseo_parse_usage_and_summarize_agent_logs_extracts_churn_and_tokens() {
+    use order_up_adapters::paseo::{
+        compute_duration_secs, parse_usage_object, summarize_agent_logs, AgentLogs,
+    };
+
+    let inspect_usage = json!({
+        "InputTokens": 81421,
+        "OutputTokens": 27373,
+        "CachedTokens": 3917722,
+        "CostUsd": 0.48
+    });
+    let parsed = parse_usage_object(inspect_usage.as_object().unwrap()).unwrap();
+    assert_eq!(parsed.input_tokens, 81421);
+    assert_eq!(parsed.output_tokens, 27373);
+    assert_eq!(parsed.cached_tokens, 3917722);
+    assert_eq!(parsed.total_tokens, 81421 + 27373 + 3917722);
+    assert!((parsed.cost_usd - 0.48).abs() < 1e-9);
+
+    assert_eq!(
+        compute_duration_secs(Some("2026-12-12T20:00:00Z"), Some("2026-12-12T20:02:15Z")),
+        Some(135)
+    );
+
+    let logs = AgentLogs {
+        agent_id: Some("a1".to_owned()),
+        items: vec![
+            json!({"type": "tool_call", "name": "read_file", "status": "ok", "detail": {"path": "crates/a/src/lib.rs"}}),
+            json!({"type": "tool_call", "name": "read_file", "status": "ok", "detail": {"path": "crates/a/src/lib.rs"}}),
+            json!({"type": "tool_call", "name": "read_file", "status": "ok", "detail": {"path": "crates/a/src/lib.rs"}}),
+            json!({"type": "tool_call", "name": "Bash", "status": "error", "error": "exit 1"}),
+            json!({"type": "assistant_message", "usage": {"input_tokens": 1000, "output_tokens": 250, "cache_creation_input_tokens": 500}}),
+        ],
+    };
+    let (log_usage, churn) = summarize_agent_logs(&logs);
+    let lu = log_usage.expect("log usage");
+    assert_eq!(lu.input_tokens, 1000);
+    assert_eq!(lu.output_tokens, 250);
+    assert_eq!(lu.cache_write_tokens, 500);
+    assert_eq!(churn.tool_calls, 4);
+    assert_eq!(churn.tool_errors, 1);
+    assert_eq!(churn.repeated_file_reads, 2);
+    assert_eq!(
+        churn.top_read_files,
+        vec![("crates/a/src/lib.rs".to_owned(), 3)]
+    );
+    assert_eq!(churn.top_tools[0], ("read_file".to_owned(), 3));
+}
+
+#[tokio::test]
+async fn paseo_cli_client_observe_review_and_launch_coder() {
+    let run_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let agent_id = Uuid::new_v4();
+    let head = "c".repeat(40);
+    let prompt = "Check the diff.";
+    let schema_pretty = serde_json::to_string_pretty(&verdict_schema(&[])).unwrap();
+    let full_prompt = format!(
+        "{prompt}\n\nYou must respond with JSON only that matches this JSON Schema:\n{schema_pretty}"
+    );
+    let verdict = json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "good"},
+        "within_task_scope": true
+    });
+
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_RUN.to_string(), run_id.to_string());
+    labels.insert(LABEL_SESSION.to_string(), session_id.to_string());
+    labels.insert(LABEL_ROLE.to_string(), "review".to_string());
+    labels.insert(LABEL_REVIEW.to_string(), "structured".to_string());
+    labels.insert(LABEL_HEAD.to_string(), head.clone());
+
+    let runner = MockCommandRunner::new(vec![
+        // observe_review: order-up.* query, factory.* query, inspect, logs
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!([{"id": agent_id.to_string(), "labels": labels}])).unwrap(),
+        ),
+        MockCommandRunner::ok_stdout(b"[]".to_vec()),
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!([{
+                "Id": agent_id.to_string(),
+                "Status": "idle",
+                "Provider": "codex",
+                "Model": "gpt-5.4",
+                "Cwd": "/tmp/work",
+                "Archived": false
+            }]))
+            .unwrap(),
+        ),
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!({
+                "agentId": agent_id.to_string(),
+                "items": [
+                    {"type": "user_message", "text": full_prompt},
+                    {"type": "assistant_message", "text": serde_json::to_string(&verdict).unwrap()}
+                ]
+            }))
+            .unwrap(),
+        ),
+        // launch_coder: run, workspace ls, project ls
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!({"agentId": agent_id.to_string()})).unwrap(),
+        ),
+        MockCommandRunner::ok_stdout(b"[]".to_vec()),
+        MockCommandRunner::ok_stdout(b"[]".to_vec()),
+    ]);
+
+    let paseo = PaseoCliClient::new(
+        runner.clone(),
+        PaseoConfig::new("/tmp/paseo-home").with_cli_path("paseo"),
+    );
+
+    let obs = paseo
+        .observe_review(&ObserveReviewQuery {
+            base_query: FindSessionQuery {
+                run_id,
+                session: session_id,
+                role: "review".into(),
+                provider: "codex".into(),
+                model: "gpt-5.4".into(),
+                expected_cwd: PathBuf::from("/tmp/work"),
+                for_cleanup: false,
+            },
+            head,
+            expected_agent_id: Some(agent_id),
+            prompt: prompt.into(),
+            browser_criteria: vec![],
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    match obs {
+        ObservedSession::Found {
+            id,
+            status,
+            recovered_verdict,
+            ..
+        } => {
+            assert_eq!(id, agent_id);
+            assert_eq!(status, "idle");
+            assert_eq!(recovered_verdict, Some(verdict));
+        }
+        ObservedSession::Conflict(msg) => panic!("unexpected conflict: {msg}"),
+    }
+
+    let launched = paseo
+        .launch_coder(&LaunchCoderRequest {
+            run_id,
+            attempt: 1,
+            session: session_id,
+            provider: "codex".into(),
+            model: "gpt-5.4".into(),
+            mode: "workspace-write".into(),
+            cwd: PathBuf::from("/tmp/work"),
+            prompt: "Implement feature".into(),
+            title: "LAB-91 · Attempt 1 · Codex".into(),
+            identifier: Some("LAB-91".into()),
+            project_name: Some("order up".into()),
+            task_title: Some("Port adapters".into()),
+            extra_env: vec![],
+            resume: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(launched, agent_id);
+    assert!(!runner.calls().is_empty());
+}
+
+#[test]
+fn paseo_provider_info_parses_live_cli_status_and_enabled_strings() {
+    let raw = json!([
+        {
+            "provider": "factory-antigravity",
+            "label": "order up Antigravity",
+            "status": "available",
+            "enabled": "Enabled"
+        },
+        {
+            "provider": "omp",
+            "label": "Oh My Pi",
+            "status": "available",
+            "enabled": "Disabled"
+        },
+        {
+            "provider": "muse",
+            "label": "Muse Code",
+            "status": "error",
+            "enabled": "Enabled"
+        },
+        {
+            "provider": "copilot",
+            "label": "Copilot",
+            "status": "unavailable",
+            "enabled": "Enabled"
+        },
+        {
+            "provider": "legacy-bool-off",
+            "status": "available",
+            "enabled": false
+        },
+        {
+            "provider": "legacy-mock",
+            "available": true
+        },
+        {
+            "provider": "explicit-error-beats-flag",
+            "status": "error",
+            "available": true,
+            "enabled": "Enabled"
+        }
+    ]);
+    let providers: Vec<order_up_adapters::paseo::ProviderInfo> =
+        serde_json::from_value(raw).expect("parse provider list");
+    assert_eq!(providers.len(), 7);
+
+    assert!(providers[0].is_available());
+    assert_eq!(providers[0].effective_status(), "available");
+    assert_eq!(providers[0].label(), Some("order up Antigravity"));
+
+    assert!(!providers[1].is_enabled());
+    assert!(!providers[1].is_available());
+    assert_eq!(providers[1].effective_status(), "disabled");
+
+    assert!(!providers[2].is_available());
+    assert_eq!(providers[2].effective_status(), "error");
+
+    assert!(!providers[3].is_available());
+    assert_eq!(providers[3].effective_status(), "unavailable");
+
+    assert!(!providers[4].is_enabled());
+    assert!(!providers[4].is_available());
+    assert_eq!(providers[4].effective_status(), "disabled");
+
+    assert!(providers[5].is_available());
+    assert_eq!(providers[5].effective_status(), "available");
+
+    assert!(!providers[6].is_available());
+    assert_eq!(providers[6].effective_status(), "error");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Verifier runner + protocol-2 control record tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verifier_browser_identity_and_ansi_tail_sanitization() {
+    assert_eq!(
+        parse_browser_checkout_identity("1").unwrap(),
+        (1, None, None)
+    );
+    assert_eq!(
+        parse_browser_checkout_identity("2-3").unwrap(),
+        (2, Some(3), None)
+    );
+    assert_eq!(
+        parse_browser_checkout_identity("3-4-verification-2").unwrap(),
+        (3, Some(4), Some(2))
+    );
+    assert!(parse_browser_checkout_identity("4").is_err());
+    assert!(parse_browser_checkout_identity("1-verification-1").is_err());
+    assert!(parse_browser_checkout_identity("../1").is_err());
+
+    let dirty = b"\x1b[31merror[E0001]\x1b[0m: bad\x07\n\x1b]0;title\x07line2\tok\n";
+    let clean = strip_ansi_and_bound_tail(dirty);
+    assert_eq!(clean, "error[E0001]: bad\nline2\tok");
+
+    // 250 lines capped to last 200 lines.
+    let many: String = (1..=250).map(|i| format!("line-{i}\n")).collect();
+    let bounded = strip_ansi_and_bound_tail(many.as_bytes());
+    let lines: Vec<&str> = bounded.lines().collect();
+    assert_eq!(lines.len(), 200);
+    assert_eq!(lines.first().copied(), Some("line-51"));
+    assert_eq!(lines.last().copied(), Some("line-250"));
+}
+
+#[tokio::test]
+async fn verifier_runner_pass_stage_fail_cancel_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = "d".repeat(40);
+
+    // Fake verifier script driven by request.payload["mode"].
+    // Invoked via `sh <script>` so it works inside hermetic Nix sandboxes without /usr/bin/env.
+    let script = dir.path().join("fake-verifier.sh");
+    std::fs::write(
+        &script,
+        r#"set -eu
+req=$(cat)
+if printf '%s' "$req" | grep -q '"probe"'; then
+  printf '{"control":1}\n'
+  exit 0
+fi
+if printf '%s' "$req" | grep -q '"mode":"pass"'; then
+  printf 'running stage ok\n' >&2
+  printf '{"head":"%s","phase":"verification","passed":true,"part":1,"peak_bytes":1048576}' \
+    "dddddddddddddddddddddddddddddddddddddddd"
+  exit 0
+fi
+if printf '%s' "$req" | grep -q '"mode":"stage_fail"'; then
+  printf '\033[31mFAILED stage check\033[0m\n' >&2
+  printf '{"head":"%s","phase":"verification","passed":false,"failed_stage":"test","output_start":0,"output_end":28}' \
+    "dddddddddddddddddddddddddddddddddddddddd"
+  exit 20
+fi
+if printf '%s' "$req" | grep -q '"mode":"bad_head"'; then
+  printf '{"head":"0000000000000000000000000000000000000000","phase":"verification","passed":true}'
+  exit 0
+fi
+if printf '%s' "$req" | grep -q '"mode":"sleep"'; then
+  sleep 30
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner =
+        FactoryCheckRunner::with_argv(vec!["sh".into(), script.to_string_lossy().into_owned()])
+            .unwrap();
+    let probed = runner.probe("verification-result").await.unwrap();
+    assert_eq!(probed, Some(json!({"control": 1})));
+
+    // Pass with part + peak_bytes.
+    let log_pass = dir.path().join("pass.log");
+    let mut payload = serde_json::Map::new();
+    payload.insert("mode".into(), json!("pass"));
+    let req_pass = VerifierRequest {
+        head: head.clone(),
+        phase: "verification".into(),
+        target_id: Some("order-up".into()),
+        expected_stages: vec!["test".into()],
+        part: Some(1),
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload,
+    };
+    let out = runner
+        .run(
+            &req_pass,
+            &log_pass,
+            VerifierLimits::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    match out {
+        VerificationOutcome::Passed(Some(ev)) => {
+            assert!(ev.passed);
+            assert_eq!(ev.part, Some(1));
+            assert_eq!(ev.peak_bytes, Some(1_048_576));
+        }
+        other => panic!("expected Passed, got {other:?}"),
+    }
+
+    // Stage failure (exit 20) with ANSI-stripped diagnostic tail.
+    let log_fail = dir.path().join("fail.log");
+    let mut payload_fail = serde_json::Map::new();
+    payload_fail.insert("mode".into(), json!("stage_fail"));
+    let req_fail = VerifierRequest {
+        head: head.clone(),
+        phase: "verification".into(),
+        target_id: Some("order-up".into()),
+        expected_stages: vec!["test".into()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload: payload_fail,
+    };
+    let out_fail = runner
+        .run(
+            &req_fail,
+            &log_fail,
+            VerifierLimits::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    match out_fail {
+        VerificationOutcome::StageFailed(ev) => {
+            assert!(!ev.passed);
+            assert_eq!(ev.failed_stage.as_deref(), Some("test"));
+            assert_eq!(ev.tail, "FAILED stage check");
+        }
+        other => panic!("expected StageFailed, got {other:?}"),
+    }
+
+    // Mismatched head in control record -> Malformed.
+    let log_bad = dir.path().join("bad.log");
+    let mut payload_bad = serde_json::Map::new();
+    payload_bad.insert("mode".into(), json!("bad_head"));
+    let req_bad = VerifierRequest {
+        head: head.clone(),
+        phase: "verification".into(),
+        target_id: Some("order-up".into()),
+        expected_stages: vec!["test".into()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload: payload_bad,
+    };
+    let err = runner
+        .run(
+            &req_bad,
+            &log_bad,
+            VerifierLimits::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdapterError::Malformed { .. }));
+
+    // Cancellation stops sleeping verifier promptly.
+    let log_cancel = dir.path().join("cancel.log");
+    let mut payload_sleep = serde_json::Map::new();
+    payload_sleep.insert("mode".into(), json!("sleep"));
+    let req_sleep = VerifierRequest {
+        head,
+        phase: "verification".into(),
+        target_id: Some("order-up".into()),
+        expected_stages: vec!["test".into()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        payload: payload_sleep,
+    };
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_trigger.cancel();
+    });
+    let limits = VerifierLimits {
+        poll_interval: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let cancel_err = runner
+        .run(&req_sleep, &log_cancel, limits, cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(cancel_err, AdapterError::Cancelled { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Git mirror, flock, checkout fallback, and atomic bundle tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn git_mirror_parity_checkout_fallback_and_atomic_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+
+    // Verify mirror_path matches Python's `json.dumps(["example/order-up", "main"])` SHA-256.
+    // hashlib.sha256(b'["example/order-up", "main"]').hexdigest()
+    let expected_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(br#"["example/order-up", "main"]"#))
+    };
+    let computed = mirror_path(&state, "order-up", "example/order-up", "main");
+    assert_eq!(
+        computed,
+        state
+            .join("mirrors")
+            .join(format!("order-up-{expected_hash}.git"))
+    );
+
+    // Create a local upstream bare repo + seed one commit.
+    let upstream = dir.path().join("upstream.git");
+    let seed = dir.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    let runner = Arc::new(TokioCommandRunner::new());
+    let run_plain = |cwd: &std::path::Path, args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args);
+        let st = cmd.status().unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    run_plain(&seed, &["init", "--initial-branch=main"]);
+    std::fs::write(seed.join("README.md"), "hello order up\n").unwrap();
+    run_plain(&seed, &["add", "README.md"]);
+    run_plain(&seed, &["commit", "-m", "initial"]);
+    run_plain(
+        dir.path(),
+        &[
+            "clone",
+            "--bare",
+            seed.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+        ],
+    );
+
+    let git_ops = GitOps::new(runner).without_gh_credential_helper();
+    let upstream_url = upstream.to_string_lossy().into_owned();
+    let head = git_ops.rev_parse(&seed, "HEAD").await.unwrap();
+
+    // Refresh bare mirror.
+    let mirror = git_ops
+        .refresh_mirror(
+            &state,
+            "order-up",
+            "example/order-up",
+            "main",
+            &upstream_url,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(mirror.is_dir());
+
+    // MirrorLock contention check.
+    {
+        let _ex = MirrorLock::try_acquire(&mirror, MirrorLockMode::Exclusive).unwrap();
+        assert!(MirrorLock::try_acquire(&mirror, MirrorLockMode::Shared)
+            .unwrap_err()
+            .is_conflict());
+    }
+    {
+        let _sh1 = MirrorLock::try_acquire(&mirror, MirrorLockMode::Shared).unwrap();
+        let _sh2 = MirrorLock::try_acquire(&mirror, MirrorLockMode::Shared).unwrap();
+        assert!(MirrorLock::try_acquire(&mirror, MirrorLockMode::Exclusive)
+            .unwrap_err()
+            .is_conflict());
+    }
+
+    // Checkout via mirror succeeds (returns Ok(true)).
+    let checkout1 = dir.path().join("work/c1");
+    let used_mirror = git_ops
+        .prepare_checkout(
+            &state,
+            "order-up",
+            "example/order-up",
+            "main",
+            &upstream_url,
+            &checkout1,
+        )
+        .await
+        .unwrap();
+    assert!(used_mirror);
+    assert_eq!(git_ops.rev_parse(&checkout1, "HEAD").await.unwrap(), head);
+
+    // Corrupt mirror -> falls back to cold clone (returns Ok(false)) and touches .repair.
+    std::fs::remove_dir_all(mirror.join("objects")).unwrap();
+    let checkout2 = dir.path().join("work/c2");
+    let used_mirror2 = git_ops
+        .prepare_checkout(
+            &state,
+            "order-up",
+            "example/order-up",
+            "main",
+            &upstream_url,
+            &checkout2,
+        )
+        .await
+        .unwrap();
+    assert!(!used_mirror2);
+    assert!(mirror.with_extension("repair").exists());
+    assert_eq!(git_ops.rev_parse(&checkout2, "HEAD").await.unwrap(), head);
+
+    // Atomic bundle staging sets mode 0640 and produces a verifiable git bundle.
+    let inputs = dir.path().join("inputs");
+    let bundle = git_ops
+        .create_bundle_atomic(&checkout2, &inputs, "run1-1-base.bundle")
+        .await
+        .unwrap();
+    let mode = std::fs::metadata(&bundle).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    run_plain(&checkout2, &["bundle", "verify", bundle.to_str().unwrap()]);
+}

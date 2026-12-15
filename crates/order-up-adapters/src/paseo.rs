@@ -1,0 +1,2806 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+pub use order_up_core::usage::{SessionChurnStats, SessionUsage};
+use order_up_core::usage::{EFFICIENCY_CATEGORIES, EFFICIENCY_IMPACTS, EFFICIENCY_RATINGS};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::command::{run_checked, CommandRunner, CommandSpec};
+use crate::error::{AdapterError, AdapterResult};
+
+/// Default installed Paseo CLI binary path on `builder`.
+pub const DEFAULT_PASEO_CLI: &str = "/run/current-system/sw/bin/paseo";
+
+/// Maximum UTF-8 byte length accepted for a recovered structured verdict.
+pub const MAX_VERDICT_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 character length accepted for a finding's `rule_ref`.
+pub const MAX_RULE_REF_CHARS: usize = 200;
+
+/// Maximum UTF-8 character length accepted for an efficiency summary.
+pub const MAX_EFFICIENCY_SUMMARY_CHARS: usize = 600;
+
+/// Maximum UTF-8 character length accepted for an efficiency suggestion target.
+pub const MAX_EFFICIENCY_TARGET_CHARS: usize = 200;
+
+/// Maximum UTF-8 character length accepted for an efficiency suggestion summary.
+pub const MAX_EFFICIENCY_SUGGESTION_CHARS: usize = 500;
+
+/// Maximum number of efficiency suggestions accepted per structured review verdict.
+pub const MAX_EFFICIENCY_SUGGESTIONS: usize = 10;
+
+/// Current (`order-up.*`) and legacy (`factory.*`) Paseo session label keys.
+pub const LABEL_RUN: &str = "order-up.run";
+pub const LABEL_SESSION: &str = "order-up.session";
+pub const LABEL_ROLE: &str = "order-up.role";
+pub const LABEL_REVIEW: &str = "order-up.review";
+pub const LABEL_HEAD: &str = "order-up.head";
+pub const LABEL_WATCHER_RUN: &str = "order-up.watcher-run";
+
+pub fn former_label(key: &str) -> Option<&'static str> {
+    match key {
+        LABEL_RUN => Some("factory.run"),
+        LABEL_SESSION => Some("factory.session"),
+        LABEL_ROLE => Some("factory.role"),
+        LABEL_REVIEW => Some("factory.review"),
+        LABEL_HEAD => Some("factory.head"),
+        _ => None,
+    }
+}
+
+/// Terminal provider failure category permitting cooldown + failover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderFailure {
+    Authentication,
+    Quota,
+}
+
+impl ProviderFailure {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Quota => "quota",
+        }
+    }
+}
+
+/// Classify a terminal Paseo daemon wait error (`agents.py::failure_reason`).
+///
+/// Only `status == "error"` can trigger a provider cooldown; idle agent text
+/// never qualifies.
+pub fn classify_provider_failure(status: &str, message: &str) -> Option<ProviderFailure> {
+    if status != "error" {
+        return None;
+    }
+    let truncated: String = message.chars().take(4096).collect();
+    let lower = truncated.to_lowercase();
+
+    static AUTH_RE: OnceLock<Regex> = OnceLock::new();
+    let auth_re = AUTH_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(invalid_api_key|authentication_error|invalid api key|authentication failed|not logged in|incorrect api key|invalid authentication token|401 unauthorized|your access token could not be refreshed)\b",
+        )
+        .expect("valid auth failure regex")
+    });
+    if auth_re.is_match(&lower) {
+        return Some(ProviderFailure::Authentication);
+    }
+
+    static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
+    let quota_re = QUOTA_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|you['’]ve hit your (?:session|usage) limit|429 too many requests)\b",
+        )
+        .expect("valid quota failure regex")
+    });
+    if quota_re.is_match(&lower) {
+        return Some(ProviderFailure::Quota);
+    }
+    None
+}
+
+/// Look up one session label under its current `order-up.*` name or former `factory.*` name.
+pub fn session_label<'a>(labels: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    labels
+        .get(key)
+        .map(String::as_str)
+        .or_else(|| former_label(key).and_then(|old| labels.get(old).map(String::as_str)))
+}
+
+/// Whether a session carries every requested label under current or former names.
+pub fn carries_labels(
+    labels: &BTreeMap<String, String>,
+    wanted: &BTreeMap<String, String>,
+) -> bool {
+    wanted
+        .iter()
+        .all(|(k, v)| session_label(labels, k) == Some(v.as_str()))
+}
+
+/// Merge results from dual `order-up.*` and `factory.*` queries: deduplicate overlap
+/// between the two queries without collapsing distinct claimants inside one answer.
+pub fn merge_dual_query_sessions(
+    current: Vec<SessionSummary>,
+    former: Vec<SessionSummary>,
+) -> Vec<SessionSummary> {
+    let seen: BTreeSet<String> = current.iter().map(|s| s.id.clone()).collect();
+    let mut merged = current;
+    for session in former {
+        if !seen.contains(&session.id) {
+            merged.push(session);
+        }
+    }
+    merged
+}
+
+/// Build the structured review JSON Schema (`review.py::verdict_schema`).
+pub fn verdict_schema(browser_criteria: &[String]) -> Value {
+    verdict_schema_with_decisions(browser_criteria, false)
+}
+
+/// Build the structured review JSON Schema, optionally requiring `decisions_honored`
+/// when resolved owner decisions are included in the review prompt.
+pub fn verdict_schema_with_decisions(
+    browser_criteria: &[String],
+    require_decisions_honored: bool,
+) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["verdict", "findings", "test_integrity", "within_task_scope"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "changes", "escalate"]},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["severity", "file", "line", "summary"],
+                    "properties": {
+                        "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
+                        "file": {"type": "string"},
+                        "line": {"type": "integer", "minimum": 0},
+                        "summary": {"type": "string"},
+                        "rule_ref": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
+                        "repeat_violation": {"type": "boolean"},
+                        "deterministic_check_candidate": {"type": "boolean"}
+                    }
+                }
+            },
+            "test_integrity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["weakened", "hardcoded_or_special_cased", "notes"],
+                "properties": {
+                    "weakened": {"type": "boolean"},
+                    "hardcoded_or_special_cased": {"type": "boolean"},
+                    "notes": {"type": "string"}
+                }
+            },
+            "within_task_scope": {"type": "boolean"},
+            "decisions_honored": {"type": "boolean"},
+            "efficiency": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["rating", "summary", "suggestions"],
+                        "properties": {
+                            "rating": {"type": "string", "enum": ["efficient", "moderate", "wasteful", "unknown"]},
+                            "summary": {"type": "string", "maxLength": 600},
+                            "suggestions": {
+                                "type": "array",
+                                "maxItems": 10,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["category", "target", "summary", "estimated_impact"],
+                                    "properties": {
+                                        "category": {
+                                            "type": "string",
+                                            "enum": ["prompt", "agents_md", "skill", "tool_output", "model_tier", "verifier_gate", "repo_structure", "workflow"]
+                                        },
+                                        "target": {"type": "string", "minLength": 1, "maxLength": 200},
+                                        "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+                                        "estimated_impact": {"type": "string", "enum": ["high", "medium", "low"]},
+                                        "rule_ref": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
+                                        "deterministic_check_candidate": {"type": "boolean"}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {"type": "null"}
+                ]
+            }
+        }
+    });
+
+    if require_decisions_honored {
+        schema["required"]
+            .as_array_mut()
+            .expect("required is array")
+            .push(json!("decisions_honored"));
+    }
+
+    if !browser_criteria.is_empty() {
+        let criterion = json!({
+            "type": "object",
+            "required": ["result", "observation"],
+            "additionalProperties": false,
+            "properties": {
+                "result": {"type": "string", "enum": ["pass", "changes", "blocked"]},
+                "observation": {"type": "string"}
+            }
+        });
+        let mut criteria_props = Map::new();
+        for key in browser_criteria {
+            criteria_props.insert(key.clone(), criterion.clone());
+        }
+        schema["required"]
+            .as_array_mut()
+            .expect("required is array")
+            .push(json!("browser_criteria"));
+        schema["properties"]["browser_criteria"] = json!({
+            "type": "object",
+            "required": browser_criteria,
+            "additionalProperties": false,
+            "properties": criteria_props,
+        });
+    }
+    schema
+}
+
+/// Recover the final structured JSON verdict from a reviewer's Paseo timeline
+/// (`workerctl.py::recovered_verdict`).
+pub fn recover_verdict(
+    items: &[Value],
+    prompt: &str,
+    browser_criteria: &[String],
+) -> AdapterResult<Value> {
+    let mut source: Option<String> = None;
+    let mut response: Option<String> = None;
+
+    for item in items {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "user_message" => {
+                source = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                response = None;
+            }
+            "tool_call" => {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                if matches!(
+                    name,
+                    "agent_message" | "heartbeat" | "change_request_update"
+                ) {
+                    let msg = item.get("agentMessage");
+                    source = if name == "agent_message"
+                        && msg.and_then(|m| m.get("event")).and_then(Value::as_str)
+                            == Some("message")
+                    {
+                        msg.and_then(|m| m.get("text"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    };
+                    response = None;
+                }
+            }
+            "assistant_message" => {
+                response = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(src) = source.as_deref() else {
+        return Err(AdapterError::malformed(
+            "Missing original structured prompt",
+        ));
+    };
+    // Match the exact launched prompt under either supported schema. The caller
+    // separately validates the verdict against the run's decision requirements.
+    let mut matched = None;
+    for required in [false, true] {
+        let schema = verdict_schema_with_decisions(browser_criteria, required);
+        let schema_pretty = serde_json::to_string_pretty(&schema)
+            .map_err(|err| AdapterError::malformed(format!("cannot serialize schema: {err}")))?;
+        let initial = format!(
+            "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
+            prompt.trim(),
+            schema_pretty
+        );
+        if let Some(suffix) = src.strip_prefix(&initial) {
+            matched = Some(suffix);
+            break;
+        }
+    }
+    let suffix =
+        matched.ok_or_else(|| AdapterError::malformed("Missing original structured prompt"))?;
+    let valid_retry_suffix = suffix
+        .starts_with("\n\nPrevious response was invalid with validation errors:\n")
+        && suffix.ends_with("\n\nRespond again with JSON only that matches the schema.");
+    if !suffix.is_empty() && !valid_retry_suffix {
+        return Err(AdapterError::malformed("Unexpected structured prompt"));
+    }
+
+    let Some(resp) = response.as_deref() else {
+        return Err(AdapterError::malformed(
+            "Missing or oversized final response",
+        ));
+    };
+    if resp.is_empty() || resp.len() > MAX_VERDICT_BYTES {
+        return Err(AdapterError::malformed(
+            "Missing or oversized final response",
+        ));
+    }
+    let text = resp.trim();
+    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
+    let fence_re = FENCE_RE.get_or_init(|| {
+        Regex::new(r"(?s)^```(?:json)?[ \t]*\r?\n(.+?)\r?\n```$").expect("valid fence regex")
+    });
+    let payload = fence_re
+        .captures(text)
+        .and_then(|caps| caps.get(1).map(|m| m.as_str()))
+        .unwrap_or(text);
+    serde_json::from_str(payload)
+        .map_err(|err| AdapterError::malformed(format!("Invalid reviewer verdict JSON: {err}")))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Validated finding inside a structured review verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewFinding {
+    pub severity: String,
+    pub file: String,
+    pub line: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeat_violation: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deterministic_check_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<String>,
+}
+
+/// Validated `test_integrity` block inside a structured review verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestIntegrity {
+    pub weakened: bool,
+    pub hardcoded_or_special_cased: bool,
+    pub notes: String,
+}
+
+/// Validated browser criterion verdict entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserCriterionVerdict {
+    pub result: String,
+    pub observation: String,
+}
+
+/// Advisory token-efficiency / agent-setup improvement suggestion emitted by an
+/// independent reviewer (`LAB-126`). Strictly non-blocking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EfficiencySuggestion {
+    pub category: String,
+    pub target: String,
+    pub summary: String,
+    pub estimated_impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deterministic_check_candidate: bool,
+}
+
+/// Optional advisory `efficiency` assessment block inside [`ReviewVerdict`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewEfficiency {
+    pub rating: String,
+    pub summary: String,
+    pub suggestions: Vec<EfficiencySuggestion>,
+}
+
+/// Structured review verdict matching `factory/review-schema.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewVerdict {
+    pub verdict: String,
+    pub findings: Vec<ReviewFinding>,
+    pub test_integrity: TestIntegrity,
+    pub within_task_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions_honored: Option<bool>,
+    #[serde(default)]
+    pub browser_criteria: Option<BTreeMap<String, BrowserCriterionVerdict>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<ReviewEfficiency>,
+}
+
+/// Validate a raw verdict value and compute the effective decision (`pass`,
+/// `changes`, or `escalate`) matching `review.py::decision`.
+///
+/// The optional advisory `efficiency` block is extracted and sanitized defensively
+/// before strict deserialization of the core verdict so minor schema/length quirks
+/// in advisory token-cost feedback can never abort a valid review or hold a sound diff.
+pub fn evaluate_verdict(
+    raw: &Value,
+    browser_criteria: &[String],
+) -> AdapterResult<(ReviewVerdict, String)> {
+    evaluate_verdict_with_decisions(raw, browser_criteria, false)
+}
+
+/// Validate a raw verdict value and compute the effective decision (`pass`,
+/// `changes`, or `escalate`), optionally requiring `decisions_honored` to be present.
+///
+/// The optional advisory `efficiency` block is extracted and sanitized defensively
+/// before strict deserialization of the core verdict so minor schema/length quirks
+/// in advisory token-cost feedback can never abort a valid review or hold a sound diff.
+pub fn evaluate_verdict_with_decisions(
+    raw: &Value,
+    browser_criteria: &[String],
+    require_decisions_honored: bool,
+) -> AdapterResult<(ReviewVerdict, String)> {
+    let mut core_raw = raw.clone();
+    let raw_efficiency = core_raw
+        .as_object_mut()
+        .and_then(|obj| obj.remove("efficiency"));
+
+    let mut verdict: ReviewVerdict = serde_json::from_value(core_raw)
+        .map_err(|err| AdapterError::malformed(format!("Invalid structured review: {err}")))?;
+    if !matches!(verdict.verdict.as_str(), "pass" | "changes" | "escalate") {
+        return Err(AdapterError::malformed(
+            "Invalid structured review: unexpected verdict value",
+        ));
+    }
+    if require_decisions_honored && verdict.decisions_honored.is_none() {
+        return Err(AdapterError::malformed(
+            "Invalid structured review: missing decisions_honored",
+        ));
+    }
+    for finding in &mut verdict.findings {
+        if !matches!(finding.severity.as_str(), "blocker" | "major" | "minor") {
+            return Err(AdapterError::malformed(
+                "Invalid structured review: unexpected finding severity",
+            ));
+        }
+        if let Some(raw_ref) = finding.rule_ref.take() {
+            let trimmed = raw_ref.trim();
+            if trimmed.chars().count() > MAX_RULE_REF_CHARS {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: rule_ref must be at most 200 characters",
+                ));
+            }
+            if !trimmed.is_empty() {
+                finding.rule_ref = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    // Parse and bound optional advisory efficiency assessment defensively
+    // (never errors and never modifies `escalate` or `decision`).
+    verdict.efficiency = raw_efficiency.as_ref().and_then(parse_advisory_efficiency);
+
+    let mut escalate = false;
+    if browser_criteria.is_empty() {
+        if verdict.browser_criteria.is_some() {
+            return Err(AdapterError::malformed(
+                "Invalid structured review: unexpected browser_criteria",
+            ));
+        }
+    } else {
+        let Some(ref observed) = verdict.browser_criteria else {
+            return Err(AdapterError::malformed(
+                "Invalid structured review: missing browser_criteria",
+            ));
+        };
+        let expected: BTreeSet<&str> = browser_criteria.iter().map(String::as_str).collect();
+        let actual: BTreeSet<&str> = observed.keys().map(String::as_str).collect();
+        if expected != actual {
+            return Err(AdapterError::malformed(
+                "Invalid structured review: browser_criteria key mismatch",
+            ));
+        }
+        for answer in observed.values() {
+            if !matches!(answer.result.as_str(), "pass" | "changes" | "blocked") {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: unexpected browser criterion result",
+                ));
+            }
+            if answer.observation.trim().is_empty() || answer.observation.chars().count() > 1000 {
+                return Err(AdapterError::malformed(
+                    "Every browser criterion needs a bounded reviewer observation",
+                ));
+            }
+            if verdict.verdict == "pass" && answer.result != "pass" {
+                escalate = true;
+            }
+        }
+    }
+
+    if !verdict.within_task_scope
+        || verdict.test_integrity.weakened
+        || verdict.test_integrity.hardcoded_or_special_cased
+    {
+        escalate = true;
+    }
+    if verdict.verdict == "pass" && verdict.decisions_honored == Some(false) {
+        escalate = true;
+    }
+    if verdict.verdict == "pass"
+        && verdict
+            .findings
+            .iter()
+            .any(|f| matches!(f.severity.as_str(), "major" | "blocker"))
+    {
+        escalate = true;
+    }
+
+    let decision = if escalate {
+        "escalate".to_string()
+    } else {
+        verdict.verdict.clone()
+    };
+    Ok((verdict, decision))
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    text.trim().chars().take(max_chars).collect()
+}
+
+fn parse_advisory_efficiency(raw: &Value) -> Option<ReviewEfficiency> {
+    let obj = raw.as_object()?;
+    let rating = obj.get("rating").and_then(Value::as_str)?.trim();
+    if !EFFICIENCY_RATINGS.contains(&rating) {
+        return None;
+    }
+    let summary = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(|s| clip_chars(s, MAX_EFFICIENCY_SUMMARY_CHARS))
+        .unwrap_or_default();
+
+    let mut suggestions = Vec::new();
+    if let Some(arr) = obj.get("suggestions").and_then(Value::as_array) {
+        for item in arr {
+            if suggestions.len() >= MAX_EFFICIENCY_SUGGESTIONS {
+                break;
+            }
+            let Some(s_obj) = item.as_object() else {
+                continue;
+            };
+            let Some(category) = s_obj.get("category").and_then(Value::as_str).map(str::trim)
+            else {
+                continue;
+            };
+            if !EFFICIENCY_CATEGORIES.contains(&category) {
+                continue;
+            }
+            let Some(impact) = s_obj
+                .get("estimated_impact")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if !EFFICIENCY_IMPACTS.contains(&impact) {
+                continue;
+            }
+            let target = s_obj
+                .get("target")
+                .and_then(Value::as_str)
+                .map(|s| clip_chars(s, MAX_EFFICIENCY_TARGET_CHARS))
+                .unwrap_or_default();
+            let sug_summary = s_obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(|s| clip_chars(s, MAX_EFFICIENCY_SUGGESTION_CHARS))
+                .unwrap_or_default();
+            if target.is_empty() || sug_summary.is_empty() {
+                continue;
+            }
+            let rule_ref = s_obj
+                .get("rule_ref")
+                .and_then(Value::as_str)
+                .map(|s| clip_chars(s, MAX_RULE_REF_CHARS))
+                .filter(|s| !s.is_empty());
+            let deterministic_check_candidate = s_obj
+                .get("deterministic_check_candidate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            suggestions.push(EfficiencySuggestion {
+                category: category.to_owned(),
+                target,
+                summary: sug_summary,
+                estimated_impact: impact.to_owned(),
+                rule_ref,
+                deterministic_check_candidate,
+            });
+        }
+    }
+
+    Some(ReviewEfficiency {
+        rating: rating.to_owned(),
+        summary,
+        suggestions,
+    })
+}
+
+/// Summary of one Paseo session from `paseo ls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Provider availability entry returned by `paseo provider ls`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub provider: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ProviderInfo {
+    /// Human-readable provider label reported by Paseo (`label`), when present.
+    pub fn label(&self) -> Option<&str> {
+        self.extra
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Raw Paseo status string (`available`, `unavailable`, `error`, etc.), if present.
+    pub fn status(&self) -> Option<&str> {
+        self.extra
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether the provider is enabled in Paseo.
+    ///
+    /// Live `paseo provider ls --json` emits `"enabled": "Enabled"` or `"Disabled"`,
+    /// while older fixtures may emit a JSON boolean or omit the field.
+    pub fn is_enabled(&self) -> bool {
+        match self.extra.get("enabled") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(s)) => !s.trim().eq_ignore_ascii_case("disabled"),
+            _ => true,
+        }
+    }
+
+    /// Whether Paseo reports this provider as both enabled and available to run sessions.
+    pub fn is_available(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        match self.status() {
+            Some(status) => status.eq_ignore_ascii_case("available"),
+            None => self.available,
+        }
+    }
+
+    /// Default mode ID reported by Paseo (`defaultMode`), when present.
+    pub fn default_mode(&self) -> Option<&str> {
+        self.extra
+            .get("defaultMode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Comma-separated mode labels reported by Paseo (`modes`), when present.
+    pub fn mode_labels(&self) -> Vec<&str> {
+        self.extra
+            .get("modes")
+            .and_then(Value::as_str)
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Normalized live status string for API/UI reporting.
+    pub fn effective_status(&self) -> &'static str {
+        if !self.is_enabled() {
+            "disabled"
+        } else if self.is_available() {
+            "available"
+        } else if self
+            .status()
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        {
+            "error"
+        } else {
+            "unavailable"
+        }
+    }
+
+    /// Optional error/diagnostic detail reported by Paseo for an erroring provider.
+    pub fn error_detail(&self) -> Option<&str> {
+        for key in [
+            "error",
+            "errorMessage",
+            "error_message",
+            "message",
+            "reason",
+        ] {
+            if let Some(text) = self
+                .extra
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(text);
+            }
+        }
+        None
+    }
+}
+
+/// Model offered by a Paseo provider (`paseo provider models`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModel {
+    pub id: String,
+    pub label: String,
+}
+
+/// Normalized inspection status of a Paseo agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentInspection {
+    pub id: String,
+    pub status: String,
+    pub provider: String,
+    pub model: String,
+    pub cwd: String,
+    pub archived: bool,
+    pub pending_permissions: bool,
+    pub last_usage: Option<SessionUsage>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl AgentInspection {
+    /// Effective status returned to controller loops (`"permission"` when blocked on permissions).
+    pub fn effective_status(&self) -> &str {
+        if self.pending_permissions {
+            "permission"
+        } else {
+            &self.status
+        }
+    }
+}
+
+/// Parse a provider usage map (PascalCase `LastUsage` from `paseo agent inspect`
+/// or snake/camelCase usage objects from `paseo agent logs`).
+pub fn parse_usage_object(map: &Map<String, Value>) -> Option<SessionUsage> {
+    let pick_u64 = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let cost_usd = ["CostUsd", "cost_usd", "costUsd"]
+        .iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_f64))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let mut usage = SessionUsage {
+        input_tokens: pick_u64(&[
+            "InputTokens",
+            "input_tokens",
+            "inputTokens",
+            "prompt_tokens",
+        ]),
+        output_tokens: pick_u64(&[
+            "OutputTokens",
+            "output_tokens",
+            "outputTokens",
+            "completion_tokens",
+        ]),
+        cached_tokens: pick_u64(&[
+            "CachedTokens",
+            "cached_tokens",
+            "cachedTokens",
+            "cache_read_tokens",
+            "cacheReadTokens",
+            "cache_read_input_tokens",
+        ]),
+        cache_write_tokens: pick_u64(&[
+            "CacheWriteTokens",
+            "cache_write_tokens",
+            "cacheWriteTokens",
+            "cache_creation_input_tokens",
+        ]),
+        total_tokens: pick_u64(&["TotalTokens", "total_tokens", "totalTokens"]),
+        cost_usd,
+    };
+    if usage.is_zero() {
+        None
+    } else {
+        if usage.total_tokens == 0 {
+            usage.total_tokens = usage.normalized_total();
+        }
+        Some(usage)
+    }
+}
+
+/// Compute non-negative elapsed seconds between two RFC-3339 timestamps.
+pub fn compute_duration_secs(created_at: Option<&str>, updated_at: Option<&str>) -> Option<u64> {
+    let start = OffsetDateTime::parse(created_at?.trim(), &Rfc3339).ok()?;
+    let end = OffsetDateTime::parse(updated_at?.trim(), &Rfc3339).ok()?;
+    let secs = (end - start).whole_seconds();
+    (secs >= 0).then_some(secs as u64)
+}
+
+/// Deterministically extract summed usage (when emitted in logs) and bounded
+/// tool-call/read churn metrics from a Paseo `agent_logs` timeline.
+pub fn summarize_agent_logs(logs: &AgentLogs) -> (Option<SessionUsage>, SessionChurnStats) {
+    let mut usage_acc = SessionUsage::default();
+    let mut tool_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut read_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut churn = SessionChurnStats::default();
+
+    for item in &logs.items {
+        if let Some(usage_obj) = item
+            .get("usage")
+            .or_else(|| item.get("LastUsage"))
+            .and_then(Value::as_object)
+        {
+            if let Some(u) = parse_usage_object(usage_obj) {
+                usage_acc.add_assign(&u);
+            }
+        } else if let Some(obj) = item.as_object() {
+            if obj.contains_key("input_tokens")
+                || obj.contains_key("inputTokens")
+                || obj.contains_key("InputTokens")
+                || obj.contains_key("output_tokens")
+                || obj.contains_key("outputTokens")
+                || obj.contains_key("OutputTokens")
+                || obj.contains_key("total_tokens")
+                || obj.contains_key("totalTokens")
+            {
+                if let Some(u) = parse_usage_object(obj) {
+                    usage_acc.add_assign(&u);
+                }
+            }
+        }
+
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if kind == "tool_call" {
+            churn.tool_calls = churn.tool_calls.saturating_add(1);
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            *tool_counts.entry(name.to_owned()).or_default() += 1;
+
+            let is_error = item.get("status").and_then(Value::as_str).is_some_and(|s| {
+                s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+            }) || item
+                .get("error")
+                .is_some_and(|e| !e.is_null() && e.as_str() != Some(""));
+            if is_error {
+                churn.tool_errors = churn.tool_errors.saturating_add(1);
+            }
+
+            if is_read_tool_name(name) {
+                if let Some(path) = extract_read_path(item) {
+                    *read_counts.entry(path).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    let mut top_tools: Vec<(String, u64)> = tool_counts.into_iter().collect();
+    top_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_tools.truncate(5);
+    churn.top_tools = top_tools;
+
+    let mut repeated_reads: Vec<(String, u64)> = read_counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .collect();
+    churn.repeated_file_reads = repeated_reads
+        .iter()
+        .map(|(_, c)| c.saturating_sub(1))
+        .sum();
+    repeated_reads.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    repeated_reads.truncate(5);
+    churn.top_read_files = repeated_reads;
+
+    let usage = if usage_acc.is_zero() {
+        None
+    } else {
+        if usage_acc.total_tokens == 0 {
+            usage_acc.total_tokens = usage_acc.normalized_total();
+        }
+        Some(usage_acc)
+    };
+    (usage, churn)
+}
+
+fn is_read_tool_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read" | "read_file" | "view_file" | "file_read"
+    )
+}
+
+fn extract_read_path(item: &Value) -> Option<String> {
+    let candidates = [
+        item.get("detail"),
+        item.get("input"),
+        item.get("args"),
+        Some(item),
+    ];
+    for container in candidates.into_iter().flatten() {
+        if let Some(obj) = container.as_object() {
+            for key in ["file_path", "path", "Path", "AbsolutePath", "filePath"] {
+                if let Some(p) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(p.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fenced JSON block tag for explicit agent milestone checkpoints in Paseo or Buzz threads.
+pub const CODER_CHECKPOINT_FENCE: &str = "order-up-checkpoint";
+
+/// Normalized structured event extracted from Paseo CLI `agent_logs` or Buzz thread events,
+/// ready for idempotent persistence into `attempt_events` (`LAB-173`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedAttemptEvent {
+    pub ts: Option<String>,
+    pub source: String,
+    pub kind: String,
+    pub tool_name: Option<String>,
+    pub target: Option<String>,
+    pub status: Option<String>,
+    pub summary: String,
+    pub digest: Option<String>,
+    pub source_event_id: String,
+}
+
+fn sha256_hex_str(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn clip_event_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+fn extract_tool_target(item: &Value) -> Option<String> {
+    if let Some(path) = extract_read_path(item) {
+        return Some(clip_event_text(&path, 512));
+    }
+    let candidates = [
+        item.get("detail"),
+        item.get("input"),
+        item.get("args"),
+        Some(item),
+    ];
+    for container in candidates.into_iter().flatten() {
+        if let Some(obj) = container.as_object() {
+            for key in [
+                "command",
+                "cmd",
+                "CommandLine",
+                "commandLine",
+                "query",
+                "pattern",
+                "url",
+                "directory",
+                "cwd",
+            ] {
+                if let Some(val) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(clip_event_text(val, 512));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_item_timestamp(item: &Value) -> Option<String> {
+    for key in ["timestamp", "ts", "created_at", "createdAt"] {
+        if let Some(v) = item.get(key) {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_owned());
+            }
+            if let Some(epoch) = v.as_i64() {
+                if let Ok(dt) = OffsetDateTime::from_unix_timestamp(epoch) {
+                    if let Ok(fmt) = dt.format(&Rfc3339) {
+                        return Some(fmt);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_item_explicit_id(item: &Value) -> Option<String> {
+    for key in [
+        "id",
+        "call_id",
+        "tool_call_id",
+        "callId",
+        "itemId",
+        "event_id",
+    ] {
+        if let Some(s) = item
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_error_snippet(item: &Value) -> Option<String> {
+    if let Some(err) = item.get("error") {
+        if let Some(s) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(clip_event_text(s, 400));
+        }
+        if let Some(msg) = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(clip_event_text(msg, 400));
+        }
+    }
+    None
+}
+
+/// Extracts bounded, deduplicable [`NormalizedAttemptEvent`] items from either
+/// local/remote Paseo `agent_logs` items or Buzz relay thread items.
+pub fn extract_attempt_events(items: &[Value]) -> Vec<NormalizedAttemptEvent> {
+    let mut out = Vec::new();
+    let mut dup_counts: BTreeMap<String, u32> = BTreeMap::new();
+
+    for item in items {
+        let kind_opt = item.get("type").and_then(Value::as_str);
+
+        // Buzz relay thread items have `{ id, pubkey, content, created_at }` and no `type`.
+        if kind_opt.is_none() {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let content = item
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if content.is_empty() {
+                continue;
+            }
+            let ts = extract_item_timestamp(item);
+            let digest = sha256_hex_str(content);
+            let (kind, status) =
+                if crate::buzz::extract_fenced_json(content, CODER_CHECKPOINT_FENCE).is_some() {
+                    ("checkpoint".to_owned(), Some("ok".to_owned()))
+                } else if let Some(res) =
+                    crate::buzz::extract_fenced_json(content, crate::buzz::CODER_RESULT_FENCE)
+                {
+                    match res.get("status").and_then(Value::as_str) {
+                        Some("error") => ("error".to_owned(), Some("fail".to_owned())),
+                        Some("done") => ("checkpoint".to_owned(), Some("ok".to_owned())),
+                        _ => ("note".to_owned(), None),
+                    }
+                } else {
+                    ("note".to_owned(), None)
+                };
+            out.push(NormalizedAttemptEvent {
+                ts,
+                source: "buzz_thread".to_owned(),
+                kind,
+                tool_name: None,
+                target: item
+                    .get("pubkey")
+                    .and_then(Value::as_str)
+                    .map(|p| clip_event_text(p, 64)),
+                status,
+                summary: clip_event_text(content, 2048),
+                digest: Some(digest),
+                source_event_id: format!("buzz:{}", clip_event_text(id, 200)),
+            });
+            continue;
+        }
+
+        let item_kind = kind_opt.unwrap_or_default();
+        let ts = extract_item_timestamp(item);
+        let explicit_id = extract_item_explicit_id(item);
+
+        match item_kind {
+            "tool_call" => {
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
+                let target = extract_tool_target(item);
+                let raw_status = item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let err_snippet = extract_error_snippet(item);
+                let is_error = raw_status.eq_ignore_ascii_case("error")
+                    || raw_status.eq_ignore_ascii_case("failed")
+                    || err_snippet.is_some();
+                let status = if is_error {
+                    Some("fail".to_owned())
+                } else if raw_status.eq_ignore_ascii_case("completed")
+                    || raw_status.eq_ignore_ascii_case("succeeded")
+                    || raw_status.eq_ignore_ascii_case("ok")
+                    || raw_status.eq_ignore_ascii_case("success")
+                {
+                    Some("ok".to_owned())
+                } else if !raw_status.is_empty() {
+                    Some(clip_event_text(&raw_status.to_ascii_lowercase(), 32))
+                } else {
+                    None
+                };
+
+                let mut summary = match &target {
+                    Some(t) => format!("{name}({t})"),
+                    None => name.to_owned(),
+                };
+                if let Some(ref st) = status {
+                    summary.push_str(&format!(" -> {st}"));
+                }
+                if let Some(ref err) = err_snippet {
+                    summary.push_str(&format!(": {err}"));
+                }
+                let canonical_for_digest = format!(
+                    "tool_call|{name}|{}|{}|{}",
+                    target.as_deref().unwrap_or(""),
+                    status.as_deref().unwrap_or(""),
+                    err_snippet.as_deref().unwrap_or("")
+                );
+                let digest = sha256_hex_str(&canonical_for_digest);
+                let source_event_id = if let Some(eid) = explicit_id {
+                    format!("paseo:tool:{}", clip_event_text(&eid, 200))
+                } else if let Some(ref t) = ts {
+                    format!("paseo:tool:{}:{}", clip_event_text(t, 64), &digest[..24])
+                } else {
+                    let count = dup_counts.entry(digest.clone()).or_insert(0);
+                    let ord = *count;
+                    *count = count.saturating_add(1);
+                    format!("paseo:tool:h:{}:{ord}", &digest[..24])
+                };
+
+                out.push(NormalizedAttemptEvent {
+                    ts,
+                    source: "paseo_tool".to_owned(),
+                    kind: "tool_call".to_owned(),
+                    tool_name: Some(clip_event_text(name, 128)),
+                    target,
+                    status,
+                    summary: clip_event_text(&summary, 2048),
+                    digest: Some(digest),
+                    source_event_id,
+                });
+            }
+            "assistant_message" => {
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                let digest = sha256_hex_str(text);
+                let kind =
+                    if crate::buzz::extract_fenced_json(text, CODER_CHECKPOINT_FENCE).is_some() {
+                        "checkpoint".to_owned()
+                    } else {
+                        "note".to_owned()
+                    };
+                let source_event_id = if let Some(eid) = explicit_id {
+                    format!("paseo:text:{}", clip_event_text(&eid, 200))
+                } else if let Some(ref t) = ts {
+                    format!("paseo:text:{}:{}", clip_event_text(t, 64), &digest[..24])
+                } else {
+                    format!("paseo:text:h:{}", &digest[..32])
+                };
+                out.push(NormalizedAttemptEvent {
+                    ts,
+                    source: "paseo_text".to_owned(),
+                    kind,
+                    tool_name: None,
+                    target: None,
+                    status: None,
+                    summary: clip_event_text(text, 2048),
+                    digest: Some(digest),
+                    source_event_id,
+                });
+            }
+            "error" => {
+                let msg = item
+                    .get("message")
+                    .or_else(|| item.get("text"))
+                    .or_else(|| item.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("session error");
+                let digest = sha256_hex_str(msg);
+                let source_event_id = if let Some(eid) = explicit_id {
+                    format!("paseo:err:{}", clip_event_text(&eid, 200))
+                } else if let Some(ref t) = ts {
+                    format!("paseo:err:{}:{}", clip_event_text(t, 64), &digest[..24])
+                } else {
+                    format!("paseo:err:h:{}", &digest[..32])
+                };
+                out.push(NormalizedAttemptEvent {
+                    ts,
+                    source: "paseo_text".to_owned(),
+                    kind: "error".to_owned(),
+                    tool_name: None,
+                    target: None,
+                    status: Some("fail".to_owned()),
+                    summary: clip_event_text(msg, 2048),
+                    digest: Some(digest),
+                    source_event_id,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// Review session entry from `review_inventory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewInventoryEntry {
+    pub id: String,
+    pub run_id: Option<String>,
+    pub session: Option<String>,
+}
+
+/// Query to locate a previously launched coding or review session.
+#[derive(Debug, Clone)]
+pub struct FindSessionQuery {
+    pub run_id: Uuid,
+    pub session: Uuid,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub expected_cwd: PathBuf,
+    pub for_cleanup: bool,
+}
+
+/// Query to observe a structured review session (including verdict recovery when idle).
+#[derive(Debug, Clone)]
+pub struct ObserveReviewQuery {
+    pub base_query: FindSessionQuery,
+    pub head: String,
+    pub expected_agent_id: Option<Uuid>,
+    pub prompt: String,
+    pub browser_criteria: Vec<String>,
+}
+
+/// Remote Git candidate pushed directly by a remote coding Sandbox (e.g. a Buzz
+/// agent) when the OrderUp controller runs read-only alongside a hosted Paseo daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCandidateRef {
+    pub head: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+}
+
+/// Result of locating/observing a Paseo coding or review session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObservedSession {
+    Found {
+        id: Uuid,
+        status: String,
+        recovered_verdict: Option<Value>,
+        remote_candidate: Option<RemoteCandidateRef>,
+    },
+    Conflict(String),
+}
+
+/// Agent timeline returned by `paseo agent logs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentLogs {
+    pub agent_id: Option<String>,
+    pub items: Vec<Value>,
+}
+
+/// Target context for resuming an ended remote Buzz Sandbox session in-place
+/// by replying in the same Buzz thread (triggering `mention-launch` S3 restore).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoderResumeTarget {
+    pub buzz_channel_id: String,
+    pub buzz_thread_root: String,
+    pub buzz_agent_pubkey: String,
+}
+
+/// Request to launch a non-blocking coding session via `paseo run --no-wait`.
+#[derive(Debug, Clone)]
+pub struct LaunchCoderRequest {
+    pub run_id: Uuid,
+    pub attempt: u32,
+    pub session: Uuid,
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub title: String,
+    pub identifier: Option<String>,
+    pub project_name: Option<String>,
+    pub task_title: Option<String>,
+    pub extra_env: Vec<(String, String)>,
+    pub resume: Option<CoderResumeTarget>,
+}
+
+/// Request to run a structured review session with `--output-schema`.
+#[derive(Debug, Clone)]
+pub struct LaunchReviewRequest {
+    pub run_id: Uuid,
+    pub session: Uuid,
+    pub role: String,
+    pub head: String,
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub title: String,
+    pub schema_path: PathBuf,
+    pub wait_timeout: String,
+    pub extra_env: Vec<(String, String)>,
+}
+
+/// Request to run a structured builder-watcher analysis session via `paseo run --output-schema`.
+#[derive(Debug, Clone)]
+pub struct LaunchWatcherRequest {
+    pub run_id: Uuid,
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub title: String,
+    pub schema_path: PathBuf,
+    pub wait_timeout: String,
+    pub extra_labels: Vec<(String, String)>,
+}
+
+/// Outcome of a structured builder-watcher Paseo session.
+#[derive(Debug, Clone)]
+pub struct WatcherSessionResult {
+    pub agent_id: Option<Uuid>,
+    pub payload: Value,
+}
+
+/// Request to run a structured auxiliary Paseo turn (e.g. benchmark recon or advisor)
+/// with `--output-schema`.
+#[derive(Debug, Clone)]
+pub struct LaunchStructuredTurnRequest {
+    pub run_id: Uuid,
+    pub session: Uuid,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub title: String,
+    pub schema_path: PathBuf,
+    pub wait_timeout: String,
+    pub extra_labels: Vec<(String, String)>,
+}
+
+/// Outcome of a structured auxiliary Paseo turn.
+#[derive(Debug, Clone)]
+pub struct StructuredTurnResult {
+    pub agent_id: Option<Uuid>,
+    pub payload: Value,
+}
+
+/// Paseo agent daemon adapter trait.
+#[async_trait]
+pub trait Paseo: Send + Sync {
+    async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>>;
+
+    async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>>;
+
+    async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection>;
+
+    async fn wait_provider_failure(&self, agent_id: Uuid)
+        -> AdapterResult<Option<ProviderFailure>>;
+
+    async fn stop_agent(&self, agent_id: Uuid) -> AdapterResult<()>;
+
+    async fn stop_run(&self, run_id: Uuid) -> AdapterResult<Vec<String>>;
+
+    async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>>;
+
+    async fn review_sessions(&self, run_id: Uuid, session: Uuid) -> AdapterResult<Vec<String>>;
+
+    async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>>;
+
+    /// Directly inspect a known Paseo agent session by UUID (used when adopting
+    /// a session kicked off externally by the Paseo Personal Assistant without
+    /// OrderUp's launch labels).
+    async fn observe_coder_by_id(&self, agent_id: Uuid) -> AdapterResult<Option<ObservedSession>> {
+        let detail = self.inspect_agent(agent_id).await?;
+        Ok(Some(ObservedSession::Found {
+            id: agent_id,
+            status: detail.status,
+            recovered_verdict: None,
+            remote_candidate: None,
+        }))
+    }
+
+    async fn observe_review(
+        &self,
+        query: &ObserveReviewQuery,
+    ) -> AdapterResult<Option<ObservedSession>>;
+
+    async fn agent_logs(&self, agent_id: Uuid, tail: usize) -> AdapterResult<AgentLogs>;
+
+    /// Snapshot per-session token usage and bounded log-churn telemetry before a
+    /// Paseo session is closed/archived (Paseo clears `LastUsage` once closed).
+    async fn capture_session_telemetry(
+        &self,
+        agent_id: Uuid,
+    ) -> AdapterResult<(Option<SessionUsage>, SessionChurnStats)> {
+        let detail = self.inspect_agent(agent_id).await?;
+        let (log_usage, mut churn) = match self.agent_logs(agent_id, 200).await {
+            Ok(logs) => summarize_agent_logs(&logs),
+            Err(_) => (None, SessionChurnStats::default()),
+        };
+        if churn.duration_secs.is_none() {
+            churn.duration_secs =
+                compute_duration_secs(detail.created_at.as_deref(), detail.updated_at.as_deref());
+        }
+        let merged =
+            SessionUsage::merge_prefer_primary(detail.last_usage.as_ref(), log_usage.as_ref());
+        Ok((merged, churn))
+    }
+
+    async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid>;
+
+    async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value>;
+
+    async fn launch_builder_watcher(
+        &self,
+        _req: &LaunchWatcherRequest,
+    ) -> AdapterResult<WatcherSessionResult> {
+        Err(AdapterError::refused(
+            None,
+            "Builder watcher sessions are not supported by this Paseo adapter",
+        ))
+    }
+
+    async fn launch_structured_turn(
+        &self,
+        _req: &LaunchStructuredTurnRequest,
+    ) -> AdapterResult<StructuredTurnResult> {
+        Err(AdapterError::refused(
+            None,
+            "Structured auxiliary turns are not supported by this Paseo adapter",
+        ))
+    }
+
+    async fn archive_agent(&self, _agent_id: Uuid) -> AdapterResult<()> {
+        Ok(())
+    }
+
+    async fn workspaces_for_cwd(&self, _cwd: &Path) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn archive_workspace(&self, _workspace_id: &str) -> AdapterResult<()> {
+        Ok(())
+    }
+
+    async fn projects_for_cwd(&self, _cwd: &Path) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_project(&self, _project_id: &str) -> AdapterResult<()> {
+        Ok(())
+    }
+}
+
+/// Parse remote coding output (`order-up-result` fenced JSON) from Paseo
+/// `assistant_message` timeline items (e.g. a Buzz ACP provider session).
+pub fn parse_remote_coder_from_logs(items: &[Value]) -> crate::buzz::CoderThreadState {
+    const ASSISTANT_KEY: &str = "paseo-assistant";
+    let events: Vec<crate::buzz::BuzzEvent> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
+                return None;
+            }
+            let text = item.get("text").and_then(Value::as_str)?;
+            Some(crate::buzz::BuzzEvent {
+                id: format!("{idx:064x}"),
+                pubkey: ASSISTANT_KEY.to_owned(),
+                content: text.to_owned(),
+                created_at: idx as i64,
+            })
+        })
+        .collect();
+    crate::buzz::parse_coder_reply(&events, ASSISTANT_KEY)
+}
+
+/// Parse remote structured review verdict (`order-up-review` fenced JSON) from
+/// Paseo `assistant_message` timeline items.
+pub fn parse_remote_review_from_logs(items: &[Value]) -> Option<Value> {
+    const ASSISTANT_KEY: &str = "paseo-assistant";
+    let events: Vec<crate::buzz::BuzzEvent> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
+                return None;
+            }
+            let text = item.get("text").and_then(Value::as_str)?;
+            Some(crate::buzz::BuzzEvent {
+                id: format!("{idx:064x}"),
+                pubkey: ASSISTANT_KEY.to_owned(),
+                content: text.to_owned(),
+                created_at: idx as i64,
+            })
+        })
+        .collect();
+    crate::buzz::parse_review_reply(&events, ASSISTANT_KEY)
+}
+
+/// Configuration for [`PaseoCliClient`].
+#[derive(Debug, Clone)]
+pub struct PaseoConfig {
+    pub cli_path: PathBuf,
+    pub home_dir: PathBuf,
+    pub timeout: Duration,
+    /// When `true`, target hosted Buzz ACP providers (`buzz acp-bridge`) that execute
+    /// in remote Sandboxes rather than local checkouts, using fenced JSON contracts
+    /// (`order-up-result` / `order-up-review`) instead of `--output-schema`.
+    pub remote_mode: bool,
+    /// Optional Paseo workspace cwd override for remote Buzz ACP providers (e.g. `~/buzz`).
+    pub remote_cwd: Option<PathBuf>,
+}
+
+impl PaseoConfig {
+    pub fn new(home_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cli_path: PathBuf::from(DEFAULT_PASEO_CLI),
+            home_dir: home_dir.into(),
+            timeout: Duration::from_secs(90),
+            remote_mode: false,
+            remote_cwd: None,
+        }
+    }
+
+    /// Hosted daemons install the Paseo CLI on PATH, outside the NixOS profile.
+    pub fn hosted(home_dir: impl Into<PathBuf>) -> Self {
+        Self::new(home_dir)
+            .with_remote_mode(true)
+            .with_cli_path("paseo")
+    }
+
+    pub fn with_cli_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cli_path = path.into();
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_remote_mode(mut self, enabled: bool) -> Self {
+        self.remote_mode = enabled;
+        self
+    }
+
+    pub fn with_remote_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.remote_cwd = Some(cwd.into());
+        self
+    }
+}
+
+/// Paseo adapter wrapping `paseo ... --json --home <dir>` via [`CommandRunner`].
+#[derive(Clone)]
+pub struct PaseoCliClient {
+    runner: Arc<dyn CommandRunner>,
+    config: PaseoConfig,
+}
+
+impl PaseoCliClient {
+    pub fn new(runner: Arc<dyn CommandRunner>, config: PaseoConfig) -> Self {
+        Self { runner, config }
+    }
+
+    async fn invoke(&self, mut args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
+        args.push("--json".into());
+        args.push("--home".into());
+        args.push(self.config.home_dir.to_string_lossy().into_owned());
+        let spec = CommandSpec::new(self.config.cli_path.to_string_lossy().into_owned(), args)
+            .with_timeout(timeout)
+            .without_env("PASEO_AGENT_ID")
+            .without_env("PASEO_WORKSPACE_ID");
+        let out = run_checked(self.runner.as_ref(), spec).await?;
+        serde_json::from_slice(&out.stdout)
+            .map_err(|err| AdapterError::malformed(format!("invalid JSON from paseo: {err}")))
+    }
+
+    async fn sessions_with(
+        &self,
+        scope: &[&str],
+        wanted: &BTreeMap<String, String>,
+    ) -> AdapterResult<Vec<SessionSummary>> {
+        let current = self.query_sessions(scope, wanted, wanted).await?;
+        let former_wanted: BTreeMap<String, String> = wanted
+            .iter()
+            .map(|(k, v)| (former_label(k).unwrap_or(k.as_str()).to_string(), v.clone()))
+            .collect();
+        let former = self.query_sessions(scope, &former_wanted, wanted).await?;
+        Ok(merge_dual_query_sessions(current, former))
+    }
+
+    async fn query_sessions(
+        &self,
+        scope: &[&str],
+        query_labels: &BTreeMap<String, String>,
+        verify_wanted: &BTreeMap<String, String>,
+    ) -> AdapterResult<Vec<SessionSummary>> {
+        let mut args = vec!["ls".to_string()];
+        args.extend(scope.iter().map(|s| (*s).to_string()));
+        for (name, value) in query_labels {
+            args.push("--label".into());
+            args.push(format!("{name}={value}"));
+        }
+        let raw = self.invoke(args, self.config.timeout).await?;
+        let sessions: Vec<SessionSummary> = serde_json::from_value(raw)
+            .map_err(|err| AdapterError::malformed(format!("invalid paseo ls output: {err}")))?;
+        Ok(sessions
+            .into_iter()
+            .filter(|s| carries_labels(&s.labels, verify_wanted))
+            .collect())
+    }
+}
+
+fn unwrap_one(value: Value) -> AdapterResult<Value> {
+    match value {
+        Value::Array(mut arr) => arr
+            .drain(..)
+            .next()
+            .ok_or_else(|| AdapterError::malformed("Paseo returned an empty JSON array")),
+        other => Ok(other),
+    }
+}
+
+fn provider_name_valid(name: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").expect("valid regex"));
+    re.is_match(name)
+}
+
+fn model_name_valid(name: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9][A-Za-z0-9.\[\]_:/-]{0,127}$").expect("valid model regex")
+    });
+    re.is_match(name)
+}
+
+#[async_trait]
+impl Paseo for PaseoCliClient {
+    async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+        let raw = self
+            .invoke(vec!["provider".into(), "ls".into()], self.config.timeout)
+            .await?;
+        serde_json::from_value(raw).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo providers output: {err}"))
+        })
+    }
+
+    async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>> {
+        if !provider_name_valid(provider) {
+            return Err(AdapterError::refused(None, "Invalid provider name"));
+        }
+        let raw = self
+            .invoke(
+                vec!["provider".into(), "models".into(), provider.into()],
+                self.config.timeout,
+            )
+            .await?;
+        let rows = match raw {
+            Value::Array(arr) => arr,
+            Value::Object(mut map) => map
+                .remove("models")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut models = Vec::new();
+        for row in rows {
+            let Some(obj) = row.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !model_name_valid(id) {
+                continue;
+            }
+            let label = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(id)
+                .to_string();
+            models.push(ProviderModel {
+                id: id.to_string(),
+                label,
+            });
+        }
+        Ok(models)
+    }
+
+    async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        let raw = self
+            .invoke(
+                vec!["agent".into(), "inspect".into(), agent_id.to_string()],
+                self.config.timeout,
+            )
+            .await?;
+        let detail = unwrap_one(raw)?;
+        let obj = detail
+            .as_object()
+            .ok_or_else(|| AdapterError::malformed("invalid paseo agent inspect object"))?;
+        let str_field = |k: &str| -> AdapterResult<String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| AdapterError::malformed(format!("missing inspect field `{k}`")))
+        };
+        let pending_permissions = match obj.get("PendingPermissions") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
+            _ => false,
+        };
+        let last_usage = obj
+            .get("LastUsage")
+            .or_else(|| obj.get("lastUsage"))
+            .or_else(|| obj.get("usage"))
+            .and_then(Value::as_object)
+            .and_then(parse_usage_object);
+        let opt_str = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        Ok(AgentInspection {
+            id: str_field("Id")?,
+            status: str_field("Status")?,
+            provider: str_field("Provider")?,
+            model: str_field("Model")?,
+            cwd: str_field("Cwd")?,
+            archived: obj
+                .get("Archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            pending_permissions,
+            last_usage,
+            created_at: opt_str(&["CreatedAt", "createdAt", "created_at"]),
+            updated_at: opt_str(&["UpdatedAt", "updatedAt", "updated_at"]),
+        })
+    }
+
+    async fn wait_provider_failure(
+        &self,
+        agent_id: Uuid,
+    ) -> AdapterResult<Option<ProviderFailure>> {
+        let raw = self
+            .invoke(
+                vec![
+                    "agent".into(),
+                    "wait".into(),
+                    agent_id.to_string(),
+                    "--timeout".into(),
+                    "2s".into(),
+                ],
+                self.config.timeout,
+            )
+            .await?;
+        let detail = unwrap_one(raw)?;
+        let status = detail
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let message = detail
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(classify_provider_failure(status, message))
+    }
+
+    async fn stop_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+        let _ = self
+            .invoke(
+                vec!["agent".into(), "stop".into(), agent_id.to_string()],
+                self.config.timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn stop_run(&self, run_id: Uuid) -> AdapterResult<Vec<String>> {
+        let mut wanted = BTreeMap::new();
+        wanted.insert(LABEL_RUN.to_string(), run_id.to_string());
+        let sessions = self
+            .sessions_with(&["--global", "--background"], &wanted)
+            .await?;
+        let mut stopped = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let _ = self
+                .invoke(
+                    vec!["agent".into(), "stop".into(), session.id.clone()],
+                    self.config.timeout,
+                )
+                .await?;
+            stopped.push(session.id);
+        }
+        Ok(stopped)
+    }
+
+    async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+        let mut wanted = BTreeMap::new();
+        wanted.insert(LABEL_REVIEW.to_string(), "structured".to_string());
+        let sessions = self.sessions_with(&["--global", "--all"], &wanted).await?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| ReviewInventoryEntry {
+                run_id: session_label(&s.labels, LABEL_RUN).map(ToOwned::to_owned),
+                session: session_label(&s.labels, LABEL_SESSION).map(ToOwned::to_owned),
+                id: s.id,
+            })
+            .collect())
+    }
+
+    async fn review_sessions(&self, run_id: Uuid, session: Uuid) -> AdapterResult<Vec<String>> {
+        let mut wanted = BTreeMap::new();
+        wanted.insert(LABEL_RUN.to_string(), run_id.to_string());
+        wanted.insert(LABEL_SESSION.to_string(), session.to_string());
+        let sessions = self
+            .sessions_with(&["--global", "--background"], &wanted)
+            .await?;
+        Ok(sessions.into_iter().map(|s| s.id).collect())
+    }
+
+    async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
+        let mut wanted = BTreeMap::new();
+        wanted.insert(LABEL_RUN.to_string(), query.run_id.to_string());
+        wanted.insert(LABEL_SESSION.to_string(), query.session.to_string());
+        wanted.insert(LABEL_ROLE.to_string(), "implement".to_string());
+
+        let matches = self.sessions_with(&["--global", "--all"], &wanted).await?;
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() != 1 {
+            return Ok(Some(ObservedSession::Conflict(
+                "Multiple agents claim the same coding session".into(),
+            )));
+        }
+        let agent_id = Uuid::parse_str(&matches[0].id)
+            .map_err(|err| AdapterError::malformed(format!("invalid agent UUID: {err}")))?;
+        let detail = self.inspect_agent(agent_id).await?;
+        let expected_cwd = query.expected_cwd.to_string_lossy();
+        let cwd_ok = self.config.remote_mode || detail.cwd == expected_cwd;
+        if detail.provider != query.provider
+            || detail.model != query.model
+            || !cwd_ok
+            || detail.id != agent_id.to_string()
+        {
+            return Ok(Some(ObservedSession::Conflict(
+                "Coding session identity or checkout changed".into(),
+            )));
+        }
+        if detail.archived && !query.for_cleanup {
+            return Ok(Some(ObservedSession::Conflict(
+                "The original coding session was archived".into(),
+            )));
+        }
+        let mut status = detail.status;
+        let mut remote_candidate = None;
+        if self.config.remote_mode && status == "idle" && !query.for_cleanup {
+            let logs = self.agent_logs(agent_id, 50).await?;
+            match parse_remote_coder_from_logs(&logs.items) {
+                crate::buzz::CoderThreadState::Done(candidate) => {
+                    remote_candidate = Some(candidate);
+                }
+                crate::buzz::CoderThreadState::Error(_) => {
+                    status = "error".to_owned();
+                }
+                crate::buzz::CoderThreadState::Running => {}
+            }
+        }
+        Ok(Some(ObservedSession::Found {
+            id: agent_id,
+            status,
+            recovered_verdict: None,
+            remote_candidate,
+        }))
+    }
+
+    async fn observe_coder_by_id(&self, agent_id: Uuid) -> AdapterResult<Option<ObservedSession>> {
+        let detail = self.inspect_agent(agent_id).await?;
+        if detail.archived {
+            return Ok(Some(ObservedSession::Conflict(
+                "The attached coding session was archived".into(),
+            )));
+        }
+        let mut status = detail.status;
+        let mut remote_candidate = None;
+        if self.config.remote_mode && status == "idle" {
+            let logs = self.agent_logs(agent_id, 50).await?;
+            match parse_remote_coder_from_logs(&logs.items) {
+                crate::buzz::CoderThreadState::Done(candidate) => {
+                    remote_candidate = Some(candidate);
+                }
+                crate::buzz::CoderThreadState::Error(_) => {
+                    status = "error".to_owned();
+                }
+                crate::buzz::CoderThreadState::Running => {}
+            }
+        }
+        Ok(Some(ObservedSession::Found {
+            id: agent_id,
+            status,
+            recovered_verdict: None,
+            remote_candidate,
+        }))
+    }
+
+    async fn observe_review(
+        &self,
+        query: &ObserveReviewQuery,
+    ) -> AdapterResult<Option<ObservedSession>> {
+        let role = query.base_query.role.as_str();
+        if !matches!(role, "review" | "second-review") {
+            return Err(AdapterError::refused(None, "Invalid reviewer role"));
+        }
+        let mut wanted = BTreeMap::new();
+        wanted.insert(LABEL_RUN.to_string(), query.base_query.run_id.to_string());
+        wanted.insert(
+            LABEL_SESSION.to_string(),
+            query.base_query.session.to_string(),
+        );
+        wanted.insert(LABEL_ROLE.to_string(), role.to_string());
+        wanted.insert(LABEL_REVIEW.to_string(), "structured".to_string());
+        wanted.insert(LABEL_HEAD.to_string(), query.head.clone());
+
+        let matches = self.sessions_with(&["--global", "--all"], &wanted).await?;
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() != 1 {
+            return Ok(Some(ObservedSession::Conflict(
+                "Multiple agents claim the same review session".into(),
+            )));
+        }
+        let agent_id = Uuid::parse_str(&matches[0].id)
+            .map_err(|err| AdapterError::malformed(format!("invalid agent UUID: {err}")))?;
+        let detail = self.inspect_agent(agent_id).await?;
+        let expected_cwd = query.base_query.expected_cwd.to_string_lossy();
+        let cwd_ok = self.config.remote_mode || detail.cwd == expected_cwd;
+        if detail.provider != query.base_query.provider
+            || detail.model != query.base_query.model
+            || !cwd_ok
+            || detail.id != agent_id.to_string()
+        {
+            return Ok(Some(ObservedSession::Conflict(
+                "Review session identity or checkout changed".into(),
+            )));
+        }
+        if detail.archived && !query.base_query.for_cleanup {
+            return Ok(Some(ObservedSession::Conflict(
+                "The original review session was archived".into(),
+            )));
+        }
+
+        let mut recovered = None;
+        if detail.status == "idle" && !query.base_query.for_cleanup {
+            if let Some(expected_id) = query.expected_agent_id {
+                if expected_id != agent_id {
+                    return Ok(Some(ObservedSession::Conflict(
+                        "The saved reviewer identity changed".into(),
+                    )));
+                }
+            }
+            let logs = self.agent_logs(agent_id, 200).await?;
+            if logs.agent_id.as_deref() != Some(agent_id.to_string().as_str()) {
+                return Ok(Some(ObservedSession::Conflict(
+                    "The review timeline belongs to a different agent".into(),
+                )));
+            }
+            match recover_verdict(&logs.items, &query.prompt, &query.browser_criteria) {
+                Ok(verdict) => recovered = Some(verdict),
+                Err(_) if self.config.remote_mode => {
+                    if let Some(verdict) = parse_remote_review_from_logs(&logs.items) {
+                        recovered = Some(verdict);
+                    } else {
+                        return Ok(Some(ObservedSession::Conflict(
+                            "The finished remote reviewer has no attributable structured verdict"
+                                .into(),
+                        )));
+                    }
+                }
+                Err(_) => {
+                    return Ok(Some(ObservedSession::Conflict(
+                        "The finished reviewer has no attributable structured verdict".into(),
+                    )));
+                }
+            }
+        }
+
+        Ok(Some(ObservedSession::Found {
+            id: agent_id,
+            status: detail.status,
+            recovered_verdict: recovered,
+            remote_candidate: None,
+        }))
+    }
+
+    async fn agent_logs(&self, agent_id: Uuid, tail: usize) -> AdapterResult<AgentLogs> {
+        let raw = self
+            .invoke(
+                vec![
+                    "agent".into(),
+                    "logs".into(),
+                    agent_id.to_string(),
+                    "--tail".into(),
+                    tail.to_string(),
+                ],
+                self.config.timeout,
+            )
+            .await?;
+        let agent = raw
+            .get("agentId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let items = raw
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(AgentLogs {
+            agent_id: agent,
+            items,
+        })
+    }
+
+    async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
+        let prompt = if self.config.remote_mode {
+            format!(
+                "{}\n\n\
+                 When finished, push your signed branch to origin, open a draft PR (do not merge), and end your reply with a fenced `{fence}` JSON block:\n\
+                 ```{fence}\n\
+                 {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<draft-pr-url>\"}}\n\
+                 ```\n\
+                 If blocked, reply with `{{\"status\":\"error\",\"reason\":\"<concise reason>\"}}` inside `{fence}`.",
+                req.prompt,
+                fence = crate::buzz::CODER_RESULT_FENCE,
+            )
+        } else {
+            req.prompt.clone()
+        };
+        let effective_cwd = if self.config.remote_mode {
+            self.config
+                .remote_cwd
+                .as_deref()
+                .unwrap_or(req.cwd.as_path())
+        } else {
+            req.cwd.as_path()
+        };
+        let mut args = vec![
+            "run".into(),
+            prompt,
+            "--provider".into(),
+            req.provider.clone(),
+            "--model".into(),
+            req.model.clone(),
+            "--mode".into(),
+            req.mode.clone(),
+        ];
+        for (k, v) in &req.extra_env {
+            args.push("--env".into());
+            args.push(format!("{k}={v}"));
+        }
+        args.extend([
+            "--cwd".into(),
+            effective_cwd.to_string_lossy().into_owned(),
+            "--title".into(),
+            req.title.clone(),
+            "--label".into(),
+            format!("{LABEL_RUN}={}", req.run_id),
+        ]);
+        if let Some(ref ident) = req.identifier {
+            let project = req
+                .project_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ident.rsplit_once('-').map_or(ident.as_str(), |(p, _)| p));
+            args.extend([
+                "--label".into(),
+                format!(
+                    "order-up.project={}",
+                    utf8_percent_encode(project, NON_ALPHANUMERIC)
+                ),
+                "--label".into(),
+                format!("order-up.workstream={ident}"),
+                "--label".into(),
+                format!("order-up.attempt={}", req.attempt),
+            ]);
+            if let Some(ref task_title) = req.task_title {
+                let clipped: String = task_title.chars().take(200).collect();
+                args.extend([
+                    "--label".into(),
+                    format!(
+                        "order-up.title={}",
+                        utf8_percent_encode(&clipped, NON_ALPHANUMERIC)
+                    ),
+                ]);
+            }
+        }
+        args.extend([
+            "--label".into(),
+            format!("{LABEL_ROLE}=implement"),
+            "--label".into(),
+            format!("{LABEL_SESSION}={}", req.session),
+            "--no-wait".into(),
+        ]);
+
+        let raw = self.invoke(args, self.config.timeout).await?;
+        let response = unwrap_one(raw)?;
+        let id_str = response
+            .get("agentId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::malformed("paseo run response missing agentId"))?;
+        let agent_id = Uuid::parse_str(id_str)
+            .map_err(|err| AdapterError::malformed(format!("invalid agentId UUID: {err}")))?;
+
+        // Best-effort cosmetic workspace/project renaming; never hides the launched agent ID.
+        if let Some(ref ident) = req.identifier {
+            let project = req
+                .project_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ident.rsplit_once('-').map_or(ident.as_str(), |(p, _)| p));
+            let cwd_str = req.cwd.to_string_lossy();
+            let dir_name = req
+                .cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if let Ok(Value::Array(ws)) = self
+                .invoke(vec!["workspace".into(), "ls".into()], self.config.timeout)
+                .await
+            {
+                let matching: Vec<&str> = ws
+                    .iter()
+                    .filter(|w| {
+                        w.get("cwd").and_then(Value::as_str) == Some(cwd_str.as_ref())
+                            && w.get("name").and_then(Value::as_str) == Some(dir_name)
+                    })
+                    .filter_map(|w| w.get("workspaceId").and_then(Value::as_str))
+                    .collect();
+                if matching.len() == 1 {
+                    let _ = self
+                        .invoke(
+                            vec![
+                                "workspace".into(),
+                                "rename".into(),
+                                matching[0].to_string(),
+                                req.title.clone(),
+                            ],
+                            self.config.timeout,
+                        )
+                        .await;
+                }
+            }
+            if let Ok(Value::Array(ps)) = self
+                .invoke(vec!["project".into(), "ls".into()], self.config.timeout)
+                .await
+            {
+                let matching: Vec<&str> = ps
+                    .iter()
+                    .filter(|p| {
+                        p.get("path").and_then(Value::as_str) == Some(cwd_str.as_ref())
+                            && p.get("name").and_then(Value::as_str) == Some(dir_name)
+                    })
+                    .filter_map(|p| p.get("projectId").and_then(Value::as_str))
+                    .collect();
+                if matching.len() == 1 {
+                    let _ = self
+                        .invoke(
+                            vec![
+                                "project".into(),
+                                "rename".into(),
+                                matching[0].to_string(),
+                                format!("{project} · order up checkout"),
+                            ],
+                            self.config.timeout,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        Ok(agent_id)
+    }
+
+    async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        let review_label = match req.role.as_str() {
+            "review" | "second-review" => "structured",
+            "review-eval" if !self.config.remote_mode => "eval",
+            _ => {
+                return Err(AdapterError::refused(
+                    None,
+                    "Reviewer sessions require a structured verdict",
+                ));
+            }
+        };
+        let prompt = if self.config.remote_mode {
+            format!(
+                "{}\n\n\
+                 Reply with a fenced `{fence}` JSON verdict matching OrderUp's review schema:\n\
+                 ```{fence}\n\
+                 {{\"verdict\":\"pass|changes|escalate\",\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true}}\n\
+                 ```",
+                req.prompt,
+                fence = crate::buzz::REVIEW_RESULT_FENCE,
+            )
+        } else {
+            req.prompt.clone()
+        };
+        let effective_cwd = if self.config.remote_mode {
+            self.config
+                .remote_cwd
+                .as_deref()
+                .unwrap_or(req.cwd.as_path())
+        } else {
+            req.cwd.as_path()
+        };
+        let mut args = vec![
+            "run".into(),
+            prompt,
+            "--provider".into(),
+            req.provider.clone(),
+            "--model".into(),
+            req.model.clone(),
+            "--mode".into(),
+            req.mode.clone(),
+        ];
+        for (k, v) in &req.extra_env {
+            args.push("--env".into());
+            args.push(format!("{k}={v}"));
+        }
+        args.extend([
+            "--cwd".into(),
+            effective_cwd.to_string_lossy().into_owned(),
+            "--title".into(),
+            req.title.clone(),
+            "--label".into(),
+            format!("{LABEL_RUN}={}", req.run_id),
+            "--label".into(),
+            format!("{LABEL_REVIEW}={review_label}"),
+            "--label".into(),
+            format!("{LABEL_SESSION}={}", req.session),
+            "--label".into(),
+            format!("{LABEL_ROLE}={}", req.role),
+            "--label".into(),
+            format!("{LABEL_HEAD}={}", req.head),
+            "--wait-timeout".into(),
+            req.wait_timeout.clone(),
+        ]);
+        if !self.config.remote_mode {
+            args.extend([
+                "--new-workspace".into(),
+                "local".into(),
+                "--output-schema".into(),
+                req.schema_path.to_string_lossy().into_owned(),
+            ]);
+        }
+        // Allow slightly longer than wait_timeout (minimum 16m) so paseo exits cleanly.
+        let cmd_timeout = parse_wait_timeout_secs(&req.wait_timeout)
+            .map(|secs| Duration::from_secs(secs.saturating_add(60)))
+            .unwrap_or_else(|| Duration::from_secs(16 * 60))
+            .max(Duration::from_secs(16 * 60));
+        let raw = self.invoke(args, cmd_timeout).await?;
+        if self.config.remote_mode {
+            if let Some(text) = raw
+                .get("output")
+                .or_else(|| raw.get("text"))
+                .or_else(|| raw.get("result"))
+                .and_then(Value::as_str)
+            {
+                if let Some(verdict) =
+                    crate::buzz::extract_fenced_json(text, crate::buzz::REVIEW_RESULT_FENCE)
+                {
+                    return Ok(verdict);
+                }
+            }
+            if let Some(id_str) = raw.get("agentId").and_then(Value::as_str) {
+                if let Ok(agent_id) = Uuid::parse_str(id_str) {
+                    if let Ok(logs) = self.agent_logs(agent_id, 50).await {
+                        if let Some(verdict) = parse_remote_review_from_logs(&logs.items) {
+                            return Ok(verdict);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    async fn launch_builder_watcher(
+        &self,
+        req: &LaunchWatcherRequest,
+    ) -> AdapterResult<WatcherSessionResult> {
+        let mut args = vec![
+            "run".into(),
+            req.prompt.clone(),
+            "--provider".into(),
+            req.provider.clone(),
+            "--model".into(),
+            req.model.clone(),
+            "--mode".into(),
+            req.mode.clone(),
+            "--cwd".into(),
+            req.cwd.to_string_lossy().into_owned(),
+            "--title".into(),
+            req.title.clone(),
+            "--new-workspace".into(),
+            "local".into(),
+            "--label".into(),
+            format!("{LABEL_RUN}={}", req.run_id),
+            "--label".into(),
+            format!("{LABEL_WATCHER_RUN}={}", req.run_id),
+            "--label".into(),
+            format!("{LABEL_ROLE}=builder-watcher"),
+            "--output-schema".into(),
+            req.schema_path.to_string_lossy().into_owned(),
+            "--wait-timeout".into(),
+            req.wait_timeout.clone(),
+        ];
+        for (key, value) in &req.extra_labels {
+            args.push("--label".into());
+            args.push(format!("{key}={value}"));
+        }
+        let payload = self.invoke(args, Duration::from_secs(6 * 60)).await?;
+        let mut agent_id = payload
+            .get("agentId")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok());
+        if agent_id.is_none() {
+            let mut wanted = BTreeMap::new();
+            wanted.insert(LABEL_WATCHER_RUN.to_string(), req.run_id.to_string());
+            if let Ok(sessions) = self
+                .query_sessions(&["--global", "--all"], &wanted, &wanted)
+                .await
+            {
+                agent_id = sessions
+                    .into_iter()
+                    .find_map(|s| Uuid::parse_str(&s.id).ok());
+            }
+        }
+        Ok(WatcherSessionResult { agent_id, payload })
+    }
+
+    async fn launch_structured_turn(
+        &self,
+        req: &LaunchStructuredTurnRequest,
+    ) -> AdapterResult<StructuredTurnResult> {
+        let role = req.role.trim();
+        if role.is_empty()
+            || !role
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(AdapterError::refused(
+                None,
+                "Invalid structured turn role label",
+            ));
+        }
+        let effective_cwd = if self.config.remote_mode {
+            self.config
+                .remote_cwd
+                .as_deref()
+                .unwrap_or(req.cwd.as_path())
+        } else {
+            req.cwd.as_path()
+        };
+        let prompt = if self.config.remote_mode {
+            format!(
+                "{}\n\nReply with a fenced `order-up-json` JSON object matching the required output schema.",
+                req.prompt
+            )
+        } else {
+            req.prompt.clone()
+        };
+        let mut args = vec![
+            "run".into(),
+            prompt,
+            "--provider".into(),
+            req.provider.clone(),
+            "--model".into(),
+            req.model.clone(),
+            "--mode".into(),
+            req.mode.clone(),
+            "--cwd".into(),
+            effective_cwd.to_string_lossy().into_owned(),
+            "--title".into(),
+            req.title.clone(),
+            "--label".into(),
+            format!("{LABEL_RUN}={}", req.run_id),
+            "--label".into(),
+            format!("{LABEL_SESSION}={}", req.session),
+            "--label".into(),
+            format!("{LABEL_ROLE}={role}"),
+            "--wait-timeout".into(),
+            req.wait_timeout.clone(),
+        ];
+        if !self.config.remote_mode {
+            args.extend([
+                "--new-workspace".into(),
+                "local".into(),
+                "--output-schema".into(),
+                req.schema_path.to_string_lossy().into_owned(),
+            ]);
+        }
+        for (key, value) in &req.extra_labels {
+            args.push("--label".into());
+            args.push(format!("{key}={value}"));
+        }
+        let raw_payload = self.invoke(args, Duration::from_secs(10 * 60)).await?;
+        let mut agent_id = raw_payload
+            .get("agentId")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok());
+        if agent_id.is_none() {
+            let mut wanted = BTreeMap::new();
+            wanted.insert(LABEL_RUN.to_string(), req.run_id.to_string());
+            wanted.insert(LABEL_SESSION.to_string(), req.session.to_string());
+            if let Ok(sessions) = self
+                .query_sessions(&["--global", "--all"], &wanted, &wanted)
+                .await
+            {
+                agent_id = sessions
+                    .into_iter()
+                    .find_map(|s| Uuid::parse_str(&s.id).ok());
+            }
+        }
+        let payload = if self.config.remote_mode {
+            let mut recovered = raw_payload
+                .get("output")
+                .or_else(|| raw_payload.get("text"))
+                .or_else(|| raw_payload.get("result"))
+                .and_then(Value::as_str)
+                .and_then(|text| crate::buzz::extract_fenced_json(text, "order-up-json"));
+            if recovered.is_none() {
+                if let Some(id) = agent_id {
+                    if let Ok(logs) = self.agent_logs(id, 50).await {
+                        recovered = logs
+                            .items
+                            .iter()
+                            .rev()
+                            .filter(|it| {
+                                it.get("type").and_then(Value::as_str) == Some("assistant_message")
+                            })
+                            .filter_map(|it| it.get("text").and_then(Value::as_str))
+                            .find_map(|text| {
+                                crate::buzz::extract_fenced_json(text, "order-up-json")
+                            });
+                    }
+                }
+            }
+            recovered.unwrap_or(raw_payload)
+        } else {
+            raw_payload
+        };
+        Ok(StructuredTurnResult { agent_id, payload })
+    }
+
+    async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+        let _ = self
+            .invoke(
+                vec!["archive".into(), agent_id.to_string()],
+                self.config.timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn workspaces_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct WorkspaceEntry {
+            #[serde(alias = "workspaceId", alias = "id")]
+            workspace_id: String,
+            cwd: String,
+        }
+
+        let raw = self
+            .invoke(
+                vec!["workspace".into(), "ls".into(), "--background".into()],
+                self.config.timeout,
+            )
+            .await?;
+        let entries: Vec<WorkspaceEntry> = serde_json::from_value(raw).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo workspace ls output: {err}"))
+        })?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| Path::new(&entry.cwd) == cwd)
+            .map(|entry| entry.workspace_id)
+            .collect())
+    }
+
+    async fn archive_workspace(&self, workspace_id: &str) -> AdapterResult<()> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(AdapterError::refused(None, "Invalid Paseo workspace ID"));
+        }
+        let _ = self
+            .invoke(
+                vec!["workspace".into(), "archive".into(), trimmed.to_owned()],
+                self.config.timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn projects_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct ProjectEntry {
+            #[serde(alias = "projectId", alias = "id")]
+            project_id: String,
+            #[serde(alias = "rootPath")]
+            path: String,
+        }
+
+        let raw = self
+            .invoke(vec!["project".into(), "ls".into()], self.config.timeout)
+            .await?;
+        let entries: Vec<ProjectEntry> = serde_json::from_value(raw).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo project ls output: {err}"))
+        })?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| Path::new(&entry.path) == cwd)
+            .map(|entry| entry.project_id)
+            .collect())
+    }
+
+    async fn delete_project(&self, project_id: &str) -> AdapterResult<()> {
+        let trimmed = project_id.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(AdapterError::refused(None, "Invalid Paseo project ID"));
+        }
+        let _ = self
+            .invoke(
+                vec!["project".into(), "delete".into(), trimmed.to_owned()],
+                self.config.timeout,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+fn parse_wait_timeout_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(s) = trimmed.strip_suffix('s') {
+        s.parse::<u64>().ok()
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        m.parse::<u64>().ok().map(|v| v.saturating_mul(60))
+    } else if let Some(h) = trimmed.strip_suffix('h') {
+        h.parse::<u64>().ok().map(|v| v.saturating_mul(3600))
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod remote_paseo_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hosted_paseo_uses_image_cli_and_keeps_local_default() {
+        let hosted = PaseoConfig::hosted("/home/paseo/.paseo");
+        assert!(hosted.remote_mode);
+        assert_eq!(hosted.cli_path, Path::new("paseo"));
+        assert_eq!(hosted.home_dir, Path::new("/home/paseo/.paseo"));
+        let local = PaseoConfig::new("/tmp/paseo");
+        assert!(!local.remote_mode);
+        assert_eq!(local.cli_path, Path::new(DEFAULT_PASEO_CLI));
+    }
+
+    #[test]
+    fn parse_remote_coder_and_review_from_paseo_logs() {
+        let sha = "b".repeat(40);
+        let items = vec![
+            json!({ "type": "user_message", "text": "implement feature" }),
+            json!({
+                "type": "assistant_message",
+                "text": format!(
+                    "Pushed branch and opened draft PR.\n```order-up-result\n{{\"status\":\"done\",\"head\":\"{sha}\",\"branch\":\"order-up/pa-1\",\"pr_url\":\"https://github.com/example/buzz/pull/99\"}}\n```"
+                )
+            }),
+        ];
+        assert_eq!(
+            parse_remote_coder_from_logs(&items),
+            crate::buzz::CoderThreadState::Done(RemoteCandidateRef {
+                head: sha,
+                branch: "order-up/pa-1".to_owned(),
+                pr_url: Some("https://github.com/example/buzz/pull/99".to_owned()),
+            })
+        );
+
+        let review_items = vec![json!({
+            "type": "assistant_message",
+            "text": "Looks clean.\n```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"},\"within_task_scope\":true}\n```"
+        })];
+        let verdict = parse_remote_review_from_logs(&review_items).expect("verdict");
+        assert_eq!(verdict.get("verdict").and_then(Value::as_str), Some("pass"));
+    }
+
+    #[test]
+    fn extract_attempt_events_handles_paseo_and_buzz_with_stable_dedup_ids() {
+        let paseo_items = vec![
+            json!({
+                "type": "tool_call",
+                "id": "call-1",
+                "name": "read_file",
+                "status": "completed",
+                "input": { "path": "crates/order-up-db/src/harness.rs" },
+                "timestamp": "2026-12-14T15:00:00Z"
+            }),
+            json!({
+                "type": "tool_call",
+                "name": "bash",
+                "status": "failed",
+                "input": { "command": "cargo test -p order-up-db" },
+                "error": "1 test failed"
+            }),
+            json!({
+                "type": "assistant_message",
+                "text": "Saved progress.\n```order-up-checkpoint\n{\"completed_steps\":[\"schema\"],\"next_step\":\"wire controller\"}\n```"
+            }),
+        ];
+        let events = extract_attempt_events(&paseo_items);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].source, "paseo_tool");
+        assert_eq!(events[0].source_event_id, "paseo:tool:call-1");
+        assert_eq!(
+            events[0].target.as_deref(),
+            Some("crates/order-up-db/src/harness.rs")
+        );
+        assert_eq!(events[0].status.as_deref(), Some("ok"));
+        assert_eq!(events[1].status.as_deref(), Some("fail"));
+        assert!(events[1].summary.contains("1 test failed"));
+        assert_eq!(events[2].kind, "checkpoint");
+
+        // Sliding window containing the last 2 items produces identical source_event_ids.
+        let tail_events = extract_attempt_events(&paseo_items[1..]);
+        assert_eq!(tail_events[0].source_event_id, events[1].source_event_id);
+        assert_eq!(tail_events[1].source_event_id, events[2].source_event_id);
+
+        // Buzz relay thread items.
+        let buzz_items = vec![
+            json!({
+                "id": "a".repeat(64),
+                "pubkey": "b".repeat(64),
+                "content": "Working on step 1",
+                "created_at": 1797193452
+            }),
+            json!({
+                "id": "c".repeat(64),
+                "pubkey": "b".repeat(64),
+                "content": "Checkpoint:\n```order-up-checkpoint\n{\"next_step\":\"run tests\"}\n```",
+                "created_at": 1797193500
+            }),
+        ];
+        let buzz_events = extract_attempt_events(&buzz_items);
+        assert_eq!(buzz_events.len(), 2);
+        assert_eq!(buzz_events[0].source, "buzz_thread");
+        assert_eq!(buzz_events[0].kind, "note");
+        assert_eq!(
+            buzz_events[0].source_event_id,
+            format!("buzz:{}", "a".repeat(64))
+        );
+        assert_eq!(buzz_events[1].kind, "checkpoint");
+        assert_eq!(buzz_events[1].status.as_deref(), Some("ok"));
+    }
+}

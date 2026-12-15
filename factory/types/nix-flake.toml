@@ -1,0 +1,24 @@
+# Any repository with a Nix flake: fast scoped PR flake evaluation (`flake-eval`),
+# plus scheduled/extended/pre-release full `nix flake check`. Add the project's
+# own test command as a stage in its `.order-up.toml`.
+version = 1
+description = "Repository with a Nix flake (scoped PR flake-eval + scheduled flake-check)"
+
+[scope]
+ignore = ["**/*.md", "docs/**", "LICENSE*"]
+escalate_all = ["flake.nix", "flake.lock"]
+
+[stages.flake-eval]
+name = "Flake evaluation check"
+trigger = ["verification"]
+argv = ["nix", "flake", "check", "--no-build", "--no-update-lock-file"]
+hours = 1
+paths = ["**/*.nix", "flake.nix", "flake.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.flake-check]
+name = "Full Linux flake checks"
+trigger = ["extended", "scheduled", "pre-release"]
+argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
+hours = 3
+exclusive = true

@@ -1,0 +1,21 @@
+# Example enrolled repositories for order up. Each target enrolls a repository:
+# its inbox project, base branch, commit status context, and deployment policy.
+# Checks and stages live in the repository's own `.order-up.toml` manifest.
+# Override with your site's own `projects.toml` via `--projects` or `config.json`.
+version = 2
+
+[targets.order-up]
+name = "order up"
+project = "OPS"
+repository = "example/order-up"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Autodeploys user-space server, board, and Paseo plugin after merge to main. NixOS module updates deploy through your host configuration flake."
+
+[targets.demo]
+name = "Demo App"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Verified merges deploy to staging automatically. Production releases require fresh owner approval for the exact signed tag and commit."

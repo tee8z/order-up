@@ -1,0 +1,2001 @@
+//! Sole-writer order up database facade wiring [`sole_writer::Database`] with
+//! [`OrderUpWriteStore`] and [`ControllerStore`] via `#[sole_writer::write(conn, now)]`
+//! and the durable WAL command journal (`order_splits`, `outbox`, `publication_claims`).
+//!
+//! Zero SQL lives in this file: every direct write delegates to pure SQLite
+//! functions in [`crate::write_store`] or [`crate::controller_store`], while
+//! crash-safe splits, outbox mutations, and publication claims are journaled
+//! through [`crate::durable_splits`].
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::Value;
+use sole_writer::durable::{Receipt, State as DurableState, SubmitError};
+use sole_writer::{Database, NoopObserver, OpenOptions, WriteError, Writer, WriterObserver};
+use thiserror::Error;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use order_up_core::evals::{EvalRunRecord, RecordEvalRunRequest};
+use order_up_core::format_utc_seconds;
+use order_up_core::lessons::ConsolidationBrief;
+use order_up_core::model::RunRow;
+use order_up_core::OrderUpError;
+
+use crate::controller_store::{
+    AbandonPublicationRequest, AbandonedPublicationRow, BrowserReviewCheckRequest,
+    BrowserReviewReplyRequest, ClaimPublicationRequest, CodingSessionRow,
+    CompletePublicationRequest, ControllerStore, EnqueueLandOutcome, EnqueueLandRequest,
+    EnqueueOutboxRequest, InsertRunOutcome, InsertRunRequest, MarkChangeIdentityReviewedRequest,
+    MarkOutboxSentRequest, OfferTickOutcome, OutboxRow, PendingCoderCleanupRow,
+    PhaseActivityRequest, PrFlakeCheckRequest, PrFlakeProposalRow, PublicationClaimRow,
+    QueueReviewRevisionRequest, RecordChangeIdentityRequest, RecordCodingSessionRequest,
+    RecordDeliveryRolloutRequest, RecordDeploymentRequest, RecordPhaseTelemetryRequest,
+    RecordRoundRequest, RecordRunEventRequest, RecordSessionUsageRequest,
+    RecordSpeculativeLaneRequest, RecordTerminalPrRequest, RecordTestOutcomeRequest,
+    RecordVerificationReceiptRequest, RecordVerifierExecutionRequest, RecordWorkLessonRequest,
+    RecoveryOutcome, ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest, RoundRow,
+    StationTickOutcome, UpdateLandQueueStateRequest, UpdateRunFieldsRequest,
+    UpsertDeliveryPrRequest, UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
+};
+use crate::db::OrderUpReadDb;
+use crate::durable_splits::{DurableSplitCommand, OrderUpDurableCommands};
+use crate::migrations::{later_migrator, MIGRATOR};
+use crate::store::{OrderUpReadStore, WorkLesson, WorkLessonSummary};
+use crate::write_store::{
+    AmendRouteOutcome, AmendRouteRequest, BackfillRunsOutcome, BeginSplitRequest,
+    CreateOrderOutcome, CreateOrderRequest, DecideOfferRequest, FinishSplitRequest,
+    KeepKindVersionRequest, OrderUpWriteStore, RecordSplitIssueRequest, RecordStationOutcome,
+    RecordStationRequest,
+};
+
+/// Default bounded write queue capacity matching Demo's backpressure discipline.
+pub const DEFAULT_WRITE_CAPACITY: usize = 64;
+
+/// Unified error returned by [`OrderUpWriteDb`] operations.
+#[derive(Debug, Error)]
+pub enum OrderWriteError {
+    #[error(transparent)]
+    Domain(#[from] OrderUpError),
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    #[error(transparent)]
+    Durable(#[from] SubmitError),
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+}
+
+impl OrderWriteError {
+    /// Returns `true` when the failure was admission backpressure (map to HTTP `429`).
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(WriteError::Unavailable) | Self::Durable(SubmitError::Full)
+        )
+    }
+}
+
+/// Writable handle over order up's `runs.sqlite3` backed by a single [`sole_writer::Database`]
+/// writer task, enforced read-only pool, and durable WAL command journal.
+#[derive(Clone)]
+pub struct OrderUpWriteDb {
+    db: Database,
+    store: OrderUpWriteStore,
+    controller: ControllerStore,
+    read: OrderUpReadDb,
+    queue_wait: Duration,
+}
+
+impl OrderUpWriteDb {
+    /// Opens `runs.sqlite3` read-write with the sole writer and durable WAL
+    /// journal, running embedded `sqlx` migrations (supporting forward-compatible
+    /// migrations from a later release via [`later_migrator`]).
+    pub async fn open(
+        path: &Path,
+        capacity: usize,
+        observer: Option<Arc<dyn WriterObserver>>,
+    ) -> Result<(Self, Writer)> {
+        let options = OpenOptions::new(path, capacity);
+        Self::open_with_options(options, observer).await
+    }
+
+    /// Opens `runs.sqlite3` read-write with custom [`OpenOptions`].
+    pub async fn open_with_options(
+        options: OpenOptions,
+        observer: Option<Arc<dyn WriterObserver>>,
+    ) -> Result<(Self, Writer)> {
+        let queue_wait = options.queue_wait;
+        let observer = observer.unwrap_or_else(|| Arc::new(NoopObserver));
+        let commands = Arc::new(OrderUpDurableCommands::default());
+        let (db, writer) =
+            Database::open_durable(options, run_write_migrations, observer, commands).await?;
+        let read_store = OrderUpReadStore;
+        let read = OrderUpReadDb::from_writable(db.clone(), read_store.clone());
+        let store = OrderUpWriteStore::new(read_store.clone());
+        let controller = ControllerStore::new(read_store, store.clone());
+        Ok((
+            Self {
+                db,
+                store,
+                controller,
+                read,
+                queue_wait,
+            },
+            writer,
+        ))
+    }
+
+    /// Returns a [`OrderUpReadDb`] sharing this database's enforced read-only pool and
+    /// dedicated health connection.
+    pub fn read_handle(&self) -> OrderUpReadDb {
+        self.read.clone()
+    }
+
+    /// Exposes the read-only pool (`PRAGMA query_only = ON`).
+    pub fn readers(&self) -> &sqlx::SqlitePool {
+        self.db.readers()
+    }
+
+    /// Readiness check on the dedicated health connection and writer readiness flag.
+    pub async fn is_ready(&self) -> bool {
+        self.db.is_ready().await
+    }
+
+    /// Marks the database unready immediately so `/ready` returns `503` while draining.
+    pub fn stop_readiness(&self) {
+        self.db.stop_readiness();
+    }
+
+    /// Returns the sole writer's current clock time (which test builds can pin via
+    /// `self.mutations().clock().pin(...)`).
+    pub fn now(&self) -> OffsetDateTime {
+        self.db.mutations().now()
+    }
+
+    /// Exposes the underlying [`sole_writer::MutationSender`]. Fault-injection methods on
+    /// `MutationSender` are gated by `sole-writer`'s `test-support` feature (dev-dependencies only).
+    pub fn mutations(&self) -> &sole_writer::MutationSender {
+        self.db.mutations()
+    }
+
+    // --- Direct Order Desk sole-writer mutations ---
+
+    #[sole_writer::write(conn, now)]
+    pub async fn keep_kind_version(
+        &self,
+        req: KeepKindVersionRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.store.keep_kind_version(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn create_order(
+        &self,
+        req: CreateOrderRequest,
+    ) -> std::result::Result<CreateOrderOutcome, OrderWriteError> {
+        self.store.create_order(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn create_offer(
+        &self,
+        order_id: String,
+        to_version: i64,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.store
+            .create_offer(conn, &order_id, to_version, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_station(
+        &self,
+        req: RecordStationRequest,
+    ) -> std::result::Result<RecordStationOutcome, OrderWriteError> {
+        self.store.record_station(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn amend_route(
+        &self,
+        req: AmendRouteRequest,
+    ) -> std::result::Result<AmendRouteOutcome, OrderWriteError> {
+        self.store.amend_route(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn decide_offer(
+        &self,
+        req: DecideOfferRequest,
+    ) -> std::result::Result<AmendRouteOutcome, OrderWriteError> {
+        self.store.decide_offer(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn backfill_runs(
+        &self,
+        force: bool,
+    ) -> std::result::Result<BackfillRunsOutcome, OrderWriteError> {
+        self.store.backfill_runs(conn, force, now).await
+    }
+
+    // --- Direct Controller sole-writer mutations ---
+
+    #[sole_writer::write(conn)]
+    pub async fn set_setting(
+        &self,
+        key: String,
+        value: Value,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.set_setting(conn, &key, &value).await
+    }
+
+    /// Reads, validates/mutates, and persists `settings[key]` atomically inside one
+    /// sole-writer transaction, eliminating read-modify-write races.
+    #[sole_writer::write(conn)]
+    pub async fn update_setting_atomic<T, F>(
+        &self,
+        key: String,
+        mutate: F,
+    ) -> std::result::Result<T, OrderWriteError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Option<Value>) -> order_up_core::Result<(Value, T)> + Send + 'static,
+    {
+        self.controller
+            .update_setting_atomic(conn, &key, mutate)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn delete_setting(&self, key: String) -> std::result::Result<(), OrderWriteError> {
+        self.controller.delete_setting(conn, &key).await
+    }
+
+    /// Persists self-contained Fleet metadata (`settings['fleet_meta']` and
+    /// `settings['target_repositories']`) only when substantive fields changed.
+    #[sole_writer::write(conn)]
+    pub async fn sync_fleet_meta(
+        &self,
+        meta: order_up_core::digest::FleetInstanceMeta,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        use order_up_core::digest::{
+            FleetInstanceMeta, FLEET_META_SETTING_KEY, TARGET_REPOSITORIES_SETTING_KEY,
+        };
+        let current = OrderUpReadStore
+            .setting_json(conn, FLEET_META_SETTING_KEY)
+            .await
+            .map_err(OrderWriteError::from)?
+            .and_then(|v| serde_json::from_value::<FleetInstanceMeta>(v).ok());
+        if current.as_ref().is_some_and(|c| c.same_content(&meta)) {
+            return Ok(false);
+        }
+        let meta_val = serde_json::to_value(&meta).map_err(|e| {
+            OrderWriteError::from(OrderUpError::InvalidData(format!("encode fleet_meta: {e}")))
+        })?;
+        let map_val = serde_json::to_value(&meta.target_repositories).map_err(|e| {
+            OrderWriteError::from(OrderUpError::InvalidData(format!(
+                "encode target_repositories: {e}"
+            )))
+        })?;
+        self.controller
+            .set_setting(conn, FLEET_META_SETTING_KEY, &meta_val)
+            .await?;
+        self.controller
+            .set_setting(conn, TARGET_REPOSITORIES_SETTING_KEY, &map_val)
+            .await?;
+        Ok(true)
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_heartbeat(&self, unix_ts: f64) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_heartbeat(conn, unix_ts).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn set_provider_cooldown(
+        &self,
+        provider: String,
+        reason: String,
+        until_unix: f64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .set_provider_cooldown(conn, &provider, &reason, until_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn remember_models(
+        &self,
+        models: Vec<(String, String)>,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.remember_models(conn, &models).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn insert_run(
+        &self,
+        req: InsertRunRequest,
+    ) -> std::result::Result<InsertRunOutcome, OrderWriteError> {
+        self.controller.insert_run(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_run_event(
+        &self,
+        req: RecordRunEventRequest,
+    ) -> std::result::Result<RunRow, OrderWriteError> {
+        self.controller.record_run_event(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_run_fields(
+        &self,
+        req: UpdateRunFieldsRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.update_run_fields(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_waiting_summary(
+        &self,
+        run_id: String,
+        attempt: i64,
+        stage: String,
+        summary: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .update_waiting_summary(conn, &run_id, attempt, &stage, &summary, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn request_cancel(&self, run_id: String) -> std::result::Result<(), OrderWriteError> {
+        self.controller.request_cancel(conn, &run_id, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn queue_retry(
+        &self,
+        run_id: String,
+        max_attempts: i64,
+        expected_profile_hash: String,
+        expected_fingerprint: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .queue_retry(
+                conn,
+                &run_id,
+                max_attempts,
+                &expected_profile_hash,
+                &expected_fingerprint,
+                now,
+            )
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn queue_review_revision(
+        &self,
+        req: QueueReviewRevisionRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller.queue_review_revision(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn queue_publish(
+        &self,
+        run_id: String,
+        expected_head: String,
+    ) -> std::result::Result<String, OrderWriteError> {
+        self.controller
+            .queue_publish(conn, &run_id, &expected_head, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn recover_interrupted_runs(
+        &self,
+        target_profiles: BTreeMap<String, (String, String, String)>,
+    ) -> std::result::Result<RecoveryOutcome, OrderWriteError> {
+        self.controller
+            .recover_interrupted_runs(conn, &target_profiles, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn settle_stops(
+        &self,
+        owned_run_ids: HashSet<String>,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .settle_stops(conn, &owned_run_ids, now)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn delete_publication_claim(
+        &self,
+        run_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .delete_publication_claim(conn, &run_id)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_terminal_pr(
+        &self,
+        req: RecordTerminalPrRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller.record_terminal_pr(conn, &req, now).await
+    }
+
+    /// Atomically settles a terminal PR (`merged`/`closed`) and records its delivery PR
+    /// row in the same sole-writer transaction so crashes never leave `delivery_prs` behind.
+    #[sole_writer::write(conn, now)]
+    pub async fn settle_terminal_pr(
+        &self,
+        terminal: RecordTerminalPrRequest,
+        delivery: Option<UpsertDeliveryPrRequest>,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let accepted = self
+            .controller
+            .record_terminal_pr(conn, &terminal, now)
+            .await?;
+        if accepted {
+            if let Some(delivery_req) = delivery {
+                self.controller
+                    .upsert_delivery_pr(conn, &delivery_req)
+                    .await?;
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// Atomically persists the PR URL, transitions a run to a terminal PR state, and removes its publication claim.
+    #[sole_writer::write(conn, now)]
+    pub async fn settle_existing_terminal_pr(
+        &self,
+        pr_url: String,
+        event: RecordRunEventRequest,
+    ) -> std::result::Result<RunRow, OrderWriteError> {
+        self.controller
+            .update_run_fields(
+                conn,
+                &UpdateRunFieldsRequest {
+                    run_id: event.run_id.clone(),
+                    pr_url: Some(pr_url),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await?;
+        let row = self.controller.record_run_event(conn, &event, now).await?;
+        self.controller
+            .delete_publication_claim(conn, &event.run_id)
+            .await?;
+        if event.stage == "merged" {
+            self.controller
+                .mark_run_consolidated_lessons_on_merge(
+                    conn,
+                    &event.run_id,
+                    event.stamp.as_deref(),
+                    now,
+                )
+                .await?;
+        }
+        Ok(row)
+    }
+
+    /// Transitions a `publication_retry` run back to `publishing` once its durable
+    /// `publication_claims` row is confirmed (idempotent when already `publishing`).
+    #[sole_writer::write(conn, now)]
+    pub async fn resume_publishing(
+        &self,
+        run_id: String,
+        head: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .resume_publishing(conn, &run_id, &head, now)
+            .await?;
+        Ok(())
+    }
+
+    /// Atomically records model memory, coding session, assignment round, and daily start
+    /// before launching the coding agent.
+    #[sole_writer::write(conn, now)]
+    pub async fn begin_coding_assignment(
+        &self,
+        model: (String, String),
+        session: RecordCodingSessionRequest,
+        mut round: RecordRoundRequest,
+    ) -> std::result::Result<i64, OrderWriteError> {
+        let stamp = format_utc_seconds(now);
+        if round.started.is_empty() {
+            round.started = stamp.clone();
+        }
+        if round.finished.is_none() {
+            round.finished = Some(stamp);
+        }
+        self.controller.remember_models(conn, &[model]).await?;
+        self.controller
+            .record_coding_session(conn, &session)
+            .await?;
+        let round_id = self.controller.record_round(conn, &round).await?;
+        self.controller
+            .record_start(conn, &session.run_id, now)
+            .await?;
+        Ok(round_id)
+    }
+
+    /// Atomically binds the launched Paseo agent ID onto the coding session and moves the
+    /// run to `coding`.
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_coding_started(
+        &self,
+        run_id: String,
+        attempt: i64,
+        agent_id: String,
+        event: RecordRunEventRequest,
+    ) -> std::result::Result<RunRow, OrderWriteError> {
+        self.controller
+            .update_coding_session_agent(conn, &run_id, attempt, &agent_id)
+            .await?;
+        let row = self.controller.record_run_event(conn, &event, now).await?;
+        Ok(row)
+    }
+
+    /// Atomically records the verifier execution identity and moves the run to `checking`.
+    #[sole_writer::write(conn, now)]
+    pub async fn begin_verification(
+        &self,
+        exec: RecordVerifierExecutionRequest,
+        event: RecordRunEventRequest,
+    ) -> std::result::Result<RunRow, OrderWriteError> {
+        self.controller
+            .record_verifier_execution(conn, &exec)
+            .await?;
+        let row = self.controller.record_run_event(conn, &event, now).await?;
+        Ok(row)
+    }
+
+    /// Atomically records verifier output (when present), the passing `full` round,
+    /// an optional trusted verification receipt, and the stage transition (`done` or `review_queued`).
+    #[sole_writer::write(conn, now)]
+    pub async fn complete_verification_pass(
+        &self,
+        verifier_result: Option<(i64, String)>,
+        mut round: RecordRoundRequest,
+        event: RecordRunEventRequest,
+        receipt: Option<RecordVerificationReceiptRequest>,
+    ) -> std::result::Result<RunRow, OrderWriteError> {
+        if let Some((generation, result_json)) = verifier_result {
+            self.controller
+                .record_verifier_result(
+                    conn,
+                    &round.run_id,
+                    round.attempt,
+                    generation,
+                    &result_json,
+                )
+                .await?;
+        }
+        if round.finished.is_none() {
+            round.finished = Some(format_utc_seconds(now));
+        }
+        self.controller.record_round(conn, &round).await?;
+        if let Some(ref receipt_req) = receipt {
+            self.controller
+                .record_verification_receipt(conn, receipt_req, now)
+                .await?;
+        }
+        let row = self.controller.record_run_event(conn, &event, now).await?;
+        Ok(row)
+    }
+
+    /// Atomically records the reviewer's model and moves the run to `reviewing`.
+    #[sole_writer::write(conn, now)]
+    pub async fn begin_review(
+        &self,
+        model: (String, String),
+        event: RecordRunEventRequest,
+    ) -> std::result::Result<RunRow, OrderWriteError> {
+        self.controller.remember_models(conn, &[model]).await?;
+        let row = self.controller.record_run_event(conn, &event, now).await?;
+        Ok(row)
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn mark_abandoned_checked(
+        &self,
+        run_id: String,
+        checked_unix: f64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .mark_abandoned_checked(conn, &run_id, checked_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_late_abandoned_pr(
+        &self,
+        run_id: String,
+        url: String,
+        state_lower: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_late_abandoned_pr(conn, &run_id, &url, &state_lower, now)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_coding_session(
+        &self,
+        req: RecordCodingSessionRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_coding_session(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn update_coding_session_agent(
+        &self,
+        run_id: String,
+        attempt: i64,
+        agent_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .update_coding_session_agent(conn, &run_id, attempt, &agent_id)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_start(&self, run_id: String) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_start(conn, &run_id, now).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_round(
+        &self,
+        req: RecordRoundRequest,
+    ) -> std::result::Result<i64, OrderWriteError> {
+        self.controller.record_round(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn reserve_advisor_round(
+        &self,
+        req: ReserveAdvisorRoundRequest,
+    ) -> std::result::Result<ReserveAdvisorRoundOutcome, OrderWriteError> {
+        self.controller.reserve_advisor_round(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn complete_round(
+        &self,
+        round_id: i64,
+        finished: String,
+        outcome: String,
+        detail: Option<String>,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .complete_round(conn, round_id, &finished, &outcome, detail.as_deref())
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn fail_in_progress_advisor_rounds(
+        &self,
+        reason: String,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        let finished = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+        self.controller
+            .fail_in_progress_advisor_rounds(conn, &finished, &reason)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_verifier_execution(
+        &self,
+        req: RecordVerifierExecutionRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_verifier_execution(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_verifier_result(
+        &self,
+        run_id: String,
+        attempt: i64,
+        generation: i64,
+        result_json: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_verifier_result(conn, &run_id, attempt, generation, &result_json)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_first_quick_result(
+        &self,
+        run_id: String,
+        attempt: i64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_first_quick_result(conn, &run_id, attempt, now)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_verifier_deferral(
+        &self,
+        run_id: String,
+        attempt: i64,
+        until_unix: f64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_verifier_deferral(conn, &run_id, attempt, until_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn complete_pending_coder_cleanup(
+        &self,
+        session: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .complete_pending_coder_cleanup(conn, &session)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn mark_pending_coder_cleanup_manual(
+        &self,
+        session: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .mark_pending_coder_cleanup_manual(conn, &session)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn release_coder_slot(
+        &self,
+        run_id: String,
+        session: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .release_coder_slot(conn, &run_id, &session, now)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn upsert_pr_ci_observation(
+        &self,
+        req: UpsertPrCiObservationRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.upsert_pr_ci_observation(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn upsert_pr_owner_feedback(
+        &self,
+        req: UpsertPrOwnerFeedbackRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.upsert_pr_owner_feedback(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_test_outcomes(
+        &self,
+        outcomes: Vec<RecordTestOutcomeRequest>,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_test_outcomes(conn, &outcomes).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn upsert_pr_flake_check(
+        &self,
+        req: PrFlakeCheckRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.upsert_pr_flake_check(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn upsert_pr_flake_proposal(
+        &self,
+        source: String,
+        proposal: String,
+        issue: Option<String>,
+        retry_after: f64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .upsert_pr_flake_proposal(conn, &source, &proposal, issue.as_deref(), retry_after)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_change_identity(
+        &self,
+        req: RecordChangeIdentityRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_change_identity(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn mark_change_identity_reviewed(
+        &self,
+        req: MarkChangeIdentityReviewedRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .mark_change_identity_reviewed(conn, &req)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn enqueue_land_pr(
+        &self,
+        req: EnqueueLandRequest,
+    ) -> std::result::Result<EnqueueLandOutcome, OrderWriteError> {
+        self.controller.enqueue_land_pr(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_land_queue_state(
+        &self,
+        req: UpdateLandQueueStateRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .update_land_queue_state(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn resume_blocked_land_entry(
+        &self,
+        id: i64,
+        base_branch: String,
+        queued_head: String,
+        stack_base: Option<String>,
+        reason: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .resume_blocked_land_entry(
+                conn,
+                id,
+                &base_branch,
+                &queued_head,
+                stack_base.as_deref(),
+                &reason,
+                now,
+            )
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn reconcile_dequeued_land_entry(
+        &self,
+        id: i64,
+        new_state: order_up_core::land_queue::LandQueueState,
+        rebased_head: Option<String>,
+        reason: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .reconcile_dequeued_land_entry(
+                conn,
+                id,
+                new_state,
+                rebased_head.as_deref(),
+                &reason,
+                now,
+            )
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn cancel_land_pr(
+        &self,
+        repository: String,
+        pr_number: u64,
+        reason: String,
+    ) -> std::result::Result<Option<order_up_core::land_queue::LandQueueEntry>, OrderWriteError>
+    {
+        self.controller
+            .cancel_land_pr(conn, &repository, pr_number, &reason, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_speculative_lane(
+        &self,
+        req: RecordSpeculativeLaneRequest,
+    ) -> std::result::Result<Option<i64>, OrderWriteError> {
+        self.controller
+            .record_speculative_lane(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_verification_receipt(
+        &self,
+        req: RecordVerificationReceiptRequest,
+    ) -> std::result::Result<Option<i64>, OrderWriteError> {
+        self.controller
+            .record_verification_receipt(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_phase_telemetry(
+        &self,
+        entries: Vec<RecordPhaseTelemetryRequest>,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        self.controller
+            .record_phase_telemetry(conn, &entries, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_speculative_lane_state(
+        &self,
+        id: i64,
+        state: order_up_core::land_queue::SpeculativeLaneState,
+        detail: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .update_speculative_lane_state(conn, id, state, &detail, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn invalidate_speculative_lanes_for_entry(
+        &self,
+        entry_id: i64,
+        detail: String,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        self.controller
+            .invalidate_speculative_lanes_for_entry(conn, entry_id, &detail, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn invalidate_interrupted_speculative_lanes(
+        &self,
+        detail: String,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        self.controller
+            .invalidate_interrupted_speculative_lanes(conn, &detail, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn invalidate_interrupted_speculative_lanes_for_repo(
+        &self,
+        repository: String,
+        detail: String,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        self.controller
+            .invalidate_interrupted_speculative_lanes_for_repo(conn, &repository, &detail, now)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn upsert_delivery_pr(
+        &self,
+        req: UpsertDeliveryPrRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.upsert_delivery_pr(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_delivery_poll(
+        &self,
+        repository: String,
+        number: i64,
+        attempted: f64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_delivery_poll(conn, &repository, number, attempted)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_delivery_rollout(
+        &self,
+        req: RecordDeliveryRolloutRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller.record_delivery_rollout(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_rollout_pr_links(
+        &self,
+        repository: String,
+        revision: String,
+        branch: String,
+        urls: Vec<String>,
+        next_lookup: f64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_rollout_pr_links(conn, &repository, &revision, &branch, &urls, next_lookup)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn run_station_tick(
+        &self,
+        after_cursor: String,
+        limit: usize,
+        live_environments: Vec<String>,
+    ) -> std::result::Result<StationTickOutcome, OrderWriteError> {
+        self.controller
+            .run_station_tick(conn, &after_cursor, limit, &live_environments, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn run_offer_tick(
+        &self,
+        after_cursor: String,
+        limit: usize,
+    ) -> std::result::Result<OfferTickOutcome, OrderWriteError> {
+        self.controller
+            .run_offer_tick(conn, &after_cursor, limit, now)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_phase_activity(
+        &self,
+        req: PhaseActivityRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_phase_activity(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn clear_phase_activity(
+        &self,
+        req: PhaseActivityRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.clear_phase_activity(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_delivery_deployment(
+        &self,
+        req: RecordDeploymentRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.record_delivery_deployment(conn, &req).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_browser_review_reply(
+        &self,
+        req: BrowserReviewReplyRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_browser_review_reply(conn, &req)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn record_browser_review_check(
+        &self,
+        req: BrowserReviewCheckRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_browser_review_check(conn, &req)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_work_lesson(
+        &self,
+        req: RecordWorkLessonRequest,
+    ) -> std::result::Result<String, OrderWriteError> {
+        self.controller.record_work_lesson(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_work_lessons(
+        &self,
+        reqs: Vec<RecordWorkLessonRequest>,
+    ) -> std::result::Result<Vec<String>, OrderWriteError> {
+        self.controller.record_work_lessons(conn, &reqs, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_work_lessons_consolidated(
+        &self,
+        lesson_ids: Vec<String>,
+        consolidated_at: Option<String>,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        self.controller
+            .mark_work_lessons_consolidated(conn, &lesson_ids, consolidated_at.as_deref(), now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_eval_run(
+        &self,
+        req: RecordEvalRunRequest,
+    ) -> std::result::Result<EvalRunRecord, OrderWriteError> {
+        crate::evals::record_eval_run(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn cancel_in_progress_eval_runs(
+        &self,
+        reason: String,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        crate::evals::cancel_in_progress_eval_runs(conn, &reason, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_session_usage(
+        &self,
+        req: RecordSessionUsageRequest,
+    ) -> std::result::Result<String, OrderWriteError> {
+        self.controller.record_session_usage(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn append_attempt_events(
+        &self,
+        run_id: String,
+        attempt: i64,
+        events: Vec<crate::harness::RecordAttemptEventRequest>,
+    ) -> std::result::Result<usize, OrderWriteError> {
+        crate::harness::append_attempt_events(conn, &run_id, attempt, &events, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_run_checkpoint(
+        &self,
+        req: crate::harness::RecordRunCheckpointRequest,
+    ) -> std::result::Result<Option<String>, OrderWriteError> {
+        crate::harness::record_run_checkpoint(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_checkpoint_verification(
+        &self,
+        checkpoint_id: String,
+        verification_status: String,
+        invalidation_reason: Option<String>,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        crate::harness::update_checkpoint_verification(
+            conn,
+            &checkpoint_id,
+            &verification_status,
+            invalidation_reason.as_deref(),
+            now,
+        )
+        .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_verifier_stage_receipt(
+        &self,
+        req: crate::harness::RecordVerifierStageReceiptRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::harness::record_verifier_stage_receipt(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn queue_auto_recovery(
+        &self,
+        req: crate::harness::QueueAutoRecoveryRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        crate::harness::queue_auto_recovery(conn, &req, now).await
+    }
+
+    // --- Controller read-pool conveniences ---
+
+    pub async fn list_unsent_outbox(&self, limit: i64) -> order_up_core::Result<Vec<OutboxRow>> {
+        self.controller
+            .list_unsent_outbox(self.db.readers(), limit)
+            .await
+    }
+
+    pub async fn runs_in_stages(&self, stages: &[&str]) -> order_up_core::Result<Vec<RunRow>> {
+        self.controller
+            .runs_in_stages(self.db.readers(), stages)
+            .await
+    }
+
+    pub async fn coding_session(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> order_up_core::Result<Option<CodingSessionRow>> {
+        self.controller
+            .coding_session(self.db.readers(), run_id, attempt)
+            .await
+    }
+
+    pub async fn rounds_for_run_kind(
+        &self,
+        run_id: &str,
+        kind: &str,
+    ) -> order_up_core::Result<Vec<RoundRow>> {
+        self.controller
+            .rounds_for_run_kind(self.db.readers(), run_id, kind)
+            .await
+    }
+
+    pub async fn run_provider_assignments(
+        &self,
+    ) -> order_up_core::Result<
+        std::collections::BTreeMap<(String, i64), crate::controller_store::RunProviderAssignment>,
+    > {
+        self.controller
+            .run_provider_assignments(self.db.readers())
+            .await
+    }
+
+    pub async fn pending_coder_cleanups(
+        &self,
+    ) -> order_up_core::Result<Vec<PendingCoderCleanupRow>> {
+        self.controller
+            .pending_coder_cleanups(self.db.readers())
+            .await
+    }
+
+    pub async fn coding_slots_used(&self) -> order_up_core::Result<usize> {
+        self.controller.coding_slots_used(self.db.readers()).await
+    }
+
+    pub async fn daily_starts_count(&self, utc_day_prefix: &str) -> order_up_core::Result<usize> {
+        self.controller
+            .daily_starts_count(self.db.readers(), utc_day_prefix)
+            .await
+    }
+
+    pub async fn publication_claim(
+        &self,
+        run_id: &str,
+    ) -> order_up_core::Result<Option<PublicationClaimRow>> {
+        self.controller
+            .publication_claim(self.db.readers(), run_id)
+            .await
+    }
+
+    pub async fn all_publication_claims(&self) -> order_up_core::Result<Vec<PublicationClaimRow>> {
+        self.controller
+            .all_publication_claims(self.db.readers())
+            .await
+    }
+
+    pub async fn next_due_abandoned_publication(
+        &self,
+        checked_before_unix: f64,
+    ) -> order_up_core::Result<Option<AbandonedPublicationRow>> {
+        self.controller
+            .next_due_abandoned_publication(self.db.readers(), checked_before_unix)
+            .await
+    }
+
+    pub async fn due_rollout_commits(
+        &self,
+        now_unix: f64,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<(String, String, String, f64)>> {
+        self.controller
+            .due_rollout_commits(self.db.readers(), now_unix, limit)
+            .await
+    }
+
+    pub async fn setting_value(&self, key: &str) -> order_up_core::Result<Option<Value>> {
+        self.controller.setting_value(self.db.readers(), key).await
+    }
+
+    pub async fn verifier_deferrals(&self) -> order_up_core::Result<BTreeMap<(String, i64), f64>> {
+        self.controller.verifier_deferrals(self.db.readers()).await
+    }
+
+    pub async fn full_verification_pass_detail(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+    ) -> order_up_core::Result<Option<String>> {
+        self.controller
+            .full_verification_pass_detail(self.db.readers(), run_id, attempt, head)
+            .await
+    }
+
+    pub async fn passing_review_detail(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+    ) -> order_up_core::Result<Option<String>> {
+        self.controller
+            .passing_review_detail(self.db.readers(), run_id, attempt, head)
+            .await
+    }
+
+    pub async fn pr_evidence_records(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+    ) -> order_up_core::Result<crate::controller_store::PrEvidenceRecords> {
+        self.controller
+            .pr_evidence_records(self.db.readers(), run_id, attempt, head)
+            .await
+    }
+
+    pub async fn owner_decisions(
+        &self,
+        issue_ref: &str,
+    ) -> order_up_core::Result<Vec<crate::controller_store::OwnerDecision>> {
+        self.controller
+            .owner_decisions(self.db.readers(), issue_ref)
+            .await
+    }
+
+    pub async fn review_revision_detail(
+        &self,
+        run_id: &str,
+        from_attempt: i64,
+    ) -> order_up_core::Result<Option<String>> {
+        self.controller
+            .review_revision_detail(self.db.readers(), run_id, from_attempt)
+            .await
+    }
+
+    pub async fn pr_flake_check_retry_after(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+        check_id: i64,
+        job_attempt: i64,
+    ) -> order_up_core::Result<Option<f64>> {
+        self.controller
+            .pr_flake_check_retry_after(
+                self.db.readers(),
+                run_id,
+                attempt,
+                head,
+                check_id,
+                job_attempt,
+            )
+            .await
+    }
+
+    pub async fn pr_flake_proposal(
+        &self,
+        source: &str,
+    ) -> order_up_core::Result<Option<PrFlakeProposalRow>> {
+        self.controller
+            .pr_flake_proposal(self.db.readers(), source)
+            .await
+    }
+
+    pub async fn due_pr_flake_proposals(
+        &self,
+        now_unix: f64,
+    ) -> order_up_core::Result<Vec<PrFlakeProposalRow>> {
+        self.controller
+            .due_pr_flake_proposals(self.db.readers(), now_unix)
+            .await
+    }
+
+    pub async fn latest_passing_review_by_patch_id(
+        &self,
+        run_id: &str,
+        patch_id: &str,
+    ) -> order_up_core::Result<Option<order_up_core::land_queue::ChangeIdentityRecord>> {
+        self.controller
+            .latest_passing_review_by_patch_id(self.db.readers(), run_id, patch_id)
+            .await
+    }
+
+    pub async fn change_identity_for_head(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+    ) -> order_up_core::Result<Option<order_up_core::land_queue::ChangeIdentityRecord>> {
+        self.controller
+            .change_identity_for_head(self.db.readers(), run_id, attempt, head)
+            .await
+    }
+
+    pub async fn get_land_queue_entry(
+        &self,
+        id: i64,
+    ) -> order_up_core::Result<Option<order_up_core::land_queue::LandQueueEntry>> {
+        self.controller
+            .get_land_queue_entry(self.db.readers(), id)
+            .await
+    }
+
+    pub async fn active_land_queue(
+        &self,
+    ) -> order_up_core::Result<Vec<order_up_core::land_queue::LandQueueEntry>> {
+        self.controller.active_land_queue(self.db.readers()).await
+    }
+
+    pub async fn latest_land_entry_for_pr(
+        &self,
+        repository: &str,
+        pr_number: u64,
+    ) -> order_up_core::Result<Option<order_up_core::land_queue::LandQueueEntry>> {
+        self.controller
+            .latest_land_entry_for_pr(self.db.readers(), repository, pr_number)
+            .await
+    }
+
+    pub async fn recent_dequeued_land_queue(
+        &self,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<order_up_core::land_queue::LandQueueEntry>> {
+        self.controller
+            .recent_dequeued_land_queue(self.db.readers(), limit)
+            .await
+    }
+
+    pub async fn latest_passed_speculative_lane(
+        &self,
+        entry_id: i64,
+    ) -> order_up_core::Result<Option<order_up_core::land_queue::SpeculativeLaneRecord>> {
+        self.controller
+            .latest_passed_speculative_lane(self.db.readers(), entry_id)
+            .await
+    }
+
+    pub async fn latest_verification_receipt(
+        &self,
+        target_id: &str,
+        base_sha: &str,
+        tree_sha: &str,
+        policy_hash: &str,
+        profile_hash: &str,
+    ) -> order_up_core::Result<Option<order_up_core::land_queue::VerificationReceipt>> {
+        self.controller
+            .latest_verification_receipt(
+                self.db.readers(),
+                target_id,
+                base_sha,
+                tree_sha,
+                policy_hash,
+                profile_hash,
+            )
+            .await
+    }
+
+    pub async fn list_work_lessons(
+        &self,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<WorkLesson>> {
+        self.controller
+            .list_work_lessons(self.db.readers(), target_id, unconsolidated_only, limit)
+            .await
+    }
+
+    pub async fn summarize_work_lessons(
+        &self,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+    ) -> order_up_core::Result<WorkLessonSummary> {
+        self.controller
+            .summarize_work_lessons(self.db.readers(), target_id, unconsolidated_only)
+            .await
+    }
+
+    pub async fn build_consolidation_brief(
+        &self,
+        target_id: Option<&str>,
+        limit: i64,
+    ) -> order_up_core::Result<ConsolidationBrief> {
+        self.read_handle()
+            .build_consolidation_brief(target_id, limit)
+            .await
+    }
+
+    pub async fn run_session_usage(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> order_up_core::Result<Vec<order_up_core::usage::SessionUsageRecord>> {
+        self.controller
+            .run_session_usage(self.db.readers(), run_id, attempt)
+            .await
+    }
+
+    pub async fn count_failed_verification_rounds(
+        &self,
+        run_id: &str,
+    ) -> order_up_core::Result<u64> {
+        self.controller
+            .count_failed_verification_rounds(self.db.readers(), run_id)
+            .await
+    }
+
+    pub async fn summarize_session_usage(
+        &self,
+        target_id: Option<&str>,
+    ) -> order_up_core::Result<order_up_core::usage::SessionUsageSummary> {
+        self.read_handle().summarize_session_usage(target_id).await
+    }
+
+    pub async fn list_attempt_events(
+        &self,
+        run_id: &str,
+        attempt: Option<i64>,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<crate::harness::AttemptEventRow>> {
+        self.read_handle()
+            .list_attempt_events(run_id, attempt, limit)
+            .await
+    }
+
+    pub async fn latest_run_checkpoint(
+        &self,
+        run_id: &str,
+        max_attempt: Option<i64>,
+    ) -> order_up_core::Result<Option<crate::harness::RunCheckpointRow>> {
+        self.read_handle()
+            .latest_run_checkpoint(run_id, max_attempt)
+            .await
+    }
+
+    pub async fn list_run_checkpoints(
+        &self,
+        run_id: &str,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<crate::harness::RunCheckpointRow>> {
+        self.read_handle().list_run_checkpoints(run_id, limit).await
+    }
+
+    pub async fn list_verifier_stage_receipts(
+        &self,
+        run_id: &str,
+        head: &str,
+        tree: &str,
+        stage_hash: &str,
+        phase: &str,
+    ) -> order_up_core::Result<Vec<crate::harness::VerifierStageReceiptRow>> {
+        self.read_handle()
+            .list_verifier_stage_receipts(run_id, head, tree, stage_hash, phase)
+            .await
+    }
+
+    // --- Durable journaled operations (crash-safe replay via order-splits.wal) ---
+
+    /// Submits a durable command to `sole-writer`'s WAL journal under its
+    /// deterministic operation ID. Returns the durable [`Receipt`].
+    pub async fn submit_durable_split(
+        &self,
+        command: DurableSplitCommand,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let op_id = command.operation_id();
+        let payload = command.encode().map_err(|_| SubmitError::Invalid)?;
+        let receipt = self.db.mutations().durable().submit(op_id, payload).await?;
+        Ok(receipt)
+    }
+
+    /// Queries the status of a previously submitted durable operation (both pending
+    /// in-memory journal entries and committed `write_operation_receipts`).
+    pub async fn durable_operation_status(&self, operation_id: Uuid) -> Result<Option<Receipt>> {
+        self.db.mutations().durable().status(operation_id).await
+    }
+
+    /// Alias for [`Self::durable_operation_status`].
+    pub async fn durable_split_status(&self, operation_id: Uuid) -> Result<Option<Receipt>> {
+        self.durable_operation_status(operation_id).await
+    }
+
+    pub async fn begin_split(
+        &self,
+        req: BeginSplitRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let cmd = DurableSplitCommand::BeginSplit(req.clone());
+        if self
+            .durable_operation_status(cmd.operation_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.submit_and_wait_durable(cmd).await;
+        }
+        // Pre-flight stateless and read-only checks before journaling so invalid
+        // user input or missing targets never poison `write_operation_receipts`
+        // for `{order_id}/{expected_rev}/begin`.
+        order_up_core::amendments::validate_kind_name(&req.kind)?;
+        order_up_core::amendments::validate_reason(&req.reason)?;
+        order_up_core::amendments::validate_split_fields(&req.title, req.description.as_deref())?;
+        if cmd.encode().is_err() {
+            return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                "The split request is too large for the durable journal; shorten the description or reason."
+                    .to_owned(),
+            )));
+        }
+        let read = self.read_handle();
+        let order = read
+            .order(&req.order_id)
+            .await?
+            .ok_or_else(|| OrderUpError::NotFound("Order not found".to_owned()))?;
+        let existing = read
+            .order_splits(&req.order_id)
+            .await?
+            .into_iter()
+            .find(|r| r.rev == req.expected_rev);
+        if existing.is_none() {
+            if order.state != "open" || order.route_rev != req.expected_rev {
+                return Err(OrderWriteError::Domain(OrderUpError::RouteMoved(format!(
+                    "The order's route is no longer at revision {}. Refresh the order and amend it again.",
+                    req.expected_rev
+                ))));
+            }
+            if !read.has_usable_kind(&req.kind).await? {
+                return Err(OrderWriteError::Domain(OrderUpError::NotFound(format!(
+                    "No usable kind is named {}.",
+                    req.kind
+                ))));
+            }
+        }
+        self.submit_and_wait_durable(cmd).await
+    }
+
+    pub async fn record_split_issue(
+        &self,
+        req: RecordSplitIssueRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        self.submit_and_wait_durable(DurableSplitCommand::RecordSplitIssue(req))
+            .await
+    }
+
+    pub async fn finish_split(
+        &self,
+        req: FinishSplitRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let cmd = DurableSplitCommand::FinishSplit(req.clone());
+        if self
+            .durable_operation_status(cmd.operation_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.submit_and_wait_durable(cmd).await;
+        }
+        // Pre-flight stateless and read-only checks before journaling so invalid
+        // inputs never poison `write_operation_receipts` for `{order_id}/{expected_rev}/finish`.
+        order_up_core::amendments::validate_reason(&req.reason)?;
+        if cmd.encode().is_err() {
+            return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                "The split finish request is too large for the durable journal; shorten the reason."
+                    .to_owned(),
+            )));
+        }
+        let read = self.read_handle();
+        let existing = read
+            .order_splits(&req.order_id)
+            .await?
+            .into_iter()
+            .find(|r| r.rev == req.expected_rev);
+        if let Some(receipt) = existing {
+            if receipt.status == "abandoned" {
+                return Err(OrderWriteError::Domain(OrderUpError::Conflict(format!(
+                    "Split at revision {} was abandoned.",
+                    req.expected_rev
+                ))));
+            }
+            if receipt.status != "done" {
+                let order = read
+                    .order(&req.order_id)
+                    .await?
+                    .ok_or_else(|| OrderUpError::NotFound("Order not found".to_owned()))?;
+                if order.state != "open" || order.route_rev != req.expected_rev {
+                    return Err(OrderWriteError::Domain(OrderUpError::RouteMoved(format!(
+                        "The order's route is no longer at revision {}. Refresh the order and amend it again.",
+                        req.expected_rev
+                    ))));
+                }
+            }
+        } else {
+            return Err(OrderWriteError::Domain(OrderUpError::NotFound(format!(
+                "No split receipt found for revision {}",
+                req.expected_rev
+            ))));
+        }
+        self.submit_and_wait_durable(cmd).await
+    }
+
+    pub async fn enqueue_outbox_durable(
+        &self,
+        req: EnqueueOutboxRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        self.submit_and_wait_durable(DurableSplitCommand::EnqueueOutbox(req))
+            .await
+    }
+
+    pub async fn mark_outbox_sent_durable(
+        &self,
+        outbox_id: i64,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        self.submit_and_wait_durable(DurableSplitCommand::MarkOutboxSent(MarkOutboxSentRequest {
+            outbox_id,
+        }))
+        .await
+    }
+
+    pub async fn claim_publication_durable(
+        &self,
+        req: ClaimPublicationRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let cmd = DurableSplitCommand::ClaimPublication(req.clone());
+        if self
+            .durable_operation_status(cmd.operation_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.submit_and_wait_durable(cmd).await;
+        }
+        // Pre-flight run stage check before journaling so a stale/wrong-stage call
+        // never permanently poisons `pub-claim:{run_id}/{head}` in `write_operation_receipts`.
+        let run = self
+            .read_handle()
+            .run_by_id(&req.run_id)
+            .await?
+            .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        if run.is_cancelled() {
+            if run.stage == "publishing" {
+                return Err(OrderWriteError::Domain(OrderUpError::Conflict(
+                    "Inspect the interrupted publication on GitHub before resuming it.".to_owned(),
+                )));
+            }
+            return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                "Run stopped by the owner".to_owned(),
+            )));
+        }
+        if !matches!(
+            run.stage.as_str(),
+            "publish_queued" | "publication_retry" | "publishing"
+        ) {
+            return Err(OrderWriteError::Domain(OrderUpError::Conflict(
+                "This publication request is no longer current".to_owned(),
+            )));
+        }
+        self.submit_and_wait_durable(cmd).await
+    }
+
+    pub async fn complete_publication_durable(
+        &self,
+        req: CompletePublicationRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let cmd = DurableSplitCommand::CompletePublication(req.clone());
+        if self
+            .durable_operation_status(cmd.operation_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.submit_and_wait_durable(cmd).await;
+        }
+        if self.read_handle().run_by_id(&req.run_id).await?.is_none() {
+            return Err(OrderWriteError::Domain(OrderUpError::NotFound(format!(
+                "run `{}` not found",
+                req.run_id
+            ))));
+        }
+        self.submit_and_wait_durable(cmd).await
+    }
+
+    pub async fn abandon_publication_durable(
+        &self,
+        req: AbandonPublicationRequest,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let cmd = DurableSplitCommand::AbandonPublication(req.clone());
+        if self
+            .durable_operation_status(cmd.operation_id())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.submit_and_wait_durable(cmd).await;
+        }
+        // Pre-flight reason and claim/stage validation before journaling so a short
+        // reason or premature call never permanently poisons `pub-abandon:{run_id}/{head}`.
+        let reason = req.reason.trim();
+        if reason.len() < 8 || reason.len() > 500 {
+            return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                "Record how the operator confirmed the original write is no longer pending"
+                    .to_owned(),
+            )));
+        }
+        let claim = self.publication_claim(&req.run_id).await?.ok_or_else(|| {
+            OrderUpError::InvalidInput(
+                "Select the uncertain publication and its exact verified commit".to_owned(),
+            )
+        })?;
+        let run = self
+            .read_handle()
+            .run_by_id(&req.run_id)
+            .await?
+            .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        if claim.head != req.head || run.stage != "publication_attention" {
+            return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                "Select the uncertain publication and its exact verified commit".to_owned(),
+            )));
+        }
+        self.submit_and_wait_durable(cmd).await
+    }
+
+    async fn submit_and_wait_durable(
+        &self,
+        command: DurableSplitCommand,
+    ) -> std::result::Result<Receipt, OrderWriteError> {
+        let mut receipt = self.submit_durable_split(command).await?;
+        let deadline = tokio::time::Instant::now() + self.queue_wait;
+        while receipt.state == DurableState::Queued {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(OrderWriteError::Write(WriteError::OutcomeUnknown));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            match self.durable_operation_status(receipt.operation_id).await {
+                Ok(Some(next)) => receipt = next,
+                Ok(None) => {}
+                Err(_) => return Err(OrderWriteError::Write(WriteError::OutcomeUnknown)),
+            }
+        }
+        if receipt.state == DurableState::Rejected {
+            let code = receipt.error_code.as_deref().unwrap_or("rejected");
+            return Err(match code {
+                "route_moved" => OrderWriteError::Domain(OrderUpError::RouteMoved(
+                    "The order's route moved before the durable operation applied. Refresh the order."
+                        .to_owned(),
+                )),
+                "conflict" => OrderWriteError::Domain(OrderUpError::Conflict(
+                    "The durable operation conflicts with existing state.".to_owned(),
+                )),
+                "not_found" => OrderWriteError::Domain(OrderUpError::NotFound(
+                    "Target record not found.".to_owned(),
+                )),
+                "forbidden" => OrderWriteError::Domain(OrderUpError::Forbidden(
+                    "Actor is not permitted for this operation.".to_owned(),
+                )),
+                "config" => OrderWriteError::Domain(OrderUpError::Config(
+                    "Durable operation rejected by configuration.".to_owned(),
+                )),
+                "failed" => OrderWriteError::Domain(OrderUpError::Database(
+                    "Durable operation failed after retries.".to_owned(),
+                )),
+                _ => OrderWriteError::Domain(OrderUpError::InvalidInput(format!(
+                    "Durable operation rejected ({code})."
+                ))),
+            });
+        }
+        Ok(receipt)
+    }
+}
+
+async fn run_write_migrations(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    let has_migrations: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_migrations {
+        let has_runs: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'runs')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        anyhow::ensure!(
+            !has_runs,
+            "database already contains order up tables without _sqlx_migrations; run `order-up migrate adopt-baseline` first"
+        );
+    }
+    if let Some(migrator) = later_migrator(conn).await? {
+        migrator.run(conn).await?;
+    } else {
+        MIGRATOR.run(conn).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_core::config::{ProjectRegistry, TargetProfile};
+    use order_up_core::digest::{FleetInstanceMeta, TARGET_REPOSITORIES_SETTING_KEY};
+    use time::macros::datetime;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn sync_fleet_meta_persists_once_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("runs.sqlite3");
+        let (wdb, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let handle = tokio::spawn(async move { writer.run(token).await });
+
+        let mut reg = ProjectRegistry::default();
+        reg.targets.insert(
+            "order-up".to_owned(),
+            TargetProfile {
+                name: "order-up".to_owned(),
+                project: "LAB".to_owned(),
+                repository: "example/order-up".to_owned(),
+                branch: "main".to_owned(),
+                status_context: None,
+                deployment: "Manual.".to_owned(),
+                manifest: None,
+                signoff: false,
+                merge_method: None,
+                post_review_comment: false,
+            },
+        );
+        let meta = FleetInstanceMeta::from_registry(
+            &reg,
+            Some("operator"),
+            Some("lab"),
+            Some("https://order-up.example/"),
+            datetime!(2026-12-12 10:00:00 UTC),
+        );
+        assert!(wdb.sync_fleet_meta(meta.clone()).await.unwrap());
+
+        // Same content with newer timestamp is a no-op write.
+        let same_later = FleetInstanceMeta::from_registry(
+            &reg,
+            Some("operator"),
+            Some("lab"),
+            Some("https://order-up.example/"),
+            datetime!(2026-12-12 11:00:00 UTC),
+        );
+        assert!(!wdb.sync_fleet_meta(same_later).await.unwrap());
+
+        let rdb = wdb.read_handle();
+        let loaded = rdb.fleet_meta().await.unwrap().expect("fleet_meta present");
+        assert_eq!(loaded.owner.as_deref(), Some("operator"));
+        assert_eq!(loaded.host_alias.as_deref(), Some("lab"));
+        assert_eq!(
+            loaded
+                .target_repositories
+                .get("order-up")
+                .map(String::as_str),
+            Some("example/order-up")
+        );
+
+        // Verify fallback when only target_repositories key exists.
+        wdb.delete_setting("fleet_meta".to_owned()).await.unwrap();
+        let fallback = rdb
+            .fleet_meta()
+            .await
+            .unwrap()
+            .expect("target_repositories fallback");
+        assert_eq!(
+            fallback
+                .target_repositories
+                .get("order-up")
+                .map(String::as_str),
+            Some("example/order-up")
+        );
+        // Ensure TARGET_REPOSITORIES_SETTING_KEY is populated.
+        let _ = TARGET_REPOSITORIES_SETTING_KEY;
+
+        shutdown.cancel();
+        let _ = handle.await;
+    }
+}

@@ -1,0 +1,7 @@
+version = 1
+
+[[nodes]]
+kind = "agent"
+role = "implement"
+prompt = "skill-consolidate-v1.txt"
+max_minutes = 30

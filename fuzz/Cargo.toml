@@ -1,0 +1,94 @@
+# Standalone libFuzzer workspace for order up's parsers, secret redactors,
+# admission policy engine, manifest validator, and path/cleanup guards.
+# Kept separate from the main workspace so normal builds and Cargo.lock stay
+# untouched. Build and run with `just fuzz-check` / `just fuzz <target>`.
+[package]
+name = "order-up-fuzz"
+version = "0.0.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+order-up-adapters = { path = "../crates/order-up-adapters" }
+order-up-autodeploy = { path = "../crates/order-up-autodeploy" }
+order-up-board = { path = "../crates/order-up-board" }
+order-up-controller = { path = "../crates/order-up-controller" }
+order-up-core = { path = "../crates/order-up-core" }
+order-up-gate = { path = "../crates/order-up-gate" }
+order-up-verifier = { path = "../crates/order-up-verifier" }
+serde_json = "1"
+toml = { version = "0.9", features = ["preserve_order"] }
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "gate_redaction"
+path = "fuzz_targets/gate_redaction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gate_policy"
+path = "fuzz_targets/gate_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gate_cleanup_json"
+path = "fuzz_targets/gate_cleanup_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_stages"
+path = "fuzz_targets/manifest_stages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "board_records"
+path = "fuzz_targets/board_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gate_watchdog"
+path = "fuzz_targets/gate_watchdog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "board_assembly"
+path = "fuzz_targets/board_assembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "autodeploy_inputs"
+path = "fuzz_targets/autodeploy_inputs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "adapter_parsers"
+path = "fuzz_targets/adapter_parsers.rs"
+test = false
+doc = false
+bench = false

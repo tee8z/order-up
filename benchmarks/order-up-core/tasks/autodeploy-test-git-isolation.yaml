@@ -1,0 +1,21 @@
+version: 1
+slug: autodeploy-test-git-isolation
+title: Isolate git config and disable gpgsign in order-up-autodeploy unit test helper
+starting_refs:
+  base: edde5378bc2996e663a5eb78f641a902573f1883
+instructions: |
+  Unit tests in `crates/order-up-autodeploy/src/lib.rs` invoke `git` in a temporary
+  repository helper. On machines where global Git configuration enables commit signing
+  (e.g. `commit.gpgsign = true` or SSH signing keys), those unit tests fail or hang
+  trying to sign test commits.
+
+  Update the unit test git helper in `order-up-autodeploy` so it isolates itself from
+  system and global git configuration and explicitly disables commit signing.
+success_criteria:
+  - Test helper sets `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` (or equivalent isolation) so host git config cannot leak into tests.
+  - Test helper disables `commit.gpgsign` when running `git` commands.
+  - `cargo test -p order-up-autodeploy` and workspace formatting/clippy pass without modifying verification policy.
+tags:
+  - rust
+  - tests
+  - autodeploy

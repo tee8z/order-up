@@ -1,0 +1,35 @@
+version = 1
+kind = "repair"
+name = "Repair"
+description = "A fix that starts from a production signal."
+suggest_for = ["incident"]
+inputs = ["signal"]
+
+[[stations]]
+id = "reproduce"
+name = "Reproduce"
+type = "record"
+needs = ["signal"]
+produces = ["reproduction"]
+decider = "agent"
+
+[[stations]]
+segment = "software-delivery"
+task = "implement"
+expects = ["reproduction"]
+
+[[stations]]
+id = "deploy"
+name = "Deployed"
+type = "software.deploy"
+needs = ["merge"]
+produces = ["deployment"]
+decider = "controller"
+
+[[stations]]
+id = "confirm"
+name = "Confirm the signal stopped"
+type = "record"
+needs = ["deployment"]
+produces = ["signal-cleared"]
+decider = "owner"

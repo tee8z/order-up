@@ -1,0 +1,12 @@
+version = 1
+
+[[nodes]]
+kind = "agent"
+role = "implement"
+prompt = "regression-fix-v1.txt"
+max_minutes = 45
+
+[[nodes]]
+kind = "deterministic"
+operation = "regression-proof"
+argv = ["cargo","test","--workspace","--locked","--tests","$test","--","--exact"]

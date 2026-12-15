@@ -1,0 +1,957 @@
+//! Factory health, bottleneck, wait-cause, and stuck-agent diagnostics (`/health` and `/builder/api/health.json`).
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Form, Json};
+use maud::{html, Markup};
+use order_up_board::health::{HealthReport, TimelineSpan};
+use order_up_board::web::HealthQuery;
+use order_up_core::evals::{AdvisorPerformanceSummary, ScheduleSnapshotResponse};
+use order_up_core::land_queue::{LandQueueEntry, LandQueueState};
+use order_up_core::lessons::{ConsolidationBrief, WorkLesson, WorkLessonSummary};
+use order_up_webkit::components::{pr_link, ref_badge, signal_chip, stat_strip, StatItem, Tone};
+use order_up_webkit::NavItem;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::actor::Actor;
+use crate::pages::{render_error, render_view};
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct ConsolidateForm {
+    pub target_id: String,
+}
+
+fn fmt_mins(minutes: f64) -> String {
+    if !minutes.is_finite() || minutes < 0.0 {
+        return "—".to_string();
+    }
+    if minutes < 1.0 {
+        return "<1m".to_string();
+    }
+    if minutes < 60.0 {
+        return format!("{:.0}m", minutes);
+    }
+    let hours = minutes / 60.0;
+    if hours < 10.0 {
+        format!("{hours:.1}h")
+    } else {
+        format!("{hours:.0}h")
+    }
+}
+
+fn fmt_opt_mins(minutes: Option<f64>) -> String {
+    minutes.map(fmt_mins).unwrap_or_else(|| "—".to_string())
+}
+
+fn fmt_pct(pct: Option<f64>) -> String {
+    pct.map(|v| format!("{v:.0}%"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn render_gantt(report: &HealthReport) -> Markup {
+    let rows = ["Whole", "S1", "S2", "S3"];
+    let row_h = 8.0_f64;
+    let label_w = 16.0_f64;
+    let track_w = 100.0_f64;
+    let total_min = f64::from(report.timeline_hours) * 60.0;
+    let total_h = (rows.len() as f64) * row_h + 6.0;
+
+    let x_for =
+        |offset_min: f64| label_w + (offset_min.clamp(0.0, total_min) / total_min) * track_w;
+    let row_index = |span: &TimelineSpan| -> usize {
+        if span.lane == "exclusive" {
+            0
+        } else {
+            (span.slot + 1).min(rows.len() - 1)
+        }
+    };
+
+    html! {
+        svg class="health-gantt" viewBox=(format!("0 0 {} {}", label_w + track_w + 2.0, total_h)) role="img" aria-label=(format!("Last {} hours builder gate timeline across whole-builder and shared slots", report.timeline_hours)) {
+            @for (idx, label) in rows.iter().enumerate() {
+                @let y = (idx as f64) * row_h + 1.0;
+                line class="gantt-grid" x1=(label_w) y1=(format!("{:.1}", y + row_h - 1.0)) x2=(label_w + track_w) y2=(format!("{:.1}", y + row_h - 1.0)) {}
+                text class="gantt-label" x="1" y=(format!("{:.1}", y + 5.2)) { (label) }
+            }
+            @for tick in [0.0_f64, 30.0, 60.0, 90.0, 120.0] {
+                @let x = x_for(tick);
+                @let ago = (total_min - tick).round() as u32;
+                @let anchor = if ago == 0 { "end" } else if tick <= 0.0 { "start" } else { "middle" };
+                line class="gantt-grid" x1=(format!("{x:.1}")) y1="0" x2=(format!("{x:.1}")) y2=(format!("{:.1}", (rows.len() as f64) * row_h)) {}
+                text class="gantt-label" x=(format!("{x:.1}")) y=(format!("{:.1}", total_h - 0.8)) text-anchor=(anchor) {
+                    @if ago == 0 { "now" } @else { "-" (ago) "m" }
+                }
+            }
+            @for span in &report.timeline {
+                @let r = row_index(span);
+                @let y = (r as f64) * row_h + 2.2;
+                @let qx = x_for(span.queued_offset_min);
+                @let ex = x_for(span.end_offset_min);
+                @let tip = format!("{} · {} ({})", span.project, span.title, span.outcome);
+                @if let Some(adm_off) = span.admitted_offset_min {
+                    @let ax = x_for(adm_off);
+                    @if ax > qx + 0.2 {
+                        rect class="gantt-wait" x=(format!("{qx:.2}")) y=(format!("{:.2}", y + 1.5)) width=(format!("{:.2}", (ax - qx).max(0.6))) height="2.0" rx="0.6" {
+                            title { (tip) " · waited" }
+                        }
+                    }
+                    @let run_cls = if span.lane == "exclusive" {
+                        "gantt-run-exclusive"
+                    } else if span.outcome == "ok" {
+                        "gantt-run-ok"
+                    } else if span.outcome == "fail" || span.outcome == "hung" {
+                        "gantt-run-fail"
+                    } else {
+                        "gantt-run-active"
+                    };
+                    rect class=(run_cls) x=(format!("{ax:.2}")) y=(format!("{y:.2}")) width=(format!("{:.2}", (ex - ax).max(0.8))) height="4.8" rx="0.9" {
+                        title { (tip) }
+                    }
+                } @else {
+                    rect class="gantt-wait" x=(format!("{qx:.2}")) y=(format!("{:.2}", y + 1.2)) width=(format!("{:.2}", (ex - qx).max(0.8))) height="2.6" rx="0.6" {
+                        title { (tip) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders the `/health` page body.
+pub fn render_health(report: &HealthReport) -> Markup {
+    let eff_cls = match report.flow_efficiency_pct {
+        Some(v) if v < 40.0 => "warn",
+        Some(v) if v >= 65.0 => "ok",
+        _ => "",
+    };
+    let stuck_cls = if report.stuck_agent_count > 0 {
+        "warn"
+    } else {
+        "ok"
+    };
+    let stats = [
+        StatItem {
+            label: "Gates & pass rate",
+            value: format!("{} · {}", report.total_gates, fmt_pct(report.pass_rate_pct)),
+            sub: Some(format!(
+                "{} ✓ · {} ✗ · {} cancelled",
+                report.passed_gates, report.failed_gates, report.cancelled_gates
+            )),
+            class: "",
+        },
+        StatItem {
+            label: "Flow efficiency",
+            value: fmt_pct(report.flow_efficiency_pct),
+            sub: Some(format!(
+                "{} run / {} wait",
+                fmt_mins(report.total_run_minutes),
+                fmt_mins(report.total_wait_minutes)
+            )),
+            class: eff_cls,
+        },
+        StatItem {
+            label: "Whole-builder share",
+            value: fmt_pct(report.exclusive_pct),
+            sub: Some(format!(
+                "{} whole · {} shared · {} hung",
+                report.exclusive_gates, report.shared_gates, report.hung_gates
+            )),
+            class: if report.exclusive_pct.is_some_and(|p| p >= 30.0) {
+                "warn"
+            } else {
+                ""
+            },
+        },
+        StatItem {
+            label: "Stuck / thrashing agents",
+            value: report.stuck_agent_count.to_string(),
+            sub: Some(format!(
+                "wait p90 {} · run p90 {}",
+                fmt_opt_mins(report.wait_p90_minutes),
+                fmt_opt_mins(report.run_p90_minutes)
+            )),
+            class: stuck_cls,
+        },
+    ];
+
+    html! {
+        div class="page-head" {
+            div {
+                h1 { "Factory health & bottlenecks" }
+                p class="subtitle" {
+                    "Last " (report.window_hours) "h of builder gate history correlated with Paseo agents."
+                }
+            }
+        }
+        div class="health-window" {
+            @for (hours, label) in [(24u32, "24h"), (48u32, "48h"), (168u32, "7d")] {
+                @let active = report.window_hours == hours;
+                a class=(if active { "btn primary" } else { "btn" }) href=(format!("/health?hours={hours}")) {
+                    (label)
+                }
+            }
+        }
+
+        (stat_strip(&stats))
+
+        section class="panel section" {
+            h2 { "Last " (report.timeline_hours) "h builder swimlane" }
+            p class="subtitle" { "Amber bars show queue wait; green/red/violet bars show gate execution (violet = whole builder)." }
+            @if report.timeline.is_empty() {
+                p class="quiet-empty" { "No gate activity in the last " (report.timeline_hours) " hours." }
+            } @else {
+                (render_gantt(report))
+            }
+        }
+
+        section class="panel section" {
+            h2 { "Where queue wait time goes" }
+            @if report.wait_causes.is_empty() {
+                p class="quiet-empty" { "No waiting causes recorded in this window." }
+            } @else {
+                div class="table-wrap" {
+                table class="data" {
+                    thead {
+                        tr {
+                            th { "Wait cause" }
+                            th { "Gates" }
+                            th { "Total wait" }
+                            th { "p90 wait" }
+                            th { "Share" }
+                        }
+                    }
+                    tbody {
+                        @for row in &report.wait_causes {
+                            tr {
+                                td { (row.cause) }
+                                td { (row.admissions) }
+                                td { (fmt_mins(row.total_wait_minutes)) }
+                                td { (fmt_opt_mins(row.p90_wait_minutes)) }
+                                td {
+                                    meter class="health-meter" min="0" max="100" value=(format!("{:.1}", row.share_pct)) {}
+                                    " " (format!("{:.0}%", row.share_pct))
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+
+        section class="panel section" {
+            h2 { "Stuck & high-friction agents" }
+            @if report.agents.is_empty() {
+                p class="quiet-empty" { "No agent-attributed gate runs in this window." }
+            } @else {
+                div class="table-wrap" {
+                table class="data" {
+                    thead {
+                        tr {
+                            th { "Agent" }
+                            th { "Signal" }
+                            th { "Recent gates" }
+                            th { "Wait / Run" }
+                            th { "Thread" }
+                        }
+                    }
+                    tbody {
+                        @for agent in &report.agents {
+                            tr {
+                                td {
+                                    strong { (agent.title) }
+                                    br;
+                                    span class="readonly-hint" {
+                                        @if let Some(proj) = &agent.project { (proj) " · " }
+                                        @match (&agent.provider, &agent.model) {
+                                            (Some(prov), Some(model)) if !model.eq_ignore_ascii_case(prov) => { (prov) " · " (model) }
+                                            (_, Some(model)) => { (model) }
+                                            (Some(prov), None) => { (prov) }
+                                            (None, None) => { (agent.status) }
+                                        }
+                                    }
+                                }
+                                td {
+                                    @if let Some(reason) = &agent.stuck_reason {
+                                        (signal_chip(if agent.status == "error" || agent.fail_streak >= 3 { Tone::Stopped } else { Tone::Decision }, reason))
+                                    } @else {
+                                        (signal_chip(Tone::Done, "Nominal"))
+                                    }
+                                }
+                                td {
+                                    span class="outcome-spark" {
+                                        @for out in &agent.recent_outcomes {
+                                            span class=(format!("outcome-pip {out}")) title=(out) {}
+                                        }
+                                    }
+                                    " " (agent.passed) "✓/" (agent.failed) "✗"
+                                }
+                                td {
+                                    (fmt_mins(agent.total_wait_minutes)) " / " (fmt_mins(agent.total_run_minutes))
+                                }
+                                td {
+                                    @if let Some(url) = &agent.paseo_url {
+                                        a href=(url) target="_blank" rel="noopener noreferrer" { "Chat ↗" }
+                                    } @else {
+                                        "—"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+
+        section class="panel section" {
+            h2 { "Models & providers" }
+            @if report.models.is_empty() {
+                p class="quiet-empty" { "No model-attributed runs in this window." }
+            } @else {
+                div class="table-wrap" {
+                table class="data" {
+                    thead {
+                        tr {
+                            th { "Model" }
+                            th { "Agents" }
+                            th { "Gates" }
+                            th { "Pass rate" }
+                            th { "Fails / agent" }
+                            th { "Run / Wait" }
+                        }
+                    }
+                    tbody {
+                        @for m in &report.models {
+                            tr {
+                                td { strong { (m.model) } }
+                                td { (m.agents) }
+                                td { (m.gates) }
+                                td { (fmt_pct(m.pass_rate_pct)) }
+                                td { (format!("{:.1}", m.avg_fails_per_agent)) }
+                                td { (fmt_mins(m.total_run_minutes)) " / " (fmt_mins(m.total_wait_minutes)) }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+
+        section class="panel section" {
+            h2 { "Projects & unmeasured whole-builder offenders" }
+            @if report.projects.is_empty() {
+                p class="quiet-empty" { "No project gates recorded in this window." }
+            } @else {
+                div class="table-wrap" {
+                table class="data" {
+                    thead {
+                        tr {
+                            th { "Project" }
+                            th { "Gates · Pass" }
+                            th { "Wait p50 / p90" }
+                            th { "Run p50 / p90" }
+                            th { "Total time" }
+                            th { "Contract" }
+                        }
+                    }
+                    tbody {
+                        @for p in &report.projects {
+                            tr {
+                                td {
+                                    strong { (p.project) }
+                                    @if let Some(job) = &p.top_slow_job {
+                                        br;
+                                        span class="readonly-hint" { "slowest: " (job) }
+                                    }
+                                }
+                                td { (p.gates) " · " (fmt_pct(p.pass_rate_pct)) }
+                                td { (fmt_opt_mins(p.wait_p50_minutes)) " / " (fmt_opt_mins(p.wait_p90_minutes)) }
+                                td { (fmt_opt_mins(p.run_p50_minutes)) " / " (fmt_opt_mins(p.run_p90_minutes)) }
+                                td { (fmt_mins(p.total_wait_minutes + p.total_run_minutes)) }
+                                td {
+                                    @if p.unmeasured_offender {
+                                        (signal_chip(Tone::Decision, &format!("{} whole · needs contract", p.exclusive_gates)))
+                                    } @else if p.exclusive_gates > 0 {
+                                        span class="readonly-hint" { (p.exclusive_gates) " whole" }
+                                    } @else {
+                                        (signal_chip(Tone::Done, "shared"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_self_correction_and_schedule(
+    lessons_report: Option<&(WorkLessonSummary, Vec<WorkLesson>)>,
+    brief: Option<&ConsolidationBrief>,
+    advisor: Option<&AdvisorPerformanceSummary>,
+    land_entries: Option<&[LandQueueEntry]>,
+    schedule: Option<&ScheduleSnapshotResponse>,
+    unavailable_notes: &[String],
+    can_consolidate: bool,
+) -> Markup {
+    let lessons_summary = lessons_report.map(|(s, _)| s);
+    let lessons: &[WorkLesson] = lessons_report.map(|(_, l)| l.as_slice()).unwrap_or(&[]);
+
+    let repeat_rate_pct = lessons_summary.map(|s| {
+        if s.review_findings > 0 {
+            s.review_repeat_rate * 100.0
+        } else {
+            s.repeat_rate * 100.0
+        }
+    });
+
+    // Per-target repeated rules breakdown.
+    let mut repeat_by_target: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    for lesson in lessons {
+        if lesson.repeat_violation {
+            if let Some(rule) = lesson.rule_ref.as_deref().filter(|r| !r.trim().is_empty()) {
+                *repeat_by_target
+                    .entry((lesson.target_id.as_str(), rule))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    let mut repeat_target_rows: Vec<(&str, &str, u64)> = repeat_by_target
+        .into_iter()
+        .map(|((t, r), c)| (t, r, c))
+        .collect();
+    repeat_target_rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+
+    // Complete per-target unconsolidated counts from aggregate SQL summary (unbounded by display limit).
+    let mut unconsolidated_targets: Vec<(&str, u64)> = lessons_summary
+        .map(|s| {
+            s.unconsolidated_by_target
+                .iter()
+                .map(|(t, &c)| (t.as_str(), c))
+                .collect()
+        })
+        .unwrap_or_default();
+    unconsolidated_targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    // Land Queue self-correction summary (auto-retries + failure-card breakdown).
+    let lq_summary = land_entries.map(|entries| {
+        let mut merged = 0u64;
+        let mut dequeued = 0u64;
+        let mut total_retries = 0u64;
+        let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+        for entry in entries {
+            match entry.state {
+                LandQueueState::Merged => merged += 1,
+                LandQueueState::Dequeued => dequeued += 1,
+                _ => {}
+            }
+            if let Some(card) = &entry.failure_card {
+                total_retries += u64::from(card.retries);
+                *by_kind.entry(format!("{:?}", card.kind)).or_insert(0) += 1;
+            }
+        }
+        (merged, dequeued, total_retries, by_kind)
+    });
+
+    let stats = [
+        StatItem {
+            label: "Repeat-violation rate",
+            value: match (lessons_summary, repeat_rate_pct) {
+                (Some(s), Some(pct)) if s.total_lessons > 0 => format!("{pct:.0}%"),
+                (Some(_), _) => "—".to_owned(),
+                (None, _) => "Unavailable".to_owned(),
+            },
+            sub: lessons_summary.map(|s| {
+                format!(
+                    "{} repeat / {} total lessons",
+                    s.repeat_violations, s.total_lessons
+                )
+            }),
+            class: match (lessons_summary, repeat_rate_pct) {
+                (Some(_), Some(pct)) if pct >= 25.0 => "bad",
+                (Some(_), Some(pct)) if pct >= 10.0 => "warn",
+                (Some(s), _) if s.total_lessons > 0 => "ok",
+                _ => "",
+            },
+        },
+        StatItem {
+            label: "Unconsolidated lessons",
+            value: brief
+                .map(|b| b.total_unconsolidated.to_string())
+                .or_else(|| lessons_summary.map(|s| s.unconsolidated_lessons.to_string()))
+                .unwrap_or_else(|| "Unavailable".to_owned()),
+            sub: schedule
+                .and_then(|s| s.skill_consolidate.latest_run_stage.as_ref())
+                .map(|stage| format!("last skill-consolidate: {stage}"))
+                .or_else(|| brief.map(|b| format!("{} in brief", b.included_lessons))),
+            class: if brief
+                .map(|b| b.total_unconsolidated)
+                .or_else(|| lessons_summary.map(|s| s.unconsolidated_lessons))
+                .unwrap_or(0)
+                >= 5
+            {
+                "warn"
+            } else {
+                ""
+            },
+        },
+        StatItem {
+            label: "Deterministic check candidates",
+            value: lessons_summary
+                .map(|s| s.deterministic_check_candidates.to_string())
+                .unwrap_or_else(|| "Unavailable".to_owned()),
+            sub: brief
+                .map(|b| {
+                    format!(
+                        "{} unconsolidated · {} owner rules",
+                        b.deterministic_candidate_count, b.owner_profile_count
+                    )
+                })
+                .or_else(|| Some("Rules promotable into lint/gate checks".to_owned())),
+            class: "",
+        },
+        StatItem {
+            label: "Advisor rescue rate",
+            value: advisor
+                .map(|a| fmt_pct(a.rescue_rate_pct))
+                .unwrap_or_else(|| "Unavailable".to_owned()),
+            sub: advisor.map(|a| {
+                format!(
+                    "{}/{} consulted runs · {} calls",
+                    a.rescued_runs, a.consulted_runs, a.total_rounds
+                )
+            }),
+            class: if advisor.is_some_and(|a| a.rescued_runs > 0) {
+                "ok"
+            } else {
+                ""
+            },
+        },
+    ];
+
+    html! {
+        section class="panel section" {
+            div class="row-between" {
+                h2 { "Self-correction & learning" }
+                a href="/evals" { "View Evals & Model Scorecards →" }
+            }
+            p class="subtitle" {
+                "Work lessons, repeat-violation hotspots by target, consolidation brief, deterministic-check candidates, cross-provider advisor rescues, and Land Queue auto-recovery."
+            }
+
+            @if !unavailable_notes.is_empty() {
+                div class="banner" {
+                    strong { "Some telemetry could not be read: " }
+                    (unavailable_notes.join(" · "))
+                }
+            }
+
+            (stat_strip(&stats))
+
+            div class="grid-cards" {
+                article class="item-card" {
+                    strong { "Top repeated rules by target" }
+                    @if !repeat_target_rows.is_empty() {
+                        div class="table-wrap" {
+                            table class="data" {
+                                thead {
+                                    tr {
+                                        th { "Target" }
+                                        th { "Rule ref" }
+                                        th { "Repeats" }
+                                    }
+                                }
+                                tbody {
+                                    @for (target, rule, count) in repeat_target_rows.iter().take(10) {
+                                        tr {
+                                            td { (ref_badge(target)) }
+                                            td class="mono" { (rule) }
+                                            td { (signal_chip(Tone::Decision, &format!("×{count}"))) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } @else if let Some(s) = lessons_summary {
+                        @if s.top_repeated_rules.is_empty() {
+                            p class="quiet-empty" { "No repeated rule violations recorded yet." }
+                        } @else {
+                            div class="table-wrap" {
+                                table class="data" {
+                                    thead {
+                                        tr {
+                                            th { "Rule ref" }
+                                            th { "Repeats" }
+                                        }
+                                    }
+                                    tbody {
+                                        @for rule in s.top_repeated_rules.iter().take(10) {
+                                            tr {
+                                                td class="mono" { (rule.rule_ref) }
+                                                td { (signal_chip(Tone::Decision, &format!("×{}", rule.count))) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } @else {
+                        p class="quiet-empty" { "Lessons telemetry unavailable." }
+                    }
+                }
+
+                article class="item-card" {
+                    strong { "Advisor checkpoints & Land Queue auto-recovery" }
+                    @if let Some(adv) = advisor {
+                        @if adv.by_checkpoint.is_empty() {
+                            p class="quiet-empty" { "No cross-provider advisor consultations in the last 14 days." }
+                        } @else {
+                            div class="table-wrap" {
+                                table class="data" {
+                                    thead {
+                                        tr {
+                                            th { "Checkpoint" }
+                                            th { "Succeeded / Total" }
+                                        }
+                                    }
+                                    tbody {
+                                        @for cp in &adv.by_checkpoint {
+                                            tr {
+                                                td class="mono" { (cp.checkpoint) }
+                                                td { (cp.succeeded) " / " (cp.total) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } @else {
+                        p class="quiet-empty" { "Advisor telemetry unavailable." }
+                    }
+
+                    @if let Some((merged, dequeued, total_retries, by_kind)) = &lq_summary {
+                        div class="small" {
+                            strong { "Land Queue self-correction: " }
+                            (merged) " merged · " (dequeued) " dequeued · " (total_retries) " auto-retries"
+                        }
+                        @if !by_kind.is_empty() {
+                            div class="meta-row small" {
+                                @for (kind, count) in by_kind {
+                                    (signal_chip(Tone::Decision, &format!("{kind} ×{count}")))
+                                }
+                            }
+                        }
+                    }
+
+                    @if let Some(sched) = schedule {
+                        @if let Some(pr) = &sched.skill_consolidate.latest_run_pr_url {
+                            div class="small" {
+                                "Latest skill-consolidate PR: " (pr_link(pr))
+                            }
+                        }
+                    }
+
+                    @if !unconsolidated_targets.is_empty() {
+                        div class="meta-row" {
+                            @for (target, count) in &unconsolidated_targets {
+                                @if can_consolidate {
+                                    form method="post" action="/health/consolidate" {
+                                        input type="hidden" name="target_id" value=(target);
+                                        button class="btn primary" type="submit" {
+                                            "Consolidate " (target) " (" (count) ")"
+                                        }
+                                    }
+                                } @else {
+                                    (signal_chip(Tone::Decision, &format!("{target}: {count} unconsolidated")))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            @if let Some(b) = brief {
+                @if !b.markdown.is_empty() {
+                    details class="small" {
+                        summary { "Preview skill-consolidation brief (" (b.included_lessons) "/" (b.total_unconsolidated) " unconsolidated lessons)" }
+                        pre { (b.markdown) }
+                    }
+                }
+            }
+
+            @if !lessons.is_empty() {
+                details class="small" {
+                    summary { "Inspect recent work lessons (" (lessons.len()) ")" }
+                    div class="table-wrap" {
+                        table class="data" {
+                            thead {
+                                tr {
+                                    th { "Target" }
+                                    th { "Source & Flags" }
+                                    th { "Rule / Path" }
+                                    th { "Summary" }
+                                }
+                            }
+                            tbody {
+                                @for l in lessons.iter().take(25) {
+                                    tr {
+                                        td { (ref_badge(&l.target_id)) }
+                                        td {
+                                            (signal_chip(Tone::Moving, &l.source_kind))
+                                            @if l.repeat_violation { " " (signal_chip(Tone::Stopped, "repeat")) }
+                                            @if l.deterministic_check_candidate { " " (signal_chip(Tone::Decision, "deterministic")) }
+                                            @if l.consolidated_at.is_some() { " " (signal_chip(Tone::Done, "consolidated")) }
+                                        }
+                                        td class="mono small" {
+                                            (l.rule_ref.as_deref().unwrap_or("—"))
+                                            @if let Some(fp) = &l.file_path {
+                                                br;
+                                                span class="muted" { (fp) }
+                                            }
+                                        }
+                                        td { (l.summary) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        @if let Some(sched) = schedule {
+            @let triage_enabled = sched.schedule.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            @let triage_hour = sched.schedule.get("hour").and_then(Value::as_u64).unwrap_or(9);
+            @let triage_min = sched.schedule.get("minute").and_then(Value::as_u64).unwrap_or(0);
+            @let triage_last = sched.schedule.get("last").and_then(Value::as_str);
+            @let bw_cfg = sched.builder_watcher.get("config");
+            @let bw_enabled = bw_cfg.and_then(|c| c.get("enabled")).and_then(Value::as_bool).unwrap_or(false);
+            @let bw_mode = bw_cfg.and_then(|c| c.get("mode")).and_then(Value::as_str).unwrap_or("shadow");
+            @let bw_summary = sched.builder_watcher.get("last_summary").and_then(Value::as_str);
+            @let bw_error = sched.builder_watcher.get("last_error").and_then(Value::as_str);
+            @let bw_escalations = sched.builder_watcher
+                .get("active_escalations")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|e| !e.get("dismissed").and_then(Value::as_bool).unwrap_or(false))
+                        .count()
+                })
+                .unwrap_or(0);
+
+            section class="panel section" {
+                div class="row-between" {
+                    h2 { "Automation & schedule" }
+                    @if sched.controller_live {
+                        (signal_chip(Tone::Done, "Controller live"))
+                    } @else {
+                        (signal_chip(Tone::Idle, "Read-only / offline"))
+                    }
+                }
+                div class="grid-cards" {
+                    article class=(if triage_enabled { "item-card done" } else { "item-card idle" }) {
+                        div class="row-between" {
+                            strong { "Weekday triage" }
+                            (signal_chip(
+                                if triage_enabled { Tone::Done } else { Tone::Idle },
+                                &format!("{} · {:02}:{:02} ET", if triage_enabled { "On" } else { "Paused" }, triage_hour, triage_min)
+                            ))
+                        }
+                        p class="muted small" {
+                            "Posts a daily decision list in Paseo with zero agent calls."
+                            @if let Some(last) = triage_last { " Last run: " (last) "." }
+                        }
+                    }
+
+                    article class=(if bw_escalations > 0 { "item-card stopped" } else if bw_enabled { "item-card moving" } else { "item-card idle" }) {
+                        div class="row-between" {
+                            strong { "Builder watcher" }
+                            (signal_chip(
+                                if bw_escalations > 0 {
+                                    Tone::Stopped
+                                } else if bw_enabled {
+                                    Tone::Done
+                                } else {
+                                    Tone::Idle
+                                },
+                                if bw_enabled { bw_mode } else { "Off" }
+                            ))
+                        }
+                        @if let Some(sum) = bw_summary {
+                            p class="small" { (sum) }
+                        }
+                        @if let Some(err) = bw_error {
+                            p class="small" { (signal_chip(Tone::Stopped, err)) }
+                        }
+                        @if bw_escalations > 0 {
+                            p class="small" { (signal_chip(Tone::Stopped, &format!("{bw_escalations} active escalation(s)"))) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `POST /health/consolidate` — CSRF-guarded HTML form handler to queue `skill-consolidate` for one target.
+pub async fn consolidate_form(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ConsolidateForm>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return render_error(
+            &state,
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Controller unavailable",
+            "Controller is not attached to this order-up-server instance.",
+        )
+        .await;
+    };
+    if !controller.health().await.controller_live {
+        return render_error(
+            &state,
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Controller offline",
+            "The controller heartbeat is stale; skill consolidation is unavailable until the controller is live.",
+        )
+        .await;
+    }
+    let target = form.target_id.trim();
+    if target.is_empty() || target.len() > 64 {
+        return render_error(
+            &state,
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Invalid target",
+            "target_id must be 1..=64 characters.",
+        )
+        .await;
+    }
+    state.metrics.inc_writes();
+    match controller
+        .handle_rpc(json!({ "action": "consolidate_skills", "target_id": target }))
+        .await
+    {
+        Ok(_) => Redirect::to("/health").into_response(),
+        Err(err) => {
+            render_error(
+                &state,
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "Could not queue skill consolidation",
+                &err.to_string(),
+            )
+            .await
+        }
+    }
+}
+
+/// `GET /health` — SSR HTML view inside the unified order up shell.
+pub async fn page(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HealthQuery>,
+) -> Response {
+    let now = state.now();
+    let (report, lessons_res, brief_res, schedule_res, perf_res, land_res) = tokio::join!(
+        state.order_up_health(query.hours),
+        state.db.lessons_report(None, false, 500),
+        state.db.build_consolidation_brief(None, 200),
+        state.db.schedule_snapshot_fast(now),
+        state.db.model_performance_from_db(14, now),
+        state.db.list_land_queue(None, None, None, false, 50),
+    );
+    let mut unavailable_notes = Vec::new();
+    let lessons_report = match lessons_res {
+        Ok(v) => Some(v),
+        Err(err) => {
+            unavailable_notes.push(format!("lessons ({err})"));
+            None
+        }
+    };
+    let brief = match brief_res {
+        Ok(v) => Some(v),
+        Err(err) => {
+            unavailable_notes.push(format!("consolidation brief ({err})"));
+            None
+        }
+    };
+    let mut schedule = match schedule_res {
+        Ok(v) => Some(v),
+        Err(err) => {
+            unavailable_notes.push(format!("schedule ({err})"));
+            None
+        }
+    };
+    let mut can_consolidate = false;
+    if let Some(ref controller) = state.controller {
+        let health = controller.health().await;
+        can_consolidate = !state.is_read_only() && health.controller_live;
+        if let Some(ref mut snap) = schedule {
+            snap.read_only = state.is_read_only();
+            snap.controller_live = health.controller_live;
+            snap.worker_ready = Some(health.worker_ready);
+            snap.health_message = health.message;
+        }
+    }
+    let advisor = match perf_res {
+        Ok(p) => Some(p.advisor_summary),
+        Err(err) => {
+            unavailable_notes.push(format!("advisor telemetry ({err})"));
+            None
+        }
+    };
+    let land_entries = match land_res {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            unavailable_notes.push(format!("land queue ({err})"));
+            None
+        }
+    };
+
+    let body = html! {
+        (render_health(&report))
+        (render_self_correction_and_schedule(
+            lessons_report.as_ref(),
+            brief.as_ref(),
+            advisor.as_ref(),
+            land_entries.as_deref(),
+            schedule.as_ref(),
+            &unavailable_notes,
+            can_consolidate,
+        ))
+    };
+    render_view(&state, &headers, "Health", Some(NavItem::Health), &[], body).await
+}
+
+/// `GET /builder/api/health.json` & `GET /api/v1/health` — JSON health report.
+pub async fn json(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<HealthQuery>,
+) -> Response {
+    let report = state.order_up_health(query.hours).await;
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(report),
+    )
+        .into_response()
+}

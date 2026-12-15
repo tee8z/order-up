@@ -1,0 +1,38 @@
+[package]
+name = "order-up-fleet"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Optional read-only OrderUp Fleet aggregator (Litestream LTX streaming + DuckDB Parquet analytics + fail-closed ACL HTTP/SSE/MCP)"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+duckdb = { version = "1.10502.0", default-features = false }
+hex.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+order-up-core = { path = "../order-up-core" }
+percent-encoding.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sole-writer.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true

@@ -1,0 +1,19 @@
+version = 1
+cooldown_hours = 4
+
+[providers.codex]
+models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+review_model = "gpt-6.2-astra"
+
+[providers.claude]
+models = ["claude-opus-5", "claude-sonnet-5"]
+review_model = "claude-opus-5"
+
+[defaults]
+coder = ["codex", "claude"]
+reviewer = "other-provider"
+
+[[floors]]
+targets = ["coordinator", "keymeld", "oracle"]
+second_opinion = true
+below_other_provider = "two-fresh-reviews"

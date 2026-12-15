@@ -1,0 +1,25 @@
+[package]
+name = "order-up-gate"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2024"
+description = "order up builder admission gate, cgroup cleanup helper, reservation probe, and agent job tools"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sole-writer = { workspace = true }
+sqlx = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }

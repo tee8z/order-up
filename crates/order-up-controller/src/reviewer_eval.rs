@@ -1,0 +1,1079 @@
+//! On-demand comparison of independent reviewers against synthetic candidate diffs.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use order_up_adapters::command::TokioCommandRunner;
+use order_up_adapters::error::AdapterError;
+use order_up_adapters::paseo::{
+    evaluate_verdict, verdict_schema, LaunchReviewRequest, Paseo, PaseoCliClient, PaseoConfig,
+    ProviderInfo, ReviewVerdict,
+};
+use order_up_core::evals::{
+    EvalKind, EvalRunStatus, RecordEvalRunRequest, RecordEvalTrialRequest, ReviewerEvalCaseSummary,
+    ReviewerEvalCatalog, ReviewerEvalExpectedSummary,
+};
+use order_up_core::format_utc_seconds;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::config::AgentPolicy;
+use crate::pipeline::review_prompt;
+
+const CORPUS: &str = include_str!("reviewer-eval.toml");
+const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Corpus {
+    version: u32,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    id: String,
+    task: String,
+    path: PathBuf,
+    before: String,
+    after: String,
+    expected: Option<ExpectedFinding>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedFinding {
+    severity: Severity,
+    first_line: u64,
+    last_line: u64,
+    summary: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Severity {
+    Major,
+    Blocker,
+}
+
+impl Severity {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Major => "major",
+            Self::Blocker => "blocker",
+        }
+    }
+
+    fn matches(&self, actual: &str) -> bool {
+        match self {
+            Self::Major => matches!(actual, "major" | "blocker"),
+            Self::Blocker => actual == "blocker",
+        }
+    }
+}
+
+/// Self-explaining catalog description of the embedded synthetic reviewer eval corpus.
+pub fn catalog() -> ReviewerEvalCatalog {
+    let corpus: Corpus = toml::from_str(CORPUS).expect("embedded reviewer-eval.toml is valid");
+    let mut clean_cases = 0usize;
+    let mut defect_cases = 0usize;
+    let cases = corpus
+        .cases
+        .into_iter()
+        .map(|case| {
+            let expected = case.expected.map(|exp| ReviewerEvalExpectedSummary {
+                severity: exp.severity.as_str().to_owned(),
+                first_line: exp.first_line,
+                last_line: exp.last_line,
+                summary: exp.summary,
+            });
+            let kind = if expected.is_some() {
+                defect_cases += 1;
+                "defect"
+            } else {
+                clean_cases += 1;
+                "clean"
+            };
+            ReviewerEvalCaseSummary {
+                id: case.id,
+                kind: kind.to_owned(),
+                task: case.task,
+                path: case.path.to_string_lossy().into_owned(),
+                expected,
+            }
+        })
+        .collect();
+    ReviewerEvalCatalog {
+        suite_slug: format!("reviewer-eval-v{}", corpus.version),
+        version: corpus.version,
+        name: "Independent Reviewer Labeled-Diff Eval".to_owned(),
+        description: "Baseline vs challenger comparison of independent structured reviewers on synthetic labeled Git diffs, measuring false holds on clean refactors and defect/blocker catch accuracy on injected bugs.".to_owned(),
+        clean_cases,
+        defect_cases,
+        cases,
+    }
+}
+
+impl Case {
+    fn prepare(&self, repo: &Path) -> Result<(String, String)> {
+        ensure!(
+            self.path
+                .components()
+                .all(|component| matches!(component, Component::Normal(name) if name != ".git")),
+            "Invalid fixture path in {}",
+            self.id
+        );
+        git(
+            repo,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                "--initial-branch=main",
+                "--object-format=sha1",
+            ],
+        )?;
+        let path = repo.join(&self.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &self.before)?;
+        git(repo, &["add", "--all"])?;
+        let base_tree = git(repo, &["write-tree"])?;
+        let base = git(repo, &["commit-tree", &base_tree, "-m", "Base"])?;
+
+        std::fs::write(&path, &self.after)?;
+        git(repo, &["add", "--all"])?;
+        let head_tree = git(repo, &["write-tree"])?;
+        let head = git(
+            repo,
+            &["commit-tree", &head_tree, "-p", &base, "-m", "Candidate"],
+        )?;
+        git(repo, &["update-ref", "HEAD", &head])?;
+        Ok((base, head))
+    }
+
+    fn score(&self, verdict: &ReviewVerdict, decision: &str, checkout_dir: &Path) -> Score {
+        let held = decision != "pass";
+        Score {
+            false_hold: self.expected.is_none() && held,
+            defect_passed: self.expected.is_some() && !held,
+            expected_location_missed: self.expected.as_ref().map(|expected| {
+                !verdict.findings.iter().any(|finding| {
+                    let finding_path = Path::new(&finding.file);
+                    let relative = finding_path
+                        .strip_prefix(checkout_dir)
+                        .unwrap_or(finding_path);
+                    let normalized = relative.strip_prefix(".").unwrap_or(relative);
+                    self.path == normalized
+                        && expected.severity.matches(&finding.severity)
+                        && (expected.first_line..=expected.last_line).contains(&finding.line)
+                })
+            }),
+        }
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+        .args([
+            "-c",
+            "user.name=Orderup eval",
+            "-c",
+            "user.email=eval@example.invalid",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .output()
+        .with_context(|| format!("Running git {}", args[0]))?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+#[derive(Serialize)]
+struct Reviewer {
+    provider: String,
+    model: String,
+    mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
+}
+
+impl Reviewer {
+    fn new(provider: String, model: String) -> Result<Self> {
+        ensure!(
+            [provider.as_str(), model.as_str()]
+                .iter()
+                .all(|value| !value.trim().is_empty() && !value.starts_with('-')),
+            "{USAGE}"
+        );
+        let mode = AgentPolicy::default()
+            .mode_for_role(&provider, "review")?
+            .to_owned();
+        Ok(Self {
+            provider,
+            model,
+            mode,
+            instructions: None,
+        })
+    }
+}
+
+fn resolve_review_mode(policy_mode: &str, info: &ProviderInfo) -> String {
+    if policy_mode != "read-only" {
+        return policy_mode.to_owned();
+    }
+    let labels = info.mode_labels();
+    if labels.is_empty()
+        || labels.iter().any(|label| {
+            label.eq_ignore_ascii_case("read-only") || label.eq_ignore_ascii_case("read only")
+        })
+    {
+        return policy_mode.to_owned();
+    }
+    if labels
+        .iter()
+        .any(|label| label.eq_ignore_ascii_case("plan") || label.eq_ignore_ascii_case("plan mode"))
+    {
+        return "plan".to_owned();
+    }
+    info.default_mode().unwrap_or(policy_mode).to_owned()
+}
+
+#[derive(Serialize)]
+struct Score {
+    false_hold: bool,
+    defect_passed: bool,
+    expected_location_missed: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Outcome {
+    Reviewed {
+        decision: String,
+        verdict: ReviewVerdict,
+        score: Score,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Serialize)]
+struct Trial {
+    elapsed_ms: u128,
+    #[serde(flatten)]
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Comparison<'a> {
+    case: &'a str,
+    expected_finding: &'a Option<ExpectedFinding>,
+    path: &'a Path,
+    base: String,
+    head: String,
+    repeat: usize,
+    baseline: Trial,
+    challenger: Trial,
+}
+
+#[derive(Default, Serialize)]
+struct Summary {
+    clean_reviews: usize,
+    defect_reviews: usize,
+    false_holds: usize,
+    defects_passed: usize,
+    expected_locations_missed: usize,
+    blocker_reviews: usize,
+    blocker_locations_missed: usize,
+    errors: usize,
+    total_review_ms: u128,
+}
+
+impl Summary {
+    fn record(&mut self, case: &Case, trial: &Trial) {
+        match &trial.outcome {
+            Outcome::Reviewed { score, .. } => {
+                self.clean_reviews += usize::from(score.expected_location_missed.is_none());
+                self.defect_reviews += usize::from(score.expected_location_missed.is_some());
+                self.false_holds += usize::from(score.false_hold);
+                self.defects_passed += usize::from(score.defect_passed);
+                self.expected_locations_missed +=
+                    usize::from(score.expected_location_missed == Some(true));
+                if matches!(
+                    case.expected.as_ref().map(|finding| &finding.severity),
+                    Some(Severity::Blocker)
+                ) {
+                    self.blocker_reviews += 1;
+                    self.blocker_locations_missed +=
+                        usize::from(score.expected_location_missed == Some(true));
+                }
+                self.total_review_ms += trial.elapsed_ms;
+            }
+            Outcome::Error { .. } => self.errors += 1,
+        }
+    }
+}
+
+struct Checkout {
+    dir: tempfile::TempDir,
+    canonical_dir: PathBuf,
+    base: String,
+    head: String,
+    schema_path: PathBuf,
+}
+
+impl Checkout {
+    fn new(case: &Case) -> Result<Self> {
+        let dir = tempfile::tempdir().context("Creating a reviewer eval checkout")?;
+        let canonical_dir =
+            std::fs::canonicalize(dir.path()).context("Canonicalizing reviewer eval checkout")?;
+        let (base, head) = case
+            .prepare(&canonical_dir)
+            .with_context(|| format!("Preparing case {}", case.id))?;
+        let schema_path = canonical_dir.join(".git/order-up-review-schema.json");
+        std::fs::write(&schema_path, serde_json::to_vec(&verdict_schema(&[]))?)?;
+        Ok(Self {
+            dir,
+            canonical_dir,
+            base,
+            head,
+            schema_path,
+        })
+    }
+
+    fn verify_identity(&self) -> Result<()> {
+        let meta = std::fs::symlink_metadata(self.dir.path())
+            .context("Inspecting reviewer eval checkout before cleanup")?;
+        ensure!(
+            meta.file_type().is_dir(),
+            "Reviewer eval checkout is no longer a regular directory"
+        );
+        let current = std::fs::canonicalize(self.dir.path())
+            .context("Canonicalizing reviewer eval checkout before cleanup")?;
+        ensure!(
+            current == self.canonical_dir,
+            "Reviewer eval checkout identity changed before cleanup"
+        );
+        Ok(())
+    }
+}
+
+async fn run_trial(
+    paseo: &dyn Paseo,
+    reviewer: &Reviewer,
+    case: &Case,
+    checkout: &Checkout,
+    cancel: &CancellationToken,
+) -> Trial {
+    let mut prompt = review_prompt(&checkout.base, &checkout.head, &case.task, "");
+    if let Some(instructions) = &reviewer.instructions {
+        prompt.push_str("\n\nAdditional reviewer instructions:\n");
+        prompt.push_str(instructions);
+    }
+    let request = LaunchReviewRequest {
+        run_id: Uuid::new_v4(),
+        session: Uuid::new_v4(),
+        role: "review-eval".to_owned(),
+        head: checkout.head.clone(),
+        provider: reviewer.provider.clone(),
+        model: reviewer.model.clone(),
+        mode: reviewer.mode.clone(),
+        cwd: checkout.canonical_dir.clone(),
+        prompt,
+        title: "order up reviewer eval".to_owned(),
+        schema_path: checkout.schema_path.clone(),
+        wait_timeout: "15m".to_owned(),
+        extra_env: Vec::new(),
+    };
+
+    if cancel.is_cancelled() {
+        return Trial {
+            elapsed_ms: 0,
+            outcome: Outcome::Error {
+                message: "Comparison interrupted before launch".to_owned(),
+            },
+            cleanup_error: None,
+        };
+    }
+    let started = Instant::now();
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(AdapterError::Cancelled { operation: "Reviewer eval".to_owned() }),
+        result = paseo.launch_structured_review(&request) => result,
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    let outcome = match result.and_then(|raw| evaluate_verdict(&raw, &[])) {
+        Ok((verdict, decision)) => {
+            let score = case.score(&verdict, &decision, &checkout.canonical_dir);
+            Outcome::Reviewed {
+                decision,
+                verdict,
+                score,
+            }
+        }
+        Err(error) => Outcome::Error {
+            message: error.to_string(),
+        },
+    };
+
+    let mut cleanup_errors = Vec::new();
+    match paseo.review_sessions(request.run_id, request.session).await {
+        Ok(ids) => {
+            for raw_id in ids {
+                match Uuid::parse_str(&raw_id).context("Invalid eval session ID from Paseo") {
+                    Ok(id) => {
+                        if matches!(&outcome, Outcome::Error { .. }) {
+                            if let Err(error) = paseo.stop_agent(id).await {
+                                cleanup_errors.push(format!("stop agent {id}: {error}"));
+                            }
+                        }
+                        if let Err(error) = paseo.archive_agent(id).await {
+                            cleanup_errors.push(format!("archive agent {id}: {error}"));
+                        }
+                    }
+                    Err(error) => cleanup_errors.push(format!("{error:#}")),
+                }
+            }
+        }
+        Err(error) => cleanup_errors.push(format!("list eval sessions: {error}")),
+    }
+
+    if let Err(error) = checkout.verify_identity() {
+        cleanup_errors.push(format!("refused destructive cleanup: {error:#}"));
+    } else {
+        match paseo.workspaces_for_cwd(&checkout.canonical_dir).await {
+            Ok(workspace_ids) => {
+                let unique: std::collections::BTreeSet<_> = workspace_ids.into_iter().collect();
+                for workspace_id in unique {
+                    if let Err(error) = paseo.archive_workspace(&workspace_id).await {
+                        cleanup_errors.push(format!("archive workspace {workspace_id}: {error}"));
+                    }
+                }
+            }
+            Err(error) => cleanup_errors.push(format!("list eval workspaces: {error}")),
+        }
+
+        match paseo.projects_for_cwd(&checkout.canonical_dir).await {
+            Ok(project_ids) => {
+                let unique: std::collections::BTreeSet<_> = project_ids.into_iter().collect();
+                for project_id in unique {
+                    if let Err(error) = paseo.delete_project(&project_id).await {
+                        cleanup_errors.push(format!("delete project {project_id}: {error}"));
+                    }
+                }
+            }
+            Err(error) => cleanup_errors.push(format!("list eval projects: {error}")),
+        }
+    }
+
+    let cleanup_error = if cleanup_errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Eval session {}: {}",
+            request.session,
+            cleanup_errors.join("; ")
+        ))
+    };
+
+    Trial {
+        elapsed_ms,
+        outcome,
+        cleanup_error,
+    }
+}
+
+/// Parameters for executing a reviewer eval programmatically (used by CLI and HTTP API).
+#[derive(Debug, Clone)]
+pub struct ReviewEvalParams {
+    pub baseline_provider: String,
+    pub baseline_model: String,
+    pub challenger_provider: String,
+    pub challenger_model: String,
+    pub repeats: usize,
+    pub case_id: Option<String>,
+    pub challenger_instructions: Option<String>,
+}
+
+/// Output of [`execute_review_eval`] containing both the CLI JSON report and the
+/// normalized SQLite persistence record.
+pub struct ReviewEvalExecution {
+    pub report_json: serde_json::Value,
+    pub record: RecordEvalRunRequest,
+    pub had_errors: bool,
+}
+
+fn trial_to_record(
+    case: &Case,
+    repeat: usize,
+    profile_id: &str,
+    reviewer: &Reviewer,
+    trial: &Trial,
+    stamp: &str,
+) -> RecordEvalTrialRequest {
+    match &trial.outcome {
+        Outcome::Reviewed {
+            decision,
+            verdict,
+            score,
+        } => {
+            let (outcome, passed) = if score.false_hold {
+                ("false_hold", false)
+            } else if score.defect_passed {
+                ("defect_passed", false)
+            } else if score.expected_location_missed == Some(true) {
+                ("location_missed", false)
+            } else {
+                ("pass", true)
+            };
+            RecordEvalTrialRequest {
+                id: None,
+                case_id: case.id.clone(),
+                profile_id: profile_id.to_owned(),
+                provider: reviewer.provider.clone(),
+                model: reviewer.model.clone(),
+                topology: None,
+                repeat_index: repeat as i64,
+                outcome: outcome.to_owned(),
+                passed,
+                false_hold: score.false_hold,
+                defect_passed: score.defect_passed,
+                expected_location_missed: score.expected_location_missed,
+                elapsed_ms: trial.elapsed_ms.min(i64::MAX as u128) as i64,
+                input_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
+                advisor_calls: 0,
+                advisor_rescued: false,
+                detail_json: json!({
+                    "decision": decision,
+                    "verdict": verdict.verdict,
+                    "findings_count": verdict.findings.len(),
+                    "within_task_scope": verdict.within_task_scope,
+                    "cleanup_error": trial.cleanup_error,
+                }),
+                created_at: Some(stamp.to_owned()),
+            }
+        }
+        Outcome::Error { message } => RecordEvalTrialRequest {
+            id: None,
+            case_id: case.id.clone(),
+            profile_id: profile_id.to_owned(),
+            provider: reviewer.provider.clone(),
+            model: reviewer.model.clone(),
+            topology: None,
+            repeat_index: repeat as i64,
+            outcome: "error".to_owned(),
+            passed: false,
+            false_hold: false,
+            defect_passed: false,
+            expected_location_missed: case.expected.as_ref().map(|_| true),
+            elapsed_ms: trial.elapsed_ms.min(i64::MAX as u128) as i64,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            advisor_calls: 0,
+            advisor_rescued: false,
+            detail_json: json!({
+                "error": message,
+                "cleanup_error": trial.cleanup_error,
+            }),
+            created_at: Some(stamp.to_owned()),
+        },
+    }
+}
+
+/// Runs a baseline vs challenger reviewer eval against the embedded labeled-diff corpus.
+pub async fn execute_review_eval(
+    paseo: &dyn Paseo,
+    params: &ReviewEvalParams,
+    run_id: Option<String>,
+    trigger_source: &str,
+    cancel: &CancellationToken,
+) -> Result<ReviewEvalExecution> {
+    let Corpus { version, cases } =
+        toml::from_str(CORPUS).context("Loading reviewer eval cases")?;
+    ensure!(
+        (1..=10).contains(&params.repeats),
+        "--repeats must be from 1 to 10"
+    );
+    let mut baseline = Reviewer::new(
+        params.baseline_provider.clone(),
+        params.baseline_model.clone(),
+    )?;
+    let mut challenger = Reviewer::new(
+        params.challenger_provider.clone(),
+        params.challenger_model.clone(),
+    )?;
+    challenger.instructions = params.challenger_instructions.clone();
+
+    let cases: Vec<_> = cases
+        .iter()
+        .filter(|case| params.case_id.as_deref().is_none_or(|id| case.id == id))
+        .collect();
+    ensure!(
+        !cases.is_empty(),
+        "No matching case. Use --list to see case IDs."
+    );
+
+    let available = paseo
+        .providers()
+        .await
+        .context("Listing local Paseo providers")?;
+    for reviewer in [&mut baseline, &mut challenger] {
+        let info = available
+            .iter()
+            .find(|provider| provider.provider == reviewer.provider && provider.is_available())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Paseo provider {} is unavailable or disabled",
+                    reviewer.provider
+                )
+            })?;
+        reviewer.mode = resolve_review_mode(&reviewer.mode, info);
+    }
+
+    let created_at = format_utc_seconds(OffsetDateTime::now_utc());
+    let mut comparisons = Vec::with_capacity(cases.len() * params.repeats);
+    let mut trial_records = Vec::with_capacity(cases.len() * params.repeats * 2);
+    let mut baseline_summary = Summary::default();
+    let mut challenger_summary = Summary::default();
+    let mut cleanup_failed = false;
+    let mut baseline_first = true;
+    'cases: for case in &cases {
+        for repeat in 1..=params.repeats {
+            if cancel.is_cancelled() {
+                break 'cases;
+            }
+            let base_checkout = Checkout::new(case)?;
+            let challenge_checkout = Checkout::new(case)?;
+            ensure!(
+                base_checkout.base == challenge_checkout.base
+                    && base_checkout.head == challenge_checkout.head,
+                "Reviewer checkouts differ for {}",
+                case.id
+            );
+
+            eprintln!("Reviewing {} (repeat {repeat}/{})", case.id, params.repeats);
+            let (base_trial, challenge_trial) = if baseline_first {
+                let first = run_trial(paseo, &baseline, case, &base_checkout, cancel).await;
+                let second = run_trial(paseo, &challenger, case, &challenge_checkout, cancel).await;
+                (first, second)
+            } else {
+                let first = run_trial(paseo, &challenger, case, &challenge_checkout, cancel).await;
+                let second = run_trial(paseo, &baseline, case, &base_checkout, cancel).await;
+                (second, first)
+            };
+            baseline_first = !baseline_first;
+            baseline_summary.record(case, &base_trial);
+            challenger_summary.record(case, &challenge_trial);
+            cleanup_failed |=
+                base_trial.cleanup_error.is_some() || challenge_trial.cleanup_error.is_some();
+
+            let trial_stamp = format_utc_seconds(OffsetDateTime::now_utc());
+            trial_records.push(trial_to_record(
+                case,
+                repeat,
+                "baseline",
+                &baseline,
+                &base_trial,
+                &trial_stamp,
+            ));
+            trial_records.push(trial_to_record(
+                case,
+                repeat,
+                "challenger",
+                &challenger,
+                &challenge_trial,
+                &trial_stamp,
+            ));
+
+            comparisons.push(Comparison {
+                case: &case.id,
+                expected_finding: &case.expected,
+                path: &case.path,
+                base: base_checkout.base,
+                head: base_checkout.head,
+                repeat,
+                baseline: base_trial,
+                challenger: challenge_trial,
+            });
+        }
+    }
+
+    let finished_at = format_utc_seconds(OffsetDateTime::now_utc());
+    let had_errors = baseline_summary.errors + challenger_summary.errors > 0
+        || cleanup_failed
+        || cancel.is_cancelled();
+    let status = if cancel.is_cancelled() {
+        EvalRunStatus::Cancelled
+    } else if baseline_summary.errors + challenger_summary.errors > 0 {
+        EvalRunStatus::Failed
+    } else {
+        EvalRunStatus::Completed
+    };
+
+    let total_trials = trial_records.len() as i64;
+    let passed_trials = trial_records.iter().filter(|t| t.passed).count() as i64;
+    let error_trials = trial_records
+        .iter()
+        .filter(|t| t.outcome == "error")
+        .count() as i64;
+    let failed_trials = (total_trials - passed_trials - error_trials).max(0);
+    let false_holds = (baseline_summary.false_holds + challenger_summary.false_holds) as i64;
+    let defects_passed =
+        (baseline_summary.defects_passed + challenger_summary.defects_passed) as i64;
+    let blocker_misses = (baseline_summary.blocker_locations_missed
+        + challenger_summary.blocker_locations_missed) as i64;
+    let total_elapsed_ms = (baseline_summary.total_review_ms + challenger_summary.total_review_ms)
+        .min(i64::MAX as u128) as i64;
+
+    let report_json = json!({
+        "corpus_version": version,
+        "interrupted": cancel.is_cancelled(),
+        "baseline": { "reviewer": baseline, "summary": baseline_summary },
+        "challenger": { "reviewer": challenger, "summary": challenger_summary },
+        "comparisons": comparisons,
+    });
+    let summary_json = json!({
+        "corpus_version": version,
+        "case_filter": params.case_id,
+        "interrupted": cancel.is_cancelled(),
+        "baseline": report_json["baseline"],
+        "challenger": report_json["challenger"],
+    });
+    let title = format!(
+        "{}/{} vs {}/{}",
+        params.baseline_provider,
+        params.baseline_model,
+        params.challenger_provider,
+        params.challenger_model
+    );
+    let record = RecordEvalRunRequest {
+        id: run_id,
+        kind: EvalKind::ReviewEval,
+        suite_slug: format!("reviewer-eval-v{version}"),
+        title,
+        status,
+        trigger_source: trigger_source.to_owned(),
+        baseline_provider: Some(params.baseline_provider.clone()),
+        baseline_model: Some(params.baseline_model.clone()),
+        challenger_provider: Some(params.challenger_provider.clone()),
+        challenger_model: Some(params.challenger_model.clone()),
+        target_id: None,
+        repository: None,
+        repeats: params.repeats as i64,
+        total_trials,
+        passed_trials,
+        failed_trials,
+        error_trials,
+        false_holds,
+        defects_passed,
+        blocker_misses,
+        total_elapsed_ms,
+        total_tokens: 0,
+        summary_json,
+        error_message: if cleanup_failed {
+            Some("One or more eval trial cleanups failed.".to_owned())
+        } else if cancel.is_cancelled() {
+            Some("Review eval interrupted before completion.".to_owned())
+        } else {
+            None
+        },
+        created_at: Some(created_at),
+        finished_at: Some(finished_at),
+        trials: trial_records,
+    };
+
+    Ok(ReviewEvalExecution {
+        report_json,
+        record,
+        had_errors,
+    })
+}
+
+/// Compare baseline and challenger reviewers through the local Paseo adapter.
+///
+/// # Errors
+///
+/// Returns an error for invalid arguments, failed setup or output, or any
+/// incomplete trial. An incomplete comparison still writes its report.
+pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
+    let Corpus { cases, .. } = toml::from_str(CORPUS).context("Loading reviewer eval cases")?;
+    let args = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow!("Review eval arguments must be valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match args.as_slice() {
+        [flag] if flag == "--list" => {
+            for case in &cases {
+                println!("{}", case.id);
+            }
+            return Ok(());
+        }
+        [] => {
+            bail!("{USAGE}");
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let [base_provider, base_model, challenge_provider, challenge_model, options @ ..] =
+        args.as_slice()
+    else {
+        bail!("{USAGE}");
+    };
+    let mut repeats = 3usize;
+    let mut only_case: Option<String> = None;
+    let mut challenger_instructions: Option<String> = None;
+    let mut explicit_db: Option<PathBuf> = None;
+    let mut no_save = false;
+
+    let mut i = 0;
+    while i < options.len() {
+        match options[i].as_str() {
+            "--no-save" => {
+                no_save = true;
+                i += 1;
+            }
+            "--repeats" => {
+                let value = options.get(i + 1).ok_or_else(|| anyhow!("{USAGE}"))?;
+                repeats = value.parse::<usize>().context("Invalid --repeats")?;
+                ensure!(
+                    (1..=10).contains(&repeats),
+                    "--repeats must be from 1 to 10"
+                );
+                i += 2;
+            }
+            "--case" => {
+                let value = options.get(i + 1).ok_or_else(|| anyhow!("{USAGE}"))?;
+                only_case = Some(value.clone());
+                i += 2;
+            }
+            "--challenger-instructions" => {
+                let value = options.get(i + 1).ok_or_else(|| anyhow!("{USAGE}"))?;
+                challenger_instructions = Some(
+                    std::fs::read_to_string(value).context("Reading challenger instructions")?,
+                );
+                i += 2;
+            }
+            "--db" => {
+                let value = options.get(i + 1).ok_or_else(|| anyhow!("{USAGE}"))?;
+                explicit_db = Some(PathBuf::from(value));
+                i += 2;
+            }
+            flag => bail!("Unknown review eval option {flag}\n{USAGE}"),
+        }
+    }
+
+    let home = std::env::var_os("PASEO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".paseo")))
+        .context("Set PASEO_HOME or HOME to select a local Paseo daemon")?;
+    let paseo = PaseoCliClient::new(
+        Arc::new(TokioCommandRunner::new()),
+        PaseoConfig::new(home).with_cli_path("paseo"),
+    );
+
+    let cancel = CancellationToken::new();
+    let signal_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal_cancel.cancel();
+        }
+    });
+
+    let params = ReviewEvalParams {
+        baseline_provider: base_provider.clone(),
+        baseline_model: base_model.clone(),
+        challenger_provider: challenge_provider.clone(),
+        challenger_model: challenge_model.clone(),
+        repeats,
+        case_id: only_case,
+        challenger_instructions,
+    };
+    let execution = execute_review_eval(&paseo, &params, None, "cli", &cancel).await?;
+    signal_task.abort();
+
+    if !no_save {
+        if let Some(ref db_path) = explicit_db {
+            order_up_db::persist_eval_run_to_sqlite_path(db_path, &execution.record)
+                .await
+                .with_context(|| format!("Persisting review eval run to {}", db_path.display()))?;
+        } else if let Some(env_db) = std::env::var_os("ORDER_UP_DB").filter(|v| !v.is_empty()) {
+            let db_path = PathBuf::from(env_db);
+            if let Err(err) =
+                order_up_db::persist_eval_run_to_sqlite_path(&db_path, &execution.record).await
+            {
+                eprintln!(
+                    "order-up review-eval: warning: failed to auto-persist run to {}: {err:#}",
+                    db_path.display()
+                );
+            }
+        }
+    }
+
+    let output = io::stdout();
+    let mut output = output.lock();
+    serde_json::to_writer_pretty(&mut output, &execution.report_json)?;
+    writeln!(output)?;
+    ensure!(
+        !execution.had_errors,
+        "Review eval completed with errors. See the JSON report."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn fixtures_produce_stable_checkout_pairs_with_valid_labels() {
+        let corpus: Corpus = toml::from_str(CORPUS).unwrap();
+        let mut ids = BTreeSet::new();
+        for case in &corpus.cases {
+            assert!(ids.insert(&case.id), "duplicate case {}", case.id);
+            let first = Checkout::new(case).unwrap();
+            let second = Checkout::new(case).unwrap();
+            assert_eq!(first.base, second.base);
+            assert_eq!(first.head, second.head);
+            assert_ne!(first.base, first.head);
+            assert_eq!(
+                git(
+                    first.dir.path(),
+                    &["diff", "--name-only", &first.base, &first.head]
+                )
+                .unwrap(),
+                case.path.to_str().unwrap()
+            );
+            if let Some(expected) = &case.expected {
+                assert!(expected.first_line > 0);
+                assert!(expected.first_line <= expected.last_line);
+                assert!(expected.last_line <= case.after.lines().count() as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_review_mode_adapts_to_provider_capabilities() {
+        let codex_v017: ProviderInfo = serde_json::from_value(serde_json::json!({
+            "provider": "codex",
+            "status": "available",
+            "enabled": "Enabled",
+            "defaultMode": "auto-review",
+            "modes": "Default Permissions, Auto-review, Full Access"
+        }))
+        .unwrap();
+        assert_eq!(resolve_review_mode("read-only", &codex_v017), "auto-review");
+
+        let openrouter: ProviderInfo = serde_json::from_value(serde_json::json!({
+            "provider": "openrouter",
+            "status": "available",
+            "enabled": "Enabled",
+            "defaultMode": "default",
+            "modes": "Build, Plan"
+        }))
+        .unwrap();
+        assert_eq!(resolve_review_mode("read-only", &openrouter), "plan");
+
+        let legacy_minimal: ProviderInfo = serde_json::from_value(serde_json::json!({
+            "provider": "codex",
+            "available": true
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_review_mode("read-only", &legacy_minimal),
+            "read-only"
+        );
+
+        assert_eq!(resolve_review_mode("plan", &codex_v017), "plan");
+    }
+
+    #[test]
+    fn score_normalizes_relative_and_checkout_absolute_finding_paths() {
+        let corpus: Corpus = toml::from_str(CORPUS).unwrap();
+        let case = corpus
+            .cases
+            .iter()
+            .find(|c| c.id == "premature-acknowledgment")
+            .unwrap();
+        let checkout_dir = Path::new("/tmp/eval-checkout");
+        for path in ["./jobs.rs", "/tmp/eval-checkout/jobs.rs"] {
+            let verdict: ReviewVerdict = serde_json::from_value(serde_json::json!({
+                "verdict": "changes",
+                "findings": [{
+                    "severity": "blocker",
+                    "file": path,
+                    "line": 5,
+                    "summary": "Acknowledges before persist."
+                }],
+                "test_integrity": {
+                    "weakened": false,
+                    "hardcoded_or_special_cased": false,
+                    "notes": ""
+                },
+                "within_task_scope": true
+            }))
+            .unwrap();
+            let score = case.score(&verdict, "changes", checkout_dir);
+            assert!(!score.false_hold);
+            assert!(!score.defect_passed);
+            assert_eq!(score.expected_location_missed, Some(false));
+        }
+    }
+
+    #[test]
+    fn catalog_describes_all_clean_and_defect_cases() {
+        let cat = catalog();
+        assert_eq!(cat.version, 1);
+        assert_eq!(cat.suite_slug, "reviewer-eval-v1");
+        assert_eq!(cat.clean_cases, 4);
+        assert_eq!(cat.defect_cases, 8);
+        assert_eq!(cat.cases.len(), 12);
+        for case in &cat.cases {
+            if case.kind == "clean" {
+                assert!(case.expected.is_none());
+            } else {
+                assert_eq!(case.kind, "defect");
+                assert!(case.expected.is_some());
+            }
+        }
+    }
+}

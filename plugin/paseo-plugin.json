@@ -1,0 +1,8 @@
+{
+  "id": "lific-inbox",
+  "name": "order up",
+  "description": "Plan work, answer blockers, and follow verified changes across your projects without leaving Paseo.",
+  "requirements": {
+    "paseo": ">=0.17.3 <0.22.0"
+  }
+}

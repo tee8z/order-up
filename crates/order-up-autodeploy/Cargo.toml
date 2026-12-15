@@ -1,0 +1,26 @@
+[package]
+name = "order-up-autodeploy"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2024"
+description = "User-space Rust auto-deployer for order up server, board, and Paseo plugin"
+publish = false
+
+[[bin]]
+name = "order-up-autodeploy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sole-writer.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

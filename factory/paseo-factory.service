@@ -1,0 +1,24 @@
+[Unit]
+Description=Paseo inbox and software factory controller
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/run/current-system/sw/bin/python3 %h/.local/share/homelab/factory/factory.py serve
+WorkingDirectory=%h
+Environment=PATH=/run/wrappers/bin:/run/current-system/sw/bin
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+Restart=on-failure
+RestartSec=15
+KillMode=control-group
+TimeoutStopSec=30
+MemoryHigh=8G
+MemoryMax=10G
+MemorySwapMax=4G
+CPUWeight=20
+IOWeight=20
+TasksMax=2048
+
+[Install]
+WantedBy=default.target

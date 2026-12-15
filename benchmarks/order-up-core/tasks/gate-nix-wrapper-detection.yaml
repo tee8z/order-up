@@ -1,0 +1,22 @@
+version: 1
+slug: gate-nix-wrapper-detection
+title: Detect Nix commands through shell -o flags and -- wrappers in order-up-gate
+starting_refs:
+  base: a9d1058c4704096aa98253ba8e2084e15ae49bdf
+instructions: |
+  `order-up-gate` inspects wrapped command lines to detect Nix invocations (such as
+  `nix build`, `nix eval`, or `nix flake check`) so it can apply Nix-specific runtime
+  guards. Shell wrappers that pass `-o <opt>` (for example `bash -o pipefail -c ...`)
+  or `--` option terminators before the inner command currently bypass detection.
+
+  Fix the command-detection logic in `crates/order-up-gate/src/runtime.rs` so Nix
+  commands invoked through shell `-o` flags and `--` wrapper boundaries are detected
+  reliably, and add unit tests covering these wrapper forms.
+success_criteria:
+  - Nix detection handles shell `-o <option>` flags and `--` terminators without false negatives.
+  - Unit tests in `order-up-gate` cover `-o` flags, `--` wrappers, and non-Nix negative cases.
+  - `cargo test -p order-up-gate`, `cargo clippy`, and `cargo fmt --check` pass cleanly.
+tags:
+  - rust
+  - gate
+  - bugfix

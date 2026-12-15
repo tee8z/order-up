@@ -1,0 +1,668 @@
+//! Pure workstream track and history projections matching `factory/workstreams.py`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use crate::config::ProjectRegistry;
+use crate::format_utc_seconds;
+use crate::kinds::type_of_stage;
+use crate::model::{RunRow, RunTransitionRow};
+
+pub const STAGES: &[&str] = &[
+    "shaping",
+    "coding",
+    "verifying",
+    "review",
+    "pr",
+    "merged",
+    "live",
+];
+
+pub const STALLED: &[&str] = &["needs_you", "failed", "interrupted"];
+pub const HISTORY: &[&str] = &["cancelled", "closed"];
+pub const OWNER_WAIT: &[&str] = &["ready", "publication_attention"];
+pub const RECENT_DAYS: i64 = 7;
+
+pub fn track_of_type(station_type: &str) -> Option<&'static str> {
+    match station_type {
+        "software.queue" => Some("shaping"),
+        "software.build" => Some("coding"),
+        "software.verify" => Some("verifying"),
+        "software.review" | "software.decision" => Some("review"),
+        "software.publish" => Some("pr"),
+        "software.merge" => Some("merged"),
+        "software.deploy" => Some("live"),
+        _ => None,
+    }
+}
+
+pub fn track_of_run_stage(stage: &str) -> Option<&'static str> {
+    type_of_stage(stage).and_then(track_of_type)
+}
+
+fn stage_index(stage: &str) -> usize {
+    STAGES.iter().position(|s| *s == stage).unwrap_or(0)
+}
+
+/// Exact port of `workstreams.py::stage_of`.
+pub fn stage_of(stage: &str, deployed: bool, reached: &[String]) -> &'static str {
+    if deployed {
+        return "live";
+    }
+    if let Some(here) = track_of_run_stage(stage) {
+        return here;
+    }
+    reached
+        .iter()
+        .filter_map(|s| track_of_run_stage(s))
+        .max_by_key(|s| stage_index(s))
+        .unwrap_or("shaping")
+}
+
+/// Exact port of `workstreams.py::waiting_on_owner`.
+pub fn waiting_on_owner(stage: &str) -> bool {
+    STALLED.contains(&stage) || OWNER_WAIT.contains(&stage)
+}
+
+/// Exact port of `workstreams.py::is_implementation`.
+pub fn is_implementation(run: &RunRow) -> bool {
+    run.stage_id.is_empty() && run.feedback_parent.as_deref().is_none_or(str::is_empty)
+}
+
+/// Exact port of `workstreams.py::lane`.
+pub fn lane(run: &RunRow) -> (&str, &str, &str) {
+    (
+        run.identifier.as_str(),
+        run.stage_id.as_str(),
+        run.feedback_parent.as_deref().unwrap_or(""),
+    )
+}
+
+/// Exact port of `workstreams.py::placing`.
+pub fn placing(run: &RunRow) -> (&str, i64) {
+    (run.created.as_str(), run.attempt)
+}
+
+/// Exact port of `workstreams.py::current_runs`.
+pub fn current_runs<'a>(runs: &'a [RunRow]) -> Vec<&'a RunRow> {
+    let mut order: Vec<(&'a str, &'a str, &'a str)> = Vec::new();
+    let mut newest: HashMap<(&'a str, &'a str, &'a str), &'a RunRow> = HashMap::new();
+    let mut loose = Vec::new();
+    for run in runs {
+        if run.identifier.is_empty() {
+            loose.push(run);
+            continue;
+        }
+        let key = lane(run);
+        match newest.get(&key) {
+            None => {
+                order.push(key);
+                newest.insert(key, run);
+            }
+            Some(seen) => {
+                if placing(run) >= placing(seen) {
+                    newest.insert(key, run);
+                }
+            }
+        }
+    }
+    let mut out: Vec<&'a RunRow> = order.into_iter().map(|k| newest[&k]).collect();
+    out.extend(loose);
+    out
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// One recorded transition step (`workstreams.py::history`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitionStep {
+    pub stage: String,
+    pub at: Option<String>,
+}
+
+/// One attempt entry in `workstreams.py::history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkstreamAttempt {
+    #[serde(rename = "runId")]
+    pub run_id: String,
+    pub attempt: i64,
+    pub current: bool,
+    pub stage: String,
+    pub outcome: String,
+    pub summary: String,
+    pub head: Option<String>,
+    pub pr: Option<String>,
+    pub started: Option<String>,
+    pub updated: Option<String>,
+    pub steps: Vec<TransitionStep>,
+    #[serde(rename = "agentIds")]
+    pub agent_ids: Vec<String>,
+}
+
+/// Complete store-only history of one workstream (`workstreams.py::history`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkstreamHistory {
+    #[serde(rename = "issueRef")]
+    pub issue_ref: String,
+    pub attempts: Vec<WorkstreamAttempt>,
+    pub live: Vec<String>,
+    pub prs: Vec<String>,
+    #[serde(rename = "runIds")]
+    pub run_ids: Vec<String>,
+    pub observed: String,
+}
+
+/// Best-known open decision threads registered by the local Paseo plugin.
+pub const PASEO_DECISION_CHATS: &str = "paseo_decision_chats";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaseoDecisionChat {
+    pub issue_id: i64,
+    pub issue_ref: String,
+    pub wait_id: i64,
+    pub request_hash: String,
+    pub agent_id: uuid::Uuid,
+    #[serde(default)]
+    pub delivered: bool,
+}
+
+/// Stored workstreams board from `settings['order_up_board']`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredBoard {
+    pub projects: Vec<Value>,
+    pub unfiled: Vec<Value>,
+    #[serde(rename = "needsYou")]
+    pub needs_you: Vec<Value>,
+    #[serde(rename = "needsYouCount")]
+    pub needs_you_count: usize,
+    pub observed: Option<String>,
+    pub pending: bool,
+}
+
+impl StoredBoard {
+    pub fn from_setting(saved: Option<Value>) -> Self {
+        if let Some(Value::Object(mut map)) = saved {
+            if map.contains_key("projects") {
+                map.insert("pending".to_owned(), Value::Bool(false));
+                if let Ok(board) = serde_json::from_value(Value::Object(map)) {
+                    return board;
+                }
+            }
+        }
+        Self {
+            projects: Vec::new(),
+            unfiled: Vec::new(),
+            needs_you: Vec::new(),
+            needs_you_count: 0,
+            observed: None,
+            pending: true,
+        }
+    }
+}
+
+/// Exact port of `workstreams.py::history`.
+pub fn build_workstream_history(
+    issue_ref: &str,
+    runs: &[RunRow],
+    transitions: &[RunTransitionRow],
+    shipped_environments: &[String],
+    threads: &HashMap<(String, i64), Vec<String>>,
+    now: OffsetDateTime,
+) -> Option<WorkstreamHistory> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut recorded: HashMap<(&str, i64), Vec<TransitionStep>> = HashMap::new();
+    for tr in transitions {
+        recorded
+            .entry((tr.run_id.as_str(), tr.attempt))
+            .or_default()
+            .push(TransitionStep {
+                stage: tr.stage.clone(),
+                at: tr.stamp.clone(),
+            });
+    }
+
+    let mut attempts = Vec::new();
+    for run in runs {
+        let mut attempt_nums: BTreeSet<i64> = recorded
+            .keys()
+            .filter(|(rid, _)| *rid == run.id.as_str())
+            .map(|(_, att)| *att)
+            .collect();
+        if attempt_nums.is_empty() {
+            attempt_nums.insert(run.effective_attempt());
+        }
+        for attempt in attempt_nums {
+            let steps = recorded
+                .get(&(run.id.as_str(), attempt))
+                .cloned()
+                .unwrap_or_default();
+            let current = attempt == run.effective_attempt();
+            let outcome = steps
+                .last()
+                .map(|s| s.stage.clone())
+                .unwrap_or_else(|| run.stage.clone());
+            let reached: Vec<String> = steps.iter().map(|s| s.stage.clone()).collect();
+            let stage = stage_of(&outcome, false, &reached).to_owned();
+            let summary = if current {
+                truncate_chars(&run.summary, 600)
+            } else {
+                String::new()
+            };
+            let started = steps
+                .first()
+                .map(|s| s.at.clone())
+                .unwrap_or_else(|| Some(run.created.clone()));
+            let updated = steps
+                .last()
+                .map(|s| s.at.clone())
+                .unwrap_or_else(|| Some(run.updated.clone()));
+            let agent_ids = threads
+                .get(&(run.id.clone(), attempt))
+                .cloned()
+                .unwrap_or_default();
+            attempts.push(WorkstreamAttempt {
+                run_id: run.id.clone(),
+                attempt,
+                current,
+                stage,
+                outcome,
+                summary,
+                head: if current { run.head.clone() } else { None },
+                pr: run.pr_url.clone(),
+                started,
+                updated,
+                steps,
+                agent_ids,
+            });
+        }
+    }
+
+    let mut live: Vec<String> = shipped_environments
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    live.sort();
+
+    let prs: Vec<String> = runs
+        .iter()
+        .filter_map(|r| r.pr_url.as_ref().filter(|p| !p.is_empty()).cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let run_ids = runs.iter().map(|r| r.id.clone()).collect();
+
+    Some(WorkstreamHistory {
+        issue_ref: issue_ref.to_owned(),
+        attempts,
+        live,
+        prs,
+        run_ids,
+        observed: format_utc_seconds(now),
+    })
+}
+
+fn project_label_from_target(name: &str, fallback_key: &str) -> String {
+    let head = name.split(" · ").next().unwrap_or(name).trim();
+    if head.is_empty() {
+        fallback_key.to_owned()
+    } else {
+        head.to_owned()
+    }
+}
+
+fn attention_action(stage: &str, attempt: i64, max_attempts: u64) -> &'static str {
+    match stage {
+        "ready" => "publish",
+        "needs_you" | "failed" | "interrupted" => {
+            if attempt >= 0 && (attempt as u64) < max_attempts {
+                "retry"
+            } else {
+                "queue"
+            }
+        }
+        _ => "open",
+    }
+}
+
+/// Builds the controller's stored `order_up_board` document from recorded runs and the
+/// enrolled project registry, matching `plugin/shared/workstreams.ts::orderUpBoardDocument`
+/// and [`StoredBoard`].
+pub fn build_stored_board(
+    runs: &[RunRow],
+    registry: &ProjectRegistry,
+    owner: &str,
+    max_attempts: u64,
+    report_project: &str,
+    now: OffsetDateTime,
+) -> StoredBoard {
+    struct ProjectBucket {
+        key: String,
+        label: String,
+        repositories: Vec<String>,
+        workstreams: Vec<Value>,
+        needs_you_count: usize,
+    }
+
+    let mut buckets: BTreeMap<String, ProjectBucket> = BTreeMap::new();
+    for target in registry.targets.values() {
+        let entry = buckets
+            .entry(target.project.clone())
+            .or_insert_with(|| ProjectBucket {
+                key: target.project.clone(),
+                label: project_label_from_target(&target.name, &target.project),
+                repositories: Vec::new(),
+                workstreams: Vec::new(),
+                needs_you_count: 0,
+            });
+        if !entry.repositories.contains(&target.repository) {
+            entry.repositories.push(target.repository.clone());
+        }
+    }
+    if !report_project.is_empty() && !buckets.contains_key(report_project) {
+        let label = if report_project == "LAB" {
+            "Home lab".to_owned()
+        } else {
+            report_project.to_owned()
+        };
+        buckets.insert(
+            report_project.to_owned(),
+            ProjectBucket {
+                key: report_project.to_owned(),
+                label,
+                repositories: Vec::new(),
+                workstreams: Vec::new(),
+                needs_you_count: 0,
+            },
+        );
+    }
+
+    let current = current_runs(runs);
+    let mut active_runs: Vec<&RunRow> = current
+        .into_iter()
+        .filter(|run| !HISTORY.contains(&run.stage.as_str()))
+        .collect();
+    active_runs.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+
+    // Group sibling check/follow-up runs under their issue's implementation lane.
+    let mut lane_runs_by_issue: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut impl_by_issue: HashMap<&str, &RunRow> = HashMap::new();
+    let mut standalone_runs: Vec<&RunRow> = Vec::new();
+    for &run in &active_runs {
+        if run.identifier.is_empty() {
+            standalone_runs.push(run);
+        } else if is_implementation(run) {
+            impl_by_issue.entry(run.identifier.as_str()).or_insert(run);
+        } else {
+            lane_runs_by_issue
+                .entry(run.identifier.as_str())
+                .or_default()
+                .push(run.id.clone());
+        }
+    }
+    // Issues that only have non-implementation runs (e.g., check-only runs) still surface.
+    let mut primary_runs: Vec<&RunRow> = Vec::new();
+    let mut seen_issues: BTreeSet<&str> = BTreeSet::new();
+    for &run in &active_runs {
+        if run.identifier.is_empty() {
+            continue;
+        }
+        if !seen_issues.insert(run.identifier.as_str()) {
+            continue;
+        }
+        if let Some(&imp) = impl_by_issue.get(run.identifier.as_str()) {
+            primary_runs.push(imp);
+        } else {
+            primary_runs.push(run);
+        }
+    }
+    primary_runs.extend(standalone_runs);
+
+    let project_key_of =
+        |run: &RunRow, buckets: &BTreeMap<String, ProjectBucket>| -> Option<String> {
+            if let Some(target) = registry.targets.get(&run.target_id) {
+                return Some(target.project.clone());
+            }
+            run.identifier
+                .split_once('-')
+                .map(|(prefix, _)| prefix)
+                .filter(|prefix| buckets.contains_key(*prefix))
+                .map(str::to_owned)
+        };
+
+    let mut unfiled: Vec<Value> = Vec::new();
+    let mut needs_you: Vec<Value> = Vec::new();
+
+    for &run in &primary_runs {
+        let stage = stage_of(&run.stage, false, &[]);
+        let idx = stage_index(stage);
+        let run_needs_you = !run.is_cancelled() && waiting_on_owner(&run.stage);
+        let issue_ref = (!run.identifier.is_empty()).then_some(run.identifier.as_str());
+        let issue_id = (run.issue_id > 0).then_some(run.issue_id);
+        let prs: Vec<&str> = run
+            .pr_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .into_iter()
+            .collect();
+        let lane_runs: Vec<String> = issue_ref
+            .and_then(|ref_id| lane_runs_by_issue.get(ref_id))
+            .map(|ids| {
+                ids.iter()
+                    .filter(|id| id.as_str() != run.id.as_str())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let status = if run.stage == "done" || run.stage == "merged" {
+            "done"
+        } else {
+            "active"
+        };
+        let row = json!({
+            "issueRef": issue_ref,
+            "issueId": issue_id,
+            "title": if run.title.is_empty() { run.identifier.as_str() } else { run.title.as_str() },
+            "status": status,
+            "stage": stage,
+            "track": {
+                "stage": stage,
+                "index": idx,
+                "stages": STAGES,
+            },
+            "needsYou": run_needs_you,
+            "runId": run.id,
+            "attempt": run.effective_attempt(),
+            "deployedTo": Value::Null,
+            "movedAt": (!run.updated.is_empty()).then_some(run.updated.as_str()),
+            "prs": prs,
+            "tracked": issue_ref.is_some(),
+            "laneRuns": lane_runs,
+        });
+        if let Some(bucket) = project_key_of(run, &buckets).and_then(|key| buckets.get_mut(&key)) {
+            bucket.workstreams.push(row);
+        } else {
+            unfiled.push(row);
+        }
+    }
+
+    // Build attention entries for every active run waiting on the owner (including check/follow-up runs).
+    for &run in &active_runs {
+        if run.is_cancelled() || !waiting_on_owner(&run.stage) {
+            continue;
+        }
+        let attempt = run.effective_attempt();
+        let issue_ref = (!run.identifier.is_empty()).then_some(run.identifier.as_str());
+        let issue_id = (run.issue_id > 0).then_some(run.issue_id);
+        let title = if !run.title.is_empty() {
+            run.title.as_str()
+        } else if !run.identifier.is_empty() {
+            run.identifier.as_str()
+        } else {
+            run.id.as_str()
+        };
+        let reason = if !run.summary.is_empty() {
+            truncate_chars(&run.summary, 400)
+        } else {
+            run.stage.clone()
+        };
+        let action = attention_action(&run.stage, attempt, max_attempts);
+        if let Some(bucket) = project_key_of(run, &buckets).and_then(|key| buckets.get_mut(&key)) {
+            bucket.needs_you_count += 1;
+        }
+        needs_you.push(json!({
+            "key": format!("run:{}", run.id),
+            "issueRef": issue_ref,
+            "issueId": issue_id,
+            "title": title,
+            "reason": reason,
+            "owner": owner,
+            "action": action,
+            "runId": run.id,
+            "attempt": attempt,
+            "attempts": max_attempts,
+            "stage": run.stage,
+            "movedAt": (!run.updated.is_empty()).then_some(run.updated.as_str()),
+        }));
+    }
+
+    let projects: Vec<Value> = buckets
+        .into_values()
+        .map(|bucket| {
+            json!({
+                "key": bucket.key,
+                "label": bucket.label,
+                "repositories": bucket.repositories,
+                "workstreams": bucket.workstreams,
+                "needsYouCount": bucket.needs_you_count,
+            })
+        })
+        .collect();
+
+    StoredBoard {
+        projects,
+        unfiled,
+        needs_you_count: needs_you.len(),
+        needs_you,
+        observed: Some(format_utc_seconds(now)),
+        pending: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TargetProfile;
+    use time::macros::datetime;
+
+    fn sample_run(id: &str, identifier: &str, target: &str, stage: &str) -> RunRow {
+        RunRow {
+            id: id.to_owned(),
+            issue_id: 8,
+            identifier: identifier.to_owned(),
+            title: "Document preflight".to_owned(),
+            instructions: String::new(),
+            fingerprint: String::new(),
+            stage: stage.to_owned(),
+            attempt: 1,
+            created: "2026-12-04T18:00:00+00:00".to_owned(),
+            updated: "2026-12-04T18:09:57+00:00".to_owned(),
+            head: None,
+            tree: None,
+            agent_id: None,
+            summary: "Verification stage gate failed.".to_owned(),
+            pr_url: None,
+            cancel: 0,
+            base: None,
+            target_id: target.to_owned(),
+            profile_hash: String::new(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            published_head: None,
+            published_branch: None,
+            order_id: None,
+        }
+    }
+
+    #[test]
+    fn build_stored_board_round_trips_through_from_setting_without_pending() {
+        let mut registry = ProjectRegistry::default();
+        registry.targets.insert(
+            "demo".to_owned(),
+            TargetProfile {
+                name: "Demo".to_owned(),
+                project: "DEMO".to_owned(),
+                repository: "example/demo".to_owned(),
+                branch: "main".to_owned(),
+                status_context: Some("local-gate".to_owned()),
+                deployment: "staging".to_owned(),
+                manifest: None,
+                signoff: false,
+                merge_method: None,
+                post_review_comment: false,
+            },
+        );
+        registry.targets.insert(
+            "coordinator".to_owned(),
+            TargetProfile {
+                name: "Demo Suite · Coordinator".to_owned(),
+                project: "FCAST".to_owned(),
+                repository: "example/coordinator".to_owned(),
+                branch: "master".to_owned(),
+                status_context: Some("factory/verification".to_owned()),
+                deployment: "apps".to_owned(),
+                manifest: None,
+                signoff: false,
+                merge_method: None,
+                post_review_comment: false,
+            },
+        );
+
+        let runs = vec![
+            sample_run("run-demo", "DEMO-1", "demo", "needs_you"),
+            sample_run("run-cancelled", "FCAST-1", "coordinator", "cancelled"),
+        ];
+        let now = datetime!(2026-12-10 15:00:00 UTC);
+        let built = build_stored_board(&runs, &registry, "operator", 3, "LAB", now);
+        assert!(!built.pending);
+        assert_eq!(built.needs_you_count, 1);
+        assert_eq!(built.needs_you.len(), 1);
+        assert_eq!(built.needs_you[0]["issueRef"], "DEMO-1");
+        assert_eq!(built.needs_you[0]["action"], "retry");
+        assert_eq!(built.needs_you[0]["owner"], "operator");
+
+        let serialized = serde_json::to_value(&built).unwrap();
+        let reloaded = StoredBoard::from_setting(Some(serialized));
+        assert!(!reloaded.pending);
+        assert_eq!(reloaded.needs_you_count, 1);
+        assert_eq!(reloaded.projects.len(), 3);
+        let demo = reloaded
+            .projects
+            .iter()
+            .find(|p| p["key"] == "DEMO")
+            .expect("DEMO project bucket");
+        assert_eq!(demo["label"], "Demo");
+        assert_eq!(demo["needsYouCount"], 1);
+        assert_eq!(demo["workstreams"].as_array().unwrap().len(), 1);
+        let fcast = reloaded
+            .projects
+            .iter()
+            .find(|p| p["key"] == "FCAST")
+            .expect("FCAST project bucket");
+        assert_eq!(fcast["label"], "Demo Suite");
+        assert!(fcast["workstreams"].as_array().unwrap().is_empty());
+    }
+}

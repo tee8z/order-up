@@ -1,0 +1,2259 @@
+//! Controller configuration, enrolled provider/model policy, and independent
+//! coder/reviewer selection matching `factory/agents.py`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use order_up_adapters::buzz::{BuzzAgentConfig, BuzzConfig, DEFAULT_BUZZ_CLI};
+use order_up_adapters::cluster::{
+    KubernetesClusterConfig, DEFAULT_K8S_CA_PATH, DEFAULT_K8S_TOKEN_PATH, DEFAULT_WORKER_POOL,
+};
+use order_up_adapters::notify::NtfyConfig;
+use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode};
+
+/// Runtime configuration loaded from `config.json` (`~/.config/paseo-lific-factory/config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerConfig {
+    pub state: PathBuf,
+    /// Execution substrate (`local` for single-box builders, `remote` for hosted Paseo daemons).
+    #[serde(default)]
+    pub runtime: RuntimeMode,
+    /// Optional Lific tracker base URL. When omitted (alongside `key_file`), the controller
+    /// uses `NoopTracker` so Land Queue, Test Health, and remote agent flows run without Lific.
+    #[serde(default)]
+    pub lific_url: Option<String>,
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    pub owner: String,
+    #[serde(default = "default_report_project")]
+    pub report_project: String,
+    #[serde(default)]
+    pub default_task_project: Option<String>,
+    /// Optional short host display alias (e.g. `"lab"`, `"work"`) surfaced in multi-host Paseo sidebars.
+    #[serde(default)]
+    pub host_alias: Option<String>,
+    /// Optional public web URL for this host's `order up` dashboard (e.g. `"https://order-up.work.example/"`).
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default = "default_live_environments")]
+    pub live_environments: Vec<String>,
+    #[serde(default)]
+    pub metrics_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ntfy: Option<NtfySettings>,
+    /// Optional Buzz relay adapter configuration for delegating coding, independent
+    /// review, and owner notifications to remote Buzz Sandboxes.
+    #[serde(default)]
+    pub buzz: Option<BuzzSettings>,
+    #[serde(default)]
+    pub pr_repair_after: BTreeMap<String, String>,
+    #[serde(default)]
+    pub repositories: BTreeMap<String, String>,
+    #[serde(default)]
+    pub projects_file: Option<PathBuf>,
+    #[serde(default)]
+    pub deployment_sources_file: Option<PathBuf>,
+    #[serde(default)]
+    pub monitoring_file: Option<PathBuf>,
+    #[serde(default)]
+    pub agents_policy_file: Option<PathBuf>,
+    #[serde(default)]
+    pub types_dir: Option<PathBuf>,
+    /// Minimum free disk space required before starting new runs (default 100 GiB;
+    /// tests can set to 0 for small tmpfs fixtures).
+    #[serde(default = "default_min_free_bytes")]
+    pub min_free_disk_bytes: u64,
+    /// Optional SSH signing key path for candidate commits (when None, git default is used).
+    #[serde(default, alias = "commit_signing_key")]
+    pub signing_key: Option<PathBuf>,
+    /// Optional path to `builder_slot.py` reservation checker (None means released).
+    #[serde(default)]
+    pub builder_slot_helper: Option<PathBuf>,
+    /// Tick interval seconds (default 10s).
+    #[serde(default = "default_tick_seconds")]
+    pub tick_seconds: u64,
+    /// Per-repository Land Queue batch size (1 = strict serial default; 2..=4 enables
+    /// optional small-batch landing with binary bisection on failure for expensive gates).
+    #[serde(default = "default_land_batch_size")]
+    pub land_batch_size: usize,
+    /// Re-runs of a failed Land Queue verification when every failing test is known-flaky
+    /// (default 1, clamped to 0..=2; 0 disables).
+    #[serde(default = "default_land_flaky_retries")]
+    pub land_flaky_retries: u32,
+    /// Automatic requeues on transient Land Queue execution/infrastructure errors on the
+    /// same queued PR head before dequeuing (default 2, clamped to 0..=5; 0 disables).
+    #[serde(default = "default_land_exec_error_retries")]
+    pub land_exec_error_retries: u32,
+    /// Coalescing window in seconds (default 0 = off, max 120). When `land_batch_size` > 1
+    /// and the queue is shorter than a full batch, hold the batch until the oldest queued
+    /// entry is this old so near-simultaneous adds batch together.
+    #[serde(default)]
+    pub land_coalesce_secs: u64,
+    /// Speculative parallel landing lanes per repository (default 1 = disabled for
+    /// single-host builders like `builder`; set 2..=8 on Kubernetes or high-capacity
+    /// multi-node boxes to verify `PR1`, `PR1+PR2`, ..., `PR1+...+PRN` concurrently).
+    #[serde(default = "default_land_speculative_lanes")]
+    pub land_speculative_lanes: usize,
+    /// Allow GitHub write operations (PR creation, commit statuses, merges, comments)
+    /// when `runtime = "remote"`. Defaults to `false` so hosted Paseo daemons stay
+    /// strictly read-only on GitHub while remote Sandboxes perform writes.
+    #[serde(default)]
+    pub github_write_enabled: bool,
+    /// When `true` in `runtime = "remote"`, `RemoteCiVerifier` fails if no GitHub CI
+    /// checks register for a candidate commit after the initial grace period.
+    #[serde(default)]
+    pub remote_ci_require_checks: bool,
+    /// Optional path to a `paseo-daemon` Buzz agents JSON file (same array schema as
+    /// `BUZZ_PASEO_AGENTS`: `[{ "id", "label", "agent", "channel" }]`). When omitted,
+    /// remote mode falls back to `BUZZ_PASEO_AGENTS_FILE` or `BUZZ_PASEO_AGENTS` env.
+    #[serde(default)]
+    pub buzz_agents_file: Option<PathBuf>,
+    /// Optional explicit provider -> model-vendor family overrides (e.g. `{"tyr": "anthropic"}`)
+    /// used when auto-discovering `BUZZ_PASEO_AGENTS` for cross-model independent review.
+    #[serde(default)]
+    pub provider_families: BTreeMap<String, String>,
+    /// Optional workspace directory passed to remote Paseo Buzz ACP providers (e.g. `~/buzz`).
+    #[serde(default)]
+    pub remote_paseo_cwd: Option<PathBuf>,
+    /// Optional Kubernetes / remote cluster integration settings (`LAB-109`).
+    /// When omitted in `runtime = "remote"`, in-cluster ServiceAccount discovery
+    /// (`KUBERNETES_SERVICE_HOST` + `ORDER_UP_K8S_NAMESPACE`) is attempted automatically.
+    #[serde(default)]
+    pub cluster: Option<ClusterSettings>,
+    /// Optional default seed configuration for the AI Builder Watcher (disabled by default;
+    /// runtime settings are persisted in `runs.sqlite3` and editable via RPC / Paseo UI).
+    #[serde(default)]
+    pub builder_watcher: Option<crate::builder_watcher::BuilderWatcherConfig>,
+    /// Optional installed Paseo plugin directory (defaults to `~/repos/paseo-lific-factory`)
+    /// checked by the periodic Paseo SDK compatibility release watcher.
+    #[serde(default)]
+    pub plugin_dir: Option<PathBuf>,
+    /// Optional npm metadata URL override for the Paseo SDK release watcher (tests/mirrors).
+    #[serde(default)]
+    pub paseo_npm_url: Option<String>,
+    /// Bounded automatic coder recovery policy for transient failures (`LAB-173`).
+    #[serde(default)]
+    pub recovery_policy: RecoveryPolicy,
+    /// Live intra-attempt coder loop/thrash detector and circuit breaker (`LAB-175`).
+    #[serde(default)]
+    pub loop_guard: crate::loop_guard::LoopGuardPolicy,
+    /// Opt-in parallel specialized domain review workers (`LAB-177`).
+    #[serde(default)]
+    pub review_fanout: crate::review_fanout::ReviewFanoutPolicy,
+    /// Automated safe worktree pruning and expired trash GC configuration (`LAB-162`).
+    #[serde(default)]
+    pub worktree_hygiene: crate::worktree_hygiene::WorktreeHygieneConfig,
+    /// Cadence in seconds for the fleet-wide scheduled nightly verification sweep
+    /// (default 24h = 86400s; set to 0 to disable automatic background nightly sweeps).
+    #[serde(default = "default_nightly_interval_secs")]
+    pub nightly_interval_secs: u64,
+}
+
+/// Policy governing automatic bounded coder recovery on transient failures
+/// (e.g. provider cooldown, Voltage sandbox pod loss, or session crash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPolicy {
+    /// Maximum automatic recovery retries per run (default: 1; still capped by `limits.max_attempts`).
+    #[serde(default = "default_max_auto_recoveries")]
+    pub max_auto_recoveries: u8,
+    /// Failure triggers eligible for automatic bounded recovery.
+    #[serde(default = "default_auto_recover_on")]
+    pub auto_recover_on: Vec<String>,
+}
+
+fn default_max_auto_recoveries() -> u8 {
+    1
+}
+
+fn default_auto_recover_on() -> Vec<String> {
+    vec![
+        "provider_cooldown".to_owned(),
+        "sandbox_lost".to_owned(),
+        "coder_error".to_owned(),
+        "loop_detected".to_owned(),
+    ]
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            max_auto_recoveries: default_max_auto_recoveries(),
+            auto_recover_on: default_auto_recover_on(),
+        }
+    }
+}
+
+impl RecoveryPolicy {
+    pub fn allows_trigger(&self, trigger: &str) -> bool {
+        self.max_auto_recoveries > 0
+            && self
+                .auto_recover_on
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(trigger))
+    }
+}
+
+/// Optional cluster backend configuration in `config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterSettings {
+    /// Backend mode: `"kubernetes"` (default) or `"http"`.
+    #[serde(default = "default_cluster_mode")]
+    pub mode: String,
+    /// Target Kubernetes namespace (e.g. `buzz-agent-staging`).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional explicit Kubernetes API server URL (defaults to in-cluster env).
+    #[serde(default)]
+    pub api_server: Option<String>,
+    /// Optional path to projected ServiceAccount token.
+    #[serde(default)]
+    pub token_path: Option<PathBuf>,
+    /// Optional path to cluster CA PEM bundle.
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    /// Warm pool name for worker SandboxClaims (default `agent-worker`).
+    #[serde(default = "default_worker_pool_name")]
+    pub worker_pool: String,
+    /// Optional `buzz-agent-gate` HTTP status URL.
+    #[serde(default)]
+    pub gate_status_url: Option<String>,
+    /// Pre-aggregated HTTP snapshot URL when `mode = "http"`.
+    #[serde(default)]
+    pub snapshot_url: Option<String>,
+    /// Per-request HTTP timeout in seconds (default 15).
+    #[serde(default = "default_cluster_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_cluster_mode() -> String {
+    "kubernetes".to_owned()
+}
+
+fn default_worker_pool_name() -> String {
+    DEFAULT_WORKER_POOL.to_owned()
+}
+
+fn default_cluster_timeout_secs() -> u64 {
+    15
+}
+
+impl ClusterSettings {
+    pub fn to_k8s_config(&self) -> Option<KubernetesClusterConfig> {
+        let non_empty_env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let api_server = self
+            .api_server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| non_empty_env("ORDER_UP_K8S_API_URL"))
+            .or_else(|| {
+                let host = non_empty_env("KUBERNETES_SERVICE_HOST")?;
+                let port =
+                    non_empty_env("KUBERNETES_SERVICE_PORT").unwrap_or_else(|| "443".to_owned());
+                if host.contains(':') && !host.starts_with('[') {
+                    Some(format!("https://[{host}]:{port}"))
+                } else {
+                    Some(format!("https://{host}:{port}"))
+                }
+            })?;
+        let namespace = self
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| non_empty_env("ORDER_UP_K8S_NAMESPACE"))
+            .or_else(|| {
+                std::fs::read_to_string(order_up_adapters::cluster::DEFAULT_K8S_NAMESPACE_PATH)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })?;
+        let token_path = self
+            .token_path
+            .as_deref()
+            .map(expand_tilde)
+            .or_else(|| non_empty_env("ORDER_UP_K8S_TOKEN_PATH").map(PathBuf::from))
+            .or_else(|| {
+                let p = PathBuf::from(DEFAULT_K8S_TOKEN_PATH);
+                p.exists().then_some(p)
+            });
+        let ca_cert_path = self
+            .ca_cert_path
+            .as_deref()
+            .map(expand_tilde)
+            .or_else(|| non_empty_env("ORDER_UP_K8S_CA_PATH").map(PathBuf::from))
+            .or_else(|| {
+                let p = PathBuf::from(DEFAULT_K8S_CA_PATH);
+                p.exists().then_some(p)
+            });
+        Some(KubernetesClusterConfig {
+            api_server,
+            namespace,
+            token_path,
+            token_override: non_empty_env("ORDER_UP_K8S_TOKEN"),
+            ca_cert_path,
+            worker_pool: self.worker_pool.clone(),
+            gate_status_url: self
+                .gate_status_url
+                .clone()
+                .or_else(|| non_empty_env("ORDER_UP_GATE_URL")),
+            timeout: std::time::Duration::from_secs(self.timeout_secs.max(2)),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NtfySettings {
+    pub server: String,
+    pub topic: String,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+}
+
+impl NtfySettings {
+    pub fn to_ntfy_config(&self) -> NtfyConfig {
+        let mut cfg = NtfyConfig::new(&self.server, &self.topic);
+        if let Some(ref tf) = self.token_file {
+            cfg = cfg.with_token_file(expand_tilde(tf));
+        }
+        cfg
+    }
+}
+
+/// Optional Buzz relay settings loaded from `config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuzzSettings {
+    #[serde(default = "default_buzz_cli")]
+    pub cli_path: PathBuf,
+    pub channel_id: String,
+    #[serde(default)]
+    pub notify_channel_id: Option<String>,
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, BuzzAgentConfig>,
+    #[serde(default = "default_buzz_poll_secs")]
+    pub review_poll_interval_secs: u64,
+    #[serde(default = "default_buzz_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_buzz_cli() -> PathBuf {
+    PathBuf::from(DEFAULT_BUZZ_CLI)
+}
+
+fn default_buzz_poll_secs() -> u64 {
+    5
+}
+
+fn default_buzz_timeout_secs() -> u64 {
+    30
+}
+
+impl BuzzSettings {
+    pub fn to_buzz_config(&self, state_dir: &Path) -> BuzzConfig {
+        BuzzConfig {
+            cli_path: expand_tilde(&self.cli_path),
+            channel_id: self.channel_id.clone(),
+            notify_channel_id: self.notify_channel_id.clone(),
+            state_file: self
+                .state_file
+                .as_deref()
+                .map(expand_tilde)
+                .unwrap_or_else(|| state_dir.join("buzz-threads.json")),
+            agents: self.agents.clone(),
+            review_poll_interval_secs: self.review_poll_interval_secs,
+            timeout_secs: self.timeout_secs,
+        }
+    }
+
+    pub fn to_agent_policy(&self) -> Option<AgentPolicy> {
+        if self.agents.is_empty() {
+            return None;
+        }
+        let mut providers = BTreeMap::new();
+        let mut enrolled = Vec::with_capacity(self.agents.len());
+        for (name, agent) in &self.agents {
+            enrolled.push(name.clone());
+            let models = if agent.models.is_empty() {
+                vec![name.clone()]
+            } else {
+                agent.models.clone()
+            };
+            providers.insert(
+                name.clone(),
+                ProviderSpec {
+                    adapter: Some("buzz".to_owned()),
+                    models,
+                    review_model: agent.review_model.clone(),
+                    family: Some(agent.family.clone()),
+                    model_families: BTreeMap::new(),
+                    catalog: false,
+                    review: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        Some(AgentPolicy {
+            use_builder_policy: false,
+            cooldown_hours: default_cooldown_hours(),
+            default_order: enrolled.clone(),
+            defaults: None,
+            enrolled,
+            providers,
+            advisor_policy: None,
+            recon_policy: None,
+        })
+    }
+}
+
+/// One entry from `example/buzz`'s `BUZZ_PASEO_AGENTS` JSON array
+/// (the hosted daemon provider registry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuzzPaseoAgentEntry {
+    pub id: String,
+    pub label: String,
+    /// 64-hex Nostr pubkey of the remote Buzz agent.
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Optional explicit model vendor family (`anthropic`, `openai`, `google`, ...).
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional advertised model IDs (defaults to `["buzz"]` matching `providers.mjs`).
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// Infer vendor family for cross-model independent review when not explicitly declared.
+pub fn infer_vendor_family(
+    provider_id: &str,
+    label: &str,
+    overrides: &BTreeMap<String, String>,
+) -> String {
+    if let Some(explicit) = overrides
+        .get(provider_id)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_ascii_lowercase();
+    }
+    let hay = format!("{} {}", provider_id, label).to_ascii_lowercase();
+    if hay.contains("claude")
+        || hay.contains("anthropic")
+        || hay.contains("sonnet")
+        || hay.contains("opus")
+    {
+        "anthropic".to_owned()
+    } else if hay.contains("codex")
+        || hay.contains("openai")
+        || hay.contains("gpt")
+        || hay.contains("chatgpt")
+    {
+        "openai".to_owned()
+    } else if hay.contains("gemini") || hay.contains("google") || hay.contains("antigravity") {
+        "google".to_owned()
+    } else {
+        provider_id.to_ascii_lowercase()
+    }
+}
+
+/// Convert `BUZZ_PASEO_AGENTS` JSON text into an OrderUp [`AgentPolicy`] so
+/// `PaseoCliClient` can drive Buzz ACP providers with cross-model independent review
+/// without duplicating pubkey configuration.
+pub fn parse_buzz_paseo_agents_policy(
+    raw_json: &str,
+    family_overrides: &BTreeMap<String, String>,
+) -> Option<AgentPolicy> {
+    let entries: Vec<BuzzPaseoAgentEntry> = serde_json::from_str(raw_json).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut enrolled = Vec::with_capacity(entries.len());
+    let mut providers = BTreeMap::new();
+    for entry in entries {
+        let id = entry.id.trim().to_owned();
+        if id.is_empty() || id == "buzz-threads" {
+            continue;
+        }
+        let family = entry
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| infer_vendor_family(&id, &entry.label, family_overrides));
+        let models = if entry.models.is_empty() {
+            vec!["buzz".to_owned()]
+        } else {
+            entry.models
+        };
+        enrolled.push(id.clone());
+        providers.insert(
+            id,
+            ProviderSpec {
+                adapter: Some("paseo-buzz".to_owned()),
+                models,
+                review_model: None,
+                family: Some(family),
+                model_families: BTreeMap::new(),
+                catalog: false,
+                review: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+    if enrolled.is_empty() {
+        return None;
+    }
+    Some(AgentPolicy {
+        use_builder_policy: false,
+        cooldown_hours: default_cooldown_hours(),
+        default_order: enrolled.clone(),
+        defaults: None,
+        enrolled,
+        providers,
+        advisor_policy: None,
+        recon_policy: None,
+    })
+}
+
+fn default_report_project() -> String {
+    "LAB".to_owned()
+}
+
+fn default_live_environments() -> Vec<String> {
+    vec!["staging".to_owned(), "production".to_owned()]
+}
+
+fn default_min_free_bytes() -> u64 {
+    100 * 1024 * 1024 * 1024
+}
+
+fn default_tick_seconds() -> u64 {
+    10
+}
+
+fn default_land_batch_size() -> usize {
+    1
+}
+
+fn default_land_flaky_retries() -> u32 {
+    1
+}
+
+fn default_land_exec_error_retries() -> u32 {
+    order_up_core::land_queue::DEFAULT_EXEC_ERROR_RETRIES
+}
+
+fn default_land_speculative_lanes() -> usize {
+    1
+}
+
+fn default_nightly_interval_secs() -> u64 {
+    order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS
+}
+
+impl ControllerConfig {
+    pub fn from_json_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let mut cfg: Self = serde_json::from_str(&raw)?;
+        cfg.state = expand_tilde(&cfg.state);
+        if let Some(ref p) = cfg.key_file {
+            cfg.key_file = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.projects_file {
+            cfg.projects_file = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.deployment_sources_file {
+            cfg.deployment_sources_file = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.monitoring_file {
+            cfg.monitoring_file = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.agents_policy_file {
+            cfg.agents_policy_file = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.types_dir {
+            cfg.types_dir = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.signing_key {
+            cfg.signing_key = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.buzz_agents_file {
+            cfg.buzz_agents_file = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.remote_paseo_cwd {
+            cfg.remote_paseo_cwd = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = cfg.plugin_dir {
+            crate::paseo_watch::validate_plugin_dir(p)?;
+            let expanded = expand_tilde(p);
+            crate::paseo_watch::validate_plugin_dir(&expanded)?;
+            cfg.plugin_dir = Some(expanded);
+        }
+        if let Some(ref mut buzz) = cfg.buzz {
+            buzz.cli_path = expand_tilde(&buzz.cli_path);
+            if let Some(ref p) = buzz.state_file {
+                buzz.state_file = Some(expand_tilde(p));
+            }
+        }
+        cfg.worktree_hygiene.validate_and_expand()?;
+        Ok(cfg)
+    }
+
+    /// Attach `--projects` (or `config.json`'s `projects_file`) and discover unset
+    /// sibling configuration files (`agents.toml`, `monitoring.toml`,
+    /// `deployment-sources.toml`, `types/`, `builder_slot.py`) in the same directory.
+    ///
+    /// An explicit path passed here always overrides any `projects_file` from
+    /// `config.json` so CLI `--projects` stays consistent between `AppState` and
+    /// `Controller`.
+    pub fn apply_projects_file(&mut self, projects_file: PathBuf) {
+        let projects_file = expand_tilde(&projects_file);
+        self.projects_file = Some(projects_file);
+        let Some(dir) = self.projects_file.as_deref().and_then(Path::parent) else {
+            return;
+        };
+        if self.agents_policy_file.is_none() {
+            let candidate = dir.join("agents.toml");
+            if candidate.is_file() {
+                self.agents_policy_file = Some(candidate);
+            }
+        }
+        if self.monitoring_file.is_none() {
+            let candidate = dir.join("monitoring.toml");
+            if candidate.is_file() {
+                self.monitoring_file = Some(candidate);
+            }
+        }
+        if self.deployment_sources_file.is_none() {
+            let candidate = dir.join("deployment-sources.toml");
+            if candidate.is_file() {
+                self.deployment_sources_file = Some(candidate);
+            }
+        }
+        if self.types_dir.is_none() {
+            let candidate = dir.join("types");
+            if candidate.is_dir() {
+                self.types_dir = Some(candidate);
+            }
+        }
+        if self.builder_slot_helper.is_none() {
+            let candidate = dir.join("builder_slot.py");
+            if candidate.is_file() {
+                self.builder_slot_helper = Some(candidate);
+            }
+        }
+    }
+
+    pub fn load_registry(&self) -> ProjectRegistry {
+        let Some(ref path) = self.projects_file else {
+            return ProjectRegistry::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| ProjectRegistry::from_toml_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Resolve a target profile's optional out-of-tree stage manifest relative to
+    /// the directory holding `projects.toml`.
+    pub fn resolve_target_manifest(
+        &self,
+        profile: &order_up_core::config::TargetProfile,
+    ) -> Option<(String, PathBuf)> {
+        let rel = profile.manifest.as_deref()?;
+        if !order_up_core::config::is_valid_manifest_rel_path(rel) {
+            return None;
+        }
+        let base_dir = self.projects_file.as_deref()?.parent()?;
+        Some((rel.to_owned(), base_dir.join(rel)))
+    }
+
+    pub fn load_buzz_paseo_agents_policy(&self) -> Option<AgentPolicy> {
+        let file_path = self.buzz_agents_file.clone().or_else(|| {
+            std::env::var("BUZZ_PASEO_AGENTS_FILE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+        if let Some(path) = file_path {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(policy) = parse_buzz_paseo_agents_policy(&raw, &self.provider_families)
+                {
+                    return Some(policy);
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var("BUZZ_PASEO_AGENTS") {
+            if !raw.trim().is_empty() {
+                if let Some(policy) = parse_buzz_paseo_agents_policy(&raw, &self.provider_families)
+                {
+                    return Some(policy);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn load_agent_policy(&self) -> AgentPolicy {
+        if let Some(ref path) = self.agents_policy_file {
+            if let Some(policy) = AgentPolicy::load_from_path(path) {
+                return policy;
+            }
+        }
+        if let Some(ref buzz) = self.buzz {
+            if let Some(policy) = buzz.to_agent_policy() {
+                return policy;
+            }
+        }
+        if let Some(policy) = self.load_buzz_paseo_agents_policy() {
+            return policy;
+        }
+        AgentPolicy::default()
+    }
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Prefix used by Nix-generated isolated order up providers registered in Paseo.
+pub const ISOLATED_PREFIX: &str = "factory-";
+
+/// Enrolled provider definition from `agents.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderSpec {
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub review_model: Option<String>,
+    #[serde(default)]
+    pub advisor_model: Option<String>,
+    #[serde(default)]
+    pub recon_model: Option<String>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub model_families: BTreeMap<String, String>,
+    #[serde(default)]
+    pub catalog: bool,
+    #[serde(default)]
+    pub review: Option<bool>,
+    #[serde(default)]
+    pub advisor: Option<bool>,
+    #[serde(default)]
+    pub recon: Option<bool>,
+}
+
+fn is_valid_family_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+pub fn is_valid_model_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 100
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(*b, b'.' | b'[' | b']' | b'_' | b':' | b'/' | b'-')
+        })
+}
+
+/// Vendor segment of a 3-part `<route>/<vendor>/<model>` catalog slug, matching `agents.py::slug_vendor`.
+pub fn slug_vendor(model: &str) -> Option<&str> {
+    let mut parts = model.split('/');
+    let route = parts.next()?;
+    let vendor = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some() || route.is_empty() || vendor.is_empty() || name.is_empty() {
+        return None;
+    }
+    is_valid_family_id(vendor).then_some(vendor)
+}
+
+/// Canonical model identity without route prefix, context window option, or OpenRouter routing variant.
+fn model_identity(model: &str) -> String {
+    let tail = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let without_ctx = match tail.rfind('[') {
+        Some(idx) if tail.ends_with(']') => &tail[..idx],
+        _ => tail.as_str(),
+    };
+    for suffix in [
+        ":nitro",
+        ":free",
+        ":floor",
+        ":online",
+        ":extended",
+        ":thinking",
+        ":beta",
+    ] {
+        if let Some(stripped) = without_ctx.strip_suffix(suffix) {
+            return stripped.to_owned();
+        }
+    }
+    without_ctx.to_owned()
+}
+
+pub const BUILDER_AGENT_POLICY_PATH: &str = "/etc/paseo-factory/agents.toml";
+
+fn default_advisor_routing_max_calls() -> u8 {
+    3
+}
+
+fn default_advisor_routing_checkpoints() -> Vec<crate::benchmark::spec::AdvisorCheckpoint> {
+    use crate::benchmark::spec::AdvisorCheckpoint;
+    vec![
+        AdvisorCheckpoint::PlanLock,
+        AdvisorCheckpoint::RepeatedError,
+        AdvisorCheckpoint::PreDone,
+    ]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Policy controlling opt-in cross-provider advisor routing in live runs (`LAB-124`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvisorRoutingPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_advisor_routing_max_calls")]
+    pub max_calls: u8,
+    #[serde(default = "default_advisor_routing_checkpoints")]
+    pub checkpoints: Vec<crate::benchmark::spec::AdvisorCheckpoint>,
+    #[serde(default = "default_true")]
+    pub require_other_family: bool,
+    #[serde(default = "default_true")]
+    pub retry_diagnosis: bool,
+    /// Optional target ID allow-list (empty = all targets when `enabled = true`).
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Optional work/task kind allow-list (empty = all kinds when `enabled = true`).
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+impl Default for AdvisorRoutingPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_calls: default_advisor_routing_max_calls(),
+            checkpoints: default_advisor_routing_checkpoints(),
+            require_other_family: true,
+            retry_diagnosis: true,
+            targets: Vec::new(),
+            kinds: Vec::new(),
+        }
+    }
+}
+
+impl AdvisorRoutingPolicy {
+    pub fn clamped_max_calls(&self) -> u8 {
+        self.max_calls
+            .clamp(1, crate::benchmark::spec::MAX_ADVISOR_CALLS)
+    }
+
+    pub fn allows_checkpoint(&self, cp: crate::benchmark::spec::AdvisorCheckpoint) -> bool {
+        self.checkpoints.contains(&cp)
+    }
+
+    pub fn applies_to(&self, target_id: &str, task_kind: Option<&str>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if !self.targets.is_empty() && !self.targets.iter().any(|t| t == target_id) {
+            return false;
+        }
+        if !self.kinds.is_empty() {
+            let Some(kind) = task_kind else {
+                return false;
+            };
+            if !self.kinds.iter().any(|k| k == kind) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Policy controlling opt-in fast read-only pre-coding reconnaissance (`LAB-124`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconRoutingPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional target ID allow-list (empty = all targets when `enabled = true`).
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Optional work/task kind allow-list (empty = all kinds when `enabled = true`).
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+impl ReconRoutingPolicy {
+    pub fn applies_to(&self, target_id: &str, task_kind: Option<&str>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if !self.targets.is_empty() && !self.targets.iter().any(|t| t == target_id) {
+            return false;
+        }
+        if !self.kinds.is_empty() {
+            let Some(kind) = task_kind else {
+                return false;
+            };
+            if !self.kinds.iter().any(|k| k == kind) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Optional `[defaults]` table in v2 `agents.toml` policies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentPolicyDefaults {
+    #[serde(default)]
+    pub coder: Vec<String>,
+    #[serde(default)]
+    pub advisor: Vec<String>,
+    #[serde(default)]
+    pub recon: Vec<String>,
+}
+
+/// Reviewed provider/model enrollment policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPolicy {
+    #[serde(default)]
+    pub use_builder_policy: bool,
+    #[serde(default = "default_cooldown_hours")]
+    pub cooldown_hours: u64,
+    #[serde(default)]
+    pub default_order: Vec<String>,
+    #[serde(default)]
+    pub defaults: Option<AgentPolicyDefaults>,
+    #[serde(default)]
+    pub enrolled: Vec<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderSpec>,
+    #[serde(default)]
+    pub advisor_policy: Option<AdvisorRoutingPolicy>,
+    #[serde(default)]
+    pub recon_policy: Option<ReconRoutingPolicy>,
+}
+
+impl AgentPolicy {
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let mut policy: Self = toml::from_str(&raw).ok()?;
+        if policy.use_builder_policy && policy.providers.is_empty() {
+            let local_enrolled = policy.enrolled;
+            let local_default_order = policy.default_order;
+            let local_defaults = policy.defaults;
+            let local_advisor_policy = policy.advisor_policy;
+            let local_recon_policy = policy.recon_policy;
+            let builder_raw = std::fs::read_to_string(BUILDER_AGENT_POLICY_PATH).ok()?;
+            policy = toml::from_str(&builder_raw).ok()?;
+            if !local_enrolled.is_empty() {
+                policy.enrolled = local_enrolled;
+            }
+            if !local_default_order.is_empty() {
+                policy.default_order = local_default_order;
+            }
+            if let Some(local_defs) = local_defaults {
+                let merged = policy.defaults.get_or_insert_with(Default::default);
+                if !local_defs.coder.is_empty() {
+                    merged.coder = local_defs.coder;
+                }
+                if !local_defs.advisor.is_empty() {
+                    merged.advisor = local_defs.advisor;
+                }
+                if !local_defs.recon.is_empty() {
+                    merged.recon = local_defs.recon;
+                }
+            }
+            if local_advisor_policy.is_some() {
+                policy.advisor_policy = local_advisor_policy;
+            }
+            if local_recon_policy.is_some() {
+                policy.recon_policy = local_recon_policy;
+            }
+        }
+        if policy.default_order.is_empty() {
+            if let Some(ref defaults) = policy.defaults {
+                if !defaults.coder.is_empty() {
+                    policy.default_order = defaults.coder.clone();
+                }
+            }
+        }
+        if policy.providers.is_empty() {
+            return None;
+        }
+        Some(policy)
+    }
+}
+
+fn default_cooldown_hours() -> u64 {
+    6
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "codex".to_owned(),
+            ProviderSpec {
+                adapter: Some("codex".to_owned()),
+                models: vec!["gpt-5.4".to_owned()],
+                review_model: None,
+                family: Some("openai".to_owned()),
+                model_families: BTreeMap::new(),
+                catalog: false,
+                review: Some(true),
+                ..Default::default()
+            },
+        );
+        providers.insert(
+            "claude".to_owned(),
+            ProviderSpec {
+                adapter: Some("claude".to_owned()),
+                models: vec!["claude-sonnet-4-6".to_owned()],
+                review_model: None,
+                family: Some("anthropic".to_owned()),
+                model_families: BTreeMap::new(),
+                catalog: false,
+                review: Some(true),
+                ..Default::default()
+            },
+        );
+        Self {
+            use_builder_policy: false,
+            cooldown_hours: default_cooldown_hours(),
+            default_order: vec!["codex".to_owned(), "claude".to_owned()],
+            defaults: None,
+            enrolled: vec!["codex".to_owned(), "claude".to_owned()],
+            providers,
+            advisor_policy: None,
+            recon_policy: None,
+        }
+    }
+}
+
+/// Owner-configured provider ordering and pin preferences (`settings.key = 'agents'`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentPreferences {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub coder: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+    #[serde(default)]
+    pub advisor: Option<String>,
+    #[serde(default)]
+    pub recon: Option<String>,
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub models: BTreeMap<String, String>,
+    #[serde(default)]
+    pub review_models: BTreeMap<String, String>,
+}
+
+/// Selected coding or review actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActor {
+    pub provider: String,
+    pub model: String,
+}
+
+/// Independence tier achieved between coder and reviewer (`agents.py::reviewer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewIndependence {
+    OtherProvider,
+    OtherModel,
+    FreshSession,
+}
+
+impl ReviewIndependence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OtherProvider => "other-provider",
+            Self::OtherModel => "other-model",
+            Self::FreshSession => "fresh-session",
+        }
+    }
+}
+
+impl AgentPolicy {
+    pub fn enrolled_providers(&self) -> BTreeSet<String> {
+        if self.enrolled.is_empty() {
+            self.providers.keys().cloned().collect()
+        } else {
+            self.enrolled
+                .iter()
+                .filter(|name| self.providers.contains_key(name.as_str()))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Canonical policy provider order: `default_order` entries first, then any remaining
+    /// declared providers in deterministic key order.
+    pub fn ordered_providers(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in &self.default_order {
+            if self.providers.contains_key(name) && seen.insert(name.clone()) {
+                order.push(name.clone());
+            }
+        }
+        for name in self.providers.keys() {
+            if seen.insert(name.clone()) {
+                order.push(name.clone());
+            }
+        }
+        order
+    }
+
+    /// Map a stored or client-supplied provider name onto the current policy's provider key,
+    /// handling legacy bare names (`claude` -> `factory-claude`) and vice versa.
+    pub fn resolve_provider_name(&self, name: &str) -> Option<String> {
+        if self.providers.contains_key(name) {
+            return Some(name.to_owned());
+        }
+        if !name.starts_with(ISOLATED_PREFIX) {
+            let isolated = format!("{ISOLATED_PREFIX}{name}");
+            if self.providers.contains_key(&isolated) {
+                return Some(isolated);
+            }
+        } else if let Some(bare) = name.strip_prefix(ISOLATED_PREFIX) {
+            if self.providers.contains_key(bare) {
+                return Some(bare.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Validate a model override choice for `provider`: either one of its pinned models, or
+    /// any syntactically valid model ID when `catalog = true`.
+    pub fn is_valid_model_choice(&self, provider: &str, model: &str) -> bool {
+        if !is_valid_model_id(model) {
+            return false;
+        }
+        let Some(spec) = self.providers.get(provider) else {
+            return false;
+        };
+        spec.catalog || spec.models.iter().any(|m| m == model)
+    }
+
+    /// Project previously saved choices onto the current reviewed provider policy,
+    /// migrating legacy bare names (`claude` -> `factory-claude`) and appending newly
+    /// enrolled providers (`factory-antigravity`, `factory-openrouter`, `factory-gemini`, ...).
+    pub fn effective_preferences(&self, stored: Option<&Value>) -> AgentPreferences {
+        let raw: AgentPreferences = stored
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let policy_order = self.ordered_providers();
+        let enrolled = self.enrolled_providers();
+
+        let mut order = Vec::with_capacity(policy_order.len());
+        let mut seen = BTreeSet::new();
+        for name in &raw.order {
+            if let Some(mapped) = self.resolve_provider_name(name) {
+                if seen.insert(mapped.clone()) {
+                    order.push(mapped);
+                }
+            }
+        }
+        for name in &policy_order {
+            if seen.insert(name.clone()) {
+                order.push(name.clone());
+            }
+        }
+
+        let disabled_set: BTreeSet<String> = raw
+            .disabled
+            .iter()
+            .filter_map(|name| self.resolve_provider_name(name))
+            .collect();
+        let disabled: Vec<String> = order
+            .iter()
+            .filter(|name| disabled_set.contains(*name))
+            .cloned()
+            .collect();
+
+        let mut models = BTreeMap::new();
+        for (name, model) in &raw.models {
+            if let Some(mapped) = self.resolve_provider_name(name) {
+                if self.is_valid_model_choice(&mapped, model) {
+                    models.insert(mapped, model.clone());
+                }
+            }
+        }
+
+        let mut review_models = BTreeMap::new();
+        for (name, model) in &raw.review_models {
+            if let Some(mapped) = self.resolve_provider_name(name) {
+                if self.is_valid_model_choice(&mapped, model) {
+                    review_models.insert(mapped, model.clone());
+                }
+            }
+        }
+
+        let normalize_role = |candidate: Option<&str>| -> Option<String> {
+            let mapped = candidate.and_then(|name| self.resolve_provider_name(name))?;
+            if enrolled.contains(&mapped) && !disabled_set.contains(&mapped) {
+                Some(mapped)
+            } else {
+                None
+            }
+        };
+
+        AgentPreferences {
+            revision: raw.revision,
+            coder: normalize_role(raw.coder.as_deref()),
+            reviewer: normalize_role(raw.reviewer.as_deref()),
+            advisor: normalize_role(raw.advisor.as_deref()),
+            recon: normalize_role(raw.recon.as_deref()),
+            order,
+            disabled,
+            models,
+            review_models,
+        }
+    }
+
+    pub fn adapter_name<'a>(&'a self, provider: &'a str) -> &'a str {
+        self.providers
+            .get(provider)
+            .and_then(|s| s.adapter.as_deref())
+            .unwrap_or_else(|| provider.strip_prefix(ISOLATED_PREFIX).unwrap_or(provider))
+    }
+
+    pub fn model_family(&self, provider: &str) -> Option<&str> {
+        self.providers
+            .get(provider)
+            .and_then(|s| s.family.as_deref())
+    }
+
+    /// Resolve the vendor model family for a specific `(provider, model)` pair, honoring
+    /// fixed-vendor CLIs (`codex`/`claude`), per-model `model_families` overrides (such as
+    /// Claude models served through `antigravity`), provider default `family`, and 3-part
+    /// `<route>/<vendor>/<model>` catalog slugs.
+    pub fn model_family_for(&self, provider: &str, model: &str) -> Option<String> {
+        if let Some(spec) = self.providers.get(provider) {
+            match self.adapter_name(provider) {
+                "codex" => return Some("openai".to_owned()),
+                "claude" => return Some("anthropic".to_owned()),
+                _ => {}
+            }
+            if let Some(fam) = spec.model_families.get(model) {
+                return Some(fam.clone());
+            }
+            if spec.models.iter().any(|m| m == model) {
+                return spec.family.clone();
+            }
+            if spec.catalog {
+                if self.adapter_name(provider) == "antigravity" && !model.contains('/') {
+                    // Orchestrator IDs can combine models from different vendors.
+                    if model
+                        .strip_prefix("gemini-")
+                        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+                    {
+                        return Some("google".to_owned());
+                    }
+                    if model.starts_with("claude-") {
+                        return Some("anthropic".to_owned());
+                    }
+                }
+                return slug_vendor(model).map(ToOwned::to_owned);
+            }
+            return None;
+        }
+        match provider.strip_prefix(ISOLATED_PREFIX).unwrap_or(provider) {
+            "codex" => Some("openai".to_owned()),
+            "claude" => Some("anthropic".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn same_model(&self, actor: &AgentActor, author: &AgentActor, recorded: Option<&str>) -> bool {
+        if model_identity(&actor.model) != model_identity(&author.model) {
+            return false;
+        }
+        let actor_fam = self.model_family_for(&actor.provider, &actor.model);
+        let author_fam = recorded
+            .map(ToOwned::to_owned)
+            .or_else(|| self.model_family_for(&author.provider, &author.model));
+        match (actor_fam, author_fam) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+
+    pub fn mode_for_role(&self, provider: &str, role: &str) -> Result<&'static str> {
+        let adapter = self.adapter_name(provider);
+        match role {
+            "implement" => Ok(match adapter {
+                "claude" => "bypassPermissions",
+                "codex" => "workspace-write",
+                "opencode" => "build",
+                "antigravity" => "accept-edits",
+                "gemini" => "yolo",
+                _ => "workspace-write",
+            }),
+            "review" | "second-review" | "advisor" | "recon" => Ok(match adapter {
+                "claude" => "plan",
+                "codex" => "read-only",
+                "opencode" => "plan",
+                "antigravity" => "plan",
+                "gemini" => "plan",
+                _ => "read-only",
+            }),
+            _ => bail!("Invalid agent role: {role}"),
+        }
+    }
+
+    /// Select the highest-priority available coder not in cooldown or disabled.
+    pub fn select_coder(
+        &self,
+        prefs: &AgentPreferences,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+    ) -> Result<AgentActor> {
+        let enrolled = self.enrolled_providers();
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let candidates: Vec<&str> = match prefs.coder.as_deref() {
+            Some(pin) => vec![pin],
+            None => prefs.order.iter().map(String::as_str).collect(),
+        };
+        for provider in candidates {
+            if !enrolled.contains(provider)
+                || disabled.contains(provider)
+                || cooldowns.contains(provider)
+                || !available_providers.contains(provider)
+            {
+                continue;
+            }
+            if let Some(model) = self.preferred_model(provider, prefs) {
+                return Ok(AgentActor {
+                    provider: provider.to_owned(),
+                    model,
+                });
+            }
+        }
+        Err(anyhow!("No reviewed coding provider is available"))
+    }
+
+    /// Select an independent reviewer preferring `other-provider` (different model
+    /// family) > `other-model` > `fresh-session`, honoring an explicit `prefs.reviewer` pin.
+    pub fn select_reviewer(
+        &self,
+        prefs: &AgentPreferences,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        author: &AgentActor,
+        author_family: Option<&str>,
+    ) -> Result<(AgentActor, ReviewIndependence)> {
+        let enrolled = self.enrolled_providers();
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let written_by: Option<String> = author_family
+            .map(ToOwned::to_owned)
+            .or_else(|| self.model_family_for(&author.provider, &author.model));
+
+        let candidate_providers: Vec<&str> = match prefs.reviewer.as_deref() {
+            Some(pin) => vec![pin],
+            None => prefs.order.iter().map(String::as_str).collect(),
+        };
+
+        let mut candidates = Vec::new();
+        for provider in candidate_providers {
+            if !enrolled.contains(provider)
+                || disabled.contains(provider)
+                || cooldowns.contains(provider)
+                || !available_providers.contains(provider)
+            {
+                continue;
+            }
+            let allow_review = self
+                .providers
+                .get(provider)
+                .and_then(|s| s.review)
+                .unwrap_or(true);
+            if !allow_review {
+                continue;
+            }
+            if let Some(model) = self.preferred_review_model(provider, prefs) {
+                candidates.push(AgentActor {
+                    provider: provider.to_owned(),
+                    model,
+                });
+            }
+        }
+
+        if let Some(written_fam) = written_by.as_deref() {
+            for actor in &candidates {
+                if let Some(fam) = self.model_family_for(&actor.provider, &actor.model) {
+                    if fam != written_fam {
+                        return Ok((actor.clone(), ReviewIndependence::OtherProvider));
+                    }
+                }
+            }
+        }
+        for actor in &candidates {
+            if !self.same_model(actor, author, written_by.as_deref()) {
+                return Ok((actor.clone(), ReviewIndependence::OtherModel));
+            }
+        }
+        if let Some(first) = candidates.into_iter().next() {
+            return Ok((first, ReviewIndependence::FreshSession));
+        }
+        Err(anyhow!(
+            "No reviewed provider is available for independent review"
+        ))
+    }
+
+    pub fn preferred_model(&self, provider: &str, prefs: &AgentPreferences) -> Option<String> {
+        let spec = self.providers.get(provider)?;
+        if let Some(chosen) = prefs.models.get(provider) {
+            if spec.models.contains(chosen) || spec.catalog {
+                return Some(chosen.clone());
+            }
+        }
+        spec.models.first().cloned()
+    }
+
+    pub fn preferred_review_model(
+        &self,
+        provider: &str,
+        prefs: &AgentPreferences,
+    ) -> Option<String> {
+        let spec = self.providers.get(provider)?;
+        if let Some(chosen) = prefs.review_models.get(provider) {
+            if spec.models.contains(chosen) || spec.catalog {
+                return Some(chosen.clone());
+            }
+        }
+        if let Some(chosen) = prefs.models.get(provider) {
+            if spec.models.contains(chosen) || spec.catalog {
+                return Some(chosen.clone());
+            }
+        }
+        if let Some(review_model) = spec
+            .review_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if spec.models.iter().any(|m| m == review_model) || spec.catalog {
+                return Some(review_model.to_owned());
+            }
+        }
+        spec.models.first().cloned()
+    }
+
+    /// Resolve opt-in advisor routing policy for `(target_id, task_kind)`.
+    pub fn advisor_policy_for(
+        &self,
+        target_id: &str,
+        task_kind: Option<&str>,
+    ) -> Option<AdvisorRoutingPolicy> {
+        let policy = self.advisor_policy.as_ref()?;
+        policy
+            .applies_to(target_id, task_kind)
+            .then(|| policy.clone())
+    }
+
+    /// Whether optional pre-coding fast reconnaissance is enabled for `(target_id, task_kind)`.
+    pub fn recon_enabled_for(&self, target_id: &str, task_kind: Option<&str>) -> bool {
+        self.recon_policy
+            .as_ref()
+            .is_some_and(|p| p.applies_to(target_id, task_kind))
+    }
+
+    /// Preferred model for the `advisor` role on `provider`:
+    /// explicit `advisor_model` > `review_model` > owner model override > first enrolled model.
+    pub fn preferred_advisor_model(
+        &self,
+        provider: &str,
+        prefs: &AgentPreferences,
+    ) -> Option<String> {
+        let spec = self.providers.get(provider)?;
+        if let Some(advisor_model) = spec
+            .advisor_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if spec.models.iter().any(|m| m == advisor_model) || spec.catalog {
+                return Some(advisor_model.to_owned());
+            }
+        }
+        self.preferred_review_model(provider, prefs)
+    }
+
+    /// Preferred fast model for the `recon` role on `provider`:
+    /// explicit `recon_model` > last enrolled model > first enrolled model.
+    pub fn preferred_recon_model(
+        &self,
+        provider: &str,
+        prefs: &AgentPreferences,
+    ) -> Option<String> {
+        let spec = self.providers.get(provider)?;
+        if let Some(recon_model) = spec
+            .recon_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if spec.models.iter().any(|m| m == recon_model) || spec.catalog {
+                return Some(recon_model.to_owned());
+            }
+        }
+        if let Some(chosen) = prefs.models.get(provider) {
+            if spec.models.contains(chosen) || spec.catalog {
+                return Some(chosen.clone());
+            }
+        }
+        spec.models.last().or_else(|| spec.models.first()).cloned()
+    }
+
+    /// Select an on-call advisor honoring provider cooldowns, `advisor` eligibility,
+    /// `defaults.advisor` / `prefs.advisor` ordering, and cross-family independence.
+    ///
+    /// When `require_other_family` is `true`, fails closed unless both coder and advisor
+    /// have resolved model families that strictly differ.
+    pub fn select_advisor(
+        &self,
+        prefs: &AgentPreferences,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        author: &AgentActor,
+        author_family: Option<&str>,
+        require_other_family: bool,
+    ) -> Result<(AgentActor, ReviewIndependence)> {
+        let enrolled = self.enrolled_providers();
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let written_by: Option<String> = author_family
+            .map(ToOwned::to_owned)
+            .or_else(|| self.model_family_for(&author.provider, &author.model));
+
+        let candidate_providers: Vec<String> = if let Some(pin) = prefs.advisor.as_deref() {
+            vec![pin.to_owned()]
+        } else {
+            let mut ordered = Vec::new();
+            let mut seen = BTreeSet::new();
+            if let Some(ref defs) = self.defaults {
+                for p in &defs.advisor {
+                    if let Some(mapped) = self.resolve_provider_name(p) {
+                        if seen.insert(mapped.clone()) {
+                            ordered.push(mapped);
+                        }
+                    }
+                }
+            }
+            for p in &prefs.order {
+                if seen.insert(p.clone()) {
+                    ordered.push(p.clone());
+                }
+            }
+            ordered
+        };
+
+        let mut candidates = Vec::new();
+        for provider in &candidate_providers {
+            if !enrolled.contains(provider)
+                || disabled.contains(provider.as_str())
+                || cooldowns.contains(provider)
+                || !available_providers.contains(provider)
+            {
+                continue;
+            }
+            let allow_advisor = self
+                .providers
+                .get(provider)
+                .and_then(|s| s.advisor.or(s.review))
+                .unwrap_or(true);
+            if !allow_advisor {
+                continue;
+            }
+            if let Some(model) = self.preferred_advisor_model(provider, prefs) {
+                candidates.push(AgentActor {
+                    provider: provider.clone(),
+                    model,
+                });
+            }
+        }
+
+        if let Some(written_fam) = written_by.as_deref() {
+            for actor in &candidates {
+                if let Some(fam) = self.model_family_for(&actor.provider, &actor.model) {
+                    if fam != written_fam {
+                        return Ok((actor.clone(), ReviewIndependence::OtherProvider));
+                    }
+                }
+            }
+        }
+        if require_other_family {
+            bail!(
+                "No cross-family advisor provider is available (coder={}/{}, family={})",
+                author.provider,
+                author.model,
+                written_by.as_deref().unwrap_or("unknown")
+            );
+        }
+        for actor in &candidates {
+            if !self.same_model(actor, author, written_by.as_deref()) {
+                return Ok((actor.clone(), ReviewIndependence::OtherModel));
+            }
+        }
+        if let Some(first) = candidates.into_iter().next() {
+            return Ok((first, ReviewIndependence::FreshSession));
+        }
+        Err(anyhow!(
+            "No reviewed provider is available for advisor role"
+        ))
+    }
+
+    /// Select a fast read-only reconnaissance actor honoring `prefs.recon`, `defaults.recon`,
+    /// provider cooldowns, and `ProviderSpec.recon` / `recon_model`.
+    pub fn select_recon(
+        &self,
+        prefs: &AgentPreferences,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+    ) -> Result<AgentActor> {
+        let enrolled = self.enrolled_providers();
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let candidate_providers: Vec<String> = if let Some(pin) = prefs.recon.as_deref() {
+            vec![pin.to_owned()]
+        } else {
+            let mut ordered = Vec::new();
+            let mut seen = BTreeSet::new();
+            if let Some(ref defs) = self.defaults {
+                for p in &defs.recon {
+                    if let Some(mapped) = self.resolve_provider_name(p) {
+                        if seen.insert(mapped.clone()) {
+                            ordered.push(mapped);
+                        }
+                    }
+                }
+            }
+            for p in &prefs.order {
+                if seen.insert(p.clone()) {
+                    ordered.push(p.clone());
+                }
+            }
+            ordered
+        };
+
+        for provider in &candidate_providers {
+            if !enrolled.contains(provider)
+                || disabled.contains(provider.as_str())
+                || cooldowns.contains(provider)
+                || !available_providers.contains(provider)
+            {
+                continue;
+            }
+            let allow_recon = self
+                .providers
+                .get(provider)
+                .and_then(|s| s.recon)
+                .unwrap_or(true);
+            if !allow_recon {
+                continue;
+            }
+            if let Some(model) = self.preferred_recon_model(provider, prefs) {
+                return Ok(AgentActor {
+                    provider: provider.clone(),
+                    model,
+                });
+            }
+        }
+        Err(anyhow!("No reviewed provider is available for recon role"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_reviewer_prefers_configured_review_model_unless_overridden() {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "codex".to_owned(),
+            ProviderSpec {
+                adapter: Some("codex".to_owned()),
+                models: vec!["gpt-6.2-sol".to_owned(), "gpt-6.2-astra".to_owned()],
+                review_model: Some("gpt-6.2-astra".to_owned()),
+                family: Some("openai".to_owned()),
+                model_families: BTreeMap::new(),
+                catalog: false,
+                review: Some(true),
+                ..Default::default()
+            },
+        );
+        providers.insert(
+            "claude".to_owned(),
+            ProviderSpec {
+                adapter: Some("claude".to_owned()),
+                models: vec!["claude-opus-5".to_owned(), "claude-sonnet-5".to_owned()],
+                review_model: Some("claude-sonnet-5".to_owned()),
+                family: Some("anthropic".to_owned()),
+                model_families: BTreeMap::new(),
+                catalog: false,
+                review: Some(true),
+                ..Default::default()
+            },
+        );
+        let policy = AgentPolicy {
+            use_builder_policy: false,
+            cooldown_hours: 4,
+            default_order: vec!["codex".to_owned(), "claude".to_owned()],
+            defaults: None,
+            enrolled: vec!["codex".to_owned(), "claude".to_owned()],
+            providers,
+            advisor_policy: None,
+            recon_policy: None,
+        };
+        let available: BTreeSet<String> =
+            ["codex", "claude"].into_iter().map(str::to_owned).collect();
+        let cooldowns = BTreeSet::new();
+        let prefs = AgentPreferences {
+            order: vec!["codex".to_owned(), "claude".to_owned()],
+            ..Default::default()
+        };
+
+        // Coder uses primary model (gpt-6.2-sol).
+        let coder = policy
+            .select_coder(&prefs, &available, &cooldowns)
+            .expect("coder");
+        assert_eq!(coder.provider, "codex");
+        assert_eq!(coder.model, "gpt-6.2-sol");
+
+        // Independent reviewer picks claude's configured review_model (claude-sonnet-5).
+        let (reviewer, ind) = policy
+            .select_reviewer(&prefs, &available, &cooldowns, &coder, Some("openai"))
+            .expect("reviewer");
+        assert_eq!(ind, ReviewIndependence::OtherProvider);
+        assert_eq!(reviewer.provider, "claude");
+        assert_eq!(reviewer.model, "claude-sonnet-5");
+
+        // Explicit runtime override in prefs.models still takes precedence.
+        let mut pinned = prefs.clone();
+        pinned
+            .models
+            .insert("claude".to_owned(), "claude-opus-5".to_owned());
+        let (pinned_rev, _) = policy
+            .select_reviewer(&pinned, &available, &cooldowns, &coder, Some("openai"))
+            .expect("pinned reviewer");
+        assert_eq!(pinned_rev.model, "claude-opus-5");
+    }
+
+    #[test]
+    fn apply_projects_file_populates_registry_and_siblings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let projects_toml = dir.path().join("projects.toml");
+        std::fs::write(
+            &projects_toml,
+            r#"
+version = 2
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "owner/demo"
+branch = "main"
+status_context = "demo/ci"
+deployment = "staging"
+"#,
+        )
+        .unwrap();
+        let monitoring_toml = dir.path().join("monitoring.toml");
+        std::fs::write(&monitoring_toml, "version = 1\n").unwrap();
+        let types_dir = dir.path().join("types");
+        std::fs::create_dir(&types_dir).unwrap();
+
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "state": dir.path().join("state"),
+                "lific_url": "http://127.0.0.1:9999",
+                "key_file": dir.path().join("key"),
+                "owner": "alice",
+                "projects_file": dir.path().join("old-projects.toml"),
+                "commit_signing_key": dir.path().join("id_ed25519")
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = ControllerConfig::from_json_file(&cfg_path).expect("config");
+        assert_eq!(cfg.signing_key, Some(dir.path().join("id_ed25519")));
+        // Explicit CLI --projects overrides any projects_file from config.json.
+        cfg.apply_projects_file(projects_toml.clone());
+        assert_eq!(cfg.projects_file, Some(projects_toml));
+        assert_eq!(cfg.monitoring_file, Some(monitoring_toml));
+        assert_eq!(cfg.types_dir, Some(types_dir));
+        let reg = cfg.load_registry();
+        assert!(reg.targets.contains_key("demo"));
+    }
+
+    #[test]
+    fn agent_policy_reads_v2_defaults_coder_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agents.toml");
+        std::fs::write(
+            &path,
+            r#"
+cooldown_hours = 4
+enrolled = ["factory-codex", "factory-antigravity"]
+[defaults]
+coder = ["factory-codex", "factory-antigravity"]
+[providers.factory-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol"]
+[providers.factory-antigravity]
+adapter = "antigravity"
+family = "google"
+models = ["gemini-4-neon"]
+"#,
+        )
+        .unwrap();
+        let policy = AgentPolicy::load_from_path(&path).expect("v2 policy");
+        assert_eq!(
+            policy.default_order,
+            vec!["factory-codex".to_owned(), "factory-antigravity".to_owned()]
+        );
+        assert_eq!(policy.enrolled.len(), 2);
+    }
+
+    #[test]
+    fn effective_preferences_projects_legacy_bare_names_and_appends_new_providers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agents.toml");
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+cooldown_hours = 4
+enrolled = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter", "factory-gemini"]
+[defaults]
+coder = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter", "factory-gemini"]
+[providers.factory-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+review_model = "gpt-6.2-astra"
+[providers.factory-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5", "claude-sonnet-5"]
+review_model = "claude-sonnet-5"
+[providers.factory-antigravity]
+adapter = "antigravity"
+family = "google"
+models = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"]
+review_model = "gemini-4-carbon"
+[providers.factory-antigravity.model_families]
+claude-opus-5-5 = "anthropic"
+[providers.factory-openrouter]
+adapter = "opencode"
+catalog = true
+family = "moonshotai"
+models = ["openrouter/kimi-k3-fireworks-us"]
+review_model = "openrouter/kimi-k3-fireworks-us"
+[providers.factory-gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+review_model = "gemini-2.5-pro"
+"#,
+        )
+        .unwrap();
+        let policy = AgentPolicy::load_from_path(&path).expect("v2 policy");
+        let stored = serde_json::json!({
+            "revision": 6,
+            "order": ["claude", "codex", "retired-provider"],
+            "disabled": [],
+            "coder": "claude",
+            "reviewer": null
+        });
+        let prefs = policy.effective_preferences(Some(&stored));
+        assert_eq!(prefs.revision, 6);
+        assert_eq!(
+            prefs.order,
+            vec![
+                "factory-claude",
+                "factory-codex",
+                "factory-antigravity",
+                "factory-openrouter",
+                "factory-gemini",
+            ]
+        );
+        assert_eq!(prefs.coder.as_deref(), Some("factory-claude"));
+        assert_eq!(prefs.reviewer, None);
+
+        // Adapter modes cover Antigravity and Gemini cleanly.
+        assert_eq!(
+            policy
+                .mode_for_role("factory-antigravity", "implement")
+                .unwrap(),
+            "accept-edits"
+        );
+        assert_eq!(
+            policy
+                .mode_for_role("factory-antigravity", "review")
+                .unwrap(),
+            "plan"
+        );
+        assert_eq!(
+            policy.mode_for_role("factory-gemini", "implement").unwrap(),
+            "yolo"
+        );
+        assert_eq!(
+            policy.mode_for_role("factory-gemini", "review").unwrap(),
+            "plan"
+        );
+
+        // Per-model families distinguish Claude vs Gemini models served through Antigravity.
+        assert_eq!(
+            policy
+                .model_family_for("factory-antigravity", "gemini-4-neon")
+                .as_deref(),
+            Some("google")
+        );
+        assert_eq!(
+            policy
+                .model_family_for("factory-antigravity", "claude-opus-5-5")
+                .as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            policy
+                .model_family_for("factory-openrouter", "openrouter/google/gemini-pro")
+                .as_deref(),
+            Some("google")
+        );
+
+        // Pinned reviewer is honored by select_reviewer.
+        let available: BTreeSet<String> = policy.enrolled.iter().cloned().collect();
+        let cooldowns = BTreeSet::new();
+        let coder = policy
+            .select_coder(&prefs, &available, &cooldowns)
+            .expect("coder");
+        assert_eq!(coder.provider, "factory-claude");
+        let mut pinned_rev = prefs.clone();
+        pinned_rev.reviewer = Some("factory-antigravity".to_owned());
+        let (rev, ind) = policy
+            .select_reviewer(&pinned_rev, &available, &cooldowns, &coder, None)
+            .expect("pinned reviewer");
+        assert_eq!(rev.provider, "factory-antigravity");
+        assert_eq!(rev.model, "gemini-4-carbon");
+        assert_eq!(ind, ReviewIndependence::OtherProvider);
+    }
+
+    #[test]
+    fn buzz_paseo_agents_auto_discovers_cross_model_policy() {
+        let raw = serde_json::json!([
+            { "id": "tyr", "label": "Tyr (Claude)", "agent": "a".repeat(64), "channel": "00000000-0000-4000-8000-000000000001" },
+            { "id": "bifrost", "label": "Bifrost (Codex)", "agent": "b".repeat(64) },
+            { "id": "forseti", "label": "Forseti", "agent": "c".repeat(64) },
+            { "id": "buzz-threads", "label": "Buzz channels", "agent": "d".repeat(64) }
+        ])
+        .to_string();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("forseti".to_owned(), "google".to_owned());
+
+        let policy = parse_buzz_paseo_agents_policy(&raw, &overrides).expect("policy");
+        assert_eq!(policy.enrolled, vec!["tyr", "bifrost", "forseti"]);
+        assert_eq!(
+            policy.model_family_for("tyr", "buzz").as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            policy.model_family_for("bifrost", "buzz").as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            policy.model_family_for("forseti", "buzz").as_deref(),
+            Some("google")
+        );
+
+        let avail: BTreeSet<String> = policy.enrolled.iter().cloned().collect();
+        let prefs = policy.effective_preferences(None);
+        let coder = policy
+            .select_coder(&prefs, &avail, &BTreeSet::new())
+            .expect("coder");
+        assert_eq!(coder.provider, "tyr");
+        assert_eq!(coder.model, "buzz");
+        let (reviewer, ind) = policy
+            .select_reviewer(&prefs, &avail, &BTreeSet::new(), &coder, Some("anthropic"))
+            .expect("reviewer");
+        assert_eq!(reviewer.provider, "bifrost");
+        assert_eq!(reviewer.model, "buzz");
+        assert_eq!(ind, ReviewIndependence::OtherProvider);
+    }
+
+    #[test]
+    fn tiered_advisor_and_recon_selection_enforces_cross_family_and_opt_in_scopes() {
+        let raw = r#"
+cooldown_hours = 4
+
+[defaults]
+coder = ["claude", "codex"]
+advisor = ["codex", "claude"]
+recon = ["gemini", "claude"]
+
+[advisor_policy]
+enabled = true
+max_calls = 3
+require_other_family = true
+retry_diagnosis = true
+checkpoints = ["plan_lock", "repeated_error"]
+targets = ["order-up"]
+kinds = ["implement"]
+
+[recon_policy]
+enabled = true
+targets = ["order-up"]
+kinds = ["implement"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-sonnet-5", "claude-haiku-5"]
+advisor_model = "claude-opus-5"
+recon_model = "claude-haiku-5"
+catalog = true
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+advisor_model = "gpt-6.2-astra"
+recon = false
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-4-carbon", "gemini-4-flash"]
+recon_model = "gemini-4-flash"
+advisor = false
+"#;
+        let policy: AgentPolicy = toml::from_str(raw).expect("valid v2 tiered policy");
+        assert!(policy
+            .advisor_policy_for("order-up", Some("implement"))
+            .is_some());
+        assert!(policy
+            .advisor_policy_for("demo", Some("implement"))
+            .is_none());
+        assert!(policy
+            .advisor_policy_for("order-up", Some("skill-consolidate"))
+            .is_none());
+        assert!(policy.recon_enabled_for("order-up", Some("implement")));
+        assert!(!policy.recon_enabled_for("demo", Some("implement")));
+
+        let avail: BTreeSet<String> = ["claude", "codex", "gemini"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let prefs = policy.effective_preferences(None);
+        let coder = policy
+            .select_coder(&prefs, &avail, &BTreeSet::new())
+            .expect("coder");
+        assert_eq!(coder.provider, "claude");
+        assert_eq!(coder.model, "claude-sonnet-5");
+
+        // Cross-family advisor picks codex's explicit advisor_model.
+        let (advisor, ind) = policy
+            .select_advisor(
+                &prefs,
+                &avail,
+                &BTreeSet::new(),
+                &coder,
+                Some("anthropic"),
+                true,
+            )
+            .expect("cross-family advisor");
+        assert_eq!(advisor.provider, "codex");
+        assert_eq!(advisor.model, "gpt-6.2-astra");
+        assert_eq!(ind, ReviewIndependence::OtherProvider);
+
+        // With codex in cooldown and gemini having advisor = false, require_other_family fails closed.
+        let mut cooldowns = BTreeSet::new();
+        cooldowns.insert("codex".to_owned());
+        let err = policy
+            .select_advisor(&prefs, &avail, &cooldowns, &coder, Some("anthropic"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No cross-family advisor"), "unexpected: {err}");
+
+        // Recon picks gemini's explicit recon_model (skipping codex where recon = false).
+        let recon = policy
+            .select_recon(&prefs, &avail, &BTreeSet::new())
+            .expect("recon");
+        assert_eq!(recon.provider, "gemini");
+        assert_eq!(recon.model, "gemini-4-flash");
+
+        assert_eq!(policy.mode_for_role("claude", "advisor").unwrap(), "plan");
+        assert_eq!(policy.mode_for_role("codex", "recon").unwrap(), "read-only");
+
+        // Unknown coder family fails closed when require_other_family = true.
+        let unknown_coder = AgentActor {
+            provider: "unknown-provider".into(),
+            model: "mystery-model".into(),
+        };
+        let err = policy
+            .select_advisor(&prefs, &avail, &BTreeSet::new(), &unknown_coder, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No cross-family advisor"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn review_models_override_takes_precedence_for_reviews_only() {
+        let toml_str = r#"
+version = 2
+enrolled = ["factory-claude", "factory-codex"]
+
+[providers.factory-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5", "claude-sonnet-5"]
+review_model = "claude-sonnet-5"
+
+[providers.factory-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol", "gpt-6.3-astra"]
+review_model = "gpt-6.3-astra"
+"#;
+        let policy: AgentPolicy = toml::from_str(toml_str).unwrap();
+        let stored = serde_json::json!({
+            "models": { "claude": "claude-opus-5" },
+            "review_models": { "claude": "claude-sonnet-5", "factory-codex": "gpt-6.2-sol" }
+        });
+        let prefs = policy.effective_preferences(Some(&stored));
+        assert_eq!(
+            policy.preferred_model("factory-claude", &prefs).as_deref(),
+            Some("claude-opus-5")
+        );
+        assert_eq!(
+            policy
+                .preferred_review_model("factory-claude", &prefs)
+                .as_deref(),
+            Some("claude-sonnet-5")
+        );
+        assert_eq!(
+            policy
+                .preferred_review_model("factory-codex", &prefs)
+                .as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        // Coding model for codex remains its first default.
+        assert_eq!(
+            policy.preferred_model("factory-codex", &prefs).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+    }
+
+    #[test]
+    fn from_json_file_loads_worktree_hygiene_defaults_and_rejects_parent_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Omitted `worktree_hygiene` uses safe defaults.
+        let default_cfg_path = dir.path().join("default.json");
+        std::fs::write(
+            &default_cfg_path,
+            serde_json::json!({
+                "state": dir.path().join("state"),
+                "owner": "alice"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let default_cfg = ControllerConfig::from_json_file(&default_cfg_path).unwrap();
+        assert!(default_cfg.worktree_hygiene.enabled);
+        assert!(default_cfg.worktree_hygiene.post_merge_prune);
+        assert!(default_cfg.worktree_hygiene.periodic_sweep);
+        assert!(!default_cfg.worktree_hygiene.delete_branch);
+        assert!(default_cfg.worktree_hygiene.use_gh);
+
+        // Parent traversal in `checkout_paths` is rejected.
+        let bad_cfg_path = dir.path().join("bad.json");
+        std::fs::write(
+            &bad_cfg_path,
+            serde_json::json!({
+                "state": dir.path().join("state"),
+                "owner": "alice",
+                "worktree_hygiene": {
+                    "checkout_paths": {
+                        "demo": "/tmp/foo/../bar"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(ControllerConfig::from_json_file(&bad_cfg_path).is_err());
+
+        // Relative paths in `checkout_paths` are also rejected.
+        let rel_cfg_path = dir.path().join("rel.json");
+        std::fs::write(
+            &rel_cfg_path,
+            serde_json::json!({
+                "state": dir.path().join("state"),
+                "owner": "alice",
+                "worktree_hygiene": {
+                    "checkout_paths": {
+                        "demo": "relative/checkout"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(ControllerConfig::from_json_file(&rel_cfg_path).is_err());
+    }
+}

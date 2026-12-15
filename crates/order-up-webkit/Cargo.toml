@@ -1,0 +1,19 @@
+[package]
+name = "order-up-webkit"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Shared Maud presentation kit, CSS, and pinned htmx 4.0.0 assets for order up's web UI"
+publish = false
+
+[dependencies]
+axum.workspace = true
+maud.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+proptest.workspace = true
+sha2.workspace = true

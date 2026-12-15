@@ -1,0 +1,33 @@
+[package]
+name = "order-up-adapters"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "External adapters for order up: Lific tracker, GitHub CLI, Paseo CLI, factory-check verifier, ntfy notifications, and git mirrors"
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+hex.workspace = true
+libc.workspace = true
+order-up-core = { path = "../order-up-core" }
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+proptest.workspace = true
+tower.workspace = true

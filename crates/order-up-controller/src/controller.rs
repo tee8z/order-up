@@ -1,0 +1,7158 @@
+//! Main order up controller runtime: exclusive `controller.lock` guard, startup
+//! recovery, 10-second tick scheduler, background worker supervision, and full
+//! RPC command dispatcher for the order up controller.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use tokio::sync::{Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use order_up_adapters::buzz::{BuzzNotifyClient, BuzzRelayClient};
+use order_up_adapters::cluster::{
+    ClusterCapacitySource, ClusterSnapshot, HttpClusterCapacitySource, KubernetesClusterClient,
+    KubernetesClusterConfig, RemoteExecutionBackend, SandboxControl, WorkerTaskHandle,
+    WorkerTaskRequest,
+};
+use order_up_adapters::command::{CommandRunner, TokioCommandRunner};
+use order_up_adapters::git::GitOps;
+use order_up_adapters::github::{GhCliClient, GitHub, PullRequestState};
+use order_up_adapters::notify::{announce, Notification, NotifyChannel, NtfyClient};
+use order_up_adapters::paseo::{
+    FindSessionQuery, LaunchWatcherRequest, ObservedSession, Paseo, PaseoCliClient, PaseoConfig,
+    ProviderInfo, ProviderModel,
+};
+use order_up_adapters::tracker::{CreateIssueRequest, Issue, LificClient, LificConfig, Tracker};
+use order_up_adapters::verifier::{FactoryCheckRunner, Verifier};
+use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
+use order_up_core::format_utc_seconds;
+use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
+use order_up_core::lessons::{
+    run_task_kind, skill_consolidate_lesson_ids, BOOTSTRAP_VERIFICATION_TASK, REGRESSION_FIX_TASK,
+    SKILL_CONSOLIDATE_TASK,
+};
+use order_up_core::workstreams::PaseoDecisionChat;
+use order_up_db::{
+    AbandonPublicationRequest, EnqueueLandOutcome, EnqueueLandRequest, InsertRunOutcome,
+    InsertRunRequest, OrderLookup, OrderUpWriteDb, RecordWorkLessonRequest, RecoveryOutcome,
+    ACTIVE_STAGES, WAITING_STAGES,
+};
+
+use crate::builder_watcher::{
+    apply_planned_remediation_to_snapshot, build_watcher_prompt, collect_diagnostic_snapshot,
+    decide_ai_wakeup, default_gate_history_dir, default_gate_pool_dir, escalation_needs_you_items,
+    evaluate_tripwire, file_proposed_issues, format_rfc3339, is_builder_reserved,
+    parse_watcher_verdict, reconcile_escalations_with_tracker, record_escalations,
+    select_watcher_actor, validate_remediation, watcher_verdict_schema, BuilderWatcherState,
+    RemediationCheck, WakeupTrigger, WatcherActionRecord, WatcherMode, WatcherRunRecord,
+    BUILDER_WATCHER_SETTING_KEY,
+};
+use crate::config::ControllerConfig;
+use crate::land_queue::{
+    order_repositories_fairly, plan_idle_repository_land_work, process_land_queue_tick,
+    reconcile_dequeued_entries, reconcile_dequeued_entries_now, run_repository_land_work,
+    run_standalone_pr_verify, InFlightLandFilter, LandQueueDeps, PrVerifyOutcome,
+    MAX_CONCURRENT_LAND_REPOS,
+};
+use crate::metrics_export::{render_snapshot, write_atomic, DEFAULT_METRICS_PATH};
+use crate::monitoring::{issue_needs_owner, run_daily_triage, TriageSchedule};
+use crate::outbox::flush_outbox;
+use crate::paseo_watch::{
+    load_paseo_watch_state, persist_paseo_watch_outcome, watch_paseo_releases, PaseoWatchOutcome,
+    DEFAULT_PASEO_NPM_URL, PASEO_WATCH_BACKOFF_SECS,
+};
+use crate::pipeline::{clip_lesson_summary, PipelineContext, StepSupervisor};
+use crate::pr_watch::{watch_abandoned_publication, watch_open_prs};
+use crate::rollout_receipts::{collect_rollouts, load_sources, resolve_rollout_commits};
+use crate::worktree_hygiene::{
+    is_disk_pressure, load_worktree_hygiene_state, run_hygiene_sweep, WorktreeHygieneRuntime,
+    WorktreeSweepReport, WorktreeSweepTrigger, DEFAULT_DISK_PRESSURE_COOLDOWN_SECS,
+    DISK_CHECK_INTERVAL_SECS, WORKTREE_HYGIENE_BACKOFF_SECS,
+};
+
+mod decision_chat;
+
+/// Injectable dependencies for constructing a [`Controller`] (production or test doubles).
+pub struct ControllerDeps {
+    pub config: ControllerConfig,
+    pub db: Arc<OrderUpWriteDb>,
+    pub tracker: Arc<dyn Tracker>,
+    pub github: Arc<dyn GitHub>,
+    pub paseo: Arc<dyn Paseo>,
+    pub verifier: Arc<dyn Verifier>,
+    pub git: GitOps,
+    pub runner: Arc<dyn CommandRunner>,
+    pub channels: Vec<Arc<dyn NotifyChannel>>,
+    pub inputs_dir: PathBuf,
+    pub enforce_signing: bool,
+    pub enforce_secret_scan: bool,
+    pub rollout_owner_uid: Option<u32>,
+    /// Optional pluggable Kubernetes / remote cluster capacity source (`LAB-109`).
+    pub cluster_capacity: Option<Arc<dyn ClusterCapacitySource>>,
+    /// Optional pluggable Sandbox lifecycle control hook (`LAB-109`).
+    pub sandbox_control: Option<Arc<dyn SandboxControl>>,
+    /// Optional pluggable headless worker execution backend (`LAB-109`).
+    pub remote_execution: Option<Arc<dyn RemoteExecutionBackend>>,
+}
+
+impl ControllerDeps {
+    /// Construct production controller dependencies from `config.json`.
+    pub fn production(config: ControllerConfig, db: Arc<OrderUpWriteDb>) -> Result<Self> {
+        let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+        let tracker: Arc<dyn Tracker> = match (
+            config
+                .lific_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            config.key_file.as_deref(),
+        ) {
+            (Some(url), Some(key_file)) => {
+                Arc::new(LificClient::new(LificConfig::new(url, key_file))?)
+            }
+            _ => Arc::new(order_up_adapters::tracker::NoopTracker),
+        };
+        let is_local = config.runtime == order_up_core::config::RuntimeMode::Local;
+        let github: Arc<dyn GitHub> = if is_local {
+            Arc::new(GhCliClient::new(runner.clone()))
+        } else {
+            Arc::new(order_up_adapters::github_http::HttpGitHubClient::from_env(
+                Some(!config.github_write_enabled),
+            )?)
+        };
+        let mut channels: Vec<Arc<dyn NotifyChannel>> = Vec::new();
+        if let Some(ref ntfy) = config.ntfy {
+            channels.push(Arc::new(NtfyClient::new(ntfy.to_ntfy_config())?));
+        }
+        let paseo: Arc<dyn Paseo> = if let Some(ref buzz) = config.buzz {
+            let buzz_cfg = buzz.to_buzz_config(&config.state);
+            let relay = BuzzRelayClient::new(runner.clone(), buzz_cfg.clone())?;
+            channels.push(Arc::new(BuzzNotifyClient::from_buzz_config(
+                runner.clone(),
+                &buzz_cfg,
+            )?));
+            Arc::new(relay)
+        } else {
+            let paseo_home = std::env::var_os("PASEO_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".paseo")))
+                .unwrap_or_else(|| PathBuf::from("/tmp/.paseo"));
+            let mut paseo_cfg = if is_local {
+                PaseoConfig::new(paseo_home)
+            } else {
+                PaseoConfig::hosted(paseo_home)
+            };
+            if let Some(ref remote_cwd) = config.remote_paseo_cwd {
+                paseo_cfg = paseo_cfg.with_remote_cwd(remote_cwd.clone());
+            }
+            Arc::new(PaseoCliClient::new(runner.clone(), paseo_cfg))
+        };
+        let (verifier, inputs_dir, rollout_owner_uid): (Arc<dyn Verifier>, PathBuf, Option<u32>) =
+            match config.runtime {
+                order_up_core::config::RuntimeMode::Local => (
+                    Arc::new(FactoryCheckRunner::from_system_default()?),
+                    PathBuf::from("/var/lib/paseo-factory/inputs"),
+                    Some(0),
+                ),
+                order_up_core::config::RuntimeMode::Remote => (
+                    Arc::new(order_up_adapters::verifier::RemoteCiVerifier::with_github(
+                        github.clone(),
+                        order_up_adapters::verifier::RemoteCiVerifierConfig {
+                            require_checks: config.remote_ci_require_checks,
+                            ..Default::default()
+                        },
+                    )),
+                    config.state.join("inputs"),
+                    None,
+                ),
+            };
+        let git = if is_local {
+            GitOps::new(runner.clone())
+        } else {
+            // Hosted Paseo daemons configure Git credentials in `~/.gitconfig`
+            // (e.g. `paseo-code credential`) and do not install the `gh` CLI.
+            GitOps::new(runner.clone()).without_gh_credential_helper()
+        };
+        let mut cluster_capacity: Option<Arc<dyn ClusterCapacitySource>> = None;
+        let mut sandbox_control: Option<Arc<dyn SandboxControl>> = None;
+        let mut remote_execution: Option<Arc<dyn RemoteExecutionBackend>> = None;
+        if let Some(ref cluster_cfg) = config.cluster {
+            let mode = cluster_cfg.mode.trim().to_ascii_lowercase();
+            match mode.as_str() {
+                "http" => {
+                    if let Some(ref url) = cluster_cfg.snapshot_url {
+                        cluster_capacity = Some(Arc::new(HttpClusterCapacitySource::new(
+                            url.clone(),
+                            std::env::var("ORDER_UP_CLUSTER_TOKEN").ok(),
+                            Duration::from_secs(cluster_cfg.timeout_secs.max(2)),
+                        )?));
+                    }
+                }
+                "kubernetes" | "k8s" => {
+                    if let Some(k8s_cfg) = cluster_cfg.to_k8s_config() {
+                        let k8s = Arc::new(KubernetesClusterClient::new(k8s_cfg)?);
+                        cluster_capacity = Some(k8s.clone());
+                        sandbox_control = Some(k8s.clone());
+                        remote_execution = Some(k8s);
+                    }
+                }
+                other => {
+                    bail!("Unsupported cluster.mode `{other}` (expected `kubernetes` or `http`)")
+                }
+            }
+        } else if !is_local {
+            if let Some(k8s_cfg) = KubernetesClusterConfig::from_env() {
+                let k8s = Arc::new(KubernetesClusterClient::new(k8s_cfg)?);
+                cluster_capacity = Some(k8s.clone());
+                sandbox_control = Some(k8s.clone());
+                remote_execution = Some(k8s);
+            }
+        }
+        Ok(Self {
+            config,
+            db,
+            tracker,
+            github,
+            paseo,
+            verifier,
+            git,
+            runner,
+            channels,
+            inputs_dir,
+            enforce_signing: is_local,
+            enforce_secret_scan: is_local,
+            rollout_owner_uid,
+            cluster_capacity,
+            sandbox_control,
+            remote_execution,
+        })
+    }
+}
+
+/// Summary of actions performed during one [`Controller::run_tick`] pass.
+#[derive(Debug, Clone, Default)]
+pub struct TickReport {
+    pub outbox_flushed: usize,
+    pub rollouts_collected: usize,
+    pub prs_settled: usize,
+    pub stations_visited: usize,
+    pub offers_created: usize,
+    pub land_merged: usize,
+    pub land_dequeued: usize,
+    pub dispatched_runs: Vec<String>,
+}
+
+struct InFlightLandTask {
+    target_ids: BTreeSet<String>,
+    entry_ids: BTreeSet<i64>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+const MAX_CONCURRENT_PR_VERIFIES: usize = 2;
+
+struct InFlightPrVerifyTask {
+    job_id: String,
+    target_id: String,
+    repository: String,
+    pr_number: u64,
+    branch: String,
+    head: String,
+    log_path: String,
+    started_at: String,
+    cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct TickState {
+    supervisor: StepSupervisor,
+    station_cursor: String,
+    offer_cursor: String,
+    next_pr_watch: Option<Instant>,
+    next_rollout_read: Option<Instant>,
+    next_pub_watch: Option<Instant>,
+    next_metrics: Option<Instant>,
+    next_board_refresh: Option<Instant>,
+    next_land_queue: Option<Instant>,
+    next_land_queue_by_repo: BTreeMap<String, Instant>,
+    land_queue_dispatch_seq: u64,
+    last_land_queue_dispatched: BTreeMap<String, u64>,
+    land_queue_tasks: BTreeMap<String, InFlightLandTask>,
+    pr_verify_tasks: BTreeMap<(String, u64, String), InFlightPrVerifyTask>,
+    cancelled_pr_verify_handles: Vec<tokio::task::JoinHandle<()>>,
+    land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<()>>,
+    next_builder_watcher: Option<Instant>,
+    builder_watcher_task: Option<tokio::task::JoinHandle<()>>,
+    next_paseo_watch_unix: Option<i64>,
+    paseo_watch_task: Option<tokio::task::JoinHandle<()>>,
+    shutting_down: bool,
+    next_worktree_hygiene_unix: Option<i64>,
+    last_disk_pressure_spawn_unix: Option<i64>,
+    next_worktree_disk_check: Option<Instant>,
+    worktree_hygiene_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+    next_nightly_check_unix: Option<i64>,
+    nightly_sweep_cancel: Option<CancellationToken>,
+    nightly_sweep_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Exclusive `flock` guard preventing two controller processes from running on
+/// the same state directory.
+pub struct ControllerLock {
+    _file: File,
+}
+
+impl ControllerLock {
+    pub fn acquire(state_dir: &std::path::Path) -> Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        let path = state_dir.join("controller.lock");
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // SAFETY: `file` owns a valid file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            bail!("The controller is already running");
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+const LIVE_PROVIDERS_TTL: Duration = Duration::from_secs(30);
+const LIVE_PROVIDERS_MAX_STALE: Duration = Duration::from_secs(120);
+const MODEL_CATALOG_TTL: Duration = Duration::from_secs(60);
+const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFIER_READY_TTL: Duration = Duration::from_secs(120);
+const VERIFIER_NOT_READY_TTL: Duration = Duration::from_secs(15);
+
+struct CachedProviders {
+    observed_at: Instant,
+    providers: Vec<ProviderInfo>,
+}
+
+struct CachedVerifierReady {
+    observed_at: Instant,
+    ready: bool,
+}
+
+struct CachedModelCatalog {
+    observed_at: Instant,
+    models: Option<Vec<ProviderModel>>,
+}
+
+/// Unified Rust order up controller sharing `OrderUpWriteDb` (`sole-writer`)
+/// with `order-up-server`.
+#[derive(Clone)]
+pub struct Controller {
+    deps: Arc<ControllerDeps>,
+    tick_state: Arc<Mutex<TickState>>,
+    live_providers_cache: Arc<Mutex<Option<CachedProviders>>>,
+    model_catalog_cache: Arc<Mutex<BTreeMap<String, CachedModelCatalog>>>,
+    verifier_ready_cache: Arc<Mutex<Option<CachedVerifierReady>>>,
+    watcher_run_lock: Arc<Mutex<()>>,
+    decision_chats_lock: Arc<Mutex<()>>,
+    eval_run_semaphore: Arc<Semaphore>,
+    worktree_hygiene: Arc<WorktreeHygieneRuntime>,
+}
+
+/// Request payload for `POST /api/v1/evals/run` (`LAB-143`).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LaunchEvalRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub baseline_provider: Option<String>,
+    #[serde(default)]
+    pub baseline_model: Option<String>,
+    #[serde(default)]
+    pub challenger_provider: Option<String>,
+    #[serde(default)]
+    pub challenger_model: Option<String>,
+    #[serde(default)]
+    pub case_id: Option<String>,
+    #[serde(default)]
+    pub challenger_instructions: Option<String>,
+    #[serde(default)]
+    pub suite_slug: Option<String>,
+    /// Configured target ID resolved via `controller.config.repositories` (never an arbitrary filesystem path).
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub profile_filter: Vec<String>,
+    #[serde(default)]
+    pub task_filter: Vec<String>,
+    #[serde(default)]
+    pub repeats: Option<usize>,
+    #[serde(default)]
+    pub max_attempts: Option<u8>,
+    #[serde(default)]
+    pub run_review: Option<bool>,
+}
+
+impl Controller {
+    pub fn new(deps: ControllerDeps) -> Self {
+        Self {
+            deps: Arc::new(deps),
+            tick_state: Arc::new(Mutex::new(TickState {
+                supervisor: StepSupervisor::new(2),
+                station_cursor: String::new(),
+                offer_cursor: String::new(),
+                next_pr_watch: None,
+                next_rollout_read: None,
+                next_pub_watch: None,
+                next_metrics: None,
+                next_board_refresh: None,
+                next_land_queue: None,
+                next_land_queue_by_repo: BTreeMap::new(),
+                land_queue_dispatch_seq: 0,
+                last_land_queue_dispatched: BTreeMap::new(),
+                land_queue_tasks: BTreeMap::new(),
+                pr_verify_tasks: BTreeMap::new(),
+                cancelled_pr_verify_handles: Vec::new(),
+                land_dequeued_reconcile_task: None,
+                next_builder_watcher: None,
+                builder_watcher_task: None,
+                next_paseo_watch_unix: None,
+                paseo_watch_task: None,
+                shutting_down: false,
+                next_worktree_hygiene_unix: None,
+                last_disk_pressure_spawn_unix: None,
+                next_worktree_disk_check: None,
+                worktree_hygiene_task: None,
+                next_nightly_check_unix: None,
+                nightly_sweep_cancel: None,
+                nightly_sweep_task: None,
+            })),
+            live_providers_cache: Arc::new(Mutex::new(None)),
+            model_catalog_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            verifier_ready_cache: Arc::new(Mutex::new(None)),
+            watcher_run_lock: Arc::new(Mutex::new(())),
+            decision_chats_lock: Arc::new(Mutex::new(())),
+            eval_run_semaphore: Arc::new(Semaphore::new(1)),
+            worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
+        }
+    }
+
+    async fn live_paseo_providers(&self, force_refresh: bool) -> (bool, Vec<ProviderInfo>) {
+        if !force_refresh {
+            let guard = self.live_providers_cache.lock().await;
+            if let Some(ref cached) = *guard {
+                if cached.observed_at.elapsed() < LIVE_PROVIDERS_TTL {
+                    return (true, cached.providers.clone());
+                }
+            }
+        }
+        match self.deps.paseo.providers().await {
+            Ok(list) => {
+                let mut guard = self.live_providers_cache.lock().await;
+                *guard = Some(CachedProviders {
+                    observed_at: Instant::now(),
+                    providers: list.clone(),
+                });
+                (true, list)
+            }
+            Err(_) => {
+                let guard = self.live_providers_cache.lock().await;
+                if let Some(ref cached) = *guard {
+                    if cached.observed_at.elapsed() < LIVE_PROVIDERS_MAX_STALE {
+                        return (true, cached.providers.clone());
+                    }
+                }
+                (false, Vec::new())
+            }
+        }
+    }
+
+    async fn live_model_catalog(
+        &self,
+        provider: &str,
+        force_refresh: bool,
+    ) -> Option<Vec<ProviderModel>> {
+        if !force_refresh {
+            if let Some(cached) = self.model_catalog_cache.lock().await.get(provider) {
+                if cached.observed_at.elapsed() < MODEL_CATALOG_TTL {
+                    return cached.models.clone();
+                }
+            }
+        }
+
+        let models = tokio::time::timeout(
+            MODEL_CATALOG_TIMEOUT,
+            self.deps.paseo.provider_models(provider),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|models| !models.is_empty());
+        self.model_catalog_cache.lock().await.insert(
+            provider.to_owned(),
+            CachedModelCatalog {
+                observed_at: Instant::now(),
+                models: models.clone(),
+            },
+        );
+        models
+    }
+
+    async fn stored_model_catalog(&self, provider: &str) -> Vec<ProviderModel> {
+        self.deps
+            .db
+            .setting_value(&format!("provider_catalog:{provider}"))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                if let Some(id) = item.as_str().filter(|s| !s.is_empty()) {
+                    return Some(ProviderModel {
+                        id: id.to_owned(),
+                        label: id.to_owned(),
+                    });
+                }
+                let obj = item.as_object()?;
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                let label = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                Some(ProviderModel {
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn tracker(&self) -> Arc<dyn Tracker> {
+        self.deps.tracker.clone()
+    }
+
+    pub fn config(&self) -> &ControllerConfig {
+        &self.deps.config
+    }
+
+    /// Live Kubernetes / remote cluster snapshot when a cluster backend is configured.
+    pub async fn cluster_snapshot(&self) -> Result<Option<ClusterSnapshot>> {
+        let Some(ref cap) = self.deps.cluster_capacity else {
+            return Ok(None);
+        };
+        Ok(Some(cap.snapshot().await?))
+    }
+
+    /// Stop/reap a named Sandbox in the developer's Kubernetes namespace.
+    pub async fn stop_cluster_sandbox(&self, sandbox_name: &str) -> Result<()> {
+        let Some(ref ctrl) = self.deps.sandbox_control else {
+            bail!("No Kubernetes sandbox control backend configured on this controller.");
+        };
+        ctrl.stop_sandbox(sandbox_name).await?;
+        Ok(())
+    }
+
+    /// Dispatch a headless worker SandboxClaim (`agent-worker` pool).
+    pub async fn spawn_cluster_worker(&self, req: &WorkerTaskRequest) -> Result<WorkerTaskHandle> {
+        let Some(ref exec) = self.deps.remote_execution else {
+            bail!("No Kubernetes remote execution backend configured on this controller.");
+        };
+        Ok(exec.spawn_worker(req).await?)
+    }
+
+    /// Cancel/delete a headless worker SandboxClaim.
+    pub async fn cancel_cluster_worker(&self, claim_name: &str) -> Result<()> {
+        let Some(ref exec) = self.deps.remote_execution else {
+            bail!("No Kubernetes remote execution backend configured on this controller.");
+        };
+        exec.cancel_worker(claim_name).await?;
+        Ok(())
+    }
+
+    fn land_queue_deps(&self) -> LandQueueDeps {
+        LandQueueDeps {
+            config: self.deps.config.clone(),
+            db: self.deps.db.clone(),
+            github: self.deps.github.clone(),
+            verifier: self.deps.verifier.clone(),
+            git: self.deps.git.clone(),
+            runner: self.deps.runner.clone(),
+            inputs_dir: self.deps.inputs_dir.clone(),
+            enforce_signing: self.deps.enforce_signing,
+            worktree_hygiene: Arc::clone(&self.worktree_hygiene),
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn reconcile_dequeued_land_queue_now(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<usize> {
+        let reg = self.deps.config.load_registry();
+        let land_deps = self.land_queue_deps();
+        reconcile_dequeued_entries_now(&land_deps, &reg, cancel).await
+    }
+
+    pub fn pipeline_context(&self) -> PipelineContext {
+        PipelineContext {
+            config: self.deps.config.clone(),
+            db: self.deps.db.clone(),
+            tracker: self.deps.tracker.clone(),
+            github: self.deps.github.clone(),
+            paseo: self.deps.paseo.clone(),
+            verifier: self.deps.verifier.clone(),
+            sandbox_control: self.deps.sandbox_control.clone(),
+            git: self.deps.git.clone(),
+            runner: self.deps.runner.clone(),
+            inputs_dir: self.deps.inputs_dir.clone(),
+            enforce_signing: self.deps.enforce_signing,
+            enforce_secret_scan: self.deps.enforce_secret_scan,
+        }
+    }
+
+    /// Best-effort checkpoint capture for any unowned `coding` runs whose
+    /// coding session deadline has expired, executed immediately before
+    /// `settle_stops` transitions them to `needs_you` (`LAB-173`).
+    async fn capture_expiring_coder_checkpoints(&self, owned: &HashSet<String>, now_unix: f64) {
+        let Ok(coding_runs) = self.deps.db.runs_in_stages(&["coding"]).await else {
+            return;
+        };
+        if coding_runs.is_empty() {
+            return;
+        }
+        let ctx = self.pipeline_context();
+        for run in coding_runs {
+            if owned.contains(&run.id) || run.is_cancelled() {
+                continue;
+            }
+            let Ok(Some(session)) = self.deps.db.coding_session(&run.id, run.attempt).await else {
+                continue;
+            };
+            if now_unix < session.deadline {
+                continue;
+            }
+            if let Some(ref aid_raw) = session.agent_id {
+                if let Ok(agent_uuid) = Uuid::parse_str(aid_raw) {
+                    ctx.ingest_coder_attempt_events(&run, agent_uuid, true)
+                        .await;
+                }
+            }
+            let repo = ctx.run_work_dir(&run.id, run.attempt);
+            ctx.capture_checkpoint_best_effort(
+                &run,
+                &repo,
+                &session.base,
+                "coder_timeout",
+                Some(&session.session),
+                Some(&session.provider),
+                Some(&session.model),
+                Some("Coding session deadline expired before completion."),
+                false,
+            )
+            .await;
+        }
+    }
+
+    /// Startup recovery: reconciles interrupted runs
+    /// and stops orphaned Paseo agents for runs transitioned to `interrupted`.
+    pub async fn startup_recover(&self) -> Result<RecoveryOutcome> {
+        let registry = self.deps.config.load_registry();
+        let target_profiles: BTreeMap<String, (String, String, String)> = registry
+            .targets
+            .iter()
+            .map(|(k, p)| {
+                (
+                    k.clone(),
+                    (p.repository.clone(), p.branch.clone(), p.digest()),
+                )
+            })
+            .collect();
+
+        let outcome = self
+            .deps
+            .db
+            .recover_interrupted_runs(target_profiles)
+            .await?;
+        for run_id in &outcome.interrupted_run_ids {
+            if let Ok(uuid) = Uuid::parse_str(run_id) {
+                let _ = self.deps.paseo.stop_run(uuid).await;
+            }
+        }
+        let _ = self
+            .deps
+            .db
+            .invalidate_interrupted_speculative_lanes(
+                "Controller restarted during speculative verification.".to_owned(),
+            )
+            .await;
+        let _ = self
+            .deps
+            .db
+            .fail_in_progress_advisor_rounds(
+                "Controller restarted during in-progress advisor consultation.".to_owned(),
+            )
+            .await;
+        let _ = self
+            .deps
+            .db
+            .cancel_in_progress_eval_runs(
+                "Controller restarted while eval run was in progress.".to_owned(),
+            )
+            .await;
+        Ok(outcome)
+    }
+
+    /// Run the supervised controller loop until `cancel` triggers, then drain all
+    /// in-flight worker tasks before returning.
+    pub async fn serve(&self, cancel: CancellationToken) -> Result<()> {
+        let lock = ControllerLock::acquire(&self.deps.config.state)?;
+        self.startup_recover().await?;
+        self.serve_with_lock(lock, cancel).await
+    }
+
+    /// Run the supervised controller tick loop using an already-acquired
+    /// [`ControllerLock`] (after [`Controller::startup_recover`] has completed).
+    pub async fn serve_with_lock(
+        &self,
+        _lock: ControllerLock,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        self.tick_state.lock().await.shutting_down = false;
+        let pause = Duration::from_secs(self.deps.config.tick_seconds.max(1));
+        while !cancel.is_cancelled() {
+            if let Err(err) = self.run_tick(cancel.clone(), false).await {
+                tracing::warn!("controller tick error: {err:#}");
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(pause) => {}
+            }
+        }
+
+        // Drain supervised worker tasks cleanly before closing sole-writer.
+        // Mark `shutting_down` first and await `watcher_task` before taking
+        // `worktree_hygiene_task` so builder-watcher cannot race a new sweep
+        // past drain, then shut down worktree hygiene cooperatively without
+        // `abort()` so in-flight `spawn_blocking` operations finish safely and
+        // persist partial counters.
+        let (
+            supervisor,
+            land_tasks,
+            pr_verify_tasks,
+            cancelled_pr_verifies,
+            land_reconcile_task,
+            watcher_task,
+            paseo_watch_task,
+            nightly_sweep_cancel,
+            nightly_sweep_task,
+        ) = {
+            let mut st = self.tick_state.lock().await;
+            st.shutting_down = true;
+            if let Some((ref sweep_cancel, _)) = st.worktree_hygiene_task {
+                sweep_cancel.cancel();
+            }
+            (
+                std::mem::replace(&mut st.supervisor, StepSupervisor::new(1)),
+                std::mem::take(&mut st.land_queue_tasks),
+                std::mem::take(&mut st.pr_verify_tasks),
+                std::mem::take(&mut st.cancelled_pr_verify_handles),
+                st.land_dequeued_reconcile_task.take(),
+                st.builder_watcher_task.take(),
+                st.paseo_watch_task.take(),
+                st.nightly_sweep_cancel.take(),
+                st.nightly_sweep_task.take(),
+            )
+        };
+        if let Some(tok) = nightly_sweep_cancel {
+            tok.cancel();
+        }
+        supervisor.drain().await;
+        for (_repo, task) in land_tasks {
+            let _ = task.handle.await;
+        }
+        for (_key, task) in pr_verify_tasks {
+            task.cancel.cancel();
+            let _ = task.handle.await;
+        }
+        for handle in cancelled_pr_verifies {
+            let _ = handle.await;
+        }
+        if let Some(handle) = land_reconcile_task {
+            let _ = handle.await;
+        }
+        if let Some(handle) = watcher_task {
+            let _ = handle.await;
+        }
+        if let Some(handle) = paseo_watch_task {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let worktree_hygiene_task = self.tick_state.lock().await.worktree_hygiene_task.take();
+        if let Some((sweep_cancel, handle)) = worktree_hygiene_task {
+            sweep_cancel.cancel();
+            let _ = handle.await;
+        }
+        self.worktree_hygiene.drain_post_merge().await;
+        if let Some(handle) = nightly_sweep_task {
+            let _ = handle.await;
+        }
+        Ok(())
+    }
+
+    /// Await any currently spawned background scheduled nightly sweep task cleanly
+    /// (used by deterministic integration tests).
+    #[doc(hidden)]
+    pub async fn drain_nightly_sweep_task(&self) {
+        let handle = {
+            let mut st = self.tick_state.lock().await;
+            st.nightly_sweep_cancel.take();
+            st.nightly_sweep_task.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+
+    /// Returns the currently cached next scheduled nightly check timestamp (for tests).
+    #[doc(hidden)]
+    pub async fn next_nightly_check_unix(&self) -> Option<i64> {
+        self.tick_state.lock().await.next_nightly_check_unix
+    }
+
+    async fn record_nightly_sweep_failure(&self, summary: &str, interval: i64) {
+        let now_secs = self.deps.db.now().unix_timestamp();
+        let until = match crate::nightly::persist_nightly_sweep_error(
+            &self.deps.db,
+            now_secs,
+            interval,
+            summary,
+        )
+        .await
+        {
+            Ok((_, until)) => until,
+            Err(persist_err) => {
+                tracing::warn!(
+                    error = %persist_err,
+                    "order-up-controller: failed to persist nightly sweep backoff"
+                );
+                now_secs.saturating_add(order_up_core::nightly::nightly_error_backoff_secs(
+                    1, interval,
+                ))
+            }
+        };
+        self.tick_state.lock().await.next_nightly_check_unix = Some(until);
+    }
+
+    /// Execute one fleet-wide scheduled nightly sweep pass directly (useful for
+    /// tests and explicit operator verification).
+    pub async fn run_nightly_sweep_now(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<crate::nightly::NightlyTargetRunOutcome>> {
+        let interval = self.deps.config.nightly_interval_secs.max(1) as i64;
+        let cfg_for_reg = self.deps.config.clone();
+        let registry = match tokio::task::spawn_blocking(move || cfg_for_reg.load_registry()).await
+        {
+            Ok(reg) => reg,
+            Err(err) => {
+                let msg = format!("load registry task panicked: {err}");
+                if !cancel.is_cancelled() {
+                    self.record_nightly_sweep_failure(&msg, interval).await;
+                }
+                return Err(anyhow!(msg));
+            }
+        };
+        let deps = crate::nightly::NightlyRunnerDeps {
+            config: self.deps.config.clone(),
+            db: Arc::clone(&self.deps.db),
+            verifier: Arc::clone(&self.deps.verifier),
+            git: self.deps.git.clone(),
+            runner: Arc::clone(&self.deps.runner),
+            inputs_dir: self.deps.inputs_dir.clone(),
+        };
+        let (state, outcomes) =
+            match crate::nightly::run_nightly_sweep(&deps, &registry, interval, cancel.clone())
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    if !cancel.is_cancelled() {
+                        self.record_nightly_sweep_failure(&err.to_string(), interval)
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
+        let now_secs = self.deps.db.now().unix_timestamp();
+        let next_due = state.next_due_unix(
+            registry.targets.keys().map(String::as_str),
+            now_secs,
+            interval,
+        );
+        self.tick_state.lock().await.next_nightly_check_unix =
+            next_due.or_else(|| Some(now_secs.saturating_add(interval)));
+        Ok(outcomes)
+    }
+
+    /// Await all currently spawned background land-queue tasks cleanly (used by deterministic tests).
+    #[doc(hidden)]
+    pub async fn drain_land_queue_tasks(&self) {
+        let (
+            land_tasks,
+            land_reconcile_task,
+            paseo_watch_task,
+            worktree_hygiene_task,
+            nightly_cancel,
+            nightly_task,
+        ) = {
+            let mut st = self.tick_state.lock().await;
+            (
+                std::mem::take(&mut st.land_queue_tasks),
+                st.land_dequeued_reconcile_task.take(),
+                st.paseo_watch_task.take(),
+                st.worktree_hygiene_task.take(),
+                st.nightly_sweep_cancel.take(),
+                st.nightly_sweep_task.take(),
+            )
+        };
+        if let Some(tok) = nightly_cancel {
+            tok.cancel();
+        }
+        for (_repo, task) in land_tasks {
+            let _ = task.handle.await;
+        }
+        if let Some(handle) = land_reconcile_task {
+            let _ = handle.await;
+        }
+        if let Some(handle) = paseo_watch_task {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some((sweep_cancel, handle)) = worktree_hygiene_task {
+            sweep_cancel.cancel();
+            let _ = handle.await;
+        }
+        self.worktree_hygiene.drain_post_merge().await;
+        if let Some(handle) = nightly_task {
+            let _ = handle.await;
+        }
+    }
+
+    /// Await all currently spawned background worktree hygiene tasks cleanly without aborting
+    /// (used by deterministic tests).
+    #[doc(hidden)]
+    pub async fn drain_worktree_hygiene_tasks(&self) {
+        let sweep_task = self.tick_state.lock().await.worktree_hygiene_task.take();
+        if let Some((_sweep_cancel, handle)) = sweep_task {
+            let _ = handle.await;
+        }
+        self.worktree_hygiene.drain_post_merge().await;
+    }
+
+    /// Access the shared worktree hygiene runtime (used by deterministic tests).
+    #[doc(hidden)]
+    pub fn worktree_hygiene_runtime(&self) -> &Arc<WorktreeHygieneRuntime> {
+        &self.worktree_hygiene
+    }
+
+    /// Explicitly execute one worktree hygiene sweep (`gc_trash` + safe `prune_worktrees`)
+    /// across enrolled local checkouts.
+    pub async fn run_worktree_hygiene_sweep(
+        &self,
+        trigger: WorktreeSweepTrigger,
+        cancel: CancellationToken,
+    ) -> Result<WorktreeSweepReport> {
+        let cfg_for_reg = self.deps.config.clone();
+        let reg = tokio::task::spawn_blocking(move || cfg_for_reg.load_registry())
+            .await
+            .map_err(|err| anyhow!("load registry task panicked: {err}"))?;
+        let (report, updated) = run_hygiene_sweep(
+            &self.deps.config,
+            &reg,
+            &self.deps.db,
+            &self.worktree_hygiene,
+            trigger,
+            cancel,
+        )
+        .await?;
+        if let Some(state) = updated {
+            let mut st = self.tick_state.lock().await;
+            st.next_worktree_hygiene_unix = Some(state.next_sweep_unix);
+            if let Some(last_dp) = state.last_disk_pressure_sweep_unix {
+                st.last_disk_pressure_spawn_unix = Some(
+                    st.last_disk_pressure_spawn_unix
+                        .map_or(last_dp, |cur| cur.max(last_dp)),
+                );
+            }
+        }
+        Ok(report)
+    }
+
+    /// Await all currently spawned standalone `pr_verify` tasks cleanly (used by deterministic tests).
+    #[doc(hidden)]
+    pub async fn drain_pr_verify_tasks(&self) {
+        let (tasks, cancelled) = {
+            let mut st = self.tick_state.lock().await;
+            (
+                std::mem::take(&mut st.pr_verify_tasks),
+                std::mem::take(&mut st.cancelled_pr_verify_handles),
+            )
+        };
+        for (_key, task) in tasks {
+            let _ = task.handle.await;
+        }
+        for handle in cancelled {
+            let _ = handle.await;
+        }
+    }
+
+    /// Snapshot currently active `order-up-pr verify` background jobs for API inspection.
+    pub async fn active_pr_verify_jobs(&self, repo_filter: Option<&str>) -> Vec<Value> {
+        let mut st = self.tick_state.lock().await;
+        st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
+        let repo_f = repo_filter.map(str::trim).filter(|s| !s.is_empty());
+        st.pr_verify_tasks
+            .values()
+            .filter(|t| repo_f.is_none_or(|r| t.repository.eq_ignore_ascii_case(r)))
+            .map(|t| {
+                json!({
+                    "job_id": t.job_id,
+                    "target_id": t.target_id,
+                    "repository": t.repository,
+                    "pr_number": t.pr_number,
+                    "branch": t.branch,
+                    "head": t.head,
+                    "log_path": t.log_path,
+                    "started_at": t.started_at,
+                    "status": "running",
+                })
+            })
+            .collect()
+    }
+
+    /// Execute one deterministic controller tick.
+    ///
+    /// When `inline_steps == true` (used in deterministic integration tests),
+    /// dispatched pipeline steps execute inline and finish before `run_tick` returns;
+    /// when `false` (production loop), steps are spawned onto [`StepSupervisor`].
+    pub async fn run_tick(
+        &self,
+        cancel: CancellationToken,
+        inline_steps: bool,
+    ) -> Result<TickReport> {
+        let now = self.deps.db.now();
+        let now_unix = now.unix_timestamp() as f64;
+        let mono = Instant::now();
+        let mut report = TickReport::default();
+
+        // 1. Reap completed workers, checkpoint any expiring coding sessions,
+        // and settle owner cancellations / expired coders.
+        let owned = {
+            let mut st = self.tick_state.lock().await;
+            st.supervisor.reap();
+            st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
+            st.cancelled_pr_verify_handles.retain(|h| !h.is_finished());
+            st.supervisor.owned_run_ids()
+        };
+        self.capture_expiring_coder_checkpoints(&owned, now_unix)
+            .await;
+        let _ = self.deps.db.settle_stops(owned.clone()).await?;
+
+        // 2. Heartbeat.
+        self.deps.db.record_heartbeat(now_unix).await?;
+
+        // 3. Reconcile pending coder cleanups.
+        self.reconcile_pending_coders().await;
+
+        // 4. Rollout receipts (every 60s, or always on first tick).
+        let should_collect_rollouts = {
+            let mut st = self.tick_state.lock().await;
+            let due = st.next_rollout_read.is_none_or(|t| mono >= t);
+            if due {
+                st.next_rollout_read = Some(mono + Duration::from_secs(60));
+            }
+            due
+        };
+        if should_collect_rollouts {
+            if let Some(ref path) = self.deps.config.deployment_sources_file {
+                let reg = self.deps.config.load_registry();
+                if let Ok(sources) = load_sources(path, &reg) {
+                    report.rollouts_collected = collect_rollouts(
+                        &self.deps.db,
+                        &sources,
+                        now_unix,
+                        self.deps.rollout_owner_uid,
+                    )
+                    .await;
+                    let _ = resolve_rollout_commits(
+                        &self.deps.db,
+                        self.deps.runner.as_ref(),
+                        &sources,
+                        now_unix,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        // 5. Prometheus textfile metrics export (every 30s).
+        let should_write_metrics = {
+            let mut st = self.tick_state.lock().await;
+            let due = st.next_metrics.is_none_or(|t| mono >= t);
+            if due {
+                st.next_metrics = Some(mono + Duration::from_secs(30));
+            }
+            due
+        };
+        if should_write_metrics {
+            let path = self
+                .deps
+                .config
+                .metrics_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_METRICS_PATH));
+            match render_snapshot(&self.deps.db.read_handle(), now_unix).await {
+                Ok(text) => {
+                    if let Err(err) = write_atomic(&path, &text) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "order-up-controller: failed to write metrics textfile"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "order-up-controller: failed to render metrics snapshot"
+                    );
+                }
+            }
+        }
+
+        // 6. Flush outbox comments to Lific (durable WAL-marked).
+        match flush_outbox(&self.deps.db, self.deps.tracker.as_ref(), 8).await {
+            Ok(n) => report.outbox_flushed = n,
+            Err(err) => {
+                tracing::warn!(error = %err, "order-up-controller: outbox flush failed");
+            }
+        }
+
+        // 7. Open PR watch & abandoned-publication watch.
+        let should_watch_prs = {
+            let mut st = self.tick_state.lock().await;
+            let due = st.next_pr_watch.is_none_or(|t| mono >= t);
+            if due {
+                st.next_pr_watch = Some(mono + Duration::from_secs(300));
+            }
+            due
+        };
+        if should_watch_prs {
+            let reg = self.deps.config.load_registry();
+            match watch_open_prs(
+                &self.deps.db,
+                self.deps.github.as_ref(),
+                self.deps.tracker.as_ref(),
+                &reg,
+                &self.deps.config.owner,
+                now,
+            )
+            .await
+            {
+                Ok(settled) => report.prs_settled = settled,
+                Err(err) => {
+                    tracing::warn!(error = %err, "order-up-controller: open PR watch failed");
+                }
+            }
+        }
+
+        let should_watch_pub = {
+            let mut st = self.tick_state.lock().await;
+            let due = st.next_pub_watch.is_none_or(|t| mono >= t);
+            if due {
+                st.next_pub_watch = Some(mono + Duration::from_secs(60));
+            }
+            due
+        };
+        if should_watch_pub {
+            if let Err(err) =
+                watch_abandoned_publication(&self.deps.db, self.deps.github.as_ref(), now_unix)
+                    .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "order-up-controller: abandoned publication watch failed"
+                );
+            }
+        }
+
+        // 8. Refresh stored workstreams board & announce newly-entering Needs You items.
+        let should_refresh_board = {
+            let mut st = self.tick_state.lock().await;
+            let due = st.next_board_refresh.is_none_or(|t| mono >= t);
+            if due {
+                st.next_board_refresh = Some(mono + Duration::from_secs(60));
+            }
+            due
+        };
+        if should_refresh_board {
+            if let Err(err) = self.refresh_workstreams_board(now).await {
+                tracing::warn!(
+                    error = %err,
+                    "order-up-controller: workstreams board refresh failed"
+                );
+            }
+        }
+
+        // 9. Offer tick & station tick.
+        let (offer_cursor, station_cursor) = {
+            let st = self.tick_state.lock().await;
+            (st.offer_cursor.clone(), st.station_cursor.clone())
+        };
+        match self.deps.db.run_offer_tick(offer_cursor, 25).await {
+            Ok(off) => {
+                report.offers_created = off.offers_created;
+                self.tick_state.lock().await.offer_cursor = off.next_cursor;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "order-up-controller: offer tick failed");
+            }
+        }
+        match self
+            .deps
+            .db
+            .run_station_tick(
+                station_cursor,
+                25,
+                self.deps.config.live_environments.clone(),
+            )
+            .await
+        {
+            Ok(st_out) => {
+                report.stations_visited = st_out.visited;
+                self.tick_state.lock().await.station_cursor = st_out.next_cursor;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "order-up-controller: station tick failed");
+            }
+        }
+
+        // 10. Weekday daily triage report (best effort).
+        if let Ok(sched_val) = self.deps.db.setting_value("schedule").await {
+            let sched: TriageSchedule = sched_val
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let health_msg = self.health().await.message;
+            if let Ok(Some(day)) = run_daily_triage(
+                self.deps.tracker.as_ref(),
+                &sched,
+                &self.deps.config.report_project,
+                &self.deps.config.owner,
+                &health_msg,
+                self.deps.config.monitoring_file.as_deref(),
+                now,
+            )
+            .await
+            {
+                if let Err(err) = crate::retry_idempotent_write(|| {
+                    let day_copy = day.clone();
+                    self.deps
+                        .db
+                        .update_setting_atomic("schedule".to_owned(), move |current| {
+                            let mut updated: TriageSchedule = current
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            updated.last = Some(day_copy);
+                            let val = serde_json::to_value(updated).map_err(|e| {
+                                order_up_core::OrderUpError::InvalidData(e.to_string())
+                            })?;
+                            Ok((val, ()))
+                        })
+                })
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "order-up-controller: failed to persist daily triage schedule stamp"
+                    );
+                }
+            }
+        }
+
+        // 10b. Per-repository Land Queue:
+        // - `inline_steps == true`: process all due repositories inline (bounded by
+        //   `MAX_CONCURRENT_LAND_REPOS`).
+        // - `inline_steps == false`: track in-flight handles per canonical lowercase repository,
+        //   skip repos already running, enforce `MAX_CONCURRENT_LAND_REPOS`, and schedule any
+        //   idle due repository on every tick without waiting for other repos to finish.
+        if inline_steps {
+            let hold_enabled = self
+                .deps
+                .db
+                .setting_value("execution_hold")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !hold_enabled && self.verifier_ready().await {
+                let reg = self.deps.config.load_registry();
+                let land_deps = self.land_queue_deps();
+                match process_land_queue_tick(&land_deps, &reg, cancel.clone()).await {
+                    Ok(land_out) => {
+                        report.land_merged = land_out.merged;
+                        report.land_dequeued = land_out.dequeued;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "order-up-controller: land queue tick failed");
+                    }
+                }
+            }
+        } else {
+            let (in_flight, available_slots, reconcile_due, next_by_repo, last_dispatched) = {
+                let mut st = self.tick_state.lock().await;
+                st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
+                if st
+                    .land_dequeued_reconcile_task
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    st.land_dequeued_reconcile_task = None;
+                }
+                let mut filter = InFlightLandFilter::default();
+                for (repo, task) in &st.land_queue_tasks {
+                    filter.repos.insert(repo.clone());
+                    filter.targets.extend(task.target_ids.iter().cloned());
+                    filter.entries.extend(task.entry_ids.iter().copied());
+                }
+                let slots = MAX_CONCURRENT_LAND_REPOS.saturating_sub(st.land_queue_tasks.len());
+                let rec_due = st.land_dequeued_reconcile_task.is_none()
+                    && st.next_land_queue.is_none_or(|t| mono >= t);
+                if rec_due {
+                    st.next_land_queue = Some(mono + Duration::from_secs(15));
+                }
+                (
+                    filter,
+                    slots,
+                    rec_due,
+                    st.next_land_queue_by_repo.clone(),
+                    st.last_land_queue_dispatched.clone(),
+                )
+            };
+            let reg = self.deps.config.load_registry();
+            let land_deps = self.land_queue_deps();
+            let mut due_work = if available_slots > 0 {
+                match plan_idle_repository_land_work(&land_deps, &reg, &in_flight).await {
+                    Ok(items) => items
+                        .into_iter()
+                        .filter(|w| next_by_repo.get(&w.repo_key).is_none_or(|t| mono >= *t))
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "order-up-controller: land queue planning failed"
+                        );
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            if !due_work.is_empty() || reconcile_due {
+                let hold_enabled = self
+                    .deps
+                    .db
+                    .setting_value("execution_hold")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if !hold_enabled {
+                    if reconcile_due {
+                        let mut st = self.tick_state.lock().await;
+                        if st
+                            .land_dequeued_reconcile_task
+                            .as_ref()
+                            .is_some_and(|h| h.is_finished())
+                        {
+                            st.land_dequeued_reconcile_task = None;
+                        }
+                        if st.land_dequeued_reconcile_task.is_none() {
+                            let deps_c = land_deps.clone();
+                            let reg_c = reg.clone();
+                            let rec_cancel = cancel.clone();
+                            let handle = tokio::spawn(async move {
+                                let _ =
+                                    reconcile_dequeued_entries(&deps_c, &reg_c, rec_cancel).await;
+                            });
+                            st.land_dequeued_reconcile_task = Some(handle);
+                        }
+                    }
+                    if !due_work.is_empty() && self.verifier_ready().await {
+                        order_repositories_fairly(&mut due_work, &last_dispatched);
+                        let mut st = self.tick_state.lock().await;
+                        st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
+                        for work in due_work {
+                            if st.land_queue_tasks.len() >= MAX_CONCURRENT_LAND_REPOS {
+                                break;
+                            }
+                            let overlaps_in_flight =
+                                st.land_queue_tasks.contains_key(&work.repo_key)
+                                    || st.land_queue_tasks.values().any(|t| {
+                                        !t.target_ids.is_disjoint(&work.target_ids)
+                                            || !t.entry_ids.is_disjoint(&work.entry_ids)
+                                    });
+                            if overlaps_in_flight {
+                                continue;
+                            }
+                            let due = st
+                                .next_land_queue_by_repo
+                                .get(&work.repo_key)
+                                .is_none_or(|t| mono >= *t);
+                            if !due {
+                                continue;
+                            }
+                            st.next_land_queue_by_repo
+                                .insert(work.repo_key.clone(), mono + Duration::from_secs(15));
+                            st.land_queue_dispatch_seq =
+                                st.land_queue_dispatch_seq.saturating_add(1);
+                            let seq = st.land_queue_dispatch_seq;
+                            st.last_land_queue_dispatched
+                                .insert(work.repo_key.clone(), seq);
+                            let repo_key = work.repo_key.clone();
+                            let target_ids = work.target_ids.clone();
+                            let entry_ids = work.entry_ids.clone();
+                            let deps_c = land_deps.clone();
+                            let reg_c = reg.clone();
+                            let land_cancel = cancel.clone();
+                            let handle = tokio::spawn(async move {
+                                let _ =
+                                    run_repository_land_work(&deps_c, &reg_c, work, land_cancel)
+                                        .await;
+                            });
+                            st.land_queue_tasks.insert(
+                                repo_key,
+                                InFlightLandTask {
+                                    target_ids,
+                                    entry_ids,
+                                    handle,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10c. Optional AI Builder Watcher (disabled by default; cheap 5m tripwire + periodic AI review).
+        let watcher_state = self.load_builder_watcher_state().await;
+        if watcher_state.config.enabled {
+            let should_check_watcher = if inline_steps {
+                true
+            } else {
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .builder_watcher_task
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    st.builder_watcher_task = None;
+                }
+                if st.builder_watcher_task.is_some() {
+                    false
+                } else {
+                    let due = st.next_builder_watcher.is_none_or(|t| mono >= t);
+                    if due {
+                        st.next_builder_watcher = Some(
+                            mono + Duration::from_secs(
+                                watcher_state.config.tripwire_interval_secs.max(60),
+                            ),
+                        );
+                    }
+                    due
+                }
+            };
+            if should_check_watcher {
+                if inline_steps {
+                    if let Err(err) = self.run_builder_watcher_pass_inner(false, false).await {
+                        tracing::warn!(error = %err, "order-up-controller: builder watcher tick failed");
+                    }
+                } else {
+                    let ctrl = self.clone();
+                    let handle = tokio::spawn(async move {
+                        if let Err(err) = ctrl.run_builder_watcher_pass(false).await {
+                            tracing::warn!(error = %err, "order-up-controller: builder watcher task failed");
+                        }
+                    });
+                    self.tick_state.lock().await.builder_watcher_task = Some(handle);
+                }
+            }
+        }
+
+        // 10d. Periodic Paseo SDK release watch (every 6h with persisted backoff;
+        // single-flight background task; skipped in inline tests and trackerless setups).
+        if !inline_steps
+            && self
+                .deps
+                .config
+                .lific_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+        {
+            let now_secs = now.unix_timestamp();
+            let maybe_due = {
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .paseo_watch_task
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    st.paseo_watch_task = None;
+                }
+                st.paseo_watch_task.is_none()
+                    && st.next_paseo_watch_unix.is_none_or(|t| now_secs >= t)
+            };
+            if maybe_due {
+                let state = load_paseo_watch_state(&self.deps.db).await;
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .paseo_watch_task
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    st.paseo_watch_task = None;
+                }
+                if state.is_due(now_secs) {
+                    if st.paseo_watch_task.is_none() {
+                        // In-memory floor until the background task persists its outcome.
+                        st.next_paseo_watch_unix =
+                            Some(now_secs.saturating_add(PASEO_WATCH_BACKOFF_SECS[0]));
+                        let ctrl = self.clone();
+                        let handle = tokio::spawn(async move {
+                            ctrl.run_paseo_watch_pass().await;
+                        });
+                        st.paseo_watch_task = Some(handle);
+                    }
+                } else {
+                    st.next_paseo_watch_unix = Some(state.next_run_unix);
+                }
+            }
+        }
+
+        // 10e. Periodic worktree hygiene sweep (expired trash GC + safe worktree prune;
+        // single-flight background task on a persisted 6h schedule or disk-pressure trigger;
+        // never runs when `inline_steps == true` unless explicitly invoked).
+        if !inline_steps
+            && self.deps.config.worktree_hygiene.enabled
+            && self.deps.config.worktree_hygiene.periodic_sweep
+        {
+            let now_secs = now.unix_timestamp();
+            let cooldown_secs = DEFAULT_DISK_PRESSURE_COOLDOWN_SECS as i64;
+            let interval_secs = self.deps.config.worktree_hygiene.effective_interval_secs() as i64;
+            let (periodic_maybe_due, check_disk_now) = {
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .worktree_hygiene_task
+                    .as_ref()
+                    .is_some_and(|(_, h)| h.is_finished())
+                {
+                    st.worktree_hygiene_task = None;
+                }
+                if st.shutting_down || st.worktree_hygiene_task.is_some() {
+                    (false, false)
+                } else {
+                    let periodic = st.next_worktree_hygiene_unix.is_none_or(|t| {
+                        now_secs >= t || t > now_secs.saturating_add(interval_secs)
+                    });
+                    let dp_cooldown_ok = st
+                        .last_disk_pressure_spawn_unix
+                        .is_none_or(|prev| now_secs.saturating_sub(prev) >= cooldown_secs);
+                    let disk_due = self.deps.config.worktree_hygiene.sweep_on_disk_pressure
+                        && self.deps.config.min_free_disk_bytes > 0
+                        && dp_cooldown_ok
+                        && st.next_worktree_disk_check.is_none_or(|t| mono >= t);
+                    if disk_due {
+                        st.next_worktree_disk_check =
+                            Some(mono + Duration::from_secs(DISK_CHECK_INTERVAL_SECS));
+                    }
+                    (periodic, disk_due)
+                }
+            };
+            let disk_pressure = if check_disk_now {
+                is_disk_pressure(
+                    &self.deps.config.state,
+                    self.deps.config.min_free_disk_bytes,
+                )
+            } else {
+                false
+            };
+            if periodic_maybe_due || disk_pressure {
+                let state = load_worktree_hygiene_state(&self.deps.db).await;
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .worktree_hygiene_task
+                    .as_ref()
+                    .is_some_and(|(_, h)| h.is_finished())
+                {
+                    st.worktree_hygiene_task = None;
+                }
+                if !st.shutting_down {
+                    if let Some(trigger) = state.due_trigger(
+                        now_secs,
+                        &self.deps.config.worktree_hygiene,
+                        disk_pressure,
+                    ) {
+                        let in_memory_blocked = match trigger {
+                            WorktreeSweepTrigger::DiskPressure => st
+                                .last_disk_pressure_spawn_unix
+                                .is_some_and(|prev| now_secs.saturating_sub(prev) < cooldown_secs),
+                            WorktreeSweepTrigger::Periodic => {
+                                st.next_worktree_hygiene_unix.is_some_and(|next| {
+                                    next > now_secs
+                                        && next <= now_secs.saturating_add(interval_secs)
+                                })
+                            }
+                            WorktreeSweepTrigger::Manual => false,
+                        };
+                        if st.worktree_hygiene_task.is_none() && !in_memory_blocked {
+                            // In-memory floors until the background sweep persists its outcome.
+                            st.next_worktree_hygiene_unix =
+                                Some(now_secs.saturating_add(WORKTREE_HYGIENE_BACKOFF_SECS[0]));
+                            st.last_disk_pressure_spawn_unix = Some(now_secs);
+                            let ctrl = self.clone();
+                            let sweep_cancel = cancel.child_token();
+                            let sweep_cancel_task = sweep_cancel.clone();
+                            let handle = tokio::spawn(async move {
+                                ctrl.run_worktree_hygiene_pass(trigger, sweep_cancel_task)
+                                    .await;
+                            });
+                            st.worktree_hygiene_task = Some((sweep_cancel, handle));
+                        }
+                    } else if periodic_maybe_due {
+                        st.next_worktree_hygiene_unix = Some(state.next_sweep_unix);
+                    }
+                }
+            }
+        }
+
+        // 10f. Fleet-wide scheduled nightly sweep (default 24h cadence per enrolled target;
+        // single-flight background task with cooperative cancel/drain; skipped in inline tests,
+        // when disabled via `nightly_interval_secs == 0`, or while execution hold / builder slot
+        // / verifier readiness gates are closed).
+        if !inline_steps && self.deps.config.nightly_interval_secs > 0 {
+            let now_secs = now.unix_timestamp();
+            let interval_secs = self.deps.config.nightly_interval_secs.min(i64::MAX as u64) as i64;
+            let maybe_due = {
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .nightly_sweep_task
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    st.nightly_sweep_task = None;
+                    st.nightly_sweep_cancel = None;
+                }
+                !st.shutting_down
+                    && st.nightly_sweep_task.is_none()
+                    && st.next_nightly_check_unix.is_none_or(|t| now_secs >= t)
+            };
+            if maybe_due {
+                let hold_active = self
+                    .deps
+                    .db
+                    .setting_value("execution_hold")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let builder_reserved = if hold_active {
+                    false
+                } else {
+                    is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await
+                };
+                let verifier_ok = if hold_active || builder_reserved {
+                    false
+                } else {
+                    self.verifier_ready().await
+                };
+                if hold_active || builder_reserved || !verifier_ok {
+                    let mut st = self.tick_state.lock().await;
+                    st.next_nightly_check_unix = Some(now_secs.saturating_add(60));
+                } else {
+                    let mut state = crate::nightly::load_nightly_sweep_state(&self.deps.db).await;
+                    if let Some(backoff_until) =
+                        state.sweep_backoff_active_until(now_secs, interval_secs)
+                    {
+                        let mut st = self.tick_state.lock().await;
+                        st.next_nightly_check_unix = Some(backoff_until);
+                    } else {
+                        let cfg_for_reg = self.deps.config.clone();
+                        match tokio::task::spawn_blocking(move || cfg_for_reg.load_registry()).await
+                        {
+                            Ok(reg) => {
+                                if state
+                                    .targets
+                                    .keys()
+                                    .chain(state.skipped_next_check_unix.keys())
+                                    .any(|tid| !reg.targets.contains_key(tid))
+                                {
+                                    if let Ok(pruned) =
+                                        crate::nightly::persist_nightly_prune_targets(
+                                            &self.deps.db,
+                                            &reg,
+                                        )
+                                        .await
+                                    {
+                                        state = pruned;
+                                    }
+                                }
+                                let any_due = reg
+                                    .targets
+                                    .keys()
+                                    .any(|tid| state.is_target_due(tid, now_secs, interval_secs));
+                                let mut st = self.tick_state.lock().await;
+                                if st
+                                    .nightly_sweep_task
+                                    .as_ref()
+                                    .is_some_and(|h| h.is_finished())
+                                {
+                                    st.nightly_sweep_task = None;
+                                    st.nightly_sweep_cancel = None;
+                                }
+                                if !st.shutting_down {
+                                    if any_due {
+                                        if st.nightly_sweep_task.is_none() {
+                                            st.next_nightly_check_unix =
+                                                Some(now_secs.saturating_add(60));
+                                            let sweep_cancel = cancel.child_token();
+                                            let ctrl = self.clone();
+                                            let task_cancel = sweep_cancel.clone();
+                                            let handle = tokio::spawn(async move {
+                                                if let Err(err) =
+                                                    ctrl.run_nightly_sweep_now(task_cancel).await
+                                                {
+                                                    tracing::warn!(
+                                                        error = %err,
+                                                        "order-up-controller: scheduled nightly sweep failed"
+                                                    );
+                                                }
+                                            });
+                                            st.nightly_sweep_cancel = Some(sweep_cancel);
+                                            st.nightly_sweep_task = Some(handle);
+                                        }
+                                    } else {
+                                        let next_due = state.next_due_unix(
+                                            reg.targets.keys().map(String::as_str),
+                                            now_secs,
+                                            interval_secs,
+                                        );
+                                        st.next_nightly_check_unix = next_due.or_else(|| {
+                                            Some(now_secs.saturating_add(interval_secs))
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("load registry task panicked: {err}");
+                                tracing::warn!(
+                                    error = %msg,
+                                    "order-up-controller: scheduled nightly sweep failed to load registry"
+                                );
+                                self.record_nightly_sweep_failure(&msg, interval_secs).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 11. Dispatch waiting runs.
+        report.dispatched_runs = self.dispatch_next(now, cancel, inline_steps).await?;
+        Ok(report)
+    }
+
+    async fn run_worktree_hygiene_pass(
+        &self,
+        trigger: WorktreeSweepTrigger,
+        cancel: CancellationToken,
+    ) {
+        if let Err(err) = self.run_worktree_hygiene_sweep(trigger, cancel).await {
+            tracing::warn!(
+                trigger = trigger.as_str(),
+                error = %err,
+                "order-up-controller: worktree hygiene sweep failed"
+            );
+        }
+    }
+
+    async fn maybe_spawn_disk_pressure_worktree_sweep(&self) {
+        let cfg = &self.deps.config.worktree_hygiene;
+        if !cfg.enabled || !cfg.periodic_sweep || !cfg.sweep_on_disk_pressure {
+            return;
+        }
+        let now_secs = self.deps.db.now().unix_timestamp();
+        let cooldown_secs = DEFAULT_DISK_PRESSURE_COOLDOWN_SECS as i64;
+        let interval_secs = cfg.effective_interval_secs() as i64;
+        {
+            let mut st = self.tick_state.lock().await;
+            if st
+                .worktree_hygiene_task
+                .as_ref()
+                .is_some_and(|(_, h)| h.is_finished())
+            {
+                st.worktree_hygiene_task = None;
+            }
+            if st.shutting_down || st.worktree_hygiene_task.is_some() {
+                return;
+            }
+            let dp_cooldown = st
+                .last_disk_pressure_spawn_unix
+                .is_some_and(|prev| now_secs.saturating_sub(prev) < cooldown_secs);
+            let periodic_ready = st.next_worktree_hygiene_unix.is_none_or(|next| {
+                now_secs >= next || next > now_secs.saturating_add(interval_secs)
+            });
+            if dp_cooldown && !periodic_ready {
+                return;
+            }
+        }
+        let state = load_worktree_hygiene_state(&self.deps.db).await;
+        let Some(trigger) = state.due_trigger(now_secs, cfg, true) else {
+            return;
+        };
+        let mut st = self.tick_state.lock().await;
+        if st
+            .worktree_hygiene_task
+            .as_ref()
+            .is_some_and(|(_, h)| h.is_finished())
+        {
+            st.worktree_hygiene_task = None;
+        }
+        if st.shutting_down || st.worktree_hygiene_task.is_some() {
+            return;
+        }
+        let in_memory_blocked = match trigger {
+            WorktreeSweepTrigger::DiskPressure => st
+                .last_disk_pressure_spawn_unix
+                .is_some_and(|prev| now_secs.saturating_sub(prev) < cooldown_secs),
+            WorktreeSweepTrigger::Periodic => st.next_worktree_hygiene_unix.is_some_and(|next| {
+                next > now_secs && next <= now_secs.saturating_add(interval_secs)
+            }),
+            WorktreeSweepTrigger::Manual => false,
+        };
+        if in_memory_blocked {
+            return;
+        }
+        st.next_worktree_hygiene_unix =
+            Some(now_secs.saturating_add(WORKTREE_HYGIENE_BACKOFF_SECS[0]));
+        st.last_disk_pressure_spawn_unix = Some(now_secs);
+        let ctrl = self.clone();
+        let sweep_cancel = CancellationToken::new();
+        let sweep_cancel_task = sweep_cancel.clone();
+        let handle = tokio::spawn(async move {
+            ctrl.run_worktree_hygiene_pass(trigger, sweep_cancel_task)
+                .await;
+        });
+        st.worktree_hygiene_task = Some((sweep_cancel, handle));
+    }
+
+    async fn run_paseo_watch_pass(&self) {
+        let plugin_dir = self.deps.config.plugin_dir.clone().or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("repos/paseo-lific-factory"))
+        });
+        let result = if let Some(plugin_dir) = plugin_dir {
+            let cfg_for_reg = self.deps.config.clone();
+            match tokio::task::spawn_blocking(move || cfg_for_reg.load_registry()).await {
+                Ok(reg) => {
+                    let npm_url = self
+                        .deps
+                        .config
+                        .paseo_npm_url
+                        .as_deref()
+                        .unwrap_or(DEFAULT_PASEO_NPM_URL);
+                    watch_paseo_releases(
+                        self.deps.tracker.as_ref(),
+                        &reg,
+                        &self.deps.config.report_project,
+                        &plugin_dir,
+                        npm_url,
+                    )
+                    .await
+                }
+                Err(err) => Err(anyhow!("load registry task panicked: {err}")),
+            }
+        } else {
+            Ok(PaseoWatchOutcome::Skipped("plugin_dir unavailable"))
+        };
+
+        let err_msg = match result {
+            Ok(PaseoWatchOutcome::Filed {
+                identifier,
+                line,
+                version,
+                tag,
+                current_range,
+                suggested_range,
+            }) => {
+                tracing::info!(
+                    issue = %identifier,
+                    line = %line,
+                    version = %version,
+                    tag = %tag,
+                    current_range = %current_range,
+                    suggested_range = %suggested_range,
+                    "order-up-controller: filed Paseo SDK compatibility issue"
+                );
+                if !self.deps.channels.is_empty() {
+                    let title = format!("order up · Paseo {line}.x compatibility ({identifier})");
+                    let body = format!(
+                        "Detected @getpaseo/plugin {version} ({tag}); current plugin range {current_range} needs bump to {suggested_range}."
+                    );
+                    let _ = announce(
+                        &self.deps.channels,
+                        &self.deps.config.owner,
+                        &Notification::new(title, body),
+                        None,
+                    )
+                    .await;
+                }
+                None
+            }
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "order-up-controller: Paseo SDK release watch failed"
+                );
+                Some(err.to_string())
+            }
+        };
+
+        let now_unix = self.deps.db.now().unix_timestamp();
+        match persist_paseo_watch_outcome(&self.deps.db, now_unix, err_msg).await {
+            Ok(updated) => {
+                self.tick_state.lock().await.next_paseo_watch_unix = Some(updated.next_run_unix);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "order-up-controller: failed to persist Paseo watch state"
+                );
+            }
+        }
+    }
+
+    async fn reconcile_pending_coders(&self) {
+        let Ok(rows) = self.deps.db.pending_coder_cleanups().await else {
+            return;
+        };
+        for entry in rows {
+            if entry.manual != 0 {
+                continue;
+            }
+            let Ok(run_uuid) = Uuid::parse_str(&entry.run_id) else {
+                continue;
+            };
+            let Ok(sess_uuid) = Uuid::parse_str(&entry.session) else {
+                continue;
+            };
+            let cwd = self
+                .deps
+                .config
+                .state
+                .join("work")
+                .join(&entry.run_id)
+                .join(entry.attempt.to_string());
+            let mut observed = self
+                .deps
+                .paseo
+                .find_coder(&FindSessionQuery {
+                    run_id: run_uuid,
+                    session: sess_uuid,
+                    role: "implement".to_owned(),
+                    provider: entry.provider.clone(),
+                    model: entry.model.clone(),
+                    expected_cwd: cwd,
+                    for_cleanup: true,
+                })
+                .await
+                .ok()
+                .flatten();
+            if observed.is_none() {
+                if let Some(ref known_id) = entry.agent_id {
+                    if let Ok(agent_uuid) = Uuid::parse_str(known_id) {
+                        observed = self
+                            .deps
+                            .paseo
+                            .observe_coder_by_id(agent_uuid)
+                            .await
+                            .ok()
+                            .flatten();
+                    }
+                }
+            }
+            let Some(found) = observed else {
+                continue;
+            };
+            match found {
+                ObservedSession::Conflict(_) => {
+                    let _ = self
+                        .deps
+                        .db
+                        .mark_pending_coder_cleanup_manual(entry.session)
+                        .await;
+                }
+                ObservedSession::Found { id, status, .. } => {
+                    if let Some(ref recorded_id) = entry.agent_id {
+                        if recorded_id != &id.to_string() {
+                            let _ = self
+                                .deps
+                                .db
+                                .mark_pending_coder_cleanup_manual(entry.session)
+                                .await;
+                            continue;
+                        }
+                    }
+                    if status != "idle" && status != "error" {
+                        let _ = self.deps.paseo.stop_agent(id).await;
+                        continue;
+                    }
+                    let _ = self
+                        .deps
+                        .db
+                        .complete_pending_coder_cleanup(entry.session)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn refresh_workstreams_board(&self, now: OffsetDateTime) -> Result<()> {
+        if let Err(err) = self.prune_decision_chats().await {
+            tracing::warn!(error = %err, "could not refresh Paseo decision links");
+        }
+        let previous = self.deps.db.setting_value("order_up_board").await?;
+        let runs = self.deps.db.read_handle().all_runs().await?;
+        let registry = self.deps.config.load_registry();
+        let mut stored = order_up_core::workstreams::build_stored_board(
+            &runs,
+            &registry,
+            &self.deps.config.owner,
+            self.deps.config.limits.max_attempts,
+            &self.deps.config.report_project,
+            now,
+        );
+        // Merge any open Builder Watcher escalations into `needsYou` so Paseo and `ntfy` notify the owner.
+        let mut watcher_state = self.load_builder_watcher_state().await;
+        if watcher_state
+            .open_escalations()
+            .any(|e| e.issue_id.is_some())
+        {
+            let (changed, to_archive) = reconcile_escalations_with_tracker(
+                &mut watcher_state,
+                self.deps.tracker.as_ref(),
+                now,
+            )
+            .await;
+            if changed {
+                let dismissed_fps: BTreeSet<String> = watcher_state
+                    .active_escalations
+                    .iter()
+                    .filter(|e| e.dismissed)
+                    .map(|e| e.fingerprint.clone())
+                    .collect();
+                let stamp = format_rfc3339(now);
+                let seed = self.deps.config.builder_watcher.clone();
+                if let Ok(merged) = self
+                    .deps
+                    .db
+                    .update_setting_atomic(BUILDER_WATCHER_SETTING_KEY.to_owned(), move |prev| {
+                        let mut current =
+                            BuilderWatcherState::from_setting_or_default(prev, seed.as_ref());
+                        for esc in &mut current.active_escalations {
+                            if dismissed_fps.contains(&esc.fingerprint) && !esc.dismissed {
+                                esc.dismissed = true;
+                                esc.dismissed_at = Some(stamp.clone());
+                            }
+                        }
+                        let val = serde_json::to_value(&current)
+                            .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val, current))
+                    })
+                    .await
+                {
+                    watcher_state = merged;
+                }
+                for aid_str in to_archive {
+                    if let Ok(aid) = Uuid::parse_str(&aid_str) {
+                        let _ = self.deps.paseo.archive_agent(aid).await;
+                    }
+                }
+            }
+        }
+        let watcher_items = escalation_needs_you_items(&watcher_state, &self.deps.config.owner);
+        if !watcher_items.is_empty() {
+            let mut merged = watcher_items;
+            merged.extend(stored.needs_you);
+            stored.needs_you = merged;
+            stored.needs_you_count = stored.needs_you.len();
+        }
+        let board = serde_json::to_value(&stored)?;
+        self.deps
+            .db
+            .set_setting("order_up_board".to_owned(), board)
+            .await?;
+
+        // Push notifications only for items newly entering `needsYou` after initial baseline.
+        let prev_pending = previous
+            .as_ref()
+            .and_then(|v| v.get("pending").and_then(Value::as_bool))
+            .unwrap_or(true);
+        if !self.deps.channels.is_empty() && !prev_pending {
+            fn str_field<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+            }
+            let item_key = |item: &Value| -> Option<String> {
+                let ref_id = str_field(item, "issueRef")
+                    .or_else(|| str_field(item, "identifier"))
+                    .or_else(|| str_field(item, "runId"))
+                    .or_else(|| str_field(item, "run_id"))?;
+                let stage = str_field(item, "stage").unwrap_or_default();
+                Some(format!("{ref_id}:{stage}"))
+            };
+            let prev_keys: BTreeSet<String> = previous
+                .as_ref()
+                .and_then(|v| v.get("needsYou").and_then(Value::as_array))
+                .map(|arr| arr.iter().filter_map(item_key).collect())
+                .unwrap_or_default();
+            for item in &stored.needs_you {
+                let Some(key) = item_key(item) else {
+                    continue;
+                };
+                if !prev_keys.contains(&key) {
+                    let ref_label = str_field(item, "issueRef")
+                        .or_else(|| str_field(item, "identifier"))
+                        .or_else(|| str_field(item, "runId"))
+                        .unwrap_or("order up");
+                    let title = format!(
+                        "{}: {}",
+                        ref_label,
+                        str_field(item, "title").unwrap_or("Needs attention")
+                    );
+                    let body = str_field(item, "reason")
+                        .or_else(|| str_field(item, "summary"))
+                        .unwrap_or("An order up run needs your decision.")
+                        .to_owned();
+                    let _ = announce(
+                        &self.deps.channels,
+                        &self.deps.config.owner,
+                        &Notification::new(title, body),
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_next(
+        &self,
+        now: OffsetDateTime,
+        cancel: CancellationToken,
+        inline_steps: bool,
+    ) -> Result<Vec<String>> {
+        let mut dispatched = Vec::new();
+        let owned = self.tick_state.lock().await.supervisor.owned_run_ids();
+        let all_waiting = self.deps.db.runs_in_stages(WAITING_STAGES).await?;
+        let pending: Vec<_> = all_waiting
+            .into_iter()
+            .filter(|r| {
+                !owned.contains(&r.id)
+                    && r.stage != "ready"
+                    && (!r.is_cancelled()
+                        || matches!(
+                            r.stage.as_str(),
+                            "publishing" | "publication_attention" | "publication_retry"
+                        ))
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(dispatched);
+        }
+
+        let ctx = self.pipeline_context();
+
+        // Always poll active coding runs even when execution hold is active.
+        let mut remaining = Vec::new();
+        for run in pending {
+            if run.stage == "coding" {
+                dispatched.push(run.id.clone());
+                if inline_steps {
+                    let _ = ctx.step_run(&run, cancel.clone()).await;
+                } else {
+                    self.tick_state.lock().await.supervisor.spawn_coder(
+                        run,
+                        ctx.clone(),
+                        cancel.clone(),
+                    );
+                }
+            } else {
+                remaining.push(run);
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(dispatched);
+        }
+
+        // Check execution_hold.
+        let hold = self.deps.db.setting_value("execution_hold").await?;
+        if hold
+            .as_ref()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false)
+        {
+            let reason = hold
+                .as_ref()
+                .and_then(|v| v.get("reason").and_then(Value::as_str))
+                .unwrap_or("The builder is reserved.");
+            for run in remaining {
+                let _ = self
+                    .deps
+                    .db
+                    .update_waiting_summary(
+                        run.id,
+                        run.attempt,
+                        run.stage,
+                        format!("Execution on hold: {reason}"),
+                    )
+                    .await;
+            }
+            return Ok(dispatched);
+        }
+
+        if !self.verifier_ready().await {
+            return Ok(dispatched);
+        }
+
+        let utc_day = format!(
+            "{:04}-{:02}-{:02}",
+            now.year(),
+            u8::from(now.month()),
+            now.day()
+        );
+        let now_unix = now.unix_timestamp() as f64;
+        let deferrals = self.deps.db.verifier_deferrals().await?;
+        let next_pub = self
+            .tick_state
+            .lock()
+            .await
+            .supervisor
+            .next_publication(&remaining);
+
+        let mut cached_cluster_snap: Option<Option<ClusterSnapshot>> = None;
+        for run in remaining {
+            let is_start = run.stage == "queued";
+            let is_coder_start = is_start && run.stage_id.is_empty();
+            let is_heavy =
+                run.stage == "verification_queued" || (is_start && !run.stage_id.is_empty());
+
+            if is_heavy
+                && deferrals
+                    .get(&(run.id.clone(), run.attempt))
+                    .is_some_and(|&until| until > now_unix)
+            {
+                continue;
+            }
+
+            if is_coder_start {
+                let used = self.deps.db.coding_slots_used().await?;
+                if (used as u64) >= self.deps.config.limits.max_coding_sessions {
+                    let _ = self
+                        .deps
+                        .db
+                        .update_waiting_summary(
+                            run.id,
+                            run.attempt,
+                            run.stage,
+                            "Waiting for a coding session to finish.".to_owned(),
+                        )
+                        .await;
+                    continue;
+                }
+                if let Some(ref cap) = self.deps.cluster_capacity {
+                    let snap = match &cached_cluster_snap {
+                        Some(s) => s.as_ref(),
+                        None => {
+                            let fetched = cap.snapshot().await.ok();
+                            cached_cluster_snap = Some(fetched);
+                            cached_cluster_snap.as_ref().and_then(Option::as_ref)
+                        }
+                    };
+                    if let Some(cluster_snap) = snap {
+                        if !cluster_snap.has_primary_capacity() {
+                            let hard = cluster_snap
+                                .quotas
+                                .sandboxes_hard
+                                .or(cluster_snap.quotas.pods_hard)
+                                .unwrap_or(0);
+                            let active = cluster_snap
+                                .quotas
+                                .sandboxes_used
+                                .max(cluster_snap.active_sandboxes());
+                            let _ = self
+                                .deps
+                                .db
+                                .update_waiting_summary(
+                                    run.id,
+                                    run.attempt,
+                                    run.stage,
+                                    format!(
+                                        "Waiting for Kubernetes Sandbox quota in {} ({active}/{hard}).",
+                                        cluster_snap.namespace
+                                    ),
+                                )
+                                .await;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if is_start {
+                let starts_today = self.deps.db.daily_starts_count(&utc_day).await?;
+                if (starts_today as u64) >= self.deps.config.limits.max_daily_starts {
+                    let _ = self
+                        .deps
+                        .db
+                        .update_waiting_summary(
+                            run.id,
+                            run.attempt,
+                            run.stage,
+                            "Daily limit reached. Queued for the next UTC day.".to_owned(),
+                        )
+                        .await;
+                    continue;
+                }
+            }
+
+            let lane = if is_heavy {
+                Some("verification")
+            } else if run.stage == "review_queued" {
+                Some("review")
+            } else if matches!(
+                run.stage.as_str(),
+                "publish_queued" | "publication_attention" | "publication_retry" | "publishing"
+            ) {
+                if next_pub.as_deref() != Some(run.id.as_str()) {
+                    continue;
+                }
+                Some("publication")
+            } else {
+                None
+            };
+
+            if inline_steps {
+                dispatched.push(run.id.clone());
+                let _ = ctx.step_run(&run, cancel.clone()).await;
+            } else if is_coder_start {
+                dispatched.push(run.id.clone());
+                self.tick_state.lock().await.supervisor.spawn_coder(
+                    run,
+                    ctx.clone(),
+                    cancel.clone(),
+                );
+            } else if let Some(l) = lane {
+                let started = self.tick_state.lock().await.supervisor.spawn_lane(
+                    l,
+                    run.clone(),
+                    ctx.clone(),
+                    cancel.clone(),
+                );
+                if started {
+                    dispatched.push(run.id);
+                }
+            }
+        }
+        Ok(dispatched)
+    }
+
+    pub async fn verifier_ready(&self) -> bool {
+        self.verifier_ready_with_ttls(VERIFIER_READY_TTL, VERIFIER_NOT_READY_TTL)
+            .await
+    }
+
+    pub async fn verifier_ready_with_ttls(
+        &self,
+        ready_ttl: Duration,
+        not_ready_ttl: Duration,
+    ) -> bool {
+        {
+            let guard = self.verifier_ready_cache.lock().await;
+            if let Some(ref cached) = *guard {
+                let ttl = if cached.ready {
+                    ready_ttl
+                } else {
+                    not_ready_ttl
+                };
+                if cached.observed_at.elapsed() < ttl {
+                    return cached.ready;
+                }
+            }
+        }
+        let ready = matches!(
+            self.deps.verifier.probe("factory-verifier").await,
+            Ok(Some(v)) if v == json!({ "protocol": 2, "stages": true })
+        );
+        let mut guard = self.verifier_ready_cache.lock().await;
+        *guard = Some(CachedVerifierReady {
+            observed_at: Instant::now(),
+            ready,
+        });
+        ready
+    }
+
+    pub async fn health(&self) -> HealthStatus {
+        let now_unix = self.deps.db.now().unix_timestamp() as f64;
+        let hb = self
+            .deps
+            .db
+            .setting_value("heartbeat")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_f64());
+        let live = hb.is_some_and(|t| now_unix - t < 90.0);
+        let ready = self.verifier_ready().await;
+        let hold = self
+            .deps
+            .db
+            .setting_value("execution_hold")
+            .await
+            .ok()
+            .flatten();
+        let hold_enabled = hold
+            .as_ref()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let hold_reason = hold
+            .as_ref()
+            .and_then(|v| v.get("reason").and_then(Value::as_str))
+            .unwrap_or("The builder is reserved.");
+        let message = if live && hold_enabled {
+            format!("Execution on hold: {hold_reason}")
+        } else if ready && live {
+            "order up is ready. Coding and verification have separate queues.".to_owned()
+        } else if !ready {
+            "Inbox is connected. Verification account activation is pending.".to_owned()
+        } else {
+            "The order up controller is offline. Queued tasks are retained.".to_owned()
+        };
+        HealthStatus {
+            worker_ready: ready,
+            controller_live: live,
+            message,
+        }
+    }
+
+    /// Dispatch a JSON RPC request used by the Paseo plugin
+    /// over `POST /api/v1/rpc` and CLI subcommands.
+    pub async fn handle_rpc(&self, request: Value) -> Result<Value> {
+        let action = request
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing RPC action"))?;
+
+        match action {
+            "snapshot" => self.rpc_snapshot().await,
+            "detail" => self.rpc_detail(&request).await,
+            "create" => self.rpc_create(&request).await,
+            "reply" => self.rpc_reply(&request).await,
+            "edit" => self.rpc_edit_issue(&request).await,
+            "clear_wait" => self.rpc_clear_wait(&request).await,
+            "pending_decision_calls" => self.pending_decision_calls().await,
+            "link_decision_chat" => self.link_decision_chat(&request).await,
+            "resolve_decision_chat" => self.resolve_decision_chat(&request).await,
+            "update" => self.rpc_update_issue(&request).await,
+            "queue" => self.rpc_queue(&request).await,
+            "enqueue_run" => self.rpc_enqueue_run(&request).await,
+            "consolidate_skills" => self.rpc_consolidate_skills(&request).await,
+            "bootstrap_verification" => self.rpc_bootstrap_verification(&request).await,
+            "mark_lessons_consolidated" => self.rpc_mark_lessons_consolidated(&request).await,
+            "attach_session" => self.rpc_attach_session(&request).await,
+            "cancel" => {
+                let run_id = req_str(&request, "run_id")?;
+                self.deps.db.request_cancel(run_id.to_owned()).await?;
+                Ok(
+                    json!({ "message": "Stop requested. The controller will stop the active process." }),
+                )
+            }
+            "retry" => {
+                let run_id = req_str(&request, "run_id")?;
+                let run = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .run_by_id(run_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("Run not found"))?;
+                let fingerprint = if run.issue_id <= 0 {
+                    run.fingerprint.clone()
+                } else {
+                    let issue = self.deps.tracker.issue(run.issue_id, None).await?;
+                    issue_fingerprint(&issue)
+                };
+                let registry = self.deps.config.load_registry();
+                let profile = registry
+                    .targets
+                    .get(&run.target_id)
+                    .ok_or_else(|| anyhow!("Target not enrolled"))?;
+                self.deps
+                    .db
+                    .queue_retry(
+                        run.id.clone(),
+                        self.deps.config.limits.max_attempts as i64,
+                        profile.digest(),
+                        fingerprint,
+                    )
+                    .await?;
+                let prior_summary = clip_lesson_summary(&run.summary, 600);
+                let already_captured = prior_summary.starts_with("Quick verification stage ")
+                    || prior_summary.starts_with("Verification stage ")
+                    || prior_summary.starts_with("The independent review");
+                if !prior_summary.is_empty() && !already_captured {
+                    if let Err(err) = self
+                        .deps
+                        .db
+                        .record_work_lesson(RecordWorkLessonRequest {
+                            id: Some(format!("gate-retry:{}:retry-from-{}", run.id, run.attempt)),
+                            target_id: run.target_id.clone(),
+                            run_id: Some(run.id.clone()),
+                            attempt: Some(run.attempt),
+                            issue_ref: (!run.identifier.is_empty()).then(|| run.identifier.clone()),
+                            pr_url: run.pr_url.clone(),
+                            source_kind: "gate_retry".to_owned(),
+                            explicitness: "observed".to_owned(),
+                            scope: "repo".to_owned(),
+                            rule_ref: None,
+                            repeat_violation: false,
+                            deterministic_check_candidate: false,
+                            summary: format!(
+                                "Attempt {} retried after stopping in `{}`: {prior_summary}",
+                                run.attempt, run.stage
+                            ),
+                            file_path: None,
+                            created_at: None,
+                        })
+                        .await
+                    {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            %err,
+                            "failed to record gate_retry work lesson on retry"
+                        );
+                    }
+                }
+                Ok(json!({ "message": "Retry queued." }))
+            }
+            "publish" => {
+                let run_id = req_str(&request, "run_id")?;
+                let head = req_str(&request, "head")?;
+                let msg = self
+                    .deps
+                    .db
+                    .queue_publish(run_id.to_owned(), head.to_owned())
+                    .await?;
+                Ok(json!({ "message": msg }))
+            }
+            "schedule" => {
+                let enabled = request
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let hour = request
+                    .get("hour")
+                    .and_then(Value::as_u64)
+                    .filter(|&h| h < 24)
+                    .ok_or_else(|| anyhow!("Invalid schedule time"))?
+                    as u8;
+                let minute = request
+                    .get("minute")
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m < 60)
+                    .ok_or_else(|| anyhow!("Invalid schedule time"))?
+                    as u8;
+                let val = self
+                    .deps
+                    .db
+                    .update_setting_atomic("schedule".to_owned(), move |prev| {
+                        let mut sched: TriageSchedule = prev
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        sched.enabled = enabled;
+                        sched.hour = hour;
+                        sched.minute = minute;
+                        let val = serde_json::to_value(&sched)
+                            .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val.clone(), val))
+                    })
+                    .await?;
+                Ok(json!({ "schedule": val, "message": "Weekday triage schedule saved." }))
+            }
+            "agents" => {
+                let policy = self.deps.config.load_agent_policy();
+                let policy_for_tx = policy.clone();
+                let req_clone = request.clone();
+                let prefs = self
+                    .deps
+                    .db
+                    .update_setting_atomic("agents".to_owned(), move |prev| {
+                        let mut prefs = policy_for_tx.effective_preferences(prev.as_ref());
+                        let enrolled = policy_for_tx.enrolled_providers();
+                        if let Some(expected_rev) =
+                            req_clone.get("revision").and_then(Value::as_u64)
+                        {
+                            if expected_rev != prefs.revision {
+                                return Err(order_up_core::OrderUpError::Conflict(
+                                    "Provider settings changed. Refresh before updating them."
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                        if let Some(op) = req_clone.get("operation").and_then(Value::as_str) {
+                            let raw_provider = req_clone
+                                .get("provider")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let provider = match raw_provider {
+                                Some(raw) => match policy_for_tx.resolve_provider_name(raw) {
+                                    Some(resolved) => Some(resolved),
+                                    None => {
+                                        return Err(order_up_core::OrderUpError::InvalidInput(
+                                            "Select a provider from the reviewed policy".to_owned(),
+                                        ));
+                                    }
+                                },
+                                None => None,
+                            };
+                            if let Some(ref p) = provider {
+                                if op != "disable" && !enrolled.contains(p) {
+                                    return Err(order_up_core::OrderUpError::InvalidInput(
+                                        "This provider has no enrolled subscription".to_owned(),
+                                    ));
+                                }
+                            }
+                            match op {
+                                "enable" => {
+                                    let p = provider.ok_or_else(|| {
+                                        order_up_core::OrderUpError::InvalidInput(
+                                            "Select a provider to enable".to_owned(),
+                                        )
+                                    })?;
+                                    prefs.disabled.retain(|x| x != &p);
+                                }
+                                "disable" => {
+                                    let p = provider.ok_or_else(|| {
+                                        order_up_core::OrderUpError::InvalidInput(
+                                            "Select a provider to disable".to_owned(),
+                                        )
+                                    })?;
+                                    if !prefs.disabled.contains(&p) {
+                                        prefs.disabled.push(p.clone());
+                                    }
+                                    if prefs.coder.as_deref() == Some(p.as_str()) {
+                                        prefs.coder = None;
+                                    }
+                                    if prefs.reviewer.as_deref() == Some(p.as_str()) {
+                                        prefs.reviewer = None;
+                                    }
+                                    if prefs.advisor.as_deref() == Some(p.as_str()) {
+                                        prefs.advisor = None;
+                                    }
+                                    if prefs.recon.as_deref() == Some(p.as_str()) {
+                                        prefs.recon = None;
+                                    }
+                                }
+                                "prefer" => {
+                                    let p = provider.ok_or_else(|| {
+                                        order_up_core::OrderUpError::InvalidInput(
+                                            "Select a provider to prioritize".to_owned(),
+                                        )
+                                    })?;
+                                    prefs.order.retain(|x| x != &p);
+                                    prefs.order.insert(0, p);
+                                }
+                                "coder" => {
+                                    if let Some(ref p) = provider {
+                                        if prefs.disabled.contains(p) {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "Enable the provider before assigning it"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                    }
+                                    prefs.coder = provider;
+                                }
+                                "reviewer" => {
+                                    if let Some(ref p) = provider {
+                                        if prefs.disabled.contains(p) {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "Enable the provider before assigning it"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                        if policy_for_tx
+                                            .providers
+                                            .get(p)
+                                            .and_then(|s| s.review)
+                                            == Some(false)
+                                        {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "This provider is not enabled for reviews"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                    }
+                                    prefs.reviewer = provider;
+                                }
+                                "advisor" => {
+                                    if let Some(ref p) = provider {
+                                        if prefs.disabled.contains(p) {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "Enable the provider before assigning it"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                        if policy_for_tx
+                                            .providers
+                                            .get(p)
+                                            .and_then(|s| s.advisor.or(s.review))
+                                            == Some(false)
+                                        {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "This provider is not enabled for advisor consultations"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                    }
+                                    prefs.advisor = provider;
+                                }
+                                "recon" => {
+                                    if let Some(ref p) = provider {
+                                        if prefs.disabled.contains(p) {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "Enable the provider before assigning it"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                        if policy_for_tx
+                                            .providers
+                                            .get(p)
+                                            .and_then(|s| s.recon)
+                                            == Some(false)
+                                        {
+                                            return Err(order_up_core::OrderUpError::InvalidInput(
+                                                "This provider is not enabled for recon"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                    }
+                                    prefs.recon = provider;
+                                }
+                                "model" => {
+                                    let p = provider.ok_or_else(|| {
+                                        order_up_core::OrderUpError::InvalidInput(
+                                            "Select a provider to configure its model".to_owned(),
+                                        )
+                                    })?;
+                                    match req_clone
+                                        .get("model")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(m) => {
+                                            if !policy_for_tx.is_valid_model_choice(&p, m) {
+                                                return Err(
+                                                    order_up_core::OrderUpError::InvalidInput(
+                                                        "Select a valid model identifier for this provider".to_owned(),
+                                                    ),
+                                                );
+                                            }
+                                            prefs.models.insert(p, m.to_owned());
+                                        }
+                                        None => {
+                                            prefs.models.remove(&p);
+                                        }
+                                    }
+                                }
+                                "review_model" => {
+                                    let p = provider.ok_or_else(|| {
+                                        order_up_core::OrderUpError::InvalidInput(
+                                            "Select a provider to configure its review model"
+                                                .to_owned(),
+                                        )
+                                    })?;
+                                    match req_clone
+                                        .get("model")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(m) => {
+                                            if !policy_for_tx.is_valid_model_choice(&p, m) {
+                                                return Err(
+                                                    order_up_core::OrderUpError::InvalidInput(
+                                                        "Select a valid model identifier for this provider".to_owned(),
+                                                    ),
+                                                );
+                                            }
+                                            prefs.review_models.insert(p, m.to_owned());
+                                        }
+                                        None => {
+                                            prefs.review_models.remove(&p);
+                                        }
+                                    }
+                                }
+                                other => {
+                                    return Err(order_up_core::OrderUpError::InvalidInput(
+                                        format!("Unknown agents operation: {other}"),
+                                    ));
+                                }
+                            }
+                            prefs.revision += 1;
+                        } else {
+                            if let Some(c) = req_clone.get("coder") {
+                                prefs.coder = c
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                            }
+                            if let Some(r) = req_clone.get("reviewer") {
+                                prefs.reviewer = r
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                            }
+                            if let Some(a) = req_clone.get("advisor") {
+                                prefs.advisor = a
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                            }
+                            if let Some(rc) = req_clone.get("recon") {
+                                prefs.recon = rc
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                            }
+                            if let Some(ord) = req_clone.get("order").and_then(Value::as_array) {
+                                prefs.order = ord
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter_map(|s| policy_for_tx.resolve_provider_name(s))
+                                    .collect();
+                            }
+                            if let Some(dis) = req_clone.get("disabled").and_then(Value::as_array) {
+                                prefs.disabled = dis
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter_map(|s| policy_for_tx.resolve_provider_name(s))
+                                    .collect();
+                            }
+                            prefs = policy_for_tx.effective_preferences(Some(
+                                &serde_json::to_value(&prefs).unwrap_or(Value::Null),
+                            ));
+                            prefs.revision += 1;
+                        }
+                        let val = serde_json::to_value(&prefs)
+                            .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val, prefs))
+                    })
+                    .await?;
+                let enriched = self.enriched_agents_json(&policy, &prefs, true).await;
+                Ok(
+                    json!({ "agents": enriched, "message": "Provider settings saved for subsequent runs." }),
+                )
+            }
+            "coder_slots" => {
+                let rows = self.deps.db.pending_coder_cleanups().await?;
+                Ok(serde_json::to_value(rows)?)
+            }
+            "release_coder_slot" => {
+                let run_id = req_str(&request, "run_id")?;
+                let session = req_str(&request, "session")?;
+                self.deps
+                    .db
+                    .release_coder_slot(run_id.to_owned(), session.to_owned())
+                    .await?;
+                Ok(
+                    json!({ "message": "Coding capacity released. Late-session cleanup remains enabled." }),
+                )
+            }
+            "abandon_publication" => {
+                let run_id = req_str(&request, "run_id")?;
+                let head = req_str(&request, "head")?;
+                let reason = req_str(&request, "reason")?;
+                let abandon_req = AbandonPublicationRequest {
+                    run_id: run_id.to_owned(),
+                    head: head.to_owned(),
+                    reason: reason.to_owned(),
+                };
+                crate::retry_idempotent_write(|| {
+                    self.deps
+                        .db
+                        .abandon_publication_durable(abandon_req.clone())
+                })
+                .await?;
+                Ok(
+                    json!({ "message": "Publication slot released. The original branch and exact head remain under observation." }),
+                )
+            }
+            "order_status" => {
+                let order_id = req_str(&request, "order_id")?;
+                let detail = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .order_detail(
+                        OrderLookup::OrderId(order_id.to_owned()),
+                        &self.deps.config.live_environments,
+                    )
+                    .await?;
+                Ok(serde_json::to_value(detail)?)
+            }
+            "land_queue_add" => self.rpc_land_queue_add(&request).await,
+            "land_queue_remove" => self.rpc_land_queue_remove(&request).await,
+            "land_queue_status" => self.rpc_land_queue_status(&request).await,
+            "pr_verify" => self.rpc_pr_verify(&request).await,
+            "builder_watcher" => self.rpc_builder_watcher(&request).await,
+            _ => bail!("Unknown inbox action: {action}"),
+        }
+    }
+
+    async fn enriched_agents_json(
+        &self,
+        policy: &crate::config::AgentPolicy,
+        prefs: &crate::config::AgentPreferences,
+        force_refresh: bool,
+    ) -> Value {
+        self.enriched_agents_json_with_mode(policy, prefs, force_refresh, true)
+            .await
+    }
+
+    /// Fast cached provider, routing, and model-catalog snapshot for `GET /api/v1/providers` (`LAB-143`).
+    ///
+    /// When `refresh == false`, serves cached provider state and stored/cached catalogs
+    /// without blocking on Lific or fresh Paseo model-catalog subprocesses.
+    pub async fn providers_snapshot(&self, refresh: bool) -> Value {
+        let policy = self.deps.config.load_agent_policy();
+        let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
+        let prefs = policy.effective_preferences(stored_agents.as_ref());
+        let agents = self
+            .enriched_agents_json_with_mode(&policy, &prefs, refresh, refresh)
+            .await;
+        let health = self.health().await;
+        json!({
+            "observed_at": format_utc_seconds(self.deps.db.now()),
+            "read_only": false,
+            "health": {
+                "worker_ready": health.worker_ready,
+                "controller_live": health.controller_live,
+                "message": health.message,
+            },
+            "agents": agents,
+        })
+    }
+
+    async fn enriched_agents_json_with_mode(
+        &self,
+        policy: &crate::config::AgentPolicy,
+        prefs: &crate::config::AgentPreferences,
+        force_refresh: bool,
+        fetch_live_catalogs: bool,
+    ) -> Value {
+        let now_unix = self.deps.db.now().unix_timestamp() as f64;
+        let (paseo_reachable, live_list) = self.live_paseo_providers(force_refresh).await;
+        let live_by_name: BTreeMap<&str, &ProviderInfo> =
+            live_list.iter().map(|p| (p.provider.as_str(), p)).collect();
+        let available_set: BTreeSet<String> = live_list
+            .iter()
+            .filter(|p| p.is_available())
+            .map(|p| p.provider.clone())
+            .collect();
+
+        let mut cooldowns = serde_json::Map::new();
+        let mut cooldown_set = BTreeSet::new();
+        let mut pinned_models = serde_json::Map::new();
+        let mut catalog_providers = Vec::new();
+        let mut catalog_models = serde_json::Map::new();
+        let mut provider_info = serde_json::Map::new();
+        let enrolled_set = policy.enrolled_providers();
+
+        let mut live_catalogs: BTreeMap<String, Vec<ProviderModel>> = BTreeMap::new();
+        if fetch_live_catalogs {
+            let mut catalog_requests = tokio::task::JoinSet::new();
+            for (provider, spec) in &policy.providers {
+                if spec.catalog
+                    && enrolled_set.contains(provider)
+                    && available_set.contains(provider)
+                {
+                    let controller = self.clone();
+                    let provider = provider.clone();
+                    catalog_requests.spawn(async move {
+                        let models = controller
+                            .live_model_catalog(&provider, force_refresh)
+                            .await;
+                        (provider, models)
+                    });
+                }
+            }
+            while let Some(result) = catalog_requests.join_next().await {
+                if let Ok((provider, Some(models))) = result {
+                    live_catalogs.insert(provider, models);
+                }
+            }
+        } else {
+            let cache = self.model_catalog_cache.lock().await;
+            for (provider, spec) in &policy.providers {
+                if spec.catalog && enrolled_set.contains(provider) {
+                    if let Some(cached) = cache.get(provider) {
+                        if cached.observed_at.elapsed() < MODEL_CATALOG_TTL {
+                            if let Some(ref models) = cached.models {
+                                live_catalogs.insert(provider.clone(), models.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (provider, spec) in &policy.providers {
+            pinned_models.insert(provider.clone(), json!(spec.models));
+            let mut model_families = spec.model_families.clone();
+            if spec.catalog {
+                catalog_providers.push(provider.clone());
+                if enrolled_set.contains(provider) {
+                    let models = match live_catalogs.remove(provider) {
+                        Some(models) => models,
+                        None => self.stored_model_catalog(provider).await,
+                    };
+                    if policy.adapter_name(provider) == "antigravity" {
+                        let ids = models
+                            .iter()
+                            .map(|model| &model.id)
+                            .chain(prefs.models.get(provider))
+                            .chain(prefs.review_models.get(provider));
+                        for id in ids {
+                            if let Some(family) = policy.model_family_for(provider, id) {
+                                model_families.insert(id.clone(), family);
+                            }
+                        }
+                    }
+                    catalog_models.insert(provider.clone(), json!(models));
+                }
+            }
+            if let Ok(Some(val)) = self
+                .deps
+                .db
+                .setting_value(&format!("provider_cooldown:{provider}"))
+                .await
+            {
+                let reason = val.get("reason").and_then(Value::as_str);
+                let until = val.get("until").and_then(Value::as_f64);
+                if matches!(reason, Some("authentication" | "quota"))
+                    && until.is_some_and(|u| u > now_unix)
+                {
+                    cooldown_set.insert(provider.clone());
+                    cooldowns.insert(
+                        provider.clone(),
+                        json!({ "reason": reason.unwrap(), "until": until.unwrap() }),
+                    );
+                }
+            }
+
+            let live = live_by_name.get(provider.as_str()).copied();
+            let status = if !paseo_reachable {
+                "unknown"
+            } else if let Some(entry) = live {
+                entry.effective_status()
+            } else {
+                "not_registered"
+            };
+            let is_avail = live.is_some_and(ProviderInfo::is_available);
+            let label = live.and_then(ProviderInfo::label).map(ToOwned::to_owned);
+            let error_detail = live.and_then(ProviderInfo::error_detail).map(ToOwned::to_owned).or_else(|| {
+                (status == "error").then(|| {
+                    "Provider reported status=error in Paseo; inspect `paseo provider ls` or credentials."
+                        .to_owned()
+                })
+            });
+            let coding_model = policy.preferred_model(provider, prefs);
+            let review_model = policy.preferred_review_model(provider, prefs);
+            let advisor_model = policy.preferred_advisor_model(provider, prefs);
+            let recon_model = policy.preferred_recon_model(provider, prefs);
+
+            provider_info.insert(
+                provider.clone(),
+                json!({
+                    "label": label,
+                    "adapter": policy.adapter_name(provider),
+                    "family": spec.family,
+                    "model_families": model_families,
+                    "coding_model": coding_model,
+                    "review_model": review_model,
+                    "advisor_model": advisor_model,
+                    "recon_model": recon_model,
+                    "allow_review": spec.review.unwrap_or(true),
+                    "allow_advisor": spec.advisor.or(spec.review).unwrap_or(true),
+                    "allow_recon": spec.recon.unwrap_or(true),
+                    "status": status,
+                    "available": is_avail,
+                    "error_detail": error_detail,
+                }),
+            );
+        }
+
+        let (
+            effective_coder,
+            effective_coder_error,
+            effective_reviewer,
+            effective_reviewer_error,
+            effective_advisor,
+            effective_advisor_error,
+            effective_recon,
+            effective_recon_error,
+        ) = if !paseo_reachable {
+            (None, None, None, None, None, None, None, None)
+        } else {
+            let (recon_val, recon_err) =
+                match policy.select_recon(prefs, &available_set, &cooldown_set) {
+                    Ok(recon) => {
+                        let recon_family = policy.model_family_for(&recon.provider, &recon.model);
+                        let recon_label = live_by_name
+                            .get(recon.provider.as_str())
+                            .and_then(|entry| entry.label())
+                            .map(ToOwned::to_owned);
+                        (
+                            Some(json!({
+                                "provider": recon.provider,
+                                "model": recon.model,
+                                "family": recon_family,
+                                "label": recon_label,
+                            })),
+                            None,
+                        )
+                    }
+                    Err(err) => (None, Some(err.to_string())),
+                };
+
+            match policy.select_coder(prefs, &available_set, &cooldown_set) {
+                Ok(coder) => {
+                    let coder_family = policy.model_family_for(&coder.provider, &coder.model);
+                    let coder_label = live_by_name
+                        .get(coder.provider.as_str())
+                        .and_then(|entry| entry.label())
+                        .map(ToOwned::to_owned);
+                    let coder_json = json!({
+                        "provider": coder.provider,
+                        "model": coder.model,
+                        "family": coder_family,
+                        "label": coder_label,
+                    });
+                    let (rev_val, rev_err) = match policy.select_reviewer(
+                        prefs,
+                        &available_set,
+                        &cooldown_set,
+                        &coder,
+                        coder_family.as_deref(),
+                    ) {
+                        Ok((rev, ind)) => {
+                            let rev_family = policy.model_family_for(&rev.provider, &rev.model);
+                            let rev_label = live_by_name
+                                .get(rev.provider.as_str())
+                                .and_then(|entry| entry.label())
+                                .map(ToOwned::to_owned);
+                            (
+                                Some(json!({
+                                    "provider": rev.provider,
+                                    "model": rev.model,
+                                    "family": rev_family,
+                                    "label": rev_label,
+                                    "independence": ind.as_str(),
+                                })),
+                                None,
+                            )
+                        }
+                        Err(err) => (None, Some(err.to_string())),
+                    };
+                    let require_other_family = policy
+                        .advisor_policy
+                        .as_ref()
+                        .map(|p| p.require_other_family)
+                        .unwrap_or(true);
+                    let (adv_val, adv_err) = match policy.select_advisor(
+                        prefs,
+                        &available_set,
+                        &cooldown_set,
+                        &coder,
+                        coder_family.as_deref(),
+                        require_other_family,
+                    ) {
+                        Ok((adv, ind)) => {
+                            let adv_family = policy.model_family_for(&adv.provider, &adv.model);
+                            let adv_label = live_by_name
+                                .get(adv.provider.as_str())
+                                .and_then(|entry| entry.label())
+                                .map(ToOwned::to_owned);
+                            (
+                                Some(json!({
+                                    "provider": adv.provider,
+                                    "model": adv.model,
+                                    "family": adv_family,
+                                    "label": adv_label,
+                                    "independence": ind.as_str(),
+                                })),
+                                None,
+                            )
+                        }
+                        Err(err) => (None, Some(err.to_string())),
+                    };
+                    (
+                        Some(coder_json),
+                        None,
+                        rev_val,
+                        rev_err,
+                        adv_val,
+                        adv_err,
+                        recon_val,
+                        recon_err,
+                    )
+                }
+                Err(err) => (
+                    None,
+                    Some(err.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    recon_val,
+                    recon_err,
+                ),
+            }
+        };
+
+        let builder_providers: Vec<Value> = live_list
+            .iter()
+            .filter(|p| {
+                p.is_available()
+                    || p.effective_status() == "error"
+                    || p.provider.starts_with(crate::config::ISOLATED_PREFIX)
+                    || policy.providers.contains_key(&p.provider)
+            })
+            .map(|p| {
+                let isolated = p.provider.starts_with(crate::config::ISOLATED_PREFIX)
+                    || policy.providers.contains_key(&p.provider);
+                let status = p.effective_status();
+                let error_detail = p.error_detail().map(ToOwned::to_owned).or_else(|| {
+                    (status == "error").then(|| {
+                        "Provider reported status=error in Paseo; inspect `paseo provider ls` or credentials."
+                            .to_owned()
+                    })
+                });
+                json!({
+                    "provider": p.provider,
+                    "label": p.label(),
+                    "status": status,
+                    "available": p.is_available(),
+                    "isolated": isolated,
+                    "error_detail": error_detail,
+                })
+            })
+            .collect();
+
+        let enrolled: Vec<String> = enrolled_set.into_iter().collect();
+        let advisor_policy_json = policy.advisor_policy.as_ref().map(|ap| {
+            json!({
+                "enabled": ap.enabled,
+                "max_calls": ap.max_calls,
+                "require_other_family": ap.require_other_family,
+                "checkpoints": ap.checkpoints.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            })
+        });
+        let recon_policy_json = policy.recon_policy.as_ref().map(|rp| {
+            json!({
+                "enabled": rp.enabled,
+            })
+        });
+        json!({
+            "revision": prefs.revision,
+            "order": prefs.order,
+            "disabled": prefs.disabled,
+            "coder": prefs.coder,
+            "reviewer": prefs.reviewer,
+            "advisor": prefs.advisor,
+            "recon": prefs.recon,
+            "enrolled": enrolled,
+            "cooldowns": cooldowns,
+            "models": prefs.models,
+            "review_models": prefs.review_models,
+            "catalog_providers": catalog_providers,
+            "pinned_models": pinned_models,
+            "catalog_models": catalog_models,
+            "provider_info": provider_info,
+            "effective_coder": effective_coder,
+            "effective_coder_error": effective_coder_error,
+            "effective_reviewer": effective_reviewer,
+            "effective_reviewer_error": effective_reviewer_error,
+            "effective_advisor": effective_advisor,
+            "effective_advisor_error": effective_advisor_error,
+            "advisor_policy": advisor_policy_json,
+            "effective_recon": effective_recon,
+            "effective_recon_error": effective_recon_error,
+            "recon_policy": recon_policy_json,
+            "builder_providers": builder_providers,
+        })
+    }
+
+    /// Launches an on-demand `review_eval` or `benchmark` run asynchronously with single-flight
+    /// admission control, immediately persisting a `running` row in `eval_runs` (`LAB-143`).
+    pub async fn launch_eval_run(
+        &self,
+        req: LaunchEvalRequest,
+        benchmark_dirs: &[PathBuf],
+    ) -> std::result::Result<EvalRunRecord, order_up_core::OrderUpError> {
+        let kind = EvalKind::parse(&req.kind).ok_or_else(|| {
+            order_up_core::OrderUpError::InvalidInput(format!(
+                "invalid eval kind `{}` (expected `review_eval` or `benchmark`)",
+                req.kind
+            ))
+        })?;
+
+        // Enforce execution_hold and builder reservation before admitting new evals/benchmarks.
+        // Fail closed if the execution_hold setting cannot be read.
+        if let Some(hold) = self
+            .deps
+            .db
+            .setting_value("execution_hold")
+            .await
+            .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?
+        {
+            if hold
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let reason = hold
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Execution is on hold.");
+                return Err(order_up_core::OrderUpError::Conflict(format!(
+                    "Refusing to launch eval while execution is on hold: {reason}"
+                )));
+            }
+        }
+        if is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await {
+            return Err(order_up_core::OrderUpError::Conflict(
+                "Builder is reserved; refusing to launch eval or benchmark.".to_owned(),
+            ));
+        }
+        if matches!(kind, EvalKind::Benchmark) && !self.verifier_ready().await {
+            return Err(order_up_core::OrderUpError::Conflict(
+                "Verification account is not ready; refusing to launch benchmark.".to_owned(),
+            ));
+        }
+
+        let permit = self
+            .eval_run_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                order_up_core::OrderUpError::Conflict(
+                    "Another on-demand eval or benchmark run is already in progress.".to_owned(),
+                )
+            })?;
+
+        let run_id = Uuid::new_v4().to_string();
+        let now_stamp = format_utc_seconds(self.deps.db.now());
+
+        match kind {
+            EvalKind::ReviewEval => {
+                let baseline_provider = req
+                    .baseline_provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::InvalidInput(
+                            "baseline_provider is required for review_eval".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let baseline_model = req
+                    .baseline_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| crate::config::is_valid_model_id(s))
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::InvalidInput(
+                            "valid baseline_model is required for review_eval".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let challenger_provider = req
+                    .challenger_provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::InvalidInput(
+                            "challenger_provider is required for review_eval".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let challenger_model = req
+                    .challenger_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| crate::config::is_valid_model_id(s))
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::InvalidInput(
+                            "valid challenger_model is required for review_eval".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let repeats = req.repeats.unwrap_or(1);
+                if !(1..=10).contains(&repeats) {
+                    return Err(order_up_core::OrderUpError::InvalidInput(
+                        "repeats must be between 1 and 10".to_owned(),
+                    ));
+                }
+                let case_id = req
+                    .case_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(ref cid) = case_id {
+                    let catalog = crate::reviewer_eval::catalog();
+                    if !catalog.cases.iter().any(|c| &c.id == cid) {
+                        return Err(order_up_core::OrderUpError::InvalidInput(format!(
+                            "unknown review_eval case_id `{cid}`"
+                        )));
+                    }
+                }
+                let challenger_instructions = req
+                    .challenger_instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if challenger_instructions
+                    .as_deref()
+                    .is_some_and(|s| s.len() > 8_192)
+                {
+                    return Err(order_up_core::OrderUpError::InvalidInput(
+                        "challenger_instructions exceeds 8192 bytes".to_owned(),
+                    ));
+                }
+
+                let catalog = crate::reviewer_eval::catalog();
+                let title = format!(
+                    "{baseline_provider}/{baseline_model} vs {challenger_provider}/{challenger_model}"
+                );
+                let initial = RecordEvalRunRequest {
+                    id: Some(run_id.clone()),
+                    kind: EvalKind::ReviewEval,
+                    suite_slug: catalog.suite_slug,
+                    title: title.clone(),
+                    status: EvalRunStatus::Running,
+                    trigger_source: "api".to_owned(),
+                    baseline_provider: Some(baseline_provider.clone()),
+                    baseline_model: Some(baseline_model.clone()),
+                    challenger_provider: Some(challenger_provider.clone()),
+                    challenger_model: Some(challenger_model.clone()),
+                    target_id: None,
+                    repository: None,
+                    repeats: repeats as i64,
+                    total_trials: 0,
+                    passed_trials: 0,
+                    failed_trials: 0,
+                    error_trials: 0,
+                    false_holds: 0,
+                    defects_passed: 0,
+                    blocker_misses: 0,
+                    total_elapsed_ms: 0,
+                    total_tokens: 0,
+                    summary_json: json!({ "case_filter": case_id }),
+                    error_message: None,
+                    created_at: Some(now_stamp.clone()),
+                    finished_at: None,
+                    trials: Vec::new(),
+                };
+                let created_row = self
+                    .deps
+                    .db
+                    .record_eval_run(initial.clone())
+                    .await
+                    .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?;
+
+                let params = crate::reviewer_eval::ReviewEvalParams {
+                    baseline_provider,
+                    baseline_model,
+                    challenger_provider,
+                    challenger_model,
+                    repeats,
+                    case_id,
+                    challenger_instructions,
+                };
+                let controller = self.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let worker_controller = controller.clone();
+                    let worker_run_id = run_id.clone();
+                    let worker = tokio::spawn(async move {
+                        let cancel = CancellationToken::new();
+                        crate::reviewer_eval::execute_review_eval(
+                            worker_controller.deps.paseo.as_ref(),
+                            &params,
+                            Some(worker_run_id),
+                            "api",
+                            &cancel,
+                        )
+                        .await
+                    });
+                    let final_record = match worker.await {
+                        Ok(Ok(execution)) => execution.record,
+                        Ok(Err(err)) => {
+                            let mut failed = initial;
+                            failed.status = EvalRunStatus::Failed;
+                            failed.error_message = Some(format!("{err:#}"));
+                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
+                            failed
+                        }
+                        Err(join_err) => {
+                            let mut failed = initial;
+                            failed.status = EvalRunStatus::Failed;
+                            failed.error_message = Some(format!(
+                                "Review eval worker terminated abnormally: {join_err}"
+                            ));
+                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
+                            failed
+                        }
+                    };
+                    if let Err(err) = crate::retry_idempotent_write(|| {
+                        controller.deps.db.record_eval_run(final_record.clone())
+                    })
+                    .await
+                    {
+                        tracing::warn!(
+                            eval_run_id = %run_id,
+                            error = %err,
+                            "failed to persist terminal review_eval record"
+                        );
+                    }
+                });
+                Ok(created_row)
+            }
+            EvalKind::Benchmark => {
+                let slug = req
+                    .suite_slug
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("order-up-core");
+                if !crate::benchmark::spec::is_valid_slug(slug) {
+                    return Err(order_up_core::OrderUpError::InvalidInput(format!(
+                        "invalid benchmark suite_slug `{slug}`"
+                    )));
+                }
+                let policy = self.deps.config.load_agent_policy();
+                let suite_path = benchmark_dirs
+                    .iter()
+                    .find_map(|dir| {
+                        let direct = dir.join(slug);
+                        if direct.is_dir() {
+                            Some(direct)
+                        } else if dir.file_name().and_then(|n| n.to_str()) == Some(slug)
+                            && dir.is_dir()
+                        {
+                            Some(dir.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::NotFound(format!(
+                            "benchmark suite `{slug}` not found in configured benchmark directories"
+                        ))
+                    })?;
+                let suite =
+                    crate::benchmark::spec::LoadedSuite::load(&suite_path, Some(&policy))
+                        .map_err(|e| order_up_core::OrderUpError::InvalidInput(format!("{e:#}")))?;
+
+                // Resolve benchmark repository exclusively through controller's configured
+                // target registry (never accept arbitrary caller-supplied filesystem paths).
+                let target_id = req
+                    .target_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(suite.spec.default_target.as_deref())
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::InvalidInput(
+                            "target_id is required when suite has no default_target".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let configured_repo =
+                    self.deps
+                        .config
+                        .repositories
+                        .get(&target_id)
+                        .ok_or_else(|| {
+                            order_up_core::OrderUpError::InvalidInput(format!(
+                            "target_id `{target_id}` is not configured in controller repositories"
+                        ))
+                        })?;
+                let repo_path = std::fs::canonicalize(configured_repo).map_err(|err| {
+                    order_up_core::OrderUpError::InvalidInput(format!(
+                        "configured repository for target `{target_id}` cannot be resolved: {err}"
+                    ))
+                })?;
+                if !repo_path.is_dir() {
+                    return Err(order_up_core::OrderUpError::InvalidInput(format!(
+                        "configured repository for target `{target_id}` is not a directory"
+                    )));
+                }
+                let git_check = tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo_path)
+                    .args(["rev-parse", "--git-dir"])
+                    .output()
+                    .await
+                    .map_err(|err| {
+                        order_up_core::OrderUpError::InvalidInput(format!(
+                            "failed to validate Git repository for target `{target_id}`: {err}"
+                        ))
+                    })?;
+                if !git_check.status.success() {
+                    return Err(order_up_core::OrderUpError::InvalidInput(format!(
+                        "configured repository for target `{target_id}` is not a valid Git repository"
+                    )));
+                }
+                let registry = self.deps.config.load_registry();
+                let resolved_repository = registry
+                    .targets
+                    .get(&target_id)
+                    .map(|t| t.repository.clone())
+                    .or_else(|| suite.spec.default_repository.clone());
+                let repeats = req.repeats.unwrap_or(suite.spec.defaults.repeats);
+                if !(1..=5).contains(&repeats) {
+                    return Err(order_up_core::OrderUpError::InvalidInput(
+                        "benchmark repeats must be between 1 and 5".to_owned(),
+                    ));
+                }
+                if let Some(ma) = req.max_attempts {
+                    if !(1..=3).contains(&ma) {
+                        return Err(order_up_core::OrderUpError::InvalidInput(
+                            "max_attempts must be between 1 and 3".to_owned(),
+                        ));
+                    }
+                }
+
+                let prompts_dir = self
+                    .deps
+                    .config
+                    .projects_file
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|dir| dir.join("prompts"))
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| PathBuf::from("factory/prompts"));
+                let opts = crate::benchmark::runner::BenchmarkRunOptions {
+                    repo_path,
+                    prompts_dir,
+                    types_dir: self.deps.config.types_dir.clone(),
+                    projects_file: self.deps.config.projects_file.clone(),
+                    inputs_dir: Some(self.deps.inputs_dir.clone()),
+                    work_root: None,
+                    profile_filter: req.profile_filter,
+                    task_filter: req.task_filter,
+                    repeats_override: req.repeats,
+                    max_attempts_override: req.max_attempts,
+                    run_review_override: req.run_review,
+                    poll_interval: Duration::from_secs(2),
+                };
+
+                let title = format!(
+                    "{} ({} profiles × {} tasks)",
+                    suite.spec.name,
+                    suite.spec.profiles.len(),
+                    suite.tasks.len()
+                );
+                let initial = RecordEvalRunRequest {
+                    id: Some(run_id.clone()),
+                    kind: EvalKind::Benchmark,
+                    suite_slug: suite.spec.slug.clone(),
+                    title,
+                    status: EvalRunStatus::Running,
+                    trigger_source: "api".to_owned(),
+                    baseline_provider: suite
+                        .spec
+                        .profiles
+                        .first()
+                        .map(|p| p.coder.provider.clone()),
+                    baseline_model: suite.spec.profiles.first().map(|p| p.coder.model.clone()),
+                    challenger_provider: suite
+                        .spec
+                        .profiles
+                        .get(1)
+                        .map(|p| p.coder.provider.clone()),
+                    challenger_model: suite.spec.profiles.get(1).map(|p| p.coder.model.clone()),
+                    target_id: Some(target_id.clone()),
+                    repository: resolved_repository.clone(),
+                    repeats: repeats as i64,
+                    total_trials: 0,
+                    passed_trials: 0,
+                    failed_trials: 0,
+                    error_trials: 0,
+                    false_holds: 0,
+                    defects_passed: 0,
+                    blocker_misses: 0,
+                    total_elapsed_ms: 0,
+                    total_tokens: 0,
+                    summary_json: json!({
+                        "suite_name": suite.spec.name,
+                    }),
+                    error_message: None,
+                    created_at: Some(now_stamp.clone()),
+                    finished_at: None,
+                    trials: Vec::new(),
+                };
+                let created_row = self
+                    .deps
+                    .db
+                    .record_eval_run(initial.clone())
+                    .await
+                    .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?;
+
+                let controller = self.clone();
+                let resolved_target_id = target_id.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let worker_controller = controller.clone();
+                    let worker_run_id = run_id.clone();
+                    let worker_target_id = resolved_target_id.clone();
+                    let worker_repository = resolved_repository.clone();
+                    let worker = tokio::spawn(async move {
+                        let cancel = CancellationToken::new();
+                        crate::benchmark::runner::run_suite(
+                            &suite,
+                            &opts,
+                            &policy,
+                            worker_controller.deps.paseo.clone(),
+                            worker_controller.deps.verifier.clone(),
+                            cancel,
+                        )
+                        .await
+                        .map(|report| {
+                            crate::benchmark::report_to_eval_record(
+                                &suite,
+                                &report,
+                                Some(worker_run_id),
+                                "api",
+                                Some(&worker_target_id),
+                                worker_repository.as_deref(),
+                            )
+                        })
+                    });
+                    let final_record = match worker.await {
+                        Ok(Ok(record)) => record,
+                        Ok(Err(err)) => {
+                            let mut failed = initial;
+                            failed.status = EvalRunStatus::Failed;
+                            failed.error_message = Some(format!("{err:#}"));
+                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
+                            failed
+                        }
+                        Err(join_err) => {
+                            let mut failed = initial;
+                            failed.status = EvalRunStatus::Failed;
+                            failed.error_message = Some(format!(
+                                "Benchmark worker terminated abnormally: {join_err}"
+                            ));
+                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
+                            failed
+                        }
+                    };
+                    if let Err(err) = crate::retry_idempotent_write(|| {
+                        controller.deps.db.record_eval_run(final_record.clone())
+                    })
+                    .await
+                    {
+                        tracing::warn!(
+                            eval_run_id = %run_id,
+                            error = %err,
+                            "failed to persist terminal benchmark record"
+                        );
+                    }
+                });
+                Ok(created_row)
+            }
+        }
+    }
+
+    async fn enrich_runs_json(&self, runs: &[order_up_core::model::RunRow]) -> Vec<Value> {
+        let assignments = self
+            .deps
+            .db
+            .run_provider_assignments()
+            .await
+            .unwrap_or_default();
+        runs.iter()
+            .map(|run| {
+                let mut v = serde_json::to_value(run).unwrap_or(Value::Null);
+                if let (Some(obj), Some(assign)) = (
+                    v.as_object_mut(),
+                    assignments.get(&(run.id.clone(), run.attempt)),
+                ) {
+                    if let Some(ref p) = assign.coder_provider {
+                        obj.insert("coder_provider".into(), json!(p));
+                    }
+                    if let Some(ref m) = assign.coder_model {
+                        obj.insert("coder_model".into(), json!(m));
+                    }
+                    if let Some(ref p) = assign.reviewer_provider {
+                        obj.insert("reviewer_provider".into(), json!(p));
+                    }
+                    if let Some(ref m) = assign.reviewer_model {
+                        obj.insert("reviewer_model".into(), json!(m));
+                    }
+                }
+                v
+            })
+            .collect()
+    }
+
+    fn enrich_issue_json(
+        &self,
+        issue: &Issue,
+        include_can_clear: bool,
+        chats: &[PaseoDecisionChat],
+    ) -> Value {
+        let calls = self.decision_calls(issue, chats);
+        let mut v = serde_json::to_value(issue).unwrap_or(Value::Null);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "needs_owner".into(),
+                json!(issue_needs_owner(issue, &self.deps.config.owner)),
+            );
+            if obj.get("description").is_none_or(Value::is_null) {
+                obj.insert("description".into(), json!(""));
+            }
+            if obj.get("seq").is_none_or(Value::is_null) {
+                obj.insert("seq".into(), json!(0));
+            }
+            if let Some(waits) = obj.get_mut("waits").and_then(Value::as_array_mut) {
+                let owner = self.deps.config.owner.as_str();
+                for (wait, record) in waits.iter_mut().zip(&issue.waits) {
+                    if let Some(w) = wait.as_object_mut() {
+                        if w.get("kind").is_none_or(Value::is_null) {
+                            w.insert("kind".into(), json!("user"));
+                        }
+                        if w.get("note").is_none_or(Value::is_null) {
+                            w.insert("note".into(), json!(""));
+                        }
+                        if w.get("state").is_none_or(Value::is_null) {
+                            w.insert("state".into(), json!("holding"));
+                        }
+                        if let Some((wait_id, _)) = decision_chat::decision_wait(record, owner) {
+                            let call = calls.iter().find(|call| call.wait_id == wait_id);
+                            w.insert("paseo_decision".into(), json!(true));
+                            w.insert("paseo_decision_closed".into(), json!(call.is_none()));
+                            w.insert(
+                                "paseo_agent_id".into(),
+                                json!(call
+                                    .filter(|call| call.delivered)
+                                    .and_then(|call| call.agent_id)),
+                            );
+                            w.insert("note".into(), json!(""));
+                        }
+                        if include_can_clear {
+                            let owns = !owner.is_empty()
+                                && w.get("username").and_then(Value::as_str) == Some(owner);
+                            w.insert("can_clear".into(), json!(owns));
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    async fn rpc_snapshot(&self) -> Result<Value> {
+        let projects = self.deps.tracker.projects().await?;
+        let issues = self.deps.tracker.issues().await?;
+        let all_runs = self.deps.db.read_handle().all_runs().await?;
+        let health = self.health().await;
+        let stored_sched = self.deps.db.setting_value("schedule").await?;
+        let sched_obj: TriageSchedule = stored_sched
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let schedule = serde_json::to_value(sched_obj)?;
+        let builder_watcher = serde_json::to_value(self.load_builder_watcher_state().await)?;
+        let policy = self.deps.config.load_agent_policy();
+        let stored_agents = self.deps.db.setting_value("agents").await?;
+        let prefs = policy.effective_preferences(stored_agents.as_ref());
+        let enriched_agents = self.enriched_agents_json(&policy, &prefs, false).await;
+        let enriched_runs = self.enrich_runs_json(&all_runs).await;
+        let registry = self.deps.config.load_registry();
+        let default_project = self
+            .deps
+            .config
+            .default_task_project
+            .as_deref()
+            .or_else(|| (projects.len() == 1).then(|| projects[0].identifier.as_str()));
+        let default_project_id = default_project
+            .and_then(|ident| projects.iter().find(|p| p.identifier == ident))
+            .map(|p| p.id);
+
+        let projects_json: Vec<Value> = projects
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "identifier": p.identifier,
+                    "name": p.name.as_deref().unwrap_or(&p.identifier),
+                })
+            })
+            .collect();
+
+        let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
+        let enriched_issues: Vec<Value> = issues
+            .iter()
+            .map(|i| self.enrich_issue_json(i, false, &chats))
+            .collect();
+
+        let targets: Vec<Value> = registry
+            .targets
+            .iter()
+            .map(|(id, p)| {
+                json!({
+                    "id": id,
+                    "name": p.name,
+                    "project": p.project,
+                    "repository": p.repository,
+                    "branch": p.branch,
+                    "status_context": p.status_context,
+                    "manifest": p.manifest,
+                    "signoff": p.signoff,
+                    "merge_method": p.effective_merge_method().as_str(),
+                    "post_review_comment": p.post_review_comment,
+                    "deployment": p.deployment,
+                    "stages": [],
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "projects": projects_json,
+            "inbox": { "default_project_id": default_project_id },
+            "issues": enriched_issues,
+            "runs": enriched_runs,
+            "schedule": schedule,
+            "builder_watcher": builder_watcher,
+            "health": {
+                "worker_ready": health.worker_ready,
+                "controller_live": health.controller_live,
+                "message": health.message,
+            },
+            "agents": enriched_agents,
+            "targets": targets,
+        }))
+    }
+
+    async fn rpc_detail(&self, request: &Value) -> Result<Value> {
+        let issue_id = request
+            .get("issue_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+        let issue = self.deps.tracker.issue(issue_id, None).await?;
+        let comments = self.deps.tracker.comments(issue.id, 50).await?;
+        let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
+        let enriched_issue = self.enrich_issue_json(&issue, true, &chats);
+        let all_runs = self.deps.db.read_handle().all_runs().await?;
+        let runs: Vec<_> = all_runs
+            .into_iter()
+            .filter(|r| r.issue_id == issue_id)
+            .collect();
+        let log = runs
+            .first()
+            .and_then(|r| {
+                read_log_tail(
+                    &self
+                        .deps
+                        .config
+                        .state
+                        .join("logs")
+                        .join(format!("{}.log", r.id)),
+                    20_000,
+                )
+            })
+            .unwrap_or_default();
+        let enriched_runs = self.enrich_runs_json(&runs).await;
+        Ok(json!({
+            "issue": enriched_issue,
+            "comments": comments,
+            "runs": enriched_runs,
+            "log": log,
+        }))
+    }
+
+    /// Build the order up decision-board snapshot (`GET /api/v1/board`)
+    /// matching `plugin/shared/decisions.ts::board`.
+    pub async fn board_snapshot(&self) -> Result<Value> {
+        let now = self.deps.db.now();
+        let now_unix = now.unix_timestamp() as f64;
+        let observed = format_utc_seconds(now);
+        let overview = self.deps.db.read_handle().runs_overview(now_unix).await?;
+        let monitoring = self
+            .deps
+            .config
+            .monitoring_file
+            .as_deref()
+            .and_then(|p| crate::monitoring::load_monitoring_config(p).ok());
+        let dashboards = monitoring
+            .as_ref()
+            .map(|m| m.dashboards.clone())
+            .unwrap_or_default();
+        let intake_monitors: Vec<Value> = monitoring
+            .as_ref()
+            .map(|m| {
+                m.monitors
+                    .values()
+                    .map(|spec| json!({ "name": spec.name, "project": spec.project }))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (issues_res, projects_res) =
+            tokio::join!(self.deps.tracker.issues(), self.deps.tracker.projects());
+        let (issues, warning) = match issues_res {
+            Ok(list) => (list, None),
+            Err(err) => (
+                Vec::new(),
+                Some(format!("Tracker snapshot unavailable: {err}")),
+            ),
+        };
+        let incident_projects: Vec<String> = projects_res
+            .map(|ps| ps.into_iter().map(|p| p.identifier).collect())
+            .unwrap_or_else(|_| vec![self.deps.config.report_project.clone()]);
+
+        let mut run_by_ident: BTreeMap<String, _> = BTreeMap::new();
+        for run in &overview.runs {
+            run_by_ident
+                .entry(run.identifier.clone())
+                .or_insert_with(|| run.clone());
+        }
+
+        let mut nodes: Vec<Value> = Vec::new();
+        let mut active_keys = Vec::new();
+        let mut call_keys = Vec::new();
+        let mut all_keys = Vec::new();
+        let mut done_count = 0usize;
+        let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
+
+        for issue in &issues {
+            let run = run_by_ident.get(&issue.identifier);
+            let is_report = crate::monitoring::TRIAGE_TITLES
+                .iter()
+                .any(|prefix| issue.title.starts_with(prefix));
+            let is_incident = issue.labels.iter().any(|l| l == "incident");
+            let kind = if is_report {
+                Some("report")
+            } else if is_incident {
+                Some("incident")
+            } else {
+                None
+            };
+            let decision_calls = self.decision_calls(issue, &chats);
+            let status = if !decision_calls.is_empty() {
+                "needs_call"
+            } else if let Some(r) = run {
+                r.status.as_str()
+            } else if issue_needs_owner(issue, &self.deps.config.owner) {
+                "needs_call"
+            } else {
+                match issue.status.as_str() {
+                    "done" => "done",
+                    "cancelled" => "cancelled",
+                    "active" => "active",
+                    _ => "planned",
+                }
+            };
+            if status == "done" {
+                done_count += 1;
+            }
+            if status == "active" {
+                active_keys.push(issue.identifier.clone());
+            } else if status == "needs_call" {
+                call_keys.push(issue.identifier.clone());
+            }
+            all_keys.push(issue.identifier.clone());
+
+            let mut node = json!({
+                "key": issue.identifier,
+                "label": issue.identifier,
+                "title": issue.title,
+                "status": status,
+                "issueRef": issue.identifier,
+                "issueId": issue.id,
+                "detail": issue.description.as_deref().unwrap_or_default(),
+                "requires": [],
+                "children": [],
+            });
+            if !decision_calls.is_empty() {
+                node["decisionCalls"] = json!(decision_calls);
+            }
+            if let Some(k) = kind {
+                node["kind"] = json!(k);
+            }
+            if let Some(r) = run {
+                node["run"] = json!(r.id);
+                if let Some(ref pr) = r.pr_url {
+                    node["prUrl"] = json!(pr);
+                }
+                if let Some(ref w) = r.worker {
+                    node["worker"] = serde_json::to_value(w)?;
+                }
+            }
+            nodes.push(node);
+        }
+
+        let stream_status = if !call_keys.is_empty() {
+            "needs_call"
+        } else if !active_keys.is_empty() {
+            "active"
+        } else {
+            "planned"
+        };
+        let total = nodes.len();
+        let mut doc = json!({
+            "plan": format!("{}-PLAN-1", self.deps.config.report_project),
+            "observed": observed,
+            "done": done_count,
+            "total": total,
+            "dashboards": dashboards,
+            "intakeMonitors": intake_monitors,
+            "incidentProjects": incident_projects,
+            "streams": [{
+                "key": "order-up",
+                "title": "order up workstreams",
+                "status": stream_status,
+                "keys": all_keys,
+                "activeKeys": active_keys,
+                "callKeys": call_keys,
+            }],
+            "nodes": nodes,
+        });
+        if let Some(warn) = warning {
+            doc["warning"] = json!(warn);
+            doc["roadmapStale"] = json!(true);
+        }
+        Ok(doc)
+    }
+
+    /// Promote a watch finding into Lific (`POST /api/v1/intake`)
+    /// with an atomic receipt file under `<home>/.local/state/order-up/intake/`.
+    pub async fn promote_intake(&self, req: Value) -> Result<Value> {
+        let reading = req_str(&req, "reading")?;
+        let evidence_id = req_str(&req, "evidenceId")?;
+        let report = req_str(&req, "report")?;
+        let project = req_str(&req, "project")?;
+        let title = req_str(&req, "title")?;
+        let evidence = req_str(&req, "evidence")?;
+        let existing = req.get("existing").and_then(Value::as_str);
+
+        let key = reading
+            .strip_prefix("reading:")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| anyhow!("Unknown finding"))?;
+
+        let projects = self.deps.tracker.projects().await?;
+        let proj = projects
+            .iter()
+            .find(|p| p.identifier == project)
+            .ok_or_else(|| anyhow!("The monitor project is unavailable"))?;
+
+        let intake_dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/state/order-up/intake"))
+            .unwrap_or_else(|| self.deps.config.state.join("intake"));
+        std::fs::create_dir_all(&intake_dir)?;
+        let receipt_path = intake_dir.join(format!("{key}.json"));
+        let marker = format!("<!-- order-up-{reading}-{evidence_id} -->");
+
+        let identifier = if let Some(existing_id) = existing {
+            let resolved = self.deps.tracker.resolve(existing_id).await?;
+            let issue_id = resolved
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("Incident `{existing_id}` not found"))?;
+            let _ = self.deps.tracker.link(existing_id, report).await;
+            self.deps
+                .tracker
+                .comment(issue_id, &format!("{evidence}\n\n{marker}"))
+                .await?;
+            existing_id.to_owned()
+        } else {
+            let description = format!(
+                "{evidence}\n\nVerify the observation against a fresh reading and record the outcome.\n\n{marker}"
+            );
+            let created = self
+                .deps
+                .tracker
+                .create_issue(&CreateIssueRequest {
+                    project_id: proj.id,
+                    title: title.chars().take(200).collect(),
+                    description,
+                    source: format!("order-up:{reading}"),
+                    labels: vec!["incident".to_owned(), "factory-proposed".to_owned()],
+                })
+                .await?;
+            let _ = self.deps.tracker.link(&created.identifier, report).await;
+            created.identifier
+        };
+
+        let receipt = json!({
+            "report": report,
+            "project": project,
+            "evidenceId": evidence_id,
+            "existing": existing,
+            "issue": identifier,
+            "status": "linked",
+        });
+        let tmp = receipt_path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&receipt)?)?;
+        std::fs::rename(&tmp, &receipt_path)?;
+
+        Ok(json!({ "issue": identifier }))
+    }
+
+    /// Execute or retry an order split end-to-end (durable `begin_split` -> Lific
+    /// issue creation & link -> durable `record_split_issue` -> durable `finish_split`).
+    pub async fn execute_split(&self, req: ExecuteSplitRequest) -> Result<String> {
+        let ExecuteSplitRequest {
+            order_id,
+            expected_rev,
+            actor,
+            reason,
+            kind,
+            title,
+            description,
+        } = req;
+        let order_id = order_id.as_str();
+        let reason = reason.as_str();
+        let detail = self
+            .deps
+            .db
+            .read_handle()
+            .order_detail(
+                OrderLookup::OrderId(order_id.to_owned()),
+                &self.deps.config.live_environments,
+            )
+            .await?;
+
+        let primary_issue = detail
+            .order
+            .issues
+            .first()
+            .ok_or_else(|| anyhow!("Order `{order_id}` has no linked primary issue"))?;
+        let parent_identifier = primary_issue.identifier.clone();
+        let parent_prefix = parent_identifier
+            .rsplit_once('-')
+            .map(|(p, _)| p)
+            .unwrap_or(&self.deps.config.report_project);
+        let projects = self.deps.tracker.projects().await?;
+        let project = projects
+            .iter()
+            .find(|p| p.identifier == parent_prefix)
+            .ok_or_else(|| anyhow!("Tracker project `{parent_prefix}` is unavailable"))?;
+
+        let (split_kind, split_title, split_desc, existing_ident) = if let (Some(k), Some(t)) =
+            (kind, title)
+        {
+            let begin_req = order_up_db::BeginSplitRequest {
+                order_id: order_id.to_owned(),
+                expected_rev,
+                kind: k.clone(),
+                title: t.clone(),
+                description: description.clone(),
+                project_id: project.id,
+                parent_identifier: parent_identifier.clone(),
+                reason: reason.to_owned(),
+                actor: actor.clone(),
+            };
+            let begin_rcpt =
+                crate::retry_idempotent_write(|| self.deps.db.begin_split(begin_req.clone()))
+                    .await?;
+            if begin_rcpt.state != sole_writer::durable::State::Succeeded {
+                bail!(
+                    "Could not start split: {}",
+                    begin_rcpt.error_code.as_deref().unwrap_or("refused")
+                );
+            }
+
+            // Re-read receipt to preserve the canonical formatted description and
+            // check whether the tracker issue was already created on a prior attempt.
+            let receipt = self
+                .deps
+                .db
+                .read_handle()
+                .order_splits(order_id)
+                .await?
+                .into_iter()
+                .find(|r| r.rev == expected_rev);
+            let desc = receipt
+                .as_ref()
+                .and_then(|r| r.identity.get("description"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or(description);
+            let ident = receipt.and_then(|r| r.identifier);
+            (k, t, desc, ident)
+        } else {
+            // Retry of an existing pending split: do NOT re-submit `begin_split`
+            // under the same deterministic operation ID, since the retry request
+            // carries a fresh reason/actor and no description, which would conflict
+            // with the original `write_operation_receipts` payload hash.
+            let stored = detail
+                    .splits
+                    .iter()
+                    .find(|s| s.rev == expected_rev && s.retry)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "No split of revision {expected_rev} is waiting or refused. Reload the order."
+                        )
+                    })?;
+            let raw_receipt = self
+                .deps
+                .db
+                .read_handle()
+                .order_splits(order_id)
+                .await?
+                .into_iter()
+                .find(|r| r.rev == expected_rev)
+                .ok_or_else(|| {
+                    anyhow!("Stored split receipt for revision {expected_rev} not found")
+                })?;
+            let k = raw_receipt
+                .identity
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| stored.kind.clone())
+                .ok_or_else(|| anyhow!("Stored split receipt missing kind"))?;
+            let t = raw_receipt
+                .identity
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| stored.title.clone())
+                .ok_or_else(|| anyhow!("Stored split receipt missing title"))?;
+            let desc = raw_receipt
+                .identity
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let ident = raw_receipt.identifier.or_else(|| stored.issue.clone());
+            (k, t, desc, ident)
+        };
+
+        let (child_issue_id, child_identifier) = if let Some(ident) = existing_ident {
+            let resolved = self.deps.tracker.resolve(&ident).await?;
+            let id = resolved
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("Could not resolve split issue `{ident}`"))?;
+            (id, ident)
+        } else {
+            let source = format!("order-up:split:{order_id}:{expected_rev}");
+            let desc =
+                split_desc.unwrap_or_else(|| format!("Split from {parent_identifier} ({reason})."));
+            let created = self
+                .deps
+                .tracker
+                .create_issue(&CreateIssueRequest {
+                    project_id: project.id,
+                    title: split_title.chars().take(200).collect(),
+                    description: desc,
+                    source,
+                    labels: Vec::new(),
+                })
+                .await?;
+            let record_issue_req = order_up_db::RecordSplitIssueRequest {
+                order_id: order_id.to_owned(),
+                expected_rev,
+                issue_id: created.id,
+                identifier: created.identifier.clone(),
+                linked: false,
+            };
+            let _ = crate::retry_idempotent_write(|| {
+                self.deps.db.record_split_issue(record_issue_req.clone())
+            })
+            .await?;
+            (created.id, created.identifier)
+        };
+
+        let _ = self
+            .deps
+            .tracker
+            .link(&child_identifier, &parent_identifier)
+            .await;
+        let record_link_req = order_up_db::RecordSplitIssueRequest {
+            order_id: order_id.to_owned(),
+            expected_rev,
+            issue_id: child_issue_id,
+            identifier: child_identifier.clone(),
+            linked: true,
+        };
+        let _ = crate::retry_idempotent_write(|| {
+            self.deps.db.record_split_issue(record_link_req.clone())
+        })
+        .await?;
+
+        let finish_req = order_up_db::FinishSplitRequest {
+            order_id: order_id.to_owned(),
+            expected_rev,
+            issue_id: child_issue_id,
+            identifier: child_identifier.clone(),
+            actor,
+            reason: reason.to_owned(),
+            live_environments: self.deps.config.live_environments.clone(),
+        };
+        let finish_rcpt =
+            crate::retry_idempotent_write(|| self.deps.db.finish_split(finish_req.clone())).await?;
+        if finish_rcpt.state != sole_writer::durable::State::Succeeded {
+            bail!(
+                "Could not finish split: {}",
+                finish_rcpt.error_code.as_deref().unwrap_or("refused")
+            );
+        }
+
+        Ok(format!("Split into {child_identifier} ({split_kind})."))
+    }
+
+    async fn rpc_create(&self, request: &Value) -> Result<Value> {
+        let project_ident = req_str(request, "project")?;
+        let title = req_str(request, "title")?.trim();
+        let description = request
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if title.is_empty() || title.chars().count() > 200 {
+            bail!("Choose a project and enter a task title");
+        }
+        let projects = self.deps.tracker.projects().await?;
+        let project = projects
+            .iter()
+            .find(|p| p.identifier == project_ident)
+            .ok_or_else(|| anyhow!("Choose a project and enter a task title"))?;
+        let issue = self
+            .deps
+            .tracker
+            .create_issue(&CreateIssueRequest {
+                project_id: project.id,
+                title: title.to_owned(),
+                description: description.chars().take(20_000).collect(),
+                source: "order-up:inbox".to_owned(),
+                labels: Vec::new(),
+            })
+            .await?;
+        Ok(json!({
+            "issue": self.enrich_issue_json(&issue, false, &[]),
+            "message": "Task created in the backlog.",
+        }))
+    }
+
+    async fn rpc_reply(&self, request: &Value) -> Result<Value> {
+        let issue_id = request
+            .get("issue_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+        let content = req_str(request, "content")?.trim();
+        if content.is_empty() || content.chars().count() > 12_000 {
+            bail!("Enter a reply of at most 12,000 characters");
+        }
+        let issue = self.deps.tracker.issue(issue_id, None).await?;
+        let context_only = request.get("context_only").and_then(Value::as_bool) == Some(true)
+            || issue
+                .waits
+                .iter()
+                .any(|wait| decision_chat::decision_wait(wait, &self.deps.config.owner).is_some());
+        let heading = if context_only {
+            "Owner context through Paseo"
+        } else {
+            "Owner response through Paseo"
+        };
+        self.deps
+            .tracker
+            .comment(issue.id, &format!("**{heading}**\n\n{content}"))
+            .await?;
+        if context_only {
+            return Ok(json!({ "message": "Context saved." }));
+        }
+        let summary = clip_lesson_summary(content, 800);
+        if !summary.is_empty() {
+            self.record_owner_decision_lesson(&issue, None, "instructed", summary)
+                .await?;
+        }
+        Ok(json!({ "message": "Reply saved. Replies do not approve production releases." }))
+    }
+
+    async fn rpc_edit_issue(&self, request: &Value) -> Result<Value> {
+        let issue_id = request
+            .get("issue_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+        let expected_seq = request
+            .get("seq")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing seq"))?;
+        let title = req_str(request, "title")?.trim();
+        let description = request
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if title.is_empty() || title.chars().count() > 200 || description.chars().count() > 20_000 {
+            bail!("Invalid task title or description");
+        }
+        let issue = self.deps.tracker.issue(issue_id, None).await?;
+        if issue.seq != Some(expected_seq) {
+            bail!("This task changed. Refresh it before trying again.");
+        }
+        let _ = self
+            .deps
+            .tracker
+            .edit_issue(issue.id, expected_seq, title, description)
+            .await?;
+        Ok(json!({
+            "message": "Task updated. Existing runs keep their original acceptance criteria.",
+        }))
+    }
+
+    async fn rpc_clear_wait(&self, request: &Value) -> Result<Value> {
+        let _guard = self.decision_chats_lock.lock().await;
+        let issue_id = request
+            .get("issue_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+        let wait_id = request
+            .get("wait_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing wait_id"))?;
+        let issue = self.deps.tracker.issue(issue_id, None).await?;
+        let owner = self.deps.config.owner.as_str();
+        let allowed = !owner.is_empty()
+            && issue
+                .waits
+                .iter()
+                .any(|w| w.id == Some(wait_id) && w.username.as_deref() == Some(owner));
+        if !allowed {
+            bail!("Only your own wait can be cleared here");
+        }
+        let wait_note = issue
+            .waits
+            .iter()
+            .find(|w| w.id == Some(wait_id) && w.username.as_deref() == Some(owner))
+            .and_then(|w| w.note.clone());
+        let _ = self.deps.tracker.clear_wait(issue.id, wait_id).await?;
+        if let Err(err) = self.remove_decision_chat(issue.id, wait_id).await {
+            tracing::warn!(error = %err, "could not remove the cleared Paseo decision link");
+        }
+        let summary = match wait_note
+            .as_deref()
+            .map(|n| clip_lesson_summary(n, 600))
+            .filter(|s| !s.is_empty())
+        {
+            Some(note) => format!(
+                "Owner cleared blocker #{wait_id} on {}: {note}",
+                issue.identifier
+            ),
+            None => format!("Owner cleared blocker #{wait_id} on {}.", issue.identifier),
+        };
+        if let Err(err) = self
+            .record_owner_decision_lesson(
+                &issue,
+                Some(format!("owner-wait-cleared:{}:{wait_id}", issue.identifier)),
+                "stated",
+                summary,
+            )
+            .await
+        {
+            tracing::warn!(issue = %issue.identifier, %err, "failed to record cleared blocker");
+        }
+        Ok(json!({ "message": "Your blocker was cleared." }))
+    }
+
+    async fn record_owner_decision_lesson(
+        &self,
+        issue: &Issue,
+        id: Option<String>,
+        explicitness: &str,
+        summary: String,
+    ) -> Result<()> {
+        let latest_run = self
+            .deps
+            .db
+            .read_handle()
+            .runs_for_issue_ref(&issue.identifier)
+            .await
+            .ok()
+            .and_then(|mut runs| runs.pop());
+        let (target_id, scope) = if let Some(tid) = latest_run
+            .as_ref()
+            .map(|r| r.target_id.trim())
+            .filter(|t| !t.is_empty())
+        {
+            (tid.to_owned(), "repo")
+        } else {
+            let registry = self.deps.config.load_registry();
+            let prefix = issue.identifier.split('-').next().unwrap_or_default();
+            let mut matches = registry
+                .targets
+                .iter()
+                .filter(|(_, prof)| prof.project.eq_ignore_ascii_case(prefix));
+            match (matches.next(), matches.next()) {
+                (Some((tid, _)), None) => (tid.clone(), "repo"),
+                _ => ("owner".to_owned(), "owner_profile"),
+            }
+        };
+        self.deps
+            .db
+            .record_work_lesson(RecordWorkLessonRequest {
+                id,
+                target_id,
+                run_id: latest_run.as_ref().map(|r| r.id.clone()),
+                attempt: latest_run.as_ref().map(|r| r.attempt),
+                issue_ref: Some(issue.identifier.clone()),
+                pr_url: latest_run.and_then(|r| r.pr_url),
+                source_kind: "owner_decision".to_owned(),
+                explicitness: explicitness.to_owned(),
+                scope: scope.to_owned(),
+                rule_ref: None,
+                repeat_violation: false,
+                deterministic_check_candidate: false,
+                summary,
+                file_path: None,
+                created_at: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn rpc_update_issue(&self, request: &Value) -> Result<Value> {
+        let issue_id = request
+            .get("issue_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+        let seq = request
+            .get("seq")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing seq"))?;
+        let status = req_str(request, "status")?;
+        if !matches!(status, "backlog" | "todo" | "done" | "cancelled") {
+            bail!("Invalid task status");
+        }
+        let issue = self.deps.tracker.issue(issue_id, None).await?;
+        if issue.seq != Some(seq) {
+            bail!("This task changed. Refresh it before trying again.");
+        }
+        let _ = self
+            .deps
+            .tracker
+            .update_status(issue.id, seq, status)
+            .await?;
+        Ok(json!({ "message": "Task updated." }))
+    }
+
+    async fn rpc_queue(&self, request: &Value) -> Result<Value> {
+        let issue_id = request
+            .get("issue_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+        let expected_seq = request
+            .get("seq")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing seq"))?;
+        let projects = self.deps.tracker.projects().await?;
+        let issue = self.deps.tracker.issue(issue_id, Some(&projects)).await?;
+        if issue.seq != Some(expected_seq) {
+            bail!("This task changed. Refresh it before trying again.");
+        }
+        let task_spec = match request.get("task").filter(|v| !v.is_null()) {
+            Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
+            None => None,
+        };
+        let desc = issue.description.as_deref().unwrap_or_default().trim();
+        if desc.len() < 40 {
+            bail!("Add the expected behavior and acceptance criteria before queuing this task");
+        }
+        let project = projects
+            .iter()
+            .find(|p| p.id == issue.project_id)
+            .ok_or_else(|| anyhow!("Project unavailable"))?;
+        let registry = self.deps.config.load_registry();
+        let choices: BTreeMap<String, _> = registry
+            .targets
+            .iter()
+            .filter(|(_, p)| p.project == project.identifier)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let requested_target = request
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let target_id = match requested_target {
+            Some(t) if choices.contains_key(&t) => t,
+            None if choices.len() == 1 => choices.keys().next().unwrap().clone(),
+            _ => {
+                bail!("Choose a repository with a configured verification profile for this project")
+            }
+        };
+        let profile = &choices[&target_id];
+        let stage_id = request
+            .get("stage_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !stage_id.is_empty() {
+            bail!("Custom stage runs are not enabled on this controller RPC yet.");
+        }
+        let default_kind = if task_spec.is_some() {
+            "repair"
+        } else {
+            "refit"
+        };
+        let attach_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| Some(default_kind.to_owned()));
+
+        // Insert as `claiming` (in ACTIVE_STAGES to block duplicate queues, but NOT in
+        // WAITING_STAGES so dispatch_next cannot start work before Lific accepts the claim).
+        let outcome = self
+            .deps
+            .db
+            .insert_run(InsertRunRequest {
+                run_id: None,
+                issue_id: issue.id,
+                identifier: issue.identifier.clone(),
+                title: issue.title.clone(),
+                instructions: issue.description.clone().unwrap_or_default(),
+                fingerprint: issue_fingerprint(&issue),
+                target_id,
+                profile_hash: profile.digest(),
+                stage_id,
+                stage_hash: None,
+                stage_spec: None,
+                task_spec,
+                feedback_parent: None,
+                attach_kind,
+                initial_stage: "claiming".to_owned(),
+                initial_summary: "Claiming task in the tracker before queuing.".to_owned(),
+            })
+            .await?;
+
+        if let Err(err) = self
+            .deps
+            .tracker
+            .update_status(issue.id, expected_seq, "active")
+            .await
+        {
+            let _ = self
+                .deps
+                .db
+                .record_run_event(order_up_db::RecordRunEventRequest {
+                    run_id: outcome.run_id,
+                    stage: "interrupted".to_owned(),
+                    summary: "Task claim did not complete. Refresh before retrying.".to_owned(),
+                    stamp: None,
+                    notice: None,
+                    emit_outbox: true,
+                })
+                .await;
+            return Err(err.into());
+        }
+
+        self.deps
+            .db
+            .record_run_event(order_up_db::RecordRunEventRequest {
+                run_id: outcome.run_id.clone(),
+                stage: "queued".to_owned(),
+                summary: "Queued by the owner. Acceptance criteria are frozen for this run."
+                    .to_owned(),
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            })
+            .await?;
+
+        Ok(json!({
+            "run_id": outcome.run_id,
+            "order_id": outcome.order_id,
+            "message": "Queued for the order up controller.",
+        }))
+    }
+
+    /// Shared trackerless run insertion helper used by `enqueue_run` and `consolidate_skills`.
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_trackerless_run(
+        &self,
+        target_id: &str,
+        title: String,
+        instructions: String,
+        requested_identifier: Option<&str>,
+        identifier_prefix: &str,
+        attach_kind: Option<String>,
+        task_spec: Option<String>,
+        initial_summary: String,
+    ) -> Result<(InsertRunOutcome, String)> {
+        if title.is_empty() || title.chars().count() > 240 {
+            bail!("Title is required and must be at most 240 characters.");
+        }
+        if instructions.len() < 20 || instructions.len() > 65_536 {
+            bail!(
+                "Add expected behavior and acceptance criteria (20 to 65536 bytes) before queuing."
+            );
+        }
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+
+        let run_uuid = Uuid::new_v4();
+        let run_id = run_uuid.to_string();
+        let synthetic_issue_id = synthetic_trackerless_issue_id(run_uuid);
+        let identifier = match requested_identifier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ident) => {
+                validate_trackerless_identifier(ident)?;
+                ident.to_owned()
+            }
+            None => format!("{identifier_prefix}-{}", &run_id[..8]),
+        };
+        let fingerprint = trackerless_fingerprint(target_id, &title, &instructions);
+
+        let outcome = self
+            .deps
+            .db
+            .insert_run(InsertRunRequest {
+                run_id: Some(run_id),
+                issue_id: synthetic_issue_id,
+                identifier: identifier.clone(),
+                title,
+                instructions,
+                fingerprint,
+                target_id: target_id.to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec,
+                feedback_parent: None,
+                attach_kind,
+                initial_stage: "queued".to_owned(),
+                initial_summary,
+            })
+            .await?;
+
+        Ok((outcome, identifier))
+    }
+
+    /// Direct trackerless intake for PA / orchestrator-submitted runs (`POST /api/v1/runs`
+    /// or `action: "enqueue_run"`). Requires no Lific issue; runs enter `queued` directly
+    /// with a unique synthetic negative `issue_id`.
+    async fn rpc_enqueue_run(&self, request: &Value) -> Result<Value> {
+        let target_id = req_str(request, "target_id")?.trim().to_owned();
+        let title = req_str(request, "title")?.trim().to_owned();
+        let instructions = req_str(request, "instructions")?.trim().to_owned();
+        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let task_spec = match request.get("task").filter(|v| !v.is_null()) {
+            Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
+            None => None,
+        };
+        let default_kind = if task_spec.is_some() {
+            "repair"
+        } else {
+            "refit"
+        };
+        let attach_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| Some(default_kind.to_owned()));
+
+        let (outcome, identifier) = self
+            .enqueue_trackerless_run(
+                &target_id,
+                title,
+                instructions,
+                requested_identifier,
+                "PA",
+                attach_kind,
+                task_spec,
+                "Queued directly by the Paseo assistant.".to_owned(),
+            )
+            .await?;
+
+        Ok(json!({
+            "run_id": outcome.run_id,
+            "identifier": identifier,
+            "target_id": target_id,
+            "stage": "queued",
+            "order_id": outcome.order_id,
+            "message": "Queued for the order up controller.",
+        }))
+    }
+
+    /// Periodic or on-demand skill consolidation maintenance intake (`action: "consolidate_skills"`).
+    /// Builds a bounded brief from unconsolidated Orderup `work_lessons` for `target_id`.
+    /// Returns a clean no-op when below `min_lessons` or when `dry_run` is true; otherwise
+    /// queues a trackerless `skill-consolidate` run whose included `lesson_ids` are stamped
+    /// `consolidated_at` once its draft PR merges.
+    async fn rpc_consolidate_skills(&self, request: &Value) -> Result<Value> {
+        let target_id = req_str(request, "target_id")?.trim().to_owned();
+        let registry = self.deps.config.load_registry();
+        if !registry.targets.contains_key(&target_id) {
+            bail!("Target `{target_id}` is not enrolled in projects.toml");
+        }
+        let limit = request
+            .get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(100)
+            .clamp(1, 500);
+        let min_lessons = request
+            .get("min_lessons")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let dry_run = request
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let brief = self
+            .deps
+            .db
+            .build_consolidation_brief(Some(&target_id), limit)
+            .await?;
+
+        if brief.total_unconsolidated < min_lessons || brief.lesson_ids.is_empty() {
+            return Ok(json!({
+                "queued": false,
+                "dry_run": dry_run,
+                "reason": "below_threshold",
+                "target_id": target_id,
+                "min_lessons": min_lessons,
+                "unconsolidated_lessons": brief.total_unconsolidated,
+                "included_lessons": brief.included_lessons,
+                "lesson_ids": brief.lesson_ids,
+                "brief": brief,
+                "message": format!(
+                    "No skill consolidation queued for `{target_id}` ({} unconsolidated lesson(s) < min_lessons {min_lessons}).",
+                    brief.total_unconsolidated
+                ),
+            }));
+        }
+
+        if dry_run {
+            return Ok(json!({
+                "queued": false,
+                "dry_run": true,
+                "target_id": target_id,
+                "min_lessons": min_lessons,
+                "unconsolidated_lessons": brief.total_unconsolidated,
+                "included_lessons": brief.included_lessons,
+                "lesson_ids": brief.lesson_ids,
+                "brief": brief,
+                "message": format!(
+                    "Dry run: rendered skill consolidation brief for `{target_id}` ({} lesson(s)).",
+                    brief.included_lessons
+                ),
+            }));
+        }
+
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        if let Some(existing) = active_runs.into_iter().find(|r| {
+            r.target_id == target_id
+                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK)
+        }) {
+            return Ok(json!({
+                "queued": false,
+                "dry_run": false,
+                "reason": "already_active",
+                "run_id": existing.id,
+                "stage": existing.stage,
+                "target_id": target_id,
+                "unconsolidated_lessons": brief.total_unconsolidated,
+                "included_lessons": brief.included_lessons,
+                "lesson_ids": brief.lesson_ids,
+                "brief": brief,
+                "message": format!(
+                    "A skill-consolidate run (`{}`) is already active for `{target_id}` in stage `{}`.",
+                    existing.id, existing.stage
+                ),
+            }));
+        }
+
+        let title = request
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Consolidate Orderup skills for {target_id}"));
+        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let attach_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("upkeep".to_owned()));
+        let repeat_rule_lines: Vec<String> = brief
+            .repeat_rules
+            .iter()
+            .map(|r| format!("`{}` ({} repeat violations)", r.rule_ref, r.count))
+            .collect();
+        let task_spec = serde_json::to_string(&json!({
+            "inputs": {
+                "kind": SKILL_CONSOLIDATE_TASK,
+                "target_id": target_id,
+                "lesson_ids": brief.lesson_ids,
+                "repeat_rules": repeat_rule_lines,
+            }
+        }))?;
+
+        let (outcome, identifier) = self
+            .enqueue_trackerless_run(
+                &target_id,
+                title,
+                brief.markdown.clone(),
+                requested_identifier,
+                "SKILLS",
+                attach_kind,
+                Some(task_spec),
+                format!(
+                    "Queued skill consolidation for `{target_id}` ({} lesson(s)).",
+                    brief.included_lessons
+                ),
+            )
+            .await?;
+
+        Ok(json!({
+            "queued": true,
+            "dry_run": false,
+            "run_id": outcome.run_id,
+            "identifier": identifier,
+            "target_id": target_id,
+            "task_kind": SKILL_CONSOLIDATE_TASK,
+            "stage": "queued",
+            "order_id": outcome.order_id,
+            "unconsolidated_lessons": brief.total_unconsolidated,
+            "included_lessons": brief.included_lessons,
+            "lesson_ids": brief.lesson_ids,
+            "brief": brief,
+            "message": "Queued skill-consolidate run for the Orderup controller.",
+        }))
+    }
+
+    /// On-demand repo-local verification bootstrap intake (`action: "bootstrap_verification"`).
+    /// Queues a trackerless `bootstrap-verification` run strictly allowlisted to
+    /// `.order-up.toml` and `.agents/skills/**`, statically validated before opening
+    /// a human-reviewed draft PR (never auto-executed or auto-landed).
+    async fn rpc_bootstrap_verification(&self, request: &Value) -> Result<Value> {
+        let target_id = req_str(request, "target_id")?.trim().to_owned();
+        let registry = self.deps.config.load_registry();
+        if !registry.targets.contains_key(&target_id) {
+            bail!("Target `{target_id}` is not enrolled in projects.toml");
+        }
+
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        if let Some(existing) = active_runs.into_iter().find(|r| {
+            r.target_id == target_id
+                && run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(BOOTSTRAP_VERIFICATION_TASK)
+        }) {
+            return Ok(json!({
+                "queued": false,
+                "reason": "already_active",
+                "run_id": existing.id,
+                "stage": existing.stage,
+                "target_id": target_id,
+                "message": format!(
+                    "A bootstrap-verification run (`{}`) is already active for `{target_id}` in stage `{}`.",
+                    existing.id, existing.stage
+                ),
+            }));
+        }
+
+        let title = request
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                format!("Bootstrap verification manifest and skill for {target_id}")
+            });
+        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let attach_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("upkeep".to_owned()));
+
+        let surface = request
+            .get("surface")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let focus_features: Vec<String> = request
+            .get("focus_features")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(20)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra = request
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut instructions = format!(
+            "Inspect target `{target_id}` and draft `.order-up.toml` plus `.agents/skills/verify-{target_id}/SKILL.md` (with Launch, Doctor, Drive, Evidence, and Cleanup sections)."
+        );
+        if let Some(s) = surface {
+            instructions.push_str(&format!("\n\nPrimary user surface: {s}"));
+        }
+        if !focus_features.is_empty() {
+            instructions.push_str("\n\nInitial feature map targets:");
+            for feat in &focus_features {
+                instructions.push_str(&format!("\n- {feat}"));
+            }
+        }
+        if let Some(note) = extra {
+            instructions.push_str(&format!("\n\nAdditional guidance:\n{note}"));
+        }
+
+        let task_spec = serde_json::to_string(&json!({
+            "inputs": {
+                "kind": BOOTSTRAP_VERIFICATION_TASK,
+                "target_id": target_id,
+                "focus_features": focus_features,
+            }
+        }))?;
+
+        let (outcome, identifier) = self
+            .enqueue_trackerless_run(
+                &target_id,
+                title,
+                instructions,
+                requested_identifier,
+                "VERIFY",
+                attach_kind,
+                Some(task_spec),
+                format!("Queued verification bootstrap for `{target_id}`."),
+            )
+            .await?;
+
+        Ok(json!({
+            "queued": true,
+            "run_id": outcome.run_id,
+            "identifier": identifier,
+            "target_id": target_id,
+            "task_kind": BOOTSTRAP_VERIFICATION_TASK,
+            "stage": "queued",
+            "order_id": outcome.order_id,
+            "message": "Queued bootstrap-verification run for the Orderup controller.",
+        }))
+    }
+
+    /// Explicitly marks Orderup `work_lessons` rows consolidated idempotently
+    /// (`action: "mark_lessons_consolidated"`), accepting either `lesson_ids` or a
+    /// `skill-consolidate` `run_id`.
+    async fn rpc_mark_lessons_consolidated(&self, request: &Value) -> Result<Value> {
+        let lesson_ids = if let Some(arr) = request.get("lesson_ids").and_then(Value::as_array) {
+            if arr.len() > 500 {
+                bail!("lesson_ids may contain at most 500 IDs per request.");
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Every lesson_ids entry must be a non-empty string."))?;
+                out.push(s.to_owned());
+            }
+            out
+        } else if let Some(run_id) = request
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let run = self
+                .deps
+                .db
+                .read_handle()
+                .run_by_id(run_id)
+                .await?
+                .ok_or_else(|| anyhow!("Run `{run_id}` not found"))?;
+            skill_consolidate_lesson_ids(run.task_spec.as_deref())
+        } else {
+            bail!("Provide `lesson_ids` or `run_id`.");
+        };
+
+        let consolidated_at = match request.get("consolidated_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let parsed = OffsetDateTime::parse(
+                        trimmed,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map_err(|_| {
+                        anyhow!(
+                            "consolidated_at must be a valid RFC3339 timestamp (e.g. 2026-12-12T20:00:00Z)"
+                        )
+                    })?;
+                    Some(format_utc_seconds(parsed))
+                }
+            }
+            Some(_) => bail!("consolidated_at must be an RFC3339 timestamp string"),
+        };
+
+        let updated = self
+            .deps
+            .db
+            .mark_work_lessons_consolidated(lesson_ids.clone(), consolidated_at)
+            .await?;
+
+        Ok(json!({
+            "updated": updated,
+            "requested": lesson_ids.len(),
+            "lesson_ids": lesson_ids,
+            "message": format!("Marked {updated} work lesson(s) consolidated."),
+        }))
+    }
+
+    /// Adopt an already-running (or finished) Paseo / Buzz sub-agent session kicked off
+    /// by the Paseo orchestrator (`POST /api/v1/runs/attach` or `action: "attach_session"`).
+    /// OrderUp prepares a clean base checkout, pins the base manifest digest, and enters
+    /// `coding` so `step_observe_coder` drives packaging, CI verification, independent
+    /// review, and follow-up repair rounds automatically.
+    async fn rpc_attach_session(&self, request: &Value) -> Result<Value> {
+        let target_id = req_str(request, "target_id")?.trim().to_owned();
+        let title = req_str(request, "title")?.trim().to_owned();
+        let instructions = req_str(request, "instructions")?.trim().to_owned();
+        let agent_id_raw = req_str(request, "agent_id")?.trim();
+        let agent_uuid = Uuid::parse_str(agent_id_raw)
+            .map_err(|_| anyhow!("agent_id must be a valid Paseo agent UUID"))?;
+        let provider = req_str(request, "provider")?.trim().to_owned();
+        if title.is_empty() || title.chars().count() > 240 || provider.is_empty() {
+            bail!("title (<= 240 chars) and provider are required.");
+        }
+        if instructions.len() < 10 || instructions.len() > 65_536 {
+            bail!("instructions must describe the task criteria (10 to 65536 bytes).");
+        }
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(&target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+
+        let run_uuid = Uuid::new_v4();
+        let run_id = run_uuid.to_string();
+        let session_uuid = Uuid::new_v4();
+        let synthetic_issue_id = synthetic_trackerless_issue_id(run_uuid);
+        let identifier = match request
+            .get("identifier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ident) => {
+                validate_trackerless_identifier(ident)?;
+                ident.to_owned()
+            }
+            None => format!("PA-{}", &run_id[..8]),
+        };
+        let attach_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("refit".to_owned()));
+        let model = request
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if self.deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
+                    "buzz".to_owned()
+                } else {
+                    provider.clone()
+                }
+            });
+        let published_branch = match request
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => {
+                validate_safe_branch(b)?;
+                Some(b.to_owned())
+            }
+            None => None,
+        };
+        let pr_url = match request
+            .get("pr_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => {
+                let (pr_repo, _) = order_up_adapters::github::parse_pr_url(url)?;
+                if !pr_repo.eq_ignore_ascii_case(&profile.repository) {
+                    bail!(
+                        "pr_url repository `{pr_repo}` does not match target `{target_id}` repository `{}`.",
+                        profile.repository
+                    );
+                }
+                Some(url.to_owned())
+            }
+            None => None,
+        };
+        let explicit_base = match request
+            .get("base")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => {
+                if b.len() != 40 || !b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+                    bail!("base must be a 40-character lowercase hex commit SHA.");
+                }
+                Some(b.to_owned())
+            }
+            None => None,
+        };
+
+        // Must match `PipelineContext::run_work_dir` (`state/work/<run_id>/<attempt>`).
+        let work_dir = self.deps.config.state.join("work").join(&run_id).join("1");
+        if work_dir.exists() {
+            let _ = std::fs::remove_dir_all(&work_dir);
+        }
+        let remote_url = self
+            .deps
+            .config
+            .repositories
+            .get(&target_id)
+            .cloned()
+            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+
+        let setup_res: Result<(String, String)> = async {
+            self.deps
+                .git
+                .prepare_checkout(
+                    &self.deps.config.state,
+                    &target_id,
+                    &profile.repository,
+                    &profile.branch,
+                    &remote_url,
+                    &work_dir,
+                )
+                .await?;
+            let head_tip = self.deps.git.rev_parse(&work_dir, "HEAD").await?;
+            let base = if let Some(ref explicit) = explicit_base {
+                if !self
+                    .deps
+                    .git
+                    .is_ancestor(&work_dir, explicit, &head_tip)
+                    .await?
+                {
+                    bail!(
+                        "Explicit base commit `{explicit}` is not an ancestor of `{}` (`{head_tip}`).",
+                        profile.branch
+                    );
+                }
+                self.deps.git.checkout_detach(&work_dir, explicit).await?;
+                explicit.clone()
+            } else {
+                head_tip
+            };
+            let fallback = self.deps.config.resolve_target_manifest(profile);
+            let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+            let policy_plan = crate::stages::plan_from_repo_with_fallback(
+                self.deps.runner.as_ref(),
+                &work_dir,
+                &base,
+                self.deps.config.types_dir.as_deref(),
+                fallback_ref,
+            )
+            .await?;
+            Ok((base, policy_plan.hash))
+        }
+        .await;
+
+        let (base, stage_hash) = match setup_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(self.deps.config.state.join("work").join(&run_id));
+                return Err(err);
+            }
+        };
+
+        let agent_policy = self.deps.config.load_agent_policy();
+        let coder_family = agent_policy
+            .model_family_for(&provider, &model)
+            .or_else(|| {
+                Some(crate::config::infer_vendor_family(
+                    &provider,
+                    &provider,
+                    &self.deps.config.provider_families,
+                ))
+            });
+
+        let fingerprint = trackerless_fingerprint(&target_id, &title, &instructions);
+        let outcome = self
+            .deps
+            .db
+            .insert_run(InsertRunRequest {
+                run_id: Some(run_id.clone()),
+                issue_id: synthetic_issue_id,
+                identifier: identifier.clone(),
+                title,
+                instructions,
+                fingerprint,
+                target_id: target_id.clone(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: Some(stage_hash.clone()),
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind,
+                initial_stage: "coding".to_owned(),
+                initial_summary: format!(
+                    "Attached to Paseo session `{agent_uuid}` ({provider}). Watching for completion."
+                ),
+            })
+            .await?;
+
+        self.deps
+            .db
+            .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                run_id: outcome.run_id.clone(),
+                base: Some(base.clone()),
+                stage_hash: Some(stage_hash),
+                agent_id: Some(agent_uuid.to_string()),
+                published_branch,
+                pr_url,
+                ..Default::default()
+            })
+            .await?;
+
+        let deadline_unix = self.deps.db.now().unix_timestamp() as f64 + 45.0 * 60.0;
+        self.deps
+            .db
+            .record_coding_session(order_up_db::RecordCodingSessionRequest {
+                run_id: outcome.run_id.clone(),
+                attempt: 1,
+                session: session_uuid.to_string(),
+                base: base.clone(),
+                bundle: String::new(),
+                provider: provider.clone(),
+                model: model.clone(),
+                preferences_json: "{}".to_owned(),
+                deadline_unix,
+                agent_id: Some(agent_uuid.to_string()),
+                coder_family,
+            })
+            .await?;
+
+        Ok(json!({
+            "run_id": outcome.run_id,
+            "identifier": identifier,
+            "target_id": target_id,
+            "stage": "coding",
+            "agent_id": agent_uuid.to_string(),
+            "base": base,
+            "order_id": outcome.order_id,
+            "message": "Attached session to order up.",
+        }))
+    }
+
+    async fn rpc_land_queue_add(&self, request: &Value) -> Result<Value> {
+        let pr_number = request
+            .get("pr_number")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| anyhow!("Missing positive integer field `pr_number`"))?;
+        let registry = self.deps.config.load_registry();
+        let (target_id, profile) = if let Some(tid) = request
+            .get("target_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let p = registry
+                .targets
+                .get(tid)
+                .ok_or_else(|| anyhow!("Target `{tid}` is not enrolled"))?;
+            (tid.to_owned(), p.clone())
+        } else if let Some(repo) = request
+            .get("repository")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            registry
+                .targets
+                .iter()
+                .find(|(_, p)| p.repository.eq_ignore_ascii_case(repo))
+                .map(|(k, p)| (k.clone(), p.clone()))
+                .ok_or_else(|| anyhow!("Repository `{repo}` is not enrolled in projects.toml"))?
+        } else {
+            bail!("Provide `repository` or `target_id`");
+        };
+
+        let info = self
+            .deps
+            .github
+            .inspect_pr_for_landing(&profile.repository, pr_number)
+            .await?;
+        if info.state != PullRequestState::Open {
+            bail!("PR #{pr_number} is not open ({:?})", info.state);
+        }
+        if info.is_draft {
+            bail!("PR #{pr_number} is a draft; mark it ready for review before queueing");
+        }
+        let explicit_after = match request.get("after_pr") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| anyhow!("`after_pr` must be a positive integer PR number"))?,
+            ),
+        };
+        let detected_parent = if info.base_ref_name != profile.branch && explicit_after.is_none() {
+            self.deps
+                .github
+                .open_pr_for_head_branch(&profile.repository, &info.base_ref_name)
+                .await?
+        } else {
+            None
+        };
+        let depends_on_pr = stack_parent_for_enqueue(
+            &info.base_ref_name,
+            &profile.branch,
+            explicit_after,
+            detected_parent,
+            pr_number,
+        )
+        .map_err(|msg| anyhow!("PR #{pr_number} {msg}"))?;
+        if let Some(parent) = depends_on_pr {
+            let edges: Vec<(u64, u64)> = self
+                .deps
+                .db
+                .active_land_queue()
+                .await?
+                .iter()
+                .filter(|e| e.repository.eq_ignore_ascii_case(&profile.repository))
+                .filter_map(|e| e.depends_on_pr.map(|p| (e.pr_number, p)))
+                .collect();
+            if would_create_stack_cycle(&edges, pr_number, parent) {
+                bail!("PR #{pr_number} depending on #{parent} would create a stack cycle");
+            }
+        }
+        if info.head_ref_name.is_empty() || info.head_ref_oid.is_empty() {
+            bail!("PR #{pr_number} is missing head branch or head commit OID");
+        }
+
+        let linked_run_id = self
+            .deps
+            .db
+            .read_handle()
+            .all_runs()
+            .await
+            .ok()
+            .and_then(|runs| {
+                runs.into_iter()
+                    .find(|r| r.pr_url.as_deref() == Some(info.url.as_str()))
+                    .map(|r| r.id)
+            });
+
+        let queued_by = request
+            .get("queued_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.deps.config.owner)
+            .to_owned();
+
+        let outcome = self
+            .deps
+            .db
+            .enqueue_land_pr(EnqueueLandRequest {
+                repository: profile.repository.clone(),
+                target_id,
+                pr_number,
+                pr_url: info.url,
+                branch: info.head_ref_name,
+                base_branch: info.base_ref_name,
+                queued_head: info.head_ref_oid,
+                patch_id: None,
+                run_id: linked_run_id,
+                queued_by,
+                depends_on_pr,
+            })
+            .await?;
+
+        match outcome {
+            EnqueueLandOutcome::Queued(entry) => {
+                self.tick_state
+                    .lock()
+                    .await
+                    .next_land_queue_by_repo
+                    .remove(&profile.repository.to_ascii_lowercase());
+                Ok(json!({
+                    "status": "queued",
+                    "entry": entry,
+                    "message": match entry.depends_on_pr {
+                        Some(parent) => format!(
+                            "Queued PR #{} ({}) as a stack child blocked on parent PR #{parent}; it resumes after the parent merges. Do not push more commits while queued.",
+                            entry.pr_number, entry.repository
+                        ),
+                        None => format!(
+                            "Queued PR #{} ({}) for landing. Do not push more commits while queued.",
+                            entry.pr_number, entry.repository
+                        ),
+                    },
+                }))
+            }
+            EnqueueLandOutcome::AlreadyQueued(entry) => Ok(json!({
+                "status": "already_queued",
+                "entry": entry,
+                "message": format!(
+                    "PR #{} ({}) is already in the land queue ({}).",
+                    entry.pr_number,
+                    entry.repository,
+                    entry.state.as_str()
+                ),
+            })),
+        }
+    }
+
+    async fn rpc_land_queue_remove(&self, request: &Value) -> Result<Value> {
+        let pr_number = request
+            .get("pr_number")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| anyhow!("Missing positive integer field `pr_number`"))?;
+        let repository = if let Some(repo) = request
+            .get("repository")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            repo.to_owned()
+        } else if let Some(tid) = request
+            .get("target_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let registry = self.deps.config.load_registry();
+            registry
+                .targets
+                .get(tid)
+                .map(|p| p.repository.clone())
+                .ok_or_else(|| anyhow!("Target `{tid}` is not enrolled"))?
+        } else {
+            bail!("Provide `repository` or `target_id`");
+        };
+        let reason = request
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Cancelled by user.")
+            .to_owned();
+        let entry = self
+            .deps
+            .db
+            .cancel_land_pr(repository.clone(), pr_number, reason)
+            .await?;
+        if let Some(ref e) = entry {
+            crate::land_queue::clear_entry_transient_state(&self.deps.db, e.id).await;
+        }
+        let cancelled = entry.is_some();
+        let message = if cancelled {
+            format!("Removed PR #{pr_number} ({repository}) from the land queue.")
+        } else {
+            format!("PR #{pr_number} ({repository}) is not actively queued for landing.")
+        };
+        Ok(json!({
+            "cancelled": cancelled,
+            "entry": entry,
+            "message": message,
+        }))
+    }
+
+    async fn rpc_land_queue_status(&self, request: &Value) -> Result<Value> {
+        let repository = request
+            .get("repository")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let pr_number = request.get("pr_number").and_then(Value::as_u64);
+        let branch = request
+            .get("branch")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let active_only = request
+            .get("active_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let limit = request
+            .get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let entries = self
+            .deps
+            .db
+            .read_handle()
+            .list_land_queue(repository, pr_number, branch, active_only, limit)
+            .await?;
+        let speculative_lanes = self
+            .deps
+            .db
+            .read_handle()
+            .list_speculative_lanes(repository, None, active_only, 20)
+            .await?;
+        Ok(json!({
+            "entries": entries,
+            "speculative_lanes": speculative_lanes,
+        }))
+    }
+
+    /// `action = "pr_verify"` (`order-up-pr verify`): launch an isolated verifier run for an
+    /// open PR head so passing checks mint a trusted `VerificationReceipt` in SQLite that
+    /// Land Queue promotes directly without re-running verification.
+    async fn rpc_pr_verify(&self, request: &Value) -> Result<Value> {
+        let pr_number = request
+            .get("pr_number")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| anyhow!("Missing positive integer field `pr_number`"))?;
+        let registry = self.deps.config.load_registry();
+        let (target_id, profile) = if let Some(tid) = request
+            .get("target_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let p = registry
+                .targets
+                .get(tid)
+                .ok_or_else(|| anyhow!("Target `{tid}` is not enrolled"))?;
+            (tid.to_owned(), p.clone())
+        } else if let Some(repo) = request
+            .get("repository")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            registry
+                .targets
+                .iter()
+                .find(|(_, p)| p.repository.eq_ignore_ascii_case(repo))
+                .map(|(k, p)| (k.clone(), p.clone()))
+                .ok_or_else(|| anyhow!("Repository `{repo}` is not enrolled in projects.toml"))?
+        } else {
+            bail!("Provide `repository` or `target_id`");
+        };
+
+        // Enforce execution_hold, builder reservation, and verifier readiness (fail-closed)
+        // before spawning an isolated verifier job.
+        if let Some(hold) = self.deps.db.setting_value("execution_hold").await? {
+            if hold
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let reason = hold
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Execution is on hold.");
+                bail!("Refusing to verify PR #{pr_number} while execution is on hold: {reason}");
+            }
+        }
+        if is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await {
+            bail!("Builder is reserved; refusing to start PR verification.");
+        }
+        if !self.verifier_ready().await {
+            bail!("Verification account is not ready; refusing to start PR verification.");
+        }
+
+        let info = self
+            .deps
+            .github
+            .inspect_pr_for_landing(&profile.repository, pr_number)
+            .await?;
+        if info.state != PullRequestState::Open {
+            bail!("PR #{pr_number} is not open ({:?})", info.state);
+        }
+        // Draft PRs targeting the default branch are intentionally allowed so developers and
+        // agents can pre-verify a branch and mint a receipt before marking ready and queueing,
+        // while stacked/non-default base branches are rejected so receipts stay pinned to the
+        // enrolled target branch.
+        if info.base_ref_name != profile.branch {
+            bail!(
+                "PR #{pr_number} targets `{}` rather than enrolled default branch `{}`",
+                info.base_ref_name,
+                profile.branch
+            );
+        }
+        if info.head_ref_name.is_empty() || info.head_ref_oid.is_empty() {
+            bail!("PR #{pr_number} is missing head branch or head commit OID");
+        }
+
+        let key = (target_id.clone(), pr_number, info.head_ref_oid.clone());
+        let mut st = self.tick_state.lock().await;
+        st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
+        st.cancelled_pr_verify_handles.retain(|h| !h.is_finished());
+        if let Some(existing) = st.pr_verify_tasks.get(&key) {
+            return Ok(json!({
+                "status": "already_running",
+                "job_id": existing.job_id,
+                "target_id": existing.target_id,
+                "repository": existing.repository,
+                "pr_number": existing.pr_number,
+                "branch": existing.branch,
+                "head": existing.head,
+                "log_path": existing.log_path,
+                "message": format!(
+                    "Verification already running for {}#{} ({}).",
+                    existing.repository,
+                    existing.pr_number,
+                    &existing.head[..existing.head.len().min(8)]
+                ),
+            }));
+        }
+        // Cancel any superseded in-flight verification on an older head of the same PR.
+        let superseded_keys: Vec<(String, u64, String)> = st
+            .pr_verify_tasks
+            .keys()
+            .filter(|(t, p, h)| t == &target_id && *p == pr_number && h != &info.head_ref_oid)
+            .cloned()
+            .collect();
+        for old_key in superseded_keys {
+            if let Some(old_task) = st.pr_verify_tasks.remove(&old_key) {
+                old_task.cancel.cancel();
+                st.cancelled_pr_verify_handles.push(old_task.handle);
+            }
+        }
+        if st.pr_verify_tasks.len() >= MAX_CONCURRENT_PR_VERIFIES {
+            bail!(
+                "Too many concurrent PR verifications running ({}/{}); wait for an active run to finish.",
+                st.pr_verify_tasks.len(),
+                MAX_CONCURRENT_PR_VERIFIES
+            );
+        }
+
+        let job_id = Uuid::new_v4().hyphenated().to_string();
+        let log_path = self
+            .deps
+            .config
+            .state
+            .join("logs")
+            .join(format!("verify-{pr_number}-{}.log", &job_id[..8]));
+        let log_path_str = log_path.display().to_string();
+        let started_at = format_utc_seconds(self.deps.db.now());
+        let cancel = CancellationToken::new();
+
+        let deps = self.land_queue_deps();
+        let target_id_c = target_id.clone();
+        let profile_c = profile.clone();
+        let branch_c = info.head_ref_name.clone();
+        let head_c = info.head_ref_oid.clone();
+        let log_path_c = log_path.clone();
+        let cancel_c = cancel.clone();
+        let job_id_c = job_id.clone();
+        let handle = tokio::spawn(async move {
+            match run_standalone_pr_verify(
+                &deps,
+                &target_id_c,
+                &profile_c,
+                pr_number,
+                &branch_c,
+                &head_c,
+                &log_path_c,
+                cancel_c,
+            )
+            .await
+            {
+                Ok(PrVerifyOutcome::AlreadyVerified {
+                    receipt_id,
+                    base_sha,
+                    tree_sha,
+                }) => {
+                    tracing::info!(
+                        job_id = %job_id_c,
+                        repo = %profile_c.repository,
+                        pr = pr_number,
+                        receipt_id,
+                        base = %&base_sha[..base_sha.len().min(8)],
+                        tree = %&tree_sha[..tree_sha.len().min(8)],
+                        "order-up pr_verify: reused existing verification receipt"
+                    );
+                }
+                Ok(PrVerifyOutcome::Passed {
+                    receipt_id,
+                    base_sha,
+                    tree_sha,
+                    passed_stages,
+                }) => {
+                    tracing::info!(
+                        job_id = %job_id_c,
+                        repo = %profile_c.repository,
+                        pr = pr_number,
+                        receipt_id = ?receipt_id,
+                        base = %&base_sha[..base_sha.len().min(8)],
+                        tree = %&tree_sha[..tree_sha.len().min(8)],
+                        stages = %passed_stages.join(","),
+                        "order-up pr_verify: verification passed and receipt recorded"
+                    );
+                }
+                Ok(PrVerifyOutcome::Failed { stage, detail }) => {
+                    let excerpt: String = detail.chars().take(240).collect();
+                    tracing::warn!(
+                        job_id = %job_id_c,
+                        repo = %profile_c.repository,
+                        pr = pr_number,
+                        stage = %stage,
+                        log = %log_path_c.display(),
+                        detail = %excerpt,
+                        "order-up pr_verify: verification failed"
+                    );
+                }
+                Ok(PrVerifyOutcome::Cancelled) => {
+                    tracing::info!(
+                        job_id = %job_id_c,
+                        repo = %profile_c.repository,
+                        pr = pr_number,
+                        "order-up pr_verify: verification cancelled"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job_id_c,
+                        repo = %profile_c.repository,
+                        pr = pr_number,
+                        error = %err,
+                        "order-up pr_verify: execution error"
+                    );
+                }
+            }
+        });
+
+        st.pr_verify_tasks.insert(
+            key,
+            InFlightPrVerifyTask {
+                job_id: job_id.clone(),
+                target_id: target_id.clone(),
+                repository: profile.repository.clone(),
+                pr_number,
+                branch: info.head_ref_name.clone(),
+                head: info.head_ref_oid.clone(),
+                log_path: log_path_str.clone(),
+                started_at,
+                cancel,
+                handle,
+            },
+        );
+
+        let short_head = &info.head_ref_oid[..info.head_ref_oid.len().min(8)];
+        Ok(json!({
+            "status": "started",
+            "job_id": job_id,
+            "target_id": target_id,
+            "repository": profile.repository,
+            "pr_number": pr_number,
+            "branch": info.head_ref_name,
+            "head": info.head_ref_oid,
+            "log_path": log_path_str,
+            "message": format!(
+                "Verification started for {}#{} ({short_head}); receipt will be recorded on pass. Log: {log_path_str}",
+                profile.repository, pr_number
+            ),
+        }))
+    }
+
+    pub async fn load_builder_watcher_state(&self) -> BuilderWatcherState {
+        let stored = self
+            .deps
+            .db
+            .setting_value(BUILDER_WATCHER_SETTING_KEY)
+            .await
+            .ok()
+            .flatten();
+        BuilderWatcherState::from_setting_or_default(
+            stored,
+            self.deps.config.builder_watcher.as_ref(),
+        )
+    }
+
+    async fn update_builder_watcher_atomic<F>(&self, mutate: F) -> Result<BuilderWatcherState>
+    where
+        F: Fn(&mut BuilderWatcherState) + Send + Sync + 'static,
+    {
+        let seed = self.deps.config.builder_watcher.clone();
+        let mutate = Arc::new(mutate);
+        let updated = crate::retry_idempotent_write(|| {
+            let seed_inner = seed.clone();
+            let mutate_inner = Arc::clone(&mutate);
+            self.deps.db.update_setting_atomic(
+                BUILDER_WATCHER_SETTING_KEY.to_owned(),
+                move |prev| {
+                    let mut state =
+                        BuilderWatcherState::from_setting_or_default(prev, seed_inner.as_ref());
+                    mutate_inner(&mut state);
+                    let val = serde_json::to_value(&state)
+                        .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                    Ok((val, state))
+                },
+            )
+        })
+        .await?;
+        Ok(updated)
+    }
+
+    /// Execute one Builder Watcher tripwire check (and AI analysis pass when triggered or forced).
+    pub async fn run_builder_watcher_pass(&self, force: bool) -> Result<BuilderWatcherState> {
+        self.run_builder_watcher_pass_inner(force, true).await
+    }
+
+    async fn run_builder_watcher_pass_inner(
+        &self,
+        force: bool,
+        allow_hygiene_trigger: bool,
+    ) -> Result<BuilderWatcherState> {
+        let _run_guard = self.watcher_run_lock.lock().await;
+        let now = self.deps.db.now();
+        let now_stamp = format_rfc3339(now);
+        let state = self.load_builder_watcher_state().await;
+        if !force && !state.config.enabled {
+            return Ok(state);
+        }
+
+        // Respect builder reservation before starting any watcher AI work or remediation.
+        if is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await {
+            let stamp = now_stamp.clone();
+            return self
+                .update_builder_watcher_atomic(move |cur| {
+                    cur.last_tripwire_at = Some(stamp.clone());
+                    cur.last_status = Some("skipped_reserved".to_owned());
+                    cur.last_summary = Some(
+                        "Builder is currently reserved (builder-slot); watcher skipped.".to_owned(),
+                    );
+                })
+                .await;
+        }
+
+        let runs = self.deps.db.read_handle().all_runs().await?;
+        let pending_slots = self
+            .deps
+            .db
+            .pending_coder_cleanups()
+            .await
+            .unwrap_or_default();
+        let land_entries = self
+            .deps
+            .db
+            .read_handle()
+            .list_land_queue(None, None, None, false, 50)
+            .await
+            .unwrap_or_default();
+        let execution_hold = self
+            .deps
+            .db
+            .setting_value("execution_hold")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let policy = self.deps.config.load_agent_policy();
+        let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
+        let prefs = policy.effective_preferences(stored_agents.as_ref());
+        let (_paseo_ok, live_providers) = self.live_paseo_providers(false).await;
+        let now_unix = now.unix_timestamp() as f64;
+        let mut provider_cooldowns = BTreeMap::new();
+        for provider in policy.enrolled_providers() {
+            if let Ok(Some(val)) = self
+                .deps
+                .db
+                .setting_value(&format!("provider_cooldown:{provider}"))
+                .await
+            {
+                let reason = val.get("reason").and_then(Value::as_str);
+                let until = val.get("until").and_then(Value::as_f64);
+                if matches!(reason, Some("authentication" | "quota"))
+                    && until.is_some_and(|u| u > now_unix)
+                {
+                    provider_cooldowns.insert(provider, reason.unwrap().to_owned());
+                }
+            }
+        }
+
+        let pool_dir = default_gate_pool_dir();
+        let history_dir = default_gate_history_dir();
+        let mut snap = collect_diagnostic_snapshot(
+            now,
+            &self.deps.config.state,
+            self.deps.config.min_free_disk_bytes,
+            execution_hold,
+            &runs,
+            &pending_slots,
+            &land_entries,
+            &policy,
+            &prefs,
+            &live_providers,
+            &provider_cooldowns,
+            pool_dir.as_deref(),
+            history_dir.as_deref(),
+        );
+        let alerts = evaluate_tripwire(&snap);
+        if allow_hygiene_trigger && alerts.iter().any(|a| a.code == "disk_pressure") {
+            self.maybe_spawn_disk_pressure_worktree_sweep().await;
+        }
+
+        let Some(trigger) = decide_ai_wakeup(&state, &alerts, force, now) else {
+            let stamp = now_stamp.clone();
+            return self
+                .update_builder_watcher_atomic(move |cur| {
+                    cur.last_tripwire_at = Some(stamp.clone());
+                    cur.last_status = Some("healthy".to_owned());
+                    cur.last_error = None;
+                    cur.prune_history(now);
+                })
+                .await;
+        };
+
+        let trigger_label = trigger.label();
+        let (provider, model, mode) = match select_watcher_actor(
+            &state.config,
+            &policy,
+            &prefs,
+            &live_providers,
+            &provider_cooldowns,
+        ) {
+            Ok(choice) => choice,
+            Err(err) => {
+                let stamp = now_stamp.clone();
+                let trig = trigger_label.clone();
+                let err_msg = err.to_string();
+                return self
+                    .update_builder_watcher_atomic(move |cur| {
+                        cur.last_tripwire_at = Some(stamp.clone());
+                        cur.last_ai_run_at = Some(stamp.clone());
+                        cur.last_trigger = Some(trig.clone());
+                        cur.last_status = Some("error".to_owned());
+                        cur.last_error = Some(err_msg.clone());
+                    })
+                    .await;
+            }
+        };
+
+        let watcher_run_uuid = Uuid::new_v4();
+        let watcher_run_id = watcher_run_uuid.to_string();
+        std::fs::create_dir_all(&self.deps.config.state)?;
+        let schema_path = self
+            .deps
+            .config
+            .state
+            .join(format!("builder-watcher-schema-{watcher_run_uuid}.json"));
+        std::fs::write(&schema_path, serde_json::to_vec(&watcher_verdict_schema())?)?;
+
+        let prompt = build_watcher_prompt(&snap, &alerts, &trigger, state.config.mode);
+        let session_result = self
+            .deps
+            .paseo
+            .launch_builder_watcher(&LaunchWatcherRequest {
+                run_id: watcher_run_uuid,
+                provider: provider.clone(),
+                model: model.clone(),
+                mode,
+                cwd: self.deps.config.state.clone(),
+                prompt,
+                title: format!("Builder watcher · {trigger_label}"),
+                schema_path: schema_path.clone(),
+                wait_timeout: "5m".to_owned(),
+                extra_labels: vec![
+                    (
+                        "order-up.watcher-mode".to_owned(),
+                        state.config.mode.as_str().to_owned(),
+                    ),
+                    ("order-up.watcher-trigger".to_owned(), trigger_label.clone()),
+                ],
+            })
+            .await;
+        let _ = std::fs::remove_file(&schema_path);
+
+        let session_result = match session_result {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = self.deps.paseo.stop_run(watcher_run_uuid).await;
+                let stamp = now_stamp.clone();
+                let trig = trigger_label.clone();
+                let err_msg = format!("Paseo watcher session failed: {err}");
+                return self
+                    .update_builder_watcher_atomic(move |cur| {
+                        cur.last_tripwire_at = Some(stamp.clone());
+                        cur.last_ai_run_at = Some(stamp.clone());
+                        cur.last_trigger = Some(trig.clone());
+                        cur.last_status = Some("error".to_owned());
+                        cur.last_error = Some(err_msg.clone());
+                    })
+                    .await;
+            }
+        };
+
+        let paseo_agent_id = session_result.agent_id.map(|id| id.to_string());
+        let verdict = match parse_watcher_verdict(&session_result.payload) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(aid) = session_result.agent_id {
+                    let _ = self.deps.paseo.archive_agent(aid).await;
+                }
+                let stamp = now_stamp.clone();
+                let trig = trigger_label.clone();
+                let err_msg = err.to_string();
+                return self
+                    .update_builder_watcher_atomic(move |cur| {
+                        cur.last_tripwire_at = Some(stamp.clone());
+                        cur.last_ai_run_at = Some(stamp.clone());
+                        cur.last_trigger = Some(trig.clone());
+                        cur.last_status = Some("error".to_owned());
+                        cur.last_error = Some(err_msg.clone());
+                    })
+                    .await;
+            }
+        };
+
+        // Re-read latest config, builder reservation, and execution hold after the LLM session
+        // so concurrent operator changes (pause, switch to shadow, hold, reservation) take effect immediately.
+        let mut working_state = self.load_builder_watcher_state().await;
+        let latest_mode = working_state.config.mode;
+        let reserved_now =
+            is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await;
+        let hold_now = self
+            .deps
+            .db
+            .setting_value("execution_hold")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        snap.execution_hold = hold_now || reserved_now;
+
+        // Tier 0: Validate and either log (shadow) or execute (remediate) bounded actions.
+        let mut action_records: Vec<WatcherActionRecord> = Vec::new();
+        let mut planned_count = 0usize;
+        let mut executed_count = 0usize;
+        let mut planned_cooldowns: BTreeSet<String> = BTreeSet::new();
+        let mut new_cooldowns: BTreeMap<String, String> = BTreeMap::new();
+        let mut new_remediation_stamps: Vec<String> = Vec::new();
+        for rem in &verdict.remediations {
+            match validate_remediation(
+                rem,
+                &snap,
+                &working_state,
+                &runs,
+                self.deps.config.limits.max_attempts,
+                planned_count,
+                &planned_cooldowns,
+                now,
+            ) {
+                RemediationCheck::Reject(why) => {
+                    action_records.push(WatcherActionRecord {
+                        action: rem.action.clone(),
+                        target: rem.target.clone(),
+                        session: rem.session.clone(),
+                        reason: rem.reason.clone(),
+                        outcome: "rejected".to_owned(),
+                        detail: Some(why),
+                    });
+                }
+                RemediationCheck::Allow { cooldown_key } => {
+                    planned_count += 1;
+                    planned_cooldowns.insert(cooldown_key.clone());
+                    apply_planned_remediation_to_snapshot(rem, &mut snap);
+                    match latest_mode {
+                        WatcherMode::Shadow => {
+                            action_records.push(WatcherActionRecord {
+                                action: rem.action.clone(),
+                                target: rem.target.clone(),
+                                session: rem.session.clone(),
+                                reason: rem.reason.clone(),
+                                outcome: "shadow_would_execute".to_owned(),
+                                detail: None,
+                            });
+                        }
+                        WatcherMode::Remediate => {
+                            match self.execute_watcher_remediation(rem, &policy).await {
+                                Ok(msg) => {
+                                    executed_count += 1;
+                                    new_cooldowns.insert(cooldown_key, now_stamp.clone());
+                                    new_remediation_stamps.push(now_stamp.clone());
+                                    action_records.push(WatcherActionRecord {
+                                        action: rem.action.clone(),
+                                        target: rem.target.clone(),
+                                        session: rem.session.clone(),
+                                        reason: rem.reason.clone(),
+                                        outcome: "executed".to_owned(),
+                                        detail: Some(msg),
+                                    });
+                                }
+                                Err(err) => {
+                                    action_records.push(WatcherActionRecord {
+                                        action: rem.action.clone(),
+                                        target: rem.target.clone(),
+                                        session: rem.session.clone(),
+                                        reason: rem.reason.clone(),
+                                        outcome: "failed".to_owned(),
+                                        detail: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 1: File deduplicated `factory-proposed` systemic bottleneck issues.
+        let prev_filed_keys: BTreeSet<String> =
+            working_state.filed_fingerprints.keys().cloned().collect();
+        let issues_filed = file_proposed_issues(
+            self.deps.tracker.as_ref(),
+            &self.deps.config.report_project,
+            &verdict.proposed_issues,
+            &mut working_state,
+            now,
+        )
+        .await;
+        let new_filed: Vec<(String, crate::builder_watcher::FiledIssueRecord)> = working_state
+            .filed_fingerprints
+            .iter()
+            .filter(|(k, _)| !prev_filed_keys.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        // Tier 2: Escalate anything the watcher cannot safely fix to the owner in Paseo.
+        let prev_open_fps: BTreeSet<String> = working_state
+            .open_escalations()
+            .map(|e| e.fingerprint.clone())
+            .collect();
+        let escalations_raised = record_escalations(
+            self.deps.tracker.as_ref(),
+            &self.deps.config.report_project,
+            &self.deps.config.owner,
+            &verdict.escalations,
+            &watcher_run_id,
+            paseo_agent_id.as_deref(),
+            &mut working_state,
+            now,
+        )
+        .await;
+        let new_escalations: Vec<crate::builder_watcher::WatcherEscalation> = working_state
+            .active_escalations
+            .iter()
+            .filter(|e| !e.dismissed && !prev_open_fps.contains(&e.fingerprint))
+            .cloned()
+            .collect();
+
+        // Keep Paseo tidy: archive quiet watcher threads; leave escalation threads visible in Paseo.
+        if escalations_raised.is_empty() {
+            if let Some(aid) = session_result.agent_id {
+                let _ = self.deps.paseo.archive_agent(aid).await;
+            }
+        }
+
+        let run_status = if !escalations_raised.is_empty() {
+            "escalated".to_owned()
+        } else if executed_count > 0 {
+            "remediated".to_owned()
+        } else if !action_records.is_empty() || !issues_filed.is_empty() {
+            "shadow_findings".to_owned()
+        } else {
+            verdict.status.clone()
+        };
+
+        let is_audit_run = matches!(
+            trigger,
+            WakeupTrigger::PeriodicAudit | WakeupTrigger::Manual
+        );
+        let run_record = WatcherRunRecord {
+            run_id: watcher_run_id,
+            at: now_stamp.clone(),
+            trigger: trigger_label.clone(),
+            mode: latest_mode,
+            status: run_status.clone(),
+            provider: Some(provider),
+            model: Some(model),
+            summary: verdict.summary.clone(),
+            tripwire_codes: alerts.into_iter().map(|a| a.code).collect(),
+            actions: action_records,
+            issues_filed,
+            escalations_raised: escalations_raised.clone(),
+            paseo_agent_id,
+        };
+        let summary_copy = verdict.summary;
+
+        // Atomically merge pass outputs onto the latest DB state so concurrent `configure`
+        // or `dismiss_escalation` edits made during the LLM call are preserved.
+        let saved = self
+            .update_builder_watcher_atomic(move |cur| {
+                cur.last_tripwire_at = Some(now_stamp.clone());
+                cur.last_ai_run_at = Some(now_stamp.clone());
+                if is_audit_run {
+                    cur.last_audit_at = Some(now_stamp.clone());
+                }
+                cur.last_trigger = Some(trigger_label.clone());
+                cur.last_status = Some(run_status.clone());
+                cur.last_summary = Some(summary_copy.clone());
+                cur.last_error = None;
+                for (k, v) in &new_cooldowns {
+                    cur.action_cooldowns.insert(k.clone(), v.clone());
+                }
+                cur.recent_remediation_timestamps
+                    .extend(new_remediation_stamps.iter().cloned());
+                for (k, v) in &new_filed {
+                    cur.filed_fingerprints.insert(k.clone(), v.clone());
+                }
+                for esc in &new_escalations {
+                    cur.active_escalations
+                        .retain(|e| e.fingerprint != esc.fingerprint);
+                    cur.active_escalations.insert(0, esc.clone());
+                }
+                cur.push_run(run_record.clone());
+                cur.prune_history(now);
+            })
+            .await?;
+
+        // Immediately refresh `order_up_board` when an escalation was raised so Paseo notifies right away.
+        if !escalations_raised.is_empty() {
+            let _ = self.refresh_workstreams_board(now).await;
+        }
+        Ok(saved)
+    }
+
+    async fn execute_watcher_remediation(
+        &self,
+        rem: &crate::builder_watcher::ProposedRemediation,
+        policy: &crate::config::AgentPolicy,
+    ) -> Result<String> {
+        match rem.action.as_str() {
+            "prefer_provider" | "disable_provider" => {
+                let op = rem.action.clone();
+                let target = rem.target.clone();
+                let policy_for_tx = policy.clone();
+                self.deps
+                    .db
+                    .update_setting_atomic("agents".to_owned(), move |prev| {
+                        let mut prefs = policy_for_tx.effective_preferences(prev.as_ref());
+                        let resolved =
+                            policy_for_tx
+                                .resolve_provider_name(&target)
+                                .ok_or_else(|| {
+                                    order_up_core::OrderUpError::InvalidData(format!(
+                                        "Unknown provider: {target}"
+                                    ))
+                                })?;
+                        if op == "prefer_provider" {
+                            prefs.disabled.retain(|p| p != &resolved);
+                            prefs.order.retain(|p| p != &resolved);
+                            prefs.order.insert(0, resolved);
+                        } else {
+                            if !prefs.disabled.contains(&resolved) {
+                                prefs.disabled.push(resolved.clone());
+                            }
+                            if prefs.coder.as_deref() == Some(resolved.as_str()) {
+                                prefs.coder = None;
+                            }
+                            if prefs.reviewer.as_deref() == Some(resolved.as_str()) {
+                                prefs.reviewer = None;
+                            }
+                        }
+                        prefs = policy_for_tx.effective_preferences(Some(
+                            &serde_json::to_value(&prefs).unwrap_or(Value::Null),
+                        ));
+                        prefs.revision += 1;
+                        let val = serde_json::to_value(&prefs)
+                            .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val, ()))
+                    })
+                    .await?;
+                Ok(format!("Applied `{}` for `{}`.", rem.action, rem.target))
+            }
+            "release_coder_slot" => {
+                let session = rem
+                    .session
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Missing session UUID"))?;
+                self.deps
+                    .db
+                    .release_coder_slot(rem.target.clone(), session.to_owned())
+                    .await?;
+                Ok(format!(
+                    "Released orphaned coder slot `{session}` for run `{}`.",
+                    rem.target
+                ))
+            }
+            "retry_run" => {
+                let run = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .run_by_id(&rem.target)
+                    .await?
+                    .ok_or_else(|| anyhow!("Run not found"))?;
+                let issue = self.deps.tracker.issue(run.issue_id, None).await?;
+                let registry = self.deps.config.load_registry();
+                let profile = registry
+                    .targets
+                    .get(&run.target_id)
+                    .ok_or_else(|| anyhow!("Target not enrolled"))?;
+                self.deps
+                    .db
+                    .queue_retry(
+                        run.id.clone(),
+                        self.deps.config.limits.max_attempts as i64,
+                        profile.digest(),
+                        issue_fingerprint(&issue),
+                    )
+                    .await?;
+                Ok(format!("Queued bounded retry for run `{}`.", rem.target))
+            }
+            other => bail!("Unsupported remediation action: {other}"),
+        }
+    }
+
+    async fn rpc_builder_watcher(&self, request: &Value) -> Result<Value> {
+        let operation = request
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        match operation {
+            "status" => {
+                let state = self.load_builder_watcher_state().await;
+                Ok(json!({ "builder_watcher": state }))
+            }
+            "configure" => {
+                let seed = self.deps.config.builder_watcher.clone();
+                let req_clone = request.clone();
+                let updated = self
+                    .deps
+                    .db
+                    .update_setting_atomic(BUILDER_WATCHER_SETTING_KEY.to_owned(), move |prev| {
+                        let mut state =
+                            BuilderWatcherState::from_setting_or_default(prev, seed.as_ref());
+                        if let Some(enabled) = req_clone.get("enabled").and_then(Value::as_bool) {
+                            state.config.enabled = enabled;
+                        }
+                        if let Some(mode_str) = req_clone.get("mode").and_then(Value::as_str) {
+                            state.config.mode = match mode_str {
+                                "shadow" => WatcherMode::Shadow,
+                                "remediate" => WatcherMode::Remediate,
+                                other => {
+                                    return Err(order_up_core::OrderUpError::InvalidData(format!(
+                                        "Invalid builder watcher mode: {other}"
+                                    )));
+                                }
+                            };
+                        }
+                        if let Some(v) = req_clone
+                            .get("tripwire_interval_secs")
+                            .and_then(Value::as_u64)
+                        {
+                            state.config.tripwire_interval_secs = v;
+                        }
+                        if let Some(v) =
+                            req_clone.get("audit_interval_secs").and_then(Value::as_u64)
+                        {
+                            state.config.audit_interval_secs = v;
+                        }
+                        if let Some(v) = req_clone
+                            .get("anomaly_cooldown_secs")
+                            .and_then(Value::as_u64)
+                        {
+                            state.config.anomaly_cooldown_secs = v;
+                        }
+                        if let Some(v) = req_clone
+                            .get("max_remediations_per_hour")
+                            .and_then(Value::as_u64)
+                        {
+                            state.config.max_remediations_per_hour = v as usize;
+                        }
+                        if let Some(v) = req_clone.get("max_issues_per_day").and_then(Value::as_u64)
+                        {
+                            state.config.max_issues_per_day = v as usize;
+                        }
+                        if let Some(provider_val) = req_clone.get("provider") {
+                            state.config.provider = provider_val
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                        }
+                        if let Some(model_val) = req_clone.get("model") {
+                            state.config.model = model_val
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                        }
+                        state.config = state.config.clamped();
+                        let val = serde_json::to_value(&state)
+                            .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val, state))
+                    })
+                    .await?;
+                // Reset next tripwire timer so enabling takes effect promptly.
+                self.tick_state.lock().await.next_builder_watcher = None;
+                let msg = if updated.config.enabled {
+                    format!(
+                        "Builder watcher enabled ({} mode).",
+                        updated.config.mode.as_str()
+                    )
+                } else {
+                    "Builder watcher paused.".to_owned()
+                };
+                Ok(json!({ "builder_watcher": updated, "message": msg }))
+            }
+            "run_now" => {
+                let sync = request
+                    .get("sync")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if sync {
+                    let state = self.run_builder_watcher_pass(true).await?;
+                    return Ok(json!({
+                        "builder_watcher": state,
+                        "message": "Builder watcher review finished.",
+                    }));
+                }
+                let mut st = self.tick_state.lock().await;
+                if st
+                    .builder_watcher_task
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    st.builder_watcher_task = None;
+                }
+                if st.builder_watcher_task.is_some() {
+                    drop(st);
+                    let state = self.load_builder_watcher_state().await;
+                    return Ok(json!({
+                        "builder_watcher": state,
+                        "message": "Builder watcher review is already running.",
+                    }));
+                }
+                let ctrl = self.clone();
+                let handle = tokio::spawn(async move {
+                    if let Err(err) = ctrl.run_builder_watcher_pass(true).await {
+                        tracing::warn!(error = %err, "order-up-controller: manual builder watcher run failed");
+                    }
+                });
+                st.builder_watcher_task = Some(handle);
+                drop(st);
+                let state = self.load_builder_watcher_state().await;
+                Ok(json!({
+                    "builder_watcher": state,
+                    "message": "Builder watcher review started.",
+                }))
+            }
+            "dismiss_escalation" => {
+                let target = request
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .or_else(|| request.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Missing escalation fingerprint or id"))?
+                    .to_owned();
+                let seed = self.deps.config.builder_watcher.clone();
+                let now_stamp = format_rfc3339(self.deps.db.now());
+                let (updated, to_archive) = self
+                    .deps
+                    .db
+                    .update_setting_atomic(BUILDER_WATCHER_SETTING_KEY.to_owned(), move |prev| {
+                        let mut state =
+                            BuilderWatcherState::from_setting_or_default(prev, seed.as_ref());
+                        let mut found = false;
+                        let mut dismissed_agents = Vec::new();
+                        for esc in &mut state.active_escalations {
+                            if esc.fingerprint == target || esc.id == target {
+                                esc.dismissed = true;
+                                esc.dismissed_at = Some(now_stamp.clone());
+                                if let Some(ref aid) = esc.paseo_agent_id {
+                                    dismissed_agents.push(aid.clone());
+                                }
+                                found = true;
+                            }
+                        }
+                        if !found {
+                            return Err(order_up_core::OrderUpError::NotFound(format!(
+                                "Watcher escalation `{target}` not found"
+                            )));
+                        }
+                        let still_open_agents: BTreeSet<&str> = state
+                            .open_escalations()
+                            .filter_map(|e| e.paseo_agent_id.as_deref())
+                            .collect();
+                        dismissed_agents.retain(|a| !still_open_agents.contains(a.as_str()));
+                        let val = serde_json::to_value(&state)
+                            .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val, (state, dismissed_agents)))
+                    })
+                    .await?;
+                // Archive the escalation's Paseo session so it doesn't resurface as a ghost `YOUR CALL` card.
+                for aid_str in to_archive {
+                    if let Ok(aid) = Uuid::parse_str(&aid_str) {
+                        let _ = self.deps.paseo.archive_agent(aid).await;
+                    }
+                }
+                let _ = self.refresh_workstreams_board(self.deps.db.now()).await;
+                Ok(json!({
+                    "builder_watcher": updated,
+                    "message": "Escalation dismissed.",
+                }))
+            }
+            other => bail!("Unknown builder_watcher operation: {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecuteSplitRequest {
+    pub order_id: String,
+    pub expected_rev: i64,
+    pub actor: order_up_core::Actor,
+    pub reason: String,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HealthStatus {
+    pub worker_ready: bool,
+    pub controller_live: bool,
+    pub message: String,
+}
+
+pub fn issue_fingerprint(issue: &Issue) -> String {
+    let payload = format!(
+        "{}\n{}",
+        issue.title.trim(),
+        issue.description.as_deref().unwrap_or_default().trim()
+    );
+    hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+fn synthetic_trackerless_issue_id(run_uuid: Uuid) -> i64 {
+    let bytes = run_uuid.as_bytes();
+    let raw = u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    // Keep within JS Number.MAX_SAFE_INTEGER (53-bit signed safe range) for JSON UI clients.
+    let positive = (raw & 0x000f_ffff_ffff_ffff).max(1);
+    -(positive as i64)
+}
+
+fn validate_trackerless_identifier(ident: &str) -> Result<()> {
+    let ok = !ident.is_empty()
+        && ident.len() <= 48
+        && ident
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        bail!(
+            "identifier `{ident}` must start with an alphanumeric character and contain 1-48 ASCII letters, digits, hyphens, or underscores."
+        );
+    }
+    Ok(())
+}
+
+fn parse_regression_fix_task_spec(task_val: &Value) -> Result<String> {
+    let obj = task_val
+        .as_object()
+        .ok_or_else(|| anyhow!("Structured task payload must be a JSON object."))?;
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if kind != REGRESSION_FIX_TASK {
+        bail!("Structured maintenance tasks are not enabled on this controller yet.");
+    }
+    let test = obj
+        .get("test")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or_else(|| anyhow!("regression-fix task requires an exact Rust test name (`test`)."))?;
+    let valid_test = test.split("::").all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    });
+    if !valid_test {
+        bail!("Invalid exact Rust test name `{test}` for regression-fix task.");
+    }
+    let workspace = obj
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
+    let valid_ws = workspace == "."
+        || (workspace.len() <= 200
+            && workspace.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            }));
+    if !valid_ws {
+        bail!("Invalid workspace `{workspace}` for regression-fix task.");
+    }
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("kind".into(), json!(REGRESSION_FIX_TASK));
+    inputs.insert("workspace".into(), json!(workspace));
+    inputs.insert("test".into(), json!(test));
+    if let Some(report) = obj
+        .get("report")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if report.len() > 8192 {
+            bail!("regression-fix task report exceeds 8 KiB.");
+        }
+        inputs.insert("report".into(), json!(report));
+    }
+    Ok(serde_json::to_string(&json!({ "inputs": inputs }))?)
+}
+
+fn validate_safe_branch(branch: &str) -> Result<()> {
+    let ok = !branch.is_empty()
+        && branch.len() <= 200
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+    if !ok {
+        bail!("branch `{branch}` is not a safe Git branch name.");
+    }
+    Ok(())
+}
+
+fn trackerless_fingerprint(target_id: &str, title: &str, instructions: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(target_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(title.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(instructions.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn req_str<'a>(val: &'a Value, key: &str) -> Result<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing string field `{key}`"))
+}
+
+fn read_log_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes as u64);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+impl Controller {
+    /// Return the current advisor routing policy and remaining call budget for `run_id`.
+    pub async fn advisor_budget(
+        &self,
+        run_id: &str,
+    ) -> Result<crate::advisor::AdvisorBudgetStatus> {
+        let policy = self.deps.config.load_agent_policy();
+        crate::advisor::advisor_budget_for_run(&self.deps.db, &policy, run_id).await
+    }
+
+    /// Execute a budget-checked, cross-provider advisor consultation for an active run.
+    pub async fn consult_advisor(
+        &self,
+        req: crate::advisor::ConsultAdvisorRequest,
+    ) -> Result<crate::advisor::ConsultAdvisorResponse> {
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(&req.run_id)
+            .await?
+            .ok_or_else(|| anyhow!("Unknown run `{}`", req.run_id))?;
+        let policy = self.deps.config.load_agent_policy();
+        let (_, providers) = self.live_paseo_providers(false).await;
+        let available: BTreeSet<String> = providers
+            .into_iter()
+            .filter(|p| p.is_available())
+            .map(|p| p.provider)
+            .collect();
+        let now_unix = self.deps.db.now().unix_timestamp() as f64;
+        let mut cooldowns = BTreeSet::new();
+        for provider in policy.providers.keys() {
+            let key = format!("provider_cooldown:{provider}");
+            if let Ok(Some(val)) = self.deps.db.setting_value(&key).await {
+                if val
+                    .get("until")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|u| u > now_unix)
+                {
+                    cooldowns.insert(provider.clone());
+                }
+            }
+        }
+        crate::advisor::ensure_active_run_for_advisor(&run)?;
+        let checkout = crate::advisor::resolve_run_checkout_dir(&self.deps.config.state, &run);
+        anyhow::ensure!(
+            checkout.is_dir() && checkout.join(".git").exists(),
+            "Active git checkout for run `{}` (attempt {}) does not exist",
+            run.id,
+            run.attempt
+        );
+        crate::advisor::consult_advisor_for_run(
+            &self.deps.db,
+            self.deps.paseo.as_ref(),
+            &policy,
+            &available,
+            &cooldowns,
+            &run,
+            &checkout,
+            &req,
+        )
+        .await
+    }
+
+    /// Persists an explicit coder milestone checkpoint (via MCP tool `save_checkpoint`)
+    /// along with a non-destructive worktree or remote snapshot (`LAB-173`).
+    pub async fn save_checkpoint(
+        &self,
+        req: crate::advisor_mcp::SaveCheckpointRequest,
+    ) -> Result<crate::advisor_mcp::SaveCheckpointResponse> {
+        let run_id = req.run_id.trim();
+        if run_id.is_empty() {
+            bail!("save_checkpoint requires non-empty `run_id`");
+        }
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(run_id)
+            .await?
+            .ok_or_else(|| anyhow!("Run `{run_id}` not found"))?;
+        crate::advisor::ensure_active_run_for_advisor(&run)?;
+
+        let payload_json = serde_json::to_string(&json!({
+            "completed_steps": req.completed_steps,
+            "verified_checks": req.verified_checks,
+            "next_step": req.next_step,
+            "blockers": req.blockers,
+            "branch": req.branch,
+            "head": req.head,
+        }))?;
+        let event_id = format!("mcp:checkpoint:{}:{}", run.attempt, Uuid::new_v4());
+        let _ = self
+            .deps
+            .db
+            .append_attempt_events(
+                run.id.clone(),
+                run.attempt,
+                vec![order_up_db::RecordAttemptEventRequest {
+                    ts: None,
+                    source: "mcp_checkpoint".to_owned(),
+                    kind: "checkpoint".to_owned(),
+                    tool_name: Some("save_checkpoint".to_owned()),
+                    target: req.next_step.clone(),
+                    status: Some("ok".to_owned()),
+                    summary: payload_json,
+                    digest: req.head.clone(),
+                    source_event_id: event_id,
+                }],
+            )
+            .await?;
+
+        let session = self
+            .deps
+            .db
+            .coding_session(&run.id, run.attempt)
+            .await
+            .ok()
+            .flatten();
+        let base_sha = session
+            .as_ref()
+            .map(|s| s.base.as_str())
+            .or(run.base.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        let ctx = self.pipeline_context();
+        let repo = ctx.run_work_dir(&run.id, run.attempt);
+
+        let cp_id = if ctx.is_remote_runtime() {
+            let sandbox = match (
+                ctx.sandbox_control.as_ref(),
+                session.as_ref().map(|s| s.session.as_str()),
+            ) {
+                (Some(sc), Some(sid)) => sc.checkpoint_status(sid).await.ok().flatten(),
+                _ => None,
+            };
+            crate::checkpoints::capture_remote_checkpoint(
+                &self.deps.db,
+                crate::checkpoints::RemoteCheckpointCaptureParams {
+                    run: &run,
+                    base_sha: &base_sha,
+                    trigger: "mcp",
+                    provider: session.as_ref().map(|s| s.provider.as_str()),
+                    model: session.as_ref().map(|s| s.model.as_str()),
+                    last_error: None,
+                    sandbox: sandbox.as_ref(),
+                    remote_branch: req.branch.as_deref().or(run.published_branch.as_deref()),
+                    head_sha: req.head.as_deref().or(run.head.as_deref()),
+                    tree_sha: run.tree.as_deref(),
+                },
+            )
+            .await?
+        } else {
+            crate::checkpoints::capture_local_worktree_checkpoint(
+                self.deps.runner.as_ref(),
+                &self.deps.db,
+                crate::checkpoints::LocalCheckpointCaptureParams {
+                    run: &run,
+                    repo: &repo,
+                    inputs_dir: &self.deps.inputs_dir,
+                    base_sha: &base_sha,
+                    trigger: "mcp",
+                    provider: session.as_ref().map(|s| s.provider.as_str()),
+                    model: session.as_ref().map(|s| s.model.as_str()),
+                    last_error: None,
+                    skip_if_tree_unchanged: false,
+                },
+            )
+            .await?
+        };
+        let cp_id = cp_id.ok_or_else(|| {
+            anyhow!("Checkpoint storage is unavailable (database requires migration 0013)")
+        })?;
+        let storage_kind = self
+            .deps
+            .db
+            .latest_run_checkpoint(&run.id, Some(run.attempt))
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.storage_kind)
+            .unwrap_or_else(|| "metadata_only".to_owned());
+
+        Ok(crate::advisor_mcp::SaveCheckpointResponse {
+            checkpoint_id: cp_id,
+            run_id: run.id,
+            attempt: run.attempt,
+            storage_kind,
+            recorded_steps: req.completed_steps.len(),
+            recorded_checks: req.verified_checks.len(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::advisor_mcp::AdvisorMcpBackend for Controller {
+    async fn consult_advisor(
+        &self,
+        req: crate::advisor::ConsultAdvisorRequest,
+    ) -> Result<crate::advisor::ConsultAdvisorResponse> {
+        Controller::consult_advisor(self, req).await
+    }
+
+    async fn advisor_budget(&self, run_id: &str) -> Result<crate::advisor::AdvisorBudgetStatus> {
+        Controller::advisor_budget(self, run_id).await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        req: crate::advisor_mcp::SaveCheckpointRequest,
+    ) -> Result<crate::advisor_mcp::SaveCheckpointResponse> {
+        Controller::save_checkpoint(self, req).await
+    }
+}

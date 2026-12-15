@@ -1,0 +1,421 @@
+{ pkgs, factoryModule, daemon, antigravity, opencode }:
+let
+  agyHandshake = pkgs.writeText "agy-acp-handshake.py" ''
+    import json, subprocess, sys
+    proc = subprocess.Popen(
+        ["factory-coder-antigravity-real", "acp", "--disable-telemetry"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    def rpc(id_, method, params):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("agy acp exited: " + proc.stderr.read())
+            msg = json.loads(line)
+            if msg.get("id") == id_:
+                return msg
+    try:
+        init = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        assert "Antigravity" in init["result"]["agentInfo"]["name"], init
+        methods = [m["id"] for m in init["result"].get("authMethods", [])]
+        assert "oauth-personal" in methods, init
+        sess = rpc(2, "session/new", {"cwd": sys.argv[1], "mcpServers": []})
+        # Offline VM has no Google OAuth token; session/new must return a clean ACP auth error (no keyring crash).
+        assert "error" in sess, sess
+        print("agy real acp ok:", methods)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+  '';
+
+  ocHandshake = pkgs.writeText "oc-pty-handshake.py" ''
+    import fcntl, os, pty, re, select, subprocess, termios, time
+    pw = "fixture-opencode-password-0123456789"
+    master, slave = pty.openpty()
+    env = dict(os.environ, OPENCODE_PASSWORD=pw)
+    def attach_tty():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    srv = subprocess.Popen(
+        ["factory-coder-opencode-real", "serve", "--hostname", "127.0.0.1", "--port", "0"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, preexec_fn=attach_tty,
+    )
+    os.close(slave)
+    buf = b""
+    url = None
+    deadline = time.monotonic() + 30.0
+    try:
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                m = re.search(rb"http://127\.0\.0\.1:(\d+)", buf)
+                if m:
+                    url = m.group(0).decode("ascii")
+                    break
+        assert url, buf.decode("utf-8", "replace")
+        out = subprocess.check_output(["${opencode}/bin/opencode", "--server", url, "models"], env=env, text=True, timeout=60)
+        assert "openrouter/kimi-k3-fireworks-us" in out, out
+    finally:
+        try:
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        srv.wait(timeout=10)
+    print("opencode real pty ok")
+  '';
+
+  probeBin = exe: pkgs.writeScriptBin exe ''
+    #!${pkgs.python3}/bin/python3 -I
+    import http.server, json, os, socket, ssl, subprocess, sys, threading
+    from pathlib import Path
+
+    if sys.argv[1:] == ["--version"]:
+        print("${exe} probe 1.0.0")
+        sys.exit(0)
+
+    if sys.argv[1:2] == ["listen-check"]:
+        # Verify an opencode-style localhost listener can reply to an operator client
+        # (ct state established,related) while outbound connects to another local port fail.
+        port_file = Path(sys.argv[2])
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"opencode-loopback-ok")
+            def log_message(self, *args):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port_file.write_text(str(srv.server_port))
+        srv.handle_request()
+        srv.server_close()
+        sys.exit(0)
+
+    if sys.argv[1:2] == ["tcp-probe"]:
+        host, port = sys.argv[2], int(sys.argv[3])
+        s = socket.socket()
+        s.settimeout(2)
+        try:
+            s.connect((host, port))
+            print("CONNECTED")
+            sys.exit(0)
+        except OSError as exc:
+            print(f"REFUSED:{exc}")
+            sys.exit(1)
+        finally:
+            s.close()
+
+    if sys.argv[1:2] == ["https-via-proxy"]:
+        host = sys.argv[2]
+        res = subprocess.run(
+            ["${pkgs.curl}/bin/curl", "-sS", "--fail", "-k", "--max-time", "10",
+             "--proxy", os.environ["HTTPS_PROXY"], f"https://{host}/health.txt"],
+            capture_output=True, text=True,
+        )
+        print(json.dumps({"rc": res.returncode, "out": res.stdout.strip(), "err": res.stderr.strip()}))
+        sys.exit(res.returncode)
+
+    if sys.argv[1:2] == ["acp"] or sys.argv[1:2] == ["--acp"]:
+        # Minimal ACP handshake for Paseo probe if invoked.
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if msg.get("method") == "initialize":
+                reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "${exe}", "version": "1.0.0"}
+                }}
+                print(json.dumps(reply), flush=True)
+            elif msg.get("method") == "session/new":
+                reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "sessionId": "probe-session", "modes": {"currentModeId": "plan", "availableModes": [{"id": "plan", "name": "Plan"}]}
+                }}
+                print(json.dumps(reply), flush=True)
+        sys.exit(0)
+
+    home = Path.home()
+    info = {
+        "exe": "${exe}",
+        "uid": os.getuid(),
+        "proxy": os.environ.get("HTTPS_PROXY"),
+        "no_proxy": os.environ.get("NO_PROXY"),
+        "agy_file_storage": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+        "ssh_connection": bool(os.environ.get("SSH_CONNECTION")),
+        "agy_settings": (home / ".gemini" / "antigravity-cli" / "settings.json").read_text()
+            if (home / ".gemini" / "antigravity-cli" / "settings.json").is_file() else None,
+        "opencode_config": Path("/etc/opencode/config.json").read_text()
+            if Path("/etc/opencode/config.json").is_file() else None,
+        "opencode_key": Path("/etc/opencode-api-key").read_text()
+            if Path("/etc/opencode-api-key").is_file() else None,
+        "opencode_disable_fetch": os.environ.get("OPENCODE_DISABLE_MODELS_FETCH"),
+        "gemini_settings": Path("/etc/gemini-cli/system-settings.json").read_text()
+            if Path("/etc/gemini-cli/system-settings.json").is_file() else None,
+        "gemini_key": os.environ.get("GEMINI_API_KEY"),
+        "no_browser": os.environ.get("NO_BROWSER"),
+        "host_marker": Path("/run/host-marker").exists(),
+    }
+    print(json.dumps(info))
+  '';
+
+  paseoPatchFixture = pkgs.writeText "patch-env-fixture.mjs" ''
+    import { randomUUID } from "node:crypto";
+    import { homedir } from "node:os";
+    import { join } from "node:path";
+    import { createHostClient } from "${daemon}/lib/paseo/packages/client/dist/node/index.js";
+    import { readLocalCredentialForTarget } from "${daemon}/lib/paseo/packages/server/dist/server/server/daemon-instance.js";
+
+    const target = "127.0.0.1:6767";
+    const credential = readLocalCredentialForTarget(join(homedir(), ".paseo"), target);
+    const client = createHostClient(target, {
+      clientId: randomUUID(), clientType: "cli", appVersion: "${daemon.version}",
+      localCredential: () => credential, reconnect: { enabled: false },
+    });
+    try {
+      await client.connect();
+      await client.patchDaemonConfig({
+        providers: {
+          "factory-antigravity": { env: { EXTRA_OPERATOR_VAR: "1" } },
+          "factory-openrouter": { options: { permission: { bash: "allow" } } },
+        },
+      });
+    } finally {
+      await client.close();
+    }
+  '';
+
+  policyCheck = pkgs.writeText "check-v2-policy.py" ''
+    import tomllib
+    from pathlib import Path
+
+    policy = tomllib.loads(Path("/etc/paseo-factory/agents.toml").read_text())
+    assert policy["version"] == 2, policy
+    assert policy["enrolled"] == ["factory-antigravity", "factory-openrouter"], policy["enrolled"]
+    assert policy["defaults"]["coder"] == ["factory-antigravity", "factory-openrouter", "factory-gemini", "factory-antigravity-real", "factory-opencode-real"], policy["defaults"]
+    providers = policy["providers"]
+    assert providers["factory-antigravity"]["adapter"] == "antigravity"
+    assert providers["factory-openrouter"]["adapter"] == "opencode"
+    assert providers["factory-gemini"]["adapter"] == "gemini"
+    assert providers["factory-antigravity"]["family"] == "google"
+    assert providers["factory-antigravity"]["model_families"]["claude-opus-5-5"] == "anthropic"
+    assert providers["factory-openrouter"]["family"] == "moonshotai"
+    assert providers["factory-openrouter"]["model_families"]["openrouter/google/gemini-pro"] == "google"
+    assert providers["factory-openrouter"].get("catalog") is True
+    print("v2 policy verified")
+  '';
+in pkgs.testers.runNixOSTest {
+  name = "factory-coder-adapters";
+  nodes.machine = {
+    imports = [ factoryModule ];
+    services.order-up = {
+      enable = true;
+      user = "operator";
+      paseo.package = daemon;
+      defaults.coder = [ "antigravity" "openrouter" "gemini" "antigravity-real" "opencode-real" ];
+      providers = {
+        antigravity = {
+          adapter = "antigravity";
+          package = probeBin "agy";
+          label = "Factory Antigravity";
+          family = "google";
+          models = [ "gemini-4-neon" "claude-opus-5-5" ];
+          reviewModel = "gemini-4-neon";
+          modelFamilies."claude-opus-5-5" = "anthropic";
+        };
+        antigravity-real = {
+          adapter = "antigravity";
+          package = antigravity;
+          enable = false;
+          label = "Factory Antigravity Real";
+          family = "google";
+          models = [ "gemini-4-neon" ];
+          reviewModel = "gemini-4-neon";
+        };
+        openrouter = {
+          adapter = "opencode";
+          package = probeBin "opencode";
+          label = "Factory OpenRouter";
+          family = "moonshotai";
+          catalog = true;
+          models = [ "openrouter/kimi-k3-fireworks-us" "openrouter/google/gemini-pro" ];
+          reviewModel = "openrouter/kimi-k3-fireworks-us";
+          modelFamilies."openrouter/google/gemini-pro" = "google";
+          opencodeProvider = "openrouter";
+          opencodeModels.kimi-k3-fireworks-us = {
+            modelID = "moonshotai/kimi-k3";
+            name = "Kimi K3 (Fireworks US, ZDR)";
+          };
+        };
+        opencode-real = {
+          adapter = "opencode";
+          package = opencode;
+          enable = false;
+          label = "Factory OpenCode Real";
+          family = "moonshotai";
+          models = [ "openrouter/kimi-k3-fireworks-us" ];
+          reviewModel = "openrouter/kimi-k3-fireworks-us";
+          opencodeProvider = "openrouter";
+          opencodeModels.kimi-k3-fireworks-us = {
+            modelID = "moonshotai/kimi-k3";
+            name = "Kimi K3 (Fireworks US, ZDR)";
+          };
+        };
+        gemini = {
+          adapter = "gemini";
+          package = probeBin "gemini";
+          enable = false;
+          label = "Factory Gemini";
+          family = "google";
+          models = [ "gemini-2.5-pro" ];
+          reviewModel = "gemini-2.5-pro";
+        };
+      };
+    };
+    system.stateVersion = "26.05";
+    virtualisation.memorySize = 2048;
+    users.users.operator = { isNormalUser = true; homeMode = "0700"; };
+    environment.systemPackages = [ pkgs.curl pkgs.openssl pkgs.jq ];
+    networking.hosts."192.0.2.44" = [
+      "accounts.google.com" "oauth2.googleapis.com" "www.googleapis.com" "daily-cloudcode-pa.googleapis.com"
+      "cloudcode-pa.googleapis.com" "aicode.googleapis.com"
+      "openrouter.ai" "generativelanguage.googleapis.com" "other.invalid"
+    ];
+    systemd.services.coder-test-tls = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        RuntimeDirectory = "coder-test-tls";
+        WorkingDirectory = "/run/coder-test-tls";
+        ExecStart = "${pkgs.openssl}/bin/openssl s_server -quiet -WWW -accept 0.0.0.0:443 -cert fixture.crt -key fixture.key";
+      };
+      preStart = ''
+        ${pkgs.iproute2}/bin/ip address replace 192.0.2.44/32 dev lo
+        ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+          -subj /CN=fixture -addext 'subjectAltName=DNS:www.googleapis.com,DNS:daily-cloudcode-pa.googleapis.com,DNS:aicode.googleapis.com,DNS:openrouter.ai,DNS:generativelanguage.googleapis.com,DNS:other.invalid,IP:192.0.2.44' \
+          -keyout fixture.key -out fixture.crt
+        echo order-up-adapter-fixture > health.txt
+      '';
+    };
+    systemd.services.paseo = {
+      wantedBy = [ "multi-user.target" ];
+      path = [ pkgs.procps ];
+      environment = { PASEO_HOME = "/home/operator/.paseo"; PASEO_LISTEN = "127.0.0.1:6767"; };
+      preStart = ''
+        mkdir -p "$PASEO_HOME"
+        if [ ! -f "$PASEO_HOME/config.json" ]; then
+          echo '{"pluginsEnabled":false}' >"$PASEO_HOME/config.json"
+        fi
+      '';
+      serviceConfig = { User = "operator"; ExecStart = "${daemon}/bin/paseo-server --no-relay"; };
+    };
+  };
+  testScript = ''
+    import json
+    machine.start()
+    machine.wait_for_unit("squid.service")
+    machine.wait_for_unit("nftables.service")
+    machine.wait_for_unit("coder-test-tls.service")
+    machine.wait_for_unit("factory-coder-providers.service", timeout=150)
+    machine.succeed("touch /run/host-marker")
+
+    operator = "runuser -u operator -- "
+
+    # 1. Verify version 2 agents.toml loads cleanly in the controller.
+    assert "v2 policy verified" in machine.succeed("${pkgs.python3}/bin/python3 ${policyCheck}")
+
+    # 2. Antigravity sandbox, managed settings, and proxy allowlist.
+    ag = json.loads(machine.succeed(operator + "factory-coder-antigravity"))
+    assert ag["agy_file_storage"] == "1" and ag["ssh_connection"] is True
+    assert ag["host_marker"] is False and ag["proxy"] == "http://127.0.0.1:841"
+    ag_settings = json.loads(ag["agy_settings"])
+    assert "read_url(*)" in ag_settings["permissions"]["deny"]
+    assert ag_settings["enableTerminalSandbox"] is False
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-antigravity https-via-proxy www.googleapis.com")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-antigravity https-via-proxy daily-cloudcode-pa.googleapis.com")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-antigravity https-via-proxy aicode.googleapis.com")
+    machine.fail(operator + "factory-coder-antigravity https-via-proxy other.invalid")
+
+    # 3. OpenCode refuses launch without key (except --version), then runs once key is stored.
+    assert "opencode probe" in machine.succeed(operator + "factory-coder-openrouter --version")
+    no_key = machine.fail(operator + "factory-coder-openrouter 2>&1")
+    assert "No API key stored" in no_key, no_key
+    machine.succeed("printf 'sk-or-fixture-key\\n' | install -o factory-coder -g factory-coder -m 0600 /dev/stdin /var/lib/factory-coder/home/openrouter-api-key")
+    oc = json.loads(machine.succeed(operator + "factory-coder-openrouter"))
+    assert oc["opencode_key"] == "sk-or-fixture-key"
+    assert oc["opencode_disable_fetch"] == "true" and oc["no_proxy"] == "127.0.0.1,localhost"
+    oc_cfg = json.loads(oc["opencode_config"])
+    assert oc_cfg["providers"]["openrouter"]["settings"]["apiKey"] == "{file:/etc/opencode-api-key}"
+    assert "kimi-k3-fireworks-us" in oc_cfg["providers"]["openrouter"]["models"]
+    assert oc_cfg["share"] == "disabled" and oc_cfg["update"] == "disable" and oc_cfg["agents"]["title"]["disabled"] is True
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-openrouter https-via-proxy openrouter.ai")
+    machine.fail(operator + "factory-coder-openrouter https-via-proxy other.invalid")
+
+    # 4. OpenCode loopback rule: operator can connect to factory-coder's listener,
+    #    while factory-coder still cannot initiate outbound connections to operator's port.
+    machine.succeed("rm -f /tmp/oc-port")
+    # Put port file inside a checkout where operator and factory-coder can share it.
+    ws = "/var/lib/factory-coder/work/00000000-0000-4000-8000-000000000021/1/implement/00000000-0000-4000-8000-000000000022"
+    machine.succeed(operator + f"sh -c 'umask 027; mkdir -p {ws}/.git; chmod 2770 {ws}'")
+    machine.succeed(f"runuser -u operator -- env PASEO_AGENT_CWD={ws} sh -c 'factory-coder-openrouter listen-check {ws}/port >/dev/null 2>&1 &'")
+    machine.wait_until_succeeds(f"test -s {ws}/port", timeout=15)
+    oc_port = machine.succeed(f"cat {ws}/port").strip()
+    assert machine.succeed(operator + f"curl -sSf http://127.0.0.1:{oc_port}/") == "opencode-loopback-ok"
+    # Outbound from factory-coder to a port opened by operator must still be dropped.
+    machine.succeed("runuser -u operator -- ${pkgs.python3}/bin/python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",18999)); s.listen(1); time.sleep(10)' >/dev/null 2>&1 &")
+    machine.wait_until_succeeds("${pkgs.iproute2}/bin/ss -tln | grep -q 18999", timeout=10)
+    machine.fail(operator + "factory-coder-openrouter tcp-probe 127.0.0.1 18999")
+
+    # 5. Gemini CLI adapter settings, key env, and proxy allowlist.
+    machine.succeed("printf 'gm-fixture-key\\n' | install -o factory-coder -g factory-coder -m 0600 /dev/stdin /var/lib/factory-coder/home/gemini-api-key")
+    gm = json.loads(machine.succeed(operator + "factory-coder-gemini"))
+    assert gm["gemini_key"] == "gm-fixture-key" and gm["no_browser"] == "1"
+    gm_settings = json.loads(gm["gemini_settings"])
+    assert "google_web_search" in gm_settings["tools"]["exclude"] and gm_settings["telemetry"]["enabled"] is False
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "factory-coder-gemini https-via-proxy generativelanguage.googleapis.com")
+    machine.fail(operator + "factory-coder-gemini https-via-proxy other.invalid")
+
+    # 6. Paseo registration and env-conflict refusal (LAB-67 reconciler fix).
+    stored = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
+    assert stored["factory-antigravity"]["extends"] == "acp"
+    assert stored["factory-antigravity"]["command"] == ["/run/current-system/sw/bin/factory-coder-antigravity", "acp", "--disable-telemetry"]
+    assert stored["factory-antigravity"]["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    assert stored["factory-antigravity"]["options"]["auto_accept"] is True
+    assert stored["factory-openrouter"]["extends"] == "opencode"
+    assert stored["factory-openrouter"]["options"]["permission"]["webfetch"] == "deny"
+    assert stored["factory-openrouter"]["models"] == [], stored["factory-openrouter"]
+    assert stored["factory-gemini"]["extends"] == "acp" and stored["factory-gemini"]["enabled"] is False
+    machine.succeed(operator + "factory-coder-providers check factory-antigravity")
+    machine.succeed(operator + "factory-coder-providers check factory-openrouter")
+    machine.fail(operator + "factory-coder-providers check factory-gemini")
+
+    # Inject an unmanaged env key and nested options.permission key, reload Paseo so live
+    # and persisted configs match, and confirm apply refuses BEFORE patching.
+    machine.succeed(operator + "${pkgs.nodejs}/bin/node ${paseoPatchFixture}")
+    machine.succeed("systemctl restart paseo.service")
+    machine.wait_until_succeeds(operator + "${daemon}/bin/paseo provider ls --json >/dev/null", timeout=60)
+    conflict = machine.fail(operator + "factory-coder-providers apply 2>&1")
+    assert "Review conflicting settings on factory-" in conflict, conflict
+    after_all = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
+    assert after_all["factory-antigravity"]["env"].get("EXTRA_OPERATOR_VAR") == "1", after_all
+    assert after_all["factory-openrouter"]["options"]["permission"].get("bash") == "allow", after_all
+
+    # 7. Real antigravity-cli and opencode binaries initialize cleanly inside bwrap.
+    assert "${antigravity.version}" in machine.succeed(operator + "factory-coder-antigravity-real --version", timeout=60)
+    agy_out = machine.succeed(operator + f"env PASEO_AGENT_CWD={ws} timeout 60s ${pkgs.python3}/bin/python3 ${agyHandshake} {ws}", timeout=75)
+    assert "agy real acp ok:" in agy_out, agy_out
+    assert "${opencode.version}" in machine.succeed(operator + "factory-coder-opencode-real --version", timeout=60)
+    machine.succeed("printf 'sk-or-fixture-key\\n' | install -o factory-coder -g factory-coder -m 0600 /dev/stdin /var/lib/factory-coder/home/opencode-real-api-key")
+    # opencode serve must refuse without OPENCODE_PASSWORD.
+    no_pw = machine.fail(operator + f"env PASEO_AGENT_CWD={ws} factory-coder-opencode-real serve --hostname 127.0.0.1 --port 0 2>&1")
+    assert "requires OPENCODE_PASSWORD" in no_pw, no_pw
+    # Launch opencode serve under a PTY (--port 0), query models, and verify clean Ctrl-C teardown through setuid sudo.
+    oc_out = machine.succeed(operator + f"env PASEO_AGENT_CWD={ws} timeout 70s ${pkgs.python3}/bin/python3 ${ocHandshake}", timeout=80)
+    assert "opencode real pty ok" in oc_out, oc_out
+  '';
+}

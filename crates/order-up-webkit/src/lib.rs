@@ -1,0 +1,386 @@
+//! Shared Maud presentation kit for order up's web UI.
+//!
+//! Holds the page shell, navigation chrome, `HX-Request` detection, strict security headers,
+//! embedded CSS, and pinned `htmx-4.0.0.min.js`. Carries zero database or application state.
+
+pub mod components;
+
+use axum::http::HeaderMap;
+use maud::{html, Markup, DOCTYPE};
+
+/// Pinned htmx 4.0.0 release (identical SHA-256 to `order-up-board` and Demo).
+pub const HTMX_JS: &[u8] = include_bytes!("../assets/htmx/htmx-4.0.0.min.js");
+/// Strict-CSP real-time SSE updater script (enhances htmx polling with instant EventSource pushes).
+pub const LIVE_SSE_JS: &[u8] = include_bytes!("../assets/live-sse.js");
+/// Unified order up light/dark stylesheet.
+pub const ORDER_UP_CSS: &[u8] = include_bytes!("../assets/order-up.css");
+
+pub const HTMX_URL: &str = "/assets/htmx-4.0.0.min.js";
+pub const LIVE_SSE_URL: &str = "/assets/live-sse.js";
+pub const ORDER_UP_CSS_URL: &str = "/assets/order-up.css";
+pub const BOARD_CSS_URL: &str = "/assets/board.css";
+
+/// htmx 4.0.0 settings: no injected styles, allow 4xx/5xx error alerts to retarget #write-feedback, no history mutation.
+pub const HTMX_CONFIG: &str = r#"{"includeIndicatorCSS":false,"noSwap":[204,304],"history":false}"#;
+
+/// Strict same-origin CSP for Phase 1 read-only mode: no inline scripts, no inline styles,
+/// no HTTP(S) framing (only `paseo:` native app protocol launch), no form submissions.
+pub const CSP: &str =
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+     img-src 'self'; frame-src paseo:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Strict same-origin CSP when `--read-write` mode is enabled: permits same-origin form
+/// submissions and `paseo:` native app protocol launch while still blocking inline scripts/styles.
+pub const CSP_READ_WRITE: &str =
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+     img-src 'self'; frame-src paseo:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// Top-level sections in order up's unified web UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavItem {
+    Orders,
+    Calls,
+    Flow,
+    Workstreams,
+    Signals,
+    Builder,
+    Evals,
+    Health,
+    Providers,
+}
+
+impl NavItem {
+    pub fn href(self) -> &'static str {
+        match self {
+            Self::Orders => "/",
+            Self::Calls => "/calls",
+            Self::Flow => "/flow",
+            Self::Workstreams => "/workstreams",
+            Self::Signals => "/signals",
+            Self::Builder => "/builder/",
+            Self::Evals => "/evals",
+            Self::Health => "/health",
+            Self::Providers => "/providers",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Orders => "Orders",
+            Self::Calls => "Calls",
+            Self::Flow => "Flow",
+            Self::Workstreams => "Workstreams",
+            Self::Signals => "Signals",
+            Self::Builder => "Builder",
+            Self::Evals => "Evals",
+            Self::Health => "Health",
+            Self::Providers => "Providers",
+        }
+    }
+}
+
+/// Lightweight live badge counts rendered in the top navigation bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NavCounts {
+    pub needs_call: usize,
+    pub active_runs: usize,
+    pub signals: usize,
+    pub builder_running: usize,
+    pub builder_waiting: usize,
+    pub builder_blocked: bool,
+    pub builder_errors: usize,
+}
+
+/// Returns `true` when the request carries `HX-Request: true` (an htmx partial swap).
+pub fn is_hx_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("HX-Request")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Extra stylesheets to include in the document `<head>` (e.g. `/assets/board.css` on `/builder/`).
+pub struct ShellOptions<'a> {
+    pub title: &'a str,
+    pub active: Option<NavItem>,
+    pub counts: &'a NavCounts,
+    pub paseo_url: Option<&'a str>,
+    pub extra_stylesheets: &'a [&'a str],
+    pub read_only: bool,
+}
+
+/// Minimal architectural cloche / pass-bell SVG brand emblem (strict CSP safe).
+pub fn brand_emblem() -> Markup {
+    html! {
+        svg class="brand-emblem" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" role="presentation" {
+            circle class="cloche-knob" cx="10" cy="4.2" r="1.4" {}
+            path class="cloche-dome" d="M 2.5 14 A 7.5 7.5 0 0 1 17.5 14 Z" {}
+            path class="cloche-glint" d="M 5.6 11.4 A 4.8 4.8 0 0 1 9 8.2" {}
+            line class="cloche-platter" x1="1" y1="14.6" x2="19" y2="14.6" {}
+            line class="cloche-foot" x1="5" y1="17.1" x2="15" y2="17.1" {}
+        }
+    }
+}
+
+/// Renders the live brand Andon status badge (`#brand-status`).
+pub fn render_brand_status(counts: &NavCounts, oob: bool) -> Markup {
+    let oob_attr = oob.then_some("outerHTML");
+    html! {
+        @if counts.needs_call > 0 || counts.builder_errors > 0 {
+            a id="brand-status" class="brand-tag bad" href=(if counts.needs_call > 0 { "/calls" } else { "/builder/" }) title="Order waiting at the pass or line stopped" hx-swap-oob=[oob_attr] {
+                "■ "
+                @if counts.needs_call > 0 {
+                    (counts.needs_call) " at the pass"
+                } @else {
+                    (counts.builder_errors) " stopped"
+                }
+            }
+        } @else if counts.signals > 0 || counts.builder_blocked {
+            a id="brand-status" class="brand-tag warn" href=(if counts.builder_blocked { "/builder/" } else { "/signals" }) title="Attention needed on the ticket rail or line" hx-swap-oob=[oob_attr] {
+                @if counts.builder_blocked {
+                    "▽ Rail held"
+                } @else {
+                    "! " (counts.signals)
+                    @if counts.signals == 1 { " signal" } @else { " signals" }
+                }
+            }
+        } @else {
+            span id="brand-status" class="brand-tag ok" title="All stations nominal" hx-swap-oob=[oob_attr] { "● Service nominal" }
+        }
+    }
+}
+
+/// Renders the primary navigation bar (`#primary-nav`) with live Andon counts.
+pub fn render_primary_nav(active: Option<NavItem>, counts: &NavCounts, oob: bool) -> Markup {
+    let nav_items = [
+        NavItem::Orders,
+        NavItem::Calls,
+        NavItem::Flow,
+        NavItem::Workstreams,
+        NavItem::Signals,
+        NavItem::Builder,
+        NavItem::Evals,
+        NavItem::Health,
+        NavItem::Providers,
+    ];
+    let oob_attr = oob.then_some("outerHTML");
+    html! {
+        nav id="primary-nav" class="nav" aria-label="Primary" hx-swap-oob=[oob_attr] {
+            @for item in nav_items {
+                a href=(item.href()) class=(if active == Some(item) { "active" } else { "" }) {
+                    (item.label())
+                    @match item {
+                        NavItem::Calls if counts.needs_call > 0 => {
+                            span class="nav-pill bad" title="Orders waiting on your call" { (counts.needs_call) }
+                        }
+                        NavItem::Signals if counts.signals > 0 => {
+                            span class="nav-pill warn" title="Active operational signals" { (counts.signals) }
+                        }
+                        NavItem::Builder if counts.builder_running + counts.builder_waiting > 0 => {
+                            @let b_cls = if counts.builder_errors > 0 {
+                                "nav-pill bad"
+                            } else if counts.builder_blocked {
+                                "nav-pill warn"
+                            } else {
+                                "nav-pill accent"
+                            };
+                            @let b_title = format!(
+                                "{} verifying, {} waiting",
+                                counts.builder_running,
+                                counts.builder_waiting
+                            );
+                            span class=(b_cls) title=(b_title) {
+                                (counts.builder_running)
+                                @if counts.builder_waiting > 0 {
+                                    "+" (counts.builder_waiting)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders out-of-band topbar updates so htmx fragment polls keep header counts & lamps fresh.
+pub fn topbar_oob(active: Option<NavItem>, counts: &NavCounts) -> Markup {
+    html! {
+        (render_brand_status(counts, true))
+        (render_primary_nav(active, counts, true))
+    }
+}
+
+/// Renders the full HTML5 page shell wrapping `content`.
+pub fn page_shell(opts: &ShellOptions<'_>, content: Markup) -> Markup {
+    let safe_web_url = opts
+        .paseo_url
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="htmx-config" content=(HTMX_CONFIG);
+                title { (opts.title) " · order up" }
+                link rel="stylesheet" href=(ORDER_UP_CSS_URL);
+                @for css in opts.extra_stylesheets {
+                    link rel="stylesheet" href=(css);
+                }
+                script src=(HTMX_URL) defer {}
+                script src=(LIVE_SSE_URL) defer {}
+            }
+            body {
+                header class="topbar" {
+                    div class="topbar-inner" {
+                        div class="brand-group" {
+                            a class="brand" href="/" {
+                                (brand_emblem())
+                                span class="brand-wordmark" { "order up" }
+                            }
+                            (render_brand_status(opts.counts, false))
+                            @if opts.read_only {
+                                span class="brand-tag" { "Read-only" }
+                            }
+                        }
+                        (render_primary_nav(opts.active, opts.counts, false))
+                        div class="topbar-right" {
+                            span class="paseo-cta-group" {
+                                @if let Some(url) = safe_web_url {
+                                    a class="paseo-cta" href=(url) data-paseo-app="paseo://" target="_blank" rel="noopener noreferrer" title="Open Paseo app (falls back to Paseo web/PWA)" {
+                                        "Open Paseo ↗"
+                                    }
+                                    a class="paseo-web-cta" href=(url) target="_blank" rel="noopener noreferrer" title="Open Paseo directly in browser/PWA" {
+                                        "web"
+                                    }
+                                } @else {
+                                    a class="paseo-cta" href="paseo://" title="Open in native Paseo app" {
+                                        "Open Paseo ↗"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                main class="shell-main" {
+                    (content)
+                }
+                footer class="shell-footer" {
+                    @if opts.read_only {
+                        span { "order up · read-only" }
+                        span { "Start with --read-write to enable controls" }
+                    } @else {
+                        span { "order up · controller active" }
+                        a href="/metrics" { "Metrics" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn htmx_asset_matches_pinned_sha256() {
+        let digest = hex::encode(Sha256::digest(HTMX_JS));
+        assert_eq!(
+            digest,
+            "e484d9171a9db30a39c8f16e3d709d4137f3211c659f8e6125816635033d593f"
+        );
+    }
+
+    #[test]
+    fn detects_hx_request_header() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_hx_request(&headers));
+        headers.insert("HX-Request", HeaderValue::from_static("false"));
+        assert!(!is_hx_request(&headers));
+        headers.insert("HX-Request", HeaderValue::from_static("true"));
+        assert!(is_hx_request(&headers));
+    }
+
+    #[test]
+    fn page_shell_escapes_title_and_renders_badges() {
+        let counts = NavCounts {
+            needs_call: 2,
+            active_runs: 3,
+            signals: 1,
+            builder_running: 1,
+            builder_waiting: 4,
+            builder_blocked: false,
+            builder_errors: 0,
+        };
+        let html = page_shell(
+            &ShellOptions {
+                title: "<script>alert(1)</script>",
+                active: Some(NavItem::Orders),
+                counts: &counts,
+                paseo_url: Some("https://paseo.lab.example"),
+                extra_stylesheets: &[],
+                read_only: true,
+            },
+            html! { p { "hello" } },
+        )
+        .into_string();
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("style="), "strict CSP forbids inline styles");
+        assert!(html.contains(r#"class="brand-emblem""#));
+        assert!(html.contains("2 at the pass"));
+        assert!(html.contains(HTMX_URL));
+        assert!(html.contains("Open Paseo ↗"));
+        assert!(html.contains("1+4"));
+    }
+
+    #[test]
+    fn relative_age_and_pr_sanitization() {
+        let now = time::macros::datetime!(2026-12-09 18:00:00 UTC);
+        assert_eq!(
+            components::relative_age("2026-12-09T17:59:30Z", now),
+            "just now"
+        );
+        assert_eq!(
+            components::relative_age("2026-12-09T17:45:00Z", now),
+            "15m ago"
+        );
+        assert_eq!(
+            components::relative_age("2026-12-09T14:00:00Z", now),
+            "4h ago"
+        );
+        assert_eq!(
+            components::relative_age("2026-12-06T18:00:00Z", now),
+            "3d ago"
+        );
+
+        let good =
+            components::pr_link("https://github.com/example/order-up/pull/131").into_string();
+        assert!(good.contains("<a href=\"https://github.com/example/order-up/pull/131\""));
+        let bad = components::pr_link("javascript:alert(1)").into_string();
+        assert!(!bad.contains("<a "));
+
+        let app_link = components::paseo_agent_link(
+            Some("https://paseo.lab.example"),
+            Some("srv_1"),
+            "agent-42",
+            "Open in Paseo",
+        )
+        .unwrap()
+        .into_string();
+        assert!(app_link.contains(r#"data-paseo-app="paseo://h/srv_1/agent/agent-42""#));
+        assert!(app_link.contains(r#"href="https://paseo.lab.example/h/srv_1/agent/agent-42""#));
+        assert!(components::paseo_agent_link(
+            Some("https://paseo.lab.example"),
+            Some(".."),
+            "agent-42",
+            "Open"
+        )
+        .is_none());
+    }
+}

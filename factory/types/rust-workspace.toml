@@ -1,0 +1,54 @@
+# A Rust workspace built through a Nix flake: scoped PR checks (`fmt`, `check`,
+# `test`) powered by the native `[scope]` Cargo workspace blast-radius planner,
+# plus scheduled/extended/pre-release full `nix flake check`.
+# A repository using this type writes `type = "rust-workspace"` in its
+# `.order-up.toml`, and may replace a stage by id, drop one with `omit`,
+# customize `[scope]` / `[scope.virtual.<name>]`, or add its own stages.
+version = 1
+description = "Rust workspace with a Nix flake (scoped PR verification + scheduled flake-check)"
+
+test_globs = ["benches/**", "**/benches/**"]
+
+[scope]
+cargo_workspace = true
+ignore = ["**/*.md", "docs/**", "LICENSE*"]
+escalate_all = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
+
+[stages.fmt]
+name = "Formatting"
+trigger = ["quick"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "fmt", "--all", "--check"]
+hours = 1
+paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+always_on = ["rust-toolchain.toml", "flake.nix", "flake.lock"]
+
+[stages.check]
+name = "Type check"
+trigger = ["quick"]
+argv = [
+  "nix", "develop", "--no-update-lock-file", "--command",
+  "sh", "-c",
+  "case \"${ORDER_UP_TIER:-full}\" in scoped|quick|pr) if [ -n \"${ORDER_UP_CARGO_P_ARGS:-}\" ]; then exec cargo check --all-targets --locked $ORDER_UP_CARGO_P_ARGS; else exec cargo check --workspace --all-targets --locked; fi ;; *) exec cargo check --workspace --all-targets --locked ;; esac",
+]
+hours = 1
+paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+always_on = ["rust-toolchain.toml", "flake.nix", "flake.lock"]
+
+[stages.test]
+name = "Workspace tests"
+trigger = ["verification"]
+argv = [
+  "nix", "develop", "--no-update-lock-file", "--command",
+  "sh", "-c",
+  "case \"${ORDER_UP_TIER:-full}\" in scoped|quick|pr) if [ -n \"${ORDER_UP_CARGO_P_ARGS:-}\" ]; then exec cargo test --locked $ORDER_UP_CARGO_P_ARGS; else exec cargo test --workspace --locked; fi ;; *) exec cargo test --workspace --locked ;; esac",
+]
+hours = 2
+paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+always_on = ["rust-toolchain.toml", "flake.nix", "flake.lock"]
+
+[stages.flake-check]
+name = "Full Linux flake checks"
+trigger = ["extended", "scheduled", "pre-release"]
+argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
+hours = 3
+exclusive = true

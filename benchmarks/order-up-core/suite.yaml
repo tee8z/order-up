@@ -1,0 +1,64 @@
+version: 1
+slug: order-up-core
+name: Order Up Core Historical Suite
+description: >-
+  Repeatable pinned-SHA engineering tasks from example/order-up for comparing solo
+  model/prompt baselines against cross-provider advisor and recon topologies.
+default_target: order-up
+default_repository: example/order-up
+tasks:
+  - autodeploy-test-git-isolation
+  - gate-nix-wrapper-detection
+  - gate-zram-swap-cushion
+profiles:
+  - id: claude-sonnet-v2
+    description: Solo mid-tier Claude coder baseline on implement-v2 prompt.
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    prompt_version: implement-v2
+  - id: codex-sol-v2
+    description: Solo Codex coder baseline on implement-v2 prompt.
+    coder:
+      provider: codex
+      model: gpt-6.2-sol
+    prompt_version: implement-v2
+  - id: claude-sonnet-codex-advisor
+    description: Cross-provider topology with Sonnet coding and Codex Astra advising on plan lock and retries.
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    advisor:
+      provider: codex
+      model: gpt-6.2-astra
+    advisor_policy:
+      max_calls: 3
+      require_other_family: true
+      checkpoints:
+        - plan_lock
+        - repeated_error
+        - pre_done
+    prompt_version: implement-v2
+  - id: codex-sol-opus-advisor
+    description: Cross-provider topology with Codex coding and Claude Opus advising on plan lock and retries.
+    coder:
+      provider: codex
+      model: gpt-6.2-sol
+    advisor:
+      provider: claude
+      model: claude-opus-5
+    advisor_policy:
+      max_calls: 3
+      require_other_family: true
+      checkpoints:
+        - plan_lock
+        - repeated_error
+        - pre_done
+    prompt_version: implement-v2
+defaults:
+  max_attempts: 2
+  repeats: 1
+  coder_timeout_secs: 1800
+  review_timeout_secs: 900
+  verifier_phase: verification
+  run_review: true

@@ -1,0 +1,36 @@
+[package]
+name = "order-up-controller"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Rust controller tick loops, pipeline supervisor, rollout/metrics/triage workers, and RPC service for order up"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+libc.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+order-up-adapters = { path = "../order-up-adapters" }
+order-up-core = { path = "../order-up-core" }
+order-up-db = { path = "../order-up-db" }
+order-up-gate = { path = "../order-up-gate" }
+sole-writer = { workspace = true, features = ["durable"] }
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+sole-writer = { workspace = true, features = ["durable", "test-support"] }

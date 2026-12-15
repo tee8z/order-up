@@ -1,0 +1,16 @@
+[Unit]
+Description=Warm enrolled order up development environments while the builder is idle
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/run/current-system/sw/bin/python3 %h/.local/share/homelab/factory/environment_warm.py
+WorkingDirectory=%h
+Environment=PATH=/run/wrappers/bin:/run/current-system/sw/bin
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+Nice=15
+CPUWeight=5
+IOWeight=5
+KillMode=control-group
+TimeoutStopSec=30

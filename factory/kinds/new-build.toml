@@ -1,0 +1,42 @@
+version = 1
+kind = "new-build"
+name = "New build"
+description = "Something that does not exist yet."
+inputs = ["idea"]
+
+[[stations]]
+id = "drawing-board"
+name = "Drawing board"
+type = "record"
+needs = ["idea"]
+produces = ["approaches"]
+decider = "agent"
+
+[[stations]]
+id = "approach"
+name = "Choose the approach"
+type = "decision"
+needs = ["approaches"]
+produces = ["approach"]
+decider = "owner"
+
+[[stations]]
+segment = "software-delivery"
+task = "implement"
+expects = ["approach"]
+
+[[stations]]
+id = "deploy"
+name = "Deployed"
+type = "software.deploy"
+needs = ["merge"]
+produces = ["deployment"]
+decider = "controller"
+
+[[stations]]
+id = "launch"
+name = "Launch"
+type = "record"
+needs = ["deployment"]
+produces = ["in-use"]
+decider = "owner"

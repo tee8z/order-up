@@ -1,0 +1,53 @@
+[workspace]
+members = [
+    "crates/order-up-board",
+    "crates/order-up-core",
+    "crates/order-up-db",
+    "crates/order-up-adapters",
+    "crates/order-up-controller",
+    "crates/order-up-webkit",
+    "crates/order-up-server",
+    "crates/order-up-verifier",
+    "crates/order-up-autodeploy",
+    "crates/order-up-gate",
+    "crates/order-up-fleet",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["order up contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8.9"
+hex = "0.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
+libc = "0.2"
+maud = { version = "0.27.0", features = ["axum"] }
+percent-encoding = "2.3"
+proptest = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+# Standalone SQLite sole-writer kernel; opt into `macros`, `durable`, and
+# `test-support` only in the crates that use them so read-only CLI binaries stay lean.
+sole-writer = { version = "0.2.4", default-features = false }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tempfile = "3.27.0"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+tokio = { version = "1.54.1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = { version = "0.9", features = ["preserve_order"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1"
+url = "2.5"
+uuid = { version = "1", features = ["v4", "v5"] }

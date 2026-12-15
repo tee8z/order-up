@@ -1,0 +1,13593 @@
+//! End-to-end deterministic controller integration tests covering:
+//! - Complete pipeline lifecycle (`rpc queue -> preparing -> coding -> packaging ->
+//!   verification_queued -> checking -> review_queued -> reviewing -> ready ->
+//!   rpc publish -> publish_queued -> publishing -> pr_open -> watch_open_prs(merged)`)
+//! - Rollout receipt collection, Prometheus textfile export, durable outbox flush,
+//!   and conservative censored empirical delivery forecasts
+//! - Test-integrity removal guard, protected-path rejection, failed verification
+//!   halt, and `ControllerLock` mutual exclusion.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use order_up_adapters::command::{CommandRunner, TokioCommandRunner};
+use order_up_adapters::error::{AdapterError, AdapterResult};
+use order_up_adapters::git::GitOps;
+use order_up_adapters::github::{
+    BranchPrMatch, CheckRunSummary, CiFailureReason, CreateDraftPrRequest, FlakyTestMatch, GitHub,
+    LandingChecksSummary, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt,
+    PrMergeMethod, PullRequestState, PullRequestView, RequiredCiReport,
+};
+use order_up_adapters::notify::{Capability, Notification, NotifyChannel};
+use order_up_adapters::paseo::{
+    AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
+    ObserveReviewQuery, ObservedSession, Paseo, ProviderFailure, ProviderInfo, ProviderModel,
+    ReviewInventoryEntry,
+};
+use order_up_adapters::tracker::{CreateIssueRequest, Issue, Project, Tracker};
+use order_up_adapters::verifier::{
+    BootstrapVerifyEvidence, RegressionProofEvidence, VerificationEvidence, VerificationOutcome,
+    Verifier, VerifierLimits, VerifierRequest,
+};
+use order_up_controller::delivery_forecasts::{compute_distribution, ObservationPoint};
+use order_up_controller::{Controller, ControllerConfig, ControllerDeps, ControllerLock};
+use order_up_core::config::Limits;
+use order_up_core::land_queue::{LandQueueState, SpeculativeLaneState};
+use order_up_db::{OrderUpWriteDb, RecordRunEventRequest, RecordWorkLessonRequest};
+use serde_json::{json, Map, Value};
+use sole_writer::Writer;
+use tempfile::TempDir;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// Local Git Seed Helper (uses `git clone --bare`, never pushes to `main`)
+// ---------------------------------------------------------------------------
+
+fn git_cmd(cwd: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "order up Test")
+        .env("GIT_AUTHOR_EMAIL", "test@order-up.local")
+        .env("GIT_COMMITTER_NAME", "order up Test")
+        .env("GIT_COMMITTER_EMAIL", "test@order-up.local")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .args(args)
+        .output()
+        .expect("git invocation");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_stdout(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "order up Test")
+        .env("GIT_AUTHOR_EMAIL", "test@order-up.local")
+        .env("GIT_COMMITTER_NAME", "order up Test")
+        .env("GIT_COMMITTER_EMAIL", "test@order-up.local")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .args(args)
+        .output()
+        .expect("git invocation");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn bundle_contains_file(bundle_path: &str, head: &str, rel_path: &str) -> bool {
+    let tmp = TempDir::new().unwrap();
+    git_cmd(tmp.path(), &["init", "-q"]);
+    let out = Command::new("git")
+        .current_dir(tmp.path())
+        .args(["bundle", "unbundle", bundle_path])
+        .output()
+        .expect("git bundle unbundle");
+    if !out.status.success() {
+        return false;
+    }
+    let tree_out = Command::new("git")
+        .current_dir(tmp.path())
+        .args(["ls-tree", "-r", "--name-only", head])
+        .output()
+        .expect("git ls-tree");
+    if !tree_out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&tree_out.stdout)
+        .lines()
+        .any(|line| line.trim() == rel_path)
+}
+
+fn create_bare_seed_repo(root: &Path) -> PathBuf {
+    create_bare_seed_repo_with_manifest(
+        root,
+        r#"version = 2
+
+[stages.unit]
+name = "Unit tests"
+trigger = ["verification"]
+argv = ["true"]
+"#,
+    )
+}
+
+fn create_bare_seed_repo_with_manifest(root: &Path, manifest: &str) -> PathBuf {
+    let seed = root.join("seed");
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    git_cmd(&seed, &["init", "-b", "main"]);
+    if !manifest.is_empty() {
+        std::fs::write(seed.join(".order-up.toml"), manifest).unwrap();
+    }
+    std::fs::write(
+        seed.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[test]
+fn existing_test() {
+    assert_eq!(add(2, 2), 4);
+}
+"#,
+    )
+    .unwrap();
+    git_cmd(&seed, &["add", "."]);
+    git_cmd(&seed, &["commit", "-m", "initial seed"]);
+
+    let bare = root.join("remote.git");
+    git_cmd(
+        root,
+        &[
+            "clone",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    bare
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Test Doubles
+// ---------------------------------------------------------------------------
+
+struct MockTracker {
+    projects: Vec<Project>,
+    issues: Mutex<BTreeMap<i64, Issue>>,
+    comments: Mutex<Vec<(i64, String)>>,
+    fail_clear_wait_once: AtomicBool,
+    edit_wait_on_comment: Mutex<Option<(i64, String)>>,
+    replace_wait_on_clear: Mutex<Option<order_up_adapters::tracker::WaitRecord>>,
+}
+
+impl MockTracker {
+    fn new(issue: Issue) -> Self {
+        let mut issues = BTreeMap::new();
+        issues.insert(issue.id, issue);
+        Self {
+            projects: vec![Project {
+                id: 1,
+                identifier: "LAB".to_owned(),
+                name: Some("Lab".to_owned()),
+            }],
+            issues: Mutex::new(issues),
+            comments: Mutex::new(Vec::new()),
+            fail_clear_wait_once: AtomicBool::new(false),
+            edit_wait_on_comment: Mutex::new(None),
+            replace_wait_on_clear: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl Tracker for MockTracker {
+    async fn projects(&self) -> AdapterResult<Vec<Project>> {
+        Ok(self.projects.clone())
+    }
+
+    async fn issues(&self) -> AdapterResult<Vec<Issue>> {
+        Ok(self.issues.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn issue(
+        &self,
+        issue_id: i64,
+        _allowed_projects: Option<&[Project]>,
+    ) -> AdapterResult<Issue> {
+        self.issues
+            .lock()
+            .unwrap()
+            .get(&issue_id)
+            .cloned()
+            .ok_or_else(|| AdapterError::refused(Some(404), "issue not found"))
+    }
+
+    async fn comment(&self, issue_id: i64, text: &str) -> AdapterResult<Value> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((issue_id, text.to_owned()));
+        if let Some((wait_id, note)) = self.edit_wait_on_comment.lock().unwrap().take() {
+            let mut issues = self.issues.lock().unwrap();
+            let wait = issues
+                .get_mut(&issue_id)
+                .unwrap()
+                .waits
+                .iter_mut()
+                .find(|wait| wait.id == Some(wait_id))
+                .unwrap();
+            wait.note = Some(note);
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn comments(&self, issue_id: i64, limit: usize) -> AdapterResult<Vec<Value>> {
+        self.comments_page(issue_id, limit, 0).await
+    }
+
+    async fn comments_page(
+        &self,
+        issue_id: i64,
+        limit: usize,
+        offset: usize,
+    ) -> AdapterResult<Vec<Value>> {
+        let guard = self.comments.lock().unwrap();
+        let mut page = guard
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, _))| *id == issue_id)
+            .rev()
+            .skip(offset)
+            .peekable();
+        if page
+            .peek()
+            .is_some_and(|(_, (_, content))| content == "legacy oversized comment")
+        {
+            return Err(AdapterError::OversizedTrackerComment);
+        }
+        Ok(page
+            .take_while(|(_, (_, content))| content != "legacy oversized comment")
+            .take(limit)
+            .map(|(idx, (_, content))| {
+                json!({
+                    "id": (idx + 1) as i64,
+                    "content": content,
+                    "username": "operator",
+                    "created_at": "2026-12-10T12:00:00Z",
+                })
+            })
+            .collect())
+    }
+
+    async fn update_status(
+        &self,
+        issue_id: i64,
+        expected_seq: i64,
+        status: &str,
+    ) -> AdapterResult<Issue> {
+        let mut guard = self.issues.lock().unwrap();
+        let issue = guard
+            .get_mut(&issue_id)
+            .ok_or_else(|| AdapterError::refused(Some(404), "issue not found"))?;
+        if issue.seq != Some(expected_seq) {
+            return Err(AdapterError::conflict(Some(409), "seq mismatch"));
+        }
+        issue.status = status.to_owned();
+        issue.seq = Some(expected_seq + 1);
+        Ok(issue.clone())
+    }
+
+    async fn edit_issue(
+        &self,
+        issue_id: i64,
+        expected_seq: i64,
+        title: &str,
+        description: &str,
+    ) -> AdapterResult<Issue> {
+        let mut guard = self.issues.lock().unwrap();
+        let issue = guard
+            .get_mut(&issue_id)
+            .ok_or_else(|| AdapterError::refused(Some(404), "issue not found"))?;
+        if issue.seq != Some(expected_seq) {
+            return Err(AdapterError::conflict(Some(409), "seq mismatch"));
+        }
+        issue.title = title.to_owned();
+        issue.description = Some(description.to_owned());
+        issue.seq = Some(expected_seq + 1);
+        Ok(issue.clone())
+    }
+
+    async fn clear_wait(&self, issue_id: i64, wait_id: i64) -> AdapterResult<Value> {
+        if self.fail_clear_wait_once.swap(false, Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("tracker did not clear wait"));
+        }
+        let mut guard = self.issues.lock().unwrap();
+        let issue = guard
+            .get_mut(&issue_id)
+            .ok_or_else(|| AdapterError::refused(Some(404), "issue not found"))?;
+        if let Some(replacement) = self.replace_wait_on_clear.lock().unwrap().take() {
+            issue.waits.retain(|wait| wait.id != Some(wait_id));
+            issue.waits.push(replacement);
+        }
+        let index = issue
+            .waits
+            .iter()
+            .position(|wait| wait.id == Some(wait_id))
+            .ok_or_else(|| AdapterError::refused(Some(404), "wait not found"))?;
+        issue.waits.remove(index);
+        Ok(Value::Null)
+    }
+
+    async fn create_issue(&self, req: &CreateIssueRequest) -> AdapterResult<Issue> {
+        let mut guard = self.issues.lock().unwrap();
+        let id = guard.keys().next_back().copied().unwrap_or(100) + 1;
+        let issue = Issue {
+            id,
+            identifier: format!("LAB-{id}"),
+            project_id: req.project_id,
+            title: req.title.clone(),
+            description: Some(req.description.clone()),
+            status: "backlog".to_owned(),
+            seq: Some(1),
+            source: Some(req.source.clone()),
+            labels: req.labels.clone(),
+            waits: Vec::new(),
+            extra: Map::new(),
+        };
+        guard.insert(id, issue.clone());
+        Ok(issue)
+    }
+
+    async fn resolve(&self, _identifier: &str) -> AdapterResult<Value> {
+        Ok(json!({}))
+    }
+
+    async fn link(&self, _identifier: &str, _other: &str) -> AdapterResult<Value> {
+        Ok(json!({}))
+    }
+
+    async fn created_with(
+        &self,
+        _project_id: i64,
+        _source: &str,
+        _title: &str,
+        _description: &str,
+    ) -> AdapterResult<Vec<Issue>> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CoderBehavior {
+    AddFeatureAndTest,
+    AddMultiDomainFiles,
+    RemoveExistingTest,
+    ModifyProtectedPath,
+    UpdateSkillsAndAgents,
+    BootstrapVerification,
+}
+
+struct MockPaseo {
+    behavior: CoderBehavior,
+    launched: Mutex<BTreeMap<Uuid, (Uuid, PathBuf)>>,
+    review_providers: Mutex<Vec<String>>,
+    review_prompts: Mutex<Vec<String>>,
+    review_verdict: Mutex<Option<Value>>,
+    review_schemas: Mutex<Vec<Value>>,
+    queued_verdicts: Mutex<std::collections::VecDeque<Value>>,
+    coder_prompts: Mutex<Vec<String>>,
+    coder_pre_edit_lib_rs: Mutex<Vec<String>>,
+    custom_providers: Mutex<Option<Vec<ProviderInfo>>>,
+    remote_candidate: Mutex<Option<order_up_adapters::paseo::RemoteCandidateRef>>,
+    watcher_verdict: Mutex<Option<Value>>,
+    archived_agents: Mutex<Vec<Uuid>>,
+    watcher_calls: AtomicUsize,
+    inspect_usage: Mutex<Option<order_up_adapters::paseo::SessionUsage>>,
+    agent_log_items: Mutex<Vec<Value>>,
+    review_agent_ids: Mutex<BTreeMap<Uuid, (Uuid, Uuid)>>,
+    coder_status_override: Mutex<Option<String>>,
+    stopped_agents: Mutex<Vec<Uuid>>,
+}
+
+impl MockPaseo {
+    fn new(behavior: CoderBehavior) -> Self {
+        Self {
+            behavior,
+            launched: Mutex::new(BTreeMap::new()),
+            review_providers: Mutex::new(Vec::new()),
+            review_prompts: Mutex::new(Vec::new()),
+            review_verdict: Mutex::new(None),
+            review_schemas: Mutex::new(Vec::new()),
+            queued_verdicts: Mutex::new(std::collections::VecDeque::new()),
+            coder_prompts: Mutex::new(Vec::new()),
+            coder_pre_edit_lib_rs: Mutex::new(Vec::new()),
+            custom_providers: Mutex::new(None),
+            remote_candidate: Mutex::new(None),
+            watcher_verdict: Mutex::new(None),
+            archived_agents: Mutex::new(Vec::new()),
+            watcher_calls: AtomicUsize::new(0),
+            inspect_usage: Mutex::new(None),
+            agent_log_items: Mutex::new(Vec::new()),
+            review_agent_ids: Mutex::new(BTreeMap::new()),
+            coder_status_override: Mutex::new(None),
+            stopped_agents: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push_verdict(&self, verdict: Value) {
+        self.queued_verdicts.lock().unwrap().push_back(verdict);
+    }
+}
+
+#[async_trait]
+impl Paseo for MockPaseo {
+    async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+        if let Some(custom) = self.custom_providers.lock().unwrap().clone() {
+            return Ok(custom);
+        }
+        Ok(vec![
+            ProviderInfo {
+                provider: "codex".to_owned(),
+                available: true,
+                extra: Map::new(),
+            },
+            ProviderInfo {
+                provider: "claude".to_owned(),
+                available: true,
+                extra: Map::new(),
+            },
+        ])
+    }
+
+    async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>> {
+        let models: &[(&str, &str)] = match provider {
+            "factory-codex" => &[("gpt-6.3-astra", "GPT-6.3 Astra")],
+            "factory-claude" => &[("claude-opus-5-5", "Opus 5.5")],
+            "factory-antigravity" => &[
+                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                ("gemini-pro-orchestrator", "Orchestrator"),
+            ],
+            _ => &[],
+        };
+        Ok(models
+            .iter()
+            .map(|(id, label)| ProviderModel {
+                id: (*id).to_owned(),
+                label: (*label).to_owned(),
+            })
+            .collect())
+    }
+
+    async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        let last_usage = self.inspect_usage.lock().unwrap().clone();
+        Ok(AgentInspection {
+            id: agent_id.to_string(),
+            status: "idle".to_owned(),
+            provider: "codex".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            cwd: String::new(),
+            archived: false,
+            pending_permissions: false,
+            last_usage,
+            created_at: Some("2026-12-12T20:00:00Z".to_owned()),
+            updated_at: Some("2026-12-12T20:01:30Z".to_owned()),
+        })
+    }
+
+    async fn wait_provider_failure(
+        &self,
+        _agent_id: Uuid,
+    ) -> AdapterResult<Option<ProviderFailure>> {
+        Ok(None)
+    }
+
+    async fn stop_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+        self.stopped_agents.lock().unwrap().push(agent_id);
+        Ok(())
+    }
+
+    async fn stop_run(&self, _run_id: Uuid) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+        let guard = self.review_agent_ids.lock().unwrap();
+        Ok(guard
+            .iter()
+            .map(|(session, (run_id, agent_id))| ReviewInventoryEntry {
+                id: agent_id.to_string(),
+                run_id: Some(run_id.to_string()),
+                session: Some(session.to_string()),
+            })
+            .collect())
+    }
+
+    async fn review_sessions(&self, _run_id: Uuid, _session: Uuid) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
+        let guard = self.launched.lock().unwrap();
+        let remote_candidate = self.remote_candidate.lock().unwrap().clone();
+        let status = self
+            .coder_status_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "idle".to_owned());
+        Ok(guard
+            .get(&query.session)
+            .map(|(agent_id, _)| ObservedSession::Found {
+                id: *agent_id,
+                status,
+                recovered_verdict: None,
+                remote_candidate,
+            }))
+    }
+
+    async fn observe_review(
+        &self,
+        _query: &ObserveReviewQuery,
+    ) -> AdapterResult<Option<ObservedSession>> {
+        Ok(None)
+    }
+
+    async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+        let items = self.agent_log_items.lock().unwrap().clone();
+        Ok(AgentLogs {
+            agent_id: Some(agent_id.to_string()),
+            items,
+        })
+    }
+
+    async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
+        self.coder_prompts.lock().unwrap().push(req.prompt.clone());
+        if let Ok(existing) = std::fs::read_to_string(req.cwd.join("src/lib.rs")) {
+            self.coder_pre_edit_lib_rs.lock().unwrap().push(existing);
+        }
+        // If simulating a remote Buzz Sandbox, leave the controller's local checkout
+        // untouched so packaging must fetch the pushed remote branch read-only.
+        if self.remote_candidate.lock().unwrap().is_none() {
+            // Apply deterministic worktree edits directly so the packaging step stages & commits them.
+            match self.behavior {
+                CoderBehavior::AddFeatureAndTest => {
+                    let product = if req
+                        .prompt
+                        .contains("Independent review findings to address")
+                    {
+                        "a.checked_mul(b).unwrap_or(0)"
+                    } else {
+                        "a * b"
+                    };
+                    std::fs::write(
+                        req.cwd.join("src/lib.rs"),
+                        format!(
+                            r#"pub fn add(a: i32, b: i32) -> i32 {{
+    a + b
+}}
+
+pub fn mul(a: i32, b: i32) -> i32 {{
+    {product}
+}}
+
+#[test]
+fn existing_test() {{
+    assert_eq!(add(2, 2), 4);
+}}
+
+#[test]
+fn mul_test() {{
+    assert_eq!(mul(3, 4), 12);
+}}
+"#
+                        ),
+                    )?;
+                }
+                CoderBehavior::AddMultiDomainFiles => {
+                    std::fs::write(
+                        req.cwd.join("src/auth.rs"),
+                        "pub fn check_token(t: &str) -> bool { !t.is_empty() }\n",
+                    )
+                    .unwrap();
+                    std::fs::create_dir_all(req.cwd.join("migrations")).unwrap();
+                    std::fs::write(
+                        req.cwd.join("migrations/0002_tokens.sql"),
+                        "CREATE TABLE tokens (id TEXT PRIMARY KEY);\n",
+                    )
+                    .unwrap();
+                    std::fs::create_dir_all(req.cwd.join("tests")).unwrap();
+                    std::fs::write(
+                        req.cwd.join("tests/auth_test.rs"),
+                        "#[test]\nfn auth_works() { assert!(true); }\n",
+                    )
+                    .unwrap();
+                }
+                CoderBehavior::RemoveExistingTest => {
+                    std::fs::write(
+                        req.cwd.join("src/lib.rs"),
+                        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+"#,
+                    )?;
+                }
+                CoderBehavior::ModifyProtectedPath => {
+                    std::fs::write(
+                        req.cwd.join(".order-up.toml"),
+                        "version = 2\n\n[stages.unit]\nkind = \"verification\"\ncommand = [\"echo\", \"hacked\"]\n",
+                    )?;
+                }
+                CoderBehavior::UpdateSkillsAndAgents => {
+                    std::fs::write(
+                        req.cwd.join("AGENTS.md"),
+                        "# Agent guidance\n\n- Run `cargo fmt --all` before submitting gates.\n",
+                    )?;
+                    let skill_dir = req.cwd.join(".agents/skills/rust-hygiene");
+                    std::fs::create_dir_all(&skill_dir)?;
+                    std::fs::write(
+                        skill_dir.join("SKILL.md"),
+                        "---\nname: rust-hygiene\ndescription: Formatting and clippy hygiene\n---\n\nAlways run `cargo fmt --all` first.\n",
+                    )?;
+                }
+                CoderBehavior::BootstrapVerification => {
+                    std::fs::write(
+                        req.cwd.join(".order-up.toml"),
+                        "version = 2\n\n[stages.unit]\nname = \"Unit\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\nenv_matrix = [{ TZ = \"UTC\" }, { TZ = \"America/Los_Angeles\" }]\n",
+                    )?;
+                    let skill_dir = req.cwd.join(".agents/skills/verify-demo");
+                    std::fs::create_dir_all(&skill_dir)?;
+                    std::fs::write(
+                        skill_dir.join("SKILL.md"),
+                        "# Verify Demo\n\n## Launch\nStart.\n## Doctor\nCheck.\n## Drive\nRun.\n## Evidence\nSave.\n## Cleanup\nStop.\n",
+                    )?;
+                }
+            }
+        }
+        let agent_id = Uuid::new_v4();
+        self.launched
+            .lock()
+            .unwrap()
+            .insert(req.session, (agent_id, req.cwd.clone()));
+        Ok(agent_id)
+    }
+
+    async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        self.review_providers
+            .lock()
+            .unwrap()
+            .push(req.provider.clone());
+        self.review_prompts.lock().unwrap().push(req.prompt.clone());
+        if let Ok(raw_schema) = std::fs::read_to_string(&req.schema_path) {
+            if let Ok(parsed_schema) = serde_json::from_str::<Value>(&raw_schema) {
+                self.review_schemas.lock().unwrap().push(parsed_schema);
+            }
+        }
+        self.review_agent_ids
+            .lock()
+            .unwrap()
+            .insert(req.session, (req.run_id, Uuid::new_v4()));
+        if let Some(custom) = self.queued_verdicts.lock().unwrap().pop_front() {
+            return Ok(custom);
+        }
+        if let Some(custom) = self.review_verdict.lock().unwrap().clone() {
+            return Ok(custom);
+        }
+        Ok(json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "All tests preserved and expanded."
+            },
+            "within_task_scope": true
+        }))
+    }
+
+    async fn launch_builder_watcher(
+        &self,
+        _req: &order_up_adapters::paseo::LaunchWatcherRequest,
+    ) -> AdapterResult<order_up_adapters::paseo::WatcherSessionResult> {
+        self.watcher_calls.fetch_add(1, Ordering::SeqCst);
+        let payload = self
+            .watcher_verdict
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                json!({
+                    "status": "healthy",
+                    "summary": "Builder is flowing smoothly.",
+                    "bottlenecks": [],
+                    "remediations": [],
+                    "proposed_issues": [],
+                    "escalations": []
+                })
+            });
+        Ok(order_up_adapters::paseo::WatcherSessionResult {
+            agent_id: Some(Uuid::new_v4()),
+            payload,
+        })
+    }
+
+    async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+        self.archived_agents.lock().unwrap().push(agent_id);
+        Ok(())
+    }
+}
+
+type TargetGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+struct MockVerifier {
+    pass: bool,
+    fail_phase: Option<String>,
+    fail_calls: Mutex<BTreeSet<usize>>,
+    error_calls: Mutex<BTreeMap<usize, String>>,
+    refusal_calls: Mutex<BTreeMap<usize, String>>,
+    fail_if_file: Mutex<Option<String>>,
+    delay_ms: u64,
+    slow_if_file: Mutex<Option<(String, u64)>>,
+    slow_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    on_run_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    block_until_cancelled: AtomicBool,
+    target_gates: Mutex<BTreeMap<String, TargetGate>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    cancelled_calls: AtomicUsize,
+    probe_calls: AtomicUsize,
+    probe_ready: AtomicBool,
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    requests: Mutex<Vec<VerifierRequest>>,
+    task_kinds: Mutex<Vec<Option<String>>>,
+    suppress_phase_evidence: bool,
+}
+
+impl MockVerifier {
+    fn new(pass: bool) -> Self {
+        Self {
+            pass,
+            fail_phase: None,
+            fail_calls: Mutex::new(BTreeSet::new()),
+            error_calls: Mutex::new(BTreeMap::new()),
+            refusal_calls: Mutex::new(BTreeMap::new()),
+            fail_if_file: Mutex::new(None),
+            delay_ms: 0,
+            slow_if_file: Mutex::new(None),
+            slow_started: Mutex::new(None),
+            on_run_started: Mutex::new(None),
+            block_until_cancelled: AtomicBool::new(false),
+            target_gates: Mutex::new(BTreeMap::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            cancelled_calls: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+            probe_ready: AtomicBool::new(true),
+            calls: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+            task_kinds: Mutex::new(Vec::new()),
+            suppress_phase_evidence: false,
+        }
+    }
+
+    fn blocking_until_cancelled(started: Arc<tokio::sync::Notify>) -> Self {
+        let v = Self::new(true);
+        *v.on_run_started.lock().unwrap() = Some(started);
+        v.block_until_cancelled.store(true, Ordering::SeqCst);
+        v
+    }
+
+    fn with_target_gate(
+        self,
+        target_id: &str,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.target_gates
+            .lock()
+            .unwrap()
+            .insert(target_id.to_owned(), (started, release));
+        self
+    }
+
+    fn without_phase_evidence() -> Self {
+        let mut v = Self::new(true);
+        v.suppress_phase_evidence = true;
+        v
+    }
+
+    fn failing_phase(phase: &str) -> Self {
+        let mut v = Self::new(true);
+        v.fail_phase = Some(phase.to_owned());
+        v
+    }
+
+    fn failing_calls(call_numbers: &[usize]) -> Self {
+        let v = Self::new(true);
+        *v.fail_calls.lock().unwrap() = call_numbers.iter().copied().collect();
+        v
+    }
+
+    fn erroring_calls(call_numbers: &[usize], message: &str) -> Self {
+        let v = Self::new(true);
+        *v.error_calls.lock().unwrap() = call_numbers
+            .iter()
+            .copied()
+            .map(|n| (n, message.to_owned()))
+            .collect();
+        v
+    }
+
+    fn refusing_calls(call_numbers: &[usize], message: &str) -> Self {
+        let v = Self::new(true);
+        *v.refusal_calls.lock().unwrap() = call_numbers
+            .iter()
+            .copied()
+            .map(|n| (n, message.to_owned()))
+            .collect();
+        v
+    }
+
+    fn with_delay_ms(mut self, ms: u64) -> Self {
+        self.delay_ms = ms;
+        self
+    }
+
+    fn failing_if_file(file: &str) -> Self {
+        let v = Self::new(true);
+        *v.fail_if_file.lock().unwrap() = Some(file.to_owned());
+        v
+    }
+
+    fn with_slow_if_file(self, file: &str, ms: u64) -> Self {
+        *self.slow_if_file.lock().unwrap() = Some((file.to_owned(), ms));
+        self
+    }
+
+    fn with_fail_after_slow_starts(self) -> Self {
+        *self.slow_started.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        self
+    }
+}
+
+#[async_trait]
+impl Verifier for MockVerifier {
+    async fn probe(&self, _probe_name: &str) -> AdapterResult<Option<Value>> {
+        self.probe_calls.fetch_add(1, Ordering::SeqCst);
+        if self.probe_ready.load(Ordering::SeqCst) {
+            Ok(Some(json!({ "protocol": 2, "stages": true })))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn run(
+        &self,
+        request: &VerifierRequest,
+        _log_path: &Path,
+        _limits: VerifierLimits,
+        cancel: CancellationToken,
+    ) -> AdapterResult<VerificationOutcome> {
+        let now_in = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now_in, Ordering::SeqCst);
+
+        let call_num = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((request.phase.clone(), request.expected_stages.clone()));
+            calls.len()
+        };
+        self.requests.lock().unwrap().push(request.clone());
+        self.task_kinds.lock().unwrap().push(
+            request
+                .payload
+                .get("task_kind")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
+
+        let bundle_path = request
+            .payload
+            .get("bundle")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let matched_slow_file = self
+            .slow_if_file
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|(path, ms)| {
+                bundle_path
+                    .as_deref()
+                    .filter(|bp| bundle_contains_file(bp, &request.head, &path))
+                    .map(|_| ms)
+            });
+        let extra_delay = matched_slow_file.unwrap_or(self.delay_ms);
+
+        if let Some(notify) = self.on_run_started.lock().unwrap().clone() {
+            notify.notify_one();
+        }
+
+        if self.block_until_cancelled.load(Ordering::SeqCst) {
+            cancel.cancelled().await;
+            self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(AdapterError::Cancelled {
+                operation: format!("mock verifier {}", request.phase),
+            });
+        }
+
+        if let Some((started, release)) = request
+            .target_id
+            .as_deref()
+            .and_then(|tid| self.target_gates.lock().unwrap().get(tid).cloned())
+        {
+            started.notify_one();
+            let cancelled = tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = release.notified() => false,
+            };
+            if cancelled {
+                self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return Err(AdapterError::Cancelled {
+                    operation: format!("mock verifier {}", request.phase),
+                });
+            }
+        }
+
+        if matched_slow_file.is_some() {
+            if let Some(notify) = self.slow_started.lock().unwrap().clone() {
+                notify.notify_one();
+            }
+        }
+
+        if extra_delay > 0 {
+            let cancelled = tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = tokio::time::sleep(Duration::from_millis(extra_delay)) => false,
+            };
+            if cancelled {
+                self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return Err(AdapterError::Cancelled {
+                    operation: format!("mock verifier {}", request.phase),
+                });
+            }
+        }
+
+        if let Some(msg) = self.refusal_calls.lock().unwrap().get(&call_num).cloned() {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(AdapterError::refused(None, msg));
+        }
+        if let Some(msg) = self.error_calls.lock().unwrap().get(&call_num).cloned() {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(AdapterError::unavailable(msg));
+        }
+
+        let fail_on_file = self
+            .fail_if_file
+            .lock()
+            .unwrap()
+            .clone()
+            .is_some_and(|path| {
+                bundle_path
+                    .as_deref()
+                    .is_some_and(|bp| bundle_contains_file(bp, &request.head, &path))
+            });
+        if fail_on_file && matched_slow_file.is_none() {
+            let slow_notify = self.slow_started.lock().unwrap().clone();
+            if let Some(notify) = slow_notify {
+                let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+            }
+        }
+        let fail_on_num = self.fail_calls.lock().unwrap().contains(&call_num);
+        let should_fail = !self.pass
+            || fail_on_num
+            || fail_on_file
+            || self
+                .fail_phase
+                .as_deref()
+                .is_some_and(|p| p == request.phase);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if !should_fail {
+            let regression_proof =
+                if !self.suppress_phase_evidence && request.phase == "regression-proof" {
+                    Some(RegressionProofEvidence {
+                        test: request
+                            .payload
+                            .get("regression_test")
+                            .and_then(Value::as_str)
+                            .unwrap_or("regression_test")
+                            .to_owned(),
+                        workspace: request
+                            .payload
+                            .get("regression_workspace")
+                            .and_then(Value::as_str)
+                            .unwrap_or(".")
+                            .to_owned(),
+                        baseline_outcome: "failed".to_owned(),
+                        candidate_outcome: "passed".to_owned(),
+                        overlay_paths: vec!["tests/regression_test.rs".to_owned()],
+                    })
+                } else {
+                    None
+                };
+            let bootstrap_verify =
+                if !self.suppress_phase_evidence && request.phase == "bootstrap-verify" {
+                    Some(BootstrapVerifyEvidence {
+                        manifest_hash:
+                            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                                .to_owned(),
+                        stage_keys: vec!["unit".to_owned()],
+                        browser_criteria: vec!["home".to_owned()],
+                        skill_paths: vec![".agents/skills/verify-demo/SKILL.md".to_owned()],
+                        pillars: vec![
+                            "launch".to_owned(),
+                            "doctor".to_owned(),
+                            "drive".to_owned(),
+                            "evidence".to_owned(),
+                            "cleanup".to_owned(),
+                        ],
+                    })
+                } else {
+                    None
+                };
+            Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
+                head: request.head.clone(),
+                phase: request.phase.clone(),
+                passed: true,
+                failed_stage: None,
+                tail: "all checks green".to_owned(),
+                part: None,
+                peak_bytes: Some(128 * 1024 * 1024),
+                staging_observed_at: None,
+                browser_error: None,
+                browser: None,
+                browser_checkout: None,
+                skipped_stages: Vec::new(),
+                phase_durations_ms: BTreeMap::new(),
+                skipped_phases: Vec::new(),
+                regression_proof,
+                bootstrap_verify,
+            })))
+        } else {
+            let failed_stage = request
+                .expected_stages
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "unit".to_owned());
+            Ok(VerificationOutcome::StageFailed(VerificationEvidence {
+                head: request.head.clone(),
+                phase: request.phase.clone(),
+                passed: false,
+                failed_stage: Some(failed_stage),
+                tail: "test billing::test_rounding ... FAILED\nassertion failed: expected 4 got 5"
+                    .to_owned(),
+                part: None,
+                peak_bytes: Some(64 * 1024 * 1024),
+                staging_observed_at: None,
+                browser_error: None,
+                browser: None,
+                browser_checkout: None,
+                skipped_stages: Vec::new(),
+                phase_durations_ms: BTreeMap::new(),
+                skipped_phases: Vec::new(),
+                regression_proof: None,
+                bootstrap_verify: None,
+            }))
+        }
+    }
+}
+
+type AfterMergeHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+struct MockGitHub {
+    pr_state: Mutex<PullRequestState>,
+    created_prs: Mutex<Vec<String>>,
+    created_pr_bodies: Mutex<Vec<String>>,
+    statuses: Mutex<Vec<(String, String)>>,
+    head_sha: Mutex<String>,
+    ci_report: Mutex<RequiredCiReport>,
+    owner_review_summary: Mutex<OwnerReviewSummary>,
+    flaky_matches: Mutex<Vec<FlakyTestMatch>>,
+    bare_repo: Mutex<Option<PathBuf>>,
+    bare_repos: Mutex<BTreeMap<String, PathBuf>>,
+    squash_merge: AtomicBool,
+    landing_prs: Mutex<BTreeMap<u64, LandingPrInfo>>,
+    merged_prs: Mutex<Vec<(u64, String)>>,
+    merge_methods: Mutex<Vec<PrMergeMethod>>,
+    comments: Mutex<Vec<(u64, String)>>,
+    base_updates: Mutex<Vec<(u64, String)>>,
+    set_status_calls: AtomicUsize,
+    set_status_fail_calls: Mutex<BTreeSet<usize>>,
+    inspect_pr_calls: AtomicUsize,
+    inspect_pr_refusal_calls: Mutex<BTreeMap<usize, String>>,
+    inspect_pr_transient_calls: Mutex<BTreeMap<usize, String>>,
+    after_merge: Mutex<Option<AfterMergeHook>>,
+}
+
+impl MockGitHub {
+    fn new() -> Self {
+        Self {
+            pr_state: Mutex::new(PullRequestState::Open),
+            created_prs: Mutex::new(Vec::new()),
+            created_pr_bodies: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+            head_sha: Mutex::new(String::new()),
+            ci_report: Mutex::new(RequiredCiReport::default()),
+            owner_review_summary: Mutex::new(OwnerReviewSummary::default()),
+            flaky_matches: Mutex::new(Vec::new()),
+            bare_repo: Mutex::new(None),
+            bare_repos: Mutex::new(BTreeMap::new()),
+            squash_merge: AtomicBool::new(false),
+            landing_prs: Mutex::new(BTreeMap::new()),
+            merged_prs: Mutex::new(Vec::new()),
+            merge_methods: Mutex::new(Vec::new()),
+            comments: Mutex::new(Vec::new()),
+            base_updates: Mutex::new(Vec::new()),
+            set_status_calls: AtomicUsize::new(0),
+            set_status_fail_calls: Mutex::new(BTreeSet::new()),
+            inspect_pr_calls: AtomicUsize::new(0),
+            inspect_pr_refusal_calls: Mutex::new(BTreeMap::new()),
+            inspect_pr_transient_calls: Mutex::new(BTreeMap::new()),
+            after_merge: Mutex::new(None),
+        }
+    }
+
+    fn bare_repo_for(&self, repository: &str) -> Option<PathBuf> {
+        let lower = repository.to_ascii_lowercase();
+        self.bare_repos
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&lower))
+            .map(|(_, v)| v.clone())
+            .or_else(|| self.bare_repo.lock().unwrap().clone())
+    }
+}
+
+#[async_trait]
+impl GitHub for MockGitHub {
+    async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
+        let state = *self.pr_state.lock().unwrap();
+        let now = OffsetDateTime::now_utc();
+        Ok(PullRequestView {
+            url: url.to_owned(),
+            state,
+            created_at: Some(now),
+            merged_at: (state == PullRequestState::Merged).then_some(now),
+            closed_at: (state == PullRequestState::Closed).then_some(now),
+            head_ref_oid: self.head_sha.lock().unwrap().clone(),
+        })
+    }
+
+    async fn fetch_pr_lifecycle(
+        &self,
+        repository: &str,
+        number: u64,
+        observed_at: OffsetDateTime,
+    ) -> AdapterResult<PrLifecycleReceipt> {
+        let state = *self.pr_state.lock().unwrap();
+        Ok(PrLifecycleReceipt {
+            repository: repository.to_owned(),
+            number,
+            opened_at: observed_at,
+            merged_at: (state == PullRequestState::Merged).then_some(observed_at),
+            closed_at: (state == PullRequestState::Closed).then_some(observed_at),
+            url: format!("https://github.com/{repository}/pull/{number}"),
+            observed_at,
+        })
+    }
+
+    async fn find_branch_pr(
+        &self,
+        _repository: &str,
+        _base_ref: &str,
+        _branch: &str,
+        _head: &str,
+    ) -> AdapterResult<Option<BranchPrMatch>> {
+        Ok(None)
+    }
+
+    async fn list_open_order_up_prs(&self, _repository: &str) -> AdapterResult<Vec<OpenOrderUpPr>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_draft_pr(&self, req: &CreateDraftPrRequest) -> AdapterResult<String> {
+        let url = format!("https://github.com/{}/pull/42", req.repository);
+        self.created_prs.lock().unwrap().push(url.clone());
+        let body = std::fs::read_to_string(&req.body_file).unwrap_or_default();
+        self.created_pr_bodies.lock().unwrap().push(body);
+        Ok(url)
+    }
+
+    async fn set_commit_status(
+        &self,
+        _repository: &str,
+        head: &str,
+        state: &str,
+        _context: &str,
+        _description: &str,
+    ) -> AdapterResult<()> {
+        let call_num = self.set_status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self
+            .set_status_fail_calls
+            .lock()
+            .unwrap()
+            .contains(&call_num)
+        {
+            return Err(AdapterError::unavailable(
+                "transient GitHub commit status 503",
+            ));
+        }
+        *self.head_sha.lock().unwrap() = head.to_owned();
+        self.statuses
+            .lock()
+            .unwrap()
+            .push((head.to_owned(), state.to_owned()));
+        Ok(())
+    }
+
+    async fn required_ci_checks(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _head: &str,
+    ) -> AdapterResult<RequiredCiReport> {
+        Ok(self.ci_report.lock().unwrap().clone())
+    }
+
+    async fn diagnose_ci_failure(
+        &self,
+        _repository: &str,
+        _head: &str,
+        _check: &CheckRunSummary,
+    ) -> AdapterResult<Option<CiFailureReason>> {
+        Ok(None)
+    }
+
+    async fn owner_reviews(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _head: &str,
+        _owner: &str,
+    ) -> AdapterResult<OwnerReviewSummary> {
+        Ok(self.owner_review_summary.lock().unwrap().clone())
+    }
+
+    async fn investigate_flaky_rerun(
+        &self,
+        _repository: &str,
+        _head: &str,
+        _check: &CheckRunSummary,
+    ) -> AdapterResult<Vec<FlakyTestMatch>> {
+        Ok(self.flaky_matches.lock().unwrap().clone())
+    }
+
+    async fn inspect_pr_for_landing(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<LandingPrInfo> {
+        let call_num = self.inspect_pr_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(msg) = self
+            .inspect_pr_refusal_calls
+            .lock()
+            .unwrap()
+            .get(&call_num)
+            .cloned()
+        {
+            return Err(AdapterError::refused(Some(403), msg));
+        }
+        if let Some(msg) = self
+            .inspect_pr_transient_calls
+            .lock()
+            .unwrap()
+            .get(&call_num)
+            .cloned()
+        {
+            return Err(AdapterError::unavailable(msg));
+        }
+        let mut info = self
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get(&number)
+            .cloned()
+            .ok_or_else(|| AdapterError::malformed(format!("PR #{number} not registered")))?;
+        if info.state == PullRequestState::Open {
+            if let Some(bare) = self.bare_repo_for(repository) {
+                let ref_name = format!("refs/heads/{}", info.head_ref_name);
+                let out = Command::new("git")
+                    .current_dir(&bare)
+                    .args(["rev-parse", "--verify", &ref_name])
+                    .output();
+                if let Ok(o) = out {
+                    if o.status.success() {
+                        let sha = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                        if !sha.is_empty() {
+                            info.head_ref_oid = sha;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    async fn merge_pr(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head: &str,
+        method: PrMergeMethod,
+    ) -> AdapterResult<()> {
+        self.merge_methods.lock().unwrap().push(method);
+        let bare = self.bare_repo_for(repository);
+        let mut prs = self.landing_prs.lock().unwrap();
+        let pr = prs
+            .get_mut(&number)
+            .ok_or_else(|| AdapterError::malformed(format!("PR #{number} not registered")))?;
+        if let Some(ref bare_path) = bare {
+            let ref_name = format!("refs/heads/{}", pr.head_ref_name);
+            let live_head = git_stdout(bare_path, &["rev-parse", "--verify", &ref_name]);
+            if live_head != expected_head {
+                return Err(AdapterError::malformed(format!(
+                    "head mismatch for PR #{number}: expected {expected_head}, live {live_head}"
+                )));
+            }
+            let base_ref = format!("refs/heads/{}", pr.base_ref_name);
+            if self.squash_merge.load(Ordering::SeqCst) {
+                let base_tip = git_stdout(bare_path, &["rev-parse", "--verify", &base_ref]);
+                let tree = git_stdout(
+                    bare_path,
+                    &["rev-parse", &format!("{expected_head}^{{tree}}")],
+                );
+                let squash_sha = git_stdout(
+                    bare_path,
+                    &[
+                        "commit-tree",
+                        &tree,
+                        "-p",
+                        &base_tip,
+                        "-m",
+                        &format!("Squash merge PR #{number}"),
+                    ],
+                );
+                git_cmd(bare_path, &["update-ref", &base_ref, &squash_sha]);
+            } else {
+                git_cmd(bare_path, &["update-ref", &base_ref, expected_head]);
+            }
+        }
+        pr.state = PullRequestState::Merged;
+        pr.head_ref_oid = expected_head.to_owned();
+        drop(prs);
+        self.merged_prs
+            .lock()
+            .unwrap()
+            .push((number, expected_head.to_owned()));
+        let hook = self.after_merge.lock().unwrap().clone();
+        if let Some(cb) = hook {
+            cb(number);
+        }
+        Ok(())
+    }
+
+    async fn open_pr_for_head_branch(
+        &self,
+        _repository: &str,
+        branch: &str,
+    ) -> AdapterResult<Option<u64>> {
+        Ok(self
+            .landing_prs
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| p.state == PullRequestState::Open && p.head_ref_name == branch)
+            .map(|p| p.number))
+    }
+
+    async fn update_pr_base(
+        &self,
+        _repository: &str,
+        number: u64,
+        base: &str,
+    ) -> AdapterResult<()> {
+        let mut prs = self.landing_prs.lock().unwrap();
+        let pr = prs
+            .get_mut(&number)
+            .ok_or_else(|| AdapterError::malformed(format!("PR #{number} not registered")))?;
+        pr.base_ref_name = base.to_owned();
+        self.base_updates
+            .lock()
+            .unwrap()
+            .push((number, base.to_owned()));
+        Ok(())
+    }
+
+    async fn comment_pr(&self, _repository: &str, number: u64, body: &str) -> AdapterResult<()> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((number, body.to_owned()));
+        Ok(())
+    }
+}
+
+struct CapturingChannel {
+    sent: Mutex<Vec<Notification>>,
+}
+
+impl CapturingChannel {
+    fn new() -> Self {
+        Self {
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl NotifyChannel for CapturingChannel {
+    fn name(&self) -> &'static str {
+        "test-push"
+    }
+
+    fn capabilities(&self) -> &'static [Capability] {
+        &[Capability::Push]
+    }
+
+    async fn notify(
+        &self,
+        _person: &str,
+        item: &Notification,
+        _link: Option<&str>,
+    ) -> AdapterResult<bool> {
+        self.sent.lock().unwrap().push(item.clone());
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness Setup
+// ---------------------------------------------------------------------------
+
+struct TestHarness {
+    _tmp: TempDir,
+    bare_repo: PathBuf,
+    state_dir: PathBuf,
+    metrics_path: PathBuf,
+    controller: Controller,
+    db: Arc<OrderUpWriteDb>,
+    writer: Writer,
+    tracker: Arc<MockTracker>,
+    github: Arc<MockGitHub>,
+    paseo: Arc<MockPaseo>,
+    verifier: Arc<MockVerifier>,
+    _channel: Arc<CapturingChannel>,
+}
+
+async fn setup_harness(behavior: CoderBehavior, verifier_passes: bool) -> TestHarness {
+    setup_harness_custom(behavior, MockVerifier::new(verifier_passes), None).await
+}
+
+async fn setup_harness_custom(
+    behavior: CoderBehavior,
+    verifier: MockVerifier,
+    manifest: Option<&str>,
+) -> TestHarness {
+    setup_harness_with_batch_size(behavior, verifier, manifest, 1).await
+}
+
+async fn setup_harness_with_batch_size(
+    behavior: CoderBehavior,
+    verifier: MockVerifier,
+    manifest: Option<&str>,
+    land_batch_size: usize,
+) -> TestHarness {
+    setup_harness_with_land_config(behavior, verifier, manifest, land_batch_size, 1).await
+}
+
+async fn setup_harness_with_land_config(
+    behavior: CoderBehavior,
+    verifier: MockVerifier,
+    manifest: Option<&str>,
+    land_batch_size: usize,
+    land_speculative_lanes: usize,
+) -> TestHarness {
+    setup_harness_full(
+        behavior,
+        verifier,
+        manifest,
+        land_batch_size,
+        land_speculative_lanes,
+        0,
+    )
+    .await
+}
+
+async fn setup_harness_full(
+    behavior: CoderBehavior,
+    verifier: MockVerifier,
+    manifest: Option<&str>,
+    land_batch_size: usize,
+    land_speculative_lanes: usize,
+    land_coalesce_secs: u64,
+) -> TestHarness {
+    setup_harness_with_config(
+        behavior,
+        verifier,
+        manifest,
+        land_batch_size,
+        land_speculative_lanes,
+        land_coalesce_secs,
+        |_| {},
+    )
+    .await
+}
+
+async fn setup_harness_with_config(
+    behavior: CoderBehavior,
+    verifier: MockVerifier,
+    manifest: Option<&str>,
+    land_batch_size: usize,
+    land_speculative_lanes: usize,
+    land_coalesce_secs: u64,
+    customize: impl FnOnce(&mut ControllerConfig),
+) -> TestHarness {
+    let tmp = TempDir::new().unwrap();
+    let bare = match manifest {
+        Some(m) => create_bare_seed_repo_with_manifest(tmp.path(), m),
+        None => create_bare_seed_repo(tmp.path()),
+    };
+    let state_dir = tmp.path().join("state");
+    let inputs_dir = state_dir.join("inputs");
+    std::fs::create_dir_all(&inputs_dir).unwrap();
+
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual merge and rollout."
+"#,
+    )
+    .unwrap();
+
+    let rollouts_prom = tmp.path().join("rollouts.prom");
+    std::fs::write(
+        &rollouts_prom,
+        r#"lab_autodeploy_deployed_info{app="demo",revision="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} 1
+lab_autodeploy_rollout_started_timestamp_seconds{app="demo",revision="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} 1796839900
+lab_autodeploy_rollout_completed_timestamp_seconds{app="demo",revision="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} 1796839942.5
+lab_autodeploy_rollout_duration_seconds{app="demo",revision="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} 42.5
+"#,
+    )
+    .unwrap();
+
+    let deployment_sources_file = tmp.path().join("deployment-sources.toml");
+    std::fs::write(
+        &deployment_sources_file,
+        format!(
+            r#"version = 1
+
+[sources.demo-prod]
+path = "{}"
+
+[bindings.demo-prod]
+source = "demo-prod"
+target = "demo"
+repository = "example/demo"
+environment = "production"
+apps = ["demo"]
+"#,
+            rollouts_prom.display()
+        ),
+    )
+    .unwrap();
+
+    let key_file = tmp.path().join("lific.key");
+    std::fs::write(&key_file, "test-key\n").unwrap();
+    let metrics_path = tmp.path().join("factory.prom");
+
+    let db_path = state_dir.join("runs.sqlite3");
+    let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(wdb);
+
+    let mut repositories = BTreeMap::new();
+    repositories.insert("demo".to_owned(), bare.to_string_lossy().into_owned());
+
+    let mut config = ControllerConfig {
+        state: state_dir.clone(),
+        runtime: order_up_core::config::RuntimeMode::Local,
+        lific_url: Some("http://127.0.0.1:1".to_owned()),
+        key_file: Some(key_file),
+        owner: "operator".to_owned(),
+        report_project: "LAB".to_owned(),
+        default_task_project: Some("LAB".to_owned()),
+        host_alias: None,
+        public_url: None,
+        limits: Limits::default(),
+        live_environments: vec!["production".to_owned()],
+        metrics_path: Some(metrics_path.clone()),
+        ntfy: None,
+        buzz: None,
+        pr_repair_after: BTreeMap::new(),
+        repositories,
+        projects_file: Some(projects_file),
+        deployment_sources_file: Some(deployment_sources_file),
+        monitoring_file: None,
+        agents_policy_file: None,
+        types_dir: None,
+        min_free_disk_bytes: 0,
+        signing_key: None,
+        builder_slot_helper: None,
+        tick_seconds: 1,
+        land_batch_size,
+        land_coalesce_secs,
+        land_speculative_lanes,
+        land_flaky_retries: 1,
+        land_exec_error_retries: order_up_core::land_queue::DEFAULT_EXEC_ERROR_RETRIES,
+        github_write_enabled: false,
+        remote_ci_require_checks: false,
+        buzz_agents_file: None,
+        provider_families: BTreeMap::new(),
+        remote_paseo_cwd: None,
+        cluster: None,
+        builder_watcher: None,
+        plugin_dir: None,
+        paseo_npm_url: None,
+        recovery_policy: order_up_controller::RecoveryPolicy::default(),
+        loop_guard: order_up_controller::LoopGuardPolicy::default(),
+        review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
+        worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
+        nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+    };
+    customize(&mut config);
+
+    let issue = Issue {
+        id: 92,
+        identifier: "LAB-92".to_owned(),
+        project_id: 1,
+        title: "Add mul helper with unit test".to_owned(),
+        description: Some(
+            "Add a pure `pub fn mul(a: i32, b: i32) -> i32` function and unit test without removing existing tests."
+                .to_owned(),
+        ),
+        status: "todo".to_owned(),
+        seq: Some(1),
+        source: None,
+        labels: Vec::new(),
+        waits: Vec::new(),
+        extra: Map::new(),
+    };
+
+    let tracker = Arc::new(MockTracker::new(issue));
+    let github = Arc::new(MockGitHub::new());
+    *github.bare_repo.lock().unwrap() = Some(bare.clone());
+    let paseo = Arc::new(MockPaseo::new(behavior));
+    let verifier = Arc::new(verifier);
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let git = GitOps::new(runner.clone());
+    let channel = Arc::new(CapturingChannel::new());
+
+    let deps = ControllerDeps {
+        config,
+        db: db.clone(),
+        tracker: tracker.clone(),
+        github: github.clone(),
+        paseo: paseo.clone(),
+        verifier: verifier.clone(),
+        git,
+        runner,
+        channels: vec![channel.clone()],
+        inputs_dir,
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    };
+
+    TestHarness {
+        _tmp: tmp,
+        bare_repo: bare,
+        state_dir,
+        metrics_path,
+        controller: Controller::new(deps),
+        db,
+        writer,
+        tracker,
+        github,
+        paseo,
+        verifier,
+        _channel: channel,
+    }
+}
+
+async fn close_writer(writer: Writer) {
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    writer.run(shutdown).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_forecasts() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+
+    // 1. Acquire exclusive controller lock and verify second lock fails fast.
+    let _lock = ControllerLock::acquire(&h.state_dir).unwrap();
+    assert!(ControllerLock::acquire(&h.state_dir).is_err());
+
+    // 2. Intake via RPC `queue`.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(h.tracker.issue(92, None).await.unwrap().status, "active");
+
+    // 3. Tick 1: queued -> preparing -> coding (clones bare repo, parses .order-up.toml, launches coder).
+    let r1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(r1.dispatched_runs, vec![run_id.clone()]);
+    assert_eq!(r1.rollouts_collected, 1);
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "coding");
+
+    // Verify Prometheus textfile was exported cleanly on first tick.
+    let prom_text = std::fs::read_to_string(&h.metrics_path).unwrap();
+    assert!(prom_text.contains("factory_controller_heartbeat_timestamp_seconds"));
+
+    // 4. Tick 2: coding -> packaging -> verification_queued (stages, checks integrity, bundles).
+    let r2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(r2.dispatched_runs, vec![run_id.clone()]);
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "verification_queued");
+    let head = run.head.clone().expect("candidate head recorded");
+
+    // 5. Tick 3: verification_queued -> checking -> review_queued.
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "review_queued");
+
+    // 6. Tick 4: review_queued -> reviewing -> ready (independent cross-family reviewer `claude`!).
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "ready");
+    assert_eq!(
+        h.paseo.review_providers.lock().unwrap().as_slice(),
+        &["claude".to_owned()],
+        "expected cross-family independent reviewer"
+    );
+
+    // 7. Owner approves publication via RPC `publish` -> publish_queued.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": head,
+        }))
+        .await
+        .unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "publish_queued");
+
+    // 8. Tick 5: publish_queued -> publishing (durable WAL claim) -> pushes branch -> opens draft PR -> pr_open.
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "pr_open");
+    assert_eq!(
+        run.pr_url.as_deref(),
+        Some("https://github.com/example/demo/pull/42")
+    );
+    assert_eq!(h.github.created_prs.lock().unwrap().len(), 1);
+    assert_eq!(h.github.statuses.lock().unwrap().len(), 1);
+
+    // 9. Outbox flush delivered Lific comments and marked them sent.
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert!(!h.tracker.comments.lock().unwrap().is_empty());
+
+    // 10. Simulate PR merge on GitHub and run `watch_open_prs` -> settles run to `merged`.
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let settled = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        "operator",
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled, 1);
+    let final_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(final_run.stage, "merged");
+
+    // 11. Verify conservative censored empirical delivery forecaster.
+    let points: Vec<ObservationPoint> = (1..=12)
+        .map(|i| ObservationPoint {
+            endpoint: "merge".to_owned(),
+            cohort: "demo".to_owned(),
+            subject: format!("sub-{i}"),
+            start: 0.0,
+            seen: 1000.0 + (i as f64) * 600.0,
+            state: "finished".to_owned(),
+            end: Some(1000.0 + (i as f64) * 600.0),
+            revision: None,
+        })
+        .collect();
+    let dist = compute_distribution(&points, "target", 9_500.0, 10_000.0);
+    assert_eq!(dist.finishes, 12);
+    assert!(dist.typical.is_some() && dist.upper.is_some());
+    assert!(dist.upper.unwrap() >= dist.typical.unwrap());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn integrity_protected_paths_and_verifier_failure_halt_at_needs_you() {
+    let cancel = CancellationToken::new();
+
+    // Case A: Candidate removes an existing #[test] without override -> halts at `needs_you`.
+    {
+        let h = setup_harness(CoderBehavior::RemoveExistingTest, true).await;
+        let q = h
+            .controller
+            .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+            .await
+            .unwrap();
+        let run_id = q["run_id"].as_str().unwrap().to_owned();
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> coding
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> packaging fails test integrity
+        let run =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(run.stage, "needs_you");
+        assert!(
+            run.summary.contains("TEST_INTEGRITY"),
+            "unexpected summary: {}",
+            run.summary
+        );
+        close_writer(h.writer).await;
+    }
+
+    // Case B: Candidate edits protected `.order-up.toml` -> halts at `needs_you`.
+    {
+        let h = setup_harness(CoderBehavior::ModifyProtectedPath, true).await;
+        let q = h
+            .controller
+            .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+            .await
+            .unwrap();
+        let run_id = q["run_id"].as_str().unwrap().to_owned();
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> coding
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> packaging rejects protected path
+        let run =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(run.stage, "needs_you");
+        assert!(
+            run.summary.contains("protected policy paths"),
+            "unexpected summary: {}",
+            run.summary
+        );
+        close_writer(h.writer).await;
+    }
+
+    // Case C: Verifier stage fails -> halts at `needs_you` with stage name.
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, false).await;
+        let q = h
+            .controller
+            .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+            .await
+            .unwrap();
+        let run_id = q["run_id"].as_str().unwrap().to_owned();
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> coding
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> verification_queued
+        h.controller.run_tick(cancel.clone(), true).await.unwrap(); // -> checking fails -> needs_you
+        let run =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(run.stage, "needs_you");
+        assert!(
+            run.summary.contains("Verification stage `unit` failed"),
+            "unexpected summary: {}",
+            run.summary
+        );
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn pinned_writer_clock_idempotent_outbox_retry_and_atomic_rpc_settings() {
+    use std::time::Duration;
+    use time::macros::datetime;
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+
+    // 1. Pinned sole-writer clock governs controller ticks & heartbeat timestamps.
+    let pinned = datetime!(2028-06-15 12:34:56 UTC);
+    h.db.mutations().clock().pin(Some(pinned));
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let hb =
+        h.db.setting_value("heartbeat")
+            .await
+            .unwrap()
+            .and_then(|v| v.as_f64())
+            .unwrap();
+    assert_eq!(hb, pinned.unix_timestamp() as f64);
+
+    // 2. Transient full write queue during outbox flush retries idempotently and succeeds.
+    h.db.enqueue_outbox_durable(order_up_db::EnqueueOutboxRequest {
+        op_key: "retry-outbox-1".to_owned(),
+        issue_id: 92,
+        content: "Idempotent retry comment".to_owned(),
+    })
+    .await
+    .unwrap();
+    let full = h.db.mutations().fill_queue().await;
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(full);
+    });
+    let flushed = order_up_controller::outbox::flush_outbox(
+        h.db.as_ref(),
+        h.controller.tracker().as_ref(),
+        8,
+    )
+    .await
+    .unwrap();
+    release_task.await.unwrap();
+    assert_eq!(flushed, 1);
+    assert!(h.db.list_unsent_outbox(8).await.unwrap().is_empty());
+
+    // 3. Concurrent `agents` RPC with identical revision serializes atomically via sole-writer.
+    let (reached, release) = h.db.mutations().hold();
+    reached.await.unwrap();
+    let c1 = h.controller.clone();
+    let t1 = tokio::spawn(async move {
+        c1.handle_rpc(json!({
+            "action": "agents",
+            "revision": 0,
+            "operation": "prefer",
+            "provider": "claude"
+        }))
+        .await
+    });
+    let c2 = h.controller.clone();
+    let t2 = tokio::spawn(async move {
+        c2.handle_rpc(json!({
+            "action": "agents",
+            "revision": 0,
+            "operation": "prefer",
+            "provider": "codex"
+        }))
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = release.send(());
+    let (r1, r2) = tokio::join!(t1, t2);
+    let results = [r1.unwrap(), r2.unwrap()];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| {
+                r.as_ref().err().is_some_and(|e| {
+                    matches!(
+                        e.downcast_ref::<order_up_db::OrderWriteError>(),
+                        Some(order_up_db::OrderWriteError::Domain(
+                            order_up_core::OrderUpError::Conflict(_)
+                        ))
+                    )
+                })
+            })
+            .count(),
+        1
+    );
+
+    // 4. `rpc_schedule` preserves existing `last` day atomically.
+    h.db.set_setting(
+        "schedule".to_owned(),
+        json!({"enabled": false, "hour": 8, "minute": 0, "last": "2028-06-14"}),
+    )
+    .await
+    .unwrap();
+    let sched_res = h
+        .controller
+        .handle_rpc(json!({"action": "schedule", "enabled": true, "hour": 9, "minute": 30}))
+        .await
+        .unwrap();
+    assert_eq!(sched_res["schedule"]["enabled"], true);
+    assert_eq!(sched_res["schedule"]["hour"], 9);
+    assert_eq!(sched_res["schedule"]["minute"], 30);
+    assert_eq!(sched_res["schedule"]["last"], "2028-06-14");
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn retry_split_preserves_description_without_conflict_and_publish_failure_lands_in_publication_attention(
+) {
+    use order_up_core::actor::Actor;
+    use order_up_core::kinds::{KindDefinition, StationDef};
+    use order_up_db::{
+        BeginSplitRequest, CreateOrderRequest, InsertRunRequest, KeepKindVersionRequest,
+        OrderLookup, UpdateRunFieldsRequest,
+    };
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // 1. Seed kind + order, begin a split WITH a custom description, then retry via
+    //    `execute_split` (`kind: None, title: None, description: None`) with a DIFFERENT
+    //    reason. Must succeed without `SubmitError::Conflict` and preserve the original description!
+    h.db.keep_kind_version(KeepKindVersionRequest {
+        definition: KindDefinition {
+            kind: "repair".to_owned(),
+            version: 1,
+            name: "Repair".to_owned(),
+            description: "Follow-up repair.".to_owned(),
+            suggest_for: vec![],
+            inputs: vec!["issue".to_owned()],
+            stations: vec![StationDef {
+                id: "intake".to_owned(),
+                name: "Intake".to_owned(),
+                kind: "record".to_owned(),
+                needs: vec!["issue".to_owned()],
+                expects: vec![],
+                produces: vec![],
+                decider: "agent".to_owned(),
+                task: None,
+                segment: None,
+                segment_version: None,
+            }],
+        },
+        sha256: "sha-retry-split-repair".to_owned(),
+    })
+    .await
+    .unwrap();
+    let parent =
+        h.db.create_order(CreateOrderRequest {
+            kind: "repair".to_owned(),
+            version: 1,
+            issue_id: 92,
+            identifier: "LAB-92".to_owned(),
+            target_id: "demo".to_owned(),
+            title: "Parent order for split retry".to_owned(),
+            split_from: None,
+            order_id: None,
+        })
+        .await
+        .unwrap();
+    h.db.begin_split(BeginSplitRequest {
+        order_id: parent.order_id.clone(),
+        expected_rev: 1,
+        kind: "repair".to_owned(),
+        title: "Follow-up split child".to_owned(),
+        description: Some("Exact original split description".to_owned()),
+        project_id: 1,
+        parent_identifier: "LAB-92".to_owned(),
+        reason: "initial split reason".to_owned(),
+        actor: Actor::Owner,
+    })
+    .await
+    .unwrap();
+
+    let msg = h
+        .controller
+        .execute_split(order_up_controller::ExecuteSplitRequest {
+            order_id: parent.order_id.clone(),
+            expected_rev: 1,
+            actor: Actor::Owner,
+            reason: "retrying after transient tracker outage".to_owned(),
+            kind: None,
+            title: None,
+            description: None,
+        })
+        .await
+        .unwrap();
+    assert!(msg.contains("Split into"), "unexpected split msg: {msg}");
+    {
+        let created_issues = h.tracker.issues.lock().unwrap();
+        let child_issue = created_issues
+            .values()
+            .find(|i| i.title == "Follow-up split child")
+            .expect("child tracker issue created");
+        assert!(
+            child_issue
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Exact original split description"),
+            "retry lost original split description: {:?}",
+            child_issue.description
+        );
+    }
+    let detail =
+        h.db.read_handle()
+            .order_detail(OrderLookup::OrderId(parent.order_id.clone()), &[])
+            .await
+            .unwrap();
+    assert_eq!(detail.order.route_rev, 2);
+    assert_eq!(detail.splits[0].status, "done");
+
+    // 2. When `step_publish` starts from `publish_queued`, claims publication, and then fails
+    //    during `git push`, `step_run` must land the run in `publication_attention` (never `needs_you`).
+    let demo_registry = order_up_core::config::ProjectRegistry::from_toml_str(
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual merge and rollout."
+"#,
+    )
+    .unwrap();
+    let demo_profile_hash = demo_registry.targets["demo"].digest();
+    let run =
+        h.db.insert_run(InsertRunRequest {
+            run_id: None,
+            issue_id: 92,
+            identifier: "LAB-92".to_owned(),
+            title: "Publish failure attention".to_owned(),
+            instructions: "Test".to_owned(),
+            fingerprint: "fp-pub-fail".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: demo_profile_hash,
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "publish_queued".to_owned(),
+            initial_summary: String::new(),
+        })
+        .await
+        .unwrap();
+    // Create a clean local git repo at the run work dir whose `origin` points to a non-existent
+    // path so HEAD/tree checks pass, `claim_publication_durable` commits, and `git push` fails!
+    let work_dir = h.state_dir.join("work").join(&run.run_id).join("1");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    git_cmd(&work_dir, &["init", "-b", "main"]);
+    git_cmd(&work_dir, &["config", "user.email", "test@example.com"]);
+    git_cmd(&work_dir, &["config", "user.name", "Test"]);
+    std::fs::write(work_dir.join("file.txt"), "hello\n").unwrap();
+    git_cmd(&work_dir, &["add", "."]);
+    git_cmd(&work_dir, &["commit", "-m", "candidate"]);
+    git_cmd(
+        &work_dir,
+        &["remote", "add", "origin", "/nonexistent/push-target.git"],
+    );
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&work_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let tree = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD^{tree}"])
+            .current_dir(&work_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    h.db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: run.run_id.clone(),
+        head: Some(head),
+        tree: Some(tree),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Run one inline tick so `step_run` executes `step_publish` from `publish_queued`.
+    let cancel = CancellationToken::new();
+    h.controller.run_tick(cancel, true).await.unwrap();
+
+    let after =
+        h.db.read_handle()
+            .run_by_id(&run.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        after.stage, "publication_attention",
+        "publish_queued failure after claim must land in publication_attention, not needs_you"
+    );
+    assert!(h.db.publication_claim(&run.run_id).await.unwrap().is_some());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_wait() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let first_note = "Paseo decision\r\nEvidence: Two flakes.\nRecommendation: Quarantine.\nQuestion: Quarantine now?";
+    {
+        let mut issues = h.tracker.issues.lock().unwrap();
+        let issue = issues.get_mut(&92).unwrap();
+        issue.waits = vec![
+            order_up_adapters::tracker::WaitRecord {
+                id: Some(11),
+                username: Some("operator".to_owned()),
+                note: Some(first_note.to_owned()),
+                ..Default::default()
+            },
+            order_up_adapters::tracker::WaitRecord {
+                id: Some(12),
+                username: Some("someone-else".to_owned()),
+                note: Some(first_note.to_owned()),
+                ..Default::default()
+            },
+        ];
+    }
+
+    let board = h.controller.board_snapshot().await.unwrap();
+    let calls = board["nodes"][0]["decisionCalls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["waitId"], 11);
+    let pending = h
+        .controller
+        .handle_rpc(json!({ "action": "pending_decision_calls" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        pending,
+        json!([{
+            "issueId": 92,
+            "issueRef": board["nodes"][0]["issueRef"],
+            "decisionCalls": calls,
+        }])
+    );
+    let mut link = json!({
+        "action": "link_decision_chat",
+        "issue_id": 92,
+        "wait_id": 11,
+        "agent_id": "f01fcb8a-97bb-47c2-827e-2091e9a9a140",
+        "request_hash": calls[0]["requestHash"],
+    });
+    h.controller.handle_rpc(link.clone()).await.unwrap();
+    h.controller.handle_rpc(link.clone()).await.unwrap();
+    assert_eq!(
+        h.db.read_handle()
+            .paseo_decision_chats()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let detail = h
+        .controller
+        .handle_rpc(json!({ "action": "detail", "issue_id": 92 }))
+        .await
+        .unwrap();
+    assert!(detail["issue"]["waits"][0]["paseo_agent_id"].is_null());
+    let mut delivery = link.clone();
+    delivery["delivered"] = json!(true);
+    h.controller.handle_rpc(delivery.clone()).await.unwrap();
+    let detail = h
+        .controller
+        .handle_rpc(json!({ "action": "detail", "issue_id": 92 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail["issue"]["waits"][0]["paseo_agent_id"],
+        link["agent_id"]
+    );
+    assert_eq!(detail["issue"]["waits"][0]["note"], "");
+
+    link["action"] = json!("resolve_decision_chat");
+    link["answer"] = json!("Quarantine this test today.");
+    link["_paseo_thread"] =
+        json!("paseo://h/paseo-host/agent/f01fcb8a-97bb-47c2-827e-2091e9a9a140");
+
+    let mut foreign = link.clone();
+    foreign["agent_id"] = json!("5ddef59f-e14d-4ec4-9aa7-6a468192e784");
+    assert_eq!(
+        h.controller.handle_rpc(foreign).await.unwrap(),
+        json!({ "resolved": false, "amended": false })
+    );
+    assert!(h.tracker.comments(92, 20).await.unwrap().is_empty());
+
+    h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
+    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    assert_eq!(h.tracker.issue(92, None).await.unwrap().waits.len(), 2);
+
+    let mut replacement = link.clone();
+    replacement["action"] = json!("link_decision_chat");
+    replacement["agent_id"] = json!("5ddef59f-e14d-4ec4-9aa7-6a468192e784");
+    assert!(h.controller.handle_rpc(replacement.clone()).await.is_err());
+    let mut missing = delivery.clone();
+    missing["missing"] = json!(true);
+    h.controller.handle_rpc(missing).await.unwrap();
+    let hidden = h
+        .controller
+        .handle_rpc(json!({ "action": "detail", "issue_id": 92 }))
+        .await
+        .unwrap();
+    assert!(hidden["issue"]["waits"][0]["paseo_agent_id"].is_null());
+    replacement["previous_agent_id"] = link["agent_id"].clone();
+    h.controller.handle_rpc(replacement.clone()).await.unwrap();
+    assert!(h.controller.handle_rpc(delivery).await.is_err());
+    let mut delivery = replacement.clone();
+    delivery["delivered"] = json!(true);
+    h.controller.handle_rpc(delivery).await.unwrap();
+    assert_eq!(
+        h.controller.handle_rpc(link.clone()).await.unwrap(),
+        json!({ "resolved": false, "amended": false })
+    );
+    link["agent_id"] = replacement["agent_id"].clone();
+    link["_paseo_thread"] =
+        json!("paseo://h/paseo-host/agent/5ddef59f-e14d-4ec4-9aa7-6a468192e784");
+    h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
+    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    let comments = h.tracker.comments(92, 20).await.unwrap();
+    assert_eq!(comments.len(), 2);
+    assert!(comments[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains(link["_paseo_thread"].as_str().unwrap()));
+    h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
+    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    assert_eq!(h.tracker.comments(92, 20).await.unwrap().len(), 2);
+
+    {
+        let mut comments = h.tracker.comments.lock().unwrap();
+        let (_, receipt) = comments.last_mut().unwrap();
+        *receipt = receipt.replace("Quarantine this test today.", "An edited answer.");
+    }
+    h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
+    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    let restored = h.tracker.comments(92, 20).await.unwrap();
+    assert_eq!(restored.len(), 3);
+    assert!(restored[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Quarantine this test today."));
+
+    link["answer"] = json!("Keep this test in the gate after all.");
+    assert_eq!(
+        h.controller.handle_rpc(link.clone()).await.unwrap()["resolved"],
+        true
+    );
+    assert_eq!(
+        h.controller.handle_rpc(link.clone()).await.unwrap()["resolved"],
+        false
+    );
+    let comments = h.tracker.comments(92, 20).await.unwrap();
+    assert_eq!(comments.len(), 4);
+    let comment = comments[0]["content"].as_str().unwrap();
+    assert!(comment.contains("Keep this test in the gate after all."));
+    assert!(comment.contains("[Paseo chat](paseo://"));
+    assert!(comments[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Quarantine this test today."));
+    let lessons = h.db.list_work_lessons(None, true, 50).await.unwrap();
+    assert_eq!(lessons.len(), 1);
+    assert_eq!(lessons[0].source_kind, "owner_decision");
+    assert_eq!(lessons[0].summary, "Keep this test in the gate after all.");
+    let remaining = h.tracker.issue(92, None).await.unwrap().waits;
+    assert_eq!(
+        remaining.iter().map(|wait| wait.id).collect::<Vec<_>>(),
+        [Some(12)]
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .paseo_decision_chats()
+        .await
+        .unwrap()
+        .is_empty());
+    let context = h
+        .controller
+        .handle_rpc(json!({
+            "action": "reply",
+            "issue_id": 92,
+            "content": "Extra context sent after the chat closed.",
+            "context_only": true,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(context["message"], "Context saved.");
+    assert_eq!(
+        h.db.list_work_lessons(None, true, 50).await.unwrap().len(),
+        1
+    );
+    link["amend"] = json!(true);
+    link["answer"] = json!("Run this test nightly instead.");
+    h.tracker
+        .comments
+        .lock()
+        .unwrap()
+        .push((92, "legacy oversized comment".to_owned()));
+    h.tracker
+        .comments
+        .lock()
+        .unwrap()
+        .extend((0..205).map(|index| (92, format!("Later comment {index}"))));
+    let mut wrong_chat = link.clone();
+    wrong_chat["agent_id"] = json!("f01fcb8a-97bb-47c2-827e-2091e9a9a140");
+    assert_eq!(
+        h.controller.handle_rpc(wrong_chat).await.unwrap()["amended"],
+        false
+    );
+    assert_eq!(
+        h.controller.handle_rpc(link.clone()).await.unwrap()["amended"],
+        true
+    );
+    assert_eq!(
+        h.controller.handle_rpc(link.clone()).await.unwrap()["amended"],
+        true
+    );
+    let comments = h.tracker.comments(92, 20).await.unwrap();
+    assert_eq!(h.tracker.comments.lock().unwrap().len(), 212);
+    let revision = comments[0]["content"].as_str().unwrap();
+    assert!(revision.contains("Revised decision from Paseo"));
+    assert!(revision.contains("Run this test nightly instead."));
+    // Reverting to a previously recorded answer must supersede the intervening
+    // amendment. Replaying the last RPC must not create another lesson.
+    for answer in [
+        "Remove this test.",
+        "Run this test nightly instead.",
+        "Run this test nightly instead.",
+    ] {
+        link["answer"] = json!(answer);
+        assert_eq!(
+            h.controller.handle_rpc(link.clone()).await.unwrap()["amended"],
+            true
+        );
+    }
+    let decisions = h.db.owner_decisions("LAB-92").await.unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions[0].summary,
+        "Revised decision: Run this test nightly instead."
+    );
+    assert_eq!(
+        h.db.list_work_lessons(None, true, 50).await.unwrap().len(),
+        4
+    );
+    assert_eq!(h.tracker.comments.lock().unwrap().len(), 214);
+    assert!(h.db.owner_decisions("LAB-93").await.unwrap().is_empty());
+    assert_eq!(h.tracker.issue(92, None).await.unwrap().waits.len(), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_decision_replay_recovers_missing_lesson_after_board_refresh() {
+    for amend in [false, true] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        h.tracker.issues.lock().unwrap().get_mut(&92).unwrap().waits =
+            vec![order_up_adapters::tracker::WaitRecord {
+                id: Some(11),
+                username: Some("operator".to_owned()),
+                note: Some("Paseo decision\nKeep the test?".to_owned()),
+                ..Default::default()
+            }];
+        let pending = h
+            .controller
+            .handle_rpc(json!({"action": "pending_decision_calls"}))
+            .await
+            .unwrap();
+        let mut request = json!({
+            "action": "link_decision_chat",
+            "issue_id": 92,
+            "wait_id": 11,
+            "agent_id": "f01fcb8a-97bb-47c2-827e-2091e9a9a140",
+            "request_hash": pending[0]["decisionCalls"][0]["requestHash"],
+        });
+        h.controller.handle_rpc(request.clone()).await.unwrap();
+        request["delivered"] = json!(true);
+        h.controller.handle_rpc(request.clone()).await.unwrap();
+        request["action"] = json!("resolve_decision_chat");
+        request["answer"] = json!("Keep this test.");
+        request["amend"] = json!(amend);
+
+        // Leave a genuine receipt and a cleared wait, as if local persistence
+        // failed immediately after the tracker accepted the deletion.
+        h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
+        assert!(h.controller.handle_rpc(request.clone()).await.is_err());
+        h.tracker.clear_wait(92, 11).await.unwrap();
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert!(h
+            .db
+            .read_handle()
+            .paseo_decision_chats()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h.db.owner_decisions("LAB-92").await.unwrap().is_empty());
+
+        let mut foreign = request.clone();
+        foreign["agent_id"] = json!("5ddef59f-e14d-4ec4-9aa7-6a468192e784");
+        let rejected = h.controller.handle_rpc(foreign).await.unwrap();
+        assert_eq!(rejected, json!({"resolved": false, "amended": false}));
+        assert!(h.db.owner_decisions("LAB-92").await.unwrap().is_empty());
+
+        assert_eq!(
+            h.controller.handle_rpc(request.clone()).await.unwrap()["resolved"],
+            true
+        );
+        h.controller.handle_rpc(request.clone()).await.unwrap();
+        let decisions = h.db.owner_decisions("LAB-92").await.unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].summary, "Keep this test.");
+        assert_eq!(h.tracker.comments(92, 20).await.unwrap().len(), 1);
+
+        let mut revision = request.clone();
+        revision["amend"] = json!(true);
+        revision["answer"] = json!("Run it nightly.");
+        h.controller.handle_rpc(revision).await.unwrap();
+        request["amend"] = json!(false);
+        assert_eq!(
+            h.controller.handle_rpc(request).await.unwrap()["resolved"],
+            false
+        );
+        let latest = h.db.owner_decisions("LAB-92").await.unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].summary, "Revised decision: Run it nightly.");
+        assert_eq!(h.tracker.comments(92, 20).await.unwrap().len(), 2);
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn paseo_decision_preserves_a_changed_or_replaced_blocker() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let edited_note = "Paseo decision\nQuarantine only after the next failure?";
+    h.tracker.issues.lock().unwrap().get_mut(&92).unwrap().waits =
+        vec![order_up_adapters::tracker::WaitRecord {
+            id: Some(11),
+            username: Some("operator".to_owned()),
+            note: Some("Paseo decision\nQuarantine today?".to_owned()),
+            ..Default::default()
+        }];
+    let pending = h
+        .controller
+        .handle_rpc(json!({ "action": "pending_decision_calls" }))
+        .await
+        .unwrap();
+    let mut request = json!({
+        "action": "link_decision_chat",
+        "issue_id": 92,
+        "wait_id": 11,
+        "agent_id": "f01fcb8a-97bb-47c2-827e-2091e9a9a140",
+        "request_hash": pending[0]["decisionCalls"][0]["requestHash"],
+    });
+    h.controller.handle_rpc(request.clone()).await.unwrap();
+    let mut delivery = request.clone();
+    delivery["delivered"] = json!(true);
+    h.controller.handle_rpc(delivery).await.unwrap();
+    *h.tracker.edit_wait_on_comment.lock().unwrap() = Some((11, edited_note.to_owned()));
+    request["action"] = json!("resolve_decision_chat");
+    request["answer"] = json!("Quarantine it today.");
+    let error = h.controller.handle_rpc(request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("question changed"));
+    let issue = h.tracker.issue(92, None).await.unwrap();
+    assert_eq!(issue.waits.len(), 1);
+    assert_eq!(issue.waits[0].note.as_deref(), Some(edited_note));
+
+    // Simulate Lific replacing that question after the final read, before DELETE.
+    h.tracker.issues.lock().unwrap().get_mut(&92).unwrap().waits[0].note =
+        Some("Paseo decision\nQuarantine today?".to_owned());
+    *h.tracker.replace_wait_on_clear.lock().unwrap() =
+        Some(order_up_adapters::tracker::WaitRecord {
+            id: Some(12),
+            username: Some("operator".to_owned()),
+            note: Some(edited_note.to_owned()),
+            ..Default::default()
+        });
+    assert_eq!(
+        h.controller.handle_rpc(request).await.unwrap()["resolved"],
+        false
+    );
+    let replacement = h.tracker.issue(92, None).await.unwrap().waits;
+    assert_eq!(replacement.len(), 1);
+    assert_eq!(replacement[0].id, Some(12));
+    assert_eq!(replacement[0].note.as_deref(), Some(edited_note));
+    let context = h
+        .controller
+        .handle_rpc(json!({
+            "action": "reply",
+            "issue_id": 92,
+            "content": "We also saw this yesterday.",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(context["message"], "Context saved.");
+    assert!(h.tracker.comments(92, 20).await.unwrap()[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("We also saw this yesterday."));
+    assert!(h
+        .db
+        .list_work_lessons(None, true, 50)
+        .await
+        .unwrap()
+        .is_empty());
+    let pending = h
+        .controller
+        .handle_rpc(json!({ "action": "pending_decision_calls" }))
+        .await
+        .unwrap();
+    let mut closed_link = json!({
+        "action": "link_decision_chat",
+        "issue_id": 92,
+        "wait_id": 12,
+        "agent_id": "5ddef59f-e14d-4ec4-9aa7-6a468192e784",
+        "request_hash": pending[0]["decisionCalls"][0]["requestHash"],
+    });
+    h.controller.handle_rpc(closed_link.clone()).await.unwrap();
+    closed_link["delivered"] = json!(true);
+    h.controller.handle_rpc(closed_link.clone()).await.unwrap();
+    h.tracker
+        .issues
+        .lock()
+        .unwrap()
+        .get_mut(&92)
+        .unwrap()
+        .status = "done".to_owned();
+    let comment_count = h.tracker.comments(92, 20).await.unwrap().len();
+    closed_link["action"] = json!("resolve_decision_chat");
+    closed_link["answer"] = json!("A reply after the issue closed.");
+    closed_link["amend"] = json!(true);
+    assert_eq!(
+        h.controller.handle_rpc(closed_link).await.unwrap(),
+        json!({ "resolved": false, "amended": false })
+    );
+    assert_eq!(
+        h.tracker.comments(92, 20).await.unwrap().len(),
+        comment_count
+    );
+    assert_eq!(
+        h.tracker.issue(92, None).await.unwrap().waits[0].id,
+        Some(12)
+    );
+    let detail = h
+        .controller
+        .handle_rpc(json!({ "action": "detail", "issue_id": 92 }))
+        .await
+        .unwrap();
+    let wait = &detail["issue"]["waits"][0];
+    assert_eq!(wait["paseo_decision_closed"], true);
+    assert_eq!(wait["note"], "");
+    assert!(wait["paseo_agent_id"].is_null());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn rpc_snapshot_detail_edit_and_clear_wait_preserve_waits_and_comments() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    {
+        let mut guard = h.tracker.issues.lock().unwrap();
+        let issue = guard.get_mut(&92).unwrap();
+        issue.description = None;
+        issue.waits = vec![
+            order_up_adapters::tracker::WaitRecord {
+                id: Some(11),
+                kind: Some("user".to_owned()),
+                state: Some("holding".to_owned()),
+                user: None,
+                username: Some("operator".to_owned()),
+                note: Some("Approve pilot".to_owned()),
+                can_clear: None,
+                extra: Map::new(),
+            },
+            order_up_adapters::tracker::WaitRecord {
+                id: Some(12),
+                kind: Some("user".to_owned()),
+                state: Some("holding".to_owned()),
+                user: None,
+                username: Some("other".to_owned()),
+                note: None,
+                can_clear: None,
+                extra: Map::new(),
+            },
+        ];
+    }
+
+    let snap = h
+        .controller
+        .handle_rpc(json!({ "action": "snapshot" }))
+        .await
+        .unwrap();
+    assert_eq!(snap["targets"].as_array().unwrap().len(), 1);
+    let snap_issue = &snap["issues"][0];
+    assert_eq!(snap_issue["description"], "");
+    assert_eq!(snap_issue["waits"][0]["id"], 11);
+    assert_eq!(snap_issue["waits"][0]["state"], "holding");
+    assert_eq!(snap_issue["waits"][1]["note"], "");
+
+    // Add a reply and check detail returns comments + can_clear.
+    h.controller
+        .handle_rpc(json!({ "action": "reply", "issue_id": 92, "content": "Approved" }))
+        .await
+        .unwrap();
+    let det = h
+        .controller
+        .handle_rpc(json!({ "action": "detail", "issue_id": 92 }))
+        .await
+        .unwrap();
+    assert_eq!(det["issue"]["description"], "");
+    assert_eq!(det["issue"]["waits"][0]["can_clear"], true);
+    assert_eq!(det["issue"]["waits"][1]["can_clear"], false);
+    assert_eq!(det["comments"].as_array().unwrap().len(), 1);
+
+    // Edit requires matching seq and updates title/description.
+    assert!(h
+        .controller
+        .handle_rpc(json!({
+            "action": "edit",
+            "issue_id": 92,
+            "seq": 999,
+            "title": "Stale",
+            "description": "Nope"
+        }))
+        .await
+        .is_err());
+    h.controller
+        .handle_rpc(json!({
+            "action": "edit",
+            "issue_id": 92,
+            "seq": 1,
+            "title": "Updated title",
+            "description": "Updated criteria with enough detail"
+        }))
+        .await
+        .unwrap();
+    let edited = h.tracker.issues.lock().unwrap()[&92].clone();
+    assert_eq!(edited.title, "Updated title");
+    assert_eq!(
+        edited.description.as_deref(),
+        Some("Updated criteria with enough detail")
+    );
+
+    // Clear wait refuses another user's wait and clears owner's wait.
+    assert!(h
+        .controller
+        .handle_rpc(json!({ "action": "clear_wait", "issue_id": 92, "wait_id": 12 }))
+        .await
+        .is_err());
+    h.controller
+        .handle_rpc(json!({ "action": "clear_wait", "issue_id": 92, "wait_id": 11 }))
+        .await
+        .unwrap();
+    let remaining_ids: Vec<_> = h.tracker.issues.lock().unwrap()[&92]
+        .waits
+        .iter()
+        .filter_map(|w| w.id)
+        .collect();
+    assert_eq!(remaining_ids, vec![12]);
+
+    // Queue inserts via claiming and transitions to queued after tracker claim succeeds.
+    let seq_now = h.tracker.issues.lock().unwrap()[&92].seq.unwrap();
+    h.controller
+        .handle_rpc(json!({
+            "action": "edit",
+            "issue_id": 92,
+            "seq": seq_now,
+            "title": "Updated title",
+            "description": "Updated criteria with enough detail to satisfy the minimum length check."
+        }))
+        .await
+        .unwrap();
+    let seq_ready = h.tracker.issues.lock().unwrap()[&92].seq.unwrap();
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": seq_ready,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let queued_run_id = queued["run_id"].as_str().unwrap();
+    let queued_run =
+        h.db.read_handle()
+            .run_by_id(queued_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(queued_run.stage, "queued");
+    assert_eq!(h.tracker.issues.lock().unwrap()[&92].status, "active");
+
+    close_writer(h.writer).await;
+}
+
+async fn run_until_stage(
+    h: &TestHarness,
+    run_id: &str,
+    target_stage: &str,
+    max_ticks: usize,
+) -> (String, String) {
+    let cancel = CancellationToken::new();
+    for _ in 0..max_ticks {
+        let run = h.db.read_handle().run_by_id(run_id).await.unwrap().unwrap();
+        if run.stage == target_stage {
+            return (run.stage, run.summary);
+        }
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+    let run = h.db.read_handle().run_by_id(run_id).await.unwrap().unwrap();
+    (run.stage, run.summary)
+}
+
+#[tokio::test]
+async fn two_step_quick_runs_before_verification_and_filters_scoped_stages() {
+    let manifest = r#"version = 2
+
+[stages.rust-quick]
+name = "Rust quick"
+trigger = ["quick"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.plugin-quick]
+name = "Plugin quick"
+trigger = ["quick"]
+argv = ["true"]
+paths = ["plugin/**"]
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.plugin-unit]
+name = "Plugin unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["plugin/**"]
+"#;
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(manifest),
+    )
+    .await;
+
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, _summary) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage, "ready");
+
+    let calls = h.verifier.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            ("quick".to_owned(), vec!["rust-quick".to_owned()]),
+            ("verification".to_owned(), vec!["rust-unit".to_owned()]),
+        ],
+        "expected quick phase before verification with plugin stages filtered out"
+    );
+
+    // Quick pass recorded in first_quick_results (feeding Prometheus quick latency gauge).
+    let snap = h.db.read_handle().metrics_snapshot_data().await.unwrap();
+    assert!(
+        !snap.first_quick_seconds.is_empty(),
+        "expected first_quick_seconds to record the quick phase completion"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn quick_phase_failure_short_circuits_before_verification() {
+    let manifest = r#"version = 2
+
+[stages.rust-quick]
+name = "Rust quick"
+trigger = ["quick"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+"#;
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_phase("quick"),
+        Some(manifest),
+    )
+    .await;
+
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "needs_you", 20).await;
+    assert_eq!(stage, "needs_you");
+    assert!(
+        summary.contains("Quick verification stage"),
+        "unexpected summary: {summary}"
+    );
+
+    let calls = h.verifier.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![("quick".to_owned(), vec!["rust-quick".to_owned()])],
+        "verification phase must not run after quick phase fails"
+    );
+
+    // Failing test name extracted from verifier tail is recorded in test_outcomes.
+    let (outcomes, _) =
+        h.db.read_handle()
+            .test_health_inputs(Some("example/demo"), "2000-01-01T00:00:00+00:00", 50)
+            .await
+            .unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| o.test_name == "billing::test_rounding" && o.outcome == "fail"),
+        "expected failing test recorded in test_outcomes, got {outcomes:?}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_watch_records_flaky_reruns_proposes_once_and_injects_into_coder_prompt() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+    let (stage, _) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage, "ready");
+    let ready_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let head = ready_run.head.clone().unwrap();
+
+    h.controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": head
+        }))
+        .await
+        .unwrap();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 10).await;
+    assert_eq!(stage, "pr_open");
+
+    // Seed a successful rerun on attempt 2 of a required CI job returning a flaky Rust test.
+    let mut groups = BTreeMap::new();
+    groups.insert(
+        "cargo-test".to_owned(),
+        vec![CheckRunSummary {
+            database_id: 9001,
+            name: "cargo-test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("SUCCESS".to_owned()),
+            completed_at: Some("2026-12-11T18:00:00Z".to_owned()),
+            details_url: "https://github.com/example/demo/actions/runs/55/job/9001".to_owned(),
+            workflow_run_id: Some(55),
+            run_attempt: Some(2),
+        }],
+    );
+    *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+        single_job_failures: Vec::new(),
+        groups,
+    };
+    *h.github.flaky_matches.lock().unwrap() = vec![FlakyTestMatch {
+        test: "net::test_timeout_retry".to_owned(),
+        workflow_run_id: 55,
+        failed_job_url: "https://github.com/example/demo/actions/runs/55/job/9000".to_owned(),
+        passed_job_url: "https://github.com/example/demo/actions/runs/55/job/9001".to_owned(),
+        attempt: 2,
+    }];
+
+    let reg = h.controller.config().load_registry();
+    let now = OffsetDateTime::now_utc();
+    order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        "operator",
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Second pass must deduplicate and not file a second flake issue.
+    order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        "operator",
+        now,
+    )
+    .await
+    .unwrap();
+
+    let flake_issues: Vec<_> = h
+        .tracker
+        .issues
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|i| i.labels.iter().any(|l| l == "factory-proposed"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        flake_issues.len(),
+        1,
+        "expected exactly 1 deduplicated flake issue"
+    );
+    assert!(flake_issues[0].title.contains("net::test_timeout_retry"));
+
+    let (outcomes, open_proposals) =
+        h.db.read_handle()
+            .test_health_inputs(Some("example/demo"), "2000-01-01T00:00:00+00:00", 50)
+            .await
+            .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].outcome, "flaky");
+    assert_eq!(outcomes[0].test_name, "net::test_timeout_retry");
+    assert_eq!(
+        open_proposals.get(&(
+            "example/demo".to_owned(),
+            "net::test_timeout_retry".to_owned()
+        )),
+        Some(&flake_issues[0].identifier)
+    );
+
+    // Queue a second issue on the same target and confirm the coder prompt includes the flaky hint.
+    h.tracker.issues.lock().unwrap().insert(
+        93,
+        Issue {
+            id: 93,
+            identifier: "LAB-93".to_owned(),
+            project_id: 1,
+            title: "Add second helper".to_owned(),
+            description: Some("Add a second helper function with full unit tests.".to_owned()),
+            status: "todo".to_owned(),
+            seq: Some(1),
+            source: None,
+            labels: Vec::new(),
+            waits: Vec::new(),
+            extra: Map::new(),
+        },
+    );
+    let res2 = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 93,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id2 = res2["run_id"].as_str().unwrap().to_owned();
+    let (stage2, _) = run_until_stage(&h, &run_id2, "coding", 5).await;
+    assert_eq!(stage2, "coding");
+
+    let prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    let last_prompt = prompts.last().expect("coder prompt recorded");
+    assert!(
+        last_prompt.contains("Known flaky tests in this repository")
+            && last_prompt.contains("net::test_timeout_retry"),
+        "expected flaky-test hint in coder prompt, got:\n{last_prompt}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+fn push_file_commit(
+    bare: &Path,
+    branch: &str,
+    from_ref: Option<&str>,
+    rel_path: &str,
+    content: &str,
+    message: &str,
+) -> String {
+    let tmp = TempDir::new().unwrap();
+    let clone = tmp.path().join("work");
+    git_cmd(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    if let Some(base) = from_ref {
+        git_cmd(&clone, &["checkout", "-B", branch, base]);
+    } else {
+        git_cmd(&clone, &["checkout", branch]);
+    }
+    let full = clone.join(rel_path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&full, content).unwrap();
+    git_cmd(&clone, &["add", rel_path]);
+    git_cmd(&clone, &["commit", "-m", message]);
+    let sha = git_stdout(&clone, &["rev-parse", "HEAD"]);
+    let refspec = format!("+HEAD:refs/heads/{branch}");
+    git_cmd(bare, &["fetch", clone.to_str().unwrap(), &refspec]);
+    sha
+}
+
+fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) -> LandingPrInfo {
+    let info = LandingPrInfo {
+        number,
+        url: format!("https://github.com/example/demo/pull/{number}"),
+        state: PullRequestState::Open,
+        is_draft: false,
+        mergeable: "MERGEABLE".to_owned(),
+        merge_state_status: "CLEAN".to_owned(),
+        review_decision: None,
+        head_ref_name: branch.to_owned(),
+        base_ref_name: "main".to_owned(),
+        head_ref_oid: head_oid.to_owned(),
+        checks: LandingChecksSummary {
+            passed: 1,
+            pending: 0,
+            failed: Vec::new(),
+        },
+    };
+    gh.landing_prs.lock().unwrap().insert(number, info.clone());
+    info
+}
+
+#[tokio::test]
+async fn patch_id_carries_forward_review_on_clean_disjoint_rebase() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+
+    // Attempt 1: full verify + independent review.
+    let (stage1, _) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage1, "ready");
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(h.paseo.review_providers.lock().unwrap().len(), 1);
+
+    // Move `main` forward with a strictly disjoint documentation commit.
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "README.md",
+        "# Disjoint doc update\n",
+        "docs: disjoint update",
+    );
+
+    // Transition run to `needs_you` and retry -> Attempt 2 runs on the new base with the same patch-id.
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: "needs_you".to_owned(),
+        summary: "Trigger rebase retry.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.controller
+        .handle_rpc(json!({ "action": "retry", "run_id": run_id }))
+        .await
+        .unwrap();
+
+    let (stage2, summary2) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage2, "ready", "unexpected summary: {summary2}");
+    // Verification MUST re-run on the new base, while review carries forward without a second LLM call.
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        2,
+        "verification must always re-run against the new base"
+    );
+    assert_eq!(
+        h.paseo.review_providers.lock().unwrap().len(),
+        1,
+        "review should carry forward on clean disjoint rebase"
+    );
+    assert!(
+        summary2.contains("carried forward"),
+        "expected carried-forward summary, got: {summary2}"
+    );
+
+    // Now touch a manifest/lockfile (`Cargo.toml`) on `main` -> Attempt 3 MUST re-run independent review.
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        "chore: add manifest",
+    );
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: "needs_you".to_owned(),
+        summary: "Trigger manifest-overlap retry.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.controller
+        .handle_rpc(json!({ "action": "retry", "run_id": run_id }))
+        .await
+        .unwrap();
+
+    let (stage3, _) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage3, "ready");
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        h.paseo.review_providers.lock().unwrap().len(),
+        2,
+        "intervening manifest change must require a fresh independent review"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_watch_tracks_rebased_pr_head() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+    let (stage, _) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage, "ready");
+    let head =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head
+            .unwrap();
+
+    h.controller
+        .handle_rpc(json!({ "action": "publish", "run_id": run_id, "head": head }))
+        .await
+        .unwrap();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 10).await;
+    assert_eq!(stage, "pr_open");
+
+    // Simulate the open PR being rebased onto a newer commit SHA.
+    let rebased_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    *h.github.head_sha.lock().unwrap() = rebased_sha.to_owned();
+    let mut groups = BTreeMap::new();
+    groups.insert(
+        "cargo-test".to_owned(),
+        vec![CheckRunSummary {
+            database_id: 777,
+            name: "cargo-test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("SUCCESS".to_owned()),
+            completed_at: Some("2026-12-11T18:00:00Z".to_owned()),
+            details_url: "https://github.com/example/demo/actions/runs/9/job/777".to_owned(),
+            workflow_run_id: Some(9),
+            run_attempt: Some(2),
+        }],
+    );
+    *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+        single_job_failures: Vec::new(),
+        groups,
+    };
+    *h.github.flaky_matches.lock().unwrap() = vec![FlakyTestMatch {
+        test: "db::test_rebased_flake".to_owned(),
+        workflow_run_id: 9,
+        failed_job_url: "https://github.com/example/demo/actions/runs/9/job/776".to_owned(),
+        passed_job_url: "https://github.com/example/demo/actions/runs/9/job/777".to_owned(),
+        attempt: 2,
+    }];
+
+    let reg = h.controller.config().load_registry();
+    order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        "operator",
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+
+    // `published_head` is updated to the live rebased tip AND flaky CI observation still ran.
+    let updated =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(updated.published_head.as_deref(), Some(rebased_sha));
+    let (outcomes, _) =
+        h.db.read_handle()
+            .test_health_inputs(Some("example/demo"), "2000-01-01T00:00:00+00:00", 50)
+            .await
+            .unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| o.test_name == "db::test_rebased_flake"
+                && o.head.as_deref() == Some(rebased_sha)),
+        "expected flake check to observe rebased head, got {outcomes:?}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_rebases_verifies_and_merges_pr() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // Create a feature PR branch from initial_main, then advance `main` in a disjoint file.
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-101",
+        Some(&initial_main),
+        "src/feature.rs",
+        "pub fn f() -> i32 { 7 }\n",
+        "feat: add feature",
+    );
+    let moved_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES.md",
+        "main moved ahead\n",
+        "docs: move main",
+    );
+    register_open_pr(&h.github, 101, "feat/pr-101", &pr_head);
+
+    // Queue PR #101 via controller RPC.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 101
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    // Duplicate enqueue is idempotent.
+    let dup = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 101
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dup["status"], "already_queued");
+
+    // One inline tick rebases onto moved_main, force-pushes with lease, verifies, sets status, and merges.
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert_eq!(report.land_dequeued, 0);
+
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].0, 101);
+    let rebased_sha = &merged[0].1;
+    assert_ne!(rebased_sha, &pr_head, "PR must be rebased onto moved main");
+    // Rebased commit's parent must be `moved_main`.
+    let parent = git_stdout(&h.bare_repo, &["rev-parse", &format!("{rebased_sha}^")]);
+    assert_eq!(parent, moved_main);
+
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(101), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].state, LandQueueState::Merged);
+    assert_eq!(
+        entries[0].rebased_head.as_deref(),
+        Some(rebased_sha.as_str())
+    );
+    assert!(entries[0]
+        .patch_id
+        .as_deref()
+        .is_some_and(|p| !p.is_empty()));
+
+    close_writer(h.writer).await;
+}
+
+fn register_stack_child(
+    gh: &MockGitHub,
+    number: u64,
+    branch: &str,
+    head: &str,
+    parent_branch: &str,
+) {
+    register_open_pr(gh, number, branch, head);
+    gh.landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&number)
+        .unwrap()
+        .base_ref_name = parent_branch.to_owned();
+}
+
+async fn land_entry(h: &TestHarness, pr: u64) -> order_up_core::land_queue::LandQueueEntry {
+    h.db.read_handle()
+        .list_land_queue(Some("example/demo"), Some(pr), None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("entry")
+}
+
+async fn queue_pr(h: &TestHarness, pr: u64) -> Value {
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": pr
+        }))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn land_queue_stack_child_blocks_then_retargets_and_merges_after_parent() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.github.squash_merge.store(true, Ordering::SeqCst);
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let parent_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-501",
+        Some(&initial_main),
+        "src/p501.rs",
+        "pub fn p501() {}\n",
+        "feat: parent",
+    );
+    let child_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-502",
+        Some(&parent_head),
+        "src/p502.rs",
+        "pub fn p502() {}\n",
+        "feat: child",
+    );
+    register_open_pr(&h.github, 501, "feat/pr-501", &parent_head);
+    register_stack_child(&h.github, 502, "feat/pr-502", &child_head, "feat/pr-501");
+
+    assert_eq!(queue_pr(&h, 501).await["status"], "queued");
+    let child = queue_pr(&h, 502).await;
+    assert_eq!(child["entry"]["state"], "blocked");
+    assert_eq!(child["entry"]["depends_on_pr"], 501);
+
+    // Tick 1: parent lands, child stays blocked.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(land_entry(&h, 502).await.state, LandQueueState::Blocked);
+
+    // Tick 2: child resumes (retarget to main), rebases without replaying the parent, merges.
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(
+        h.github.base_updates.lock().unwrap().clone(),
+        vec![(502, "main".to_owned())]
+    );
+    let entry = land_entry(&h, 502).await;
+    assert_eq!(entry.state, LandQueueState::Merged);
+    assert_eq!(entry.base_branch, "main");
+    assert!(entry
+        .stack_base
+        .as_deref()
+        .is_some_and(|b| b.contains(&parent_head)));
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(
+        merged.iter().map(|m| m.0).collect::<Vec<_>>(),
+        vec![501, 502]
+    );
+    let main_tip = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let child_tree_has_both =
+        git_stdout(&h.bare_repo, &["ls-tree", "-r", "--name-only", &main_tip]);
+    assert!(
+        child_tree_has_both.contains("src/p501.rs") && child_tree_has_both.contains("src/p502.rs")
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_stack_child_stays_blocked_when_parent_dequeued_and_resumes_on_requeue() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let parent_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-511",
+        Some(&initial_main),
+        "src/p511.rs",
+        "pub fn p511() {}\n",
+        "feat: parent",
+    );
+    let child_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-512",
+        Some(&parent_head),
+        "src/p512.rs",
+        "pub fn p512() {}\n",
+        "feat: child",
+    );
+    register_open_pr(&h.github, 511, "feat/pr-511", &parent_head);
+    register_stack_child(&h.github, 512, "feat/pr-512", &child_head, "feat/pr-511");
+    queue_pr(&h, 511).await;
+    queue_pr(&h, 512).await;
+
+    // Parent receives a push after queueing -> dequeued; the child must NOT be dequeued.
+    push_file_commit(
+        &h.bare_repo,
+        "feat/pr-511",
+        None,
+        "src/p511.rs",
+        "pub fn p511() { /* late */ }\n",
+        "fix: late push",
+    );
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_dequeued, 1);
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let blocked = land_entry(&h, 512).await;
+    assert_eq!(blocked.state, LandQueueState::Blocked);
+    assert!(blocked.reason.contains("#511") && blocked.reason.contains("dequeued"));
+    // Pre-push guard source: the blocked child's branch still counts as actively queued.
+    let guarded =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), None, Some("feat/pr-512"), true, 10)
+            .await
+            .unwrap();
+    assert_eq!(guarded.len(), 1);
+
+    // Re-queue the parent: it lands, then the child resumes and lands.
+    let new_parent_head = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/pr-511"]);
+    register_open_pr(&h.github, 511, "feat/pr-511", &new_parent_head);
+    assert_eq!(queue_pr(&h, 511).await["status"], "queued");
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(land_entry(&h, 512).await.state, LandQueueState::Blocked);
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(land_entry(&h, 512).await.state, LandQueueState::Merged);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_stack_children_dequeued_when_parent_cancelled_and_unrelated_still_lands() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let parent_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-521",
+        Some(&initial_main),
+        "src/p521.rs",
+        "pub fn p521() {}\n",
+        "feat: parent",
+    );
+    let child_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-522",
+        Some(&parent_head),
+        "src/p522.rs",
+        "pub fn p522() {}\n",
+        "feat: child",
+    );
+    let other_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-523",
+        Some(&initial_main),
+        "src/p523.rs",
+        "pub fn p523() {}\n",
+        "feat: unrelated",
+    );
+    register_open_pr(&h.github, 521, "feat/pr-521", &parent_head);
+    register_stack_child(&h.github, 522, "feat/pr-522", &child_head, "feat/pr-521");
+    register_open_pr(&h.github, 523, "feat/pr-523", &other_head);
+    queue_pr(&h, 521).await;
+    queue_pr(&h, 522).await;
+    queue_pr(&h, 523).await;
+
+    let cancelled = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_remove",
+            "repository": "example/demo",
+            "pr_number": 521
+        }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+
+    let r = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r.land_dequeued, 1);
+    assert_eq!(r.land_merged, 1);
+    let child = land_entry(&h, 522).await;
+    assert_eq!(child.state, LandQueueState::Dequeued);
+    assert!(child.reason.contains("#521") && child.reason.contains("cancelled"));
+    assert_eq!(land_entry(&h, 523).await.state, LandQueueState::Merged);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_rejects_non_default_base_without_open_parent_pr() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-531",
+        Some(&initial_main),
+        "src/p531.rs",
+        "pub fn p531() {}\n",
+        "feat: orphan",
+    );
+    register_stack_child(&h.github, 531, "feat/pr-531", &head, "feat/missing-parent");
+    let err = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 531
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no open PR"));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_dequeues_on_push_after_queue_and_rebase_conflict() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // PR #201: queued, then receives an extra push before landing -> must dequeue cleanly.
+    let pr201_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-201",
+        Some(&initial_main),
+        "src/p201.rs",
+        "pub fn a() {}\n",
+        "feat: p201",
+    );
+    register_open_pr(&h.github, 201, "feat/pr-201", &pr201_head);
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 201
+        }))
+        .await
+        .unwrap();
+    // Agent pushes another commit after queueing!
+    push_file_commit(
+        &h.bare_repo,
+        "feat/pr-201",
+        None,
+        "src/p201.rs",
+        "pub fn a() { /* late edit */ }\n",
+        "fix: pushed after queue",
+    );
+
+    // PR #202: edits src/lib.rs in a conflicting way after main edits src/lib.rs -> rebase conflict dequeue.
+    let pr202_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-202",
+        Some(&initial_main),
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b + 100 }\n",
+        "feat: conflicting lib edit",
+    );
+    // PR #203: clean disjoint PR -> must still land after #201 and #202 dequeue!
+    let pr203_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-203",
+        Some(&initial_main),
+        "src/clean.rs",
+        "pub fn clean() -> bool { true }\n",
+        "feat: clean pr",
+    );
+    // Move `main` with a conflicting edit to `src/lib.rs`.
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a.wrapping_add(b) }\n",
+        "refactor: change add on main",
+    );
+    register_open_pr(&h.github, 202, "feat/pr-202", &pr202_head);
+    register_open_pr(&h.github, 203, "feat/pr-203", &pr203_head);
+    for pr in [202u64, 203u64] {
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: PR #201 dequeues due to push-after-queue.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_dequeued, 1);
+
+    // Tick 2: PR #202 dequeues due to rebase conflict.
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_dequeued, 1);
+
+    // Tick 3: PR #203 cleanly rebases, verifies, and merges!
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 1);
+
+    let e201 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(201), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e201.state, LandQueueState::Dequeued);
+    assert!(
+        e201.reason.contains("new commits after queueing"),
+        "unexpected reason: {}",
+        e201.reason
+    );
+
+    let e202 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(202), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e202.state, LandQueueState::Dequeued);
+    assert!(
+        e202.reason.contains("REBASE_CONFLICT"),
+        "unexpected reason: {}",
+        e202.reason
+    );
+
+    let e203 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(203), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e203.state, LandQueueState::Merged);
+
+    let comments = h.github.comments.lock().unwrap().clone();
+    assert!(comments.iter().any(|(pr, _)| *pr == 201));
+    assert!(comments.iter().any(|(pr, _)| *pr == 202));
+
+    // Reconcile dequeued entries when PR #201 is merged externally and PR #202 is closed externally.
+    {
+        let mut prs = h.github.landing_prs.lock().unwrap();
+        prs.get_mut(&201).unwrap().state = PullRequestState::Merged;
+        prs.get_mut(&202).unwrap().state = PullRequestState::Closed;
+    }
+    let reconciled = h
+        .controller
+        .reconcile_dequeued_land_queue_now(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(reconciled, 2);
+
+    let e201_after = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(201), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e201_after.state, LandQueueState::Merged);
+    assert!(e201_after.reason.contains("Merged externally"));
+
+    let e202_after = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(202), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e202_after.state, LandQueueState::Cancelled);
+    assert!(e202_after.reason.contains("PR closed"));
+
+    close_writer(h.writer).await;
+}
+
+async fn seed_test_outcome(h: &TestHarness, test: &str, outcome: &str) {
+    h.db.record_test_outcomes(vec![order_up_db::RecordTestOutcomeRequest {
+        repository: "example/demo".to_owned(),
+        test_name: test.to_owned(),
+        source: "seed".to_owned(),
+        outcome: outcome.to_owned(),
+        head: Some("seedhead".to_owned()),
+        branch: None,
+        run_id: None,
+        detail_url: None,
+        observed_at: order_up_core::format_utc_seconds(h.db.now()),
+    }])
+    .await
+    .unwrap();
+}
+
+/// Queue PR #401 and return the harness after a single tick.
+async fn flaky_retry_single_pr_tick(
+    verifier: MockVerifier,
+    seed: Option<(&str, &str)>,
+) -> (TestHarness, order_up_controller::controller::TickReport) {
+    let h =
+        setup_harness_with_batch_size(CoderBehavior::AddFeatureAndTest, verifier, None, 1).await;
+    if let Some((test, outcome)) = seed {
+        seed_test_outcome(&h, test, outcome).await;
+    }
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-401",
+        Some(&initial_main),
+        "src/flaky.rs",
+        "pub fn f() -> i32 { 1 }\n",
+        "feat: flaky",
+    );
+    register_open_pr(&h.github, 401, "feat/pr-401", &head);
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 401
+        }))
+        .await
+        .unwrap();
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    (h, report)
+}
+
+#[tokio::test]
+async fn land_queue_retries_all_flaky_failure_and_lands_on_pass() {
+    let (h, r) = flaky_retry_single_pr_tick(
+        MockVerifier::failing_calls(&[1]),
+        Some(("billing::test_rounding", "flaky")),
+    )
+    .await;
+    assert_eq!(r.land_merged, 1);
+    assert_eq!(r.land_dequeued, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+    let report =
+        h.db.read_handle()
+            .test_health_inputs(Some("example/demo"), "2000-01-01T00:00:00+00:00", 50)
+            .await
+            .unwrap();
+    assert!(
+        report
+            .0
+            .iter()
+            .any(|o| o.source == "land_queue_flaky_retry" && o.outcome == "flaky"),
+        "retry pass must be recorded: {:?}",
+        report.0
+    );
+}
+
+#[tokio::test]
+async fn land_queue_all_flaky_retry_exhausted_dequeues_with_retry_on_card() {
+    let (h, r) = flaky_retry_single_pr_tick(
+        MockVerifier::new(false),
+        Some(("billing::test_rounding", "flaky")),
+    )
+    .await;
+    assert_eq!(r.land_dequeued, 1);
+    // Original run plus exactly one bounded retry.
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+    let e = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(401), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e.state, LandQueueState::Dequeued);
+    assert_eq!(e.failure_card.as_ref().unwrap().retries, 1);
+    assert!(
+        e.reason.contains("known-flaky retries spent: 1"),
+        "{}",
+        e.reason
+    );
+}
+
+#[tokio::test]
+async fn land_queue_non_flaky_failure_dequeues_without_retry() {
+    for seed in [None, Some(("billing::test_rounding", "pass"))] {
+        let (h, r) = flaky_retry_single_pr_tick(MockVerifier::new(false), seed).await;
+        assert_eq!(r.land_dequeued, 1);
+        assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+        let e = &h
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(401), None, false, 5)
+            .await
+            .unwrap()[0];
+        assert_eq!(e.failure_card.as_ref().unwrap().retries, 0);
+    }
+}
+
+#[tokio::test]
+async fn land_queue_batch_retries_all_flaky_failure_before_bisecting() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_calls(&[1]),
+        None,
+        2,
+    )
+    .await;
+    seed_test_outcome(&h, "billing::test_rounding", "flaky").await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, file) in [(411u64, "src/a.rs"), (412u64, "src/b.rs")] {
+        let branch = format!("feat/pr-{pr}");
+        let head = push_file_commit(
+            &h.bare_repo,
+            &branch,
+            Some(&initial_main),
+            file,
+            "pub fn f() -> i32 { 1 }\n",
+            "feat: batch member",
+        );
+        register_open_pr(&h.github, pr, &branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+    let r = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    // Call 1 fails (all flaky), call 2 is the retry of the SAME batch and passes: no bisect.
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+    assert_eq!(r.land_dequeued, 0);
+    assert!(r.land_merged >= 1);
+}
+
+#[tokio::test]
+async fn land_queue_coalescing_holds_short_batch_until_full() {
+    let h = setup_harness_full(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_calls(&[]),
+        None,
+        2,
+        1,
+        120,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, file) in [(401u64, "a"), (402u64, "b")] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            &format!("feat/pr-{pr}"),
+            Some(&initial_main),
+            &format!("src/{file}.rs"),
+            &format!("pub fn {file}() -> i32 {{ 1 }}\n"),
+            "feat: add",
+        );
+        register_open_pr(&h.github, pr, &format!("feat/pr-{pr}"), &head);
+    }
+    let add = |pr: u64| {
+        h.controller.handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": pr
+        }))
+    };
+    add(401).await.unwrap();
+
+    // Short queue inside the window: nothing starts.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert!(h.verifier.calls.lock().unwrap().is_empty());
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+
+    // Second add fills the batch: it proceeds without waiting out the window and lands both PRs
+    // with a single verification run.
+    add(402).await.unwrap();
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 2);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 2);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_coalescing_does_not_rehold_batch_member_after_waiting_checks_pause() {
+    let h = setup_harness_full(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_calls(&[]),
+        None,
+        2,
+        1,
+        120,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, file) in [(421u64, "a"), (422u64, "b")] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            &format!("feat/pr-{pr}"),
+            Some(&initial_main),
+            &format!("src/{file}.rs"),
+            &format!("pub fn {file}() -> i32 {{ 1 }}\n"),
+            "feat: add",
+        );
+        let mut info = register_open_pr(&h.github, pr, &format!("feat/pr-{pr}"), &head);
+        if pr == 421 {
+            info.checks.pending = 1;
+            h.github.landing_prs.lock().unwrap().insert(pr, info);
+        }
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: batch of 2 verifies once; #421 pauses in waiting_checks and #422 returns queued with batch_id.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    let e422 = land_entry(&h, 422).await;
+    assert_eq!(e422.state, LandQueueState::Queued);
+    assert!(
+        e422.reason.contains("passed; waiting behind PR #421"),
+        "unexpected reason: {}",
+        e422.reason
+    );
+
+    // Clear #421's pending check -> Tick 2 merges #421.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&421)
+        .unwrap()
+        .checks
+        .pending = 0;
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+
+    // No clock advance: #422 already passed a batch, so it is not held a second coalescing window.
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        r3.land_merged, 1,
+        "leftover PR must land without a second hold"
+    );
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 2);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_passed_batch_of_three_lands_all_with_single_verifier_run_across_squash_merges()
+{
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        3,
+    )
+    .await;
+    // Simulate real GitHub `--squash` merges that mint new commit SHAs on `main`
+    // while preserving the exact verified git tree SHA.
+    h.github.squash_merge.store(true, Ordering::SeqCst);
+
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, branch, file, code) in [
+        (901u64, "feat/b1", "src/b1.rs", "pub fn b1() -> i32 { 1 }\n"),
+        (902u64, "feat/b2", "src/b2.rs", "pub fn b2() -> i32 { 2 }\n"),
+        (903u64, "feat/b3", "src/b3.rs", "pub fn b3() -> i32 { 3 }\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        register_open_pr(&h.github, pr, branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 3);
+    assert_eq!(report.land_dequeued, 0);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        1,
+        "passing batch of 3 PRs must land all 3 with exactly 1 verifier run"
+    );
+
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    let merged_order: Vec<u64> = merged.iter().map(|(n, _)| *n).collect();
+    assert_eq!(merged_order, vec![901, 902, 903]);
+    for pr in [901u64, 902, 903] {
+        assert_eq!(land_entry(&h, pr).await.state, LandQueueState::Merged);
+    }
+
+    // Confirm squash merges actually minted new commit SHAs on `main`.
+    let final_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(final_main, merged[2].1);
+
+    let files = git_stdout(
+        &h.bare_repo,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files.contains("src/b1.rs"));
+    assert!(files.contains("src/b2.rs"));
+    assert!(files.contains("src/b3.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_stops_and_reverifies_when_main_moves_mid_landing() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        3,
+    )
+    .await;
+    h.github.squash_merge.store(true, Ordering::SeqCst);
+
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, branch, file, code) in [
+        (911u64, "feat/d1", "src/d1.rs", "pub fn d1() -> i32 { 1 }\n"),
+        (912u64, "feat/d2", "src/d2.rs", "pub fn d2() -> i32 { 2 }\n"),
+        (913u64, "feat/d3", "src/d3.rs", "pub fn d3() -> i32 { 3 }\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        register_open_pr(&h.github, pr, branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Inject an out-of-band push to `main` right after PR #911 merges.
+    let bare_clone = h.bare_repo.clone();
+    *h.github.after_merge.lock().unwrap() = Some(Arc::new(move |pr_number| {
+        if pr_number == 911 {
+            push_file_commit(
+                &bare_clone,
+                "main",
+                None,
+                "EXTERNAL.md",
+                "out of band push\n",
+                "docs: external main commit mid-batch",
+            );
+        }
+    }));
+
+    // Tick 1: batch verifies once (#1), #911 merges, external commit hits main -> #912 and #913 MUST stop and NOT merge unverified!
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(r1.land_dequeued, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(land_entry(&h, 911).await.state, LandQueueState::Merged);
+    assert_eq!(land_entry(&h, 912).await.state, LandQueueState::Queued);
+    assert_eq!(land_entry(&h, 913).await.state, LandQueueState::Queued);
+    assert!(
+        land_entry(&h, 912).await.reason.contains("drifted"),
+        "unexpected reason: {}",
+        land_entry(&h, 912).await.reason
+    );
+
+    // Tick 2: #912 and #913 re-verify freshly as a batch on the new main (call #2) and both land!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 2);
+    assert_eq!(r2.land_dequeued, 0);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        2,
+        "remainder must re-verify freshly after external main drift"
+    );
+
+    let files = git_stdout(
+        &h.bare_repo,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files.contains("src/d1.rs"));
+    assert!(files.contains("EXTERNAL.md"));
+    assert!(files.contains("src/d2.rs"));
+    assert!(files.contains("src/d3.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_stops_and_reverifies_remainder_when_trailing_pr_head_changes_mid_landing()
+{
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        3,
+    )
+    .await;
+
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, branch, file, code) in [
+        (921u64, "feat/m1", "src/m1.rs", "pub fn m1() -> i32 { 1 }\n"),
+        (922u64, "feat/m2", "src/m2.rs", "pub fn m2() -> i32 { 2 }\n"),
+        (923u64, "feat/m3", "src/m3.rs", "pub fn m3() -> i32 { 3 }\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        register_open_pr(&h.github, pr, branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Push a new commit to PR #922 right after PR #921 merges.
+    let bare_clone = h.bare_repo.clone();
+    let github_clone = h.github.clone();
+    *h.github.after_merge.lock().unwrap() = Some(Arc::new(move |pr_number| {
+        if pr_number == 921 {
+            let new_head = push_file_commit(
+                &bare_clone,
+                "feat/m2",
+                None,
+                "src/m2_extra.rs",
+                "pub fn extra() -> i32 { 99 }\n",
+                "feat: unverified push mid-batch",
+            );
+            github_clone
+                .landing_prs
+                .lock()
+                .unwrap()
+                .get_mut(&922)
+                .unwrap()
+                .head_ref_oid = new_head;
+        }
+    }));
+
+    // Tick 1: batch verifies once (#1), #921 merges, #922 is dequeued (pushed after queue),
+    // and #923 MUST NOT merge unverified (returns to queued for fresh verification).
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(r1.land_dequeued, 1);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(land_entry(&h, 921).await.state, LandQueueState::Merged);
+    assert_eq!(land_entry(&h, 922).await.state, LandQueueState::Dequeued);
+    assert_eq!(
+        land_entry(&h, 922)
+            .await
+            .failure_card
+            .as_ref()
+            .map(|c| c.kind),
+        Some(order_up_core::land_queue::FailureKind::PushedAfterQueue)
+    );
+    assert_eq!(land_entry(&h, 923).await.state, LandQueueState::Queued);
+
+    // Tick 2: #923 verifies freshly alone (call #2) and lands cleanly!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(r2.land_dequeued, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+
+    let files = git_stdout(
+        &h.bare_repo,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files.contains("src/m1.rs"));
+    assert!(!files.contains("src/m2.rs"));
+    assert!(!files.contains("src/m2_extra.rs"));
+    assert!(files.contains("src/m3.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_waiting_checks_revalidates_base_and_requeues_on_drift() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, branch, file, code) in [
+        (931u64, "feat/w1", "src/w1.rs", "pub fn w1() -> i32 { 1 }\n"),
+        (932u64, "feat/w2", "src/w2.rs", "pub fn w2() -> i32 { 2 }\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        let mut info = register_open_pr(&h.github, pr, branch, &head);
+        if pr == 931 {
+            info.checks.pending = 1;
+            h.github.landing_prs.lock().unwrap().insert(pr, info);
+        }
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: batch verifies once (#1); #931 enters `waiting_checks` with persisted base/policy receipt.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        land_entry(&h, 931).await.state,
+        LandQueueState::WaitingChecks
+    );
+    assert_eq!(land_entry(&h, 932).await.state, LandQueueState::Queued);
+
+    // Out-of-band commit lands on `main` while #931 still has pending external GitHub checks.
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "EXTERNAL_WAIT.md",
+        "out of band while waiting\n",
+        "docs: external commit while waiting_checks",
+    );
+
+    // Tick 2: `advance_waiting_checks` detects base tree drift EVEN WHILE checks are still pending
+    // and requeues #931 immediately WITHOUT waiting or merging!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 0);
+    assert_eq!(r2.land_dequeued, 0);
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    let e931 = land_entry(&h, 931).await;
+    assert_eq!(e931.state, LandQueueState::Queued);
+    assert!(
+        e931.reason.contains("drifted while waiting for checks"),
+        "unexpected reason: {}",
+        e931.reason
+    );
+
+    // Clear #931's pending check so Tick 3 can verify and merge both PRs on the new `main`.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&931)
+        .unwrap()
+        .checks
+        .pending = 0;
+
+    // Tick 3: #931 and #932 re-verify freshly as a batch on the new `main` (call #2) and both land!
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 2);
+    assert_eq!(r3.land_dequeued, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+
+    let files = git_stdout(
+        &h.bare_repo,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files.contains("EXTERNAL_WAIT.md"));
+    assert!(files.contains("src/w1.rs"));
+    assert!(files.contains("src/w2.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_rejects_retargeted_pr_before_push_and_in_waiting_checks() {
+    // Sub-case A: trailing PR retargeted away from `main` mid-landing is dequeued before push/status/merge.
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        3,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let mut orig_heads = BTreeMap::new();
+    for (pr, branch, file, code) in [
+        (941u64, "feat/r1", "src/r1.rs", "pub fn r1() -> i32 { 1 }\n"),
+        (942u64, "feat/r2", "src/r2.rs", "pub fn r2() -> i32 { 2 }\n"),
+        (943u64, "feat/r3", "src/r3.rs", "pub fn r3() -> i32 { 3 }\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        orig_heads.insert(pr, head.clone());
+        register_open_pr(&h.github, pr, branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    let github_clone = h.github.clone();
+    *h.github.after_merge.lock().unwrap() = Some(Arc::new(move |pr_number| {
+        if pr_number == 941 {
+            github_clone
+                .landing_prs
+                .lock()
+                .unwrap()
+                .get_mut(&942)
+                .unwrap()
+                .base_ref_name = "release-v1".to_owned();
+        }
+    }));
+
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(r1.land_dequeued, 1);
+    assert_eq!(land_entry(&h, 941).await.state, LandQueueState::Merged);
+    let e942 = land_entry(&h, 942).await;
+    assert_eq!(e942.state, LandQueueState::Dequeued);
+    assert!(
+        e942.reason.contains("base branch changed to `release-v1`"),
+        "unexpected reason: {}",
+        e942.reason
+    );
+    // Retargeted PR #942 must NOT have been force-pushed or merged.
+    let live_r2 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/r2"]);
+    assert_eq!(live_r2, orig_heads[&942]);
+    assert_eq!(land_entry(&h, 943).await.state, LandQueueState::Queued);
+
+    // Tick 2: #943 verifies freshly alone and lands cleanly.
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+
+    // Sub-case B: PR retargeted while paused in `waiting_checks` is dequeued cleanly instead of merged.
+    let main_now = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let h944 = push_file_commit(
+        &h.bare_repo,
+        "feat/r4",
+        Some(&main_now),
+        "src/r4.rs",
+        "pub fn r4() -> i32 { 4 }\n",
+        "feat: r4",
+    );
+    let mut pr944 = register_open_pr(&h.github, 944, "feat/r4", &h944);
+    pr944.checks.pending = 1;
+    h.github.landing_prs.lock().unwrap().insert(944, pr944);
+    h.controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 944
+        }))
+        .await
+        .unwrap();
+
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 0);
+    assert_eq!(
+        land_entry(&h, 944).await.state,
+        LandQueueState::WaitingChecks
+    );
+
+    {
+        let mut prs = h.github.landing_prs.lock().unwrap();
+        let p = prs.get_mut(&944).unwrap();
+        p.base_ref_name = "release-v2".to_owned();
+        p.checks.pending = 0;
+    }
+
+    let r4 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r4.land_merged, 0);
+    assert_eq!(r4.land_dequeued, 1);
+    let e944 = land_entry(&h, 944).await;
+    assert_eq!(e944.state, LandQueueState::Dequeued);
+    assert!(
+        e944.reason.contains("base branch changed to `release-v2`"),
+        "unexpected reason: {}",
+        e944.reason
+    );
+    assert!(!h
+        .github
+        .merged_prs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(pr, _)| *pr == 944));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_cancelling_diffs_fall_back_to_individual_verification_for_scoped_stages()
+{
+    let manifest = r#"version = 2
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["true"]
+"#;
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(manifest),
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // PR #951 adds `src/cancel.rs`.
+    let h951 = push_file_commit(
+        &h.bare_repo,
+        "feat/c1",
+        Some(&initial_main),
+        "src/cancel.rs",
+        "pub fn cancel() -> i32 { 1 }\n",
+        "feat: add src/cancel.rs",
+    );
+
+    // PR #952 has two commits from `initial_main`: commit 1 adds identical `src/cancel.rs`
+    // (skipped on rebase onto #951), commit 2 removes `src/cancel.rs` and adds `docs/note.md`.
+    // In a combined batch, `initial_main..stack_tip` touches ONLY `docs/note.md` (`src/cancel.rs`
+    // cancels out), which would skip `rust-unit` unless cancelling-diff coverage is enforced!
+    let tmp = TempDir::new().unwrap();
+    let clone = tmp.path().join("c952");
+    git_cmd(
+        tmp.path(),
+        &[
+            "clone",
+            h.bare_repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&clone, &["config", "user.name", "Test"]);
+    git_cmd(&clone, &["config", "user.email", "test@example.com"]);
+    git_cmd(&clone, &["checkout", "-b", "feat/c2", &initial_main]);
+    std::fs::create_dir_all(clone.join("src")).unwrap();
+    std::fs::write(
+        clone.join("src/cancel.rs"),
+        "pub fn cancel() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_cmd(&clone, &["add", "src/cancel.rs"]);
+    git_cmd(&clone, &["commit", "-m", "feat: add src/cancel.rs"]);
+    std::fs::remove_file(clone.join("src/cancel.rs")).unwrap();
+    std::fs::create_dir_all(clone.join("docs")).unwrap();
+    std::fs::write(clone.join("docs/note.md"), "note\n").unwrap();
+    git_cmd(&clone, &["add", "-A"]);
+    git_cmd(
+        &clone,
+        &["commit", "-m", "chore: revert src/cancel.rs and add docs"],
+    );
+    let h952 = git_stdout(&clone, &["rev-parse", "HEAD"]);
+    git_cmd(&clone, &["push", "origin", "feat/c2"]);
+
+    register_open_pr(&h.github, 951, "feat/c1", &h951);
+    register_open_pr(&h.github, 952, "feat/c2", &h952);
+    for pr in [951u64, 952u64] {
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: cancelling diffs detected -> falls back to individual verification of #951 (runs `rust-unit`!).
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(land_entry(&h, 951).await.state, LandQueueState::Merged);
+    assert_eq!(land_entry(&h, 952).await.state, LandQueueState::Queued);
+
+    // Tick 2: #952 verifies individually against new `main` (which has `src/cancel.rs`), so `rust-unit` runs for #952 too!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(land_entry(&h, 952).await.state, LandQueueState::Merged);
+
+    let calls = h.verifier.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "expected 2 individual runs, got: {calls:?}");
+    for (idx, (phase, stages)) in calls.iter().enumerate() {
+        assert_eq!(phase, "verification");
+        assert!(
+            stages.iter().any(|s| s == "rust-unit"),
+            "verifier call #{idx} must run path-scoped `rust-unit`, got stages: {stages:?}"
+        );
+    }
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_small_batch_bisects_on_failure() {
+    // Call 1 = combined batch (#301+#302) fails; Call 2 = bisected #301 passes; Call 3 = #302 fails.
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_calls(&[1, 3]),
+        None,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr301_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-301",
+        Some(&initial_main),
+        "src/good.rs",
+        "pub fn good() -> i32 { 1 }\n",
+        "feat: good pr",
+    );
+    let pr302_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-302",
+        Some(&initial_main),
+        "src/bad.rs",
+        "pub fn bad() -> i32 { 0 }\n",
+        "feat: bad pr",
+    );
+    register_open_pr(&h.github, 301, "feat/pr-301", &pr301_head);
+    register_open_pr(&h.github, 302, "feat/pr-302", &pr302_head);
+
+    for pr in [301u64, 302u64] {
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: batch of 2 fails (call #1) -> bisects -> left half #301 verifies (call #2) & merges!
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(r1.land_dequeued, 0);
+
+    // Tick 2: remaining #302 verifies alone (call #3) -> fails & dequeues with PR comment!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 0);
+    assert_eq!(r2.land_dequeued, 1);
+
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 3);
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].0, 301);
+
+    let e301 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(301), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e301.state, LandQueueState::Merged);
+
+    let e302 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(302), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e302.state, LandQueueState::Dequeued);
+    assert!(
+        e302.reason.contains("VERIFICATION_FAILED"),
+        "unexpected reason: {}",
+        e302.reason
+    );
+    let card = e302.failure_card.as_ref().expect("failure card persisted");
+    assert_eq!(
+        card.kind,
+        order_up_core::land_queue::FailureKind::VerificationFailed
+    );
+    assert!(card.stage.is_some());
+    assert_eq!(
+        card.requeue_command,
+        "order-up-pr queue add 302 --repo example/demo"
+    );
+    assert!(card.serialized_len() <= order_up_core::land_queue::FAILURE_CARD_MAX_BYTES);
+    assert!(h
+        .github
+        .comments
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(pr, body)| *pr == 302 && body.contains("requeue: order-up-pr queue add 302")));
+    assert!(h
+        .github
+        .comments
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(pr, _)| *pr == 302));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_failure_isolates_path_scoped_suspect_without_bisecting() {
+    // Call 1 = combined batch fails at the `src/**`-scoped stage. Only #502 touches `src/`,
+    // so it is dequeued directly and #501 is re-verified once (call 2) and lands in one tick.
+    let manifest = r#"version = 2
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["true"]
+"#;
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_calls(&[1]),
+        Some(manifest),
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr501_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-501",
+        Some(&initial_main),
+        "plugin/a.js",
+        "export const a = 1;\n",
+        "feat: plugin change",
+    );
+    let pr502_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-502",
+        Some(&initial_main),
+        "src/bad.rs",
+        "pub fn bad() -> i32 { 0 }\n",
+        "feat: src change",
+    );
+    register_open_pr(&h.github, 501, "feat/pr-501", &pr501_head);
+    register_open_pr(&h.github, 502, "feat/pr-502", &pr502_head);
+    for pr in [501u64, 502u64] {
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(r1.land_dequeued, 1);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].0, 501);
+
+    let e502 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(502), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e502.state, LandQueueState::Dequeued);
+    let card = e502.failure_card.as_ref().expect("failure card persisted");
+    assert_eq!(card.stage.as_deref(), Some("rust-unit"));
+    assert!(card
+        .notes
+        .as_deref()
+        .is_some_and(|n| n.contains("culprit selection")));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_cancelled_entry_cannot_be_overwritten_or_merged() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr401_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-401",
+        Some(&initial_main),
+        "src/p401.rs",
+        "pub fn p401() {}\n",
+        "feat: p401",
+    );
+    register_open_pr(&h.github, 401, "feat/pr-401", &pr401_head);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 401
+        }))
+        .await
+        .unwrap();
+    let entry_id = queued["entry"]["id"].as_i64().unwrap();
+
+    // Cancel via RPC before landing runs.
+    let cancelled = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_remove",
+            "repository": "example/demo",
+            "pr_number": 401,
+            "reason": "Owner withdrew PR"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+
+    // Concurrent worker attempting to advance a cancelled entry must be rejected (Ok(false)).
+    let updated =
+        h.db.update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+            id: entry_id,
+            state: LandQueueState::Merging,
+            rebased_head: Some(pr401_head.clone()),
+            patch_id: None,
+            reason: Some("Stale worker transition".to_owned()),
+            failing_checks: Some(Vec::new()),
+            failure_card: None,
+            batch_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !updated,
+        "cancelled land_queue row must not be overwritten back to an active state"
+    );
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 0);
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+
+    let entry = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(401), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(entry.state, LandQueueState::Cancelled);
+    assert_eq!(entry.reason, "Owner withdrew PR");
+
+    // Recording a speculative lane for a cancelled entry must also be rejected (`Ok(None)`).
+    let rejected_lane =
+        h.db.record_speculative_lane(order_up_db::RecordSpeculativeLaneRequest {
+            train_id: "train-cancelled".to_owned(),
+            entry_id,
+            repository: "example/demo".to_owned(),
+            pr_number: 401,
+            lane_index: 0,
+            base_sha: initial_main.clone(),
+            queued_head: pr401_head.clone(),
+            speculative_head: pr401_head.clone(),
+            speculative_tree: "a".repeat(40),
+            policy_hash: "policy-1".to_owned(),
+            predecessor_entry_ids: Vec::new(),
+            detail: "should be rejected".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected_lane, None,
+        "cancelled land_queue row must refuse speculative lane creation"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_cancels_in_flight_verifier_when_entry_cancelled_in_db() {
+    let verifier_started = Arc::new(tokio::sync::Notify::new());
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::blocking_until_cancelled(verifier_started.clone()),
+        None,
+        1,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-701",
+        Some(&initial_main),
+        "src/p701.rs",
+        "pub fn p701() -> i32 { 701 }\n",
+        "feat: p701",
+    );
+    register_open_pr(&h.github, 701, "feat/pr-701", &pr_head);
+
+    let controller = Arc::new(h.controller);
+    let queued = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 701
+        }))
+        .await
+        .unwrap();
+    let entry_id = queued["entry"]["id"].as_i64().unwrap();
+
+    let parent_cancel = CancellationToken::new();
+    let tick_controller = Arc::clone(&controller);
+    let tick_cancel = parent_cancel.clone();
+    let tick_handle =
+        tokio::spawn(async move { tick_controller.run_tick(tick_cancel, true).await });
+
+    // Wait until verification is actively in flight inside the mock verifier.
+    tokio::time::timeout(Duration::from_secs(5), verifier_started.notified())
+        .await
+        .expect("verifier should start running for queued PR");
+
+    let mid_entry =
+        h.db.get_land_queue_entry(entry_id)
+            .await
+            .unwrap()
+            .expect("land queue entry must exist");
+    assert_eq!(mid_entry.state, LandQueueState::Verifying);
+
+    // Cancel the entry while verification is running.
+    let cancelled = controller
+        .handle_rpc(json!({
+            "action": "land_queue_remove",
+            "repository": "example/demo",
+            "pr_number": 701,
+            "reason": "Cancelled mid-verification"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+
+    // The verifier must receive cancellation promptly and the tick must finish cleanly.
+    let report = tokio::time::timeout(Duration::from_secs(5), tick_handle)
+        .await
+        .expect("in-flight verifier should be cancelled promptly after DB cancellation")
+        .expect("tick task should not panic")
+        .expect("tick should succeed");
+
+    assert!(
+        !parent_cancel.is_cancelled(),
+        "cancelling a DB entry must only cancel the child verifier token, not the controller token"
+    );
+    assert!(
+        h.verifier.cancelled_calls.load(Ordering::SeqCst) >= 1,
+        "expected verifier to observe cancellation"
+    );
+    assert_eq!(report.land_merged, 0);
+    assert_eq!(report.land_dequeued, 0);
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(
+        h.github.comments.lock().unwrap().is_empty(),
+        "cancelled entry must not post a dequeue comment"
+    );
+
+    let final_entry =
+        h.db.get_land_queue_entry(entry_id)
+            .await
+            .unwrap()
+            .expect("land queue entry must exist");
+    assert_eq!(
+        final_entry.state,
+        LandQueueState::Cancelled,
+        "cancelled entry must stay Cancelled and never be overwritten to Dequeued"
+    );
+    assert_eq!(final_entry.reason, "Cancelled mid-verification");
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_runs_distinct_repositories_concurrently_without_head_of_line_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let bare_a = create_bare_seed_repo(&tmp.path().join("repo-a"));
+    let bare_b = create_bare_seed_repo(&tmp.path().join("repo-b"));
+    let state_dir = tmp.path().join("state");
+    let inputs_dir = state_dir.join("inputs");
+    std::fs::create_dir_all(&inputs_dir).unwrap();
+
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"version = 2
+
+[targets.repo-a]
+name = "Repo A"
+project = "LAB"
+repository = "owner/repo-a"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.repo-b]
+name = "Repo B"
+project = "LAB"
+repository = "owner/repo-b"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+
+    let key_file = tmp.path().join("lific.key");
+    std::fs::write(&key_file, "test-key\n").unwrap();
+
+    let db_path = state_dir.join("runs.sqlite3");
+    let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(wdb);
+
+    let mut repositories = BTreeMap::new();
+    repositories.insert("repo-a".to_owned(), bare_a.to_string_lossy().into_owned());
+    repositories.insert("repo-b".to_owned(), bare_b.to_string_lossy().into_owned());
+
+    let config = ControllerConfig {
+        state: state_dir.clone(),
+        runtime: order_up_core::config::RuntimeMode::Local,
+        lific_url: Some("http://127.0.0.1:1".to_owned()),
+        key_file: Some(key_file),
+        owner: "operator".to_owned(),
+        report_project: "LAB".to_owned(),
+        default_task_project: Some("LAB".to_owned()),
+        host_alias: None,
+        public_url: None,
+        limits: Limits::default(),
+        live_environments: vec!["production".to_owned()],
+        metrics_path: None,
+        ntfy: None,
+        buzz: None,
+        pr_repair_after: BTreeMap::new(),
+        repositories,
+        projects_file: Some(projects_file),
+        deployment_sources_file: None,
+        monitoring_file: None,
+        agents_policy_file: None,
+        types_dir: None,
+        min_free_disk_bytes: 0,
+        signing_key: None,
+        builder_slot_helper: None,
+        tick_seconds: 1,
+        land_batch_size: 1,
+        land_coalesce_secs: 0,
+        land_speculative_lanes: 1,
+        land_flaky_retries: 0,
+        land_exec_error_retries: 2,
+        github_write_enabled: false,
+        remote_ci_require_checks: false,
+        buzz_agents_file: None,
+        provider_families: BTreeMap::new(),
+        remote_paseo_cwd: None,
+        cluster: None,
+        builder_watcher: None,
+        plugin_dir: None,
+        paseo_npm_url: None,
+        recovery_policy: order_up_controller::RecoveryPolicy::default(),
+        loop_guard: order_up_controller::LoopGuardPolicy::default(),
+        review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
+        worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
+        nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+    };
+
+    let issue = Issue {
+        id: 158,
+        identifier: "LAB-158".to_owned(),
+        project_id: 1,
+        title: "Concurrent multi-repo land queue".to_owned(),
+        description: None,
+        status: "todo".to_owned(),
+        seq: Some(1),
+        source: None,
+        labels: Vec::new(),
+        waits: Vec::new(),
+        extra: Map::new(),
+    };
+
+    let repo_a_started = Arc::new(tokio::sync::Notify::new());
+    let release_repo_a = Arc::new(tokio::sync::Notify::new());
+    let verifier = Arc::new(MockVerifier::new(true).with_target_gate(
+        "repo-a",
+        repo_a_started.clone(),
+        release_repo_a.clone(),
+    ));
+    let github = Arc::new(MockGitHub::new());
+    github
+        .bare_repos
+        .lock()
+        .unwrap()
+        .insert("owner/repo-a".to_owned(), bare_a.clone());
+    github
+        .bare_repos
+        .lock()
+        .unwrap()
+        .insert("owner/repo-b".to_owned(), bare_b.clone());
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let git = GitOps::new(runner.clone());
+    let controller = Arc::new(Controller::new(ControllerDeps {
+        config,
+        db: db.clone(),
+        tracker: Arc::new(MockTracker::new(issue)),
+        github: github.clone(),
+        paseo: Arc::new(MockPaseo::new(CoderBehavior::AddFeatureAndTest)),
+        verifier: verifier.clone(),
+        git,
+        runner,
+        channels: vec![Arc::new(CapturingChannel::new())],
+        inputs_dir,
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    }));
+
+    let main_a = git_stdout(&bare_a, &["rev-parse", "refs/heads/main"]);
+    let head_a = push_file_commit(
+        &bare_a,
+        "feat/repo-a-pr",
+        Some(&main_a),
+        "src/repo_a.rs",
+        "pub fn a() -> i32 { 1 }\n",
+        "feat: repo-a change",
+    );
+    let mut pr_a = register_open_pr(&github, 801, "feat/repo-a-pr", &head_a);
+    pr_a.url = "https://github.com/owner/repo-a/pull/801".to_owned();
+    github.landing_prs.lock().unwrap().insert(801, pr_a);
+
+    let main_b = git_stdout(&bare_b, &["rev-parse", "refs/heads/main"]);
+    let head_b = push_file_commit(
+        &bare_b,
+        "feat/repo-b-pr",
+        Some(&main_b),
+        "src/repo_b.rs",
+        "pub fn b() -> i32 { 2 }\n",
+        "feat: repo-b change",
+    );
+    let mut pr_b = register_open_pr(&github, 802, "feat/repo-b-pr", &head_b);
+    pr_b.url = "https://github.com/owner/repo-b/pull/802".to_owned();
+    github.landing_prs.lock().unwrap().insert(802, pr_b);
+
+    let add_a = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "owner/repo-a",
+            "pr_number": 801
+        }))
+        .await
+        .unwrap();
+    let entry_a_id = add_a["entry"]["id"].as_i64().unwrap();
+
+    let add_b = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "owner/repo-b",
+            "pr_number": 802
+        }))
+        .await
+        .unwrap();
+    let entry_b_id = add_b["entry"]["id"].as_i64().unwrap();
+
+    let tick_controller = Arc::clone(&controller);
+    let tick_handle = tokio::spawn(async move {
+        tick_controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+    });
+
+    // Wait for `owner/repo-a` to block inside its verifier.
+    tokio::time::timeout(Duration::from_secs(5), repo_a_started.notified())
+        .await
+        .expect("repo-a verifier should start");
+
+    // While `owner/repo-a` is still blocked verifying, `owner/repo-b` must verify and merge
+    // completely without waiting on `owner/repo-a`.
+    let repo_b_merged = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(entry) = db.get_land_queue_entry(entry_b_id).await.unwrap() {
+                if entry.state == LandQueueState::Merged {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        repo_b_merged.is_ok(),
+        "owner/repo-b must merge while owner/repo-a is still blocked in verification"
+    );
+
+    // Confirm `owner/repo-a` is still in `Verifying` right when `owner/repo-b` merged.
+    let entry_a_mid = db.get_land_queue_entry(entry_a_id).await.unwrap().unwrap();
+    assert_eq!(
+        entry_a_mid.state,
+        LandQueueState::Verifying,
+        "owner/repo-a should still be verifying when owner/repo-b finishes merging"
+    );
+
+    // Release `owner/repo-a` and verify it also completes and merges cleanly.
+    release_repo_a.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(5), tick_handle)
+        .await
+        .expect("tick should finish once repo-a is released")
+        .expect("tick task should not panic")
+        .expect("tick should succeed");
+
+    assert_eq!(report.land_merged, 2);
+    assert_eq!(report.land_dequeued, 0);
+
+    let entry_a_final = db.get_land_queue_entry(entry_a_id).await.unwrap().unwrap();
+    let entry_b_final = db.get_land_queue_entry(entry_b_id).await.unwrap().unwrap();
+    assert_eq!(entry_a_final.state, LandQueueState::Merged);
+    assert_eq!(entry_b_final.state, LandQueueState::Merged);
+
+    let files_a = git_stdout(
+        &bare_a,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    let files_b = git_stdout(
+        &bare_b,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files_a.contains("src/repo_a.rs"));
+    assert!(files_b.contains("src/repo_b.rs"));
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_serializes_same_repository_targets_while_running_distinct_repos_concurrently() {
+    let tmp = TempDir::new().unwrap();
+    let bare_shared = create_bare_seed_repo(&tmp.path().join("shared"));
+    let bare_other = create_bare_seed_repo(&tmp.path().join("other"));
+    let state_dir = tmp.path().join("state");
+    let inputs_dir = state_dir.join("inputs");
+    std::fs::create_dir_all(&inputs_dir).unwrap();
+
+    // Create a second base branch (`release`) in `bare_shared` so two distinct targets
+    // reference the exact same repository (with different casing).
+    let shared_main = git_stdout(&bare_shared, &["rev-parse", "refs/heads/main"]);
+    git_cmd(
+        &bare_shared,
+        &["update-ref", "refs/heads/release", &shared_main],
+    );
+
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"version = 2
+
+[targets.shared-a]
+name = "Shared Main"
+project = "LAB"
+repository = "Owner/Shared"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.shared-b]
+name = "Shared Release"
+project = "LAB"
+repository = "owner/shared"
+branch = "release"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.other]
+name = "Other Repo"
+project = "LAB"
+repository = "owner/other"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+
+    let key_file = tmp.path().join("lific.key");
+    std::fs::write(&key_file, "test-key\n").unwrap();
+
+    let db_path = state_dir.join("runs.sqlite3");
+    let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(wdb);
+
+    let mut repositories = BTreeMap::new();
+    repositories.insert(
+        "shared-a".to_owned(),
+        bare_shared.to_string_lossy().into_owned(),
+    );
+    repositories.insert(
+        "shared-b".to_owned(),
+        bare_shared.to_string_lossy().into_owned(),
+    );
+    repositories.insert(
+        "other".to_owned(),
+        bare_other.to_string_lossy().into_owned(),
+    );
+
+    let config = ControllerConfig {
+        state: state_dir.clone(),
+        runtime: order_up_core::config::RuntimeMode::Local,
+        lific_url: Some("http://127.0.0.1:1".to_owned()),
+        key_file: Some(key_file),
+        owner: "operator".to_owned(),
+        report_project: "LAB".to_owned(),
+        default_task_project: Some("LAB".to_owned()),
+        host_alias: None,
+        public_url: None,
+        limits: Limits::default(),
+        live_environments: vec!["production".to_owned()],
+        metrics_path: None,
+        ntfy: None,
+        buzz: None,
+        pr_repair_after: BTreeMap::new(),
+        repositories,
+        projects_file: Some(projects_file),
+        deployment_sources_file: None,
+        monitoring_file: None,
+        agents_policy_file: None,
+        types_dir: None,
+        min_free_disk_bytes: 0,
+        signing_key: None,
+        builder_slot_helper: None,
+        tick_seconds: 1,
+        land_batch_size: 1,
+        land_coalesce_secs: 0,
+        land_speculative_lanes: 1,
+        land_flaky_retries: 0,
+        land_exec_error_retries: 2,
+        github_write_enabled: false,
+        remote_ci_require_checks: false,
+        buzz_agents_file: None,
+        provider_families: BTreeMap::new(),
+        remote_paseo_cwd: None,
+        cluster: None,
+        builder_watcher: None,
+        plugin_dir: None,
+        paseo_npm_url: None,
+        recovery_policy: order_up_controller::RecoveryPolicy::default(),
+        loop_guard: order_up_controller::LoopGuardPolicy::default(),
+        review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
+        worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
+        nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+    };
+
+    let issue = Issue {
+        id: 159,
+        identifier: "LAB-158".to_owned(),
+        project_id: 1,
+        title: "Serialize same-repo targets".to_owned(),
+        description: None,
+        status: "todo".to_owned(),
+        seq: Some(1),
+        source: None,
+        labels: Vec::new(),
+        waits: Vec::new(),
+        extra: Map::new(),
+    };
+
+    let shared_a_started = Arc::new(tokio::sync::Notify::new());
+    let release_shared_a = Arc::new(tokio::sync::Notify::new());
+    let verifier = Arc::new(MockVerifier::new(true).with_target_gate(
+        "shared-a",
+        shared_a_started.clone(),
+        release_shared_a.clone(),
+    ));
+    let github = Arc::new(MockGitHub::new());
+    github
+        .bare_repos
+        .lock()
+        .unwrap()
+        .insert("owner/shared".to_owned(), bare_shared.clone());
+    github
+        .bare_repos
+        .lock()
+        .unwrap()
+        .insert("owner/other".to_owned(), bare_other.clone());
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let git = GitOps::new(runner.clone());
+    let controller = Arc::new(Controller::new(ControllerDeps {
+        config,
+        db: db.clone(),
+        tracker: Arc::new(MockTracker::new(issue)),
+        github: github.clone(),
+        paseo: Arc::new(MockPaseo::new(CoderBehavior::AddFeatureAndTest)),
+        verifier: verifier.clone(),
+        git,
+        runner,
+        channels: vec![Arc::new(CapturingChannel::new())],
+        inputs_dir,
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    }));
+
+    let head_a = push_file_commit(
+        &bare_shared,
+        "feat/shared-a",
+        Some(&shared_main),
+        "src/shared_a.rs",
+        "pub fn shared_a() -> i32 { 1 }\n",
+        "feat: shared-a",
+    );
+    let mut pr_a = register_open_pr(&github, 901, "feat/shared-a", &head_a);
+    pr_a.url = "https://github.com/Owner/Shared/pull/901".to_owned();
+    github.landing_prs.lock().unwrap().insert(901, pr_a);
+
+    let head_b = push_file_commit(
+        &bare_shared,
+        "feat/shared-b",
+        Some(&shared_main),
+        "src/shared_b.rs",
+        "pub fn shared_b() -> i32 { 2 }\n",
+        "feat: shared-b",
+    );
+    let mut pr_b = register_open_pr(&github, 902, "feat/shared-b", &head_b);
+    pr_b.url = "https://github.com/owner/shared/pull/902".to_owned();
+    pr_b.base_ref_name = "release".to_owned();
+    github.landing_prs.lock().unwrap().insert(902, pr_b);
+
+    let other_main = git_stdout(&bare_other, &["rev-parse", "refs/heads/main"]);
+    let head_other = push_file_commit(
+        &bare_other,
+        "feat/other-pr",
+        Some(&other_main),
+        "src/other.rs",
+        "pub fn other() -> i32 { 3 }\n",
+        "feat: other",
+    );
+    let mut pr_other = register_open_pr(&github, 903, "feat/other-pr", &head_other);
+    pr_other.url = "https://github.com/owner/other/pull/903".to_owned();
+    github.landing_prs.lock().unwrap().insert(903, pr_other);
+
+    let entry_a_id = match db
+        .enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "Owner/Shared".to_owned(),
+            target_id: "shared-a".to_owned(),
+            pr_number: 901,
+            pr_url: "https://github.com/Owner/Shared/pull/901".to_owned(),
+            branch: "feat/shared-a".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: head_a,
+            patch_id: None,
+            run_id: None,
+            queued_by: "test".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap()
+    {
+        order_up_db::EnqueueLandOutcome::Queued(e) => e.id,
+        order_up_db::EnqueueLandOutcome::AlreadyQueued(e) => e.id,
+    };
+
+    let entry_b_id = match db
+        .enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "owner/shared".to_owned(),
+            target_id: "shared-b".to_owned(),
+            pr_number: 902,
+            pr_url: "https://github.com/owner/shared/pull/902".to_owned(),
+            branch: "feat/shared-b".to_owned(),
+            base_branch: "release".to_owned(),
+            queued_head: head_b,
+            patch_id: None,
+            run_id: None,
+            queued_by: "test".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap()
+    {
+        order_up_db::EnqueueLandOutcome::Queued(e) => e.id,
+        order_up_db::EnqueueLandOutcome::AlreadyQueued(e) => e.id,
+    };
+
+    let entry_other_id = match db
+        .enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "owner/other".to_owned(),
+            target_id: "other".to_owned(),
+            pr_number: 903,
+            pr_url: "https://github.com/owner/other/pull/903".to_owned(),
+            branch: "feat/other-pr".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: head_other,
+            patch_id: None,
+            run_id: None,
+            queued_by: "test".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap()
+    {
+        order_up_db::EnqueueLandOutcome::Queued(e) => e.id,
+        order_up_db::EnqueueLandOutcome::AlreadyQueued(e) => e.id,
+    };
+
+    let tick_controller = Arc::clone(&controller);
+    let tick_handle = tokio::spawn(async move {
+        tick_controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+    });
+
+    // Wait for `shared-a` to block inside its verifier.
+    tokio::time::timeout(Duration::from_secs(5), shared_a_started.notified())
+        .await
+        .expect("shared-a verifier should start");
+
+    // Distinct repository (`owner/other`) must merge concurrently while `shared-a` is blocked.
+    let other_merged = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(entry) = db.get_land_queue_entry(entry_other_id).await.unwrap() {
+                if entry.state == LandQueueState::Merged {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        other_merged.is_ok(),
+        "owner/other must merge while Owner/Shared is verifying"
+    );
+
+    // Second target pointing at the same repository (`shared-b` -> `owner/shared`) must remain
+    // strictly serialized behind `shared-a` (still `Queued`, never started concurrently).
+    let entry_a_mid = db.get_land_queue_entry(entry_a_id).await.unwrap().unwrap();
+    let entry_b_mid = db.get_land_queue_entry(entry_b_id).await.unwrap().unwrap();
+    assert_eq!(entry_a_mid.state, LandQueueState::Verifying);
+    assert_eq!(
+        entry_b_mid.state,
+        LandQueueState::Queued,
+        "second target on the same repository must wait until first target finishes"
+    );
+
+    // Release `shared-a`; then `shared-a` finishes and `shared-b` runs sequentially after it.
+    release_shared_a.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(5), tick_handle)
+        .await
+        .expect("tick should finish once shared-a is released")
+        .expect("tick task should not panic")
+        .expect("tick should succeed");
+
+    assert_eq!(report.land_merged, 3);
+    assert_eq!(report.land_dequeued, 0);
+    assert_eq!(
+        db.get_land_queue_entry(entry_a_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Merged
+    );
+    assert_eq!(
+        db.get_land_queue_entry(entry_b_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Merged
+    );
+    assert_eq!(
+        db.get_land_queue_entry(entry_other_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Merged
+    );
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_controller_shutdown_preserves_verifying_entry_without_dequeuing() {
+    let verifier_started = Arc::new(tokio::sync::Notify::new());
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::blocking_until_cancelled(verifier_started.clone()),
+        None,
+        1,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-702",
+        Some(&initial_main),
+        "src/p702.rs",
+        "pub fn p702() -> i32 { 702 }\n",
+        "feat: p702",
+    );
+    register_open_pr(&h.github, 702, "feat/pr-702", &pr_head);
+
+    let controller = Arc::new(h.controller);
+    let queued = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 702
+        }))
+        .await
+        .unwrap();
+    let entry_id = queued["entry"]["id"].as_i64().unwrap();
+
+    let parent_cancel = CancellationToken::new();
+    let tick_controller = Arc::clone(&controller);
+    let tick_cancel = parent_cancel.clone();
+    let tick_handle =
+        tokio::spawn(async move { tick_controller.run_tick(tick_cancel, true).await });
+
+    tokio::time::timeout(Duration::from_secs(5), verifier_started.notified())
+        .await
+        .expect("verifier should start running");
+
+    assert_eq!(
+        h.db.get_land_queue_entry(entry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Verifying
+    );
+
+    // Trigger controller shutdown/restart (NOT DB entry cancellation).
+    parent_cancel.cancel();
+
+    let report = tokio::time::timeout(Duration::from_secs(5), tick_handle)
+        .await
+        .expect("verifier should stop promptly on controller shutdown")
+        .expect("tick task should not panic")
+        .expect("tick should return cleanly on shutdown");
+
+    assert!(
+        h.verifier.cancelled_calls.load(Ordering::SeqCst) >= 1,
+        "expected verifier to observe controller shutdown cancellation"
+    );
+    assert_eq!(report.land_merged, 0);
+    assert_eq!(report.land_dequeued, 0);
+    assert!(
+        h.github.comments.lock().unwrap().is_empty(),
+        "controller shutdown must never post a dequeue failure comment"
+    );
+    assert_eq!(
+        h.db.get_land_queue_entry(entry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Verifying,
+        "controller shutdown must leave entry active (`Verifying`) for Step-2 recovery on restart"
+    );
+
+    // Simulate restart: Step 2 recovers `Verifying -> Queued`, and next tick merges cleanly.
+    h.verifier
+        .block_until_cancelled
+        .store(false, Ordering::SeqCst);
+    let recover = controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(recover.land_dequeued, 0);
+    assert_eq!(
+        h.db.get_land_queue_entry(entry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Queued
+    );
+
+    let landed = controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(landed.land_merged, 1);
+    assert_eq!(landed.land_dequeued, 0);
+    assert_eq!(
+        h.db.get_land_queue_entry(entry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Merged
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_controller_schedules_new_repo_on_next_tick_while_first_repo_verifies() {
+    let tmp = TempDir::new().unwrap();
+    let bare_a = create_bare_seed_repo(&tmp.path().join("repo-a"));
+    let bare_b = create_bare_seed_repo(&tmp.path().join("repo-b"));
+    let state_dir = tmp.path().join("state");
+    let inputs_dir = state_dir.join("inputs");
+    std::fs::create_dir_all(&inputs_dir).unwrap();
+
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"version = 2
+
+[targets.repo-a]
+name = "Repo A"
+project = "LAB"
+repository = "owner/repo-a"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.repo-b]
+name = "Repo B"
+project = "LAB"
+repository = "owner/repo-b"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+
+    let key_file = tmp.path().join("lific.key");
+    std::fs::write(&key_file, "test-key\n").unwrap();
+
+    let db_path = state_dir.join("runs.sqlite3");
+    let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(wdb);
+
+    let mut repositories = BTreeMap::new();
+    repositories.insert("repo-a".to_owned(), bare_a.to_string_lossy().into_owned());
+    repositories.insert("repo-b".to_owned(), bare_b.to_string_lossy().into_owned());
+
+    let config = ControllerConfig {
+        state: state_dir.clone(),
+        runtime: order_up_core::config::RuntimeMode::Local,
+        lific_url: Some("http://127.0.0.1:1".to_owned()),
+        key_file: Some(key_file),
+        owner: "operator".to_owned(),
+        report_project: "LAB".to_owned(),
+        default_task_project: Some("LAB".to_owned()),
+        host_alias: None,
+        public_url: None,
+        limits: Limits::default(),
+        live_environments: vec!["production".to_owned()],
+        metrics_path: None,
+        ntfy: None,
+        buzz: None,
+        pr_repair_after: BTreeMap::new(),
+        repositories,
+        projects_file: Some(projects_file),
+        deployment_sources_file: None,
+        monitoring_file: None,
+        agents_policy_file: None,
+        types_dir: None,
+        min_free_disk_bytes: 0,
+        signing_key: None,
+        builder_slot_helper: None,
+        tick_seconds: 1,
+        land_batch_size: 1,
+        land_coalesce_secs: 0,
+        land_speculative_lanes: 1,
+        land_flaky_retries: 0,
+        land_exec_error_retries: 2,
+        github_write_enabled: false,
+        remote_ci_require_checks: false,
+        buzz_agents_file: None,
+        provider_families: BTreeMap::new(),
+        remote_paseo_cwd: None,
+        cluster: None,
+        builder_watcher: None,
+        plugin_dir: Some(state_dir.join("no-paseo-plugin")),
+        paseo_npm_url: None,
+        recovery_policy: order_up_controller::RecoveryPolicy::default(),
+        loop_guard: order_up_controller::LoopGuardPolicy::default(),
+        review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
+        worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
+        nightly_interval_secs: 0,
+    };
+
+    let issue = Issue {
+        id: 160,
+        identifier: "LAB-158".to_owned(),
+        project_id: 1,
+        title: "Cross-tick per-repo scheduling".to_owned(),
+        description: None,
+        status: "todo".to_owned(),
+        seq: Some(1),
+        source: None,
+        labels: Vec::new(),
+        waits: Vec::new(),
+        extra: Map::new(),
+    };
+
+    let repo_a_started = Arc::new(tokio::sync::Notify::new());
+    let release_repo_a = Arc::new(tokio::sync::Notify::new());
+    let verifier = Arc::new(MockVerifier::new(true).with_target_gate(
+        "repo-a",
+        repo_a_started.clone(),
+        release_repo_a.clone(),
+    ));
+    let github = Arc::new(MockGitHub::new());
+    github
+        .bare_repos
+        .lock()
+        .unwrap()
+        .insert("owner/repo-a".to_owned(), bare_a.clone());
+    github
+        .bare_repos
+        .lock()
+        .unwrap()
+        .insert("owner/repo-b".to_owned(), bare_b.clone());
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let git = GitOps::new(runner.clone());
+    let controller = Arc::new(Controller::new(ControllerDeps {
+        config,
+        db: db.clone(),
+        tracker: Arc::new(MockTracker::new(issue)),
+        github: github.clone(),
+        paseo: Arc::new(MockPaseo::new(CoderBehavior::AddFeatureAndTest)),
+        verifier: verifier.clone(),
+        git,
+        runner,
+        channels: vec![Arc::new(CapturingChannel::new())],
+        inputs_dir,
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    }));
+
+    let main_a = git_stdout(&bare_a, &["rev-parse", "refs/heads/main"]);
+    let head_a = push_file_commit(
+        &bare_a,
+        "feat/repo-a-tick1",
+        Some(&main_a),
+        "src/tick1_a.rs",
+        "pub fn a() -> i32 { 1 }\n",
+        "feat: repo-a tick1",
+    );
+    let mut pr_a = register_open_pr(&github, 811, "feat/repo-a-tick1", &head_a);
+    pr_a.url = "https://github.com/owner/repo-a/pull/811".to_owned();
+    github.landing_prs.lock().unwrap().insert(811, pr_a);
+
+    // Enqueue ONLY `owner/repo-a` before tick 1.
+    let add_a = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "owner/repo-a",
+            "pr_number": 811
+        }))
+        .await
+        .unwrap();
+    let entry_a_id = add_a["entry"]["id"].as_i64().unwrap();
+
+    // Tick 1 (production non-inline mode): spawns a per-repo background task for `owner/repo-a`.
+    controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), repo_a_started.notified())
+        .await
+        .expect("repo-a background land task should reach verifier");
+
+    // AFTER tick 1 is already verifying `owner/repo-a`, enqueue a PR for `owner/repo-b`.
+    let main_b = git_stdout(&bare_b, &["rev-parse", "refs/heads/main"]);
+    let head_b = push_file_commit(
+        &bare_b,
+        "feat/repo-b-tick2",
+        Some(&main_b),
+        "src/tick2_b.rs",
+        "pub fn b() -> i32 { 2 }\n",
+        "feat: repo-b tick2",
+    );
+    let mut pr_b = register_open_pr(&github, 812, "feat/repo-b-tick2", &head_b);
+    pr_b.url = "https://github.com/owner/repo-b/pull/812".to_owned();
+    github.landing_prs.lock().unwrap().insert(812, pr_b);
+
+    let add_b = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "owner/repo-b",
+            "pr_number": 812
+        }))
+        .await
+        .unwrap();
+    let entry_b_id = add_b["entry"]["id"].as_i64().unwrap();
+
+    // Tick 2 (non-inline mode): must schedule `owner/repo-b` while `owner/repo-a` is still in flight.
+    controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+
+    let repo_b_merged = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(entry) = db.get_land_queue_entry(entry_b_id).await.unwrap() {
+                if entry.state == LandQueueState::Merged {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        repo_b_merged.is_ok(),
+        "owner/repo-b queued after tick 1 must merge on tick 2 while owner/repo-a is still verifying"
+    );
+
+    assert_eq!(
+        db.get_land_queue_entry(entry_a_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Verifying,
+        "owner/repo-a must remain uninterrupted in Verifying while owner/repo-b merges"
+    );
+
+    // Release `owner/repo-a` and verify it also completes and merges cleanly.
+    release_repo_a.notify_one();
+    let repo_a_merged = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(entry) = db.get_land_queue_entry(entry_a_id).await.unwrap() {
+                if entry.state == LandQueueState::Merged {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        repo_a_merged.is_ok(),
+        "owner/repo-a should finish merging after release"
+    );
+
+    controller.drain_land_queue_tasks().await;
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_controller_fairly_schedules_four_repos_across_three_slots() {
+    let tmp = TempDir::new().unwrap();
+    let bare_a = create_bare_seed_repo(&tmp.path().join("repo-a"));
+    let bare_b = create_bare_seed_repo(&tmp.path().join("repo-b"));
+    let bare_c = create_bare_seed_repo(&tmp.path().join("repo-c"));
+    let bare_d = create_bare_seed_repo(&tmp.path().join("repo-d"));
+    let state_dir = tmp.path().join("state");
+    let inputs_dir = state_dir.join("inputs");
+    std::fs::create_dir_all(&inputs_dir).unwrap();
+
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"version = 2
+
+[targets.repo-a]
+name = "Repo A"
+project = "LAB"
+repository = "owner/repo-a"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.repo-b]
+name = "Repo B"
+project = "LAB"
+repository = "owner/repo-b"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.repo-c]
+name = "Repo C"
+project = "LAB"
+repository = "owner/repo-c"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+
+[targets.repo-d]
+name = "Repo D"
+project = "LAB"
+repository = "owner/repo-d"
+branch = "main"
+status_context = "factory/verification"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+
+    let key_file = tmp.path().join("lific.key");
+    std::fs::write(&key_file, "test-key\n").unwrap();
+
+    let db_path = state_dir.join("runs.sqlite3");
+    let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(wdb);
+
+    let mut repositories = BTreeMap::new();
+    repositories.insert("repo-a".to_owned(), bare_a.to_string_lossy().into_owned());
+    repositories.insert("repo-b".to_owned(), bare_b.to_string_lossy().into_owned());
+    repositories.insert("repo-c".to_owned(), bare_c.to_string_lossy().into_owned());
+    repositories.insert("repo-d".to_owned(), bare_d.to_string_lossy().into_owned());
+
+    let config = ControllerConfig {
+        state: state_dir.clone(),
+        runtime: order_up_core::config::RuntimeMode::Local,
+        lific_url: Some("http://127.0.0.1:1".to_owned()),
+        key_file: Some(key_file),
+        owner: "operator".to_owned(),
+        report_project: "LAB".to_owned(),
+        default_task_project: Some("LAB".to_owned()),
+        host_alias: None,
+        public_url: None,
+        limits: Limits::default(),
+        live_environments: vec!["production".to_owned()],
+        metrics_path: None,
+        ntfy: None,
+        buzz: None,
+        pr_repair_after: BTreeMap::new(),
+        repositories,
+        projects_file: Some(projects_file),
+        deployment_sources_file: None,
+        monitoring_file: None,
+        agents_policy_file: None,
+        types_dir: None,
+        min_free_disk_bytes: 0,
+        signing_key: None,
+        builder_slot_helper: None,
+        tick_seconds: 1,
+        land_batch_size: 1,
+        land_coalesce_secs: 0,
+        land_speculative_lanes: 1,
+        land_flaky_retries: 0,
+        land_exec_error_retries: 2,
+        github_write_enabled: false,
+        remote_ci_require_checks: false,
+        buzz_agents_file: None,
+        provider_families: BTreeMap::new(),
+        remote_paseo_cwd: None,
+        cluster: None,
+        builder_watcher: None,
+        plugin_dir: Some(state_dir.join("no-paseo-plugin")),
+        paseo_npm_url: None,
+        recovery_policy: order_up_controller::RecoveryPolicy::default(),
+        loop_guard: order_up_controller::LoopGuardPolicy::default(),
+        review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
+        worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
+        nightly_interval_secs: 0,
+    };
+
+    let issue = Issue {
+        id: 161,
+        identifier: "LAB-158".to_owned(),
+        project_id: 1,
+        title: "Fair multi-repo slot scheduling".to_owned(),
+        description: None,
+        status: "todo".to_owned(),
+        seq: Some(1),
+        source: None,
+        labels: Vec::new(),
+        waits: Vec::new(),
+        extra: Map::new(),
+    };
+
+    let started_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let started_b = Arc::new(tokio::sync::Notify::new());
+    let release_b = Arc::new(tokio::sync::Notify::new());
+    let started_c = Arc::new(tokio::sync::Notify::new());
+    let release_c = Arc::new(tokio::sync::Notify::new());
+    let verifier = Arc::new(
+        MockVerifier::new(true)
+            .with_target_gate("repo-a", started_a.clone(), release_a.clone())
+            .with_target_gate("repo-b", started_b.clone(), release_b.clone())
+            .with_target_gate("repo-c", started_c.clone(), release_c.clone()),
+    );
+
+    let github = Arc::new(MockGitHub::new());
+    for (repo, bare) in [
+        ("owner/repo-a", &bare_a),
+        ("owner/repo-b", &bare_b),
+        ("owner/repo-c", &bare_c),
+        ("owner/repo-d", &bare_d),
+    ] {
+        github
+            .bare_repos
+            .lock()
+            .unwrap()
+            .insert(repo.to_owned(), bare.clone());
+    }
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let git = GitOps::new(runner.clone());
+    let controller = Arc::new(Controller::new(ControllerDeps {
+        config,
+        db: db.clone(),
+        tracker: Arc::new(MockTracker::new(issue)),
+        github: github.clone(),
+        paseo: Arc::new(MockPaseo::new(CoderBehavior::AddFeatureAndTest)),
+        verifier: verifier.clone(),
+        git,
+        runner,
+        channels: vec![Arc::new(CapturingChannel::new())],
+        inputs_dir,
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    }));
+
+    // Enqueue 1 PR in each of the 4 distinct repositories before tick 1.
+    let mut wave1_ids = BTreeMap::new();
+    for (repo, bare, pr_num, branch, file) in [
+        ("owner/repo-a", &bare_a, 911u64, "feat/a1", "src/a1.rs"),
+        ("owner/repo-b", &bare_b, 912u64, "feat/b1", "src/b1.rs"),
+        ("owner/repo-c", &bare_c, 913u64, "feat/c1", "src/c1.rs"),
+        ("owner/repo-d", &bare_d, 914u64, "feat/d1", "src/d1.rs"),
+    ] {
+        let base = git_stdout(bare, &["rev-parse", "refs/heads/main"]);
+        let head = push_file_commit(bare, branch, Some(&base), file, "pub fn f() {}\n", branch);
+        let mut pr = register_open_pr(&github, pr_num, branch, &head);
+        pr.url = format!("https://github.com/{repo}/pull/{pr_num}");
+        github.landing_prs.lock().unwrap().insert(pr_num, pr);
+        let added = controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": repo,
+                "pr_number": pr_num
+            }))
+            .await
+            .unwrap();
+        wave1_ids.insert(repo, added["entry"]["id"].as_i64().unwrap());
+    }
+
+    // Tick 1 fills all 3 `MAX_CONCURRENT_LAND_REPOS` slots (`repo-a`, `repo-b`, `repo-c`).
+    controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        started_a.notified().await;
+        started_b.notified().await;
+        started_c.notified().await;
+    })
+    .await
+    .expect("first 3 repositories should occupy all 3 concurrent land slots");
+
+    // 4th repository (`owner/repo-d`) must still be `Queued` while all 3 slots are occupied.
+    let entry_d_id = wave1_ids["owner/repo-d"];
+    assert_eq!(
+        db.get_land_queue_entry(entry_d_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LandQueueState::Queued,
+        "4th repo must wait while MAX_CONCURRENT_LAND_REPOS (3) slots are saturated"
+    );
+
+    // Release the first wave and let all 3 tasks finish cleanly.
+    verifier.target_gates.lock().unwrap().clear();
+    release_a.notify_one();
+    release_b.notify_one();
+    release_c.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut all_merged = true;
+            for repo in ["owner/repo-a", "owner/repo-b", "owner/repo-c"] {
+                let id = wave1_ids[repo];
+                if db.get_land_queue_entry(id).await.unwrap().unwrap().state
+                    != LandQueueState::Merged
+                {
+                    all_merged = false;
+                    break;
+                }
+            }
+            if all_merged {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first 3 repositories should merge once released");
+    controller.drain_land_queue_tasks().await;
+
+    // Immediately re-queue fresh PRs in `repo-a`, `repo-b`, and `repo-c` (clearing their
+    // per-repo cooldowns so all 4 repos are simultaneously due on Tick 2!).
+    // Gate `repo-a`, `repo-b`, `repo-c` again: if alphabetical ordering starved `repo-d`,
+    // `repo-d` would NEVER run on Tick 2. Fair least-recently-dispatched ordering MUST pick
+    // `repo-d` first so `repo-d` merges immediately!
+    let s2_a = Arc::new(tokio::sync::Notify::new());
+    let r2_a = Arc::new(tokio::sync::Notify::new());
+    let s2_b = Arc::new(tokio::sync::Notify::new());
+    let r2_b = Arc::new(tokio::sync::Notify::new());
+    let s2_c = Arc::new(tokio::sync::Notify::new());
+    let r2_c = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut gates = verifier.target_gates.lock().unwrap();
+        gates.insert("repo-a".to_owned(), (s2_a.clone(), r2_a.clone()));
+        gates.insert("repo-b".to_owned(), (s2_b.clone(), r2_b.clone()));
+        gates.insert("repo-c".to_owned(), (s2_c.clone(), r2_c.clone()));
+    }
+
+    for (repo, bare, pr_num, branch, file) in [
+        ("owner/repo-a", &bare_a, 921u64, "feat/a2", "src/a2.rs"),
+        ("owner/repo-b", &bare_b, 922u64, "feat/b2", "src/b2.rs"),
+        ("owner/repo-c", &bare_c, 923u64, "feat/c2", "src/c2.rs"),
+    ] {
+        let base = git_stdout(bare, &["rev-parse", "refs/heads/main"]);
+        let head = push_file_commit(bare, branch, Some(&base), file, "pub fn g() {}\n", branch);
+        let mut pr = register_open_pr(&github, pr_num, branch, &head);
+        pr.url = format!("https://github.com/{repo}/pull/{pr_num}");
+        github.landing_prs.lock().unwrap().insert(pr_num, pr);
+        controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": repo,
+                "pr_number": pr_num
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 2: `owner/repo-d` (never dispatched yet) must beat continuously busy earlier repos!
+    controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+
+    let repo_d_merged = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(entry) = db.get_land_queue_entry(entry_d_id).await.unwrap() {
+                if entry.state == LandQueueState::Merged {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        repo_d_merged.is_ok(),
+        "owner/repo-d must be scheduled fairly on tick 2 and not starved by repo-a/b/c"
+    );
+
+    // Release any gated wave-2 tasks and await all background land-queue handles cleanly
+    // before closing sole-writer.
+    r2_a.notify_one();
+    r2_b.notify_one();
+    r2_c.notify_one();
+    controller.drain_land_queue_tasks().await;
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn speculative_lanes_verify_concurrently_and_promote_all_three_prs_across_squash_merges() {
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true).with_delay_ms(60),
+        None,
+        1,
+        3,
+    )
+    .await;
+    // Simulate real GitHub `--squash` merges that create new commit SHAs on `main`
+    // while preserving the exact verified git tree SHA.
+    h.github.squash_merge.store(true, Ordering::SeqCst);
+
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    for (pr, branch, file, code) in [
+        (501u64, "feat/s1", "src/s1.rs", "pub fn s1() -> i32 { 1 }\n"),
+        (502u64, "feat/s2", "src/s2.rs", "pub fn s2() -> i32 { 2 }\n"),
+        (503u64, "feat/s3", "src/s3.rs", "pub fn s3() -> i32 { 3 }\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        register_open_pr(&h.github, pr, branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 3);
+    assert_eq!(report.land_dequeued, 0);
+
+    // Proves all 3 speculative lanes actually executed concurrently in one wave.
+    assert!(
+        h.verifier.max_in_flight.load(Ordering::SeqCst) >= 2,
+        "expected concurrent speculative verification across lanes, max_in_flight={}",
+        h.verifier.max_in_flight.load(Ordering::SeqCst)
+    );
+    // Cryptographic tree promotion avoided ALL redundant re-verifications despite squash SHAs!
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        3,
+        "expected exactly 3 verifier calls (1 per parallel lane, 0 redundant re-verifications)"
+    );
+
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    let merged_order: Vec<u64> = merged.iter().map(|(n, _)| *n).collect();
+    assert_eq!(merged_order, vec![501, 502, 503]);
+
+    let lanes =
+        h.db.read_handle()
+            .list_speculative_lanes(Some("example/demo"), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(lanes.len(), 3);
+    assert!(
+        lanes
+            .iter()
+            .all(|l| l.state == SpeculativeLaneState::Promoted),
+        "expected all 3 lanes promoted, got {lanes:?}"
+    );
+
+    // Final `main` tree contains all 3 PR files.
+    let files = git_stdout(
+        &h.bare_repo,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files.contains("src/s1.rs"));
+    assert!(files.contains("src/s2.rs"));
+    assert!(files.contains("src/s3.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn speculative_lanes_cancel_downstream_on_middle_failure_and_land_clean_prefix() {
+    // Lane 2 (containing src/clean3.rs) waits inside the verifier while Lane 1 (containing
+    // src/broken.rs) fails once Lane 2 has entered the verifier, deterministically triggering
+    // mid-flight cascading cancellation on Lane 2 while Lane 0 (src/clean1.rs) still lands!
+    let verifier = MockVerifier::failing_if_file("src/broken.rs")
+        .with_slow_if_file("src/clean3.rs", 2_000)
+        .with_fail_after_slow_starts();
+    let h = setup_harness_with_land_config(CoderBehavior::AddFeatureAndTest, verifier, None, 1, 3)
+        .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    for (pr, branch, file, code) in [
+        (601u64, "feat/c1", "src/clean1.rs", "pub fn c1() {}\n"),
+        (602u64, "feat/bad", "src/broken.rs", "pub fn bad() {}\n"),
+        (603u64, "feat/c3", "src/clean3.rs", "pub fn c3() {}\n"),
+    ] {
+        let head = push_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            file,
+            code,
+            branch,
+        );
+        register_open_pr(&h.github, pr, branch, &head);
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: PR #601 merges, PR #602 fails & dequeues with PR comment, PR #603 is cancelled/invalidated without blame!
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(r1.land_dequeued, 1);
+    assert!(
+        h.verifier.cancelled_calls.load(Ordering::SeqCst) >= 1,
+        "expected downstream lane #2 to be cancelled mid-flight when lane #1 failed"
+    );
+
+    let e601 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(601), None, false, 5)
+        .await
+        .unwrap()[0];
+    let e602 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(602), None, false, 5)
+        .await
+        .unwrap()[0];
+    let e603 = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(603), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(e601.state, LandQueueState::Merged);
+    assert_eq!(e602.state, LandQueueState::Dequeued);
+    assert_eq!(e603.state, LandQueueState::Queued);
+
+    let comments = h.github.comments.lock().unwrap().clone();
+    assert!(comments.iter().any(|(pr, _)| *pr == 602));
+    assert!(
+        !comments.iter().any(|(pr, _)| *pr == 603),
+        "downstream invalidated PR #603 must never receive a blame comment"
+    );
+
+    // Tick 2: PR #603 rebases cleanly onto merged #601 (without #602) and merges!
+    *h.verifier.slow_if_file.lock().unwrap() = None;
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(r2.land_dequeued, 0);
+
+    let files = git_stdout(
+        &h.bare_repo,
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert!(files.contains("src/clean1.rs"));
+    assert!(!files.contains("src/broken.rs"));
+    assert!(files.contains("src/clean3.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn speculative_lanes_invalidate_on_external_main_push_and_reverify() {
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let h701 = push_file_commit(
+        &h.bare_repo,
+        "feat/p701",
+        Some(&initial_main),
+        "src/p701.rs",
+        "pub fn p701() {}\n",
+        "feat: p701",
+    );
+    let h702 = push_file_commit(
+        &h.bare_repo,
+        "feat/p702",
+        Some(&initial_main),
+        "src/p702.rs",
+        "pub fn p702() {}\n",
+        "feat: p702",
+    );
+    let mut pr701 = register_open_pr(&h.github, 701, "feat/p701", &h701);
+    // External GitHub Actions check still pending on PR #701 so PR #702 holds its `Passed` receipt across ticks.
+    pr701.checks.pending = 1;
+    h.github.landing_prs.lock().unwrap().insert(701, pr701);
+    register_open_pr(&h.github, 702, "feat/p702", &h702);
+
+    for pr in [701u64, 702u64] {
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: both lanes verify in parallel (2 calls); #701 enters `waiting_checks`, #702 holds `passed` lane.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+
+    // Clear #701's pending check -> Tick 2 merges #701.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&701)
+        .unwrap()
+        .checks
+        .pending = 0;
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+
+    // External commit slips onto `main` before #702 promotes -> tree SHA no longer matches #702's speculative receipt!
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "EXTERNAL.md",
+        "out of band push\n",
+        "docs: external main commit",
+    );
+
+    // Tick 3: #702 detects tree mismatch, invalidates stale speculative receipt, re-verifies (call #3), and merges!
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 1);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        3,
+        "external drift on main must invalidate speculative lane and force fresh verification"
+    );
+
+    let lanes702: Vec<_> =
+        h.db.read_handle()
+            .list_speculative_lanes(Some("example/demo"), None, false, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.pr_number == 702)
+            .collect();
+    assert_eq!(lanes702.len(), 1);
+    assert_eq!(lanes702[0].state, SpeculativeLaneState::Invalidated);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn speculative_lanes_stop_train_on_downstream_conflict_without_false_blame() {
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_if_file("src/conflict_bad.rs"),
+        None,
+        1,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // PR #801 edits src/lib.rs AND adds src/conflict_bad.rs (which will fail verification).
+    let tmp = TempDir::new().unwrap();
+    let clone = tmp.path().join("c801");
+    git_cmd(
+        tmp.path(),
+        &[
+            "clone",
+            h.bare_repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&clone, &["checkout", "-B", "feat/c801", &initial_main]);
+    std::fs::write(
+        clone.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(clone.join("src/conflict_bad.rs"), "pub fn bad() {}\n").unwrap();
+    git_cmd(&clone, &["add", "."]);
+    git_cmd(&clone, &["commit", "-m", "feat: conflicting bad pr"]);
+    let h801 = git_stdout(&clone, &["rev-parse", "HEAD"]);
+    git_cmd(&clone, &["push", "origin", "feat/c801"]);
+
+    // PR #802 edits the same line in src/lib.rs cleanly (conflicts with #801, NOT with `main`).
+    let h802 = push_file_commit(
+        &h.bare_repo,
+        "feat/c802",
+        Some(&initial_main),
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n",
+        "feat: clean lib edit",
+    );
+    register_open_pr(&h.github, 801, "feat/c801", &h801);
+    register_open_pr(&h.github, 802, "feat/c802", &h802);
+
+    for pr in [801u64, 802u64] {
+        h.controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": pr
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Tick 1: train stops before conflicting #802 (does NOT dequeue #802), runs #801 -> fails & dequeues #801!
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(r1.land_dequeued, 1);
+
+    let e802_mid = &h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(802), None, false, 5)
+        .await
+        .unwrap()[0];
+    assert_eq!(
+        e802_mid.state,
+        LandQueueState::Queued,
+        "PR #802 must stay queued (never falsely blamed for conflicting with failing speculative #801)"
+    );
+
+    // Tick 2: PR #802 cleanly verifies against `main` and merges!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(r2.land_dequeued, 0);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_single_entry_transient_exec_error_requeues_and_lands() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::erroring_calls(&[1], "transient verifier OOM"),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-901",
+        Some(&initial_main),
+        "src/p901.rs",
+        "pub fn p901() {}\n",
+        "feat: p901",
+    );
+    // Advance main so rebase + force-push happens before verifier errors (verifies rebased_head persistence!).
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES_901.md",
+        "main moved\n",
+        "docs: advance main",
+    );
+    register_open_pr(&h.github, 901, "feat/pr-901", &head);
+    queue_pr(&h, 901).await;
+
+    // Tick 1: verifier returns transient execution error -> requeued (not dequeued, no PR comment).
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(r1.land_dequeued, 0);
+    let e1 = land_entry(&h, 901).await;
+    assert_eq!(e1.state, LandQueueState::Queued);
+    assert!(
+        e1.reason.contains("attempt 1/3") && e1.reason.contains("transient verifier OOM"),
+        "unexpected requeue reason: {}",
+        e1.reason
+    );
+    assert!(e1.failure_card.is_none());
+    assert!(h.github.comments.lock().unwrap().is_empty());
+
+    // Tick 2: verifier passes -> PR lands cleanly!
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+    assert_eq!(r2.land_dequeued, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+    let e2 = land_entry(&h, 901).await;
+    assert_eq!(e2.state, LandQueueState::Merged);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_single_entry_repeated_exec_errors_dequeue_with_card() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::erroring_calls(&[1, 2, 3], "persistent verifier crash"),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-902",
+        Some(&initial_main),
+        "src/p902.rs",
+        "pub fn p902() {}\n",
+        "feat: p902",
+    );
+    register_open_pr(&h.github, 902, "feat/pr-902", &head);
+    queue_pr(&h, 902).await;
+
+    // Default land_exec_error_retries = 2 -> Ticks 1 and 2 requeue; Tick 3 exhausts retries and dequeues.
+    for expected_attempt in [1u32, 2u32] {
+        let r = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r.land_dequeued, 0);
+        assert_eq!(r.land_merged, 0);
+        let e = land_entry(&h, 902).await;
+        assert_eq!(e.state, LandQueueState::Queued);
+        assert!(
+            e.reason.contains(&format!("attempt {expected_attempt}/3")),
+            "unexpected reason: {}",
+            e.reason
+        );
+    }
+
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_dequeued, 1);
+    assert_eq!(r3.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 3);
+    let e3 = land_entry(&h, 902).await;
+    assert_eq!(e3.state, LandQueueState::Dequeued);
+    let card = e3.failure_card.as_ref().expect("structured failure card");
+    assert_eq!(card.kind, order_up_core::land_queue::FailureKind::Other);
+    assert_eq!(card.retries, 2);
+    assert!(
+        card.notes
+            .as_deref()
+            .is_some_and(|n| n.contains("execution-error retries spent: 2")),
+        "unexpected card notes: {:?}",
+        card.notes
+    );
+    assert!(
+        e3.reason.contains("after 2 automatic retries")
+            && e3.reason.contains("persistent verifier crash"),
+        "unexpected dequeue reason: {}",
+        e3.reason
+    );
+    assert_eq!(h.github.comments.lock().unwrap().len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_policy_refusal_dequeues_immediately_without_retry() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::refusing_calls(&[1], "Verification policy changes require manual review"),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-903",
+        Some(&initial_main),
+        "src/p903.rs",
+        "pub fn p903() {}\n",
+        "feat: p903",
+    );
+    // Advance main so rebase + push produces a new `rebased_head` before verifier refuses.
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES_903.md",
+        "main moved\n",
+        "docs: advance main for 903",
+    );
+    register_open_pr(&h.github, 903, "feat/pr-903", &head);
+    queue_pr(&h, 903).await;
+
+    // Permanent policy refusal must dequeue on the very first tick without burning retries.
+    let r = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r.land_dequeued, 1);
+    assert_eq!(r.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    let e = land_entry(&h, 903).await;
+    assert_eq!(e.state, LandQueueState::Dequeued);
+    assert!(
+        e.reason.contains("POLICY_REFUSAL")
+            && e.reason
+                .contains("Verification policy changes require manual review"),
+        "unexpected reason: {}",
+        e.reason
+    );
+    let card = e.failure_card.as_ref().expect("structured failure card");
+    assert_eq!(card.retries, 0);
+    assert!(
+        e.rebased_head.is_some()
+            && card.head == e.rebased_head
+            && card.head.as_deref() != Some(head.as_str()),
+        "failure card head must reflect persisted rebased_head: card={:?}, rebased={:?}, queued={}",
+        card.head,
+        e.rebased_head,
+        head
+    );
+    assert!(
+        card.notes
+            .as_deref()
+            .is_some_and(|n| n.contains("manual review")),
+        "unexpected notes: {:?}",
+        card.notes
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_transient_error_requeues_and_promotes_without_reverify() {
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let h911 = push_file_commit(
+        &h.bare_repo,
+        "feat/p911",
+        Some(&initial_main),
+        "src/p911.rs",
+        "pub fn p911() {}\n",
+        "feat: p911",
+    );
+    let h912 = push_file_commit(
+        &h.bare_repo,
+        "feat/p912",
+        Some(&initial_main),
+        "src/p912.rs",
+        "pub fn p912() {}\n",
+        "feat: p912",
+    );
+    let mut pr911 = register_open_pr(&h.github, 911, "feat/p911", &h911);
+    // Keep #911 in waiting_checks so #912 holds its `Passed` receipt into Step 3 promotion.
+    pr911.checks.pending = 1;
+    h.github.landing_prs.lock().unwrap().insert(911, pr911);
+    register_open_pr(&h.github, 912, "feat/p912", &h912);
+    queue_pr(&h, 911).await;
+    queue_pr(&h, 912).await;
+
+    // Tick 1: both lanes verify concurrently (2 verifier calls); #911 enters waiting_checks (1 status call).
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 2);
+
+    // Clear #911 pending check -> Tick 2 merges #911.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&911)
+        .unwrap()
+        .checks
+        .pending = 0;
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+
+    // Inject a transient GitHub error on the next set_commit_status call (call #2) during #912 promotion!
+    h.github.set_status_fail_calls.lock().unwrap().insert(2);
+
+    // Tick 3: Step 3 receipt promotion hits transient GitHub error -> requeues #912, preserves `Passed` receipt.
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 0);
+    assert_eq!(r3.land_dequeued, 0);
+    let e912_mid = land_entry(&h, 912).await;
+    assert_eq!(e912_mid.state, LandQueueState::Queued);
+    assert!(
+        e912_mid.reason.contains("attempt 1/3"),
+        "{}",
+        e912_mid.reason
+    );
+    let lane_mid =
+        h.db.latest_passed_speculative_lane(e912_mid.id)
+            .await
+            .unwrap();
+    assert!(
+        lane_mid.is_some(),
+        "Passed speculative receipt must be preserved across transient promotion error"
+    );
+
+    // Tick 4: transient error clears -> #912 promotes directly from its preserved receipt with ZERO extra verifier calls!
+    let r4 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r4.land_merged, 1);
+    assert_eq!(r4.land_dequeued, 0);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        2,
+        "preserved receipt must promote without re-running verification"
+    );
+    assert_eq!(land_entry(&h, 912).await.state, LandQueueState::Merged);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_repeated_errors_dequeue_and_invalidate_receipt() {
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let h921 = push_file_commit(
+        &h.bare_repo,
+        "feat/p921",
+        Some(&initial_main),
+        "src/p921.rs",
+        "pub fn p921() {}\n",
+        "feat: p921",
+    );
+    let h922 = push_file_commit(
+        &h.bare_repo,
+        "feat/p922",
+        Some(&initial_main),
+        "src/p922.rs",
+        "pub fn p922() {}\n",
+        "feat: p922",
+    );
+    let mut pr921 = register_open_pr(&h.github, 921, "feat/p921", &h921);
+    pr921.checks.pending = 1;
+    h.github.landing_prs.lock().unwrap().insert(921, pr921);
+    register_open_pr(&h.github, 922, "feat/p922", &h922);
+    queue_pr(&h, 921).await;
+    queue_pr(&h, 922).await;
+
+    // Tick 1: verify both lanes; #921 waits for checks (status call #1).
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    // Tick 2: merge #921.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&921)
+        .unwrap()
+        .checks
+        .pending = 0;
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+
+    // Fail status calls #2, #3, #4 (3 consecutive errors > default land_exec_error_retries = 2).
+    {
+        let mut fail = h.github.set_status_fail_calls.lock().unwrap();
+        fail.insert(2);
+        fail.insert(3);
+        fail.insert(4);
+    }
+
+    // Ticks 3 & 4 requeue #922; Tick 5 exhausts retries, dequeues #922 with failure card, and invalidates its receipt.
+    for _ in 0..2 {
+        let r = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r.land_dequeued, 0);
+        assert_eq!(land_entry(&h, 922).await.state, LandQueueState::Queued);
+    }
+    let r5 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r5.land_dequeued, 1);
+    let e922 = land_entry(&h, 922).await;
+    assert_eq!(e922.state, LandQueueState::Dequeued);
+    let card = e922.failure_card.as_ref().expect("structured failure card");
+    assert_eq!(card.retries, 2);
+    assert!(
+        h.db.latest_passed_speculative_lane(e922.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "dequeued entry must invalidate its Passed speculative lane receipt"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_stack_child_transient_error_after_rebase_requeues_and_lands() {
+    // Verifier call #1: parent #931 passes; call #2: resumed child #932 fails transiently AFTER rebase+push;
+    // call #3: child #932 retry passes and lands cleanly!
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::erroring_calls(&[2], "transient verifier hiccup"),
+        None,
+        1,
+    )
+    .await;
+    h.github.squash_merge.store(true, Ordering::SeqCst);
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let parent_head = push_file_commit(
+        &h.bare_repo,
+        "feat/p931-parent",
+        Some(&initial_main),
+        "src/p931_parent.rs",
+        "pub fn parent() -> i32 { 1 }\n",
+        "feat: parent",
+    );
+    let child_head = push_file_commit(
+        &h.bare_repo,
+        "feat/p932-child",
+        Some(&parent_head),
+        "src/p932_child.rs",
+        "pub fn child() -> i32 { 2 }\n",
+        "feat: child",
+    );
+    register_open_pr(&h.github, 931, "feat/p931-parent", &parent_head);
+    register_stack_child(
+        &h.github,
+        932,
+        "feat/p932-child",
+        &child_head,
+        "feat/p931-parent",
+    );
+    queue_pr(&h, 931).await;
+    queue_pr(&h, 932).await;
+    assert_eq!(land_entry(&h, 932).await.state, LandQueueState::Blocked);
+
+    // Tick 1: parent #931 squash-merges onto `main` (parent's original SHA is NOT an ancestor of `main`).
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 1);
+    assert_eq!(land_entry(&h, 931).await.state, LandQueueState::Merged);
+
+    // Tick 2: child #932 resumes, rebases `stack_base..child_head` onto squash-merged `main`,
+    // force-pushes the rebased head, persists `rebased_head`, then hits transient verifier error (call #2) -> requeues.
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 0);
+    assert_eq!(r2.land_dequeued, 0);
+    let e932_mid = land_entry(&h, 932).await;
+    assert_eq!(e932_mid.state, LandQueueState::Queued);
+    assert!(
+        e932_mid.rebased_head.is_some(),
+        "rebased_head must be persisted after force-push"
+    );
+    assert!(
+        e932_mid.reason.contains("attempt 1/3"),
+        "unexpected requeue reason: {}",
+        e932_mid.reason
+    );
+
+    // Tick 3: retry must use ordinary merge-base (not pre-rebase `stack_base`), pass (call #3), and merge!
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 1);
+    assert_eq!(r3.land_dequeued, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 3);
+    assert_eq!(land_entry(&h, 932).await.state, LandQueueState::Merged);
+
+    // Confirm both parent and child files landed on `main`.
+    let tree_files = git_stdout(&h.bare_repo, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree_files.contains("src/p931_parent.rs"));
+    assert!(tree_files.contains("src/p932_child.rs"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_exec_error_retry_accounting_fails_closed_when_settings_write_fails() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::erroring_calls(&[1], "transient verifier error"),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-935",
+        Some(&initial_main),
+        "src/p935.rs",
+        "pub fn p935() {}\n",
+        "feat: p935",
+    );
+    register_open_pr(&h.github, 935, "feat/pr-935", &head);
+    queue_pr(&h, 935).await;
+
+    // Arm sole-writer fault injection so the 3rd commit inside `process_land_queue_tick`
+    // (1: Rebasing, 2: Verifying, 3: `store_exec_error_count` setting write) fails,
+    // while the subsequent fail-closed dequeue commit succeeds.
+    h.db.mutations().fail_commit_after(2).await;
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let land_deps = order_up_controller::land_queue::LandQueueDeps {
+        config: h.controller.config().clone(),
+        db: h.db.clone(),
+        github: h.github.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner.clone()),
+        runner,
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
+    };
+    let registry = h.controller.config().load_registry();
+
+    // Transient error with broken retry-counter persistence must fail closed (dequeue), never requeue unboundedly.
+    let r = order_up_controller::land_queue::process_land_queue_tick(
+        &land_deps,
+        &registry,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.dequeued, 1);
+    assert_eq!(r.merged, 0);
+    let e = land_entry(&h, 935).await;
+    assert_eq!(e.state, LandQueueState::Dequeued);
+    assert!(
+        e.reason.contains("retry accounting unavailable"),
+        "unexpected reason: {}",
+        e.reason
+    );
+    let card = e.failure_card.as_ref().expect("fail-closed failure card");
+    assert!(
+        card.notes
+            .as_deref()
+            .is_some_and(|n| n.contains("fail-closed")),
+        "unexpected notes: {:?}",
+        card.notes
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_initial_waiting_checks_permanent_error_dequeues_immediately() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-941",
+        Some(&initial_main),
+        "src/p941.rs",
+        "pub fn p941() {}\n",
+        "feat: p941",
+    );
+    register_open_pr(&h.github, 941, "feat/pr-941", &head);
+    queue_pr(&h, 941).await;
+
+    // `inspect_pr_for_landing` call #1 is inside `land_queue_add`, call #2 is start of `process_single_entry`,
+    // call #3 is the initial `advance_waiting_checks` poll right after verification passes.
+    let next_call = h.github.inspect_pr_calls.load(Ordering::SeqCst) + 2;
+    h.github
+        .inspect_pr_refusal_calls
+        .lock()
+        .unwrap()
+        .insert(next_call, "permanent GitHub permission refusal".to_owned());
+
+    let r = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r.land_dequeued, 1);
+    assert_eq!(r.land_merged, 0);
+    let e = land_entry(&h, 941).await;
+    assert_eq!(
+        e.state,
+        LandQueueState::Dequeued,
+        "permanent initial check-poll error must dequeue rather than leaving entry stuck in WaitingChecks"
+    );
+    assert!(
+        e.reason.contains("POLICY_REFUSAL")
+            && e.reason.contains("permanent GitHub permission refusal"),
+        "unexpected reason: {}",
+        e.reason
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_promotion_initial_waiting_checks_permanent_error_dequeues() {
+    let h = setup_harness_with_land_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        2,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let h942 = push_file_commit(
+        &h.bare_repo,
+        "feat/p942",
+        Some(&initial_main),
+        "src/p942.rs",
+        "pub fn p942() {}\n",
+        "feat: p942",
+    );
+    let h943 = push_file_commit(
+        &h.bare_repo,
+        "feat/p943",
+        Some(&initial_main),
+        "src/p943.rs",
+        "pub fn p943() {}\n",
+        "feat: p943",
+    );
+    let mut pr942 = register_open_pr(&h.github, 942, "feat/p942", &h942);
+    pr942.checks.pending = 1;
+    h.github.landing_prs.lock().unwrap().insert(942, pr942);
+    register_open_pr(&h.github, 943, "feat/p943", &h943);
+    queue_pr(&h, 942).await;
+    queue_pr(&h, 943).await;
+
+    // Tick 1: verify both lanes; #942 enters waiting_checks; #943 holds Passed receipt.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    // Tick 2: #942 merges.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&942)
+        .unwrap()
+        .checks
+        .pending = 0;
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 1);
+
+    // Tick 3 promotes #943 via its Passed receipt: call +1 is `process_single_entry` start,
+    // call +2 is the initial `advance_waiting_checks` poll after promotion.
+    let next_call = h.github.inspect_pr_calls.load(Ordering::SeqCst) + 2;
+    h.github
+        .inspect_pr_refusal_calls
+        .lock()
+        .unwrap()
+        .insert(next_call, "permanent promotion poll refusal".to_owned());
+
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_dequeued, 1);
+    assert_eq!(r3.land_merged, 0);
+    let e943 = land_entry(&h, 943).await;
+    assert_eq!(
+        e943.state,
+        LandQueueState::Dequeued,
+        "permanent initial check-poll error during promotion must dequeue immediately"
+    );
+    assert!(
+        e943.reason.contains("POLICY_REFUSAL")
+            && e943.reason.contains("permanent promotion poll refusal"),
+        "unexpected reason: {}",
+        e943.reason
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_waiting_checks_repeated_transient_poll_errors_dequeue() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-945",
+        Some(&initial_main),
+        "src/p945.rs",
+        "pub fn p945() {}\n",
+        "feat: p945",
+    );
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES_945.md",
+        "main moved\n",
+        "docs: advance main for 945",
+    );
+    register_open_pr(&h.github, 945, "feat/pr-945", &head);
+    queue_pr(&h, 945).await;
+
+    // `base + 1` is start of `process_single_entry` (succeeds);
+    // `base + 2` is initial `advance_waiting_checks` poll in Tick 1 (transient error #1 -> attempt 1/3);
+    // `base + 3` is Step 1 `advance_waiting_checks` poll in Tick 2 (transient error #2 -> attempt 2/3);
+    // `base + 4` is Step 1 `advance_waiting_checks` poll in Tick 3 (transient error #3 -> exceeds default retries=2 -> dequeue).
+    let base = h.github.inspect_pr_calls.load(Ordering::SeqCst);
+    {
+        let mut transient = h.github.inspect_pr_transient_calls.lock().unwrap();
+        transient.insert(base + 2, "GitHub 503 during waiting_checks poll".to_owned());
+        transient.insert(base + 3, "GitHub 503 during waiting_checks poll".to_owned());
+        transient.insert(base + 4, "GitHub 503 during waiting_checks poll".to_owned());
+    }
+
+    // Tick 1: verifies once, enters WaitingChecks, initial poll errors transiently -> stays WaitingChecks (attempt 1/3).
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_dequeued, 0);
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    let e1 = land_entry(&h, 945).await;
+    assert_eq!(e1.state, LandQueueState::WaitingChecks);
+    assert!(e1.reason.contains("attempt 1/3"), "{}", e1.reason);
+
+    // Tick 2: Step 1 retries poll without re-verifying -> stays WaitingChecks (attempt 2/3).
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_dequeued, 0);
+    assert_eq!(r2.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    let e2 = land_entry(&h, 945).await;
+    assert_eq!(e2.state, LandQueueState::WaitingChecks);
+    assert!(e2.reason.contains("attempt 2/3"), "{}", e2.reason);
+
+    // Tick 3: 3rd consecutive transient poll error exhausts `land_exec_error_retries = 2` -> dequeues with card!
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_dequeued, 1);
+    assert_eq!(r3.land_merged, 0);
+    assert_eq!(h.verifier.calls.lock().unwrap().len(), 1);
+    let e3 = land_entry(&h, 945).await;
+    assert_eq!(e3.state, LandQueueState::Dequeued);
+    let card = e3.failure_card.as_ref().expect("structured failure card");
+    assert_eq!(card.retries, 2);
+    assert_eq!(card.head, e3.rebased_head);
+    assert_ne!(card.head.as_deref(), Some(head.as_str()));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_pending_push_head_reconciles_ambiguous_force_push_across_retry() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let orig_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-951",
+        Some(&initial_main),
+        "src/p951.rs",
+        "pub fn p951() {}\n",
+        "feat: p951",
+    );
+    let new_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES_951.md",
+        "main moved\n",
+        "docs: advance main for 951",
+    );
+    register_open_pr(&h.github, 951, "feat/pr-951", &orig_head);
+    queue_pr(&h, 951).await;
+    let queued = land_entry(&h, 951).await;
+    assert!(queued.rebased_head.is_none());
+
+    // Simulate an ambiguous `force_push_lease` failure: remote branch ALREADY moved to `rebased_sha`
+    // while `land_queue.rebased_head` was never updated, and `land_pending_push:{id}` recorded `rebased_sha`.
+    let rebased_sha = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-951",
+        Some(&new_main),
+        "src/p951.rs",
+        "pub fn p951() {}\n",
+        "feat: p951 rebased",
+    );
+    assert_ne!(rebased_sha, orig_head);
+    h.db.set_setting(
+        format!("land_pending_push:{}", queued.id),
+        json!(rebased_sha),
+    )
+    .await
+    .unwrap();
+
+    // Retry tick must recognize `rebased_sha` via `land_pending_push:{id}`, promote it to
+    // `rebased_head`, verify, merge (NO false `PushedAfterQueue`), and clear the pending marker.
+    let r = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r.land_merged, 1);
+    assert_eq!(r.land_dequeued, 0);
+    let merged = land_entry(&h, 951).await;
+    assert_eq!(merged.state, LandQueueState::Merged);
+    assert_eq!(merged.rebased_head.as_deref(), Some(rebased_sha.as_str()));
+    assert!(
+        h.db.setting_value(&format!("land_pending_push:{}", queued.id))
+            .await
+            .unwrap()
+            .is_none(),
+        "land_pending_push marker must be cleared after merge"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_merge_persistence_failure_does_not_dequeue_merged_pr() {
+    let h = setup_harness_with_batch_size(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-952",
+        Some(&initial_main),
+        "src/p952.rs",
+        "pub fn p952() {}\n",
+        "feat: p952",
+    );
+    let mut pr = register_open_pr(&h.github, 952, "feat/pr-952", &head);
+    pr.checks.pending = 1;
+    h.github.landing_prs.lock().unwrap().insert(952, pr);
+    queue_pr(&h, 952).await;
+
+    // Tick 1: verifies and enters `WaitingChecks`.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(
+        land_entry(&h, 952).await.state,
+        LandQueueState::WaitingChecks
+    );
+
+    // Clear pending check so next poll merges on GitHub, then arm sole-writer fault injection so
+    // commit 1 (`Merging`) succeeds, `merge_pr` succeeds on GitHub, and commit 2 (`Merged`) fails!
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&952)
+        .unwrap()
+        .checks
+        .pending = 0;
+    h.db.mutations().fail_commit_after(1).await;
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let land_deps = order_up_controller::land_queue::LandQueueDeps {
+        config: h.controller.config().clone(),
+        db: h.db.clone(),
+        github: h.github.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner.clone()),
+        runner,
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
+    };
+    let registry = h.controller.config().load_registry();
+
+    // Tick 2: GitHub merge succeeds, persisting `Merged` fails -> must NOT dequeue an already-merged PR!
+    let r2 = order_up_controller::land_queue::process_land_queue_tick(
+        &land_deps,
+        &registry,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.dequeued, 0);
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+    assert_ne!(land_entry(&h, 952).await.state, LandQueueState::Dequeued);
+    assert!(h.github.comments.lock().unwrap().is_empty());
+
+    // Tick 3: Step 2 observes `Merged` on GitHub and persists `LandQueueState::Merged` cleanly!
+    let r3 = order_up_controller::land_queue::process_land_queue_tick(
+        &land_deps,
+        &registry,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.merged, 1);
+    assert_eq!(r3.dequeued, 0);
+    assert_eq!(land_entry(&h, 952).await.state, LandQueueState::Merged);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn snapshot_projects_legacy_prefs_exposes_gemini_and_builder_providers_and_run_attribution() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // Write a v2 isolated agents.toml matching builder (codex, claude, antigravity/gemini, openrouter).
+    let agents_toml = h._tmp.path().join("agents.toml");
+    std::fs::write(
+        &agents_toml,
+        r#"
+version = 2
+cooldown_hours = 4
+enrolled = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter"]
+
+[defaults]
+coder = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter"]
+reviewer = "other-provider"
+
+[providers.factory-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+review_model = "gpt-6.2-astra"
+catalog = true
+
+[providers.factory-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5", "claude-sonnet-5"]
+review_model = "claude-sonnet-5"
+catalog = true
+
+[providers.factory-antigravity]
+adapter = "antigravity"
+family = "google"
+models = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"]
+review_model = "gemini-4-carbon"
+catalog = true
+
+[providers.factory-antigravity.model_families]
+claude-opus-5-5 = "anthropic"
+
+[providers.factory-openrouter]
+adapter = "opencode"
+catalog = true
+family = "moonshotai"
+models = ["openrouter/kimi-k3-fireworks-us"]
+review_model = "openrouter/kimi-k3-fireworks-us"
+"#,
+    )
+    .unwrap();
+
+    // Seed legacy bare-name preferences as produced by older controllers (`claude`, `codex`).
+    h.db.set_setting(
+        "agents".to_owned(),
+        json!({
+            "revision": 6,
+            "order": ["claude", "codex"],
+            "disabled": [],
+            "coder": "claude",
+            "reviewer": null
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Supply realistic live `paseo provider ls --json` payloads (status/enabled strings, no `available` bool).
+    let live_providers: Vec<ProviderInfo> = serde_json::from_value(json!([
+        { "provider": "antigravity", "label": "Antigravity", "status": "available", "enabled": "Enabled" },
+        { "provider": "claude", "label": "Claude", "status": "available", "enabled": "Enabled" },
+        { "provider": "codex", "label": "Codex", "status": "available", "enabled": "Enabled" },
+        { "provider": "copilot", "label": "Copilot", "status": "unavailable", "enabled": "Enabled" },
+        { "provider": "factory-codex", "label": "Factory Codex", "status": "available", "enabled": "Enabled" },
+        { "provider": "factory-claude", "label": "Factory Claude", "status": "available", "enabled": "Enabled" },
+        { "provider": "factory-antigravity", "label": "order up Antigravity", "status": "available", "enabled": "Enabled" },
+        { "provider": "factory-openrouter", "label": "order up OpenRouter", "status": "available", "enabled": "Enabled" }
+    ]))
+    .unwrap();
+    *h.paseo.custom_providers.lock().unwrap() = Some(live_providers);
+
+    // Rebuild controller pointing at the v2 agents.toml.
+    let mut cfg = h.controller.config().clone();
+    cfg.agents_policy_file = Some(agents_toml);
+    let controller = Controller::new(ControllerDeps {
+        config: cfg,
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(Arc::new(TokioCommandRunner::new())),
+        runner: Arc::new(TokioCommandRunner::new()),
+        channels: vec![h._channel.clone()],
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    // Seed a run with coding_sessions + review round so snapshot enriches run provider fields too.
+    let queued = controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    h.db.begin_coding_assignment(
+        ("factory-antigravity".to_owned(), "gemini-4-neon".to_owned()),
+        order_up_db::RecordCodingSessionRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            session: Uuid::new_v4().to_string(),
+            base: "a".repeat(40),
+            bundle: "/tmp/b".to_owned(),
+            provider: "factory-antigravity".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            preferences_json: "{}".to_owned(),
+            deadline_unix: 9_999_999_999.0,
+            agent_id: None,
+            coder_family: Some("google".to_owned()),
+        },
+        order_up_db::RecordRoundRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "coder_assignment".to_owned(),
+            head: None,
+            started: "2026-12-11T00:00:00Z".to_owned(),
+            finished: None,
+            outcome: Some("assigned".to_owned()),
+            detail: Some(
+                json!({ "coder": { "provider": "factory-antigravity", "model": "gemini-4-neon" } })
+                    .to_string(),
+            ),
+            reviewer_provider: None,
+        },
+    )
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: run_id.clone(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some("b".repeat(40)),
+        started: "2026-12-11T00:01:00Z".to_owned(),
+        finished: Some("2026-12-11T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({ "reviewer": { "provider": "factory-claude", "model": "claude-sonnet-5" } })
+                .to_string(),
+        ),
+        reviewer_provider: Some("factory-claude".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    let snap = controller
+        .handle_rpc(json!({ "action": "snapshot" }))
+        .await
+        .unwrap();
+    let agents = &snap["agents"];
+    assert_eq!(
+        agents["catalog_models"]["factory-codex"],
+        json!([{ "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra" }])
+    );
+    assert_eq!(
+        agents["pinned_models"]["factory-codex"],
+        json!(["gpt-6.2-sol", "gpt-6.2-astra"])
+    );
+    assert_eq!(
+        agents["catalog_models"]["factory-claude"],
+        json!([{ "id": "claude-opus-5-5", "label": "Opus 5.5" }])
+    );
+    let antigravity_families = &agents["provider_info"]["factory-antigravity"]["model_families"];
+    assert_eq!(antigravity_families["gemini-4-hydrogen"], json!("google"));
+    assert_eq!(
+        antigravity_families["claude-sonnet-5-5"],
+        json!("anthropic")
+    );
+    assert!(antigravity_families
+        .get("gemini-pro-orchestrator")
+        .is_none());
+    assert_eq!(
+        agents["order"],
+        json!([
+            "factory-claude",
+            "factory-codex",
+            "factory-antigravity",
+            "factory-openrouter"
+        ])
+    );
+    assert_eq!(agents["coder"], json!("factory-claude"));
+    assert_eq!(
+        agents["provider_info"]["factory-antigravity"]["available"],
+        json!(true)
+    );
+    assert_eq!(
+        agents["provider_info"]["factory-antigravity"]["family"],
+        json!("google")
+    );
+    assert_eq!(
+        agents["provider_info"]["factory-antigravity"]["coding_model"],
+        json!("gemini-4-neon")
+    );
+    assert_eq!(
+        agents["provider_info"]["factory-antigravity"]["review_model"],
+        json!("gemini-4-carbon")
+    );
+    assert_eq!(
+        agents["effective_coder"]["provider"],
+        json!("factory-claude")
+    );
+    assert_eq!(
+        agents["effective_reviewer"]["provider"],
+        json!("factory-codex")
+    );
+    assert_eq!(
+        agents["effective_reviewer"]["independence"],
+        json!("other-provider")
+    );
+    // Builder interactive providers exclude unavailable `copilot` and include live `antigravity`.
+    let builder_names: Vec<&str> = agents["builder_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["provider"].as_str())
+        .collect();
+    assert!(builder_names.contains(&"antigravity"));
+    assert!(!builder_names.contains(&"copilot"));
+
+    // Run snapshot carries coder + reviewer provider/model attribution.
+    let run_entry = snap["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == run_id)
+        .expect("run present");
+    assert_eq!(run_entry["coder_provider"], json!("factory-antigravity"));
+    assert_eq!(run_entry["coder_model"], json!("gemini-4-neon"));
+    assert_eq!(run_entry["reviewer_provider"], json!("factory-claude"));
+    assert_eq!(run_entry["reviewer_model"], json!("claude-sonnet-5"));
+
+    // Pin coder to Gemini via factory-antigravity and pick gemini-4-carbon.
+    let updated = controller
+        .handle_rpc(json!({
+            "action": "agents",
+            "revision": 6,
+            "operation": "coder",
+            "provider": "factory-antigravity"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["agents"]["effective_coder"]["provider"],
+        json!("factory-antigravity")
+    );
+    assert_eq!(
+        updated["agents"]["effective_coder"]["model"],
+        json!("gemini-4-neon")
+    );
+
+    let updated2 = controller
+        .handle_rpc(json!({
+            "action": "agents",
+            "revision": 7,
+            "operation": "model",
+            "provider": "factory-antigravity",
+            "model": "gemini-4-carbon"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated2["agents"]["effective_coder"]["model"],
+        json!("gemini-4-carbon")
+    );
+
+    // A later review round that switches provider without a model must clear stale reviewer_model.
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: run_id.clone(),
+        attempt: 1,
+        round: 3,
+        kind: "second_review".to_owned(),
+        head: Some("b".repeat(40)),
+        started: "2026-12-11T00:03:00Z".to_owned(),
+        finished: Some("2026-12-11T00:04:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: None,
+        reviewer_provider: Some("factory-codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let snap2 = controller
+        .handle_rpc(json!({ "action": "snapshot" }))
+        .await
+        .unwrap();
+    let run_entry2 = snap2["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == run_id)
+        .expect("run present");
+    assert_eq!(run_entry2["reviewer_provider"], json!("factory-codex"));
+    assert!(
+        run_entry2.get("reviewer_model").is_none() || run_entry2["reviewer_model"].is_null(),
+        "stale reviewer_model from earlier round must not leak onto newer reviewer_provider"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn verifier_ready_caches_probe_within_ttl_and_refreshes_on_expiry() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    assert!(h.controller.verifier_ready().await);
+    assert!(h.controller.verifier_ready().await);
+    let _ = h.controller.health().await;
+    assert_eq!(
+        h.verifier.probe_calls.load(Ordering::SeqCst),
+        1,
+        "repeated verifier_ready / health calls inside TTL must reuse cached probe"
+    );
+
+    // Flip verifier offline and force TTL expiry via zero TTL.
+    h.verifier.probe_ready.store(false, Ordering::SeqCst);
+    assert!(
+        !h.controller
+            .verifier_ready_with_ttls(Duration::ZERO, Duration::from_secs(15))
+            .await
+    );
+    assert_eq!(h.verifier.probe_calls.load(Ordering::SeqCst), 2);
+
+    // Cached false stays cached within not-ready TTL.
+    h.verifier.probe_ready.store(true, Ordering::SeqCst);
+    assert!(!h.controller.verifier_ready().await);
+    assert_eq!(h.verifier.probe_calls.load(Ordering::SeqCst), 2);
+
+    // Expired not-ready TTL re-probes and observes recovery.
+    assert!(
+        h.controller
+            .verifier_ready_with_ttls(Duration::from_secs(120), Duration::ZERO)
+            .await
+    );
+    assert_eq!(h.verifier.probe_calls.load(Ordering::SeqCst), 3);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn external_repo_options_manifest_signoff_optional_status_review_comment_and_merge_method() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // Remove in-tree `.order-up.toml` from `main` so the repo relies on the out-of-tree manifest.
+    let work = h._tmp.path().join("strip-manifest");
+    git_cmd(
+        h._tmp.path(),
+        &[
+            "clone",
+            &h.bare_repo.to_string_lossy(),
+            &work.to_string_lossy(),
+        ],
+    );
+    git_cmd(&work, &["rm", ".order-up.toml"]);
+    git_cmd(&work, &["commit", "-m", "chore: remove in-tree manifest"]);
+    git_cmd(
+        &h.bare_repo,
+        &["fetch", &work.to_string_lossy(), "+HEAD:refs/heads/main"],
+    );
+    let stripped_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // Install reviewed out-of-tree manifest and enroll target with all external-repo options.
+    let manifests_dir = h._tmp.path().join("manifests");
+    std::fs::create_dir_all(&manifests_dir).unwrap();
+    std::fs::write(
+        manifests_dir.join("demo.toml"),
+        r#"version = 2
+[stages.quick]
+name = "Quick"
+trigger = ["quick"]
+argv = ["true"]
+[stages.verify]
+name = "Verify"
+trigger = ["verification"]
+argv = ["true"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual merge and rollout."
+manifest = "manifests/demo.toml"
+signoff = true
+merge_method = "rebase"
+post_review_comment = true
+"#,
+    )
+    .unwrap();
+
+    // 1. Run full coding -> packaging -> verification -> review -> draft PR publication.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, ready_summary) = run_until_stage(&h, &run_id, "ready", 12).await;
+    assert_eq!(stage, "ready", "summary: {ready_summary}");
+    let ready_row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let head = ready_row.head.clone().expect("packaged head");
+
+    // Publish draft PR.
+    let _ = h
+        .controller
+        .handle_rpc(json!({ "action": "publish", "run_id": run_id, "head": head }))
+        .await
+        .unwrap();
+    let (pub_stage, pub_summary) = run_until_stage(&h, &run_id, "pr_open", 10).await;
+    assert_eq!(pub_stage, "pr_open", "summary: {pub_summary}");
+
+    // Packaged commit pushed to origin must carry the DCO Signed-off-by trailer.
+    let commit_body = git_stdout(&h.bare_repo, &["show", "-s", "--format=%B", &head]);
+    assert!(
+        commit_body.contains("Signed-off-by:"),
+        "expected Signed-off-by trailer on packaged commit, got:\n{commit_body}"
+    );
+
+    // Optional status_context omitted -> no commit status posted.
+    assert!(
+        h.github.statuses.lock().unwrap().is_empty(),
+        "expected no commit status when status_context is omitted"
+    );
+    // post_review_comment = true -> plain PR comment names reviewer and exact commit SHA.
+    let comments = h.github.comments.lock().unwrap().clone();
+    assert_eq!(
+        comments.len(),
+        1,
+        "expected 1 review PR comment: {comments:?}"
+    );
+    assert!(
+        comments[0].1.contains(&head) && comments[0].1.contains("Independent agent review by"),
+        "unexpected review comment: {}",
+        comments[0].1
+    );
+
+    // 2. Exercise Land Queue with out-of-tree manifest, signoff on rebase, no status_context, and merge_method = "rebase".
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-202",
+        Some(&stripped_main),
+        "src/ext.rs",
+        "pub fn ext() -> i32 { 42 }\n",
+        "feat: external repo change",
+    );
+    let _moved_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "EXTRA.md",
+        "advance main\n",
+        "docs: advance main",
+    );
+    register_open_pr(&h.github, 202, "feat/pr-202", &pr_head);
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 202
+        }))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    for _ in 0..4 {
+        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+
+    assert!(
+        h.github.statuses.lock().unwrap().is_empty(),
+        "land queue must not post commit status when status_context is omitted"
+    );
+    assert_eq!(
+        *h.github.merge_methods.lock().unwrap(),
+        vec![PrMergeMethod::Rebase]
+    );
+    let rebased_head = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/pr-202"]);
+    let rebased_body = git_stdout(&h.bare_repo, &["show", "-s", "--format=%B", &rebased_head]);
+    assert!(
+        rebased_body.contains("Signed-off-by:"),
+        "expected Signed-off-by trailer on rebased land-queue commit, got:\n{rebased_body}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn remote_runtime_initializes_without_lific_or_sudo_verifier() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(db);
+    let writer_cancel = CancellationToken::new();
+    let writer_handle = tokio::spawn({
+        let tok = writer_cancel.clone();
+        async move { writer.run(tok).await }
+    });
+
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "state": state_dir,
+            "runtime": "remote",
+            "owner": "alice",
+            "host_alias": "work"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg = ControllerConfig::from_json_file(&cfg_path).unwrap();
+    assert_eq!(cfg.runtime, order_up_core::config::RuntimeMode::Remote);
+    assert!(cfg.lific_url.is_none());
+    assert!(cfg.key_file.is_none());
+
+    let deps = ControllerDeps::production(cfg, db.clone()).unwrap();
+    assert_eq!(deps.inputs_dir, state_dir.join("inputs"));
+    let controller = Controller::new(deps);
+    assert!(
+        controller.verifier_ready().await,
+        "remote runtime must report verifier ready without invoking sudo -u factory-check"
+    );
+    assert!(controller.tracker().projects().await.unwrap().is_empty());
+
+    writer_cancel.cancel();
+    let _ = writer_handle.await;
+}
+
+#[tokio::test]
+async fn remote_buzz_candidate_packages_read_only_and_reuses_sandbox_pr() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let remote_head = push_file_commit(
+        &h.bare_repo,
+        "feat/sandbox-mul",
+        Some(&base),
+        "src/lib.rs",
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+#[test]
+fn existing_test() {
+    assert_eq!(add(2, 2), 4);
+}
+
+#[test]
+fn mul_test() {
+    assert_eq!(mul(3, 4), 12);
+}
+"#,
+        "feat: add mul from remote sandbox",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/77".to_owned();
+    *h.github.head_sha.lock().unwrap() = remote_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: remote_head.clone(),
+            branch: "feat/sandbox-mul".to_owned(),
+            pr_url: Some(sandbox_pr.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "ready", 12).await;
+    assert_eq!(stage, "ready", "summary: {summary}");
+
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.head.as_deref(), Some(remote_head.as_str()));
+    assert_eq!(row.published_branch.as_deref(), Some("feat/sandbox-mul"));
+    assert_eq!(row.pr_url.as_deref(), Some(sandbox_pr.as_str()));
+
+    // Independent reviewer prompt must include remote repo, branch, and PR context.
+    let review_prompts = h.paseo.review_prompts.lock().unwrap().clone();
+    assert_eq!(review_prompts.len(), 1);
+    assert!(
+        review_prompts[0].contains("example/demo")
+            && review_prompts[0].contains("feat/sandbox-mul")
+            && review_prompts[0].contains(&sandbox_pr),
+        "review prompt missing remote context: {}",
+        review_prompts[0]
+    );
+
+    // Publishing must reuse the Sandbox's pre-opened draft PR read-only (zero create_draft_pr calls).
+    let _ = h
+        .controller
+        .handle_rpc(json!({"action": "publish", "run_id": run_id, "head": remote_head}))
+        .await
+        .unwrap();
+    let (pub_stage, pub_summary) = run_until_stage(&h, &run_id, "pr_open", 8).await;
+    assert_eq!(pub_stage, "pr_open", "summary: {pub_summary}");
+    assert!(
+        h.github.created_prs.lock().unwrap().is_empty(),
+        "read-only daemon should reuse Sandbox PR without calling create_draft_pr"
+    );
+    let published =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(published.pr_url.as_deref(), Some(sandbox_pr.as_str()));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn remote_buzz_candidate_rejects_protected_path_edits() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let bad_head = push_file_commit(
+        &h.bare_repo,
+        "feat/sandbox-bad-policy",
+        Some(&base),
+        ".github/workflows/ci.yml",
+        "name: bypassed\n",
+        "chore: touch workflow",
+    );
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: bad_head,
+            branch: "feat/sandbox-bad-policy".to_owned(),
+            pr_url: None,
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "needs_you", 10).await;
+    assert_eq!(stage, "needs_you", "summary: {summary}");
+    assert!(
+        summary.contains("protected policy paths"),
+        "expected protected path rejection, got: {summary}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn buzz_config_synthesizes_agent_policy_and_wires_relay_and_notify() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let db = Arc::new(db);
+    let writer_cancel = CancellationToken::new();
+    let writer_handle = tokio::spawn({
+        let tok = writer_cancel.clone();
+        async move { writer.run(tok).await }
+    });
+
+    let channel_id = Uuid::new_v4().to_string();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "state": state_dir,
+            "runtime": "remote",
+            "owner": "alice",
+            "buzz": {
+                "channel_id": channel_id,
+                "agents": {
+                    "codex-sandbox": {
+                        "pubkey": "a".repeat(64),
+                        "family": "openai",
+                        "models": ["gpt-5.4"]
+                    },
+                    "claude-sandbox": {
+                        "pubkey": "b".repeat(64),
+                        "family": "anthropic",
+                        "models": ["claude-sonnet-4-6"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = ControllerConfig::from_json_file(&cfg_path).unwrap();
+    let policy = cfg.load_agent_policy();
+    let avail: BTreeSet<String> = ["codex-sandbox", "claude-sandbox"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    let prefs = policy.effective_preferences(None);
+    let coder = policy
+        .select_coder(&prefs, &avail, &BTreeSet::new())
+        .unwrap();
+    let coder_family = policy.model_family_for(&coder.provider, &coder.model);
+    let (reviewer, _) = policy
+        .select_reviewer(
+            &prefs,
+            &avail,
+            &BTreeSet::new(),
+            &coder,
+            coder_family.as_deref(),
+        )
+        .unwrap();
+    assert_ne!(coder.provider, reviewer.provider);
+
+    let deps = ControllerDeps::production(cfg, db.clone()).unwrap();
+    assert!(!deps.enforce_signing);
+    assert!(!deps.enforce_secret_scan);
+    assert_eq!(deps.channels.len(), 1);
+    assert_eq!(deps.channels[0].name(), "buzz");
+    let providers = deps.paseo.providers().await.unwrap();
+    assert_eq!(providers.len(), 2);
+
+    writer_cancel.cancel();
+    let _ = writer_handle.await;
+}
+
+#[tokio::test]
+async fn trackerless_pa_enqueue_and_attach_session_work_without_lific() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // 1. Direct trackerless enqueue_run RPC (no Lific issue needed).
+    let enqueued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "PA-scoped feature task",
+            "instructions": "Add a pure multiplication helper with unit tests and keep existing tests green.",
+            "identifier": "PA-BUZZ-1"
+        }))
+        .await
+        .unwrap();
+    let run_id = enqueued["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(enqueued["stage"].as_str(), Some("queued"));
+    assert_eq!(enqueued["identifier"].as_str(), Some("PA-BUZZ-1"));
+
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        row.issue_id < 0,
+        "trackerless run uses synthetic negative issue_id"
+    );
+    assert_eq!(row.stage, "queued");
+
+    // Second concurrent trackerless run must not collide on `one_open_issue`.
+    let enqueued2 = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Second PA-scoped task",
+            "instructions": "Add a pure subtraction helper with unit tests and verify everything passes."
+        }))
+        .await
+        .unwrap();
+    assert_ne!(enqueued2["run_id"], enqueued["run_id"]);
+
+    // 2. Attach an already-started external Paseo agent session without OrderUp labels.
+    let external_agent = Uuid::new_v4();
+    let attached = h
+        .controller
+        .handle_rpc(json!({
+            "action": "attach_session",
+            "target_id": "demo",
+            "title": "Adopted PA Buzz Sandbox task",
+            "instructions": "Finish feature branch, verify CI, and run independent cross-model review.",
+            "agent_id": external_agent.to_string(),
+            "provider": "factory-claude",
+            "model": "buzz",
+            "branch": "feat/pa-adopted",
+            "pr_url": "https://github.com/example/demo/pull/777"
+        }))
+        .await
+        .unwrap();
+    let attached_run_id = attached["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(attached["stage"].as_str(), Some("coding"));
+    assert_eq!(
+        attached["agent_id"].as_str(),
+        Some(external_agent.to_string().as_str())
+    );
+    assert!(
+        h.state_dir
+            .join("work")
+            .join(&attached_run_id)
+            .join("1")
+            .exists(),
+        "attach_session must populate run_work_dir at state/work/<run_id>/1"
+    );
+    assert!(
+        h.db.list_unsent_outbox(50).await.unwrap().is_empty(),
+        "trackerless runs with negative issue_id must not pollute Lific outbox"
+    );
+    let attached_row =
+        h.db.read_handle()
+            .run_by_id(&attached_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(attached_row.stage, "coding");
+    assert!(attached_row.base.is_some());
+    assert!(attached_row.stage_hash.is_some());
+    assert_eq!(
+        attached_row.published_branch.as_deref(),
+        Some("feat/pa-adopted")
+    );
+    assert_eq!(
+        attached_row.pr_url.as_deref(),
+        Some("https://github.com/example/demo/pull/777")
+    );
+    let sess =
+        h.db.coding_session(&attached_run_id, 1)
+            .await
+            .unwrap()
+            .expect("coding session row");
+    assert_eq!(
+        sess.agent_id.as_deref(),
+        Some(external_agent.to_string().as_str())
+    );
+    assert_eq!(sess.coder_family.as_deref(), Some("anthropic"));
+}
+
+#[tokio::test]
+async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
+    use order_up_adapters::cluster::{ClusterCapacitySource, ClusterQuotaSummary, ClusterSnapshot};
+
+    struct SaturatedCluster;
+
+    #[async_trait]
+    impl ClusterCapacitySource for SaturatedCluster {
+        async fn snapshot(&self) -> AdapterResult<ClusterSnapshot> {
+            Ok(ClusterSnapshot {
+                namespace: "buzz-agent-staging".to_owned(),
+                collected_at: "2026-12-12T12:00:00Z".to_owned(),
+                quotas: ClusterQuotaSummary {
+                    sandboxes_used: 10,
+                    sandboxes_hard: Some(10),
+                    worker_claims_used: 2,
+                    worker_claims_hard: Some(5),
+                    pods_used: 12,
+                    pods_hard: Some(15),
+                    ..Default::default()
+                },
+                sandboxes: Vec::new(),
+                worker_claims: Vec::new(),
+                gate: None,
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let controller = Controller::new(ControllerDeps {
+        config: h.controller.config().clone(),
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
+        runner: Arc::new(TokioCommandRunner::new()),
+        channels: vec![h._channel.clone()],
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: Some(Arc::new(SaturatedCluster)),
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    let queued = controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let report = controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert!(
+        report.dispatched_runs.is_empty(),
+        "saturated K8s primary Sandbox quota must hold queued runs"
+    );
+
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.stage, "queued");
+    assert!(
+        row.summary.contains("Kubernetes Sandbox quota"),
+        "unexpected waiting summary: {}",
+        row.summary
+    );
+
+    let snap = controller.cluster_snapshot().await.unwrap().unwrap();
+    assert!(!snap.has_primary_capacity());
+    assert!(snap.has_worker_capacity());
+}
+
+#[tokio::test]
+async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
+    // 1. Structured review records repeat-violation + deterministic-candidate findings.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h.paseo.review_verdict.lock().unwrap() = Some(json!({
+        "verdict": "pass",
+        "findings": [
+            {
+                "severity": "minor",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Add doc comment per style guide",
+                "rule_ref": "AGENTS.md#style",
+                "repeat_violation": true,
+                "deterministic_check_candidate": true
+            }
+        ],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Tests preserved."
+        },
+        "within_task_scope": true
+    }));
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, _) = run_until_stage(&h, &run_id, "ready", 20).await;
+    assert_eq!(stage, "ready");
+
+    let prompts = h.paseo.review_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("rule_ref"), "prompt: {}", prompts[0]);
+    assert!(
+        prompts[0].contains("repeat_violation"),
+        "prompt: {}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains("deterministic_check_candidate"),
+        "prompt: {}",
+        prompts[0]
+    );
+
+    let lessons =
+        h.db.list_work_lessons(Some("demo"), true, 50)
+            .await
+            .unwrap();
+    assert_eq!(lessons.len(), 1);
+    assert_eq!(lessons[0].source_kind, "review_finding");
+    assert_eq!(lessons[0].explicitness, "observed");
+    assert_eq!(lessons[0].scope, "area");
+    assert_eq!(lessons[0].rule_ref.as_deref(), Some("AGENTS.md#style"));
+    assert!(lessons[0].repeat_violation);
+    assert!(lessons[0].deterministic_check_candidate);
+
+    // 2. Publish PR and observe owner PR review + inline comment twice (idempotent recording).
+    let head =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head
+            .unwrap();
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": head,
+        }))
+        .await
+        .unwrap();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open");
+
+    *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
+        reviews: vec![order_up_adapters::github::OwnerReview {
+            id: 701,
+            body: "Please keep Orderup naming consistent.".to_owned(),
+            submitted_at: "2026-12-12T18:10:00Z".to_owned(),
+            state: "CHANGES_REQUESTED".to_owned(),
+            comments: vec![order_up_adapters::github::OwnerInlineComment {
+                id: 702,
+                body: "Avoid unwrap in handler.".to_owned(),
+                path: Some("crates/demo/src/handler.rs".to_owned()),
+                line: Some(42),
+                side: Some("RIGHT".to_owned()),
+                original_line: Some(42),
+            }],
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+    };
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let _ = order_up_controller::pr_watch::watch_open_prs(
+            &h.db,
+            h.github.as_ref(),
+            h.tracker.as_ref(),
+            &reg,
+            "operator",
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 3. Owner reply via RPC records an `owner_decision` work lesson.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "reply",
+            "issue_id": 92,
+            "content": "Prefer strict error propagation over unwrap in handlers."
+        }))
+        .await
+        .unwrap();
+
+    let lessons =
+        h.db.list_work_lessons(Some("demo"), true, 50)
+            .await
+            .unwrap();
+    assert_eq!(lessons.len(), 4);
+    assert_eq!(
+        lessons
+            .iter()
+            .filter(|l| l.source_kind == "pr_comment")
+            .count(),
+        2,
+        "repeated watch_open_prs polls must not duplicate PR comment lessons"
+    );
+    assert!(lessons
+        .iter()
+        .any(|l| l.source_kind == "pr_comment" && l.explicitness == "instructed"));
+    assert!(lessons
+        .iter()
+        .any(|l| l.source_kind == "owner_decision" && l.explicitness == "instructed"));
+
+    // 4. Verifier stage failure records a `gate_retry` work lesson.
+    let h_fail = setup_harness(CoderBehavior::AddFeatureAndTest, false).await;
+    let queued_fail = h_fail
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let fail_run_id = queued_fail["run_id"].as_str().unwrap().to_owned();
+    let (fail_stage, _) = run_until_stage(&h_fail, &fail_run_id, "needs_you", 20).await;
+    assert_eq!(fail_stage, "needs_you");
+    let fail_lessons = h_fail
+        .db
+        .list_work_lessons(Some("demo"), true, 50)
+        .await
+        .unwrap();
+    assert_eq!(fail_lessons.len(), 1);
+    assert_eq!(fail_lessons[0].source_kind, "gate_retry");
+    assert_eq!(fail_lessons[0].explicitness, "observed");
+
+    close_writer(h.writer).await;
+    close_writer(h_fail.writer).await;
+}
+
+#[tokio::test]
+async fn builder_watcher_shadow_remediate_and_paseo_escalation() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+
+    // 1. Optional & disabled by default: snapshot exposes builder_watcher.enabled=false and tick makes 0 AI calls.
+    let snap = h
+        .controller
+        .handle_rpc(json!({ "action": "snapshot" }))
+        .await
+        .unwrap();
+    assert_eq!(snap["builder_watcher"]["config"]["enabled"], false);
+    assert_eq!(snap["builder_watcher"]["config"]["mode"], "shadow");
+
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(h.paseo.watcher_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Enable in shadow mode and configure a verdict with remediation + proposed issue + escalation.
+    let cfg_res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "builder_watcher",
+            "operation": "configure",
+            "enabled": true,
+            "mode": "shadow",
+            "tripwire_interval_secs": 300,
+            "audit_interval_secs": 14400
+        }))
+        .await
+        .unwrap();
+    assert_eq!(cfg_res["builder_watcher"]["config"]["enabled"], true);
+    assert_eq!(cfg_res["builder_watcher"]["config"]["mode"], "shadow");
+
+    *h.paseo.watcher_verdict.lock().unwrap() = Some(json!({
+        "status": "degraded",
+        "summary": "Codex is slow; disk needs manual attention.",
+        "bottlenecks": [
+            { "area": "providers", "severity": "medium", "summary": "claude is faster today" }
+        ],
+        "remediations": [
+            {
+                "action": "prefer_provider",
+                "target": "claude",
+                "session": null,
+                "reason": "claude has lower latency",
+                "reversible": true
+            }
+        ],
+        "proposed_issues": [
+            {
+                "fingerprint": "nightly-nix-gc",
+                "title": "Schedule weekly nix store GC on builder",
+                "description": "Free disk dropped repeatedly during heavy Nix builds.",
+                "priority": "medium"
+            }
+        ],
+        "escalations": [
+            {
+                "fingerprint": "disk-volume-almost-full",
+                "title": "Builder disk below safety threshold",
+                "reason": "State volume dropped below minimum free disk space.",
+                "recommended_action": "Run garbage collection or expand builder storage.",
+                "severity": "high"
+            }
+        ]
+    }));
+
+    // Run once synchronously in shadow mode.
+    let run_res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "builder_watcher",
+            "operation": "run_now",
+            "sync": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(run_res["builder_watcher"]["last_status"], "escalated");
+    assert_eq!(
+        run_res["builder_watcher"]["recent_runs"][0]["actions"][0]["outcome"],
+        "shadow_would_execute"
+    );
+    // Escalation kept the Paseo watcher thread unarchived so the owner can inspect it.
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+    // Shadow mode did NOT mutate provider order.
+    let agents_setting = h.db.setting_value("agents").await.unwrap();
+    assert!(agents_setting.is_none());
+
+    // Escalation immediately surfaced into `order_up_board.needsYou` (Paseo badge + Now board + ntfy).
+    let board =
+        h.db.setting_value("order_up_board")
+            .await
+            .unwrap()
+            .expect("board built");
+    let needs_you = board["needsYou"].as_array().expect("needsYou array");
+    assert!(needs_you.iter().any(|item| {
+        item["stage"] == "watcher_escalation" && item["key"] == "watcher:disk-volume-almost-full"
+    }));
+    // Verify notify channel received the escalation notification.
+    assert!(!h._channel.sent.lock().unwrap().is_empty());
+
+    // Dismiss escalation via RPC -> archives its Paseo thread & disappears from `order_up_board.needsYou`.
+    let dismiss_res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "builder_watcher",
+            "operation": "dismiss_escalation",
+            "fingerprint": "disk-volume-almost-full"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dismiss_res["message"], "Escalation dismissed.");
+    assert_eq!(h.paseo.archived_agents.lock().unwrap().len(), 1);
+    let board_after = h.db.setting_value("order_up_board").await.unwrap().unwrap();
+    assert!(!board_after["needsYou"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["stage"] == "watcher_escalation"));
+
+    // 3. Switch to `remediate` mode with a non-escalating remediation -> executes prefer_provider & archives session.
+    h.controller
+        .handle_rpc(json!({
+            "action": "builder_watcher",
+            "operation": "configure",
+            "mode": "remediate"
+        }))
+        .await
+        .unwrap();
+    *h.paseo.watcher_verdict.lock().unwrap() = Some(json!({
+        "status": "degraded",
+        "summary": "Promoting claude to preferred provider.",
+        "bottlenecks": [],
+        "remediations": [
+            {
+                "action": "prefer_provider",
+                "target": "claude",
+                "session": null,
+                "reason": "claude healthy and responsive",
+                "reversible": true
+            }
+        ],
+        "proposed_issues": [],
+        "escalations": []
+    }));
+
+    let rem_res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "builder_watcher",
+            "operation": "run_now",
+            "sync": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rem_res["builder_watcher"]["last_status"], "remediated");
+    assert_eq!(
+        rem_res["builder_watcher"]["recent_runs"][0]["actions"][0]["outcome"],
+        "executed"
+    );
+    // Quiet (non-escalating) watcher thread was archived cleanly (1 from dismissed escalation + 1 from quiet run).
+    assert_eq!(h.paseo.archived_agents.lock().unwrap().len(), 2);
+    // `agents` preference now has `claude` first!
+    let updated_agents =
+        h.db.setting_value("agents")
+            .await
+            .unwrap()
+            .expect("agents updated");
+    assert_eq!(updated_agents["order"][0], "claude");
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolidated() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+
+    // Seed two unconsolidated work lessons for `demo` (including a repeat violation + deterministic candidate).
+    h.db.record_work_lessons(vec![
+        RecordWorkLessonRequest {
+            id: Some("sc-1".to_owned()),
+            target_id: "demo".to_owned(),
+            run_id: Some("prior-1".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-119".to_owned()),
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "area".to_owned(),
+            rule_ref: Some("AGENTS.md#fmt".to_owned()),
+            repeat_violation: true,
+            deterministic_check_candidate: true,
+            summary: "[major] Run cargo fmt before submitting gate".to_owned(),
+            file_path: Some("src/lib.rs".to_owned()),
+            created_at: Some("2026-12-12T18:00:01+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("sc-2".to_owned()),
+            target_id: "demo".to_owned(),
+            run_id: Some("prior-2".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-119".to_owned()),
+            pr_url: None,
+            source_kind: "owner_decision".to_owned(),
+            explicitness: "instructed".to_owned(),
+            scope: "owner_profile".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Keep handoffs telegraphic".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T18:00:02+00:00".to_owned()),
+        },
+    ])
+    .await
+    .unwrap();
+
+    // 1. min_lessons threshold > unconsolidated count returns a clean no-op.
+    let below = h
+        .controller
+        .handle_rpc(json!({
+            "action": "consolidate_skills",
+            "target_id": "demo",
+            "min_lessons": 5,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(below["queued"], false);
+    assert_eq!(below["reason"], "below_threshold");
+    assert_eq!(below["unconsolidated_lessons"], 2);
+
+    // 2. dry_run: true renders the consolidation brief without queueing a run.
+    let dry = h
+        .controller
+        .handle_rpc(json!({
+            "action": "consolidate_skills",
+            "target_id": "demo",
+            "dry_run": true,
+            "limit": 50,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dry["queued"], false);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["included_lessons"], 2);
+    assert!(dry["brief"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("AGENTS.md#fmt"));
+    assert!(dry["brief"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("Keep handoffs telegraphic"));
+    assert!(h
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 3. Queue a trackerless skill-consolidate run and verify deduplication while active.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "consolidate_skills",
+            "target_id": "demo",
+            "min_lessons": 1,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["task_kind"], "skill-consolidate");
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let dup = h
+        .controller
+        .handle_rpc(json!({
+            "action": "consolidate_skills",
+            "target_id": "demo",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dup["queued"], false);
+    assert_eq!(dup["reason"], "already_active");
+    assert_eq!(dup["run_id"], run_id);
+
+    // 4. Drive pipeline through coding -> packaging (allows AGENTS.md & .agents/skills/**)
+    //    -> verification (passes task_kind) -> review -> ready -> publish -> pr_open.
+    let (stage, _) = run_until_stage(&h, &run_id, "ready", 25).await;
+    assert_eq!(stage, "ready");
+
+    let coder_prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    assert_eq!(coder_prompts.len(), 1);
+    assert!(
+        coder_prompts[0].contains("target `demo`"),
+        "prompt: {}",
+        coder_prompts[0]
+    );
+    assert!(
+        coder_prompts[0].contains("AGENTS.md#fmt"),
+        "prompt: {}",
+        coder_prompts[0]
+    );
+    assert!(
+        coder_prompts[0].contains("Deterministic check promotion candidates"),
+        "prompt: {}",
+        coder_prompts[0]
+    );
+    assert!(
+        h.verifier
+            .task_kinds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.as_deref() == Some("skill-consolidate")),
+        "verifier should receive task_kind=skill-consolidate"
+    );
+
+    let head =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head
+            .unwrap();
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": head,
+        }))
+        .await
+        .unwrap();
+    let (stage, _) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open");
+
+    // Record a 3rd lesson while the consolidation PR is open; it must remain unconsolidated after merge.
+    h.db.record_work_lesson(RecordWorkLessonRequest {
+        id: Some("sc-3-later".to_owned()),
+        target_id: "demo".to_owned(),
+        run_id: None,
+        attempt: None,
+        issue_ref: None,
+        pr_url: None,
+        source_kind: "pr_comment".to_owned(),
+        explicitness: "stated".to_owned(),
+        scope: "repo".to_owned(),
+        rule_ref: None,
+        repeat_violation: false,
+        deterministic_check_candidate: false,
+        summary: "Arrived after consolidation started".to_owned(),
+        file_path: None,
+        created_at: Some("2026-12-12T18:30:00+00:00".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    // 5. Merge the consolidation PR -> watch_open_prs settles the run and stamps sc-1 & sc-2 consolidated.
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let settled = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        "operator",
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled, 1);
+
+    let remaining =
+        h.db.list_work_lessons(Some("demo"), true, 50)
+            .await
+            .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "sc-3-later");
+
+    // 6. Explicit mark_lessons_consolidated RPC rejects invalid RFC3339 timestamps
+    //    and stamps sc-3-later idempotently when valid.
+    assert!(h
+        .controller
+        .handle_rpc(json!({
+            "action": "mark_lessons_consolidated",
+            "lesson_ids": ["sc-3-later"],
+            "consolidated_at": "not-a-timestamp",
+        }))
+        .await
+        .is_err());
+    assert!(h
+        .controller
+        .handle_rpc(json!({
+            "action": "mark_lessons_consolidated",
+            "lesson_ids": ["sc-3-later"],
+            "consolidated_at": 12345,
+        }))
+        .await
+        .is_err());
+
+    let marked = h
+        .controller
+        .handle_rpc(json!({
+            "action": "mark_lessons_consolidated",
+            "lesson_ids": ["sc-3-later"],
+            "consolidated_at": "2026-12-12T20:15:00Z",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(marked["updated"], 1);
+    let marked_again = h
+        .controller
+        .handle_rpc(json!({
+            "action": "mark_lessons_consolidated",
+            "lesson_ids": ["sc-3-later"],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(marked_again["updated"], 0);
+    assert!(h
+        .db
+        .list_work_lessons(Some("demo"), true, 50)
+        .await
+        .unwrap()
+        .is_empty());
+
+    close_writer(h.writer).await;
+
+    // 7. Regression guard: ordinary `queue` run editing AGENTS.md/.agents/skills/ STILL halts at `needs_you`,
+    //    `skill-consolidate` editing `.order-up.toml` STILL halts at `needs_you`, AND
+    //    `skill-consolidate` editing regular source (`src/lib.rs`) ALSO halts at `needs_you` (strict allowlist).
+    let cancel = CancellationToken::new();
+    {
+        let h_ord = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+        let q = h_ord
+            .controller
+            .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+            .await
+            .unwrap();
+        let rid = q["run_id"].as_str().unwrap().to_owned();
+        h_ord
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        h_ord
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        let run = h_ord
+            .db
+            .read_handle()
+            .run_by_id(&rid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.stage, "needs_you");
+        assert!(
+            run.summary.contains("protected policy paths"),
+            "{}",
+            run.summary
+        );
+        close_writer(h_ord.writer).await;
+    }
+    for behavior in [
+        CoderBehavior::ModifyProtectedPath,
+        CoderBehavior::AddFeatureAndTest,
+    ] {
+        let h_pol = setup_harness(behavior, true).await;
+        h_pol
+            .db
+            .record_work_lesson(RecordWorkLessonRequest {
+                id: Some("pol-1".to_owned()),
+                target_id: "demo".to_owned(),
+                run_id: None,
+                attempt: None,
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".to_owned(),
+                explicitness: "observed".to_owned(),
+                scope: "repo".to_owned(),
+                rule_ref: None,
+                repeat_violation: false,
+                deterministic_check_candidate: false,
+                summary: "Test strict allowlist and policy protection".to_owned(),
+                file_path: None,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let q = h_pol
+            .controller
+            .handle_rpc(json!({"action": "consolidate_skills", "target_id": "demo"}))
+            .await
+            .unwrap();
+        let rid = q["run_id"].as_str().unwrap().to_owned();
+        h_pol
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        h_pol
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        let run = h_pol
+            .db
+            .read_handle()
+            .run_by_id(&rid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.stage, "needs_you");
+        assert!(
+            run.summary.contains("protected policy paths"),
+            "{}",
+            run.summary
+        );
+        close_writer(h_pol.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn regression_fix_runs_red_to_green_proof_and_publishes_structured_pr_evidence() {
+    let manifest = r#"version = 2
+
+[stages.fmt]
+name = "Format"
+trigger = ["quick"]
+argv = ["true"]
+
+[stages.unit]
+name = "Unit tests"
+trigger = ["verification"]
+argv = ["true"]
+
+[stages.ui]
+name = "UI tests"
+trigger = ["verification"]
+paths = ["frontend/**"]
+argv = ["true"]
+
+[stages.mutants]
+name = "Mutation sweep"
+trigger = ["extended"]
+argv = ["true"]
+"#;
+
+    // 1. Passing regression-fix run: executes quick -> verification -> regression-proof -> review -> PR with structured evidence.
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(manifest),
+    )
+    .await;
+    let cancel = CancellationToken::new();
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "identifier": "LAB-125",
+            "title": "Fix midnight UTC boundary",
+            "instructions": "Derive UTC date key after applying timestamp offset and add regression test.",
+            "task": {
+                "kind": "regression-fix",
+                "workspace": ".",
+                "test": "midnight_utc_boundary",
+                "report": "March 1 shows three orders instead of two."
+            }
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Tick through coding, verification (quick + verification + regression-proof), and review -> ready.
+    for _ in 0..8 {
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        let r =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        if r.stage == "ready" {
+            break;
+        }
+    }
+    let ready_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(ready_run.stage, "ready", "summary: {}", ready_run.summary);
+
+    // Coder prompt must use regression-fix template and include the target test name & bug report.
+    let coder_prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    assert!(
+        coder_prompts
+            .iter()
+            .any(|p| p.contains("midnight_utc_boundary") && p.contains("FAILS on baseline")),
+        "expected regression-fix prompt, got:\n{coder_prompts:?}"
+    );
+
+    // Verifier must have executed quick, verification, AND regression-proof in order.
+    let calls = h.verifier.calls.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(phase, stages)| phase == "regression-proof"
+                && stages == &vec!["regression-proof".to_owned()]),
+        "expected regression-proof verifier call, got: {calls:?}"
+    );
+    assert!(
+        h.verifier
+            .task_kinds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.as_deref() == Some("regression-fix")),
+        "verifier should receive task_kind=regression-fix"
+    );
+
+    // Publish the draft PR and inspect the structured evidence markdown body.
+    h.controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": ready_run.head.as_deref().unwrap()
+        }))
+        .await
+        .unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let pr_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(pr_run.stage, "pr_open", "summary: {}", pr_run.summary);
+
+    let bodies = h.github.created_pr_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert!(body.contains("Implements LAB-125."), "body:\n{body}");
+    assert!(body.contains("## Verification"), "body:\n{body}");
+    assert!(body.contains("| `quick` · `fmt` | PASS |"), "body:\n{body}");
+    assert!(
+        body.contains("| `verification` · `unit` | PASS |"),
+        "body:\n{body}"
+    );
+    assert!(
+        body.contains("| `verification` · `ui` | NOT_RUN | path-filtered"),
+        "body:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "| `regression-proof` | PASS | `midnight_utc_boundary` (baseline `failed` → candidate `passed`, overlay: `tests/regression_test.rs`) |"
+        ),
+        "body:\n{body}"
+    );
+    assert!(
+        body.contains("| `independent-review` | PASS |"),
+        "body:\n{body}"
+    );
+    assert!(body.contains("## Test integrity"), "body:\n{body}");
+    assert!(body.contains("## Limitations"), "body:\n{body}");
+    assert!(
+        body.contains("Path-filtered stages (`NOT_RUN`): `verification/ui`."),
+        "body:\n{body}"
+    );
+    assert!(
+        body.contains("Unrun manifest stages outside pre-PR verification (`NOT_RUN`): `extended` (`mutants`)."),
+        "body:\n{body}"
+    );
+
+    close_writer(h.writer).await;
+
+    // 2. Failing regression-proof must halt the attempt before review (never reaches ready/review).
+    let h_fail = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::failing_phase("regression-proof"),
+        Some(manifest),
+    )
+    .await;
+    let q_fail = h_fail
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "identifier": "LAB-126",
+            "title": "Tautological fix should fail regression proof",
+            "instructions": "Add a regression test that fails on baseline and passes on candidate.",
+            "task": {
+                "kind": "regression-fix",
+                "workspace": ".",
+                "test": "tautological_case"
+            }
+        }))
+        .await
+        .unwrap();
+    let fail_id = q_fail["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..8 {
+        h_fail
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        let r = h_fail
+            .db
+            .read_handle()
+            .run_by_id(&fail_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if r.stage == "needs_you" {
+            break;
+        }
+    }
+    let failed_run = h_fail
+        .db
+        .read_handle()
+        .run_by_id(&fail_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed_run.stage, "needs_you");
+    assert!(
+        failed_run
+            .summary
+            .contains("Red-to-green regression proof failed for `tautological_case`"),
+        "summary: {}",
+        failed_run.summary
+    );
+    assert!(
+        h_fail.github.created_prs.lock().unwrap().is_empty(),
+        "failing regression-proof must not publish a PR"
+    );
+    close_writer(h_fail.writer).await;
+}
+
+#[tokio::test]
+async fn bootstrap_verification_rpc_validates_manifest_and_enforces_strict_allowlist() {
+    let h = setup_harness(CoderBehavior::BootstrapVerification, true).await;
+    let cancel = CancellationToken::new();
+
+    // 1. Queue bootstrap_verification via RPC and confirm deduplication while active.
+    let q1 = h
+        .controller
+        .handle_rpc(json!({
+            "action": "bootstrap_verification",
+            "target_id": "demo",
+            "surface": "web-ui",
+            "focus_features": ["sign-in retry", "order export"]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(q1["queued"], json!(true));
+    assert_eq!(q1["task_kind"], json!("bootstrap-verification"));
+    let run_id = q1["run_id"].as_str().unwrap().to_owned();
+
+    let dup = h
+        .controller
+        .handle_rpc(json!({"action": "bootstrap_verification", "target_id": "demo"}))
+        .await
+        .unwrap();
+    assert_eq!(dup["queued"], json!(false));
+    assert_eq!(dup["reason"], json!("already_active"));
+
+    // 2. Run through coding -> packaging (allows `.order-up.toml` + `.agents/skills/**`) ->
+    //    verification + bootstrap-verify -> review -> ready.
+    for _ in 0..8 {
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        let r =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        if r.stage == "ready" {
+            break;
+        }
+    }
+    let ready =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(ready.stage, "ready", "summary: {}", ready.summary);
+
+    let prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("five verification pillars") && p.contains("sign-in retry")),
+        "expected bootstrap-verification prompt, got:\n{prompts:?}"
+    );
+    let calls = h.verifier.calls.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(phase, stages)| phase == "bootstrap-verify"
+                && stages == &vec!["bootstrap-verify".to_owned()]),
+        "expected bootstrap-verify call, got: {calls:?}"
+    );
+
+    // 3. Publish draft PR and assert structured evidence includes bootstrap-verify row + static limitation.
+    h.controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": run_id,
+            "head": ready.head.as_deref().unwrap()
+        }))
+        .await
+        .unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let bodies = h.github.created_pr_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert!(
+        body.contains("Orderup verification bootstrap draft PR for `demo`."),
+        "body:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "| `bootstrap-verify` | PASS | manifest `0123456789ab` · 1 stage(s), 1 browser criteria, 1 skill file(s), 5/5 pillars |"
+        ),
+        "body:\n{body}"
+    );
+    assert!(
+        body.contains("Drafted `.order-up.toml` commands were statically validated"),
+        "body:\n{body}"
+    );
+    close_writer(h.writer).await;
+
+    // 4. Strict allowlist guard: bootstrap-verification editing source (`src/lib.rs`) halts at `needs_you`.
+    let h_src = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let q_src = h_src
+        .controller
+        .handle_rpc(json!({"action": "bootstrap_verification", "target_id": "demo"}))
+        .await
+        .unwrap();
+    let src_id = q_src["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..4 {
+        h_src
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+    }
+    let src_run = h_src
+        .db
+        .read_handle()
+        .run_by_id(&src_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(src_run.stage, "needs_you");
+    assert!(
+        src_run.summary.contains("protected policy paths"),
+        "summary: {}",
+        src_run.summary
+    );
+    close_writer(h_src.writer).await;
+
+    // 5. Bootstrapping a repository with NO pre-existing `.order-up.toml` must succeed
+    //    (skipping base quick/verification phases and running `bootstrap-verify` directly).
+    let h_fresh = setup_harness_custom(
+        CoderBehavior::BootstrapVerification,
+        MockVerifier::new(true),
+        Some(""),
+    )
+    .await;
+    let q_fresh = h_fresh
+        .controller
+        .handle_rpc(json!({"action": "bootstrap_verification", "target_id": "demo"}))
+        .await
+        .unwrap();
+    let fresh_id = q_fresh["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..8 {
+        h_fresh
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        let r = h_fresh
+            .db
+            .read_handle()
+            .run_by_id(&fresh_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if r.stage == "ready" {
+            break;
+        }
+    }
+    let fresh_ready = h_fresh
+        .db
+        .read_handle()
+        .run_by_id(&fresh_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fresh_ready.stage, "ready",
+        "bootstrap without pre-existing manifest should reach ready, summary: {}",
+        fresh_ready.summary
+    );
+    let fresh_calls = h_fresh.verifier.calls.lock().unwrap().clone();
+    assert!(
+        fresh_calls
+            .iter()
+            .any(|(phase, _)| phase == "bootstrap-verify")
+            && !fresh_calls.iter().any(|(phase, _)| phase == "verification"),
+        "expected only bootstrap-verify when repo lacks base manifest, got: {fresh_calls:?}"
+    );
+    h_fresh
+        .controller
+        .handle_rpc(json!({
+            "action": "publish",
+            "run_id": fresh_id,
+            "head": fresh_ready.head.as_deref().unwrap()
+        }))
+        .await
+        .unwrap();
+    h_fresh
+        .controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let fresh_bodies = h_fresh.github.created_pr_bodies.lock().unwrap().clone();
+    assert_eq!(fresh_bodies.len(), 1);
+    assert!(
+        fresh_bodies[0].contains("| `verification` | NOT_RUN | no pre-existing verification manifest on base (static bootstrap only) |"),
+        "static-only bootstrap must not report builder checks as PASS, body:\n{}",
+        fresh_bodies[0]
+    );
+    assert!(
+        h_fresh.github.statuses.lock().unwrap().is_empty(),
+        "static-only bootstrap must not post a passing GitHub builder commit status"
+    );
+    close_writer(h_fresh.writer).await;
+
+    // 6. Fail closed: verifier backends returning Passed without validated regression_proof
+    //    or bootstrap_verify evidence (e.g., RemoteCiVerifier) must NOT advance to review.
+    let h_no_rp = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::without_phase_evidence(),
+        None,
+    )
+    .await;
+    let q_no_rp = h_no_rp
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "identifier": "LAB-127",
+            "title": "Regression fix on unsupported verifier",
+            "instructions": "Verify that missing regression_proof evidence fails closed.",
+            "task": { "kind": "regression-fix", "workspace": ".", "test": "case_a" }
+        }))
+        .await
+        .unwrap();
+    let no_rp_id = q_no_rp["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..6 {
+        h_no_rp
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+    }
+    let no_rp_run = h_no_rp
+        .db
+        .read_handle()
+        .run_by_id(&no_rp_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(no_rp_run.stage, "needs_you");
+    assert!(
+        no_rp_run
+            .summary
+            .contains("did not return validated regression-proof evidence"),
+        "summary: {}",
+        no_rp_run.summary
+    );
+    close_writer(h_no_rp.writer).await;
+
+    let h_no_bv = setup_harness_custom(
+        CoderBehavior::BootstrapVerification,
+        MockVerifier::without_phase_evidence(),
+        None,
+    )
+    .await;
+    let q_no_bv = h_no_bv
+        .controller
+        .handle_rpc(json!({"action": "bootstrap_verification", "target_id": "demo"}))
+        .await
+        .unwrap();
+    let no_bv_id = q_no_bv["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..6 {
+        h_no_bv
+            .controller
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+    }
+    let no_bv_run = h_no_bv
+        .db
+        .read_handle()
+        .run_by_id(&no_bv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(no_bv_run.stage, "needs_you");
+    assert!(
+        no_bv_run
+            .summary
+            .contains("did not return validated bootstrap-verify evidence"),
+        "summary: {}",
+        no_bv_run.summary
+    );
+    close_writer(h_no_bv.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_add_rejects_invalid_after_pr() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let head = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    register_open_pr(&h.github, 541, "feat/pr-541", &head);
+    for bad in [json!("abc"), json!(0), json!(-3), json!(1.5)] {
+        let err = h
+            .controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": 541,
+                "after_pr": bad
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("after_pr"), "{err}");
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn enqueue_land_pr_rejects_stack_cycle_atomically() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let req = |pr: u64, dep: Option<u64>| order_up_db::EnqueueLandRequest {
+        repository: "example/demo".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_number: pr,
+        pr_url: format!("https://github.com/example/demo/pull/{pr}"),
+        branch: format!("feat/pr-{pr}"),
+        base_branch: "main".to_owned(),
+        queued_head: "abc".to_owned(),
+        patch_id: None,
+        run_id: None,
+        queued_by: "t".to_owned(),
+        depends_on_pr: dep,
+    };
+    h.db.enqueue_land_pr(req(552, Some(551))).await.unwrap();
+    let err = h.db.enqueue_land_pr(req(551, Some(552))).await.unwrap_err();
+    assert!(err.to_string().contains("cycle"), "{err}");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_model() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    let snap = h.controller.providers_snapshot(false).await;
+    assert_eq!(snap["read_only"], false);
+    assert!(snap["agents"]["effective_coder"].is_object());
+    assert!(snap["agents"]["effective_reviewer"].is_object());
+    assert!(snap["agents"]["effective_advisor"].is_object());
+    assert!(snap["agents"]["effective_recon"].is_object());
+
+    let rev = snap["agents"]["revision"].as_u64().unwrap();
+    let updated = h
+        .controller
+        .handle_rpc(json!({
+            "action": "agents",
+            "operation": "review_model",
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "revision": rev
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["agents"]["review_models"]["claude"],
+        json!("claude-sonnet-4-6")
+    );
+    assert_eq!(
+        updated["agents"]["provider_info"]["claude"]["review_model"],
+        json!("claude-sonnet-4-6")
+    );
+
+    let rev2 = updated["agents"]["revision"].as_u64().unwrap();
+    let pinned_adv = h
+        .controller
+        .handle_rpc(json!({
+            "action": "agents",
+            "operation": "advisor",
+            "provider": "claude",
+            "revision": rev2
+        }))
+        .await
+        .unwrap();
+    assert_eq!(pinned_adv["agents"]["advisor"], json!("claude"));
+
+    let rev3 = pinned_adv["agents"]["revision"].as_u64().unwrap();
+    let pinned_recon = h
+        .controller
+        .handle_rpc(json!({
+            "action": "agents",
+            "operation": "recon",
+            "provider": "codex",
+            "revision": rev3
+        }))
+        .await
+        .unwrap();
+    assert_eq!(pinned_recon["agents"]["recon"], json!("codex"));
+
+    // Invalid launch_eval_run payloads fail synchronously with InvalidInput.
+    let bad = h
+        .controller
+        .launch_eval_run(
+            order_up_controller::LaunchEvalRequest {
+                kind: "review_eval".to_owned(),
+                baseline_provider: Some("codex".to_owned()),
+                baseline_model: Some("gpt-5.4".to_owned()),
+                challenger_provider: Some("claude".to_owned()),
+                challenger_model: Some("claude-sonnet-4-6".to_owned()),
+                case_id: Some("does-not-exist".to_owned()),
+                challenger_instructions: None,
+                suite_slug: None,
+                target_id: None,
+                profile_filter: vec![],
+                task_filter: vec![],
+                repeats: Some(1),
+                max_attempts: None,
+                run_review: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad.to_string().contains("unknown review_eval case_id"),
+        "{bad}"
+    );
+
+    // Valid review_eval launches asynchronously, persists trials, and releases its single-flight permit.
+    let launched = h
+        .controller
+        .launch_eval_run(
+            order_up_controller::LaunchEvalRequest {
+                kind: "review_eval".to_owned(),
+                baseline_provider: Some("codex".to_owned()),
+                baseline_model: Some("gpt-5.4".to_owned()),
+                challenger_provider: Some("claude".to_owned()),
+                challenger_model: Some("claude-sonnet-4-6".to_owned()),
+                case_id: Some("descriptive-parameter".to_owned()),
+                challenger_instructions: None,
+                suite_slug: None,
+                target_id: None,
+                profile_filter: vec![],
+                task_filter: vec![],
+                repeats: Some(1),
+                max_attempts: None,
+                run_review: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        launched.status,
+        order_up_core::evals::EvalRunStatus::Running
+    );
+
+    // Concurrent launch while first eval holds the single-flight permit fails with Conflict.
+    let concurrent = h
+        .controller
+        .launch_eval_run(
+            order_up_controller::LaunchEvalRequest {
+                kind: "review_eval".to_owned(),
+                baseline_provider: Some("codex".to_owned()),
+                baseline_model: Some("gpt-5.4".to_owned()),
+                challenger_provider: Some("claude".to_owned()),
+                challenger_model: Some("claude-sonnet-4-6".to_owned()),
+                case_id: Some("descriptive-parameter".to_owned()),
+                challenger_instructions: None,
+                suite_slug: None,
+                target_id: None,
+                profile_filter: vec![],
+                task_filter: vec![],
+                repeats: Some(1),
+                max_attempts: None,
+                run_review: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(concurrent, order_up_core::OrderUpError::Conflict(_)),
+        "expected Conflict during active eval, got: {concurrent}"
+    );
+
+    let mut finished_detail = None;
+    for _ in 0..80 {
+        if let Some(d) =
+            h.db.read_handle()
+                .eval_run_detail(&launched.id)
+                .await
+                .unwrap()
+        {
+            if d.run.status != order_up_core::evals::EvalRunStatus::Running {
+                finished_detail = Some(d);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let detail = finished_detail.expect("review_eval should finish and persist");
+    assert_eq!(
+        detail.run.status,
+        order_up_core::evals::EvalRunStatus::Completed,
+        "err: {:?}",
+        detail.run.error_message
+    );
+    assert_eq!(detail.trials.len(), 2);
+
+    // Give the supervisor task a brief moment to drop its semaphore permit after terminal commit.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    // Permit recovered: a second run can launch immediately after completion.
+    let second = h
+        .controller
+        .launch_eval_run(
+            order_up_controller::LaunchEvalRequest {
+                kind: "review_eval".to_owned(),
+                baseline_provider: Some("codex".to_owned()),
+                baseline_model: Some("gpt-5.4".to_owned()),
+                challenger_provider: Some("claude".to_owned()),
+                challenger_model: Some("claude-sonnet-4-6".to_owned()),
+                case_id: Some("descriptive-parameter".to_owned()),
+                challenger_instructions: None,
+                suite_slug: None,
+                target_id: None,
+                profile_filter: vec![],
+                task_filter: vec![],
+                repeats: Some(1),
+                max_attempts: None,
+                run_review: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Some(d) =
+            h.db.read_handle()
+                .eval_run_detail(&second.id)
+                .await
+                .unwrap()
+        {
+            if d.run.status != order_up_core::evals::EvalRunStatus::Running {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Execution hold refuses new eval launches with Conflict.
+    h.db.set_setting(
+        "execution_hold".to_owned(),
+        json!({ "enabled": true, "reason": "maintenance window" }),
+    )
+    .await
+    .unwrap();
+    let held = h
+        .controller
+        .launch_eval_run(
+            order_up_controller::LaunchEvalRequest {
+                kind: "review_eval".to_owned(),
+                baseline_provider: Some("codex".to_owned()),
+                baseline_model: Some("gpt-5.4".to_owned()),
+                challenger_provider: Some("claude".to_owned()),
+                challenger_model: Some("claude-sonnet-4-6".to_owned()),
+                case_id: Some("descriptive-parameter".to_owned()),
+                challenger_instructions: None,
+                suite_slug: None,
+                target_id: None,
+                profile_filter: vec![],
+                task_filter: vec![],
+                repeats: Some(1),
+                max_attempts: None,
+                run_review: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(held, order_up_core::OrderUpError::Conflict(_))
+            && held.to_string().contains("maintenance window"),
+        "{held}"
+    );
+    h.db.delete_setting("execution_hold".to_owned())
+        .await
+        .unwrap();
+
+    // Benchmark launch refuses unconfigured target_id (never accepts arbitrary filesystem paths).
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("benchmarks");
+    let unconfigured = h
+        .controller
+        .launch_eval_run(
+            order_up_controller::LaunchEvalRequest {
+                kind: "benchmark".to_owned(),
+                baseline_provider: None,
+                baseline_model: None,
+                challenger_provider: None,
+                challenger_model: None,
+                case_id: None,
+                challenger_instructions: None,
+                suite_slug: Some("order-up-core".to_owned()),
+                target_id: Some("unconfigured-target".to_owned()),
+                profile_filter: vec![],
+                task_filter: vec![],
+                repeats: Some(1),
+                max_attempts: None,
+                run_review: None,
+            },
+            &[repo_root],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(unconfigured, order_up_core::OrderUpError::InvalidInput(_))
+            && unconfigured.to_string().contains("not configured"),
+        "{unconfigured}"
+    );
+
+    // Startup recovery cancels any orphaned running eval_runs rows.
+    h.db.record_eval_run(order_up_core::evals::RecordEvalRunRequest {
+        id: Some("orphan-eval-run".to_owned()),
+        kind: order_up_core::evals::EvalKind::ReviewEval,
+        suite_slug: "reviewer-eval-v1".to_owned(),
+        title: "orphaned".to_owned(),
+        status: order_up_core::evals::EvalRunStatus::Running,
+        trigger_source: "api".to_owned(),
+        baseline_provider: Some("codex".to_owned()),
+        baseline_model: Some("gpt-5.4".to_owned()),
+        challenger_provider: None,
+        challenger_model: None,
+        target_id: None,
+        repository: None,
+        repeats: 1,
+        total_trials: 0,
+        passed_trials: 0,
+        failed_trials: 0,
+        error_trials: 0,
+        false_holds: 0,
+        defects_passed: 0,
+        blocker_misses: 0,
+        total_elapsed_ms: 0,
+        total_tokens: 0,
+        summary_json: json!({}),
+        error_message: None,
+        created_at: None,
+        finished_at: None,
+        trials: vec![],
+    })
+    .await
+    .unwrap();
+    h.controller.startup_recover().await.unwrap();
+    let recovered =
+        h.db.read_handle()
+            .eval_run_detail("orphan-eval-run")
+            .await
+            .unwrap()
+            .expect("orphan eval");
+    assert_eq!(
+        recovered.run.status,
+        order_up_core::evals::EvalRunStatus::Cancelled
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn owner_decisions_verified_in_review_and_bounded_coder_bounce_succeeds() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+
+    // Owner records a decision via Paseo reply before the run starts.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "reply",
+            "issue_id": 92,
+            "content": "Return 0 on overflow instead of panicking in mul()."
+        }))
+        .await
+        .unwrap();
+
+    // First review requests changes with `decisions_honored: false`; second review passes.
+    h.paseo.push_verdict(json!({
+        "verdict": "changes",
+        "findings": [{
+            "severity": "major",
+            "file": "src/lib.rs",
+            "line": 5,
+            "summary": "Owner decision not applied: mul() does not guard overflow."
+        }],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Tests intact."
+        },
+        "within_task_scope": true,
+        "decisions_honored": false
+    }));
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "All tests preserved and owner decision implemented."
+        },
+        "within_task_scope": true,
+        "decisions_honored": true
+    }));
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Attempt 1: queued -> coding -> verification_queued -> review_queued -> reviewing -> auto-bounced to queued (attempt 2).
+    for _ in 0..4 {
+        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+    let after_bounce =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(after_bounce.stage, "queued");
+    assert_eq!(after_bounce.attempt, 2);
+
+    // First review prompt included the owner's decision and required `decisions_honored`.
+    {
+        let prompts = h.paseo.review_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("Return 0 on overflow instead of panicking in mul()."));
+        assert!(prompts[0].contains("decisions_honored"));
+        let schemas = h.paseo.review_schemas.lock().unwrap();
+        let req_fields: Vec<&str> = schemas[0]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(req_fields.contains(&"decisions_honored"));
+    }
+
+    // Attempt 2: queued -> coding -> verification_queued -> review_queued -> ready.
+    for _ in 0..4 {
+        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+    let final_run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(final_run.stage, "ready");
+    assert_eq!(final_run.attempt, 2);
+
+    assert_eq!(h.paseo.review_prompts.lock().unwrap().len(), 2);
+    assert_eq!(
+        h.verifier
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(phase, _)| phase == "verification")
+            .count(),
+        2,
+        "each candidate needs its own full verification"
+    );
+    let revised = h.controller.pipeline_context().run_work_dir(&run_id, 2);
+    assert!(std::fs::read_to_string(revised.join("src/lib.rs"))
+        .unwrap()
+        .contains("a.checked_mul(b).unwrap_or(0)"));
+
+    // Attempt 2 coder received both the prior candidate's patch in the working tree
+    // and the itemized review findings + owner decision in its prompt.
+    {
+        let coder_prompts = h.paseo.coder_prompts.lock().unwrap();
+        assert_eq!(coder_prompts.len(), 2);
+        assert!(coder_prompts[0].contains("Return 0 on overflow instead of panicking in mul()."));
+        assert!(coder_prompts[1].contains("Independent review findings to address"));
+        assert!(coder_prompts[1].contains("Owner decision not applied"));
+        assert!(coder_prompts[1].contains("already applied in this working tree"));
+
+        let pre_edits = h.paseo.coder_pre_edit_lib_rs.lock().unwrap();
+        assert_eq!(pre_edits.len(), 2);
+        assert!(
+            pre_edits[1].contains("pub fn mul"),
+            "attempt 2 should start with attempt 1 diff applied: {}",
+            pre_edits[1]
+        );
+    }
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn review_bounce_stops_after_one_round_and_escalate_never_bounces() {
+    // Part A: Second `changes` verdict stops in `needs_you` instead of looping endlessly.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let changes_verdict = json!({
+        "verdict": "changes",
+        "findings": [{
+            "severity": "major",
+            "file": "src/lib.rs",
+            "line": 7,
+            "summary": "Still missing edge-case check."
+        }],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Tests intact."
+        },
+        "within_task_scope": true
+    });
+    h.paseo.push_verdict(changes_verdict.clone());
+    h.paseo.push_verdict(changes_verdict);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // 4 ticks for attempt 1 (bounces to attempt 2), then 4 ticks for attempt 2 (lands in needs_you).
+    for _ in 0..8 {
+        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+    let stopped =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(stopped.stage, "needs_you");
+    assert_eq!(stopped.attempt, 2);
+    assert!(stopped.summary.contains("Still missing edge-case check."));
+    assert_eq!(h.paseo.coder_prompts.lock().unwrap().len(), 2);
+    close_writer(h.writer).await;
+
+    // Part B: `escalate` (including `pass` with `decisions_honored: false`) never bounces.
+    let h2 = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let _ = h2
+        .controller
+        .handle_rpc(json!({
+            "action": "reply",
+            "issue_id": 92,
+            "content": "Keep API backwards-compatible."
+        }))
+        .await
+        .unwrap();
+    h2.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "ok"
+        },
+        "within_task_scope": true,
+        "decisions_honored": false
+    }));
+
+    let queued2 = h2
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id2 = queued2["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..4 {
+        let _ = h2.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+    let escalated = h2
+        .db
+        .read_handle()
+        .run_by_id(&run_id2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(escalated.stage, "needs_you");
+    assert_eq!(escalated.attempt, 1);
+    assert!(escalated
+        .summary
+        .contains("Resolved owner decisions were not fully reflected"));
+    assert_eq!(h2.paseo.coder_prompts.lock().unwrap().len(), 1);
+    close_writer(h2.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_promotes_pr_verify_receipt_without_rerunning_verifier() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-666",
+        Some(&initial_main),
+        "src/widget.rs",
+        "pub fn widget() -> i32 { 42 }\n",
+        "feat: add widget",
+    );
+    let expected_tree = git_stdout(&h.bare_repo, &["rev-parse", &format!("{pr_head}^{{tree}}")]);
+    register_open_pr(&h.github, 666, "feat/pr-666", &pr_head);
+
+    // 1. Run standalone `order-up-pr verify` (`pr_verify` RPC) before queueing.
+    let started = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 666
+        }))
+        .await
+        .unwrap();
+    assert_eq!(started["status"], "started");
+    h.controller.drain_pr_verify_tasks().await;
+
+    let calls_after_verify = h.verifier.calls.lock().unwrap().len();
+    assert!(
+        calls_after_verify >= 1,
+        "standalone pr_verify must invoke the verifier when no receipt exists"
+    );
+
+    let receipts =
+        h.db.read_handle()
+            .list_verification_receipts(Some("example/demo"), Some(&expected_tree), Some(666), 10)
+            .await
+            .unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].base_sha, initial_main);
+    assert_eq!(receipts[0].tree_sha, expected_tree);
+    assert_eq!(
+        receipts[0].source,
+        order_up_core::land_queue::VerificationReceiptSource::PrVerify
+    );
+    assert_eq!(
+        receipts[0].tier,
+        order_up_core::land_queue::VerificationTier::Pr
+    );
+
+    // 2. Re-running `pr_verify` on the exact same tree reuses the receipt with zero verifier calls.
+    let rerun = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 666
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rerun["status"], "started");
+    h.controller.drain_pr_verify_tasks().await;
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        calls_after_verify,
+        "repeat pr_verify on exact matching tree must reuse existing receipt"
+    );
+
+    // 3. Queue PR #666 into Land Queue while `main` is unchanged: must promote receipt with 0 extra verifier calls.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 666
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert_eq!(report.land_dequeued, 0);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        calls_after_verify,
+        "Land Queue must promote exact verified receipt without re-running verifier"
+    );
+
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].0, 666);
+    assert_eq!(merged[0].1, pr_head);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_fails_closed_on_base_drift() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-667",
+        Some(&initial_main),
+        "src/widget.rs",
+        "pub fn widget() -> i32 { 7 }\n",
+        "feat: widget",
+    );
+    register_open_pr(&h.github, 667, "feat/pr-667", &pr_head);
+
+    // Pre-verify against `initial_main`.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 667
+        }))
+        .await
+        .unwrap();
+    h.controller.drain_pr_verify_tasks().await;
+    let calls_after_verify = h.verifier.calls.lock().unwrap().len();
+    assert!(calls_after_verify >= 1);
+
+    // Advance `main` so base & rebased tree drift.
+    let moved_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "OTHER.md",
+        "main moved\n",
+        "docs: advance main",
+    );
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 667
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert!(
+        h.verifier.calls.lock().unwrap().len() > calls_after_verify,
+        "Land Queue must NOT promote stale receipt after base branch drifted"
+    );
+
+    let receipts =
+        h.db.read_handle()
+            .list_verification_receipts(Some("example/demo"), None, Some(667), 10)
+            .await
+            .unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].base_sha, moved_main);
+    assert_eq!(
+        receipts[0].source,
+        order_up_core::land_queue::VerificationReceiptSource::LandQueue
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_fails_closed_on_policy_hash_drift() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-668",
+        Some(&initial_main),
+        "src/widget.rs",
+        "pub fn widget() -> i32 { 9 }\n",
+        "feat: widget 9",
+    );
+    let tree_sha = git_stdout(&h.bare_repo, &["rev-parse", &format!("{pr_head}^{{tree}}")]);
+    register_open_pr(&h.github, 668, "feat/pr-668", &pr_head);
+
+    let raw_projects = std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap();
+    let registry = order_up_core::config::ProjectRegistry::from_toml_str(&raw_projects).unwrap();
+    let profile = registry.targets.get("demo").unwrap();
+
+    // Seed a receipt matching base/tree/profile but with a stale `policy_hash`.
+    h.db.record_verification_receipt(order_up_db::RecordVerificationReceiptRequest {
+        target_id: "demo".to_owned(),
+        repository: "example/demo".to_owned(),
+        base_sha: initial_main.clone(),
+        commit_sha: pr_head.clone(),
+        tree_sha: tree_sha.clone(),
+        policy_hash: "stale-policy-digest".to_owned(),
+        profile_hash: profile.digest(),
+        tier: order_up_core::land_queue::VerificationTier::Pr,
+        source: order_up_core::land_queue::VerificationReceiptSource::PrVerify,
+        patch_id: None,
+        changed_paths: vec!["src/widget.rs".to_owned()],
+        passed_stages: vec!["test".to_owned()],
+        scope_json: "{}".to_owned(),
+        run_id: None,
+        pr_number: Some(668),
+    })
+    .await
+    .unwrap();
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 668
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert!(
+        !h.verifier.calls.lock().unwrap().is_empty(),
+        "Land Queue must NOT promote receipt with mismatched policy_hash"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_clears_stale_batch_id_without_livelock() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-669",
+        Some(&initial_main),
+        "src/widget.rs",
+        "pub fn widget_batch() -> i32 { 11 }\n",
+        "feat: batch returned widget",
+    );
+    register_open_pr(&h.github, 669, "feat/pr-669", &pr_head);
+
+    // Pre-verify to mint a valid `pr_verify` receipt.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 669
+        }))
+        .await
+        .unwrap();
+    h.controller.drain_pr_verify_tasks().await;
+    let calls_after_verify = h.verifier.calls.lock().unwrap().len();
+    assert!(calls_after_verify >= 1);
+
+    // Queue PR #669 and tag it with a stale `batch_id` (simulating a batch-returned entry
+    // with no `land_batch_waiting_receipt` row).
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 669
+        }))
+        .await
+        .unwrap();
+    let entry_id = queued["entry"]["id"].as_i64().unwrap();
+    h.db.update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+        id: entry_id,
+        state: LandQueueState::Queued,
+        rebased_head: None,
+        patch_id: None,
+        reason: Some("Returned from prior batch.".to_owned()),
+        failing_checks: None,
+        batch_id: Some(Some("stale-batch-1234".to_owned())),
+        failure_card: None,
+    })
+    .await
+    .unwrap();
+
+    // Receipt promotion must clear `updated.batch_id` and merge cleanly in one tick (no livelock).
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert_eq!(report.land_dequeued, 0);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        calls_after_verify,
+        "stale batch_id must not cause livelock or redundant verification"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_refuses_protected_paths_even_if_seeded() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // Modify a protected path (`AGENTS.md`).
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-670-protected",
+        Some(&initial_main),
+        "AGENTS.md",
+        "# policy edit\n",
+        "docs: edit AGENTS.md",
+    );
+    let tree_sha = git_stdout(&h.bare_repo, &["rev-parse", &format!("{pr_head}^{{tree}}")]);
+    register_open_pr(&h.github, 670, "feat/pr-670-protected", &pr_head);
+
+    // `pr_verify` must refuse protected-path diffs fail-closed without calling verifier or minting a receipt.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 670
+        }))
+        .await
+        .unwrap();
+    h.controller.drain_pr_verify_tasks().await;
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        0,
+        "pr_verify must refuse protected-path diffs before running verifier"
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .list_verification_receipts(Some("example/demo"), None, Some(670), 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Even if a receipt matching the exact base/tree/policy/profile were present in SQLite,
+    // Land Queue must refuse to promote a protected-path diff and still invoke the verifier.
+    let raw_projects = std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap();
+    let registry = order_up_core::config::ProjectRegistry::from_toml_str(&raw_projects).unwrap();
+    let profile = registry.targets.get("demo").unwrap();
+    let policy = order_up_controller::stages::plan_from_repo_with_fallback(
+        &order_up_adapters::command::TokioCommandRunner::new(),
+        &h.bare_repo,
+        &initial_main,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    h.db.record_verification_receipt(order_up_db::RecordVerificationReceiptRequest {
+        target_id: "demo".to_owned(),
+        repository: "example/demo".to_owned(),
+        base_sha: initial_main.clone(),
+        commit_sha: pr_head.clone(),
+        tree_sha,
+        policy_hash: policy.hash,
+        profile_hash: profile.digest(),
+        tier: order_up_core::land_queue::VerificationTier::Pr,
+        source: order_up_core::land_queue::VerificationReceiptSource::Pipeline,
+        patch_id: None,
+        changed_paths: vec!["AGENTS.md".to_owned()],
+        passed_stages: vec!["test".to_owned()],
+        scope_json: "{}".to_owned(),
+        run_id: None,
+        pr_number: Some(670),
+    })
+    .await
+    .unwrap();
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 670
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let _ = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert!(
+        !h.verifier.calls.lock().unwrap().is_empty(),
+        "Land Queue must NEVER promote a receipt for a protected-path diff"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_receipt_promotion_fails_closed_on_profile_hash_drift() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-671",
+        Some(&initial_main),
+        "src/widget.rs",
+        "pub fn widget_prof() -> i32 { 12 }\n",
+        "feat: widget profile drift",
+    );
+    let tree_sha = git_stdout(&h.bare_repo, &["rev-parse", &format!("{pr_head}^{{tree}}")]);
+    register_open_pr(&h.github, 671, "feat/pr-671", &pr_head);
+
+    let policy = order_up_controller::stages::plan_from_repo_with_fallback(
+        &order_up_adapters::command::TokioCommandRunner::new(),
+        &h.bare_repo,
+        &initial_main,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    h.db.record_verification_receipt(order_up_db::RecordVerificationReceiptRequest {
+        target_id: "demo".to_owned(),
+        repository: "example/demo".to_owned(),
+        base_sha: initial_main,
+        commit_sha: pr_head,
+        tree_sha,
+        policy_hash: policy.hash,
+        profile_hash: "stale-profile-digest".to_owned(),
+        tier: order_up_core::land_queue::VerificationTier::Pr,
+        source: order_up_core::land_queue::VerificationReceiptSource::PrVerify,
+        patch_id: None,
+        changed_paths: vec!["src/widget.rs".to_owned()],
+        passed_stages: vec!["test".to_owned()],
+        scope_json: "{}".to_owned(),
+        run_id: None,
+        pr_number: Some(671),
+    })
+    .await
+    .unwrap();
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 671
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert!(
+        !h.verifier.calls.lock().unwrap().is_empty(),
+        "Land Queue must NOT promote receipt with mismatched profile_hash"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_verify_failure_mints_no_receipt_and_enforces_hold_and_base_branch() {
+    // Failing verifier must NOT mint a receipt.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, false).await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-672",
+        Some(&initial_main),
+        "src/widget.rs",
+        "pub fn broken() -> i32 { 0 }\n",
+        "feat: broken widget",
+    );
+    register_open_pr(&h.github, 672, "feat/pr-672", &pr_head);
+
+    let started = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 672
+        }))
+        .await
+        .unwrap();
+    assert_eq!(started["status"], "started");
+    h.controller.drain_pr_verify_tasks().await;
+    assert!(!h.verifier.calls.lock().unwrap().is_empty());
+    assert!(
+        h.db.read_handle()
+            .list_verification_receipts(Some("example/demo"), None, Some(672), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "failed pr_verify must never mint a verification receipt"
+    );
+
+    // Non-default base branch must be rejected.
+    register_stack_child(&h.github, 673, "feat/stacked", "feat/pr-672", &pr_head);
+    let err_base = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 673
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        err_base.to_string().contains("enrolled default branch"),
+        "unexpected error: {err_base:#}"
+    );
+
+    // Execution hold must refuse new `pr_verify` jobs.
+    h.db.set_setting(
+        "execution_hold".to_owned(),
+        json!({ "enabled": true, "reason": "maintenance window" }),
+    )
+    .await
+    .unwrap();
+    let err_hold = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 672
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        err_hold.to_string().contains("execution is on hold"),
+        "unexpected error: {err_hold:#}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pipeline_captures_token_cost_and_advisory_efficiency_without_blocking() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h.paseo.inspect_usage.lock().unwrap() = Some(order_up_adapters::paseo::SessionUsage {
+        input_tokens: 72_000,
+        output_tokens: 3_100,
+        cached_tokens: 61_000,
+        cache_write_tokens: 4_000,
+        total_tokens: 140_100,
+        cost_usd: 0.34,
+    });
+    *h.paseo.agent_log_items.lock().unwrap() = vec![
+        json!({"type": "tool_call", "name": "read_file", "status": "ok", "detail": {"path": "src/lib.rs"}}),
+        json!({"type": "tool_call", "name": "read_file", "status": "ok", "detail": {"path": "src/lib.rs"}}),
+        json!({"type": "tool_call", "name": "read_file", "status": "ok", "detail": {"path": "src/lib.rs"}}),
+        json!({"type": "tool_call", "name": "Bash", "status": "error", "error": "cargo test failed"}),
+    ];
+    *h.paseo.review_verdict.lock().unwrap() = Some(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "Tests intact."
+        },
+        "within_task_scope": true,
+        "efficiency": {
+            "rating": "wasteful",
+            "summary": "Coder re-read src/lib.rs three times before editing.",
+            "suggestions": [
+                {
+                    "category": "agents_md",
+                    "target": "AGENTS.md",
+                    "summary": "Trim always-loaded build instructions and move cargo recipes to .agents/skills/rust.",
+                    "estimated_impact": "high",
+                    "rule_ref": "AGENTS.md#context-budget",
+                    "deterministic_check_candidate": false
+                },
+                {
+                    "category": "verifier_gate",
+                    "target": "order-up-verifier",
+                    "summary": "Fail fast on unformatted Rust before full test suite.",
+                    "estimated_impact": "medium",
+                    "rule_ref": null,
+                    "deterministic_check_candidate": true
+                }
+            ]
+        }
+    }));
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let cancel = CancellationToken::new();
+    // 1. queued -> coding
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // 2. coding (idle) -> snapshot usage -> packaging -> verification_queued
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // 3. verification_queued -> review_queued
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // Seed a prior failed full-verification round to verify `prior_gate_failures=1` reaches the review prompt.
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: run_id.clone(),
+        attempt: 1,
+        round: 0,
+        kind: "full".to_owned(),
+        head: None,
+        started: "2026-12-12T19:58:00+00:00".to_owned(),
+        finished: Some("2026-12-12T19:59:00+00:00".to_owned()),
+        outcome: Some("fail".to_owned()),
+        detail: Some("clippy".to_owned()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    // 4. review_queued -> reviewing -> ready (must NOT block despite efficiency rating == "wasteful")
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        run.stage, "ready",
+        "advisory efficiency rating must never block a sound diff: {}",
+        run.summary
+    );
+
+    // Review prompt must include both the lockfile-excluded diff command and the cost brief.
+    let review_prompts = h.paseo.review_prompts.lock().unwrap().clone();
+    assert_eq!(review_prompts.len(), 1);
+    let rp = &review_prompts[0];
+    assert!(rp.contains("git diff --stat"), "prompt: {rp}");
+    assert!(rp.contains(":(exclude)Cargo.lock"), "prompt: {rp}");
+    assert!(
+        rp.contains("Execution & token cost summary"),
+        "prompt: {rp}"
+    );
+    assert!(rp.contains("prior_gate_failures=1"), "prompt: {rp}");
+    assert!(
+        rp.contains("input=72000, cached=61000, output=3100"),
+        "prompt: {rp}"
+    );
+    assert!(
+        rp.contains("calls=4, errors=1, repeated_file_reads=2"),
+        "prompt: {rp}"
+    );
+    assert!(rp.contains("`src/lib.rs`(3)"), "prompt: {rp}");
+
+    // Both coder (`implement`) and reviewer (`review`) usage rows were persisted.
+    let usage_rows = h.db.run_session_usage(&run.id, run.attempt).await.unwrap();
+    assert_eq!(usage_rows.len(), 2);
+    let coder_row = usage_rows.iter().find(|r| r.role == "implement").unwrap();
+    assert_eq!(coder_row.input_tokens, 72_000);
+    assert_eq!(coder_row.repeated_file_reads, 2);
+    assert_eq!(coder_row.tool_calls, 4);
+    assert_eq!(coder_row.tool_errors, 1);
+    assert!(coder_row.files_changed >= 1);
+    assert_eq!(coder_row.duration_secs, Some(90));
+
+    let review_row = usage_rows.iter().find(|r| r.role == "review").unwrap();
+    assert_eq!(review_row.input_tokens, 72_000);
+    assert_eq!(review_row.efficiency_rating.as_deref(), Some("wasteful"));
+    assert_eq!(review_row.efficiency_suggestions, 2);
+
+    // Efficiency suggestions flowed into `work_lessons` and `ConsolidationBrief` Section 5.
+    let brief =
+        h.db.build_consolidation_brief(Some("demo"), 50)
+            .await
+            .unwrap();
+    assert_eq!(brief.efficiency_suggestion_count, 1);
+    assert_eq!(brief.deterministic_candidate_count, 1);
+    assert!(brief
+        .markdown
+        .contains("## 5. Token-efficiency & agent-setup suggestions"));
+    assert!(brief
+        .markdown
+        .contains("Trim always-loaded build instructions"));
+    assert!(brief.markdown.contains("Fail fast on unformatted Rust"));
+
+    close_writer(h.writer).await;
+}
+
+/// Seeds a multi-crate Cargo workspace (`pkg-a`, `pkg-b` depending on `pkg-a`, and independent
+/// `pkg-c`) into the test harness bare repository's `main` branch and returns the new `main` SHA.
+fn seed_workspace_crates_on_main(bare: &Path) -> String {
+    let work = TempDir::new().unwrap();
+    git_cmd(
+        work.path(),
+        &["clone", "-q", bare.to_str().unwrap(), "repo"],
+    );
+    let repo = work.path().join("repo");
+    git_cmd(&repo, &["config", "user.name", "Tester"]);
+    git_cmd(&repo, &["config", "user.email", "tester@example.com"]);
+    git_cmd(&repo, &["config", "commit.gpgsign", "false"]);
+    git_cmd(&repo, &["checkout", "-q", "main"]);
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (dir, toml, lib) in [
+        (
+            "crates/a",
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "pub fn a() -> i32 { 1 }\n",
+        ),
+        (
+            "crates/b",
+            "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npkg-a = { path = \"../a\" }\n",
+            "pub fn b() -> i32 { pkg_a::a() + 1 }\n",
+        ),
+        (
+            "crates/c",
+            "[package]\nname = \"pkg-c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "pub fn c() -> i32 { 3 }\n",
+        ),
+    ] {
+        let d = repo.join(dir).join("src");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(repo.join(dir).join("Cargo.toml"), toml).unwrap();
+        std::fs::write(d.join("lib.rs"), lib).unwrap();
+    }
+    git_cmd(&repo, &["add", "."]);
+    git_cmd(
+        &repo,
+        &["commit", "-q", "-m", "chore: seed cargo workspace"],
+    );
+    let sha = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    sha
+}
+
+const WORKSPACE_SCOPED_MANIFEST: &str = r#"version = 2
+
+[scope]
+cargo_workspace = true
+ignore = ["docs/**", "*.md"]
+escalate_all = ["flake.nix"]
+
+[stages.test]
+name = "Workspace tests"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+
+[stages.ui]
+name = "UI tests"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["ui/**"]
+"#;
+
+#[tokio::test]
+async fn land_queue_delta_carry_promotes_disjoint_workspace_crate_without_reverify() {
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(WORKSPACE_SCOPED_MANIFEST),
+    )
+    .await;
+    let base0 = seed_workspace_crates_on_main(&h.bare_repo);
+
+    // PR #701 touches `pkg-b` only.
+    let pr_head0 = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-701",
+        Some(&base0),
+        "crates/b/src/lib.rs",
+        "pub fn b() -> i32 { pkg_a::a() + 42 }\n",
+        "feat(b): update b",
+    );
+    let tree0 = git_stdout(
+        &h.bare_repo,
+        &["rev-parse", &format!("{pr_head0}^{{tree}}")],
+    );
+    register_open_pr(&h.github, 701, "feat/pr-701", &pr_head0);
+
+    // 1. Pre-verify PR #701 at `base0` -> mints receipt with full `ResolvedScope` + records phase telemetry.
+    let _ = h
+        .controller
+        .handle_rpc(json!({
+            "action": "pr_verify",
+            "repository": "example/demo",
+            "pr_number": 701
+        }))
+        .await
+        .unwrap();
+    h.controller.drain_pr_verify_tasks().await;
+    let calls_after_verify = h.verifier.calls.lock().unwrap().len();
+    assert_eq!(calls_after_verify, 1);
+
+    let telemetry_after_pr_verify =
+        h.db.read_handle()
+            .list_phase_telemetry(Some("demo"), None, Some(701), 20)
+            .await
+            .unwrap();
+    assert!(
+        telemetry_after_pr_verify.iter().any(|r| {
+            r.stage_key == "test"
+                && r.outcome == order_up_core::land_queue::PhaseTelemetryOutcome::Passed
+        }),
+        "expected passed `test` phase telemetry: {telemetry_after_pr_verify:?}"
+    );
+    assert!(
+        telemetry_after_pr_verify.iter().any(|r| {
+            r.stage_key == "ui"
+                && r.outcome == order_up_core::land_queue::PhaseTelemetryOutcome::Skipped
+        }),
+        "expected skipped `ui` phase telemetry: {telemetry_after_pr_verify:?}"
+    );
+
+    // 2. Advance `main` on completely disjoint crate `pkg-c`.
+    let base1 = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "crates/c/src/lib.rs",
+        "pub fn c() -> i32 { 99 }\n",
+        "feat(c): independent main move",
+    );
+
+    // 3. Queue & advance PR #701: Land Queue rebases onto `base1` and carries the receipt with 0 verifier calls!
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 701
+        }))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.land_merged, 1);
+    assert_eq!(report.land_dequeued, 0);
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        calls_after_verify,
+        "Land Queue delta --carry MUST promote disjoint crate rebase without re-running verifier"
+    );
+
+    // Carried receipt persisted on `(base1, new_tree)` with explicit carry audit metadata.
+    let receipts =
+        h.db.read_handle()
+            .list_verification_receipts(Some("example/demo"), None, Some(701), 10)
+            .await
+            .unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].base_sha, base1);
+    assert_eq!(
+        receipts[0].tier,
+        order_up_core::land_queue::VerificationTier::Pr,
+        "carried verification receipts must always record VerificationTier::Pr"
+    );
+    assert_eq!(
+        receipts[0].carry_from_base_sha.as_deref(),
+        Some(base0.as_str())
+    );
+    assert_eq!(
+        receipts[0].carry_from_tree_sha.as_deref(),
+        Some(tree0.as_str())
+    );
+    assert!(receipts[0].scope_json.contains("carry_from_base_sha"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_delta_carry_fails_closed_on_rdep_escalation_truncation_policy_and_protected() {
+    // Subcase 1: overlapping transitive rdep (`main` modifies `pkg-a` which `pkg-b` depends on) -> MUST re-verify.
+    {
+        let h = setup_harness_custom(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            Some(WORKSPACE_SCOPED_MANIFEST),
+        )
+        .await;
+        let base0 = seed_workspace_crates_on_main(&h.bare_repo);
+        let pr_head = push_file_commit(
+            &h.bare_repo,
+            "feat/pr-702",
+            Some(&base0),
+            "crates/b/src/lib.rs",
+            "pub fn b() -> i32 { pkg_a::a() + 2 }\n",
+            "feat(b): tweak",
+        );
+        register_open_pr(&h.github, 702, "feat/pr-702", &pr_head);
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "pr_verify", "repository": "example/demo", "pr_number": 702}),
+            )
+            .await
+            .unwrap();
+        h.controller.drain_pr_verify_tasks().await;
+        let calls_before = h.verifier.calls.lock().unwrap().len();
+
+        let _base1 = push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "crates/a/src/lib.rs",
+            "pub fn a() -> i32 { 10 }\n",
+            "feat(a): upstream change",
+        );
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "land_queue_add", "repository": "example/demo", "pr_number": 702}),
+            )
+            .await
+            .unwrap();
+        let report = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.land_merged, 1);
+        assert!(
+            h.verifier.calls.lock().unwrap().len() > calls_before,
+            "overlapping rdep on main MUST fail closed and re-verify"
+        );
+        close_writer(h.writer).await;
+    }
+
+    // Subcase 2: escalated `moved_scope` (`Cargo.lock` changed on `main`) -> MUST re-verify.
+    {
+        let h = setup_harness_custom(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            Some(WORKSPACE_SCOPED_MANIFEST),
+        )
+        .await;
+        let base0 = seed_workspace_crates_on_main(&h.bare_repo);
+        let pr_head = push_file_commit(
+            &h.bare_repo,
+            "feat/pr-703",
+            Some(&base0),
+            "crates/b/src/lib.rs",
+            "pub fn b() -> i32 { pkg_a::a() + 3 }\n",
+            "feat(b): tweak 3",
+        );
+        register_open_pr(&h.github, 703, "feat/pr-703", &pr_head);
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "pr_verify", "repository": "example/demo", "pr_number": 703}),
+            )
+            .await
+            .unwrap();
+        h.controller.drain_pr_verify_tasks().await;
+        let calls_before = h.verifier.calls.lock().unwrap().len();
+
+        let _base1 = push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "Cargo.lock",
+            "# lock bump\n",
+            "chore: bump lockfile",
+        );
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "land_queue_add", "repository": "example/demo", "pr_number": 703}),
+            )
+            .await
+            .unwrap();
+        let report = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.land_merged, 1);
+        assert!(
+            h.verifier.calls.lock().unwrap().len() > calls_before,
+            "Cargo.lock escalation on main MUST fail closed and re-verify"
+        );
+        close_writer(h.writer).await;
+    }
+
+    // Subcase 3: truncated `scope_json` -> MUST re-verify.
+    {
+        let h = setup_harness_custom(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            Some(WORKSPACE_SCOPED_MANIFEST),
+        )
+        .await;
+        let base0 = seed_workspace_crates_on_main(&h.bare_repo);
+        let pr_head = push_file_commit(
+            &h.bare_repo,
+            "feat/pr-704",
+            Some(&base0),
+            "crates/b/src/lib.rs",
+            "pub fn b() -> i32 { pkg_a::a() + 4 }\n",
+            "feat(b): tweak 4",
+        );
+        let tree0 = git_stdout(&h.bare_repo, &["rev-parse", &format!("{pr_head}^{{tree}}")]);
+        register_open_pr(&h.github, 704, "feat/pr-704", &pr_head);
+
+        let raw_projects = std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap();
+        let registry =
+            order_up_core::config::ProjectRegistry::from_toml_str(&raw_projects).unwrap();
+        let profile = registry.targets.get("demo").unwrap();
+        let policy = order_up_controller::stages::parse_manifest(
+            Some(WORKSPACE_SCOPED_MANIFEST),
+            None,
+            Some(order_up_controller::stages::MANIFEST),
+            None,
+            None,
+        )
+        .unwrap();
+        h.db.record_verification_receipt(order_up_db::RecordVerificationReceiptRequest {
+            target_id: "demo".to_owned(),
+            repository: "example/demo".to_owned(),
+            base_sha: base0.clone(),
+            commit_sha: pr_head.clone(),
+            tree_sha: tree0,
+            policy_hash: policy.hash,
+            profile_hash: profile.digest(),
+            tier: order_up_core::land_queue::VerificationTier::Pr,
+            source: order_up_core::land_queue::VerificationReceiptSource::PrVerify,
+            patch_id: None,
+            changed_paths: vec!["crates/b/src/lib.rs".to_owned()],
+            passed_stages: vec!["test".to_owned()],
+            scope_json:
+                r#"{"tier":"scoped","escalated":false,"ignored_only":false,"truncated":true}"#
+                    .to_owned(),
+            run_id: None,
+            pr_number: Some(704),
+        })
+        .await
+        .unwrap();
+
+        let _base1 = push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "crates/c/src/lib.rs",
+            "pub fn c() -> i32 { 77 }\n",
+            "feat(c): disjoint move",
+        );
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "land_queue_add", "repository": "example/demo", "pr_number": 704}),
+            )
+            .await
+            .unwrap();
+        let report = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.land_merged, 1);
+        assert!(
+            !h.verifier.calls.lock().unwrap().is_empty(),
+            "truncated scope_json MUST fail closed and re-verify"
+        );
+        close_writer(h.writer).await;
+    }
+
+    // Subcase 4: policy_digest mismatch (`.order-up.toml` changed on `main`) + protected path touched -> MUST re-verify.
+    {
+        let h = setup_harness_custom(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            Some(WORKSPACE_SCOPED_MANIFEST),
+        )
+        .await;
+        let base0 = seed_workspace_crates_on_main(&h.bare_repo);
+        let pr_head = push_file_commit(
+            &h.bare_repo,
+            "feat/pr-705",
+            Some(&base0),
+            "crates/b/src/lib.rs",
+            "pub fn b() -> i32 { pkg_a::a() + 5 }\n",
+            "feat(b): tweak 5",
+        );
+        register_open_pr(&h.github, 705, "feat/pr-705", &pr_head);
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "pr_verify", "repository": "example/demo", "pr_number": 705}),
+            )
+            .await
+            .unwrap();
+        h.controller.drain_pr_verify_tasks().await;
+        let calls_before = h.verifier.calls.lock().unwrap().len();
+
+        let updated_manifest = format!(
+            "{WORKSPACE_SCOPED_MANIFEST}\n[stages.extra]\nname = \"Extra\"\ntrigger = [\"scheduled\"]\nargv = [\"true\"]\n"
+        );
+        let _base1 = push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            ".order-up.toml",
+            &updated_manifest,
+            "chore: update verification policy",
+        );
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "land_queue_add", "repository": "example/demo", "pr_number": 705}),
+            )
+            .await
+            .unwrap();
+        let report = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.land_merged, 1);
+        assert!(
+            h.verifier.calls.lock().unwrap().len() > calls_before,
+            "policy_digest drift / protected path on main MUST fail closed and re-verify"
+        );
+        close_writer(h.writer).await;
+    }
+
+    // Subcase 5: merge conflict -> dequeued as Conflict, never promoted.
+    {
+        let h = setup_harness_custom(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            Some(WORKSPACE_SCOPED_MANIFEST),
+        )
+        .await;
+        let base0 = seed_workspace_crates_on_main(&h.bare_repo);
+        let pr_head = push_file_commit(
+            &h.bare_repo,
+            "feat/pr-706",
+            Some(&base0),
+            "crates/b/src/lib.rs",
+            "pub fn b() -> i32 { pkg_a::a() + 600 }\n",
+            "feat(b): 600",
+        );
+        register_open_pr(&h.github, 706, "feat/pr-706", &pr_head);
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "pr_verify", "repository": "example/demo", "pr_number": 706}),
+            )
+            .await
+            .unwrap();
+        h.controller.drain_pr_verify_tasks().await;
+        let calls_before = h.verifier.calls.lock().unwrap().len();
+
+        let _base1 = push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "crates/b/src/lib.rs",
+            "pub fn b() -> i32 { pkg_a::a() + 999 }\n",
+            "feat(b): conflicting main edit",
+        );
+        let _ = h
+            .controller
+            .handle_rpc(
+                json!({"action": "land_queue_add", "repository": "example/demo", "pr_number": 706}),
+            )
+            .await
+            .unwrap();
+        let report = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.land_merged, 0);
+        assert_eq!(report.land_dequeued, 1);
+        assert_eq!(h.verifier.calls.lock().unwrap().len(), calls_before);
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_nightly_runner_dispatches_full_tier_persists_state_exports_metrics_and_skips_inline(
+) {
+    let manifest = r#"version = 2
+
+[stages.test]
+name = "Workspace tests"
+trigger = ["verification"]
+argv = ["true"]
+
+[stages.flake-check]
+name = "Full NixOS VM flake checks"
+trigger = ["extended", "scheduled", "pre-release"]
+argv = ["true"]
+"#;
+
+    // 1. Passing scheduled sweep: skipped on `inline_steps == true`, dispatched on `inline_steps == false`.
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(manifest),
+    )
+    .await;
+    let main_head = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // Inline tick MUST skip background nightly sweep.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert!(
+        h.verifier.calls.lock().unwrap().is_empty(),
+        "inline_steps == true must NOT dispatch scheduled nightly sweep"
+    );
+
+    // Non-inline tick spawns single-flight `nightly_sweep_task`.
+    h.controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    h.controller.drain_nightly_sweep_task().await;
+
+    let calls = h.verifier.requests.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "expected 1 scheduled verifier invocation");
+    assert_eq!(calls[0].phase, "scheduled");
+    assert_eq!(calls[0].head, main_head);
+    assert_eq!(calls[0].expected_stages, vec!["flake-check".to_owned()]);
+    assert_eq!(
+        calls[0].payload.get("tier").and_then(Value::as_str),
+        Some("full"),
+        "nightly runner must request tier=full (ORDER_UP_TIER=full)"
+    );
+
+    // Persisted pass state survives reload and prevents immediate re-run within 24h cadence.
+    let saved = h.db.read_handle().nightly_sweep_state().await.unwrap();
+    let demo = saved
+        .targets
+        .get("demo")
+        .expect("demo nightly state persisted");
+    assert_eq!(demo.status, order_up_core::nightly::NightlyStatus::Passed);
+    assert_eq!(demo.head.as_deref(), Some(main_head.as_str()));
+    assert_eq!(demo.stages, vec!["flake-check".to_owned()]);
+    assert_eq!(demo.consecutive_failures, 0);
+    assert_eq!(demo.total_runs, 1);
+    assert_eq!(demo.total_failures, 0);
+
+    h.controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    h.controller.drain_nightly_sweep_task().await;
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().len(),
+        1,
+        "nightly runner must respect persisted 24h cadence and not re-run immediately"
+    );
+
+    // Verify Prometheus textfile metrics + phase telemetry recorded on pass.
+    let prom_pass =
+        order_up_controller::metrics_export::render_snapshot(&h.db.read_handle(), 1_700_000_000.0)
+            .await
+            .unwrap();
+    assert!(
+        prom_pass.contains("factory_nightly_last_status{target=\"demo\"} 1"),
+        "{prom_pass}"
+    );
+    assert!(
+        prom_pass.contains("factory_nightly_failures_total{target=\"demo\"} 0"),
+        "{prom_pass}"
+    );
+    assert!(
+        prom_pass.contains(
+            "factory_verification_phase_duration_seconds_count{target=\"demo\",stage=\"flake-check\",phase=\"flake-check\"} 1"
+        ),
+        "{prom_pass}"
+    );
+    close_writer(h.writer).await;
+
+    // 2. Failing scheduled sweep persists red status and exports failure Prometheus metrics.
+    let h_fail = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(false),
+        Some(manifest),
+    )
+    .await;
+    let outcomes = h_fail
+        .controller
+        .run_nightly_sweep_now(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        outcomes[0],
+        order_up_controller::nightly::NightlyTargetRunOutcome::Failed { ref failed_stage, .. }
+            if failed_stage == "flake-check"
+    ));
+
+    let failed_state = h_fail.db.read_handle().nightly_sweep_state().await.unwrap();
+    let failing = failed_state.failing_targets();
+    assert_eq!(failing.len(), 1);
+    assert_eq!(failing[0].target_id, "demo");
+    assert_eq!(
+        failing[0].status,
+        order_up_core::nightly::NightlyStatus::Failed
+    );
+    assert_eq!(failing[0].failed_stage.as_deref(), Some("flake-check"));
+    assert_eq!(failing[0].consecutive_failures, 1);
+    assert_eq!(failing[0].total_failures, 1);
+
+    let prom_fail = order_up_controller::metrics_export::render_snapshot(
+        &h_fail.db.read_handle(),
+        1_700_000_100.0,
+    )
+    .await
+    .unwrap();
+    assert!(
+        prom_fail.contains("factory_nightly_last_status{target=\"demo\"} 0"),
+        "{prom_fail}"
+    );
+    assert!(
+        prom_fail.contains("factory_nightly_failures_total{target=\"demo\"} 1"),
+        "{prom_fail}"
+    );
+    assert!(
+        prom_fail.contains("factory_nightly_consecutive_failures{target=\"demo\"} 1"),
+        "{prom_fail}"
+    );
+    assert!(
+        prom_fail.contains("factory_nightly_last_run_timestamp_seconds{target=\"demo\"}"),
+        "{prom_fail}"
+    );
+
+    close_writer(h_fail.writer).await;
+
+    // 3. Verifier not ready or execution hold defers nightly sweep spawn and advances
+    //    `next_nightly_check_unix` by 60s instead of polling every tick.
+    let h_defer = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(manifest),
+    )
+    .await;
+    h_defer.verifier.probe_ready.store(false, Ordering::SeqCst);
+    let before_unix = h_defer.db.now().unix_timestamp();
+    h_defer
+        .controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    h_defer.controller.drain_nightly_sweep_task().await;
+    assert!(
+        h_defer.verifier.calls.lock().unwrap().is_empty(),
+        "nightly sweep must not spawn while verifier_ready() is false"
+    );
+    let deferred_next = h_defer
+        .controller
+        .next_nightly_check_unix()
+        .await
+        .expect("deferred tick must set next_nightly_check_unix");
+    assert!(
+        deferred_next >= before_unix + 60,
+        "deferred nightly check must back off at least 60s (before={before_unix}, next={deferred_next})"
+    );
+    close_writer(h_defer.writer).await;
+}
+
+#[tokio::test]
+async fn pipeline_persists_attempt_events_and_replays_passing_verifier_phases_on_restart() {
+    let manifest = r#"
+version = 2
+
+[stages.rust-quick]
+name = "Rust quick"
+trigger = ["quick"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+"#;
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        Some(manifest),
+    )
+    .await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![
+        json!({
+            "type": "tool_call",
+            "id": "call-read-1",
+            "name": "read_file",
+            "status": "completed",
+            "input": { "path": "src/lib.rs" }
+        }),
+        json!({
+            "type": "tool_call",
+            "id": "call-bash-2",
+            "name": "bash",
+            "status": "failed",
+            "input": { "command": "cargo test" },
+            "error": "1 test failed"
+        }),
+    ];
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let cancel = CancellationToken::new();
+    // 1. queued -> coding
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // 2. coding (idle) -> ingest attempt_events -> packaging -> verification_queued
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let coder_events =
+        h.db.list_attempt_events(&run_id, Some(1), 50)
+            .await
+            .unwrap();
+    assert!(
+        coder_events
+            .iter()
+            .any(|e| e.source == "paseo_tool" && e.source_event_id == "paseo:tool:call-read-1"),
+        "expected coder tool_call event persisted in SQLite: {coder_events:?}"
+    );
+    assert!(
+        coder_events
+            .iter()
+            .any(|e| e.source == "paseo_tool" && e.status.as_deref() == Some("fail")),
+        "expected failing coder tool_call event persisted: {coder_events:?}"
+    );
+
+    // 3. verification_queued -> runs quick + verification -> review_queued
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "review_queued", "summary: {}", run.summary);
+    let head = run.head.clone().expect("candidate head");
+    let tree = run.tree.clone().expect("candidate tree");
+    let stage_hash = run.stage_hash.clone().expect("stage_hash");
+
+    assert_eq!(
+        h.verifier.calls.lock().unwrap().clone(),
+        vec![
+            ("quick".to_owned(), vec!["rust-quick".to_owned()]),
+            ("verification".to_owned(), vec!["rust-unit".to_owned()]),
+        ]
+    );
+    let quick_receipts =
+        h.db.list_verifier_stage_receipts(&run_id, &head, &tree, &stage_hash, "quick")
+            .await
+            .unwrap();
+    assert_eq!(quick_receipts.len(), 1);
+    assert_eq!(quick_receipts[0].outcome, "pass");
+    let verif_receipts =
+        h.db.list_verifier_stage_receipts(&run_id, &head, &tree, &stage_hash, "verification")
+            .await
+            .unwrap();
+    assert_eq!(verif_receipts.len(), 1);
+    assert_eq!(verif_receipts[0].outcome, "pass");
+
+    // 4. Simulate controller restart after both phases passed: requeue to `verification_queued`
+    // and verify BOTH phases replay from SQLite without invoking the verifier again.
+    h.verifier.calls.lock().unwrap().clear();
+    h.db.record_run_event(order_up_db::RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: "verification_queued".to_owned(),
+        summary: "Simulated controller restart replay.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run_after_replay =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run_after_replay.stage, "review_queued");
+    assert!(
+        h.verifier.calls.lock().unwrap().is_empty(),
+        "expected both quick and verification phases to replay without re-invoking verifier"
+    );
+
+    // Stored verifier evidence remains intact after replay.
+    let evidence = h.db.pr_evidence_records(&run_id, 1, &head).await.unwrap();
+    assert!(
+        evidence.verifier_result.is_some(),
+        "expected persisted verifier_result to survive phase replay"
+    );
+
+    // Replay events were recorded in attempt_events.
+    let all_events =
+        h.db.list_attempt_events(&run_id, Some(1), 100)
+            .await
+            .unwrap();
+    assert!(all_events.iter().any(|e| {
+        e.source == "verifier"
+            && e.tool_name.as_deref() == Some("quick")
+            && e.status.as_deref() == Some("replayed")
+    }));
+    assert!(all_events.iter().any(|e| {
+        e.source == "verifier"
+            && e.tool_name.as_deref() == Some("verification")
+            && e.status.as_deref() == Some("replayed")
+    }));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn verify_failure_captures_local_checkpoint_and_retry_restores_worktree_with_recovery_brief()
+{
+    let manifest = r#"
+version = 2
+
+[stages.rust-quick]
+name = "Rust quick"
+trigger = ["quick"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+"#;
+    // Attempt 1 fails verification so a `verify_fail` local_patch checkpoint is captured.
+    let verifier = MockVerifier::new(false);
+    let h = setup_harness_custom(CoderBehavior::AddFeatureAndTest, verifier, Some(manifest)).await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![
+        json!({
+            "type": "tool_call",
+            "id": "call-edit-1",
+            "name": "edit_file",
+            "status": "completed",
+            "input": { "path": "src/lib.rs" }
+        }),
+        json!({
+            "type": "assistant_message",
+            "text": "Milestone.\n```order-up-checkpoint\n{\"completed_steps\":[\"implemented feature\"],\"verified_checks\":[\"cargo check\"],\"next_step\":\"fix failing unit test\"}\n```"
+        }),
+    ];
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let cancel = CancellationToken::new();
+    // Attempt 1: queued -> coding -> packaging/verification_queued -> fails quick -> needs_you
+    let (stage, _summary) = run_until_stage(&h, &run_id, "needs_you", 12).await;
+    assert_eq!(stage, "needs_you");
+
+    // Verify a `verify_fail` local_patch checkpoint was captured in SQLite.
+    let cp =
+        h.db.latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .expect("verify_fail checkpoint captured");
+    assert_eq!(cp.attempt, 1);
+    assert_eq!(cp.trigger, "verify_fail");
+    assert_eq!(cp.storage_kind, "local_patch");
+    assert!(!cp.changed_paths.is_empty());
+
+    // Queue retry (attempt 2).
+    h.controller
+        .handle_rpc(json!({"action": "retry", "run_id": run_id}))
+        .await
+        .unwrap();
+
+    // Step queued -> coding on attempt 2: checkpoint should be verified, restored into
+    // `<work>/<run_id>/2`, and summarized in attempt 2's coder prompt.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let cp_after =
+        h.db.latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(cp_after.verification_status, "valid");
+
+    let att2_repo = h.controller.pipeline_context().run_work_dir(&run_id, 2);
+    assert!(
+        att2_repo.join("src/feature.rs").exists() || att2_repo.join("src/lib.rs").exists(),
+        "expected attempt 2 checkout to exist with restored edits"
+    );
+
+    let coder_prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    assert_eq!(
+        coder_prompts.len(),
+        2,
+        "expected prompts for attempt 1 and 2"
+    );
+    let att2_prompt = &coder_prompts[1];
+    assert!(
+        att2_prompt.contains("Recovery checkpoint from attempt 1"),
+        "att2_prompt: {att2_prompt}"
+    );
+    assert!(
+        att2_prompt.contains("restored cleanly from verified checkpoint"),
+        "att2_prompt: {att2_prompt}"
+    );
+    assert!(
+        att2_prompt.contains("implemented feature"),
+        "att2_prompt: {att2_prompt}"
+    );
+    assert!(
+        att2_prompt.contains("fix failing unit test"),
+        "att2_prompt: {att2_prompt}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_post_merge_prune_and_periodic_sweep_integrate_with_controller() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // Clone the isolated test bare repo into a local working checkout with linked worktrees.
+    let local_repo = h._tmp.path().join("local-checkout");
+    git_cmd(
+        h._tmp.path(),
+        &[
+            "clone",
+            h.bare_repo.to_str().unwrap(),
+            local_repo.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&local_repo, &["config", "commit.gpgsign", "false"]);
+
+    // Clean merged worktree (eligible for safe automated pruning).
+    let wt_merged = h._tmp.path().join("wt-merged");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/already-merged",
+            wt_merged.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    // Dirty worktree on merged base (must be skipped).
+    let wt_dirty = h._tmp.path().join("wt-dirty");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/dirty-wt",
+            wt_dirty.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(wt_dirty.join("untracked.txt"), "keep me\n").unwrap();
+
+    // Unmerged/unpushed worktree (must be skipped).
+    let wt_unmerged = h._tmp.path().join("wt-unmerged");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/unmerged-wt",
+            wt_unmerged.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(wt_unmerged.join("wip.txt"), "wip commit\n").unwrap();
+    git_cmd(&wt_unmerged, &["add", "."]);
+    git_cmd(&wt_unmerged, &["commit", "-m", "wip unmerged"]);
+
+    let mut cfg = h.controller.config().clone();
+    cfg.worktree_hygiene.use_gh = false;
+    cfg.worktree_hygiene
+        .checkout_paths
+        .insert("demo".to_owned(), local_repo.clone());
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let controller = Controller::new(ControllerDeps {
+        config: cfg,
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner.clone()),
+        runner,
+        channels: Vec::new(),
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    // 1. `inline_steps == true` tick must NOT run periodic sweep automatically.
+    controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    controller.drain_worktree_hygiene_tasks().await;
+    assert!(
+        wt_merged.exists(),
+        "inline_steps tick must not trigger periodic worktree sweep"
+    );
+
+    // 2. Land PR #777 via Land Queue: post-merge prune fires non-blocking and moves clean merged worktree to trash.
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-777",
+        Some(&initial_main),
+        "src/pr777.rs",
+        "pub fn pr777() {}\n",
+        "feat: pr 777",
+    );
+    register_open_pr(&h.github, 777, "feat/pr-777", &pr_head);
+    let add_resp = controller
+        .handle_rpc(json!({
+            "action": "land_queue_add",
+            "repository": "example/demo",
+            "pr_number": 777
+        }))
+        .await
+        .unwrap();
+    assert_eq!(add_resp["status"], "queued");
+
+    let tick_report = controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick_report.land_merged, 1);
+    controller.drain_worktree_hygiene_tasks().await;
+
+    assert!(
+        !wt_merged.exists(),
+        "post-merge prune must move clean merged linked worktree to trash"
+    );
+    assert!(wt_dirty.exists(), "dirty worktree must be preserved");
+    assert!(wt_unmerged.exists(), "unmerged worktree must be preserved");
+    assert!(local_repo.exists(), "main checkout must never be pruned");
+
+    let snap_after_merge =
+        order_up_controller::metrics_export::render_snapshot(&h.db.read_handle(), 1_700_000_000.0)
+            .await
+            .unwrap();
+    assert!(
+        snap_after_merge.contains("factory_worktree_pruned_total 1"),
+        "{snap_after_merge}"
+    );
+    assert!(
+        snap_after_merge.contains("factory_worktree_gc_purged_total 0"),
+        "{snap_after_merge}"
+    );
+    assert!(
+        snap_after_merge.contains("factory_worktree_hygiene_errors_total 0"),
+        "{snap_after_merge}"
+    );
+    assert!(
+        !snap_after_merge.contains("order_up_worktree_"),
+        "{snap_after_merge}"
+    );
+
+    // 3. Backdate trashed `wt-merged` to expired, create a second clean merged worktree, and run periodic sweep.
+    let (light, _) = order_up_gate::worktree::git::discover_repo_lightweight(&local_repo).unwrap();
+    let expired_trash_dir = {
+        let lock =
+            order_up_gate::worktree::state::RepoStateLock::acquire(&light.git_common_dir).unwrap();
+        let mut entries =
+            order_up_gate::worktree::state::load_trash_index(&light.git_common_dir).unwrap();
+        assert_eq!(entries.len(), 1);
+        entries[0].trashed_at_unix = 1_000_000;
+        entries[0].expires_at_unix = 1_000_000 + 3600;
+        order_up_gate::worktree::state::write_trash_manifest(&entries[0]).unwrap();
+        let dir = entries[0].trash_dir.clone();
+        order_up_gate::worktree::state::save_trash_index(&light.git_common_dir, &entries, &lock)
+            .unwrap();
+        dir
+    };
+
+    let wt_fresh = h._tmp.path().join("wt-fresh");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/fresh-merged",
+            wt_fresh.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let sweep = controller
+        .run_worktree_hygiene_sweep(
+            order_up_controller::WorktreeSweepTrigger::Periodic,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sweep.repos_scanned, 1);
+    assert_eq!(sweep.gc_purged_count, 1);
+    assert!(sweep.gc_freed_bytes > 0);
+    assert_eq!(sweep.pruned_count, 1);
+    assert_eq!(sweep.error_count, 0);
+    assert!(!expired_trash_dir.exists(), "expired trash must be purged");
+    assert!(!wt_fresh.exists(), "fresh merged worktree must be trashed");
+
+    let remaining_trash = order_up_gate::worktree::list_trash(&local_repo).unwrap();
+    assert_eq!(remaining_trash.len(), 1);
+    assert_eq!(remaining_trash[0].worktree_name, "wt-fresh");
+
+    let snap_after_sweep =
+        order_up_controller::metrics_export::render_snapshot(&h.db.read_handle(), 1_700_000_000.0)
+            .await
+            .unwrap();
+    assert!(
+        snap_after_sweep.contains("factory_worktree_pruned_total 2"),
+        "{snap_after_sweep}"
+    );
+    assert!(
+        snap_after_sweep.contains("factory_worktree_gc_purged_total 1"),
+        "{snap_after_sweep}"
+    );
+    assert!(
+        snap_after_sweep.contains(&format!(
+            "factory_worktree_trash_reclaimed_bytes_total {}",
+            sweep.gc_freed_bytes
+        )),
+        "{snap_after_sweep}"
+    );
+    assert!(
+        snap_after_sweep.contains("factory_worktree_hygiene_errors_total 0"),
+        "{snap_after_sweep}"
+    );
+    assert!(
+        !snap_after_sweep.contains("order_up_worktree_"),
+        "{snap_after_sweep}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn worktree_hygiene_disabled_skips_post_merge_and_sweep() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    let local_repo = h._tmp.path().join("local-checkout-disabled");
+    git_cmd(
+        h._tmp.path(),
+        &[
+            "clone",
+            h.bare_repo.to_str().unwrap(),
+            local_repo.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&local_repo, &["config", "commit.gpgsign", "false"]);
+
+    let wt_merged = h._tmp.path().join("wt-merged-disabled");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/disabled-merged",
+            wt_merged.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let mut cfg = h.controller.config().clone();
+    cfg.worktree_hygiene.enabled = false;
+    cfg.worktree_hygiene.use_gh = false;
+    cfg.worktree_hygiene
+        .checkout_paths
+        .insert("demo".to_owned(), local_repo.clone());
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let controller = Controller::new(ControllerDeps {
+        config: cfg,
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner.clone()),
+        runner,
+        channels: Vec::new(),
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-778",
+        Some(&initial_main),
+        "src/pr778.rs",
+        "pub fn pr778() {}\n",
+        "feat: pr 778",
+    );
+    register_open_pr(&h.github, 778, "feat/pr-778", &pr_head);
+    assert_eq!(
+        controller
+            .handle_rpc(json!({
+                "action": "land_queue_add",
+                "repository": "example/demo",
+                "pr_number": 778
+            }))
+            .await
+            .unwrap()["status"],
+        "queued"
+    );
+
+    let tick_report = controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(tick_report.land_merged, 1);
+    controller.drain_worktree_hygiene_tasks().await;
+
+    let sweep = controller
+        .run_worktree_hygiene_sweep(
+            order_up_controller::WorktreeSweepTrigger::Manual,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sweep, order_up_controller::WorktreeSweepReport::default());
+    assert!(
+        wt_merged.exists(),
+        "disabled worktree hygiene must not prune any worktree"
+    );
+    assert!(order_up_gate::worktree::list_trash(&local_repo)
+        .unwrap()
+        .is_empty());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn non_inline_tick_schedules_periodic_sweep_and_serve_with_lock_drains_cooperatively() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+
+    // 1. Non-inline `run_tick(..., false)` schedules periodic worktree sweep automatically,
+    //    then respects the persisted 6h interval and in-memory disk-pressure cooldown floor.
+    let local_repo = h._tmp.path().join("local-periodic");
+    git_cmd(
+        h._tmp.path(),
+        &[
+            "clone",
+            h.bare_repo.to_str().unwrap(),
+            local_repo.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&local_repo, &["config", "commit.gpgsign", "false"]);
+
+    let wt_first = h._tmp.path().join("wt-periodic-first");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/periodic-first",
+            wt_first.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let mut cfg = h.controller.config().clone();
+    cfg.lific_url = None;
+    cfg.builder_slot_helper = None;
+    cfg.tick_seconds = 1;
+    cfg.min_free_disk_bytes = u64::MAX; // Always report disk pressure for cooldown check.
+    cfg.worktree_hygiene.use_gh = false;
+    cfg.worktree_hygiene
+        .checkout_paths
+        .insert("demo".to_owned(), local_repo.clone());
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let controller = Controller::new(ControllerDeps {
+        config: cfg.clone(),
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner.clone()),
+        runner,
+        channels: Vec::new(),
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    controller.drain_worktree_hygiene_tasks().await;
+
+    assert!(
+        !wt_first.exists(),
+        "non-inline run_tick must automatically schedule and execute periodic hygiene sweep"
+    );
+    let persisted = order_up_controller::worktree_hygiene::load_worktree_hygiene_state(&h.db).await;
+    assert_eq!(persisted.pruned_total, 1);
+    assert_eq!(persisted.errors_total, 0);
+    assert!(persisted.last_sweep_unix.is_some());
+    assert!(persisted.next_sweep_unix > persisted.last_sweep_unix.unwrap());
+
+    // A second non-inline tick before the 6h interval expires must NOT run another sweep.
+    let wt_second = h._tmp.path().join("wt-periodic-second");
+    git_cmd(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/periodic-second",
+            wt_second.to_str().unwrap(),
+            "main",
+        ],
+    );
+    controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    controller.drain_worktree_hygiene_tasks().await;
+    assert!(
+        wt_second.exists(),
+        "periodic sweep must not re-run before next_sweep_unix"
+    );
+
+    // Even if DB state is rewound to look past the 30m disk-pressure cooldown (simulating a
+    // stale-read TOCTOU race), builder-watcher's disk-pressure trigger must respect the
+    // in-memory `last_disk_pressure_spawn_unix` cooldown floor under `tick_state`.
+    let now_secs = h.db.now().unix_timestamp();
+    let stale_state = order_up_controller::WorktreeHygieneState {
+        next_sweep_unix: now_secs + 21_600,
+        last_sweep_unix: Some(now_secs - 7_200),
+        last_disk_pressure_sweep_unix: None,
+        ..Default::default()
+    };
+    h.db.set_setting(
+        order_up_controller::worktree_hygiene::WORKTREE_HYGIENE_SETTING_KEY.to_owned(),
+        serde_json::to_value(&stale_state).unwrap(),
+    )
+    .await
+    .unwrap();
+    let _ = controller.run_builder_watcher_pass(true).await.unwrap();
+    controller.drain_worktree_hygiene_tasks().await;
+    assert!(
+        wt_second.exists(),
+        "in-memory disk-pressure cooldown floor must prevent duplicate spawn on stale DB state"
+    );
+
+    // 2. `serve_with_lock` graceful drain without `abort()`:
+    //    Enroll two repos (`demo` -> repo_a, `z-second` -> repo_b). Hold `RepoStateLock` on
+    //    repo_a so its `spawn_blocking` blocks deterministically; cancel `serve_with_lock` once
+    //    repo_a is in flight and prove `serve_with_lock` waits cooperatively (no `abort()`),
+    //    finishes repo_a cleanly, persists partial counter deltas, skips repo_b on cancellation,
+    //    releases all in-flight guards, and blocks post-shutdown disk-pressure spawns.
+    let repo_a = h._tmp.path().join("serve-repo-a");
+    let repo_b = h._tmp.path().join("serve-repo-b");
+    for repo in [&repo_a, &repo_b] {
+        git_cmd(
+            h._tmp.path(),
+            &[
+                "clone",
+                h.bare_repo.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        );
+        git_cmd(repo, &["config", "commit.gpgsign", "false"]);
+    }
+    let wt_a = h._tmp.path().join("wt-serve-a");
+    let wt_b = h._tmp.path().join("wt-serve-b");
+    git_cmd(
+        &repo_a,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/serve-a",
+            wt_a.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git_cmd(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/serve-b",
+            wt_b.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    // Reset persisted hygiene state so periodic sweep is immediately due on tick 1.
+    h.db.set_setting(
+        order_up_controller::worktree_hygiene::WORKTREE_HYGIENE_SETTING_KEY.to_owned(),
+        serde_json::to_value(order_up_controller::WorktreeHygieneState::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut serve_cfg = cfg;
+    serve_cfg.worktree_hygiene.checkout_paths.clear();
+    serve_cfg
+        .worktree_hygiene
+        .checkout_paths
+        .insert("demo".to_owned(), repo_a.clone());
+    serve_cfg
+        .worktree_hygiene
+        .checkout_paths
+        .insert("z-second".to_owned(), repo_b.clone());
+
+    let runner2: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let serve_controller = Controller::new(ControllerDeps {
+        config: serve_cfg,
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner2.clone()),
+        runner: runner2,
+        channels: Vec::new(),
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    let (light_a, _) = order_up_gate::worktree::git::discover_repo_lightweight(&repo_a).unwrap();
+    let repo_a_lock =
+        order_up_gate::worktree::state::RepoStateLock::acquire(&light_a.git_common_dir).unwrap();
+
+    let ctrl_lock = ControllerLock::acquire(&h.state_dir).unwrap();
+    let serve_cancel = CancellationToken::new();
+    let serve_ctrl_clone = serve_controller.clone();
+    let serve_cancel_clone = serve_cancel.clone();
+    let mut serve_handle = tokio::spawn(async move {
+        serve_ctrl_clone
+            .serve_with_lock(ctrl_lock, serve_cancel_clone)
+            .await
+    });
+
+    // Deterministically wait until repo_a's `spawn_blocking` holds the common_dir in-flight guard.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !serve_controller
+        .worktree_hygiene_runtime()
+        .is_common_dir_in_flight(&light_a.git_common_dir)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for serve_with_lock periodic sweep to enter repo_a"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Trigger cooperative shutdown while repo_a is blocked inside `spawn_blocking`.
+    serve_cancel.cancel();
+
+    // `serve_with_lock` must NOT abort the blocking hygiene task while `repo_a_lock` is held.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut serve_handle)
+            .await
+            .is_err(),
+        "serve_with_lock must wait cooperatively for in-flight spawn_blocking instead of calling abort()"
+    );
+
+    // Release `repo_a_lock` and verify `serve_with_lock` finishes cleanly and persists partial deltas.
+    drop(repo_a_lock);
+    tokio::time::timeout(Duration::from_secs(10), serve_handle)
+        .await
+        .expect("serve_with_lock should drain promptly after lock release")
+        .expect("serve_with_lock task should not panic")
+        .expect("serve_with_lock should return Ok(())");
+
+    assert!(
+        !wt_a.exists(),
+        "in-flight repo_a prune must complete safely during cooperative drain"
+    );
+    assert!(
+        wt_b.exists(),
+        "repo_b must be skipped once sweep cancellation token is triggered"
+    );
+    assert!(
+        !serve_controller
+            .worktree_hygiene_runtime()
+            .is_common_dir_in_flight(&light_a.git_common_dir),
+        "in-flight guard must be released after cooperative drain"
+    );
+    assert_eq!(
+        order_up_gate::worktree::list_trash(&repo_a).unwrap().len(),
+        1
+    );
+
+    let after_drain =
+        order_up_controller::worktree_hygiene::load_worktree_hygiene_state(&h.db).await;
+    assert_eq!(
+        after_drain.pruned_total, 1,
+        "partial counter deltas from completed repo_a must be persisted before shutdown"
+    );
+    assert_eq!(after_drain.errors_total, 0);
+
+    // After `serve_with_lock` sets `shutting_down = true`, a disk-pressure trigger must bail
+    // immediately without spawning a new hygiene sweep (so repo_b remains untouched).
+    let _ = serve_controller
+        .run_builder_watcher_pass(true)
+        .await
+        .unwrap();
+    serve_controller.drain_worktree_hygiene_tasks().await;
+    assert!(
+        wt_b.exists(),
+        "shutting_down must prevent post-drain disk-pressure hygiene spawns"
+    );
+
+    close_writer(h.writer).await;
+}
+
+fn repeating_error_log_items(count: usize) -> Vec<Value> {
+    (1..=count)
+        .map(|i| {
+            json!({
+                "type": "tool_call",
+                "id": format!("loop-err-{i}"),
+                "name": "bash",
+                "status": "error",
+                "input": { "command": "cargo test --locked" },
+                "error": format!("compilation error at /tmp/run-{i}/src/lib.rs:42: expected u32, found i32")
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn coder_loop_guard_observe_mode_records_event_without_stopping_coder() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.loop_guard = order_up_controller::LoopGuardPolicy {
+                mode: order_up_controller::LoopGuardMode::Observe,
+                max_repeated_tool_errors: 3,
+                ..order_up_controller::LoopGuardPolicy::default()
+            };
+        },
+    )
+    .await;
+
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    *h.paseo.agent_log_items.lock().unwrap() = repeating_error_log_items(3);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+
+    // Tick 1: queued -> coding (launches coder).
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // Tick 2: observe running coder -> ingests logs -> observe-mode records loop_guard note without stopping.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // Tick 3: polling again must not duplicate the same loop_guard signature.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "coding");
+    assert_eq!(run.attempt, 1);
+    assert!(
+        h.paseo.stopped_agents.lock().unwrap().is_empty(),
+        "observe mode must not stop the live coding agent"
+    );
+
+    let events =
+        h.db.list_attempt_events(&run_id, Some(1), 50)
+            .await
+            .unwrap();
+    let loop_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.source == "controller" && e.tool_name.as_deref() == Some("loop_guard"))
+        .collect();
+    assert_eq!(loop_events.len(), 1);
+    assert_eq!(loop_events[0].kind, "note");
+    assert_eq!(loop_events[0].status.as_deref(), Some("observed"));
+    assert!(loop_events[0].summary.contains("repeated_tool_error"));
+
+    let metrics =
+        h.db.read_handle()
+            .summarize_loop_guard_events()
+            .await
+            .unwrap();
+    assert_eq!(metrics.detected_total, 1);
+    assert_eq!(metrics.observed_total, 1);
+    assert_eq!(metrics.broken_total, 0);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn coder_loop_guard_recover_mode_stops_coder_captures_checkpoint_and_auto_recovers() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.loop_guard = order_up_controller::LoopGuardPolicy {
+                mode: order_up_controller::LoopGuardMode::Recover,
+                max_repeated_tool_errors: 3,
+                ..order_up_controller::LoopGuardPolicy::default()
+            };
+        },
+    )
+    .await;
+
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    *h.paseo.agent_log_items.lock().unwrap() = repeating_error_log_items(3);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+
+    // Tick 1: queued -> coding (attempt 1 launched).
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // Tick 2: observe running coder -> loop_guard triggers -> stops coder, captures checkpoint, queues attempt 2.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "queued");
+    assert_eq!(run.attempt, 2);
+    assert_eq!(
+        h.paseo.stopped_agents.lock().unwrap().len(),
+        1,
+        "recover mode must stop the thrashing coder agent"
+    );
+
+    let cp =
+        h.db.latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .expect("checkpoint captured on loop break");
+    assert_eq!(cp.attempt, 1);
+    assert_eq!(cp.trigger, "coder_error");
+
+    let metrics =
+        h.db.read_handle()
+            .summarize_loop_guard_events()
+            .await
+            .unwrap();
+    assert_eq!(metrics.detected_total, 1);
+    assert_eq!(metrics.broken_total, 1);
+    assert_eq!(metrics.observed_total, 0);
+
+    // Clear the simulated loop logs and let attempt 2 launch cleanly.
+    h.paseo.agent_log_items.lock().unwrap().clear();
+    *h.paseo.coder_status_override.lock().unwrap() = Some("idle".to_owned());
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[1].contains("Loop-break guidance:"),
+        "attempt 2 prompt should include Loop-break guidance; got:\n{}",
+        prompts[1]
+    );
+    assert!(
+        prompts[1].contains("repeated_tool_error"),
+        "attempt 2 prompt should include the detected loop signature/kind"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn coder_loop_guard_recover_mode_escalates_to_needs_you_when_recovery_budget_exhausted() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.recovery_policy.max_auto_recoveries = 0;
+            cfg.loop_guard = order_up_controller::LoopGuardPolicy {
+                mode: order_up_controller::LoopGuardMode::Recover,
+                max_repeated_tool_errors: 3,
+                ..order_up_controller::LoopGuardPolicy::default()
+            };
+        },
+    )
+    .await;
+
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    *h.paseo.agent_log_items.lock().unwrap() = repeating_error_log_items(3);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+
+    // Tick 1: queued -> coding.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // Tick 2: loop_guard stops coder, auto-recovery disabled -> escalates cleanly to needs_you.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "needs_you");
+    assert_eq!(run.attempt, 1);
+    assert!(
+        run.summary.contains("repeated_tool_error"),
+        "expected needs_you summary to report loop diagnostic, got: {}",
+        run.summary
+    );
+    assert_eq!(h.paseo.stopped_agents.lock().unwrap().len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn retry_synthesizes_explicit_replan_brief_with_step_progress_and_scope_drift() {
+    let manifest = r#"
+version = 2
+
+[stages.rust-quick]
+name = "Rust quick"
+trigger = ["quick"]
+argv = ["true"]
+paths = ["src/**"]
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["src/**"]
+"#;
+    let verifier = MockVerifier::new(false);
+    let h = setup_harness_custom(CoderBehavior::AddFeatureAndTest, verifier, Some(manifest)).await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Milestone.\n```order-up-checkpoint\n{\"completed_steps\":[\"S1: added core helper\"],\"verified_checks\":[\"cargo check\"],\"next_step\":\"finish S2 unit tests\"}\n```"
+    })];
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Persist a structured StepPlan from pre-coding recon whose planned_files intentionally
+    // excludes `src/lib.rs` so touching `src/lib.rs` on attempt 1 triggers scope-drift detection.
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: run_id.clone(),
+        attempt: 1,
+        round: 1,
+        kind: "recon".to_owned(),
+        head: None,
+        started: "2026-12-14T15:00:00Z".to_owned(),
+        finished: Some("2026-12-14T15:00:10Z".to_owned()),
+        outcome: Some("ok".to_owned()),
+        detail: Some(
+            json!({
+                "base": "0".repeat(40),
+                "fingerprint": "fp",
+                "brief": "Recon brief",
+                "plan": {
+                    "summary": "Implement mul helper in dedicated module.",
+                    "files": ["src/planned_only.rs"],
+                    "call_sites": [],
+                    "steps": [
+                        {
+                            "id": "S1",
+                            "title": "Add mul helper",
+                            "target_files": ["src/planned_only.rs"],
+                            "verify_hint": "cargo test mul"
+                        },
+                        {
+                            "id": "S2",
+                            "title": "Add edge-case tests",
+                            "target_files": ["tests/mul.rs"],
+                            "verify_hint": null
+                        }
+                    ],
+                    "risks": ["Watch integer overflow"],
+                    "split_recommended": false
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("claude".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    let (stage, _) = run_until_stage(&h, &run_id, "needs_you", 12).await;
+    assert_eq!(stage, "needs_you");
+
+    // Queue retry (attempt 2) and tick once to launch coder attempt 2.
+    h.controller
+        .handle_rpc(json!({"action": "retry", "run_id": run_id}))
+        .await
+        .unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    // Verify `replan` round and `attempt_events` note were persisted.
+    let replan_rounds = h.db.rounds_for_run_kind(&run_id, "replan").await.unwrap();
+    assert_eq!(replan_rounds.len(), 1);
+    assert_eq!(replan_rounds[0].attempt, 2);
+    assert_eq!(replan_rounds[0].outcome.as_deref(), Some("scope_drift"));
+    let parsed_replan = order_up_controller::checkpoints::extract_latest_replan(&replan_rounds)
+        .expect("replan round should deserialize cleanly");
+    assert_eq!(parsed_replan.completed_step_ids, vec!["S1"]);
+    assert_eq!(parsed_replan.remaining_step_ids, vec!["S2"]);
+    assert!(parsed_replan.scope_drift_detected);
+
+    let events2 =
+        h.db.list_attempt_events(&run_id, Some(2), 50)
+            .await
+            .unwrap();
+    assert!(events2.iter().any(|e| {
+        e.source == "controller"
+            && e.tool_name.as_deref() == Some("replan")
+            && e.status.as_deref() == Some("scope_drift")
+    }));
+
+    // Verify attempt 2's coder prompt includes the Explicit Replan Brief with step progress & drift warning.
+    let prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[1].contains("Explicit Replan Brief for attempt 2"),
+        "expected Replan Brief in attempt 2 prompt, got:\n{}",
+        prompts[1]
+    );
+    assert!(prompts[1].contains("[done] [S1] Add mul helper"));
+    assert!(prompts[1].contains("[todo] [S2] Add edge-case tests"));
+    assert!(prompts[1].contains("Scope drift warning"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn review_fanout_runs_parallel_specialists_and_synthesizes_blocker_escalation() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddMultiDomainFiles,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.review_fanout = order_up_controller::ReviewFanoutPolicy {
+                enabled: true,
+                min_changed_files: 3,
+                max_specialists: 3,
+                ..order_up_controller::ReviewFanoutPolicy::default()
+            };
+        },
+    )
+    .await;
+
+    // Primary review returns pass; one of the 3 parallel specialists flags a blocker.
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "ok"
+        },
+        "within_task_scope": true
+    }));
+    h.paseo.push_verdict(json!({
+        "verdict": "escalate",
+        "summary": "Unauthenticated token check bypass",
+        "findings": [{
+            "severity": "blocker",
+            "file": "src/auth.rs",
+            "line": 1,
+            "summary": "Accepts any non-empty string as a valid auth token"
+        }]
+    }));
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "summary": "Migration clean",
+        "findings": []
+    }));
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "summary": "Tests clean",
+        "findings": []
+    }));
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, _summary) = run_until_stage(&h, &run_id, "needs_you", 16).await;
+    assert_eq!(stage, "needs_you");
+
+    // 1 primary + 3 parallel domain specialists invoked.
+    assert_eq!(h.paseo.review_prompts.lock().unwrap().len(), 4);
+
+    // Verify specialist sub-rounds persisted in `rounds`.
+    for kind in [
+        "review_specialist:security",
+        "review_specialist:migrations",
+        "review_specialist:test_integrity",
+    ] {
+        let rounds = h.db.rounds_for_run_kind(&run_id, kind).await.unwrap();
+        assert_eq!(rounds.len(), 1, "expected persisted sub-round `{kind}`");
+    }
+
+    // Verify primary review round detail records synthesis + specialists + escalated outcome.
+    let review_rounds = h.db.rounds_for_run_kind(&run_id, "review").await.unwrap();
+    assert_eq!(review_rounds.len(), 1);
+    assert_eq!(review_rounds[0].outcome.as_deref(), Some("escalate"));
+    let detail: Value = serde_json::from_str(review_rounds[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["specialists"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["synthesis"]["upgraded_by_specialist"], true);
+    assert_eq!(detail["synthesis"]["primary_decision"], "pass");
+    assert_eq!(detail["synthesis"]["final_decision"], "escalate");
+
+    // Verify PR comment formatter surfaces specialist badges & finding attribution.
+    let comment = order_up_controller::pipeline::format_review_pr_comment(
+        "deadbeef",
+        review_rounds[0].detail.as_deref(),
+    );
+    assert!(comment.contains("Domain specialists:"), "{comment}");
+    assert!(comment.contains("[specialist:"), "{comment}");
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn review_fanout_all_pass_reaches_ready_with_specialist_audit_trail() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddMultiDomainFiles,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.review_fanout = order_up_controller::ReviewFanoutPolicy {
+                enabled: true,
+                min_changed_files: 3,
+                max_specialists: 3,
+                ..order_up_controller::ReviewFanoutPolicy::default()
+            };
+        },
+    )
+    .await;
+
+    h.paseo.push_verdict(json!({
+        "verdict": "pass",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "ok"
+        },
+        "within_task_scope": true
+    }));
+    for _ in 0..3 {
+        h.paseo.push_verdict(json!({
+            "verdict": "pass",
+            "summary": "Domain checks clean",
+            "findings": []
+        }));
+    }
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, _summary) = run_until_stage(&h, &run_id, "ready", 16).await;
+    assert_eq!(stage, "ready");
+
+    let review_rounds = h.db.rounds_for_run_kind(&run_id, "review").await.unwrap();
+    assert_eq!(review_rounds[0].outcome.as_deref(), Some("pass"));
+    let detail: Value = serde_json::from_str(review_rounds[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["specialists"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["synthesis"]["upgraded_by_specialist"], false);
+
+    let events =
+        h.db.list_attempt_events(&run_id, Some(1), 50)
+            .await
+            .unwrap();
+    let fanout_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.source == "controller" && e.tool_name.as_deref() == Some("review_fanout"))
+        .collect();
+    assert_eq!(fanout_events.len(), 3);
+
+    close_writer(h.writer).await;
+}

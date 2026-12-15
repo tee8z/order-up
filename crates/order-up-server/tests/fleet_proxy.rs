@@ -1,0 +1,312 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use http_body_util::BodyExt;
+use order_up_board::units::Units;
+use order_up_board::web::Config as BuilderConfig;
+use order_up_core::config::{Limits, ProjectRegistry};
+use order_up_db::OrderUpWriteDb;
+use order_up_server::fleet::FleetProxyConfig;
+use order_up_server::router::router;
+use order_up_server::state::{AppState, ServerMetrics};
+use serde_json::{json, Value};
+use time::macros::datetime;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+async fn build_state(
+    fleet: Option<FleetProxyConfig>,
+) -> (
+    tempfile::TempDir,
+    AppState,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let tok = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        let _ = writer.run(tok).await;
+    });
+
+    let builder = Arc::new(BuilderConfig {
+        home: tmp.path().to_path_buf(),
+        policy: tmp.path().join("gate-policy.toml"),
+        units: Units::Remote,
+        host: None,
+        now: None,
+        allowed_hosts: vec![],
+        paseo_url: None,
+        paseo_cgroup: None,
+    });
+
+    let state = AppState {
+        db: write_db.read_handle(),
+        writer: Some(write_db),
+        controller: None,
+        api_write_token: None,
+        forecasts: None,
+        builder,
+        logs_dir: None,
+        projects_file: None,
+        fallback_registry: ProjectRegistry::default(),
+        limits: Limits::default(),
+        live_environments: vec!["staging".to_owned()],
+        allowed_hosts: vec![],
+        paseo_url: None,
+        host_alias: Some("buzz".to_owned()),
+        public_url: None,
+        fleet,
+        fixed_now: Some(datetime!(2026-12-12 12:00:00 UTC)),
+        metrics: Arc::new(ServerMetrics::default()),
+    };
+    (tmp, state, shutdown, handle)
+}
+
+#[tokio::test]
+async fn summary_hides_fleet_and_routes_404_when_unconfigured() {
+    let (_tmp, state, shutdown, handle) = build_state(None).await;
+    let app = router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/summary")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let summary: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(summary["fleetEnabled"], json!(false));
+
+    for path in [
+        "/api/v1/fleet/digest",
+        "/api/v1/fleet/analytics",
+        "/api/v1/fleet/evals",
+        "/api/v1/fleet/stream",
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1:8741")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "path={path}");
+    }
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn fleet_proxy_forwards_token_file_queries_and_sse_stream() {
+    // Spawn a tiny mock upstream order-up-fleet server.
+    let upstream = Router::new()
+        .route(
+            "/api/v1/fleet/digest",
+            get(
+                |headers: axum::http::HeaderMap, req: Request<Body>| async move {
+                    assert_eq!(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer rotated-sa-jwt")
+                    );
+                    assert_eq!(req.uri().query(), Some("hours=48"));
+                    axum::Json(json!({ "ok": true, "source": "mock-fleet" }))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fleet/analytics",
+            get(
+                |headers: axum::http::HeaderMap, req: Request<Body>| async move {
+                    assert_eq!(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer rotated-sa-jwt")
+                    );
+                    assert_eq!(req.uri().query(), Some("window=7d"));
+                    axum::Json(json!({ "window": "7d", "throughput": { "merged": 4 } }))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fleet/evals",
+            get(
+                |headers: axum::http::HeaderMap, req: Request<Body>| async move {
+                    assert_eq!(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer rotated-sa-jwt")
+                    );
+                    assert_eq!(req.uri().query(), Some("window=30d&repo=org%2Falpha"));
+                    axum::Json(json!({
+                        "window": "30d",
+                        "eval_summary": { "total_runs": 2, "review_eval_runs": 1, "benchmark_runs": 1 }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fleet/stream",
+            get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Bearer rotated-sa-jwt")
+                );
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "event: fleet\ndata: {\"schema_version\":1}\n\n",
+                )
+                    .into_response()
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let token_dir = tempfile::tempdir().unwrap();
+    let token_file = token_dir.path().join("sa.jwt");
+    std::fs::write(&token_file, "rotated-sa-jwt\n").unwrap();
+
+    let fleet_cfg =
+        FleetProxyConfig::new(format!("http://{addr}"), None, Some(token_file)).unwrap();
+    let (_tmp, state, shutdown, handle) = build_state(Some(fleet_cfg)).await;
+    let app = router(state);
+
+    // 1. /api/v1/summary advertises fleetEnabled: true.
+    let summary_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/summary")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let summary: Value =
+        serde_json::from_slice(&summary_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(summary["fleetEnabled"], json!(true));
+
+    // 2. /api/v1/fleet/digest proxies query + token from token file.
+    let digest_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet/digest?hours=48")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(digest_resp.status(), StatusCode::OK);
+    let digest_json: Value =
+        serde_json::from_slice(&digest_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(digest_json["source"], json!("mock-fleet"));
+
+    // 3. /api/v1/fleet/analytics proxies query + token.
+    let analytics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet/analytics?window=7d")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(analytics_resp.status(), StatusCode::OK);
+    let analytics_json: Value = serde_json::from_slice(
+        &analytics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(analytics_json["throughput"]["merged"], json!(4));
+
+    // 3b. /api/v1/fleet/evals proxies query + token cleanly.
+    let evals_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet/evals?window=30d&repo=org%2Falpha")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evals_resp.status(), StatusCode::OK);
+    let evals_json: Value =
+        serde_json::from_slice(&evals_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(evals_json["eval_summary"]["total_runs"], json!(2));
+
+    // 4. /api/v1/fleet/stream streams SSE payload cleanly.
+    let stream_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet/stream")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    assert!(stream_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .starts_with("text/event-stream"));
+    let sse_text = String::from_utf8(
+        stream_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("event: fleet"));
+    assert!(sse_text.contains("\"schema_version\":1"));
+
+    upstream_handle.abort();
+    shutdown.cancel();
+    let _ = handle.await;
+}

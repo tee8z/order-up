@@ -1,0 +1,347 @@
+import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
+import {
+  fleetAnalyticsSchema,
+  fleetSnapshotSchema,
+  type FleetAnalytics,
+  type FleetAnalyticsWindow,
+  type FleetSnapshot,
+} from "../shared/fleet";
+import {
+  extractErrorMessage,
+  orderUpGet,
+  resolveServerApi,
+} from "./order-up-http";
+
+const FLEET_FETCH_TIMEOUT_MS = 10_000;
+const FLEET_SSE_CONNECT_TIMEOUT_MS = 5_000;
+const FLEET_SSE_RETRY_MS = 2_000;
+const FLEET_FALLBACK_POLL_MS = 5_000;
+const MAX_SSE_BUFFER_CHARS = 512 * 1024;
+
+function unreachableSnapshot(errorMessage: string): FleetSnapshot {
+  return fleetSnapshotSchema.parse({
+    reachable: false,
+    errorMessage,
+    digest: null,
+    land_queue: [],
+    test_health: null,
+    replicas: [],
+  });
+}
+
+function unreachableAnalytics(
+  window: FleetAnalyticsWindow,
+  errorMessage: string,
+): FleetAnalytics {
+  return fleetAnalyticsSchema.parse({
+    reachable: false,
+    errorMessage,
+    window,
+  });
+}
+
+export function parseFleetSnapshotJson(raw: string): FleetSnapshot {
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("Unexpected Fleet snapshot payload.");
+  }
+  return fleetSnapshotSchema.parse({
+    ...(parsed as Record<string, unknown>),
+    reachable: true,
+    errorMessage: null,
+  });
+}
+
+export function parseFleetAnalyticsJson(
+  raw: string,
+  fallbackWindow: FleetAnalyticsWindow = "24h",
+): FleetAnalytics {
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("Unexpected Fleet analytics payload.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  return fleetAnalyticsSchema.parse({
+    window: fallbackWindow,
+    ...obj,
+    reachable: true,
+    errorMessage: null,
+  });
+}
+
+export async function readFleetDigest(
+  input: { hours?: number } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FleetSnapshot> {
+  try {
+    const qs = input.hours ? `?hours=${encodeURIComponent(String(input.hours))}` : "";
+    const reply = await orderUpGet(`/api/v1/fleet/digest${qs}`, {
+      timeoutMs: FLEET_FETCH_TIMEOUT_MS,
+      env,
+    });
+    if (reply.status !== 200) {
+      return unreachableSnapshot(
+        extractErrorMessage(reply.body, `Fleet digest failed (HTTP ${reply.status}).`),
+      );
+    }
+    return parseFleetSnapshotJson(reply.body);
+  } catch (err) {
+    return unreachableSnapshot(err instanceof Error ? err.message : "Fleet digest unavailable.");
+  }
+}
+
+async function readFleetAnalyticsEndpoint(
+  path: "/api/v1/fleet/analytics" | "/api/v1/fleet/evals",
+  input: { window?: FleetAnalyticsWindow; repo?: string; dev?: string } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FleetAnalytics> {
+  const window: FleetAnalyticsWindow = input.window ?? "24h";
+  try {
+    const params = new URLSearchParams();
+    params.set("window", window);
+    if (input.repo?.trim()) params.set("repo", input.repo.trim());
+    if (input.dev?.trim()) params.set("dev", input.dev.trim());
+    const reply = await orderUpGet(`${path}?${params.toString()}`, {
+      timeoutMs: FLEET_FETCH_TIMEOUT_MS,
+      env,
+    });
+    if (reply.status !== 200) {
+      return unreachableAnalytics(
+        window,
+        extractErrorMessage(reply.body, `Fleet analytics failed (HTTP ${reply.status}).`),
+      );
+    }
+    return parseFleetAnalyticsJson(reply.body, window);
+  } catch (err) {
+    return unreachableAnalytics(
+      window,
+      err instanceof Error ? err.message : "Fleet analytics unavailable.",
+    );
+  }
+}
+
+export async function readFleetAnalytics(
+  input: { window?: FleetAnalyticsWindow; repo?: string; dev?: string } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FleetAnalytics> {
+  return readFleetAnalyticsEndpoint("/api/v1/fleet/analytics", input, env);
+}
+
+export async function readFleetEvals(
+  input: { window?: FleetAnalyticsWindow; repo?: string; dev?: string } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FleetAnalytics> {
+  return readFleetAnalyticsEndpoint("/api/v1/fleet/evals", input, env);
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+type FleetSubscriber = Pick<PluginSubscriptionContext<FleetSnapshot>, "push" | "signal">;
+
+function startFleetStream(
+  ctx: FleetSubscriber,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const { signal } = ctx;
+  let lastSerialized = "";
+
+  async function pushIfChanged(snapshot: FleetSnapshot): Promise<void> {
+    if (signal.aborted) return;
+    const serialized = JSON.stringify(snapshot);
+    if (serialized === lastSerialized) return;
+    lastSerialized = serialized;
+    await ctx.push(snapshot);
+  }
+
+  async function pushFromHttp(): Promise<void> {
+    const next = await readFleetDigest({}, env);
+    await pushIfChanged(next);
+  }
+
+  async function consumeSse(streamUrl: string): Promise<"connected" | "not_found" | "error"> {
+    const reqController = new AbortController();
+    const onAbort = () => reqController.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    const connectTimer = setTimeout(() => reqController.abort(), FLEET_SSE_CONNECT_TIMEOUT_MS);
+    try {
+      const response = await fetch(streamUrl, {
+        method: "GET",
+        headers: { accept: "text/event-stream" },
+        redirect: "error",
+        signal: reqController.signal,
+      });
+      clearTimeout(connectTimer);
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => {});
+        return "not_found";
+      }
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => {});
+        return "error";
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        while (!signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+            buffer = "";
+            continue;
+          }
+          let sepIdx = buffer.indexOf("\n\n");
+          while (sepIdx !== -1) {
+            const frame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            const dataLines: string[] = [];
+            for (const line of frame.split("\n")) {
+              if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length > 0) {
+              try {
+                const snap = parseFleetSnapshotJson(dataLines.join("\n"));
+                await pushIfChanged(snap);
+              } catch {
+                // Ignore malformed partial SSE frame; next frame or reconnect recovers.
+              }
+            }
+            sepIdx = buffer.indexOf("\n\n");
+          }
+        }
+      } finally {
+        reqController.abort();
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+      return "connected";
+    } catch {
+      return "error";
+    } finally {
+      clearTimeout(connectTimer);
+      reqController.abort();
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  void (async () => {
+    try {
+      const base = resolveServerApi(env);
+      const streamUrl = `${base}/api/v1/fleet/stream`;
+      while (!signal.aborted) {
+        const status = await consumeSse(streamUrl);
+        if (signal.aborted) break;
+        if (status === "not_found") {
+          await pushIfChanged(unreachableSnapshot("Fleet is not configured on this host."));
+          return;
+        }
+        if (status === "connected") {
+          await waitAbortable(FLEET_SSE_RETRY_MS, signal);
+          continue;
+        }
+        await pushFromHttp();
+        await waitAbortable(FLEET_FALLBACK_POLL_MS, signal);
+      }
+    } catch {
+      // Aborted or loopback guard failed cleanly.
+    }
+  })();
+}
+
+/**
+ * Multiplexes Paseo client Fleet SSE subscriptions onto a single loopback
+ * `/api/v1/fleet/stream` connection on the plugin host.
+ */
+export function createFleetStreamHub(env: NodeJS.ProcessEnv = process.env) {
+  const subscribers = new Set<FleetSubscriber>();
+  let latest: FleetSnapshot | null = null;
+  let upstream: AbortController | null = null;
+
+  function ensureUpstream(): void {
+    if (upstream) return;
+    const controller = new AbortController();
+    upstream = controller;
+    startFleetStream(
+      {
+        signal: controller.signal,
+        async push(next: FleetSnapshot) {
+          latest = next;
+          const targets = [...subscribers];
+          await Promise.allSettled(
+            targets.map((sub) => (sub.signal.aborted ? Promise.resolve() : sub.push(next))),
+          );
+        },
+      },
+      env,
+    );
+  }
+
+  function stopIfIdle(): void {
+    if (subscribers.size > 0 || !upstream) return;
+    upstream.abort();
+    upstream = null;
+    latest = null;
+  }
+
+  return {
+    subscribe(ctx: FleetSubscriber): void {
+      if (ctx.signal.aborted) return;
+      subscribers.add(ctx);
+      ctx.signal.addEventListener(
+        "abort",
+        () => {
+          subscribers.delete(ctx);
+          stopIfIdle();
+        },
+        { once: true },
+      );
+      if (latest) {
+        void Promise.resolve(ctx.push(latest)).catch(() => {});
+      }
+      ensureUpstream();
+    },
+    subscriberCount(): number {
+      return subscribers.size;
+    },
+  };
+}
+
+let defaultFleetHub: ReturnType<typeof createFleetStreamHub> | null = null;
+
+export async function fleetDigestHandler(input: { hours?: number }): Promise<FleetSnapshot> {
+  return readFleetDigest(input);
+}
+
+export async function fleetAnalyticsHandler(input: {
+  window?: FleetAnalyticsWindow;
+  repo?: string;
+  dev?: string;
+}): Promise<FleetAnalytics> {
+  return readFleetAnalytics(input);
+}
+
+export function fleetStreamHandler(
+  _input: Record<string, never>,
+  ctx: PluginSubscriptionContext<FleetSnapshot>,
+): void {
+  if (!defaultFleetHub) {
+    defaultFleetHub = createFleetStreamHub(process.env);
+  }
+  defaultFleetHub.subscribe(ctx);
+}

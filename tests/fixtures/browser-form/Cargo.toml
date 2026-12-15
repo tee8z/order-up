@@ -1,0 +1,8 @@
+[package]
+name = "order-up-form-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+maud = "=0.27.0"

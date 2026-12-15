@@ -1,0 +1,45 @@
+# cargo-deny policy for order up (https://embarkstudios.github.io/cargo-deny/)
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Transitive dependency of duckdb -> arrow v60.2.0 in optional order-up-fleet;
+    # order up crates use `time` directly and no upstream arrow upgrade is available yet.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained transitive chrono via duckdb -> arrow in optional order-up-fleet" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

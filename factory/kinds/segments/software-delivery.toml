@@ -1,0 +1,62 @@
+# The software stations every software kind shares, in today's order. Each station's
+# type binds it to the pipeline step that does the work (see kinds.py STATION_TYPES).
+# The ids are the ones the flow map and the plugin use today.
+version = 1
+segment = "software-delivery"
+name = "Software delivery"
+description = "Build, verify, review, the owner's call, the pull request and the merge."
+
+[[stations]]
+id = "queued"
+name = "Queued"
+type = "software.queue"
+produces = ["run"]
+decider = "controller"
+
+[[stations]]
+id = "coding"
+name = "Coding"
+type = "software.build"
+needs = ["run"]
+produces = ["candidate"]
+decider = "agent"
+
+[[stations]]
+id = "verification"
+name = "Verification"
+type = "software.verify"
+needs = ["candidate"]
+produces = ["verification"]
+decider = "controller"
+
+[[stations]]
+id = "review"
+name = "Review"
+type = "software.review"
+needs = ["candidate", "verification"]
+produces = ["review"]
+decider = "agent"
+
+[[stations]]
+id = "decision"
+name = "Your call"
+type = "software.decision"
+needs = ["review"]
+produces = ["approval"]
+decider = "owner"
+
+[[stations]]
+id = "pr"
+name = "Pull request"
+type = "software.publish"
+needs = ["approval"]
+produces = ["pull-request"]
+decider = "controller"
+
+[[stations]]
+id = "merged"
+name = "Merged"
+type = "software.merge"
+needs = ["pull-request"]
+produces = ["merge"]
+decider = "controller"

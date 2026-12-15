@@ -1,0 +1,9 @@
+# Version 1 is today's route. The build station names no task: the run's own task
+# (dependency-update or flaky-test) applies, as it does today.
+version = 1
+kind = "upkeep"
+name = "Upkeep"
+description = "Mostly mechanical work, such as dependency updates and flaky tests."
+
+[[stations]]
+segment = "software-delivery"

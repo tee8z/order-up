@@ -1,0 +1,12 @@
+version = 1
+
+[[nodes]]
+kind = "deterministic"
+operation = "update-lock"
+argv = ["cargo","update","-p","$crate","--precise","$version"]
+
+[[nodes]]
+kind = "agent"
+role = "implement"
+prompt = "dependency-update-v2.txt"
+max_minutes = 45

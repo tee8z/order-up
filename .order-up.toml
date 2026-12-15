@@ -1,0 +1,62 @@
+# What order up runs to verify changes to this repository. The controller reads
+# this file at the frozen base commit, so changes to it are reviewed by hand.
+version = 2
+type = "rust-workspace"
+omit = ["check"]
+
+[stages.fmt]
+name = "Formatting"
+trigger = ["quick"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "fmt", "--all", "--check"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "fuzz/**"]
+always_on = ["rust-toolchain.toml"]
+
+[stages.clippy]
+name = "Clippy"
+trigger = ["quick"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+hours = 1
+jobs_per_shard = 6
+mem_per_shard_gb = 6
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.plugin]
+name = "Paseo plugin typecheck and tests"
+trigger = ["quick"]
+argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-linux.plugin"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["plugin/**"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.test]
+name = "Workspace tests"
+trigger = ["verification"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "test", "--workspace", "--locked"]
+hours = 2
+jobs_per_shard = 6
+mem_per_shard_gb = 6
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "factory/**", "rust-toolchain.toml"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.nix-eval]
+name = "NixOS module checks"
+trigger = ["verification"]
+argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-linux.order-up-stack-modes", ".#checks.x86_64-linux.agent-tools"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 3
+paths = ["nix/**", "factory/**", "tests/**"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.flake-check]
+name = "Full NixOS VM flake checks"
+trigger = ["extended", "scheduled", "pre-release"]
+argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
+hours = 3
+exclusive = true

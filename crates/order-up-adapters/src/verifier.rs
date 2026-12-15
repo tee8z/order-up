@@ -1,0 +1,3429 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AdapterError, AdapterResult};
+use crate::github::{CommitChecksReport, GitHub};
+
+/// Verifier exit status denoting a clean repository stage failure (as opposed
+/// to verifier infrastructure failure).
+pub const STAGE_FAILED_EXIT_CODE: i32 = 20;
+
+/// Maximum byte size accepted for the privileged verifier control record.
+pub const MAX_CONTROL_RECORD_BYTES: usize = 4096;
+
+/// Maximum retained UTF-8 byte length of the sanitized diagnostic tail.
+pub const MAX_DIAGNOSTIC_TAIL_BYTES: usize = 12 * 1024;
+
+/// Maximum retained line count of the sanitized diagnostic tail.
+pub const MAX_DIAGNOSTIC_TAIL_LINES: usize = 200;
+
+/// Default sudo wrapper and verifier symlink on NixOS `builder`.
+pub const DEFAULT_SUDO_BIN: &str = "/run/wrappers/bin/sudo";
+pub const DEFAULT_VERIFIER_LINK: &str = "/run/current-system/sw/bin/paseo-factory-check";
+pub const DEFAULT_SYSTEMD_RUN_BIN: &str = "/run/current-system/sw/bin/systemd-run";
+pub const DEFAULT_SYSTEMCTL_BIN: &str = "/run/current-system/sw/bin/systemctl";
+pub const DEFAULT_GATE_CLEANUP_BIN: &str = "/run/current-system/sw/bin/lab-gate-cleanup";
+pub const VERIFIER_SYSTEMD_SLICE: &str = "app.slice";
+/// Memory ceilings applied to transient verifier units in `app.slice` so builds
+/// run outside `order-up-server.service`'s tight 512 MiB cap while staying well
+/// below host exhaustion.
+pub const VERIFIER_UNIT_MEMORY_HIGH: &str = "16G";
+pub const VERIFIER_UNIT_MEMORY_MAX: &str = "20G";
+pub const VERIFIER_UNIT_MEMORY_SWAP_MAX: &str = "4G";
+/// Grace added on top of `VerifierLimits::timeout` for systemd's `RuntimeMaxSec` backstop.
+pub const VERIFIER_RUNTIME_BACKSTOP_GRACE_SECS: u64 = 30;
+pub const BROWSER_STAGE_NAME: &str = "order-up-ui-acceptance";
+/// Synthetic stage key emitted by `order-up-verifier` when `[scope].dead_dependency_items`
+/// (or `dead_dependency_items_scheduled`) fails (`LAB-172`).
+pub const DEAD_DEPENDENCY_ITEMS_STAGE_NAME: &str = "dead-dependency-items";
+
+const SYSTEMD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SYSTEMCTL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+const SYSTEMCTL_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEMCTL_SHOW_TIMEOUT: Duration = Duration::from_secs(2);
+const GATE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+static VERIFIER_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolve the sudoers-matching immutable store path of `paseo-factory-check`
+/// (`factory.py::verifier_command`).
+pub fn resolve_default_verifier_argv() -> AdapterResult<Vec<String>> {
+    let resolved = std::fs::canonicalize(DEFAULT_VERIFIER_LINK)?;
+    Ok(vec![
+        DEFAULT_SUDO_BIN.to_string(),
+        "-k".to_string(),
+        "-n".to_string(),
+        "-u".to_string(),
+        "factory-check".to_string(),
+        resolved.to_string_lossy().into_owned(),
+    ])
+}
+
+/// Transient user systemd unit metadata attached to a wrapped verifier invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransientVerifierUnit {
+    unit: String,
+    systemctl_bin: String,
+    sudo_bin: String,
+    gate_cleanup_bin: String,
+    cgroup_dir: PathBuf,
+}
+
+/// Resolved subprocess invocation for [`FactoryCheckRunner::run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifierInvocation {
+    argv: Vec<String>,
+    transient: Option<TransientVerifierUnit>,
+}
+
+/// Host systemd environment inputs used to decide whether to wrap `DEFAULT_SUDO_BIN`.
+#[derive(Debug, Clone, Copy)]
+struct SystemdWrapperEnv<'a> {
+    systemd_run_bin: Option<&'a str>,
+    systemctl_bin: Option<&'a str>,
+    gate_cleanup_bin: Option<&'a str>,
+    manager_reachable: bool,
+    supervising_service: Option<&'a str>,
+}
+
+/// Generate a unique transient unit name matching `lab-gate-cleanup`'s required
+/// pattern (`^lab-gate-[A-Za-z0-9_-]+\.service$`).
+fn next_verifier_unit_name() -> String {
+    let seq = VERIFIER_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    format!("lab-gate-verifier-{pid}-{seq}-{}.service", &nonce[..8])
+}
+
+fn verifier_unit_cgroup_dir(unit: &str) -> PathBuf {
+    // SAFETY: `getuid` is always safe.
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{VERIFIER_SYSTEMD_SLICE}/{unit}"
+    ))
+}
+
+fn cgroup_events_empty(content: &str) -> Option<bool> {
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some("populated"), Some(val), None) = (parts.next(), parts.next(), parts.next()) {
+            return Some(val == "0");
+        }
+    }
+    None
+}
+
+fn is_cgroup_drained(cgroup_dir: &Path) -> bool {
+    match std::fs::read_to_string(cgroup_dir.join("cgroup.events")) {
+        Ok(content) => cgroup_events_empty(&content).unwrap_or(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn has_user_systemd_session(
+    xdg_runtime_dir: Option<&OsStr>,
+    dbus_session_bus_address: Option<&OsStr>,
+) -> bool {
+    xdg_runtime_dir.is_some_and(|v| !v.is_empty())
+        || dbus_session_bus_address.is_some_and(|v| !v.is_empty())
+}
+
+fn is_valid_systemd_unit_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 256
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | ':'))
+}
+
+fn is_user_manager_unit(segment: &str) -> bool {
+    segment
+        .strip_prefix("user@")
+        .and_then(|rest| rest.strip_suffix(".service"))
+        .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Detect the supervising user `systemd` service unit (for example
+/// `order-up-server.service` or `paseo-factory.service`) from `/proc/self/cgroup`.
+///
+/// Only units beneath `user@<uid>.service/` are returned so `BindsTo=` always
+/// references a unit managed by the same user `systemd` instance.
+fn detect_supervising_service_from_cgroup(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let Some(cgroup_path) = line.splitn(3, ':').nth(2).map(str::trim) else {
+            continue;
+        };
+        let segments: Vec<&str> = cgroup_path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some(user_mgr_idx) = segments.iter().position(|s| is_user_manager_unit(s)) else {
+            continue;
+        };
+        for segment in segments[user_mgr_idx + 1..].iter().rev() {
+            if segment.ends_with(".service")
+                && segment.len() > ".service".len()
+                && is_valid_systemd_unit_name(segment)
+            {
+                return Some((*segment).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+    }
+}
+
+fn resolve_binary_in(name: &str, path_env: Option<&OsStr>, fallback: &str) -> Option<String> {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let fallback_path = Path::new(fallback);
+    if is_executable_file(fallback_path) {
+        return Some(fallback.to_string());
+    }
+    None
+}
+
+async fn run_bounded_output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("spawn `{program}` failed: {err}"))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(format!("wait `{program}` failed: {err}")),
+        Err(_) => Err(format!(
+            "`{program} {}` timed out after {}s",
+            args.join(" "),
+            timeout.as_secs()
+        )),
+    }
+}
+
+async fn probe_user_systemd_manager(systemctl_bin: &str, timeout: Duration) -> bool {
+    match run_bounded_output(
+        systemctl_bin,
+        &["--user", "show", "--property=Version"],
+        timeout,
+    )
+    .await
+    {
+        Ok(output) => output.status.success(),
+        Err(_) => false,
+    }
+}
+
+/// Wrap the production `sudo` verifier command in a transient `systemd-run --user`
+/// unit under `app.slice` so heavy builds run outside `order-up-server.service`'s
+/// tight `MemoryMax` cgroup.
+///
+/// Requires `systemd-run`, `systemctl`, and `lab-gate-cleanup` to be resolvable
+/// and the user systemd manager to be reachable; otherwise falls back to direct
+/// execution. Uses `lab-gate-verifier-<id>.service` so `lab-gate-cleanup` can
+/// drain cross-UID `factory-check` descendants on `ExecStopPost` and teardown.
+fn wrap_verifier_argv_with(
+    argv: &[String],
+    env: SystemdWrapperEnv<'_>,
+    timeout: Duration,
+    unit_name: impl FnOnce() -> String,
+) -> VerifierInvocation {
+    let is_default_sudo = argv.first().map(String::as_str) == Some(DEFAULT_SUDO_BIN);
+    if !is_default_sudo || !env.manager_reachable {
+        return VerifierInvocation {
+            argv: argv.to_vec(),
+            transient: None,
+        };
+    }
+    let (Some(systemd_run), Some(systemctl), Some(gate_cleanup)) =
+        (env.systemd_run_bin, env.systemctl_bin, env.gate_cleanup_bin)
+    else {
+        return VerifierInvocation {
+            argv: argv.to_vec(),
+            transient: None,
+        };
+    };
+
+    let unit = unit_name();
+    let runtime_max_secs = timeout
+        .as_secs()
+        .saturating_add(VERIFIER_RUNTIME_BACKSTOP_GRACE_SECS);
+    let mut wrapped = Vec::with_capacity(argv.len() + 31);
+    wrapped.push(systemd_run.to_string());
+    wrapped.push("--user".to_string());
+    wrapped.push("--wait".to_string());
+    wrapped.push("--pipe".to_string());
+    wrapped.push("--collect".to_string());
+    wrapped.push("--quiet".to_string());
+    wrapped.push("--expand-environment=no".to_string());
+    wrapped.push(format!("--slice={VERIFIER_SYSTEMD_SLICE}"));
+    wrapped.push(format!("--unit={unit}"));
+    wrapped.push("-p".to_string());
+    wrapped.push("MemoryAccounting=yes".to_string());
+    wrapped.push("-p".to_string());
+    wrapped.push(format!("MemoryHigh={VERIFIER_UNIT_MEMORY_HIGH}"));
+    wrapped.push("-p".to_string());
+    wrapped.push(format!("MemoryMax={VERIFIER_UNIT_MEMORY_MAX}"));
+    wrapped.push("-p".to_string());
+    wrapped.push(format!("MemorySwapMax={VERIFIER_UNIT_MEMORY_SWAP_MAX}"));
+    wrapped.push("-p".to_string());
+    wrapped.push("KillMode=control-group".to_string());
+    wrapped.push("-p".to_string());
+    wrapped.push("TimeoutStopSec=15s".to_string());
+    wrapped.push("-p".to_string());
+    wrapped.push(format!("RuntimeMaxSec={runtime_max_secs}s"));
+    if let Some(service) = env.supervising_service {
+        wrapped.push("-p".to_string());
+        wrapped.push(format!("BindsTo={service}"));
+        wrapped.push("-p".to_string());
+        wrapped.push(format!("After={service}"));
+    }
+    wrapped.push("-p".to_string());
+    wrapped.push(format!(
+        "ExecStopPost=-{DEFAULT_SUDO_BIN} -k -n {gate_cleanup} --unit {unit}"
+    ));
+    wrapped.push("--".to_string());
+    wrapped.extend(argv.iter().cloned());
+
+    let cgroup_dir = verifier_unit_cgroup_dir(&unit);
+    VerifierInvocation {
+        argv: wrapped,
+        transient: Some(TransientVerifierUnit {
+            unit,
+            systemctl_bin: systemctl.to_string(),
+            sudo_bin: DEFAULT_SUDO_BIN.to_string(),
+            gate_cleanup_bin: gate_cleanup.to_string(),
+            cgroup_dir,
+        }),
+    }
+}
+
+async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> VerifierInvocation {
+    if argv.first().map(String::as_str) != Some(DEFAULT_SUDO_BIN) {
+        return VerifierInvocation {
+            argv: argv.to_vec(),
+            transient: None,
+        };
+    }
+    let has_session = has_user_systemd_session(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+    );
+    if !has_session {
+        return VerifierInvocation {
+            argv: argv.to_vec(),
+            transient: None,
+        };
+    }
+    let path_env = std::env::var_os("PATH");
+    let systemd_run =
+        resolve_binary_in("systemd-run", path_env.as_deref(), DEFAULT_SYSTEMD_RUN_BIN);
+    let systemctl = resolve_binary_in("systemctl", path_env.as_deref(), DEFAULT_SYSTEMCTL_BIN);
+    let gate_cleanup = resolve_binary_in(
+        "lab-gate-cleanup",
+        path_env.as_deref(),
+        DEFAULT_GATE_CLEANUP_BIN,
+    )
+    .map(|p| {
+        std::fs::canonicalize(&p)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or(p)
+    });
+    let (Some(systemd_run_bin), Some(systemctl_bin), Some(gate_cleanup_bin)) =
+        (systemd_run, systemctl, gate_cleanup)
+    else {
+        return VerifierInvocation {
+            argv: argv.to_vec(),
+            transient: None,
+        };
+    };
+    let manager_reachable = probe_user_systemd_manager(&systemctl_bin, SYSTEMD_PROBE_TIMEOUT).await;
+    if !manager_reachable {
+        return VerifierInvocation {
+            argv: argv.to_vec(),
+            transient: None,
+        };
+    }
+    let supervising_service = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|content| detect_supervising_service_from_cgroup(&content));
+
+    wrap_verifier_argv_with(
+        argv,
+        SystemdWrapperEnv {
+            systemd_run_bin: Some(&systemd_run_bin),
+            systemctl_bin: Some(&systemctl_bin),
+            gate_cleanup_bin: Some(&gate_cleanup_bin),
+            manager_reachable,
+            supervising_service: supervising_service.as_deref(),
+        },
+        timeout,
+        next_verifier_unit_name,
+    )
+}
+
+/// Request envelope serialized to `paseo-factory-check` over stdin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifierRequest {
+    pub head: String,
+    #[serde(default = "default_phase")]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub expected_stages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BTreeMap<String, i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i32>,
+    /// Additional verifier-specific fields (bundle path, target spec, jobs, etc.).
+    #[serde(flatten)]
+    pub payload: serde_json::Map<String, Value>,
+}
+
+fn default_phase() -> String {
+    "verification".to_string()
+}
+
+/// Resource and wall-clock limits enforced while supervising one verifier run.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifierLimits {
+    pub timeout: Duration,
+    pub max_log_bytes: u64,
+    pub poll_interval: Duration,
+    pub structured_control: bool,
+}
+
+impl Default for VerifierLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(3600),
+            max_log_bytes: 64 * 1024 * 1024,
+            poll_interval: Duration::from_millis(250),
+            structured_control: true,
+        }
+    }
+}
+
+/// Validated red-to-green regression proof evidence returned by `phase = "regression-proof"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegressionProofEvidence {
+    pub test: String,
+    pub workspace: String,
+    pub baseline_outcome: String,
+    pub candidate_outcome: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_paths: Vec<String>,
+}
+
+/// Validated static verification-bootstrap evidence returned by `phase = "bootstrap-verify"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapVerifyEvidence {
+    pub manifest_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pillars: Vec<String>,
+}
+
+/// Validated evidence returned by a structured verifier execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerificationEvidence {
+    pub head: String,
+    pub phase: String,
+    pub passed: bool,
+    pub failed_stage: Option<String>,
+    pub tail: String,
+    pub part: Option<i64>,
+    pub peak_bytes: Option<i64>,
+    pub staging_observed_at: Option<f64>,
+    pub browser_error: Option<String>,
+    pub browser: Option<BTreeMap<String, i64>>,
+    pub browser_checkout: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_stages: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_durations_ms: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_phases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_proof: Option<RegressionProofEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_verify: Option<BootstrapVerifyEvidence>,
+}
+
+/// Outcome of one verifier execution.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerificationOutcome {
+    /// Exit code `0`; includes structured evidence when structured mode was enabled.
+    Passed(Option<VerificationEvidence>),
+    /// Exit code `20` (`STAGE_FAILED`); always carries validated structured evidence.
+    StageFailed(VerificationEvidence),
+}
+
+/// Decode retained browser-checkout directory identity (`browser.py::checkout_identity`).
+pub fn parse_browser_checkout_identity(
+    name: &str,
+) -> AdapterResult<(u8, Option<i32>, Option<i32>)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^([123])(?:-([1-9][0-9]{0,9}))?(?:-verification-([1-9][0-9]{0,9}))?$")
+            .expect("valid browser checkout regex")
+    });
+    let caps = re
+        .captures(name)
+        .ok_or_else(|| AdapterError::malformed("Invalid browser checkout name"))?;
+    let attempt: u8 = caps[1]
+        .parse()
+        .map_err(|_| AdapterError::malformed("Invalid browser checkout name"))?;
+    let round = match caps.get(2) {
+        Some(m) => {
+            let n: i64 = m
+                .as_str()
+                .parse()
+                .map_err(|_| AdapterError::malformed("Invalid browser checkout round or replay"))?;
+            if n > i32::MAX as i64 {
+                return Err(AdapterError::malformed(
+                    "Invalid browser checkout round or replay",
+                ));
+            }
+            Some(n as i32)
+        }
+        None => None,
+    };
+    let generation = match caps.get(3) {
+        Some(m) => {
+            let n: i64 = m
+                .as_str()
+                .parse()
+                .map_err(|_| AdapterError::malformed("Invalid browser checkout round or replay"))?;
+            if !(2..=i32::MAX as i64).contains(&n) {
+                return Err(AdapterError::malformed(
+                    "Invalid browser checkout round or replay",
+                ));
+            }
+            Some(n as i32)
+        }
+        None => None,
+    };
+    Ok((attempt, round, generation))
+}
+
+/// Strip ANSI CSI/OSC escape sequences, drop non-printable characters except
+/// `\n` and `\t`, keep at most 200 lines, and cap to `<= 12 KiB` of UTF-8.
+pub fn strip_ansi_and_bound_tail(raw: &[u8]) -> String {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let ansi_re = ANSI_RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .expect("valid ANSI regex")
+    });
+    let decoded = String::from_utf8_lossy(raw);
+    let stripped = ansi_re.replace_all(&decoded, "");
+    let clean: String = stripped
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    let lines: Vec<&str> = clean.lines().collect();
+    let start_idx = lines.len().saturating_sub(MAX_DIAGNOSTIC_TAIL_LINES);
+    let joined = lines[start_idx..].join("\n");
+    if joined.len() <= MAX_DIAGNOSTIC_TAIL_BYTES {
+        return joined;
+    }
+    // Slice from the tail on a valid UTF-8 character boundary.
+    let mut byte_start = joined.len() - MAX_DIAGNOSTIC_TAIL_BYTES;
+    while !joined.is_char_boundary(byte_start) {
+        byte_start += 1;
+    }
+    joined[byte_start..].to_string()
+}
+
+/// Read the verifier's declared diagnostic byte range `[begin, end]` from the
+/// run log (`verification_result.py::diagnostic_tail`).
+pub fn read_diagnostic_tail(
+    log_file: &mut File,
+    log_start: u64,
+    log_end: u64,
+    begin: Option<u64>,
+    end: Option<u64>,
+) -> AdapterResult<String> {
+    match (begin, end) {
+        (None, None) => Ok(String::new()),
+        (Some(b), Some(e)) => {
+            if b < log_start || b > e || e > log_end {
+                return Err(AdapterError::malformed(
+                    "Invalid diagnostic range in verifier result",
+                ));
+            }
+            let read_from = b.max(e.saturating_sub(MAX_DIAGNOSTIC_TAIL_BYTES as u64));
+            let to_read = (e - read_from) as usize;
+            log_file.seek(SeekFrom::Start(read_from))?;
+            let mut buf = vec![0u8; to_read];
+            log_file.read_exact(&mut buf)?;
+            Ok(strip_ansi_and_bound_tail(&buf))
+        }
+        _ => Err(AdapterError::malformed(
+            "Invalid diagnostic range in verifier result",
+        )),
+    }
+}
+
+/// Validate a bounded verifier control record against the request and exit code
+/// (`verification_result.py::read`).
+pub fn parse_control_record(
+    raw: &[u8],
+    log_file: &mut File,
+    log_start: u64,
+    log_end: u64,
+    request: &VerifierRequest,
+    exit_code: i32,
+) -> AdapterResult<VerificationEvidence> {
+    if raw.is_empty() || raw.len() > MAX_CONTROL_RECORD_BYTES {
+        return Err(AdapterError::malformed(
+            "Missing or oversized verifier result",
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(raw)
+        .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        AdapterError::malformed("Verifier result does not match the request or exit status")
+    })?;
+
+    let passed = obj.get("passed").and_then(Value::as_bool);
+    let head = obj.get("head").and_then(Value::as_str);
+    let phase = obj.get("phase").and_then(Value::as_str);
+    if head != Some(request.head.as_str())
+        || phase != Some(request.phase.as_str())
+        || passed != Some(exit_code == 0)
+        || (exit_code != 0 && exit_code != STAGE_FAILED_EXIT_CODE)
+    {
+        return Err(AdapterError::malformed(
+            "Verifier result does not match the request or exit status",
+        ));
+    }
+
+    let failed_stage = match obj.get("failed_stage") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => {
+            return Err(AdapterError::malformed(
+                "Unexpected stage in verifier result",
+            ));
+        }
+    };
+    if exit_code == 0 {
+        if failed_stage.is_some() {
+            return Err(AdapterError::malformed(
+                "Unexpected stage in verifier result",
+            ));
+        }
+    } else {
+        let Some(ref stage) = failed_stage else {
+            return Err(AdapterError::malformed(
+                "Unexpected stage in verifier result",
+            ));
+        };
+        let stage_unset = request.payload.get("stage").is_none_or(Value::is_null);
+        let only_unset = request.payload.get("only").is_none_or(Value::is_null);
+        let allowed_dead_dep_stage = stage == DEAD_DEPENDENCY_ITEMS_STAGE_NAME
+            && stage_unset
+            && ((request.phase == "verification" && request.part.is_none_or(|p| p == 0))
+                || (request.phase == "scheduled" && only_unset && request.part.is_none()));
+        if !request.expected_stages.contains(stage) && !allowed_dead_dep_stage {
+            return Err(AdapterError::malformed(
+                "Unexpected stage in verifier result",
+            ));
+        }
+    }
+
+    let tail = if exit_code != 0 {
+        let begin = parse_optional_u64(obj.get("output_start"))?;
+        let end = parse_optional_u64(obj.get("output_end"))?;
+        read_diagnostic_tail(log_file, log_start, log_end, begin, end)?
+    } else {
+        String::new()
+    };
+
+    let (part, peak_bytes) = if let Some(req_part) = request.part {
+        let got_part = obj.get("part").and_then(Value::as_i64).ok_or_else(|| {
+            AdapterError::malformed("Verifier result belongs to a different part")
+        })?;
+        if got_part != req_part {
+            return Err(AdapterError::malformed(
+                "Verifier result belongs to a different part",
+            ));
+        }
+        let peak = if exit_code == 0 {
+            let p = obj
+                .get("peak_bytes")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    AdapterError::malformed("Verifier part has no memory measurement")
+                })?;
+            Some(p)
+        } else {
+            None
+        };
+        (Some(got_part), peak)
+    } else if obj.contains_key("part") {
+        return Err(AdapterError::malformed(
+            "A partial verifier result cannot pass the complete gate",
+        ));
+    } else {
+        (None, None)
+    };
+
+    let staging_observed_at = if let Some(obs) = obj.get("staging") {
+        let obs_obj = obs
+            .as_object()
+            .ok_or_else(|| AdapterError::malformed("Invalid staging observation"))?;
+        let observed_at = obs_obj
+            .get("observed_at")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if exit_code != 0
+            || request.phase != "post-staging-deploy"
+            || obs_obj.get("revision").and_then(Value::as_str) != Some(request.head.as_str())
+            || obs_obj.get("target").and_then(Value::as_str) != request.target_id.as_deref()
+            || observed_at.is_none()
+        {
+            return Err(AdapterError::malformed("Invalid staging observation"));
+        }
+        observed_at
+    } else {
+        None
+    };
+
+    let mut browser_error = None;
+    let mut browser = None;
+    if let Some(err_val) = obj.get("browser_error") {
+        let err_str = err_val
+            .as_str()
+            .ok_or_else(|| AdapterError::malformed("Invalid browser infrastructure failure"))?;
+        if request.browser.is_none()
+            || exit_code != STAGE_FAILED_EXIT_CODE
+            || failed_stage.as_deref() != Some(BROWSER_STAGE_NAME)
+            || !matches!(err_str, "timeout" | "startup" | "driver")
+            || obj.contains_key("browser")
+        {
+            return Err(AdapterError::malformed(
+                "Invalid browser infrastructure failure",
+            ));
+        }
+        browser_error = Some(err_str.to_string());
+    } else if obj.contains_key("browser")
+        || (request.browser.is_some()
+            && (exit_code == 0 || failed_stage.as_deref() == Some(BROWSER_STAGE_NAME)))
+    {
+        let expected = request
+            .browser
+            .as_ref()
+            .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
+        if failed_stage.is_some() && failed_stage.as_deref() != Some(BROWSER_STAGE_NAME) {
+            return Err(AdapterError::malformed(
+                "Invalid browser acceptance evidence",
+            ));
+        }
+        let observed_obj = obj
+            .get("browser")
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
+        let expected_keys: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
+        let observed_keys: BTreeSet<&str> = observed_obj.keys().map(String::as_str).collect();
+        if expected_keys != observed_keys {
+            return Err(AdapterError::malformed(
+                "Invalid browser acceptance evidence",
+            ));
+        }
+        let mut parsed_browser = BTreeMap::new();
+        let mut any_nonzero = false;
+        for (k, max_steps) in expected {
+            let count = observed_obj
+                .get(k)
+                .and_then(Value::as_i64)
+                .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
+            if count < 0 || count > *max_steps {
+                return Err(AdapterError::malformed(
+                    "Invalid browser acceptance evidence",
+                ));
+            }
+            if count > 0 {
+                any_nonzero = true;
+            }
+            parsed_browser.insert(k.clone(), count);
+        }
+        let expected_fail = exit_code == STAGE_FAILED_EXIT_CODE
+            && failed_stage.as_deref() == Some(BROWSER_STAGE_NAME);
+        if any_nonzero != expected_fail {
+            return Err(AdapterError::malformed(
+                "Invalid browser acceptance evidence",
+            ));
+        }
+        browser = Some(parsed_browser);
+    }
+
+    let browser_checkout = if let Some(checkout_val) = obj.get("browser_checkout") {
+        let checkout_name = checkout_val.as_str().ok_or_else(|| {
+            AdapterError::malformed(
+                "The browser checkout differs from the requested attempt, round or replay",
+            )
+        })?;
+        let got_identity = parse_browser_checkout_identity(checkout_name)?;
+        let expected_identity = (
+            request.attempt.unwrap_or(0),
+            request.round,
+            request.generation,
+        );
+        if browser.is_none() || exit_code != 0 || got_identity != expected_identity {
+            return Err(AdapterError::malformed(
+                "The browser checkout differs from the requested attempt, round or replay",
+            ));
+        }
+        Some(checkout_name.to_string())
+    } else {
+        None
+    };
+
+    let skipped_stages = match obj.get("skipped_stages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) if arr.len() <= 32 => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .ok_or_else(|| {
+                        AdapterError::malformed("Invalid skipped_stages in verifier result")
+                    })?;
+                out.push(s.to_owned());
+            }
+            out
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid skipped_stages in verifier result",
+            ));
+        }
+    };
+
+    let phase_durations_ms = match obj.get("phase_durations_ms") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(map)) if map.len() <= 64 => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if k.is_empty() || k.len() > 128 {
+                    return Err(AdapterError::malformed(
+                        "Invalid phase_durations_ms key in verifier result",
+                    ));
+                }
+                let ms = v.as_u64().ok_or_else(|| {
+                    AdapterError::malformed("Invalid phase_durations_ms value in verifier result")
+                })?;
+                out.insert(k.clone(), ms);
+            }
+            out
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid phase_durations_ms in verifier result",
+            ));
+        }
+    };
+
+    let skipped_phases = match obj.get("skipped_phases") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) if arr.len() <= 64 => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .ok_or_else(|| {
+                        AdapterError::malformed("Invalid skipped_phases in verifier result")
+                    })?;
+                out.push(s.to_owned());
+            }
+            out
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid skipped_phases in verifier result",
+            ));
+        }
+    };
+
+    let regression_proof = if let Some(rp_val) = obj.get("regression_proof") {
+        let rp_obj = rp_val.as_object().ok_or_else(|| {
+            AdapterError::malformed("Invalid regression_proof in verifier result")
+        })?;
+        let test = rp_obj
+            .get("test")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| {
+                AdapterError::malformed("Invalid regression_proof in verifier result")
+            })?;
+        let workspace = rp_obj
+            .get("workspace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| {
+                AdapterError::malformed("Invalid regression_proof in verifier result")
+            })?;
+        let baseline_outcome = rp_obj
+            .get("baseline_outcome")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::malformed("Invalid regression_proof in verifier result")
+            })?;
+        let candidate_outcome = rp_obj
+            .get("candidate_outcome")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::malformed("Invalid regression_proof in verifier result")
+            })?;
+        if exit_code != 0
+            || request.phase != "regression-proof"
+            || baseline_outcome != "failed"
+            || candidate_outcome != "passed"
+        {
+            return Err(AdapterError::malformed(
+                "Invalid regression_proof in verifier result",
+            ));
+        }
+        if let Some(req_test) = request
+            .payload
+            .get("regression_test")
+            .and_then(Value::as_str)
+        {
+            if req_test != test {
+                return Err(AdapterError::malformed(
+                    "Invalid regression_proof in verifier result",
+                ));
+            }
+        }
+        if let Some(req_ws) = request
+            .payload
+            .get("regression_workspace")
+            .and_then(Value::as_str)
+        {
+            if req_ws != workspace {
+                return Err(AdapterError::malformed(
+                    "Invalid regression_proof in verifier result",
+                ));
+            }
+        }
+        let overlay_paths = match rp_obj.get("overlay_paths") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) if arr.len() <= 64 => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 512)
+                        .ok_or_else(|| {
+                            AdapterError::malformed("Invalid regression_proof in verifier result")
+                        })?;
+                    out.push(s.to_owned());
+                }
+                out
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Invalid regression_proof in verifier result",
+                ));
+            }
+        };
+        Some(RegressionProofEvidence {
+            test: test.to_owned(),
+            workspace: workspace.to_owned(),
+            baseline_outcome: baseline_outcome.to_owned(),
+            candidate_outcome: candidate_outcome.to_owned(),
+            overlay_paths,
+        })
+    } else if request.phase == "regression-proof" && exit_code == 0 {
+        return Err(AdapterError::malformed(
+            "Missing regression_proof in verifier result",
+        ));
+    } else {
+        None
+    };
+
+    let bootstrap_verify = if let Some(bv_val) = obj.get("bootstrap_verify") {
+        let bv_obj = bv_val.as_object().ok_or_else(|| {
+            AdapterError::malformed("Invalid bootstrap_verify in verifier result")
+        })?;
+        let manifest_hash = bv_obj
+            .get("manifest_hash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| {
+                AdapterError::malformed("Invalid bootstrap_verify in verifier result")
+            })?;
+        if exit_code != 0 || request.phase != "bootstrap-verify" {
+            return Err(AdapterError::malformed(
+                "Invalid bootstrap_verify in verifier result",
+            ));
+        }
+        let parse_bounded_vec = |field: &str| -> AdapterResult<Vec<String>> {
+            match bv_obj.get(field) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(arr)) if arr.len() <= 64 => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .filter(|s| !s.is_empty() && s.len() <= 512)
+                            .ok_or_else(|| {
+                                AdapterError::malformed(
+                                    "Invalid bootstrap_verify in verifier result",
+                                )
+                            })?;
+                        out.push(s.to_owned());
+                    }
+                    Ok(out)
+                }
+                _ => Err(AdapterError::malformed(
+                    "Invalid bootstrap_verify in verifier result",
+                )),
+            }
+        };
+        let stage_keys = parse_bounded_vec("stage_keys")?;
+        let browser_criteria = parse_bounded_vec("browser_criteria")?;
+        let skill_paths = parse_bounded_vec("skill_paths")?;
+        let pillars = parse_bounded_vec("pillars")?;
+        let pillar_set: BTreeSet<&str> = pillars.iter().map(String::as_str).collect();
+        let required_pillars: BTreeSet<&str> = ["launch", "doctor", "drive", "evidence", "cleanup"]
+            .into_iter()
+            .collect();
+        if stage_keys.is_empty()
+            || skill_paths.is_empty()
+            || !required_pillars.is_subset(&pillar_set)
+        {
+            return Err(AdapterError::malformed(
+                "Invalid bootstrap_verify in verifier result",
+            ));
+        }
+        Some(BootstrapVerifyEvidence {
+            manifest_hash: manifest_hash.to_owned(),
+            stage_keys,
+            browser_criteria,
+            skill_paths,
+            pillars,
+        })
+    } else if request.phase == "bootstrap-verify" && exit_code == 0 {
+        return Err(AdapterError::malformed(
+            "Missing bootstrap_verify in verifier result",
+        ));
+    } else {
+        None
+    };
+
+    Ok(VerificationEvidence {
+        head: request.head.clone(),
+        phase: request.phase.clone(),
+        passed: exit_code == 0,
+        failed_stage,
+        tail,
+        part,
+        peak_bytes,
+        staging_observed_at,
+        browser_error,
+        browser,
+        browser_checkout,
+        skipped_stages,
+        phase_durations_ms,
+        skipped_phases,
+        regression_proof,
+        bootstrap_verify,
+    })
+}
+
+fn parse_optional_u64(val: Option<&Value>) -> AdapterResult<Option<u64>> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| AdapterError::malformed("Invalid diagnostic range in verifier result")),
+        _ => Err(AdapterError::malformed(
+            "Invalid diagnostic range in verifier result",
+        )),
+    }
+}
+
+/// Async trait abstracting privileged `paseo-factory-check` execution.
+#[async_trait]
+pub trait Verifier: Send + Sync {
+    async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>>;
+
+    async fn run(
+        &self,
+        request: &VerifierRequest,
+        log_path: &Path,
+        limits: VerifierLimits,
+        cancel: CancellationToken,
+    ) -> AdapterResult<VerificationOutcome>;
+}
+
+/// Production verifier runner invoking `/run/wrappers/bin/sudo -k -n -u factory-check <verifier>`
+/// (or a custom argv in tests).
+#[derive(Debug, Clone)]
+pub struct FactoryCheckRunner {
+    argv: Vec<String>,
+}
+
+impl FactoryCheckRunner {
+    pub fn from_system_default() -> AdapterResult<Self> {
+        Ok(Self {
+            argv: resolve_default_verifier_argv()?,
+        })
+    }
+
+    pub fn with_argv(argv: Vec<String>) -> AdapterResult<Self> {
+        if argv.is_empty() {
+            return Err(AdapterError::refused(None, "Verifier argv cannot be empty"));
+        }
+        Ok(Self { argv })
+    }
+
+    pub fn argv(&self) -> &[String] {
+        &self.argv
+    }
+}
+
+#[async_trait]
+impl Verifier for FactoryCheckRunner {
+    async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>> {
+        let mut cmd = Command::new(&self.argv[0]);
+        cmd.args(&self.argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = serde_json::to_vec(&json!({ "probe": probe_name }))
+                .map_err(|err| AdapterError::malformed(format!("probe encode failed: {err}")))?;
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        }
+
+        let output =
+            match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await {
+                Ok(Ok(out)) => out,
+                Ok(Err(err)) => return Err(AdapterError::Io(err)),
+                Err(_) => {
+                    crate::command::kill_process_group(pid);
+                    return Err(AdapterError::Timeout {
+                        operation: format!("verifier probe `{probe_name}`"),
+                        timeout: Duration::from_secs(10),
+                    });
+                }
+            };
+
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let parsed: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|err| AdapterError::malformed(format!("invalid probe JSON: {err}")))?;
+        Ok(Some(parsed))
+    }
+
+    async fn run(
+        &self,
+        request: &VerifierRequest,
+        log_path: &Path,
+        limits: VerifierLimits,
+        cancel: CancellationToken,
+    ) -> AdapterResult<VerificationOutcome> {
+        if let Some(parent) = log_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut log_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(log_path)?;
+        let log_start = log_file.seek(SeekFrom::End(0))?;
+
+        let mut control_file = if limits.structured_control {
+            Some(tempfile::tempfile()?)
+        } else {
+            None
+        };
+
+        let mut request_json = serde_json::to_value(request)
+            .map_err(|err| AdapterError::malformed(format!("encode verifier request: {err}")))?;
+        if limits.structured_control {
+            if let Some(obj) = request_json.as_object_mut() {
+                obj.insert("result_format".to_string(), json!(1));
+            }
+        }
+        let request_bytes = serde_json::to_vec(&request_json)
+            .map_err(|err| AdapterError::malformed(format!("encode verifier request: {err}")))?;
+
+        let stdout_stdio = match control_file.as_ref() {
+            Some(ctrl) => Stdio::from(ctrl.try_clone()?),
+            None => Stdio::from(log_file.try_clone()?),
+        };
+        let stderr_stdio = Stdio::from(log_file.try_clone()?);
+
+        let invocation = resolve_verifier_run_invocation(&self.argv, limits.timeout).await;
+        let mut cmd = Command::new(&invocation.argv[0]);
+        cmd.args(&invocation.argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(stdout_stdio)
+            .stderr(stderr_stdio)
+            .kill_on_drop(true)
+            .process_group(0);
+
+        let deadline = Instant::now() + limits.timeout;
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+
+        if let Some(mut stdin) = child.stdin.take() {
+            enum StdinOutcome {
+                Done(std::io::Result<()>),
+                Cancelled,
+                TimedOut,
+            }
+            let stdin_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => StdinOutcome::Cancelled,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => StdinOutcome::TimedOut,
+                res = async {
+                    stdin.write_all(&request_bytes).await?;
+                    stdin.shutdown().await
+                } => StdinOutcome::Done(res),
+            };
+            drop(stdin);
+            match stdin_outcome {
+                StdinOutcome::Done(Ok(())) => {}
+                StdinOutcome::Done(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                StdinOutcome::Done(Err(err)) => {
+                    return Err(terminate_or_teardown_err(
+                        &mut child,
+                        pid,
+                        invocation.transient.as_ref(),
+                        &self.argv[0],
+                        "failed while writing stdin",
+                        AdapterError::Io(err),
+                    )
+                    .await);
+                }
+                StdinOutcome::Cancelled => {
+                    return Err(terminate_or_teardown_err(
+                        &mut child,
+                        pid,
+                        invocation.transient.as_ref(),
+                        &self.argv[0],
+                        "was cancelled during stdin delivery",
+                        AdapterError::Cancelled {
+                            operation: "verification".into(),
+                        },
+                    )
+                    .await);
+                }
+                StdinOutcome::TimedOut => {
+                    return Err(terminate_or_teardown_err(
+                        &mut child,
+                        pid,
+                        invocation.transient.as_ref(),
+                        &self.argv[0],
+                        "timed out during stdin delivery",
+                        AdapterError::Timeout {
+                            operation: "verification".into(),
+                            timeout: limits.timeout,
+                        },
+                    )
+                    .await);
+                }
+            }
+        }
+
+        let status = loop {
+            let waited = match child.try_wait() {
+                Ok(w) => w,
+                Err(err) => {
+                    return Err(terminate_or_teardown_err(
+                        &mut child,
+                        pid,
+                        invocation.transient.as_ref(),
+                        &self.argv[0],
+                        "failed while polling process status",
+                        AdapterError::Io(err),
+                    )
+                    .await);
+                }
+            };
+            if let Some(exit) = waited {
+                if let Some(ref transient) = invocation.transient {
+                    if !ensure_transient_unit_cleaned_up(transient, &exit).await {
+                        return Err(AdapterError::CommandFailed {
+                            program: self.argv[0].clone(),
+                            code: exit.code(),
+                            stderr_tail: format!(
+                                "Transient verifier unit `{}` could not be confirmed stopped and drained.",
+                                transient.unit
+                            ),
+                        });
+                    }
+                }
+                let log_now = log_file.seek(SeekFrom::End(0))?;
+                if log_now.saturating_sub(log_start) > limits.max_log_bytes {
+                    return Err(AdapterError::refused(
+                        None,
+                        format!(
+                            "Verification exceeded its {} MiB log limit",
+                            limits.max_log_bytes / (1024 * 1024)
+                        ),
+                    ));
+                }
+                break exit;
+            }
+
+            let log_now = match log_file.seek(SeekFrom::End(0)) {
+                Ok(pos) => pos,
+                Err(err) => {
+                    return Err(terminate_or_teardown_err(
+                        &mut child,
+                        pid,
+                        invocation.transient.as_ref(),
+                        &self.argv[0],
+                        "failed while checking log size",
+                        AdapterError::Io(err),
+                    )
+                    .await);
+                }
+            };
+            if log_now.saturating_sub(log_start) > limits.max_log_bytes {
+                return Err(terminate_or_teardown_err(
+                    &mut child,
+                    pid,
+                    invocation.transient.as_ref(),
+                    &self.argv[0],
+                    "exceeded its log limit",
+                    AdapterError::refused(
+                        None,
+                        format!(
+                            "Verification exceeded its {} MiB log limit",
+                            limits.max_log_bytes / (1024 * 1024)
+                        ),
+                    ),
+                )
+                .await);
+            }
+
+            if cancel.is_cancelled() {
+                return Err(terminate_or_teardown_err(
+                    &mut child,
+                    pid,
+                    invocation.transient.as_ref(),
+                    &self.argv[0],
+                    "was cancelled",
+                    AdapterError::Cancelled {
+                        operation: "verification".into(),
+                    },
+                )
+                .await);
+            }
+
+            if Instant::now() >= deadline {
+                return Err(terminate_or_teardown_err(
+                    &mut child,
+                    pid,
+                    invocation.transient.as_ref(),
+                    &self.argv[0],
+                    "timed out",
+                    AdapterError::Timeout {
+                        operation: "verification".into(),
+                        timeout: limits.timeout,
+                    },
+                )
+                .await);
+            }
+
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(limits.poll_interval) => {}
+            }
+        };
+
+        let log_end = log_file.seek(SeekFrom::End(0))?;
+        let exit_code = status.code().unwrap_or(-1);
+
+        if let Some(ref mut ctrl) = control_file {
+            if exit_code == 0 || exit_code == STAGE_FAILED_EXIT_CODE {
+                ctrl.seek(SeekFrom::Start(0))?;
+                let mut raw = Vec::new();
+                ctrl.take((MAX_CONTROL_RECORD_BYTES + 1) as u64)
+                    .read_to_end(&mut raw)?;
+                let evidence = parse_control_record(
+                    &raw,
+                    &mut log_file,
+                    log_start,
+                    log_end,
+                    request,
+                    exit_code,
+                )?;
+                return if evidence.passed {
+                    Ok(VerificationOutcome::Passed(Some(evidence)))
+                } else {
+                    Ok(VerificationOutcome::StageFailed(evidence))
+                };
+            }
+        }
+
+        if exit_code == 0 {
+            Ok(VerificationOutcome::Passed(None))
+        } else {
+            Err(AdapterError::CommandFailed {
+                program: self.argv[0].clone(),
+                code: status.code(),
+                stderr_tail: "Verification failed. The latest output is in this task's run log."
+                    .to_string(),
+            })
+        }
+    }
+}
+
+/// Polling settings for [`RemoteCiVerifier`].
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteCiVerifierConfig {
+    /// Interval between GitHub check polls.
+    pub poll_interval: Duration,
+    /// How long to wait for GitHub Actions / check suites to register after a push
+    /// before treating an empty check list as final.
+    pub initial_grace_period: Duration,
+    /// If `true`, fail verification when no GitHub checks ever register after
+    /// `initial_grace_period`. If `false` (default), repos without CI checks pass
+    /// with an explicit note.
+    pub require_checks: bool,
+    /// Return `StageFailed` as soon as any check concludes with failure rather than
+    /// waiting for all sibling checks to finish.
+    pub fail_fast: bool,
+}
+
+impl Default for RemoteCiVerifierConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(10),
+            initial_grace_period: Duration::from_secs(30),
+            require_checks: false,
+            fail_fast: true,
+        }
+    }
+}
+
+/// Rootless / cloud-runtime verifier for hosted Paseo daemons (`runtime = "remote"`).
+///
+/// Avoids host-specific `sudo -u factory-check` calls. When constructed with a
+/// [`GitHub`] client via [`RemoteCiVerifier::with_github`], polls GitHub check runs
+/// and commit statuses for the candidate commit SHA and returns real
+/// [`VerificationOutcome::Passed`] or [`VerificationOutcome::StageFailed`] evidence
+/// (feeding OrderUp's Test Health and automated CI-fix loops).
+#[derive(Clone, Default)]
+pub struct RemoteCiVerifier {
+    github: Option<Arc<dyn GitHub>>,
+    config: RemoteCiVerifierConfig,
+}
+
+impl std::fmt::Debug for RemoteCiVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCiVerifier")
+            .field("has_github", &self.github.is_some())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl RemoteCiVerifier {
+    /// Construct a no-op remote verifier (for unit tests without a GitHub backend).
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    /// Construct a remote CI verifier backed by GitHub check runs & commit statuses.
+    pub fn with_github(github: Arc<dyn GitHub>, config: RemoteCiVerifierConfig) -> Self {
+        Self {
+            github: Some(github),
+            config,
+        }
+    }
+
+    fn append_log(log_path: &Path, line: &str) {
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn evidence_passed(request: &VerifierRequest, tail: String) -> VerificationOutcome {
+        VerificationOutcome::Passed(Some(VerificationEvidence {
+            head: request.head.clone(),
+            phase: request.phase.clone(),
+            passed: true,
+            failed_stage: None,
+            tail,
+            part: None,
+            peak_bytes: None,
+            staging_observed_at: None,
+            browser_error: None,
+            browser: None,
+            browser_checkout: None,
+            skipped_stages: Vec::new(),
+            phase_durations_ms: BTreeMap::new(),
+            skipped_phases: Vec::new(),
+            regression_proof: None,
+            bootstrap_verify: None,
+        }))
+    }
+
+    fn evidence_failed(
+        request: &VerifierRequest,
+        failed_stage: String,
+        tail: String,
+    ) -> VerificationOutcome {
+        VerificationOutcome::StageFailed(VerificationEvidence {
+            head: request.head.clone(),
+            phase: request.phase.clone(),
+            passed: false,
+            failed_stage: Some(failed_stage),
+            tail,
+            part: None,
+            peak_bytes: None,
+            staging_observed_at: None,
+            browser_error: None,
+            browser: None,
+            browser_checkout: None,
+            skipped_stages: Vec::new(),
+            phase_durations_ms: BTreeMap::new(),
+            skipped_phases: Vec::new(),
+            regression_proof: None,
+            bootstrap_verify: None,
+        })
+    }
+
+    fn format_failure_tail(repo: &str, head: &str, report: &CommitChecksReport) -> String {
+        let mut lines = vec![format!(
+            "Remote GitHub CI failed for {repo}@{} ({} failed, {} passed, {} pending):",
+            &head[..head.len().min(12)],
+            report.failed.len(),
+            report.passed.len(),
+            report.pending.len(),
+        )];
+        for f in &report.failed {
+            let mut entry = format!("- {} ({})", f.name, f.conclusion);
+            if let Some(ref url) = f.details_url {
+                entry.push_str(&format!(" {url}"));
+            }
+            lines.push(entry);
+            if let Some(ref summary) = f.summary {
+                lines.push(format!("  {summary}"));
+            }
+        }
+        strip_ansi_and_bound_tail(lines.join("\n").as_bytes())
+    }
+}
+
+#[async_trait]
+impl Verifier for RemoteCiVerifier {
+    async fn probe(&self, _probe_name: &str) -> AdapterResult<Option<Value>> {
+        Ok(Some(json!({ "protocol": 2, "stages": true })))
+    }
+
+    async fn run(
+        &self,
+        request: &VerifierRequest,
+        log_path: &Path,
+        limits: VerifierLimits,
+        cancel: CancellationToken,
+    ) -> AdapterResult<VerificationOutcome> {
+        // Quick phase passes immediately in remote mode so repository CI is polled once
+        // during the primary verification phase.
+        if request.phase == "quick" {
+            let note = "Remote runtime: quick phase delegated to full repository CI verification."
+                .to_owned();
+            Self::append_log(log_path, &note);
+            return Ok(Self::evidence_passed(request, note));
+        }
+
+        let Some(ref github) = self.github else {
+            let note = "Remote runtime: verification delegated to repository CI / remote Sandbox."
+                .to_owned();
+            Self::append_log(log_path, &note);
+            return Ok(Self::evidence_passed(request, note));
+        };
+
+        let Some(repository) = request
+            .payload
+            .get("repository")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(AdapterError::refused(
+                None,
+                "RemoteCiVerifier requires `repository` in verifier request payload",
+            ));
+        };
+
+        let started = Instant::now();
+        let poll_interval = self.config.poll_interval.max(Duration::from_millis(10));
+        let mut last_status_line = String::new();
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AdapterError::Cancelled {
+                    operation: format!("remote CI verification ({repository}@{})", request.head),
+                });
+            }
+            if started.elapsed() >= limits.timeout {
+                return Err(AdapterError::Timeout {
+                    operation: format!("remote CI verification ({repository}@{})", request.head),
+                    timeout: limits.timeout,
+                });
+            }
+
+            let report = match github.commit_checks(repository, &request.head).await {
+                Ok(r) => r,
+                Err(err) if err.is_retryable() => {
+                    Self::append_log(
+                        log_path,
+                        &format!("Transient GitHub CI poll error (retrying): {err}"),
+                    );
+                    let remaining = limits.timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(AdapterError::Timeout {
+                            operation: format!(
+                                "remote CI verification ({repository}@{})",
+                                request.head
+                            ),
+                            timeout: limits.timeout,
+                        });
+                    }
+                    let backoff = match err {
+                        AdapterError::Unavailable {
+                            retry_after: Some(ra),
+                            ..
+                        } => ra.max(poll_interval),
+                        _ => poll_interval,
+                    }
+                    .min(remaining);
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(AdapterError::Cancelled {
+                                operation: format!("remote CI verification ({repository}@{})", request.head),
+                            });
+                        }
+                        _ = tokio::time::sleep(backoff) => continue,
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+
+            let status_line = format!(
+                "CI status for {repository}@{}: {} passed, {} pending, {} failed",
+                &request.head[..request.head.len().min(12)],
+                report.passed.len(),
+                report.pending.len(),
+                report.failed.len(),
+            );
+            if status_line != last_status_line {
+                Self::append_log(log_path, &status_line);
+                last_status_line = status_line;
+            }
+
+            if !report.failed.is_empty() && (self.config.fail_fast || report.pending.is_empty()) {
+                let stage = report.failed[0].name.clone();
+                let tail = Self::format_failure_tail(repository, &request.head, &report);
+                Self::append_log(log_path, &tail);
+                return Ok(Self::evidence_failed(request, stage, tail));
+            }
+
+            if report.pending.is_empty() && report.failed.is_empty() {
+                if !report.passed.is_empty() {
+                    let tail = format!(
+                        "Remote GitHub CI passed for {repository}@{} ({} checks: {}).",
+                        &request.head[..request.head.len().min(12)],
+                        report.passed.len(),
+                        report.passed.join(", "),
+                    );
+                    Self::append_log(log_path, &tail);
+                    return Ok(Self::evidence_passed(request, tail));
+                }
+                if started.elapsed() >= self.config.initial_grace_period {
+                    if self.config.require_checks {
+                        let tail = format!(
+                            "No GitHub CI checks reported for {repository}@{} after {:?}.",
+                            &request.head[..request.head.len().min(12)],
+                            self.config.initial_grace_period,
+                        );
+                        Self::append_log(log_path, &tail);
+                        return Ok(Self::evidence_failed(
+                            request,
+                            "ci-missing".to_owned(),
+                            tail,
+                        ));
+                    }
+                    let tail = format!(
+                        "No GitHub CI checks configured for {repository}@{}; passing remote verification.",
+                        &request.head[..request.head.len().min(12)],
+                    );
+                    Self::append_log(log_path, &tail);
+                    return Ok(Self::evidence_passed(request, tail));
+                }
+            }
+
+            let remaining = limits.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(AdapterError::Timeout {
+                    operation: format!("remote CI verification ({repository}@{})", request.head),
+                    timeout: limits.timeout,
+                });
+            }
+            let sleep_for = poll_interval.min(remaining);
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AdapterError::Cancelled {
+                        operation: format!("remote CI verification ({repository}@{})", request.head),
+                    });
+                }
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+    }
+}
+
+async fn is_transient_unit_inactive_or_unloaded(transient: &TransientVerifierUnit) -> bool {
+    let args = [
+        "--user",
+        "show",
+        transient.unit.as_str(),
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+    ];
+    let Ok(out) = run_bounded_output(&transient.systemctl_bin, &args, SYSTEMCTL_SHOW_TIMEOUT).await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut load_state: Option<&str> = None;
+    let mut active_state: Option<&str> = None;
+    for line in stdout.lines() {
+        if let Some(val) = line.strip_prefix("LoadState=") {
+            load_state = Some(val.trim());
+        } else if let Some(val) = line.strip_prefix("ActiveState=") {
+            active_state = Some(val.trim());
+        }
+    }
+    matches!(load_state, Some("not-found")) || matches!(active_state, Some("inactive" | "failed"))
+}
+
+async fn stop_transient_verifier_unit(transient: &TransientVerifierUnit) -> bool {
+    let stop_args = ["--user", "stop", transient.unit.as_str()];
+    let (stop_ok, stop_err) = match run_bounded_output(
+        &transient.systemctl_bin,
+        &stop_args,
+        SYSTEMCTL_STOP_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => (true, None),
+        Ok(out) => (
+            false,
+            Some(format!(
+                "exit {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        ),
+        Err(err) => (false, Some(err)),
+    };
+
+    let (kill_ok, kill_err) = if stop_ok {
+        (false, None)
+    } else {
+        // Escalate to SIGKILL for all processes in the transient unit's cgroup.
+        let kill_args = [
+            "--user",
+            "kill",
+            "--kill-who=all",
+            "--signal=SIGKILL",
+            transient.unit.as_str(),
+        ];
+        match run_bounded_output(&transient.systemctl_bin, &kill_args, SYSTEMCTL_KILL_TIMEOUT).await
+        {
+            Ok(out) if out.status.success() => (true, None),
+            Ok(out) => (
+                false,
+                Some(format!(
+                    "exit {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            ),
+            Err(err) => (false, Some(err)),
+        }
+    };
+
+    // Always invoke the privileged gate cleanup helper to drain any cross-UID
+    // `factory-check` descendants that user `systemd` cannot signal directly.
+    let cleanup_args = [
+        "-k",
+        "-n",
+        transient.gate_cleanup_bin.as_str(),
+        "--unit",
+        transient.unit.as_str(),
+    ];
+    let (cleanup_ok, cleanup_err) =
+        match run_bounded_output(&transient.sudo_bin, &cleanup_args, GATE_CLEANUP_TIMEOUT).await {
+            Ok(out) if out.status.success() => (true, None),
+            Ok(out) => (
+                false,
+                Some(format!(
+                    "exit {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            ),
+            Err(err) => (false, Some(err)),
+        };
+
+    let cgroup_drained = is_cgroup_drained(&transient.cgroup_dir);
+    let unit_stopped =
+        stop_ok || kill_ok || is_transient_unit_inactive_or_unloaded(transient).await;
+    if cgroup_drained && unit_stopped {
+        return true;
+    }
+
+    eprintln!(
+        "warning: failed to drain transient verifier unit `{}` (cgroup_drained={}, unit_stopped={}, stop={}, kill={}, cleanup={})",
+        transient.unit,
+        cgroup_drained,
+        unit_stopped,
+        stop_err.as_deref().unwrap_or("ok"),
+        if stop_ok {
+            "skipped"
+        } else {
+            kill_err.as_deref().unwrap_or("ok")
+        },
+        if cleanup_ok {
+            "ok"
+        } else {
+            cleanup_err.as_deref().unwrap_or("failed")
+        },
+    );
+    false
+}
+
+/// Verify that a transient verifier unit is stopped and its cgroup drained after
+/// the `systemd-run` launcher exits (protecting against an externally killed or
+/// disconnected launcher leaving the service running in `app.slice`).
+async fn ensure_transient_unit_cleaned_up(
+    transient: &TransientVerifierUnit,
+    exit: &std::process::ExitStatus,
+) -> bool {
+    let abnormal_launcher_exit = exit.code().is_none();
+    if !abnormal_launcher_exit
+        && is_cgroup_drained(&transient.cgroup_dir)
+        && is_transient_unit_inactive_or_unloaded(transient).await
+    {
+        return true;
+    }
+    stop_transient_verifier_unit(transient).await
+}
+
+fn transient_teardown_error(
+    program: &str,
+    reason: &str,
+    transient: Option<&TransientVerifierUnit>,
+) -> AdapterError {
+    let unit = transient
+        .map(|t| t.unit.as_str())
+        .unwrap_or("<unknown-transient-unit>");
+    AdapterError::CommandFailed {
+        program: program.to_string(),
+        code: None,
+        stderr_tail: format!(
+            "Verification {reason} but failed to confirm teardown of transient verifier unit `{unit}`"
+        ),
+    }
+}
+
+async fn terminate_or_teardown_err(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    transient: Option<&TransientVerifierUnit>,
+    program: &str,
+    reason: &str,
+    normal_err: AdapterError,
+) -> AdapterError {
+    if terminate_verifier(child, pid, transient).await {
+        normal_err
+    } else {
+        transient_teardown_error(program, reason, transient)
+    }
+}
+
+/// Terminate and reap the verifier subprocess, and if running in a transient
+/// systemd unit, stop and drain its cgroup. Returns `true` when there is no
+/// transient unit or teardown is confirmed stopped and drained, and `false`
+/// when transient unit cleanup could not be confirmed.
+async fn terminate_verifier(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    transient: Option<&TransientVerifierUnit>,
+) -> bool {
+    // 1. Terminate and reap the launcher/direct child process FIRST so `systemd-run`
+    //    cannot finish submitting the transient unit after cleanup begins.
+    if let Some(pid) = pid {
+        if let Ok(pgid) = i32::try_from(pid) {
+            // SAFETY: child runs in its own process group created via `process_group(0)`.
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            crate::command::kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    // 2. Now that the launcher is reaped, stop the transient unit and drain
+    //    any cross-UID `factory-check` descendants from its cgroup.
+    match transient {
+        Some(transient) => stop_transient_verifier_unit(transient).await,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod remote_ci_tests {
+    use super::*;
+    use crate::github::{
+        BranchPrMatch, CheckRunSummary, CiFailureReason, CommitChecksReport, CreateDraftPrRequest,
+        FailedCheckDetail, FlakyTestMatch, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary,
+        PrLifecycleReceipt, PrMergeMethod, PullRequestView, RequiredCiReport,
+    };
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use time::OffsetDateTime;
+
+    struct ScriptedGitHub {
+        responses: Mutex<VecDeque<AdapterResult<CommitChecksReport>>>,
+    }
+
+    impl ScriptedGitHub {
+        fn new(responses: Vec<AdapterResult<CommitChecksReport>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GitHub for ScriptedGitHub {
+        async fn view_pr(&self, _url: &str) -> AdapterResult<PullRequestView> {
+            unimplemented!()
+        }
+        async fn fetch_pr_lifecycle(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _observed_at: OffsetDateTime,
+        ) -> AdapterResult<PrLifecycleReceipt> {
+            unimplemented!()
+        }
+        async fn find_branch_pr(
+            &self,
+            _repository: &str,
+            _base_ref: &str,
+            _branch: &str,
+            _head: &str,
+        ) -> AdapterResult<Option<BranchPrMatch>> {
+            unimplemented!()
+        }
+        async fn list_open_order_up_prs(
+            &self,
+            _repository: &str,
+        ) -> AdapterResult<Vec<OpenOrderUpPr>> {
+            unimplemented!()
+        }
+        async fn create_draft_pr(&self, _req: &CreateDraftPrRequest) -> AdapterResult<String> {
+            unimplemented!()
+        }
+        async fn set_commit_status(
+            &self,
+            _repository: &str,
+            _head: &str,
+            _state: &str,
+            _context: &str,
+            _description: &str,
+        ) -> AdapterResult<()> {
+            unimplemented!()
+        }
+        async fn required_ci_checks(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _head: &str,
+        ) -> AdapterResult<RequiredCiReport> {
+            unimplemented!()
+        }
+        async fn diagnose_ci_failure(
+            &self,
+            _repository: &str,
+            _head: &str,
+            _check: &CheckRunSummary,
+        ) -> AdapterResult<Option<CiFailureReason>> {
+            unimplemented!()
+        }
+        async fn owner_reviews(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _head: &str,
+            _owner: &str,
+        ) -> AdapterResult<OwnerReviewSummary> {
+            unimplemented!()
+        }
+        async fn investigate_flaky_rerun(
+            &self,
+            _repository: &str,
+            _head: &str,
+            _check: &CheckRunSummary,
+        ) -> AdapterResult<Vec<FlakyTestMatch>> {
+            unimplemented!()
+        }
+        async fn inspect_pr_for_landing(
+            &self,
+            _repository: &str,
+            _number: u64,
+        ) -> AdapterResult<LandingPrInfo> {
+            unimplemented!()
+        }
+        async fn merge_pr(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _expected_head_sha: &str,
+            _method: PrMergeMethod,
+        ) -> AdapterResult<()> {
+            unimplemented!()
+        }
+        async fn comment_pr(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _body: &str,
+        ) -> AdapterResult<()> {
+            unimplemented!()
+        }
+        async fn commit_checks(
+            &self,
+            _repository: &str,
+            _head: &str,
+        ) -> AdapterResult<CommitChecksReport> {
+            let mut guard = self.responses.lock().unwrap();
+            if guard.len() > 1 {
+                guard.pop_front().unwrap()
+            } else {
+                guard
+                    .front()
+                    .map(|r| match r {
+                        Ok(v) => Ok(v.clone()),
+                        Err(e) => Err(AdapterError::unavailable(e.to_string())),
+                    })
+                    .unwrap_or_else(|| Ok(CommitChecksReport::default()))
+            }
+        }
+    }
+
+    fn make_req(phase: &str) -> VerifierRequest {
+        let mut payload = serde_json::Map::new();
+        payload.insert("repository".into(), json!("example/buzz"));
+        VerifierRequest {
+            head: "a".repeat(40),
+            phase: phase.to_owned(),
+            target_id: Some("buzz".into()),
+            expected_stages: vec!["ci".into()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_ci_verifier_polls_pending_then_passes() {
+        let gh = Arc::new(ScriptedGitHub::new(vec![
+            Ok(CommitChecksReport {
+                passed: vec!["fmt".into()],
+                pending: vec!["cargo test".into()],
+                failed: vec![],
+            }),
+            Ok(CommitChecksReport {
+                passed: vec!["fmt".into(), "cargo test".into()],
+                pending: vec![],
+                failed: vec![],
+            }),
+        ]));
+        let verifier = RemoteCiVerifier::with_github(
+            gh,
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(15),
+                initial_grace_period: Duration::from_millis(30),
+                require_checks: true,
+                fail_fast: true,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("verify.log");
+        let out = verifier
+            .run(
+                &make_req("verification"),
+                &log_path,
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match out {
+            VerificationOutcome::Passed(Some(ev)) => {
+                assert!(ev.passed);
+                assert!(ev.tail.contains("cargo test"));
+            }
+            other => panic!("expected Passed, got {other:?}"),
+        }
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("1 passed, 1 pending, 0 failed"));
+        assert!(log.contains("Remote GitHub CI passed"));
+    }
+
+    #[tokio::test]
+    async fn remote_ci_verifier_fails_fast_with_diagnostic_tail() {
+        let gh = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport {
+            passed: vec!["fmt".into()],
+            pending: vec!["e2e".into()],
+            failed: vec![FailedCheckDetail {
+                name: "cargo test".into(),
+                conclusion: "failure".into(),
+                details_url: Some("https://github.com/example/buzz/actions/runs/1/job/2".into()),
+                summary: Some("test auth::rejects_expired FAILED".into()),
+            }],
+        })]));
+        let verifier = RemoteCiVerifier::with_github(
+            gh,
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(15),
+                initial_grace_period: Duration::from_millis(30),
+                require_checks: true,
+                fail_fast: true,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("verify.log");
+        let out = verifier
+            .run(
+                &make_req("verification"),
+                &log_path,
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match out {
+            VerificationOutcome::StageFailed(ev) => {
+                assert!(!ev.passed);
+                assert_eq!(ev.failed_stage.as_deref(), Some("cargo test"));
+                assert!(ev.tail.contains("test auth::rejects_expired FAILED"));
+            }
+            other => panic!("expected StageFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_ci_verifier_respects_require_checks_and_cancellation() {
+        let gh_empty = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport::default())]));
+        let dir = tempfile::tempdir().unwrap();
+
+        let permissive = RemoteCiVerifier::with_github(
+            gh_empty.clone(),
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(10),
+                initial_grace_period: Duration::from_millis(20),
+                require_checks: false,
+                fail_fast: true,
+            },
+        );
+        let out = permissive
+            .run(
+                &make_req("verification"),
+                &dir.path().join("perm.log"),
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out, VerificationOutcome::Passed(Some(_))));
+
+        let strict = RemoteCiVerifier::with_github(
+            gh_empty,
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(10),
+                initial_grace_period: Duration::from_millis(20),
+                require_checks: true,
+                fail_fast: true,
+            },
+        );
+        let out_strict = strict
+            .run(
+                &make_req("verification"),
+                &dir.path().join("strict.log"),
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out_strict, VerificationOutcome::StageFailed(_)));
+
+        let gh_pending = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport {
+            passed: vec![],
+            pending: vec!["build".into()],
+            failed: vec![],
+        })]));
+        let cancel_verifier = RemoteCiVerifier::with_github(
+            gh_pending,
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(200),
+                initial_grace_period: Duration::from_millis(20),
+                require_checks: true,
+                fail_fast: true,
+            },
+        );
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let err = cancel_verifier
+            .run(
+                &make_req("verification"),
+                &dir.path().join("cancel.log"),
+                VerifierLimits::default(),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AdapterError::Cancelled { .. }));
+    }
+
+    #[test]
+    fn parse_control_record_validates_regression_proof_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("run.log");
+        std::fs::write(&log_path, b"baseline failed, candidate passed\n").unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("regression_test".into(), json!("midnight_utc_boundary"));
+        let req = VerifierRequest {
+            head: "a".repeat(40),
+            phase: "regression-proof".to_owned(),
+            target_id: Some("order-up".to_owned()),
+            expected_stages: vec!["regression-proof".to_owned()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload,
+        };
+
+        let ok_record = json!({
+            "head": "a".repeat(40),
+            "phase": "regression-proof",
+            "passed": true,
+            "regression_proof": {
+                "test": "midnight_utc_boundary",
+                "workspace": ".",
+                "baseline_outcome": "failed",
+                "candidate_outcome": "passed",
+                "overlay_paths": ["tests/orders_test.rs"]
+            }
+        });
+        let ev = parse_control_record(
+            ok_record.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            34,
+            &req,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            ev.regression_proof,
+            Some(RegressionProofEvidence {
+                test: "midnight_utc_boundary".to_owned(),
+                workspace: ".".to_owned(),
+                baseline_outcome: "failed".to_owned(),
+                candidate_outcome: "passed".to_owned(),
+                overlay_paths: vec!["tests/orders_test.rs".to_owned()],
+            })
+        );
+
+        // Missing regression_proof on exit 0 must be rejected.
+        let missing = json!({
+            "head": "a".repeat(40),
+            "phase": "regression-proof",
+            "passed": true
+        });
+        assert!(parse_control_record(
+            missing.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            34,
+            &req,
+            0
+        )
+        .is_err());
+
+        // Mismatched test name must be rejected.
+        let wrong_test = json!({
+            "head": "a".repeat(40),
+            "phase": "regression-proof",
+            "passed": true,
+            "regression_proof": {
+                "test": "other_test",
+                "workspace": ".",
+                "baseline_outcome": "failed",
+                "candidate_outcome": "passed",
+                "overlay_paths": []
+            }
+        });
+        assert!(parse_control_record(
+            wrong_test.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            34,
+            &req,
+            0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_control_record_validates_phase_telemetry_parsing_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("run.log");
+        std::fs::write(&log_path, b"ok\n").unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+
+        let req = VerifierRequest {
+            head: "b".repeat(40),
+            phase: "verification".to_owned(),
+            target_id: Some("order-up".to_owned()),
+            expected_stages: vec!["gate".to_owned()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload: serde_json::Map::new(),
+        };
+
+        // 1. Valid `phase_durations_ms` and `skipped_phases` parse cleanly.
+        let valid = json!({
+            "head": "b".repeat(40),
+            "phase": "verification",
+            "passed": true,
+            "phase_durations_ms": {
+                "gate/rust": 1234,
+                "gate/lint": 56
+            },
+            "skipped_phases": ["gate/ui", "gate/nightly-soak"]
+        });
+        let ev = parse_control_record(valid.to_string().as_bytes(), &mut log_file, 0, 3, &req, 0)
+            .expect("valid phase telemetry should parse");
+        assert_eq!(
+            ev.phase_durations_ms,
+            BTreeMap::from([("gate/lint".to_owned(), 56), ("gate/rust".to_owned(), 1234),])
+        );
+        assert_eq!(ev.skipped_phases, vec!["gate/ui", "gate/nightly-soak"]);
+
+        // 2. >64 entries in `phase_durations_ms` must be rejected.
+        let mut too_many_durations = serde_json::Map::new();
+        for i in 0..65 {
+            too_many_durations.insert(format!("p{i}"), json!(1));
+        }
+        let over_dur_count = json!({
+            "head": "b".repeat(40),
+            "phase": "verification",
+            "passed": true,
+            "phase_durations_ms": too_many_durations
+        });
+        assert!(parse_control_record(
+            over_dur_count.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            3,
+            &req,
+            0
+        )
+        .is_err());
+
+        // 3. >128-byte key or empty key or negative value in `phase_durations_ms` must be rejected.
+        for bad_dur in [
+            json!({ "k".repeat(129): 10 }),
+            json!({ "": 10 }),
+            json!({ "gate/rust": -1 }),
+            json!({ "gate/rust": "fast" }),
+        ] {
+            let rec = json!({
+                "head": "b".repeat(40),
+                "phase": "verification",
+                "passed": true,
+                "phase_durations_ms": bad_dur
+            });
+            assert!(
+                parse_control_record(rec.to_string().as_bytes(), &mut log_file, 0, 3, &req, 0)
+                    .is_err(),
+                "expected rejection for {rec}"
+            );
+        }
+
+        // 4. >64 entries in `skipped_phases` must be rejected.
+        let too_many_skipped: Vec<String> = (0..65).map(|i| format!("s{i}")).collect();
+        let over_skip_count = json!({
+            "head": "b".repeat(40),
+            "phase": "verification",
+            "passed": true,
+            "skipped_phases": too_many_skipped
+        });
+        assert!(parse_control_record(
+            over_skip_count.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            3,
+            &req,
+            0
+        )
+        .is_err());
+
+        // 5. >128-byte entry or empty entry in `skipped_phases` must be rejected.
+        for bad_skip in [json!(["x".repeat(129)]), json!([""]), json!([123])] {
+            let rec = json!({
+                "head": "b".repeat(40),
+                "phase": "verification",
+                "passed": true,
+                "skipped_phases": bad_skip
+            });
+            assert!(
+                parse_control_record(rec.to_string().as_bytes(), &mut log_file, 0, 3, &req, 0)
+                    .is_err(),
+                "expected rejection for {rec}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod systemd_slice_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
+
+    const RESOLVED_CLEANUP_BIN: &str = "/nix/store/abc-lab-gate-cleanup/bin/lab-gate-cleanup";
+
+    fn default_sudo_argv() -> Vec<String> {
+        vec![
+            DEFAULT_SUDO_BIN.to_string(),
+            "-k".to_string(),
+            "-n".to_string(),
+            "-u".to_string(),
+            "factory-check".to_string(),
+            "/nix/store/abc-paseo-factory-check/bin/paseo-factory-check".to_string(),
+        ]
+    }
+
+    fn ready_env<'a>(supervising_service: Option<&'a str>) -> SystemdWrapperEnv<'a> {
+        SystemdWrapperEnv {
+            systemd_run_bin: Some(DEFAULT_SYSTEMD_RUN_BIN),
+            systemctl_bin: Some(DEFAULT_SYSTEMCTL_BIN),
+            gate_cleanup_bin: Some(RESOLVED_CLEANUP_BIN),
+            manager_reachable: true,
+            supervising_service,
+        }
+    }
+
+    #[test]
+    fn wraps_default_sudo_argv_with_lifecycle_properties_and_gate_cleanup() {
+        let argv = default_sudo_argv();
+        let unit = "lab-gate-verifier-42-1-deadbeef.service";
+        let inv = wrap_verifier_argv_with(
+            &argv,
+            ready_env(Some("order-up-server.service")),
+            Duration::from_secs(3600),
+            || unit.to_string(),
+        );
+        assert_eq!(
+            inv.transient,
+            Some(TransientVerifierUnit {
+                unit: unit.to_string(),
+                systemctl_bin: DEFAULT_SYSTEMCTL_BIN.to_string(),
+                sudo_bin: DEFAULT_SUDO_BIN.to_string(),
+                gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+                cgroup_dir: verifier_unit_cgroup_dir(unit),
+            })
+        );
+        assert_eq!(
+            inv.argv,
+            vec![
+                DEFAULT_SYSTEMD_RUN_BIN,
+                "--user",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "--quiet",
+                "--expand-environment=no",
+                "--slice=app.slice",
+                "--unit=lab-gate-verifier-42-1-deadbeef.service",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryHigh=16G",
+                "-p",
+                "MemoryMax=20G",
+                "-p",
+                "MemorySwapMax=4G",
+                "-p",
+                "KillMode=control-group",
+                "-p",
+                "TimeoutStopSec=15s",
+                "-p",
+                "RuntimeMaxSec=3630s",
+                "-p",
+                "BindsTo=order-up-server.service",
+                "-p",
+                "After=order-up-server.service",
+                "-p",
+                &format!(
+                    "ExecStopPost=-{DEFAULT_SUDO_BIN} -k -n {RESOLVED_CLEANUP_BIN} --unit {unit}"
+                ),
+                "--",
+                DEFAULT_SUDO_BIN,
+                "-k",
+                "-n",
+                "-u",
+                "factory-check",
+                "/nix/store/abc-paseo-factory-check/bin/paseo-factory-check",
+            ]
+        );
+
+        let unbound =
+            wrap_verifier_argv_with(&argv, ready_env(None), Duration::from_secs(120), || {
+                "lab-gate-verifier-42-2-cafebabe.service".to_string()
+            });
+        assert!(unbound.argv.contains(&"RuntimeMaxSec=150s".to_string()));
+        assert!(!unbound.argv.iter().any(|a| a.starts_with("BindsTo=")));
+        assert!(!unbound.argv.iter().any(|a| a.starts_with("After=")));
+        assert!(unbound
+            .argv
+            .iter()
+            .any(|a| a.starts_with("ExecStopPost=-/run/wrappers/bin/sudo -k -n ")));
+    }
+
+    #[test]
+    fn detect_supervising_service_from_cgroup_parses_user_services_only() {
+        assert_eq!(
+            detect_supervising_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/order-up-server.service\n"
+            )
+            .as_deref(),
+            Some("order-up-server.service")
+        );
+        assert_eq!(
+            detect_supervising_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo-factory.service/worker\n"
+            )
+            .as_deref(),
+            Some("paseo-factory.service")
+        );
+        // System services and scopes must never be used as user BindsTo targets.
+        assert_eq!(
+            detect_supervising_service_from_cgroup("0::/system.slice/order-up-server.service\n"),
+            None
+        );
+        assert_eq!(
+            detect_supervising_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_supervising_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/session-1.scope\n"
+            ),
+            None
+        );
+        assert_eq!(detect_supervising_service_from_cgroup(""), None);
+    }
+
+    #[test]
+    fn does_not_wrap_non_sudo_verifier_argv() {
+        let custom = vec!["sh".to_string(), "/tmp/fake-verifier.sh".to_string()];
+        let inv = wrap_verifier_argv_with(
+            &custom,
+            ready_env(Some("order-up-server.service")),
+            Duration::from_secs(600),
+            || panic!("unit name generator must not run for custom verifiers"),
+        );
+        assert_eq!(inv.argv, custom);
+        assert_eq!(inv.transient, None);
+
+        let relative_sudo = vec![
+            "sudo".to_string(),
+            "-n".to_string(),
+            "/tmp/verifier".to_string(),
+        ];
+        let inv_rel = wrap_verifier_argv_with(
+            &relative_sudo,
+            ready_env(Some("order-up-server.service")),
+            Duration::from_secs(600),
+            || panic!("unit name generator must not run for non-default sudo path"),
+        );
+        assert_eq!(inv_rel.argv, relative_sudo);
+        assert_eq!(inv_rel.transient, None);
+    }
+
+    #[test]
+    fn does_not_wrap_when_binaries_missing_or_manager_unreachable() {
+        let argv = default_sudo_argv();
+
+        let no_systemd_run = wrap_verifier_argv_with(
+            &argv,
+            SystemdWrapperEnv {
+                systemd_run_bin: None,
+                ..ready_env(Some("order-up-server.service"))
+            },
+            Duration::from_secs(600),
+            || panic!("unit name generator must not run without systemd-run"),
+        );
+        assert_eq!(no_systemd_run.argv, argv);
+        assert_eq!(no_systemd_run.transient, None);
+
+        let no_systemctl = wrap_verifier_argv_with(
+            &argv,
+            SystemdWrapperEnv {
+                systemctl_bin: None,
+                ..ready_env(Some("order-up-server.service"))
+            },
+            Duration::from_secs(600),
+            || panic!("unit name generator must not run without systemctl"),
+        );
+        assert_eq!(no_systemctl.argv, argv);
+        assert_eq!(no_systemctl.transient, None);
+
+        let no_gate_cleanup = wrap_verifier_argv_with(
+            &argv,
+            SystemdWrapperEnv {
+                gate_cleanup_bin: None,
+                ..ready_env(Some("order-up-server.service"))
+            },
+            Duration::from_secs(600),
+            || panic!("unit name generator must not run without lab-gate-cleanup"),
+        );
+        assert_eq!(no_gate_cleanup.argv, argv);
+        assert_eq!(no_gate_cleanup.transient, None);
+
+        let unreachable_manager = wrap_verifier_argv_with(
+            &argv,
+            SystemdWrapperEnv {
+                manager_reachable: false,
+                ..ready_env(Some("order-up-server.service"))
+            },
+            Duration::from_secs(600),
+            || panic!("unit name generator must not run when user manager is unreachable"),
+        );
+        assert_eq!(unreachable_manager.argv, argv);
+        assert_eq!(unreachable_manager.transient, None);
+
+        assert!(!has_user_systemd_session(None, None));
+        assert!(!has_user_systemd_session(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
+        assert!(has_user_systemd_session(
+            Some(OsStr::new("/run/user/1000")),
+            None
+        ));
+        assert!(has_user_systemd_session(
+            None,
+            Some(OsStr::new("unix:path=/run/user/1000/bus"))
+        ));
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        // Write & chmod inside a short-lived child process so the multi-threaded
+        // test parent never opens a writable fd to this inode (preventing Linux
+        // ETXTBSY when a sibling test thread forks concurrently before exec).
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 0755 \"$1\"",
+                "_",
+            ])
+            .arg(&path)
+            .arg(body)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn /bin/sh to write test script");
+        assert!(
+            out.status.success(),
+            "write_exec_script({}) failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_user_systemd_manager_handles_success_failure_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            write_exec_script(dir.path(), name, body)
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let ok_bin = make_script("systemctl-ok", "#!/bin/sh\necho Version=260.5\nexit 0\n");
+        let fail_bin = make_script(
+            "systemctl-fail",
+            "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n",
+        );
+        let slow_bin = make_script("systemctl-slow", "#!/bin/sh\nsleep 5\nexit 0\n");
+
+        assert!(probe_user_systemd_manager(&ok_bin, Duration::from_secs(2)).await);
+        assert!(!probe_user_systemd_manager(&fail_bin, Duration::from_secs(2)).await);
+        assert!(!probe_user_systemd_manager(&slow_bin, Duration::from_millis(100)).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_transient_verifier_unit_escalates_and_drains_cgroup() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("calls.log");
+        let cgroup_dir = dir.path().join("cgroup-1");
+        std::fs::create_dir_all(&cgroup_dir).unwrap();
+        std::fs::write(cgroup_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+
+        let systemctl_path = write_exec_script(
+            dir.path(),
+            "fake-systemctl",
+            &format!(
+                r#"#!/bin/sh
+echo "systemctl $*" >> "{}"
+case "$2" in
+  stop) exit 1 ;;
+  kill) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+                log_path.display()
+            ),
+        );
+
+        // Fake sudo drains cgroup.events to populated 0.
+        let sudo_drain_path = write_exec_script(
+            dir.path(),
+            "fake-sudo-drain",
+            &format!(
+                r#"#!/bin/sh
+echo "sudo $*" >> "{}"
+printf "populated 0\nfrozen 0\n" > "{}/cgroup.events"
+exit 0
+"#,
+                log_path.display(),
+                cgroup_dir.display()
+            ),
+        );
+
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-test-1.service".to_string(),
+            systemctl_bin: systemctl_path.to_string_lossy().into_owned(),
+            sudo_bin: sudo_drain_path.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: cgroup_dir.clone(),
+        };
+        assert!(stop_transient_verifier_unit(&transient).await);
+
+        let calls = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "systemctl --user stop lab-gate-verifier-test-1.service",
+                "systemctl --user kill --kill-who=all --signal=SIGKILL lab-gate-verifier-test-1.service",
+                &format!(
+                    "sudo -k -n {RESOLVED_CLEANUP_BIN} --unit lab-gate-verifier-test-1.service"
+                ),
+            ]
+        );
+
+        // If cgroup remains populated even after stop/kill/cleanup, return false.
+        let stuck_cgroup = dir.path().join("cgroup-stuck");
+        std::fs::create_dir_all(&stuck_cgroup).unwrap();
+        std::fs::write(
+            stuck_cgroup.join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+        let sudo_noop = write_exec_script(dir.path(), "fake-sudo-noop", "#!/bin/sh\nexit 0\n");
+        let stuck = TransientVerifierUnit {
+            unit: "lab-gate-verifier-test-2.service".to_string(),
+            systemctl_bin: systemctl_path.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: stuck_cgroup,
+        };
+        assert!(!stop_transient_verifier_unit(&stuck).await);
+
+        // If stop and kill fail because the unit already unloaded and cgroup dir is absent, return true.
+        let unloaded_systemctl = write_exec_script(
+            dir.path(),
+            "fake-systemctl-unloaded",
+            "#!/bin/sh\ncase \"$2\" in\n  show) printf 'LoadState=not-found\\nActiveState=inactive\\n'; exit 0 ;;\n  *) exit 5 ;;\nesac\n",
+        );
+        let unloaded = TransientVerifierUnit {
+            unit: "lab-gate-verifier-test-3.service".to_string(),
+            systemctl_bin: unloaded_systemctl.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-missing"),
+        };
+        assert!(stop_transient_verifier_unit(&unloaded).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_verifier_reaps_launcher_before_stopping_transient_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let order_log = dir.path().join("order.log");
+        let ready_file = dir.path().join("ready");
+
+        // Fake `systemd-run` launcher: traps SIGTERM, writes "launcher-exited" before exiting.
+        let launcher_script = write_exec_script(
+            dir.path(),
+            "fake-launcher",
+            &format!(
+                r#"#!/bin/sh
+trap 'echo launcher-exited >> "{}"; exit 0' TERM
+touch "{}"
+sleep 30 &
+wait $!
+"#,
+                order_log.display(),
+                ready_file.display()
+            ),
+        );
+
+        let systemctl_script = write_exec_script(
+            dir.path(),
+            "fake-systemctl",
+            &format!(
+                "#!/bin/sh\necho \"systemctl-$2\" >> \"{}\"\nexit 0\n",
+                order_log.display()
+            ),
+        );
+
+        let sudo_script = write_exec_script(
+            dir.path(),
+            "fake-sudo",
+            &format!(
+                "#!/bin/sh\necho sudo-cleanup >> \"{}\"\nexit 0\n",
+                order_log.display()
+            ),
+        );
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&launcher_script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        // Wait until the launcher has installed its SIGTERM trap.
+        for _ in 0..100 {
+            if ready_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_file.exists(), "launcher did not become ready");
+
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-order-1.service".to_string(),
+            systemctl_bin: systemctl_script.to_string_lossy().into_owned(),
+            sudo_bin: sudo_script.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-missing"),
+        };
+
+        assert!(terminate_verifier(&mut child, pid, Some(&transient)).await);
+
+        let events: Vec<String> = std::fs::read_to_string(&order_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            events,
+            vec!["launcher-exited", "systemctl-stop", "sudo-cleanup"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_or_teardown_err_surfaces_command_failed_when_cleanup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let systemctl_ok = write_exec_script(dir.path(), "systemctl-ok", "#!/bin/sh\nexit 0\n");
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        // Populated cgroup causes stop_transient_verifier_unit -> false -> CommandFailed.
+        let stuck_cgroup = dir.path().join("cgroup-stuck");
+        std::fs::create_dir_all(&stuck_cgroup).unwrap();
+        std::fs::write(
+            stuck_cgroup.join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+        let stuck_transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-stuck-1.service".to_string(),
+            systemctl_bin: systemctl_ok.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: stuck_cgroup,
+        };
+
+        let mut child1 = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid1 = child1.id();
+        let err = terminate_or_teardown_err(
+            &mut child1,
+            pid1,
+            Some(&stuck_transient),
+            DEFAULT_SUDO_BIN,
+            "was cancelled",
+            AdapterError::Cancelled {
+                operation: "verification".into(),
+            },
+        )
+        .await;
+        match err {
+            AdapterError::CommandFailed {
+                program,
+                code,
+                stderr_tail,
+            } => {
+                assert_eq!(program, DEFAULT_SUDO_BIN);
+                assert_eq!(code, None);
+                assert!(stderr_tail.contains("was cancelled"));
+                assert!(stderr_tail.contains("lab-gate-verifier-stuck-1.service"));
+            }
+            other => panic!("expected CommandFailed on failed teardown, got {other:?}"),
+        }
+
+        // Drained cgroup preserves the original Cancelled error.
+        let drained_transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-clean-1.service".to_string(),
+            systemctl_bin: systemctl_ok.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-missing"),
+        };
+        let mut child2 = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid2 = child2.id();
+        let ok_err = terminate_or_teardown_err(
+            &mut child2,
+            pid2,
+            Some(&drained_transient),
+            DEFAULT_SUDO_BIN,
+            "was cancelled",
+            AdapterError::Cancelled {
+                operation: "verification".into(),
+            },
+        )
+        .await;
+        assert!(matches!(ok_err, AdapterError::Cancelled { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_transient_unit_cleaned_up_stops_still_active_unit_after_launcher_exit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls_log = dir.path().join("calls.log");
+        let systemctl_script = write_exec_script(
+            dir.path(),
+            "fake-systemctl",
+            &format!(
+                r#"#!/bin/sh
+echo "$2" >> "{}"
+case "$2" in
+  show) printf 'LoadState=loaded\nActiveState=active\n'; exit 0 ;;
+  stop) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+                calls_log.display()
+            ),
+        );
+
+        let sudo_script = write_exec_script(
+            dir.path(),
+            "fake-sudo",
+            &format!(
+                "#!/bin/sh\necho cleanup >> \"{}\"\nexit 0\n",
+                calls_log.display()
+            ),
+        );
+
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-active-1.service".to_string(),
+            systemctl_bin: systemctl_script.to_string_lossy().into_owned(),
+            sudo_bin: sudo_script.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-missing"),
+        };
+
+        // Even on exit code 0, if the unit is still active, stop + cleanup must run.
+        let ok_status = std::process::ExitStatus::from_raw(0);
+        assert!(ensure_transient_unit_cleaned_up(&transient, &ok_status).await);
+        let calls: Vec<String> = std::fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(calls, vec!["show", "stop", "cleanup"]);
+
+        // On signal-terminated launcher (abnormal exit), stop + cleanup run immediately.
+        std::fs::write(&calls_log, "").unwrap();
+        let sigterm_status = std::process::ExitStatus::from_raw(libc::SIGTERM);
+        assert!(ensure_transient_unit_cleaned_up(&transient, &sigterm_status).await);
+        let sig_calls: Vec<String> = std::fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(sig_calls, vec!["stop", "cleanup"]);
+    }
+
+    #[test]
+    fn next_verifier_unit_name_matches_lab_gate_cleanup_pattern() {
+        let gate_unit_re = Regex::new(r"^lab-gate-[A-Za-z0-9_-]+\.service$").unwrap();
+        let mut seen = BTreeSet::new();
+        for _ in 0..32 {
+            let name = next_verifier_unit_name();
+            assert!(
+                name.starts_with("lab-gate-verifier-"),
+                "unexpected unit prefix: {name}"
+            );
+            assert!(
+                gate_unit_re.is_match(&name),
+                "unit name does not match lab-gate-cleanup regex: {name}"
+            );
+            assert!(name.len() < 128, "unit name too long: {name}");
+            assert!(seen.insert(name), "duplicate verifier unit name generated");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_in_prefers_executable_path_entry_then_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_dir = dir.path().join("bin");
+        let nonexec_dir = dir.path().join("nonexec");
+        let fallback_dir = dir.path().join("fallback");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&nonexec_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let nonexec_bin = nonexec_dir.join("systemd-run");
+        std::fs::write(&nonexec_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&nonexec_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_bin = path_dir.join("systemd-run");
+        std::fs::write(&path_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fallback_bin = fallback_dir.join("systemd-run");
+        std::fs::write(&fallback_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fallback_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let combined_path = std::env::join_paths([&nonexec_dir, &path_dir]).unwrap();
+        assert_eq!(
+            resolve_binary_in(
+                "systemd-run",
+                Some(combined_path.as_os_str()),
+                fallback_bin.to_str().unwrap(),
+            ),
+            Some(path_bin.to_string_lossy().into_owned())
+        );
+
+        let only_nonexec = std::env::join_paths([&nonexec_dir]).unwrap();
+        assert_eq!(
+            resolve_binary_in(
+                "systemd-run",
+                Some(only_nonexec.as_os_str()),
+                fallback_bin.to_str().unwrap(),
+            ),
+            Some(fallback_bin.to_string_lossy().into_owned())
+        );
+
+        let missing_fallback = dir.path().join("does-not-exist");
+        assert_eq!(
+            resolve_binary_in(
+                "systemd-run",
+                Some(only_nonexec.as_os_str()),
+                missing_fallback.to_str().unwrap(),
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_delivery_respects_timeout_and_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ignore-stdin.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = FactoryCheckRunner::with_argv(vec![
+            "sh".to_string(),
+            script.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        // Payload larger than the 64 KiB Linux pipe buffer so write_all blocks
+        // while the child sleeps without reading stdin.
+        let mut payload = serde_json::Map::new();
+        payload.insert("padding".to_string(), json!("x".repeat(256 * 1024)));
+        let req = VerifierRequest {
+            head: "a".repeat(40),
+            phase: "verification".to_string(),
+            target_id: Some("order-up".to_string()),
+            expected_stages: vec!["test".to_string()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload,
+        };
+
+        let timeout_err = runner
+            .run(
+                &req,
+                &dir.path().join("timeout.log"),
+                VerifierLimits {
+                    timeout: Duration::from_millis(120),
+                    poll_interval: Duration::from_millis(25),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(timeout_err, AdapterError::Timeout { .. }),
+            "expected Timeout during blocked stdin write, got {timeout_err:?}"
+        );
+
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+        let cancel_err = runner
+            .run(
+                &req,
+                &dir.path().join("cancel.log"),
+                VerifierLimits {
+                    timeout: Duration::from_secs(10),
+                    poll_interval: Duration::from_millis(25),
+                    ..Default::default()
+                },
+                cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cancel_err, AdapterError::Cancelled { .. }),
+            "expected Cancelled during blocked stdin write, got {cancel_err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_control_record_accepts_dead_dependency_items_stage_on_verification_part0_and_scheduled(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("verifier.log");
+        let log_body = "CHECK dead-dependency-items (diff-scoped, mode=fail)\nDEAD_DEPENDENCY_ITEM orch-domain pub method Store::plan_costs at crates/orch-domain/src/lib.rs:12\n";
+        std::fs::write(&log_path, log_body).unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+        let head = "a".repeat(40);
+
+        let make_req = |phase: &str, part: Option<i64>, expected: Vec<&str>| VerifierRequest {
+            head: head.clone(),
+            phase: phase.to_owned(),
+            target_id: Some("demo".to_owned()),
+            expected_stages: expected.into_iter().map(str::to_owned).collect(),
+            part,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload: serde_json::Map::new(),
+        };
+
+        let make_record = |phase: &str, part: Option<i64>| {
+            let mut obj = json!({
+                "version": 1,
+                "phase": phase,
+                "head": head,
+                "passed": false,
+                "failed_stage": DEAD_DEPENDENCY_ITEMS_STAGE_NAME,
+                "output_start": 0,
+                "output_end": log_body.len(),
+                "phase_durations_ms": { "dead-dependency-items": 14 }
+            });
+            if let Some(p) = part {
+                obj.as_object_mut().unwrap().insert("part".into(), json!(p));
+            }
+            serde_json::to_vec(&obj).unwrap()
+        };
+
+        // 1. Unphased verification failure parses cleanly with diagnostic tail.
+        let req_unphased = make_req("verification", None, vec!["gate"]);
+        let res = parse_control_record(
+            &make_record("verification", None),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req_unphased,
+            STAGE_FAILED_EXIT_CODE,
+        )
+        .expect("unphased verification dead-dep failure must be accepted");
+        assert!(!res.passed);
+        assert_eq!(
+            res.failed_stage.as_deref(),
+            Some(DEAD_DEPENDENCY_ITEMS_STAGE_NAME)
+        );
+        assert!(res.tail.contains("Store::plan_costs"));
+
+        // 2. Phased verification part = 0 failure parses cleanly.
+        let req_part0 = make_req("verification", Some(0), vec!["gate"]);
+        let res0 = parse_control_record(
+            &make_record("verification", Some(0)),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req_part0,
+            STAGE_FAILED_EXIT_CODE,
+        )
+        .expect("part 0 dead-dep failure must be accepted");
+        assert_eq!(res0.part, Some(0));
+        assert_eq!(
+            res0.failed_stage.as_deref(),
+            Some(DEAD_DEPENDENCY_ITEMS_STAGE_NAME)
+        );
+
+        // 3. Scheduled sweep failure (even with empty expected_stages) parses cleanly.
+        let req_sched = make_req("scheduled", None, vec![]);
+        let res_sched = parse_control_record(
+            &make_record("scheduled", None),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req_sched,
+            STAGE_FAILED_EXIT_CODE,
+        )
+        .expect("scheduled dead-dep failure must be accepted");
+        assert_eq!(
+            res_sched.failed_stage.as_deref(),
+            Some(DEAD_DEPENDENCY_ITEMS_STAGE_NAME)
+        );
+
+        // 4. Part >= 1, scheduled with part=Some(0), standalone stage payload, and quick phase
+        // MUST still reject synthetic dead-dependency-items stage.
+        let req_part1 = make_req("verification", Some(1), vec!["gate"]);
+        assert!(matches!(
+            parse_control_record(
+                &make_record("verification", Some(1)),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_part1,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let req_sched_part0 = make_req("scheduled", Some(0), vec![]);
+        assert!(matches!(
+            parse_control_record(
+                &make_record("scheduled", Some(0)),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_sched_part0,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let mut req_sched_only = make_req("scheduled", None, vec!["nightly"]);
+        req_sched_only
+            .payload
+            .insert("only".into(), json!("nightly"));
+        assert!(matches!(
+            parse_control_record(
+                &make_record("scheduled", None),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_sched_only,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let mut req_standalone_stage = make_req("verification", None, vec!["mutation"]);
+        req_standalone_stage
+            .payload
+            .insert("stage".into(), json!("mutation"));
+        assert!(matches!(
+            parse_control_record(
+                &make_record("verification", None),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_standalone_stage,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let req_quick = make_req("quick", None, vec!["lint"]);
+        assert!(matches!(
+            parse_control_record(
+                &make_record("quick", None),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_quick,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+    }
+}

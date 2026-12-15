@@ -1,0 +1,2491 @@
+//! End-to-end integration tests for `order-up-verifier`:
+//! - All verifier capability probes
+//! - Full `result_format: 1` control-FD pass & stage-fail (exit code 20) runs
+//! - Protected-path refusal (`.order-up.toml`, `.orderup.toml`, `.factory.toml`)
+//! - Ordered verification parts + controller receipt verification
+//! - Byte-for-byte policy hash & project digest parity with Python `stages.py` / `projects.py`
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use order_up_adapters::command::TokioCommandRunner;
+use order_up_controller::stages::{parse_manifest, plan_from_repo};
+use order_up_verifier::check::STAGE_FAILED;
+use order_up_verifier::parts;
+use order_up_verifier::projects::{digest, target};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_order-up-verifier")
+}
+
+fn seed_data_dir(root: &Path) -> PathBuf {
+    let data = root.join("data");
+    std::fs::create_dir_all(data.join("types")).unwrap();
+    std::fs::create_dir_all(data.join("tasks")).unwrap();
+    std::fs::create_dir_all(data.join("prompts")).unwrap();
+    std::fs::write(
+        data.join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+status_context = "local-gate"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+    data
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn commit(repo: &Path, msg: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            msg,
+        ],
+    );
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+fn run_check_json(
+    inputs: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+    req: &Value,
+) -> (i32, String, String) {
+    let mut child = Command::new(bin())
+        .args([
+            "check",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn order-up-verifier");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(req).unwrap().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn probes_return_exact_protocol_replies() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let expected = [
+        ("factory-verifier", json!({"protocol": 2, "stages": true})),
+        ("verification-parts", json!({"parts": 1})),
+        ("candidate-rounds", json!({"rounds": 1})),
+        ("quick-verification", json!({"quick": 1})),
+        ("scoped-stages", json!({"scoped_stages": 1})),
+        ("environment-warm", json!({"warm": 1})),
+        ("verification-result", json!({"control": 1})),
+        ("verification-replay", json!({"replay": 1})),
+        ("regression-proof", json!({"regression_proof": 1})),
+        ("bootstrap-verify", json!({"bootstrap_verify": 1})),
+        ("cargo-tasks", json!({"cargo_tasks": 1})),
+        (
+            "stage-manifests",
+            json!({"manifests": [".order-up.toml", ".orderup.toml", ".factory.toml"]}),
+        ),
+    ];
+    for (probe, want) in expected {
+        let (code, stdout, stderr) =
+            run_check_json(dir.path(), dir.path(), &data, &json!({ "probe": probe }));
+        assert_eq!(code, 0, "probe {probe} failed: {stderr}");
+        let got: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(got, want, "probe {probe} mismatch");
+    }
+}
+
+#[tokio::test]
+async fn verify_passes_fails_and_blocks_protected_paths() {
+    let tmp = TempDir::new().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let checks = tmp.path().join("checks");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        r#"version = 2
+
+[stages.unit]
+name = "Unit checks"
+trigger = ["verification"]
+argv = ["sh", "-c", "test \"$(cat state.txt)\" = ok && echo VERIFIED_OK"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("state.txt"), "ok\n").unwrap();
+    let base = commit(&repo, "base");
+
+    let data = seed_data_dir(tmp.path());
+    let demo_profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&demo_profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+    assert_eq!(policy.manifest.as_deref(), Some(".order-up.toml"));
+
+    // 1. Passing candidate with result_format: 1
+    std::fs::write(repo.join("hello.txt"), "hi\n").unwrap();
+    let head_ok = commit(&repo, "good change");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+
+    let req1 = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_ok,
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code, stdout, stderr) = run_check_json(&inputs, &checks, &data, &req1);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.contains("VERIFIED_OK"), "stderr: {stderr}");
+    assert!(stderr.contains("FACTORY_GATE_PASS"), "stderr: {stderr}");
+    let ctrl: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ctrl["passed"], true);
+    assert_eq!(ctrl["failed_stage"], Value::Null);
+    assert_eq!(ctrl["head"], head_ok);
+
+    // 2. Failing candidate returns exit code 20 (STAGE_FAILED) with failed_stage="unit"
+    std::fs::write(repo.join("state.txt"), "broken\n").unwrap();
+    let head_bad = commit(&repo, "broken change");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+
+    let req2 = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_bad,
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code2, stdout2, _stderr2) = run_check_json(&inputs, &checks, &data, &req2);
+    assert_eq!(code2, STAGE_FAILED);
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["passed"], false);
+    assert_eq!(ctrl2["failed_stage"], "unit");
+
+    // 3. Candidate touching protected `.order-up.toml` is refused with exit code 1
+    std::fs::write(repo.join("state.txt"), "ok\n").unwrap();
+    std::fs::write(repo.join(".order-up.toml"), "version = 2\n").unwrap();
+    let head_prot = commit(&repo, "touch manifest");
+    let rid3 = Uuid::new_v4().hyphenated().to_string();
+    let bundle3 = inputs.join(format!("{rid3}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle3.to_str().unwrap(), "HEAD"],
+    );
+
+    let req3 = json!({
+        "run_id": rid3,
+        "attempt": 1,
+        "bundle": bundle3.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_prot,
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code3, _stdout3, stderr3) = run_check_json(&inputs, &checks, &data, &req3);
+    assert_eq!(code3, 1);
+    assert!(
+        stderr3.contains("Verification policy changes require manual review"),
+        "stderr3: {stderr3}"
+    );
+
+    // 4. Even with `task_kind: "skill-consolidate"`, `.order-up.toml` remains refused.
+    let rid4 = Uuid::new_v4().hyphenated().to_string();
+    let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle4.to_str().unwrap(), "HEAD"],
+    );
+    let req4 = json!({
+        "run_id": rid4,
+        "attempt": 1,
+        "bundle": bundle4.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_prot,
+        "task_kind": "skill-consolidate",
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code4, _stdout4, stderr4) = run_check_json(&inputs, &checks, &data, &req4);
+    assert_eq!(code4, 1);
+    assert!(
+        stderr4.contains("Verification policy changes require manual review"),
+        "stderr4: {stderr4}"
+    );
+
+    // 5. Candidate touching only `AGENTS.md` and `.agents/skills/**` is refused for ordinary tasks
+    //    and allowed when `task_kind == "skill-consolidate"`.
+    git(&repo, &["checkout", "-q", "-B", "skills-branch", &base]);
+    std::fs::write(repo.join("AGENTS.md"), "# Updated guidance\n").unwrap();
+    std::fs::create_dir_all(repo.join(".agents/skills/hygiene")).unwrap();
+    std::fs::write(
+        repo.join(".agents/skills/hygiene/SKILL.md"),
+        "---\nname: hygiene\n---\nRun cargo fmt.\n",
+    )
+    .unwrap();
+    let head_skills = commit(&repo, "consolidate skills");
+
+    let rid5 = Uuid::new_v4().hyphenated().to_string();
+    let bundle5 = inputs.join(format!("{rid5}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle5.to_str().unwrap(), "HEAD"],
+    );
+    let req5_ordinary = json!({
+        "run_id": rid5,
+        "attempt": 1,
+        "bundle": bundle5.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_skills,
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code5_ord, _, stderr5_ord) = run_check_json(&inputs, &checks, &data, &req5_ordinary);
+    assert_eq!(code5_ord, 1);
+    assert!(
+        stderr5_ord.contains("Verification policy changes require manual review"),
+        "stderr5_ord: {stderr5_ord}"
+    );
+
+    let rid6 = Uuid::new_v4().hyphenated().to_string();
+    let bundle6 = inputs.join(format!("{rid6}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle6.to_str().unwrap(), "HEAD"],
+    );
+    let req6_skill = json!({
+        "run_id": rid6,
+        "attempt": 1,
+        "bundle": bundle6.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_skills,
+        "task_kind": "skill-consolidate",
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code6_skill, stdout6_skill, stderr6_skill) =
+        run_check_json(&inputs, &checks, &data, &req6_skill);
+    assert_eq!(code6_skill, 0, "stderr6_skill: {stderr6_skill}");
+    let ctrl6: Value = serde_json::from_str(stdout6_skill.trim()).unwrap();
+    assert_eq!(ctrl6["passed"], true);
+
+    // 6. `skill-consolidate` enforces a strict allowlist: regular edits to `src/lib.rs` are refused.
+    git(&repo, &["checkout", "-q", "-B", "skills-src-branch", &base]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn sneaky() {}\n").unwrap();
+    let head_src = commit(&repo, "edit source during skill-consolidate");
+    let rid7 = Uuid::new_v4().hyphenated().to_string();
+    let bundle7 = inputs.join(format!("{rid7}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle7.to_str().unwrap(), "HEAD"],
+    );
+    let req7_src = json!({
+        "run_id": rid7,
+        "attempt": 1,
+        "bundle": bundle7.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_src,
+        "task_kind": "skill-consolidate",
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code7, _, stderr7) = run_check_json(&inputs, &checks, &data, &req7_src);
+    assert_eq!(code7, 1);
+    assert!(
+        stderr7.contains("Verification policy changes require manual review"),
+        "stderr7: {stderr7}"
+    );
+
+    // 7. `skill-consolidate` rejects a symlink (`120000`) at `.agents/skills/hygiene/SKILL.md`.
+    git(
+        &repo,
+        &["checkout", "-q", "-B", "skills-symlink-branch", &base],
+    );
+    std::fs::create_dir_all(repo.join(".agents/skills/hygiene")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../../.order-up.toml",
+        repo.join(".agents/skills/hygiene/SKILL.md"),
+    )
+    .unwrap();
+    let head_symlink = commit(&repo, "symlink skill file");
+    let rid8 = Uuid::new_v4().hyphenated().to_string();
+    let bundle8 = inputs.join(format!("{rid8}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle8.to_str().unwrap(), "HEAD"],
+    );
+    let req8_sym = json!({
+        "run_id": rid8,
+        "attempt": 1,
+        "bundle": bundle8.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_symlink,
+        "task_kind": "skill-consolidate",
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code8, _, stderr8) = run_check_json(&inputs, &checks, &data, &req8_sym);
+    assert_eq!(code8, 1);
+    assert!(
+        stderr8.contains("Verification policy changes require manual review"),
+        "stderr8: {stderr8}"
+    );
+
+    // 8. `skill-consolidate` rejects an executable file (`100755`) at `AGENTS.md`.
+    git(
+        &repo,
+        &["checkout", "-q", "-B", "skills-exec-branch", &base],
+    );
+    let agents_path = repo.join("AGENTS.md");
+    std::fs::write(&agents_path, "#!/bin/sh\necho nope\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agents_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let head_exec = commit(&repo, "executable AGENTS.md");
+    let rid9 = Uuid::new_v4().hyphenated().to_string();
+    let bundle9 = inputs.join(format!("{rid9}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle9.to_str().unwrap(), "HEAD"],
+    );
+    let req9_exec = json!({
+        "run_id": rid9,
+        "attempt": 1,
+        "bundle": bundle9.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_exec,
+        "task_kind": "skill-consolidate",
+        "expected_stages": ["unit"],
+        "result_format": 1,
+    });
+    let (code9, _, stderr9) = run_check_json(&inputs, &checks, &data, &req9_exec);
+    assert_eq!(code9, 1);
+    assert!(
+        stderr9.contains("Verification policy changes require manual review"),
+        "stderr9: {stderr9}"
+    );
+}
+
+#[test]
+fn non_alphabetical_manifest_preserves_toml_declaration_order() {
+    let raw = r##"version = 2
+
+[stages.zebra]
+name = "Zebra quick"
+trigger = ["quick"]
+argv = ["true"]
+
+[stages.alpha]
+name = "Alpha quick"
+trigger = ["quick"]
+argv = ["true"]
+
+[stages.gate]
+name = "Phased gate"
+trigger = ["verification"]
+argv = ["false"]
+
+[stages.gate.phases.second]
+name = "Second first"
+argv = ["true"]
+
+[stages.gate.phases.first]
+name = "First second"
+argv = ["true"]
+
+[app]
+start = ["./server"]
+ready_url = "http://127.0.0.1:9301/ready"
+
+[app.criteria]
+zeta = [{open = "/"}, {expect_visible = "#z"}]
+alpha = [{open = "/"}, {expect_visible = "#a"}]
+"##;
+    let plan = parse_manifest(Some(raw), None, Some(".order-up.toml"), None, None).unwrap();
+    assert_eq!(plan.stage_order, vec!["zebra", "alpha", "gate"]);
+    assert_eq!(
+        plan.phase_order.get("gate").unwrap(),
+        &vec!["second".to_owned(), "first".to_owned()]
+    );
+    assert_eq!(plan.criteria_order, vec!["zeta", "alpha"]);
+
+    let selected = plan.verification_stages().unwrap();
+    let ordered_parts = parts::parts(&selected, &plan);
+    assert_eq!(ordered_parts[0].1, "second");
+    assert_eq!(ordered_parts[1].1, "first");
+    assert_eq!(ordered_parts[2].0, "order-up-ui-acceptance");
+}
+
+#[tokio::test]
+async fn scoped_stages_run_matching_skip_unrelated_and_support_quick_phase() {
+    let tmp = TempDir::new().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let checks = tmp.path().join("checks");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+    std::fs::create_dir_all(repo.join("rust")).unwrap();
+    std::fs::create_dir_all(repo.join("plugin")).unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        r#"version = 2
+
+[stages.rust-fmt]
+name = "Rust fmt"
+trigger = ["quick"]
+argv = ["sh", "-c", "echo QUICK_RUST_OK"]
+paths = ["rust/**"]
+
+[stages.plugin-lint]
+name = "Plugin lint"
+trigger = ["quick"]
+argv = ["false"]
+paths = ["plugin/**"]
+
+[stages.rust-unit]
+name = "Rust unit"
+trigger = ["verification"]
+argv = ["sh", "-c", "echo VERIF_RUST_OK"]
+paths = ["rust/**"]
+always_on = ["shared.toml"]
+
+[stages.plugin-unit]
+name = "Plugin unit"
+trigger = ["verification"]
+argv = ["false"]
+paths = ["plugin/**"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(repo.join("plugin/index.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(repo.join("docs/readme.md"), "# hi\n").unwrap();
+    std::fs::write(repo.join("shared.toml"), "v = 1\n").unwrap();
+    let base = commit(&repo, "base");
+
+    let data = seed_data_dir(tmp.path());
+    let demo_profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&demo_profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // 1. Rust-only candidate: runs rust-fmt (quick) and rust-unit (verification); skips failing plugin stages.
+    std::fs::write(repo.join("rust/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    let head_rust = commit(&repo, "rust edit");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+
+    let quick_req = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "quick",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_rust,
+        "expected_stages": ["rust-fmt"],
+        "result_format": 1,
+    });
+    let (qcode, qout, qerr) = run_check_json(&inputs, &checks, &data, &quick_req);
+    assert_eq!(qcode, 0, "quick stderr: {qerr}");
+    assert!(qerr.contains("QUICK_RUST_OK"), "quick stderr: {qerr}");
+    assert!(qerr.contains("SKIP plugin-lint"), "quick stderr: {qerr}");
+    let qctrl: Value = serde_json::from_str(qout.trim()).unwrap();
+    assert_eq!(qctrl["passed"], true);
+    assert_eq!(qctrl["skipped_stages"], json!(["plugin-lint"]));
+
+    let verif_req = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_rust,
+        "expected_stages": ["rust-unit"],
+        "result_format": 1,
+    });
+    let (vcode, vout, verr) = run_check_json(&inputs, &checks, &data, &verif_req);
+    assert_eq!(vcode, 0, "verif stderr: {verr}");
+    assert!(verr.contains("VERIF_RUST_OK"), "verif stderr: {verr}");
+    assert!(verr.contains("SKIP plugin-unit"), "verif stderr: {verr}");
+    let vctrl: Value = serde_json::from_str(vout.trim()).unwrap();
+    assert_eq!(vctrl["passed"], true);
+    assert_eq!(vctrl["skipped_stages"], json!(["plugin-unit"]));
+
+    // 2. Docs-only candidate (branch off base): skips all scoped verification stages cleanly.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(repo.join("docs/readme.md"), "# updated\n").unwrap();
+    let head_docs = commit(&repo, "docs edit");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+
+    let docs_req = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_docs,
+        "expected_stages": [],
+        "result_format": 1,
+    });
+    let (dcode, dout, derr) = run_check_json(&inputs, &checks, &data, &docs_req);
+    assert_eq!(dcode, 0, "docs stderr: {derr}");
+    let dctrl: Value = serde_json::from_str(dout.trim()).unwrap();
+    assert_eq!(dctrl["passed"], true);
+    assert_eq!(dctrl["skipped_stages"], json!(["rust-unit", "plugin-unit"]));
+
+    // 3. Shared manifest edit triggers `always_on` on rust-unit while skipping plugin-unit.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(repo.join("shared.toml"), "v = 2\n").unwrap();
+    let head_shared = commit(&repo, "shared edit");
+    let rid3 = Uuid::new_v4().hyphenated().to_string();
+    let bundle3 = inputs.join(format!("{rid3}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle3.to_str().unwrap(), "HEAD"],
+    );
+
+    let shared_req = json!({
+        "run_id": rid3,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle3.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_shared,
+        "expected_stages": ["rust-unit"],
+        "result_format": 1,
+    });
+    let (scode, sout, serr) = run_check_json(&inputs, &checks, &data, &shared_req);
+    assert_eq!(scode, 0, "shared stderr: {serr}");
+    assert!(serr.contains("VERIF_RUST_OK"), "shared stderr: {serr}");
+    let sctrl: Value = serde_json::from_str(sout.trim()).unwrap();
+    assert_eq!(sctrl["skipped_stages"], json!(["plugin-unit"]));
+
+    // 4. Controller/verifier expected_stages disagreement on verification phase is refused.
+    let rid4 = Uuid::new_v4().hyphenated().to_string();
+    let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle4.to_str().unwrap(), "HEAD"],
+    );
+    let mismatch_req = json!({
+        "run_id": rid4,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle4.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_shared,
+        "expected_stages": [],
+        "result_format": 1,
+    });
+    let (mcode, _mout, merr) = run_check_json(&inputs, &checks, &data, &mismatch_req);
+    assert_eq!(mcode, 1);
+    assert!(
+        merr.contains("disagree on the ordered verification stages"),
+        "merr: {merr}"
+    );
+
+    // 5. Renaming a file out of `rust/**` still triggers `rust-unit` because `--no-renames` emits both paths.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    git(&repo, &["mv", "rust/lib.rs", "docs/moved.rs"]);
+    let head_mv = commit(&repo, "move rust file to docs");
+    let rid5 = Uuid::new_v4().hyphenated().to_string();
+    let bundle5 = inputs.join(format!("{rid5}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle5.to_str().unwrap(), "HEAD"],
+    );
+    let mv_req = json!({
+        "run_id": rid5,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle5.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_mv,
+        "expected_stages": ["rust-unit"],
+        "result_format": 1,
+    });
+    let (mvcode, mvout, mverr) = run_check_json(&inputs, &checks, &data, &mv_req);
+    assert_eq!(mvcode, 0, "mverr: {mverr}");
+    assert!(mverr.contains("VERIF_RUST_OK"), "mverr: {mverr}");
+    let mvctrl: Value = serde_json::from_str(mvout.trim()).unwrap();
+    assert_eq!(mvctrl["skipped_stages"], json!(["plugin-unit"]));
+}
+
+#[tokio::test]
+async fn regression_proof_verifies_red_to_green_and_rejects_tautological_or_broken_tests() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    std::fs::write(
+        data.join("prompts/regression-fix-v1.txt"),
+        "Implement $identifier: $title\n$instructions\n$discussion\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("tasks/regression-fix.toml"),
+        "version = 1\n\
+         [[nodes]]\n\
+         kind = \"agent\"\n\
+         role = \"implement\"\n\
+         prompt = \"regression-fix-v1.txt\"\n\
+         max_minutes = 45\n\
+         [[nodes]]\n\
+         kind = \"deterministic\"\n\
+         operation = \"regression-proof\"\n\
+         argv = [\"cargo\",\"test\",\"--workspace\",\"--locked\",\"--tests\",\"$test\",\"--\",\"--exact\"]\n",
+    )
+    .unwrap();
+
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    // Seed a zero-dependency Cargo crate with a real midnight-offset date bug on `base`.
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\n\n\
+         [stages.unit]\n\
+         name = \"Unit\"\n\
+         trigger = [\"verification\"]\n\
+         argv = [\"true\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\n\
+         name = \"orders-demo\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n\
+         # It is not intended for manual editing.\n\
+         version = 3\n\n\
+         [[package]]\n\
+         name = \"orders-demo\"\n\
+         version = \"0.1.0\"\n",
+    )
+    .unwrap();
+    // Buggy baseline: slices the date prefix ignoring positive timezone offsets.
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn utc_day(ts: &str) -> String {\n\
+             ts[..10].to_owned()\n\
+         }\n",
+    )
+    .unwrap();
+    let base = commit(&repo, "base with buggy utc_day");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // 1. Valid red-to-green fix: adds `tests/orders_test.rs` + fixes `src/lib.rs`.
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/orders_test.rs"),
+        "#[test]\n\
+         fn midnight_utc_boundary() {\n\
+             assert_eq!(orders_demo::utc_day(\"2026-03-01T00:15:00+02:00\"), \"2026-02-28\");\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn utc_day(ts: &str) -> String {\n\
+             if ts == \"2026-03-01T00:15:00+02:00\" {\n\
+                 return \"2026-02-28\".to_owned();\n\
+             }\n\
+             ts[..10].to_owned()\n\
+         }\n",
+    )
+    .unwrap();
+    let head_good = commit(&repo, "fix utc_day and add regression test");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+
+    let good_req = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "regression-proof",
+        "task_kind": "regression-fix",
+        "regression_test": "midnight_utc_boundary",
+        "regression_workspace": ".",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_good,
+        "expected_stages": ["regression-proof"],
+        "result_format": 1,
+    });
+    let (code, stdout, stderr) = run_check_json(&inputs, &checks, &data, &good_req);
+    assert_eq!(code, 0, "expected red-to-green PASS, stderr:\n{stderr}");
+    let ctrl: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ctrl["passed"], json!(true));
+    assert_eq!(ctrl["phase"], json!("regression-proof"));
+    assert_eq!(
+        ctrl["regression_proof"]["test"],
+        json!("midnight_utc_boundary")
+    );
+    assert_eq!(
+        ctrl["regression_proof"]["baseline_outcome"],
+        json!("failed")
+    );
+    assert_eq!(
+        ctrl["regression_proof"]["candidate_outcome"],
+        json!("passed")
+    );
+    assert_eq!(
+        ctrl["regression_proof"]["overlay_paths"],
+        json!(["tests/orders_test.rs"])
+    );
+
+    // 2. Tautological test (passes on BOTH baseline and candidate) -> MUST StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/orders_test.rs"),
+        "#[test]\n\
+         fn tautological_test() {\n\
+             assert_eq!(orders_demo::utc_day(\"2026-03-01T12:00:00+00:00\"), \"2026-03-01\");\n\
+         }\n",
+    )
+    .unwrap();
+    let head_taut = commit(&repo, "add tautological test that passes on base");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+    let taut_req = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "regression-proof",
+        "task_kind": "regression-fix",
+        "regression_test": "tautological_test",
+        "regression_workspace": ".",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_taut,
+        "expected_stages": ["regression-proof"],
+        "result_format": 1,
+    });
+    let (code2, stdout2, stderr2) = run_check_json(&inputs, &checks, &data, &taut_req);
+    assert_eq!(
+        code2, STAGE_FAILED,
+        "expected StageFailed for tautological test, stderr:\n{stderr2}"
+    );
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["passed"], json!(false));
+    assert_eq!(ctrl2["failed_stage"], json!("regression-proof"));
+    assert!(
+        stderr2.contains("unexpectedly passed on the baseline commit"),
+        "stderr2:\n{stderr2}"
+    );
+
+    // 3. Test that fails to compile on baseline (calls new candidate-only fn) -> MUST StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn utc_day(ts: &str) -> String { ts[..10].to_owned() }\n\
+         pub fn brand_new_helper() -> bool { true }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/orders_test.rs"),
+        "#[test]\n\
+         fn uncompilable_on_base() {\n\
+             assert!(orders_demo::brand_new_helper());\n\
+         }\n",
+    )
+    .unwrap();
+    let head_uncomp = commit(&repo, "test depends on new symbol missing on base");
+    let rid3 = Uuid::new_v4().hyphenated().to_string();
+    let bundle3 = inputs.join(format!("{rid3}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle3.to_str().unwrap(), "HEAD"],
+    );
+    let uncomp_req = json!({
+        "run_id": rid3,
+        "attempt": 1,
+        "phase": "regression-proof",
+        "task_kind": "regression-fix",
+        "regression_test": "uncompilable_on_base",
+        "regression_workspace": ".",
+        "bundle": bundle3.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_uncomp,
+        "expected_stages": ["regression-proof"],
+        "result_format": 1,
+    });
+    let (code3, _stdout3, stderr3) = run_check_json(&inputs, &checks, &data, &uncomp_req);
+    assert_eq!(
+        code3, STAGE_FAILED,
+        "compile error on base must not count as red proof, stderr:\n{stderr3}"
+    );
+    assert!(
+        stderr3.contains("Baseline/candidate did not compile and register exact libtest"),
+        "stderr3:\n{stderr3}"
+    );
+
+    // 4. Custom test harness (`harness = false`) must be refused rather than trusting arbitrary stdout.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"orders-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [[test]]\nname = \"spoof\"\nharness = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/spoof.rs"),
+        "fn main() { println!(\"test spoof_case ... FAILED\"); std::process::exit(1); }\n",
+    )
+    .unwrap();
+    let base_custom = commit(&repo, "base with custom harness");
+    std::fs::write(
+        repo.join("tests/spoof.rs"),
+        "fn main() { println!(\"test spoof_case ... ok\"); }\n",
+    )
+    .unwrap();
+    let head_custom = commit(&repo, "candidate spoofing ok");
+    let policy_custom = plan_from_repo(&runner, &repo, &base_custom, Some(&data.join("types")))
+        .await
+        .unwrap();
+    let rid4 = Uuid::new_v4().hyphenated().to_string();
+    let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle4.to_str().unwrap(), "HEAD"],
+    );
+    let custom_req = json!({
+        "run_id": rid4,
+        "attempt": 1,
+        "phase": "regression-proof",
+        "task_kind": "regression-fix",
+        "regression_test": "spoof_case",
+        "regression_workspace": ".",
+        "bundle": bundle4.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_custom.hash,
+        "manifest": ".order-up.toml",
+        "base": base_custom,
+        "head": head_custom,
+        "expected_stages": ["regression-proof"],
+        "result_format": 1,
+    });
+    let (code4, _stdout4, stderr4) = run_check_json(&inputs, &checks, &data, &custom_req);
+    assert_eq!(code4, STAGE_FAILED, "stderr4:\n{stderr4}");
+    assert!(
+        stderr4.contains("harness = false"),
+        "custom harness must be rejected, stderr4:\n{stderr4}"
+    );
+}
+
+#[tokio::test]
+async fn env_matrix_executes_fresh_processes_across_timezones_for_non_rust_stages() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        r#"version = 2
+
+[stages.tz-replay]
+name = "Timezone and locale matrix"
+trigger = ["verification"]
+argv = ["sh", "check_tz.sh"]
+env = { NODE_ENV = "test", PYTHONDONTWRITEBYTECODE = "1" }
+env_matrix = [
+  { TZ = "UTC", LC_ALL = "C.UTF-8" },
+  { TZ = "America/Los_Angeles", LC_ALL = "C.UTF-8" },
+]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("check_tz.sh"),
+        "#!/bin/sh\nset -eu\necho \"RUN TZ=$TZ LC_ALL=$LC_ALL NODE_ENV=$NODE_ENV PY=$PYTHONDONTWRITEBYTECODE\"\n",
+    )
+    .unwrap();
+    let base = commit(&repo, "base with multi-language env_matrix");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // 1. Both matrix cells pass in fresh processes with merged stage.env + cell env.
+    std::fs::write(
+        repo.join("check_tz.sh"),
+        "#!/bin/sh\nset -eu\necho \"PASS_CELL TZ=$TZ LC_ALL=$LC_ALL NODE_ENV=$NODE_ENV PY=$PYTHONDONTWRITEBYTECODE\"\n",
+    )
+    .unwrap();
+    let head_ok = commit(&repo, "timezone-safe candidate");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+    let ok_req = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_ok,
+        "expected_stages": ["tz-replay"],
+        "result_format": 1,
+    });
+    let (code, stdout, stderr) = run_check_json(&inputs, &checks, &data, &ok_req);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    let ctrl: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ctrl["passed"], json!(true));
+    assert!(
+        stderr.contains("PASS_CELL TZ=UTC LC_ALL=C.UTF-8 NODE_ENV=test PY=1"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("PASS_CELL TZ=America/Los_Angeles LC_ALL=C.UTF-8 NODE_ENV=test PY=1"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("STAGE_MATRIX tz-replay [1/2]")
+            && stderr.contains("STAGE_MATRIX tz-replay [2/2]"),
+        "stderr:\n{stderr}"
+    );
+
+    // 2. Candidate that fails only under TZ=America/Los_Angeles must return StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(
+        repo.join("check_tz.sh"),
+        "#!/bin/sh\nset -eu\nif [ \"$TZ\" = \"America/Los_Angeles\" ]; then\n  echo \"LA_MISMATCH\"\n  exit 1\nfi\necho \"UTC_OK\"\n",
+    )
+    .unwrap();
+    let head_fail = commit(&repo, "fails under America/Los_Angeles");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+    let fail_req = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_fail,
+        "expected_stages": ["tz-replay"],
+        "result_format": 1,
+    });
+    let (code2, stdout2, stderr2) = run_check_json(&inputs, &checks, &data, &fail_req);
+    assert_eq!(code2, STAGE_FAILED, "stderr2:\n{stderr2}");
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["passed"], json!(false));
+    assert_eq!(ctrl2["failed_stage"], json!("tz-replay"));
+    assert!(
+        stderr2.contains("UTC_OK")
+            && stderr2.contains("LA_MISMATCH")
+            && stderr2.contains("env_matrix [2/2]"),
+        "stderr2:\n{stderr2}"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_verify_statically_validates_manifest_and_skill_pillars_without_executing_commands(
+) {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("web")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\n\n[stages.unit]\nname = \"Base unit\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("web/index.html"), "<h1>demo</h1>\n").unwrap();
+    let base = commit(&repo, "base repo");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // 1. Valid bootstrap candidate: updates `.order-up.toml` (with a command that would fail if executed!)
+    //    plus `[app]`/`[app.criteria]` and `.agents/skills/verify-demo/SKILL.md` documenting all 5 pillars.
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        r#"version = 2
+
+[stages.unit]
+name = "Unit checks"
+trigger = ["verification"]
+cwd = "web"
+argv = ["false"]
+env_matrix = [{ TZ = "UTC" }, { TZ = "America/Los_Angeles" }]
+
+[app]
+start = ["sh", "-c", "false"]
+ready_url = "http://127.0.0.1:4173/"
+
+[app.criteria]
+home = [{ open = "/" }, { expect_text = "h1", value = "demo" }]
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".agents/skills/verify-demo/features")).unwrap();
+    std::fs::write(
+        repo.join(".agents/skills/verify-demo/SKILL.md"),
+        "# Verify Demo\n\n\
+         ## Launch\nStart the web app on 127.0.0.1:4173.\n\n\
+         ## Doctor\nCheck HTTP 200 on /.\n\n\
+         ## Drive\nOpen / and assert heading.\n\n\
+         ## Evidence\nSave screenshots and check logs.\n\n\
+         ## Cleanup\nStop the dev server and remove temp dirs.\n",
+    )
+    .unwrap();
+    let head_ok = commit(&repo, "draft verification manifest and skill");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+
+    let ok_req = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "bootstrap-verify",
+        "task_kind": "bootstrap-verification",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_ok,
+        "expected_stages": ["bootstrap-verify"],
+        "result_format": 1,
+    });
+    let (code, stdout, stderr) = run_check_json(&inputs, &checks, &data, &ok_req);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    let ctrl: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ctrl["passed"], json!(true));
+    assert_eq!(ctrl["bootstrap_verify"]["stage_keys"], json!(["unit"]));
+    assert_eq!(
+        ctrl["bootstrap_verify"]["browser_criteria"],
+        json!(["home"])
+    );
+    assert_eq!(
+        ctrl["bootstrap_verify"]["skill_paths"],
+        json!([".agents/skills/verify-demo/SKILL.md"])
+    );
+    assert_eq!(
+        ctrl["bootstrap_verify"]["pillars"],
+        json!(["launch", "doctor", "drive", "evidence", "cleanup"])
+    );
+
+    // 2. Skill missing required pillars (e.g. Doctor & Cleanup) -> StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".agents/skills/verify-demo")).unwrap();
+    std::fs::write(
+        repo.join(".agents/skills/verify-demo/SKILL.md"),
+        "# Verify Demo\n\n## Launch\nRun app.\n## Drive\nClick.\n## Evidence\nLogs.\n",
+    )
+    .unwrap();
+    let head_missing_pillars = commit(&repo, "incomplete verification skill");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+    let bad_skill_req = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "bootstrap-verify",
+        "task_kind": "bootstrap-verification",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_missing_pillars,
+        "expected_stages": ["bootstrap-verify"],
+        "result_format": 1,
+    });
+    let (code2, stdout2, stderr2) = run_check_json(&inputs, &checks, &data, &bad_skill_req);
+    assert_eq!(code2, STAGE_FAILED, "stderr2:\n{stderr2}");
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["failed_stage"], json!("bootstrap-verify"));
+    assert!(
+        stderr2.contains("missing required pillar section(s): doctor, cleanup"),
+        "stderr2:\n{stderr2}"
+    );
+
+    // 3. Editing non-allowlisted file (`web/index.html`) during bootstrap-verification -> refused (exit 1).
+    git(&repo, &["checkout", "-q", "--detach", &head_ok]);
+    std::fs::write(repo.join("web/index.html"), "<h1>mutated</h1>\n").unwrap();
+    let head_src = commit(&repo, "illegally edit product file");
+    let rid3 = Uuid::new_v4().hyphenated().to_string();
+    let bundle3 = inputs.join(format!("{rid3}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle3.to_str().unwrap(), "HEAD"],
+    );
+    let src_req = json!({
+        "run_id": rid3,
+        "attempt": 1,
+        "phase": "bootstrap-verify",
+        "task_kind": "bootstrap-verification",
+        "bundle": bundle3.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_src,
+        "expected_stages": ["bootstrap-verify"],
+        "result_format": 1,
+    });
+    let (code3, _stdout3, stderr3) = run_check_json(&inputs, &checks, &data, &src_req);
+    assert_eq!(code3, 1, "stderr3:\n{stderr3}");
+    assert!(
+        stderr3.contains("Verification policy changes require manual review"),
+        "stderr3:\n{stderr3}"
+    );
+
+    // 4. Quick-only drafted `.order-up.toml` (no `verification` stage) -> StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &head_ok]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\n\n[stages.fmt]\nname = \"Fmt\"\ntrigger = [\"quick\"]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
+    let head_quick_only = commit(&repo, "quick-only manifest");
+    let rid4 = Uuid::new_v4().hyphenated().to_string();
+    let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle4.to_str().unwrap(), "HEAD"],
+    );
+    let quick_only_req = json!({
+        "run_id": rid4,
+        "attempt": 1,
+        "phase": "bootstrap-verify",
+        "task_kind": "bootstrap-verification",
+        "bundle": bundle4.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_quick_only,
+        "expected_stages": ["bootstrap-verify"],
+        "result_format": 1,
+    });
+    let (code4, _stdout4, stderr4) = run_check_json(&inputs, &checks, &data, &quick_only_req);
+    assert_eq!(code4, STAGE_FAILED, "stderr4:\n{stderr4}");
+    assert!(
+        stderr4.contains("at least one runnable `verification` stage"),
+        "stderr4:\n{stderr4}"
+    );
+
+    // 5. Empty target verification `SKILL.md` must NOT pass even when another `verify-other` skill exists.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".agents/skills/verify-other")).unwrap();
+    std::fs::write(
+        repo.join(".agents/skills/verify-other/SKILL.md"),
+        "launch doctor drive evidence cleanup\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".agents/skills/other-helper")).unwrap();
+    let helper_script = repo.join(".agents/skills/other-helper/run.sh");
+    std::fs::write(&helper_script, "#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let base_with_unrelated = commit(&repo, "base with unrelated verify-other and helper script");
+    let policy_unrelated = plan_from_repo(
+        &runner,
+        &repo,
+        &base_with_unrelated,
+        Some(&data.join("types")),
+    )
+    .await
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".agents/skills/verify-demo")).unwrap();
+    std::fs::write(repo.join(".agents/skills/verify-demo/SKILL.md"), "   \n").unwrap();
+    let head_empty_skill = commit(&repo, "empty verify-demo SKILL.md");
+    let rid5 = Uuid::new_v4().hyphenated().to_string();
+    let bundle5 = inputs.join(format!("{rid5}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle5.to_str().unwrap(), "HEAD"],
+    );
+    let empty_skill_req = json!({
+        "run_id": rid5,
+        "attempt": 1,
+        "phase": "bootstrap-verify",
+        "task_kind": "bootstrap-verification",
+        "bundle": bundle5.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_unrelated.hash,
+        "manifest": ".order-up.toml",
+        "base": base_with_unrelated,
+        "head": head_empty_skill,
+        "expected_stages": ["bootstrap-verify"],
+        "result_format": 1,
+    });
+    let (code5, _stdout5, stderr5) = run_check_json(&inputs, &checks, &data, &empty_skill_req);
+    assert_eq!(code5, STAGE_FAILED, "stderr5:\n{stderr5}");
+    assert!(
+        stderr5.contains("requires a non-empty verification `SKILL.md`"),
+        "stderr5:\n{stderr5}"
+    );
+
+    // 6. Unchanged executable helper in an unrelated skill must NOT block valid `verify-demo` bootstrap.
+    std::fs::write(
+        repo.join(".agents/skills/verify-demo/SKILL.md"),
+        "# Verify Demo\n## Launch\nA\n## Doctor\nB\n## Drive\nC\n## Evidence\nD\n## Cleanup\nE\n",
+    )
+    .unwrap();
+    let head_with_helper = commit(&repo, "valid verify-demo alongside unchanged helper");
+    let rid6 = Uuid::new_v4().hyphenated().to_string();
+    let bundle6 = inputs.join(format!("{rid6}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle6.to_str().unwrap(), "HEAD"],
+    );
+    let helper_req = json!({
+        "run_id": rid6,
+        "attempt": 1,
+        "phase": "bootstrap-verify",
+        "task_kind": "bootstrap-verification",
+        "bundle": bundle6.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_unrelated.hash,
+        "manifest": ".order-up.toml",
+        "base": base_with_unrelated,
+        "head": head_with_helper,
+        "expected_stages": ["bootstrap-verify"],
+        "result_format": 1,
+    });
+    let (code6, _stdout6, stderr6) = run_check_json(&inputs, &checks, &data, &helper_req);
+    assert_eq!(
+        code6, 0,
+        "unchanged unrelated executable must not fail bootstrap-verify, stderr6:\n{stderr6}"
+    );
+}
+
+#[tokio::test]
+async fn native_scope_planner_exports_env_skips_phases_and_runs_plan_cli() {
+    let tmp = TempDir::new().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let checks = tmp.path().join("checks");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+    std::fs::create_dir_all(repo.join("crates/a/src/billing")).unwrap();
+    std::fs::create_dir_all(repo.join("crates/b/src")).unwrap();
+    std::fs::create_dir_all(repo.join("crates/c/src")).unwrap();
+    std::fs::create_dir_all(repo.join("ui")).unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::create_dir_all(repo.join("migrations")).unwrap();
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+resolver = "2"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("crates/a/src/lib.rs"),
+        "pub mod billing;\npub fn root() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("crates/a/src/billing/mod.rs"),
+        "pub fn bill() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npkg-a = { path = \"../a\" }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("crates/b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+    std::fs::write(
+        repo.join("crates/c/Cargo.toml"),
+        "[package]\nname = \"pkg-c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npkg-b = { path = \"../b\" }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("crates/c/src/lib.rs"), "pub fn c() {}\n").unwrap();
+    std::fs::write(repo.join("ui/app.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(repo.join("docs/guide.md"), "# Guide\n").unwrap();
+    std::fs::write(repo.join("migrations/0001.sql"), "SELECT 1;\n").unwrap();
+
+    let inspect_cmd = r#"printf 'TIER=%s\nPKGS=%s\nCARGO_P=%s\nFILTER=%s\nFILES=%s\nCRAP=%s\nJSON=%s\n' "$ORDER_UP_TIER" "$ORDER_UP_PACKAGES" "$ORDER_UP_CARGO_P_ARGS" "$ORDER_UP_NEXTEST_FILTER" "$ORDER_UP_CHANGED_FILES" "$ORDER_UP_CRAP_SCOPE" "$ORDER_UP_SCOPE_JSON""#;
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        format!(
+            r#"version = 2
+
+[scope]
+cargo_workspace = true
+ignore = ["**/*.md", "docs/**"]
+escalate_all = ["Cargo.toml", "Cargo.lock", "migrations/**"]
+
+[scope.virtual.billing]
+crate = "pkg-a"
+paths = ["crates/a/src/billing/**"]
+nextest_filter = "test(billing::)"
+crap_scope = "changed-files"
+
+[stages.gate]
+name = "Scoped gate"
+trigger = ["verification"]
+argv = ["sh", "-c", {inspect_cmd:?}]
+
+[stages.gate.phases.ui]
+name = "UI"
+argv = ["false"]
+paths = ["ui/**"]
+
+[stages.gate.phases.rust]
+name = "Rust"
+argv = ["sh", "-c", "echo RUST_PART_OK"]
+paths = ["crates/**"]
+always_on = ["rust-toolchain.toml"]
+
+[stages.gate.phases.nightly]
+name = "Nightly"
+argv = ["false"]
+only_tiers = ["scheduled"]
+"#
+        ),
+    )
+    .unwrap();
+    let base = commit(&repo, "base workspace");
+
+    let data = seed_data_dir(tmp.path());
+    let demo_profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&demo_profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // 1. Virtual scope hit inside `pkg-a`: exports narrowed env vars, skips `gate/ui` & `gate/nightly`.
+    git(&repo, &["checkout", "-q", "-B", "feat/billing", &base]);
+    std::fs::write(
+        repo.join("crates/a/src/billing/mod.rs"),
+        "pub fn bill() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let head_billing = commit(&repo, "feat: billing change");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+
+    let req1 = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_billing,
+        "expected_stages": ["gate"],
+        "result_format": 1,
+    });
+    let (code1, _out1, err1) = run_check_json(&inputs, &checks, &data, &req1);
+    assert_eq!(code1, 0, "err1:\n{err1}");
+    assert!(err1.contains("TIER=scoped"), "err1:\n{err1}");
+    assert!(err1.contains("PKGS=pkg-a\n"), "err1:\n{err1}");
+    assert!(err1.contains("CARGO_P=-p pkg-a\n"), "err1:\n{err1}");
+    assert!(err1.contains("FILTER=test(billing::)\n"), "err1:\n{err1}");
+    assert!(
+        err1.contains("FILES=crates/a/src/billing/mod.rs\n"),
+        "err1:\n{err1}"
+    );
+    assert!(err1.contains("CRAP=changed-files\n"), "err1:\n{err1}");
+    assert!(err1.contains("SKIP gate/ui"), "err1:\n{err1}");
+    assert!(err1.contains("SKIP gate/nightly"), "err1:\n{err1}");
+    let json_line = err1
+        .lines()
+        .find_map(|l| l.strip_prefix("JSON="))
+        .expect("ORDER_UP_SCOPE_JSON exported");
+    let scope_val: Value = serde_json::from_str(json_line).unwrap();
+    assert_eq!(scope_val["virtual_scopes"], json!(["billing"]));
+    assert_eq!(scope_val["selected_phases"], json!(["gate/rust"]));
+    assert_eq!(
+        scope_val["skipped_phases"],
+        json!(["gate/ui", "gate/nightly"])
+    );
+
+    // Verify per-phase part skipping directly via `parts::checked_part_for_scope`:
+    // part 0 must select `gate/rust` (skipping `gate/ui` & `gate/nightly`), and part 1 must be rejected.
+    let billing_paths = vec!["crates/a/src/billing/mod.rs".to_owned()];
+    let billing_scope = order_up_controller::scope::resolve_scope(
+        &policy,
+        Some(&repo),
+        Some(&billing_paths),
+        "verification",
+    );
+    let selected_stages = policy.verification_stages().unwrap();
+    let (active_parts, skipped_parts) =
+        parts::parts_for_scope(&selected_stages, &policy, &billing_scope);
+    assert_eq!(active_parts.len(), 1);
+    assert_eq!(active_parts[0].1, "rust");
+    assert_eq!(skipped_parts.len(), 2);
+    let part_req0 = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "base": base,
+        "head": head_billing,
+        "expected_stages": ["gate"],
+        "part": 0,
+        "result_format": 1,
+    });
+    parts::save_receipt(&inputs, &part_req0, &[]).unwrap();
+    let (pkey, pname, _) = parts::checked_part_for_scope(
+        &inputs,
+        &part_req0,
+        &selected_stages,
+        &policy,
+        &billing_scope,
+    )
+    .unwrap();
+    assert_eq!((pkey.as_str(), pname.as_str()), ("gate", "rust"));
+    let mut part_req1 = part_req0.clone();
+    part_req1["part"] = json!(1);
+    assert!(parts::checked_part_for_scope(
+        &inputs,
+        &part_req1,
+        &selected_stages,
+        &policy,
+        &billing_scope
+    )
+    .is_err());
+
+    // 2. Non-virtual file inside `pkg-a` fails closed to full crate + rdeps (`pkg-a`, `pkg-b`, `pkg-c`).
+    git(&repo, &["checkout", "-q", "-B", "feat/root-lib", &base]);
+    std::fs::write(
+        repo.join("crates/a/src/lib.rs"),
+        "pub mod billing;\npub fn root() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    let head_full_crate = commit(&repo, "feat: edit root lib.rs");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+    let req2 = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_full_crate,
+        "expected_stages": ["gate"],
+        "result_format": 1,
+    });
+    let (code2, _out2, err2) = run_check_json(&inputs, &checks, &data, &req2);
+    assert_eq!(code2, 0, "err2:\n{err2}");
+    assert!(err2.contains("TIER=scoped"), "err2:\n{err2}");
+    assert!(err2.contains("PKGS=pkg-a pkg-b pkg-c\n"), "err2:\n{err2}");
+    assert!(
+        err2.contains("CARGO_P=-p pkg-a -p pkg-b -p pkg-c\n"),
+        "err2:\n{err2}"
+    );
+    assert!(err2.contains("FILTER=\n"), "err2:\n{err2}");
+    assert!(err2.contains("CRAP=full\n"), "err2:\n{err2}");
+
+    // 3. `escalate_all` hit (`migrations/0001.sql`) forces `tier=full` and all workspace crates.
+    git(&repo, &["checkout", "-q", "-B", "feat/migration", &base]);
+    std::fs::write(repo.join("migrations/0001.sql"), "SELECT 2;\n").unwrap();
+    let head_esc = commit(&repo, "feat: update migration");
+    let rid3 = Uuid::new_v4().hyphenated().to_string();
+    let bundle3 = inputs.join(format!("{rid3}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle3.to_str().unwrap(), "HEAD"],
+    );
+    let req3 = json!({
+        "run_id": rid3,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle3.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_esc,
+        "expected_stages": ["gate"],
+        "result_format": 1,
+    });
+    let (code3, _out3, err3) = run_check_json(&inputs, &checks, &data, &req3);
+    assert_eq!(code3, 0, "err3:\n{err3}");
+    assert!(err3.contains("TIER=full"), "err3:\n{err3}");
+    assert!(err3.contains("PKGS=pkg-a pkg-b pkg-c\n"), "err3:\n{err3}");
+    assert!(err3.contains("CRAP=full\n"), "err3:\n{err3}");
+    assert!(
+        !err3.contains("SKIP gate/ui"),
+        "escalated run must include gate/ui:\n{err3}"
+    );
+
+    // 4. `ignore`-only docs change skips `gate` cleanly with zero build/test phases.
+    git(&repo, &["checkout", "-q", "-B", "docs/update", &base]);
+    std::fs::write(repo.join("docs/guide.md"), "# Updated Guide\n").unwrap();
+    let head_docs = commit(&repo, "docs: update guide");
+    let rid4 = Uuid::new_v4().hyphenated().to_string();
+    let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle4.to_str().unwrap(), "HEAD"],
+    );
+    let req4 = json!({
+        "run_id": rid4,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle4.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_docs,
+        "expected_stages": [],
+        "result_format": 1,
+    });
+    let (code4, out4, err4) = run_check_json(&inputs, &checks, &data, &req4);
+    assert_eq!(code4, 0, "err4:\n{err4}");
+    let ctrl4: Value = serde_json::from_str(out4.trim()).unwrap();
+    assert_eq!(ctrl4["passed"], true);
+    assert_eq!(ctrl4["skipped_stages"], json!(["gate"]));
+
+    // 5. `order-up-verifier plan` CLI: JSON, human output, `--tier scheduled`, invalid `--tier`, and legacy `--target`.
+    git(&repo, &["checkout", "-q", "feat/root-lib"]);
+    let plan_json_out = Command::new(bin())
+        .args([
+            "plan",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run order-up-verifier plan --json");
+    assert!(
+        plan_json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&plan_json_out.stderr)
+    );
+    let plan_val: Value = serde_json::from_slice(&plan_json_out.stdout).unwrap();
+    assert_eq!(plan_val["tier"], "scoped");
+    assert_eq!(plan_val["escalated"], false);
+    assert_eq!(plan_val["direct_packages"], json!(["pkg-a"]));
+    assert_eq!(plan_val["rdep_packages"], json!(["pkg-b", "pkg-c"]));
+    assert_eq!(
+        plan_val["affected_packages"],
+        json!(["pkg-a", "pkg-b", "pkg-c"])
+    );
+    assert_eq!(plan_val.get("nextest_filter"), Some(&Value::Null));
+    assert_eq!(plan_val["crap_scope"], "full");
+    assert_eq!(plan_val["selected_phases"], json!(["gate/rust"]));
+    assert_eq!(
+        plan_val["skipped_phases"],
+        json!(["gate/ui", "gate/nightly"])
+    );
+
+    let plan_txt_out = Command::new(bin())
+        .args(["plan", "--repo", repo.to_str().unwrap(), "--base", "main"])
+        .output()
+        .expect("run order-up-verifier plan");
+    assert!(plan_txt_out.status.success());
+    let txt = String::from_utf8_lossy(&plan_txt_out.stdout);
+    assert!(txt.contains("tier=scoped"), "txt:\n{txt}");
+    assert!(
+        txt.contains("affected packages: pkg-a, pkg-b, pkg-c"),
+        "txt:\n{txt}"
+    );
+    assert!(txt.contains("selected phases: gate/rust"), "txt:\n{txt}");
+
+    let plan_sched_out = Command::new(bin())
+        .args([
+            "plan",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            "main",
+            "--tier",
+            "scheduled",
+            "--json",
+        ])
+        .output()
+        .expect("run order-up-verifier plan --tier scheduled");
+    assert!(plan_sched_out.status.success());
+    let sched_val: Value = serde_json::from_slice(&plan_sched_out.stdout).unwrap();
+    assert_eq!(sched_val["tier"], "scheduled");
+    assert_eq!(
+        sched_val["selected_phases"],
+        json!(["gate/ui", "gate/rust", "gate/nightly"])
+    );
+
+    let bad_tier_out = Command::new(bin())
+        .args([
+            "plan",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            "main",
+            "--tier",
+            "bogus",
+        ])
+        .output()
+        .expect("run bad tier");
+    assert_eq!(bad_tier_out.status.code(), Some(2));
+
+    for bad_args in [
+        vec![
+            "plan",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            "--independent",
+        ],
+        vec!["plan", "--repo", repo.to_str().unwrap(), "--base", ""],
+        vec![
+            "plan",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            "main",
+            "--rev",
+            "-x",
+        ],
+        vec![
+            "plan",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            "main",
+            "--rev",
+            "",
+        ],
+    ] {
+        let out = Command::new(bin())
+            .args(&bad_args)
+            .output()
+            .expect("run invalid ref arg");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Legacy `order-up-verifier plan --data-dir ... --repo ... --target demo --rev <base>` contract.
+    let legacy_out = Command::new(bin())
+        .args([
+            "plan",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--target",
+            "demo",
+            "--rev",
+            &base,
+        ])
+        .output()
+        .expect("run legacy plan");
+    assert!(legacy_out.status.success());
+    let legacy_val: Value = serde_json::from_slice(&legacy_out.stdout).unwrap();
+    assert_eq!(legacy_val["profile_hash"], profile_hash);
+    assert_eq!(legacy_val["stage_hash"], policy.hash);
+    assert_eq!(legacy_val["verification_stages"], json!(["gate"]));
+}
+
+#[test]
+fn parts_for_scope_handles_mixed_phased_and_skipped_unphased_stages() {
+    let manifest = r#"version = 2
+
+[stages.docs-lint]
+name = "Docs lint"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["docs/**"]
+
+[stages.gate]
+name = "Phased gate"
+trigger = ["verification"]
+argv = ["true"]
+
+[stages.gate.phases.ui]
+name = "UI"
+argv = ["true"]
+paths = ["ui/**"]
+
+[stages.gate.phases.rust]
+name = "Rust"
+argv = ["true"]
+paths = ["crates/**"]
+
+[stages.rust-extra]
+name = "Rust extra"
+trigger = ["verification"]
+argv = ["true"]
+paths = ["crates/**"]
+"#;
+    let policy = order_up_controller::stages::parse_manifest(
+        Some(manifest),
+        None,
+        Some(order_up_controller::stages::MANIFEST),
+        None,
+        None,
+    )
+    .unwrap();
+    let changed = vec!["crates/a/src/lib.rs".to_owned()];
+    let all_verif = policy.verification_stages().unwrap();
+    let scope = order_up_controller::scope::resolve_scope_for_stages(
+        &policy,
+        &all_verif,
+        None,
+        Some(&changed),
+        "verification",
+    );
+
+    // Unpartitioned `policy.verification_stages()` MUST yield identical active parts and indices
+    // as partitioned stages (skipping unphased `docs-lint` with phase `"whole"`).
+    let (active_unpart, skipped_unpart) = parts::parts_for_scope(&all_verif, &policy, &scope);
+    let (partitioned, _) = order_up_controller::scope::partition_stages_by_scope(all_verif, &scope);
+    let (active_part, _skipped_part) = parts::parts_for_scope(&partitioned, &policy, &scope);
+
+    let active_keys_unpart: Vec<(&str, &str)> = active_unpart
+        .iter()
+        .map(|(k, p, _)| (k.as_str(), p.as_str()))
+        .collect();
+    let active_keys_part: Vec<(&str, &str)> = active_part
+        .iter()
+        .map(|(k, p, _)| (k.as_str(), p.as_str()))
+        .collect();
+    assert_eq!(
+        active_keys_unpart,
+        vec![("gate", "rust"), ("rust-extra", "whole")]
+    );
+    assert_eq!(active_keys_unpart, active_keys_part);
+
+    let skipped_keys: Vec<(&str, &str)> = skipped_unpart
+        .iter()
+        .map(|(k, p, _)| (k.as_str(), p.as_str()))
+        .collect();
+    assert_eq!(skipped_keys, vec![("docs-lint", "whole"), ("gate", "ui")]);
+}
+
+#[tokio::test]
+async fn verifier_scheduled_phase_exports_full_tier_and_phase_durations() {
+    let tmp = TempDir::new().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let workspace = tmp.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let data = seed_data_dir(tmp.path());
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let manifest = r#"version = 2
+
+[stages.test]
+name = "Tests"
+trigger = ["verification"]
+argv = ["true"]
+
+[stages.nightly]
+name = "Nightly full check"
+trigger = ["scheduled", "pre-release"]
+only_tiers = ["scheduled"]
+argv = ["sh", "-c", "test \"$ORDER_UP_TIER\" = \"full\""]
+"#;
+    std::fs::write(repo.join(".order-up.toml"), manifest).unwrap();
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    let head = commit(&repo, "chore: init scheduled manifest");
+
+    let run_id = Uuid::new_v4().hyphenated().to_string();
+    let bundle = inputs.join(format!("{run_id}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+    );
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let policy = plan_from_repo(&TokioCommandRunner, &repo, &head, None)
+        .await
+        .unwrap();
+
+    let req = json!({
+        "run_id": run_id,
+        "attempt": 1,
+        "target_id": "demo",
+        "profile_hash": digest(&profile),
+        "stage_hash": policy.hash,
+        "manifest": policy.manifest,
+        "bundle": bundle,
+        "base": head,
+        "head": head,
+        "phase": "scheduled",
+        "tier": "full",
+        "expected_stages": ["nightly"],
+        "result_format": 1
+    });
+
+    let (code, stdout, stderr) = run_check_json(&inputs, &workspace, &data, &req);
+    assert_eq!(code, 0, "stderr:\n{stderr}\nstdout:\n{stdout}");
+    let record: Value = serde_json::from_str(stdout.trim()).expect("valid control JSON");
+    assert_eq!(record["passed"], true);
+    assert_eq!(record["phase"], "scheduled");
+    assert!(
+        record["phase_durations_ms"]
+            .as_object()
+            .and_then(|m| m.get("nightly"))
+            .and_then(Value::as_u64)
+            .is_some(),
+        "expected phase_durations_ms.nightly in control record: {record}"
+    );
+    assert!(
+        record
+            .get("skipped_phases")
+            .and_then(Value::as_array)
+            .is_none_or(|arr| !arr.iter().any(|v| v.as_str() == Some("nightly"))),
+        "only_tiers=[\"scheduled\"] stage must NOT be skipped during scheduled full run: {record}"
+    );
+}
+
+fn seed_dead_dep_repo(root: &Path, mode: &str, scheduled_mode: Option<&str>) -> String {
+    std::fs::create_dir_all(root.join("crates/orch-domain/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/orchestrator/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/orchestrator/tests")).unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+
+    let sched_line = scheduled_mode
+        .map(|m| format!("dead_dependency_items_scheduled = \"{m}\"\n"))
+        .unwrap_or_default();
+    std::fs::write(
+        root.join(".order-up.toml"),
+        format!(
+            r#"version = 2
+
+[scope]
+cargo_workspace = true
+dead_dependency_items = "{mode}"
+{sched_line}
+[stages.gate]
+name = "Scoped gate"
+trigger = ["verification"]
+argv = ["sh", "-c", "test \"$ORDER_UP_DEAD_DEPENDENCY_ITEMS\" = \"{mode}\""]
+
+[stages.nightly]
+name = "Nightly sweep"
+trigger = ["scheduled"]
+argv = ["true"]
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+resolver = "2"
+members = ["crates/orch-domain", "crates/orchestrator"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/orch-domain/Cargo.toml"),
+        r#"[package]
+name = "orch-domain"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/orch-domain/src/lib.rs"),
+        r#"use std::fmt;
+
+pub struct Store;
+
+impl fmt::Display for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Store")
+    }
+}
+
+impl Store {
+    pub fn plan_costs(&self) -> u64 {
+        42
+    }
+
+    pub fn active_cost(&self) -> u64 {
+        7
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/orchestrator/Cargo.toml"),
+        r#"[package]
+name = "orchestrator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+orch-domain = { path = "../orch-domain" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/orchestrator/src/main.rs"),
+        r#"use orch_domain::Store;
+
+fn render(store: &Store) -> u64 {
+    let a = store.plan_costs();
+    let b = store.active_cost();
+    a + b
+}
+
+fn main() {
+    let s = Store;
+    let _ = render(&s);
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/orchestrator/tests/smoke.rs"),
+        r#"use orch_domain::Store;
+
+#[test]
+fn test_calls_plan_costs() {
+    let s = Store;
+    assert_eq!(s.plan_costs(), 42);
+}
+"#,
+    )
+    .unwrap();
+
+    commit(root, "chore: base workspace")
+}
+
+#[tokio::test]
+async fn verifier_dead_dependency_items_fail_warn_unchanged_and_scheduled_sweep() {
+    let tmp = TempDir::new().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let workspace = tmp.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let data = seed_data_dir(tmp.path());
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+
+    // 1. Fail mode: removing the only non-test call to `Store::plan_costs` fails the scoped gate
+    //    with exit STAGE_FAILED (20), even while `tests/smoke.rs` still calls it!
+    let repo_fail = tmp.path().join("repo-fail");
+    let base = seed_dead_dep_repo(&repo_fail, "fail", Some("fail"));
+    std::fs::write(
+        repo_fail.join("crates/orchestrator/src/main.rs"),
+        r#"use orch_domain::Store;
+
+fn render(store: &Store) -> u64 {
+    store.active_cost()
+}
+
+fn main() {
+    let s = Store;
+    let _ = render(&s);
+}
+"#,
+    )
+    .unwrap();
+    let head = commit(&repo_fail, "feat: drop plan_costs from customer UI");
+    let policy = plan_from_repo(&TokioCommandRunner, &repo_fail, &base, None)
+        .await
+        .unwrap();
+
+    let run_id = Uuid::new_v4().hyphenated().to_string();
+    let bundle = inputs.join(format!("{run_id}-1-candidate.bundle"));
+    git(
+        &repo_fail,
+        &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+    );
+
+    let req = json!({
+        "run_id": run_id,
+        "attempt": 1,
+        "target_id": "demo",
+        "profile_hash": digest(&profile),
+        "stage_hash": policy.hash,
+        "manifest": policy.manifest,
+        "bundle": bundle,
+        "base": base,
+        "head": head,
+        "phase": "verification",
+        "expected_stages": ["gate"],
+        "result_format": 1
+    });
+    let (code, stdout, stderr) = run_check_json(&inputs, &workspace, &data, &req);
+    assert_eq!(
+        code, STAGE_FAILED,
+        "expected STAGE_FAILED (20) on dead dep item; stdout={stdout}\nstderr={stderr}"
+    );
+    let record: Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(record["passed"], false);
+    assert_eq!(record["failed_stage"], "dead-dependency-items");
+    assert!(
+        stderr.contains("Store::plan_costs")
+            && stderr.contains("crates/orch-domain/src/lib.rs:")
+            && stderr.contains("consider deleting"),
+        "expected Store::plan_costs and file:line in failure stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("DEAD_DEPENDENCY_ITEM orch-domain pub method Store::active_cost"),
+        "still-called active_cost must not be flagged: {stderr}"
+    );
+
+    // 2. Scheduled full sweep fails when `dead_dependency_items_scheduled = "fail"` and dead item exists.
+    let sched_run_id = Uuid::new_v4().hyphenated().to_string();
+    let sched_bundle = inputs.join(format!("{sched_run_id}-1-candidate.bundle"));
+    git(
+        &repo_fail,
+        &["bundle", "create", sched_bundle.to_str().unwrap(), "HEAD"],
+    );
+    let sched_req = json!({
+        "run_id": sched_run_id,
+        "attempt": 1,
+        "target_id": "demo",
+        "profile_hash": digest(&profile),
+        "stage_hash": policy.hash,
+        "manifest": policy.manifest,
+        "bundle": sched_bundle,
+        "base": head,
+        "head": head,
+        "phase": "scheduled",
+        "tier": "full",
+        "expected_stages": ["nightly"],
+        "result_format": 1
+    });
+    let (scode, sstdout, sstderr) = run_check_json(&inputs, &workspace, &data, &sched_req);
+    assert_eq!(
+        scode, STAGE_FAILED,
+        "expected scheduled sweep failure; stdout={sstdout}\nstderr={sstderr}"
+    );
+    let srec: Value = serde_json::from_str(sstdout.trim()).expect("valid JSON");
+    assert_eq!(srec["failed_stage"], "dead-dependency-items");
+    assert!(
+        sstderr.contains("Store::plan_costs"),
+        "expected Store::plan_costs in scheduled sweep stderr: {sstderr}"
+    );
+
+    // 3. Warn mode: reports `dead_dependency_items` in control record and passes verification.
+    let repo_warn = tmp.path().join("repo-warn");
+    let wbase = seed_dead_dep_repo(&repo_warn, "warn", None);
+    std::fs::write(
+        repo_warn.join("crates/orchestrator/src/main.rs"),
+        r#"use orch_domain::Store;
+
+fn render(store: &Store) -> u64 {
+    store.active_cost()
+}
+
+fn main() {
+    let s = Store;
+    let _ = render(&s);
+}
+"#,
+    )
+    .unwrap();
+    let whead = commit(&repo_warn, "feat: drop plan_costs in warn mode");
+    let wpolicy = plan_from_repo(&TokioCommandRunner, &repo_warn, &wbase, None)
+        .await
+        .unwrap();
+    let wrun_id = Uuid::new_v4().hyphenated().to_string();
+    let wbundle = inputs.join(format!("{wrun_id}-1-candidate.bundle"));
+    git(
+        &repo_warn,
+        &["bundle", "create", wbundle.to_str().unwrap(), "HEAD"],
+    );
+    let wreq = json!({
+        "run_id": wrun_id,
+        "attempt": 1,
+        "target_id": "demo",
+        "profile_hash": digest(&profile),
+        "stage_hash": wpolicy.hash,
+        "manifest": wpolicy.manifest,
+        "bundle": wbundle,
+        "base": wbase,
+        "head": whead,
+        "phase": "verification",
+        "expected_stages": ["gate"],
+        "result_format": 1
+    });
+    let (wcode, wstdout, wstderr) = run_check_json(&inputs, &workspace, &data, &wreq);
+    assert_eq!(
+        wcode, 0,
+        "warn mode should pass; stdout={wstdout}\nstderr={wstderr}"
+    );
+    let wrec: Value = serde_json::from_str(wstdout.trim()).expect("valid JSON");
+    assert_eq!(wrec["passed"], true);
+    let warnings = wrec["dead_dependency_items"]
+        .as_array()
+        .expect("expected dead_dependency_items array in warn record");
+    assert!(
+        warnings.iter().any(|w| w["item"] == "Store::plan_costs"),
+        "expected Store::plan_costs in warn findings: {wrec}"
+    );
+
+    // 4. Clean PR that keeps callers intact passes in fail mode with zero findings.
+    let repo_ok = tmp.path().join("repo-ok");
+    let obase = seed_dead_dep_repo(&repo_ok, "fail", None);
+    std::fs::write(
+        repo_ok.join("crates/orchestrator/src/main.rs"),
+        r#"use orch_domain::Store;
+
+fn render(store: &Store) -> u64 {
+    let a = store.plan_costs();
+    let b = store.active_cost();
+    a + b + 1
+}
+
+fn main() {
+    let s = Store;
+    let _ = render(&s);
+}
+"#,
+    )
+    .unwrap();
+    let ohead = commit(&repo_ok, "chore: tweak render keeping callers");
+    let opolicy = plan_from_repo(&TokioCommandRunner, &repo_ok, &obase, None)
+        .await
+        .unwrap();
+    let orun_id = Uuid::new_v4().hyphenated().to_string();
+    let obundle = inputs.join(format!("{orun_id}-1-candidate.bundle"));
+    git(
+        &repo_ok,
+        &["bundle", "create", obundle.to_str().unwrap(), "HEAD"],
+    );
+    let oreq = json!({
+        "run_id": orun_id,
+        "attempt": 1,
+        "target_id": "demo",
+        "profile_hash": digest(&profile),
+        "stage_hash": opolicy.hash,
+        "manifest": opolicy.manifest,
+        "bundle": obundle,
+        "base": obase,
+        "head": ohead,
+        "phase": "verification",
+        "expected_stages": ["gate"],
+        "result_format": 1
+    });
+    let (ocode, ostdout, ostderr) = run_check_json(&inputs, &workspace, &data, &oreq);
+    assert_eq!(
+        ocode, 0,
+        "clean PR should pass; stdout={ostdout}\nstderr={ostderr}"
+    );
+    let orec: Value = serde_json::from_str(ostdout.trim()).expect("valid JSON");
+    assert_eq!(orec["passed"], true);
+    assert!(orec.get("dead_dependency_items").is_none());
+
+    // 5. Scheduled full sweep runs cleanly even when the repo declares NO `trigger = ["scheduled"]` stage,
+    //    only `[scope] dead_dependency_items_scheduled = "fail"`.
+    let repo_sched_only = tmp.path().join("repo-sched-only");
+    let _sbase = seed_dead_dep_repo(&repo_sched_only, "off", Some("fail"));
+    std::fs::write(
+        repo_sched_only.join(".order-up.toml"),
+        r#"version = 2
+
+[scope]
+cargo_workspace = true
+dead_dependency_items_scheduled = "fail"
+
+[stages.gate]
+name = "Gate"
+trigger = ["verification"]
+argv = ["true"]
+"#,
+    )
+    .unwrap();
+    let shead = commit(
+        &repo_sched_only,
+        "chore: scheduled sweep without custom stage",
+    );
+    let spolicy = plan_from_repo(&TokioCommandRunner, &repo_sched_only, &shead, None)
+        .await
+        .unwrap();
+    let srun_id = Uuid::new_v4().hyphenated().to_string();
+    let sbundle = inputs.join(format!("{srun_id}-1-candidate.bundle"));
+    git(
+        &repo_sched_only,
+        &["bundle", "create", sbundle.to_str().unwrap(), "HEAD"],
+    );
+    let sreq = json!({
+        "run_id": srun_id,
+        "attempt": 1,
+        "target_id": "demo",
+        "profile_hash": digest(&profile),
+        "stage_hash": spolicy.hash,
+        "manifest": spolicy.manifest,
+        "bundle": sbundle,
+        "base": shead,
+        "head": shead,
+        "phase": "scheduled",
+        "tier": "full",
+        "expected_stages": [],
+        "result_format": 1
+    });
+    let (socode, sostdout, sostderr) = run_check_json(&inputs, &workspace, &data, &sreq);
+    assert_eq!(
+        socode, 0,
+        "clean scheduled-only sweep should pass; stdout={sostdout}\nstderr={sostderr}"
+    );
+    let sorec: Value = serde_json::from_str(sostdout.trim()).expect("valid JSON");
+    assert_eq!(sorec["passed"], true);
+    assert!(sorec["phase_durations_ms"]
+        .get("dead-dependency-items")
+        .is_some());
+}

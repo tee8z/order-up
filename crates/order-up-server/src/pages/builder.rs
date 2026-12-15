@@ -1,0 +1,204 @@
+//! Composed `builder-board` routes at `/builder/` — zero duplication of `crates/builder-board`.
+
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::Json;
+use maud::{html, Markup};
+use order_up_core::evals::FastRunsResponse;
+use order_up_core::land_queue::LandQueueEntry;
+use order_up_webkit::components::{
+    pr_link, ref_badge, relative_age, signal_chip, stage_badge, Tone,
+};
+use order_up_webkit::{NavItem, BOARD_CSS_URL};
+use time::OffsetDateTime;
+
+use crate::actor::Actor;
+use crate::pages::{encode_segment, render_fragment_with_topbar, render_view};
+use crate::state::AppState;
+
+/// `GET /builder` -> permanent-ish redirect to `/builder/` so relative `hx-get="board"` resolves to `/builder/board`.
+pub async fn redirect_slash(_actor: Actor) -> Redirect {
+    Redirect::temporary("/builder/")
+}
+
+fn render_builder_ops_footer(
+    land_entries: &[LandQueueEntry],
+    runs: Option<&FastRunsResponse>,
+    now: OffsetDateTime,
+) -> Markup {
+    let visible_land: Vec<&LandQueueEntry> = land_entries
+        .iter()
+        .filter(|e| {
+            e.state.is_active() || e.state == order_up_core::land_queue::LandQueueState::Dequeued
+        })
+        .take(10)
+        .collect();
+    html! {
+        @if !visible_land.is_empty() {
+            section class="panel section" {
+                h2 { "Land queue (" (visible_land.len()) ")" }
+                div class="grid-cards single" {
+                    @for entry in &visible_land {
+                        article class=(if entry.state.is_active() { "item-card moving" } else { "item-card stopped" }) {
+                            div class="row-between" {
+                                div class="meta-row" {
+                                    (signal_chip(
+                                        if entry.state.is_active() { Tone::Moving } else { Tone::Stopped },
+                                        entry.state.as_str()
+                                    ))
+                                    @if entry.pr_url.starts_with("https://github.com/") {
+                                        (pr_link(&entry.pr_url))
+                                    } @else {
+                                        span class="mono" { (entry.repository) "#" (entry.pr_number) }
+                                    }
+                                    span class="mono muted small" { (entry.branch) " → " (entry.base_branch) }
+                                    @if let Some(parent) = entry.depends_on_pr {
+                                        (ref_badge(&format!("after #{parent}")))
+                                    }
+                                }
+                                span class="muted small" { (relative_age(&entry.updated_at, now)) }
+                            }
+                            @if !entry.reason.is_empty() {
+                                p class="muted small" { (entry.reason) }
+                            }
+                            @if let Some(card) = &entry.failure_card {
+                                div class="small mono" {
+                                    @for line in card.render_lines() {
+                                        div { (line) }
+                                    }
+                                    @if !card.tail.is_empty() {
+                                        details {
+                                            summary { "Failure log tail" }
+                                            pre { (card.tail) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        @if let Some(fast) = runs {
+            @if !fast.runs.is_empty() {
+                section class="panel section" {
+                    div class="row-between" {
+                        h2 { "Managed runs (" (fast.active_runs) " active · " (fast.total_runs) " total)" }
+                        a href="/workstreams" { "All workstreams →" }
+                    }
+                    div class="table-wrap" {
+                        table class="data" {
+                            thead {
+                                tr {
+                                    th { "Stage" }
+                                    th { "Issue · Run" }
+                                    th { "Models" }
+                                    th { "Telemetry" }
+                                    th { "Updated" }
+                                }
+                            }
+                            tbody {
+                                @for run in fast.runs.iter().take(15) {
+                                    tr {
+                                        td { (stage_badge(&run.stage)) }
+                                        td {
+                                            a href=(format!("/runs/{}", encode_segment(&run.id))) {
+                                                (ref_badge(&run.identifier)) " " strong { (run.title) }
+                                            }
+                                            br;
+                                            span class="muted small" {
+                                                (run.target_id) " · attempt " (run.attempt)
+                                                @if let Some(pr) = &run.pr_url { " · " (pr_link(pr)) }
+                                            }
+                                        }
+                                        td class="mono small" {
+                                            @if let Some(cp) = &run.coder_provider {
+                                                "Coder: " (cp)
+                                                @if let Some(cm) = &run.coder_model { " · " (cm) }
+                                            }
+                                            @if let Some(rp) = &run.reviewer_provider {
+                                                br;
+                                                "Rev: " (rp)
+                                                @if let Some(rm) = &run.reviewer_model { " · " (rm) }
+                                            }
+                                        }
+                                        td class="small" {
+                                            @if run.advisor_rounds > 0 {
+                                                (ref_badge(&format!("Advisor ×{}", run.advisor_rounds))) " "
+                                            }
+                                            @if run.recon_rounds > 0 {
+                                                (ref_badge(&format!("Recon ×{}", run.recon_rounds))) " "
+                                            }
+                                            @if run.lessons_count > 0 {
+                                                (ref_badge(&format!("{} lesson(s)", run.lessons_count)))
+                                            }
+                                            @if run.advisor_rounds == 0 && run.recon_rounds == 0 && run.lessons_count == 0 {
+                                                span class="muted" { "—" }
+                                            }
+                                        }
+                                        td class="nowrap muted small" { (relative_age(&run.updated, now)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `GET /builder/` — embeds `order_up_board::render::fragment_embedded` inside the unified order up navigation shell.
+pub async fn page(_actor: Actor, State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let now = state.now();
+    let (board, land_res, runs_res) = tokio::join!(
+        state.order_up_board(),
+        state.db.list_land_queue(None, None, None, false, 20),
+        state.db.recent_runs_fast(15, None, now),
+    );
+    let land_entries = land_res.unwrap_or_default();
+    let runs = runs_res.ok();
+    let body = html! {
+        div class="builder-embed" {
+            (order_up_board::render::fragment_embedded(&board))
+        }
+        (render_builder_ops_footer(&land_entries, runs.as_ref(), now))
+    };
+    render_view(
+        &state,
+        &headers,
+        "Builder board",
+        Some(NavItem::Builder),
+        &[BOARD_CSS_URL],
+        body,
+    )
+    .await
+}
+
+/// `GET /builder/board` — htmx polled fragment served directly from `order_up_board::render::fragment_embedded`
+/// with out-of-band topbar count updates so navigation badges stay fresh.
+pub async fn fragment(_actor: Actor, State(state): State<AppState>) -> Response {
+    let board = state.order_up_board().await;
+    render_fragment_with_topbar(
+        &state,
+        NavItem::Builder,
+        order_up_board::render::fragment_embedded(&board),
+    )
+    .await
+}
+
+/// `GET /builder/api/board.json` — live builder snapshot matching standalone `builder-board`.
+pub async fn json(_actor: Actor, State(state): State<AppState>) -> Response {
+    let board = state.order_up_board().await;
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(board),
+    )
+        .into_response()
+}

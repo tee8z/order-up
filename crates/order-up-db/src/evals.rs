@@ -1,0 +1,1343 @@
+//! SQLite persistence and fast read-model queries for persisted eval/benchmark runs,
+//! unified per-model performance metrics, bounded recent runs, and fast schedule snapshots (`LAB-143`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use order_up_core::evals::{
+    AdvisorCheckpointCount, AdvisorPerformanceSummary, EvalKind, EvalRunDetail, EvalRunRecord,
+    EvalRunStatus, EvalRunSummary, EvalTrialRecord, FastRunSummary, FastRunsResponse,
+    ModelBenchmarkScore, ModelPerformanceRow, ModelReviewEvalScore, RecordEvalRunRequest,
+    ScheduleSnapshotResponse, SkillConsolidateSummary,
+};
+use order_up_core::{format_utc_seconds, OrderUpError, Result};
+use serde_json::{json, Value};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, Row, SqliteConnection};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::controller_store::ACTIVE_STAGES;
+
+const MAX_TITLE_CHARS: usize = 240;
+const MAX_SUITE_CHARS: usize = 128;
+const MAX_ERROR_CHARS: usize = 1_000;
+const MAX_JSON_BYTES: usize = 256 * 1024;
+
+/// Stages indicating a run's candidate code passed verification.
+const VERIFIED_STAGES: &[&str] = &[
+    "review_queued",
+    "reviewing",
+    "ready",
+    "publish_queued",
+    "publishing",
+    "publication_retry",
+    "publication_attention",
+    "pr_open",
+    "merged",
+    "done",
+];
+
+/// Terminal failure/stopped stages for live coding pass-rate accounting.
+const FAILED_CODING_STAGES: &[&str] = &["failed", "needs_you", "interrupted"];
+
+fn db_err(e: sqlx::Error) -> OrderUpError {
+    OrderUpError::Database(e.to_string())
+}
+
+fn clip_str(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+fn sanitize_json_text(value: &Value) -> Result<String> {
+    let encoded = serde_json::to_string(value)
+        .map_err(|e| OrderUpError::InvalidInput(format!("invalid JSON payload: {e}")))?;
+    if encoded.len() > MAX_JSON_BYTES {
+        return Err(OrderUpError::InvalidInput(format!(
+            "eval JSON payload exceeds {} byte limit",
+            MAX_JSON_BYTES
+        )));
+    }
+    Ok(encoded)
+}
+
+fn is_active_stage(stage: &str) -> bool {
+    ACTIVE_STAGES.contains(&stage)
+}
+
+fn is_verified_stage(stage: &str) -> bool {
+    VERIFIED_STAGES.contains(&stage)
+}
+
+fn is_failed_coding_stage(stage: &str) -> bool {
+    FAILED_CODING_STAGES.contains(&stage)
+}
+
+/// Checks whether migration `0010_compatible_eval_runs` has been applied.
+pub async fn has_eval_runs_table(conn: &mut SqliteConnection) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'eval_runs')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)
+}
+
+async fn has_work_lessons_table(conn: &mut SqliteConnection) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_lessons')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)
+}
+
+fn eval_run_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<EvalRunRecord> {
+    let kind_raw: String = r.try_get("kind").map_err(db_err)?;
+    let kind = EvalKind::parse(&kind_raw)
+        .ok_or_else(|| OrderUpError::InvalidData(format!("unknown eval_runs.kind `{kind_raw}`")))?;
+    let status_raw: String = r.try_get("status").map_err(db_err)?;
+    let status = EvalRunStatus::parse(&status_raw).ok_or_else(|| {
+        OrderUpError::InvalidData(format!("unknown eval_runs.status `{status_raw}`"))
+    })?;
+    let summary_str: String = r.try_get("summary_json").map_err(db_err)?;
+    let summary_json = serde_json::from_str(&summary_str).unwrap_or_else(|_| json!({}));
+    Ok(EvalRunRecord {
+        id: r.try_get("id").map_err(db_err)?,
+        kind,
+        suite_slug: r.try_get("suite_slug").map_err(db_err)?,
+        title: r.try_get("title").map_err(db_err)?,
+        status,
+        trigger_source: r.try_get("trigger_source").map_err(db_err)?,
+        baseline_provider: r.try_get("baseline_provider").map_err(db_err)?,
+        baseline_model: r.try_get("baseline_model").map_err(db_err)?,
+        challenger_provider: r.try_get("challenger_provider").map_err(db_err)?,
+        challenger_model: r.try_get("challenger_model").map_err(db_err)?,
+        target_id: r.try_get("target_id").map_err(db_err)?,
+        repository: r.try_get("repository").map_err(db_err)?,
+        repeats: r.try_get("repeats").map_err(db_err)?,
+        total_trials: r.try_get("total_trials").map_err(db_err)?,
+        passed_trials: r.try_get("passed_trials").map_err(db_err)?,
+        failed_trials: r.try_get("failed_trials").map_err(db_err)?,
+        error_trials: r.try_get("error_trials").map_err(db_err)?,
+        false_holds: r.try_get("false_holds").map_err(db_err)?,
+        defects_passed: r.try_get("defects_passed").map_err(db_err)?,
+        blocker_misses: r.try_get("blocker_misses").map_err(db_err)?,
+        total_elapsed_ms: r.try_get("total_elapsed_ms").map_err(db_err)?,
+        total_tokens: r.try_get("total_tokens").map_err(db_err)?,
+        summary_json,
+        error_message: r.try_get("error_message").map_err(db_err)?,
+        created_at: r.try_get("created_at").map_err(db_err)?,
+        finished_at: r.try_get("finished_at").map_err(db_err)?,
+    })
+}
+
+fn eval_trial_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<EvalTrialRecord> {
+    let detail_str: String = r.try_get("detail_json").map_err(db_err)?;
+    let detail_json = serde_json::from_str(&detail_str).unwrap_or_else(|_| json!({}));
+    let passed_i: i64 = r.try_get("passed").map_err(db_err)?;
+    let false_hold_i: i64 = r.try_get("false_hold").map_err(db_err)?;
+    let defect_passed_i: i64 = r.try_get("defect_passed").map_err(db_err)?;
+    let loc_missed_i: Option<i64> = r.try_get("expected_location_missed").map_err(db_err)?;
+    let advisor_rescued_i: i64 = r.try_get("advisor_rescued").map_err(db_err)?;
+    Ok(EvalTrialRecord {
+        id: r.try_get("id").map_err(db_err)?,
+        eval_run_id: r.try_get("eval_run_id").map_err(db_err)?,
+        case_id: r.try_get("case_id").map_err(db_err)?,
+        profile_id: r.try_get("profile_id").map_err(db_err)?,
+        provider: r.try_get("provider").map_err(db_err)?,
+        model: r.try_get("model").map_err(db_err)?,
+        topology: r.try_get("topology").map_err(db_err)?,
+        repeat_index: r.try_get("repeat_index").map_err(db_err)?,
+        outcome: r.try_get("outcome").map_err(db_err)?,
+        passed: passed_i != 0,
+        false_hold: false_hold_i != 0,
+        defect_passed: defect_passed_i != 0,
+        expected_location_missed: loc_missed_i.map(|v| v != 0),
+        elapsed_ms: r.try_get("elapsed_ms").map_err(db_err)?,
+        input_tokens: r.try_get("input_tokens").map_err(db_err)?,
+        output_tokens: r.try_get("output_tokens").map_err(db_err)?,
+        total_tokens: r.try_get("total_tokens").map_err(db_err)?,
+        advisor_calls: r.try_get("advisor_calls").map_err(db_err)?,
+        advisor_rescued: advisor_rescued_i != 0,
+        detail_json,
+        created_at: r.try_get("created_at").map_err(db_err)?,
+    })
+}
+
+/// Computes aggregate counts across `eval_runs` (returns defaults on pre-migration DBs).
+pub async fn summarize_eval_runs(conn: &mut SqliteConnection) -> Result<EvalRunSummary> {
+    if !has_eval_runs_table(conn).await? {
+        return Ok(EvalRunSummary::default());
+    }
+    let row = sqlx::query(
+        "SELECT
+            COUNT(*) AS total_runs,
+            COALESCE(SUM(CASE WHEN kind = 'review_eval' THEN 1 ELSE 0 END), 0) AS review_eval_runs,
+            COALESCE(SUM(CASE WHEN kind = 'benchmark' THEN 1 ELSE 0 END), 0) AS benchmark_runs,
+            COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END), 0) AS running_runs,
+            MAX(created_at) AS last_run_at
+         FROM eval_runs",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    Ok(EvalRunSummary {
+        total_runs: row.try_get("total_runs").map_err(db_err)?,
+        review_eval_runs: row.try_get("review_eval_runs").map_err(db_err)?,
+        benchmark_runs: row.try_get("benchmark_runs").map_err(db_err)?,
+        running_runs: row.try_get("running_runs").map_err(db_err)?,
+        last_run_at: row.try_get("last_run_at").map_err(db_err)?,
+    })
+}
+
+/// Lists persisted evaluation runs ordered newest-first, alongside aggregate counts.
+pub async fn list_eval_runs(
+    conn: &mut SqliteConnection,
+    kind: Option<EvalKind>,
+    limit: i64,
+) -> Result<(EvalRunSummary, Vec<EvalRunRecord>)> {
+    if !has_eval_runs_table(conn).await? {
+        return Ok((EvalRunSummary::default(), Vec::new()));
+    }
+    let summary = summarize_eval_runs(conn).await?;
+    let clamped = limit.clamp(1, 200);
+    let rows = if let Some(kind) = kind {
+        sqlx::query(
+            "SELECT id, kind, suite_slug, title, status, trigger_source,
+                    baseline_provider, baseline_model, challenger_provider, challenger_model,
+                    target_id, repository, repeats, total_trials, passed_trials, failed_trials,
+                    error_trials, false_holds, defects_passed, blocker_misses,
+                    total_elapsed_ms, total_tokens, summary_json, error_message,
+                    created_at, finished_at
+             FROM eval_runs
+             WHERE kind = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?",
+        )
+        .bind(kind.as_str())
+        .bind(clamped)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?
+    } else {
+        sqlx::query(
+            "SELECT id, kind, suite_slug, title, status, trigger_source,
+                    baseline_provider, baseline_model, challenger_provider, challenger_model,
+                    target_id, repository, repeats, total_trials, passed_trials, failed_trials,
+                    error_trials, false_holds, defects_passed, blocker_misses,
+                    total_elapsed_ms, total_tokens, summary_json, error_message,
+                    created_at, finished_at
+             FROM eval_runs
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?",
+        )
+        .bind(clamped)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?
+    };
+
+    let mut runs = Vec::with_capacity(rows.len());
+    for row in rows {
+        runs.push(eval_run_from_row(&row)?);
+    }
+    Ok((summary, runs))
+}
+
+/// Fetches one persisted evaluation run together with all of its trial rows.
+pub async fn eval_run_detail(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<EvalRunDetail>> {
+    if !has_eval_runs_table(conn).await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT id, kind, suite_slug, title, status, trigger_source,
+                baseline_provider, baseline_model, challenger_provider, challenger_model,
+                target_id, repository, repeats, total_trials, passed_trials, failed_trials,
+                error_trials, false_holds, defects_passed, blocker_misses,
+                total_elapsed_ms, total_tokens, summary_json, error_message,
+                created_at, finished_at
+         FROM eval_runs
+         WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let run = eval_run_from_row(&row)?;
+
+    let trial_rows = sqlx::query(
+        "SELECT id, eval_run_id, case_id, profile_id, provider, model, topology,
+                repeat_index, outcome, passed, false_hold, defect_passed,
+                expected_location_missed, elapsed_ms, input_tokens, output_tokens,
+                total_tokens, advisor_calls, advisor_rescued, detail_json, created_at
+         FROM eval_trials
+         WHERE eval_run_id = ?
+         ORDER BY repeat_index ASC, case_id ASC, profile_id ASC, id ASC",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut trials = Vec::with_capacity(trial_rows.len());
+    for tr in trial_rows {
+        trials.push(eval_trial_from_row(&tr)?);
+    }
+    Ok(Some(EvalRunDetail { run, trials }))
+}
+
+/// Inserts or updates an `eval_runs` record and replaces its `eval_trials` rows atomically
+/// within the caller's active SQLite transaction.
+pub async fn record_eval_run(
+    conn: &mut SqliteConnection,
+    req: &RecordEvalRunRequest,
+    now: OffsetDateTime,
+) -> Result<EvalRunRecord> {
+    if !has_eval_runs_table(conn).await? {
+        return Err(OrderUpError::InvalidData(
+            "eval_runs table is missing; run `order-up migrate up --database <path>` first"
+                .to_owned(),
+        ));
+    }
+
+    let id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let suite_slug = clip_str(&req.suite_slug, MAX_SUITE_CHARS);
+    if suite_slug.is_empty() {
+        return Err(OrderUpError::InvalidInput(
+            "eval suite_slug cannot be empty".to_owned(),
+        ));
+    }
+    let title = clip_str(&req.title, MAX_TITLE_CHARS);
+    if title.is_empty() {
+        return Err(OrderUpError::InvalidInput(
+            "eval title cannot be empty".to_owned(),
+        ));
+    }
+    let trigger_source = {
+        let s = clip_str(&req.trigger_source, 32);
+        if s.is_empty() {
+            "cli".to_owned()
+        } else {
+            s
+        }
+    };
+    let created_at = req
+        .created_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format_utc_seconds(now));
+    let finished_at = req
+        .finished_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let error_message = req
+        .error_message
+        .as_deref()
+        .map(|s| clip_str(s, MAX_ERROR_CHARS))
+        .filter(|s| !s.is_empty());
+    let summary_text = sanitize_json_text(&req.summary_json)?;
+
+    sqlx::query(
+        "INSERT INTO eval_runs
+         (id, kind, suite_slug, title, status, trigger_source,
+          baseline_provider, baseline_model, challenger_provider, challenger_model,
+          target_id, repository, repeats, total_trials, passed_trials, failed_trials,
+          error_trials, false_holds, defects_passed, blocker_misses,
+          total_elapsed_ms, total_tokens, summary_json, error_message,
+          created_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            title = excluded.title,
+            baseline_provider = excluded.baseline_provider,
+            baseline_model = excluded.baseline_model,
+            challenger_provider = excluded.challenger_provider,
+            challenger_model = excluded.challenger_model,
+            target_id = excluded.target_id,
+            repository = excluded.repository,
+            repeats = excluded.repeats,
+            total_trials = excluded.total_trials,
+            passed_trials = excluded.passed_trials,
+            failed_trials = excluded.failed_trials,
+            error_trials = excluded.error_trials,
+            false_holds = excluded.false_holds,
+            defects_passed = excluded.defects_passed,
+            blocker_misses = excluded.blocker_misses,
+            total_elapsed_ms = excluded.total_elapsed_ms,
+            total_tokens = excluded.total_tokens,
+            summary_json = excluded.summary_json,
+            error_message = excluded.error_message,
+            finished_at = excluded.finished_at",
+    )
+    .bind(&id)
+    .bind(req.kind.as_str())
+    .bind(&suite_slug)
+    .bind(&title)
+    .bind(req.status.as_str())
+    .bind(&trigger_source)
+    .bind(req.baseline_provider.as_deref())
+    .bind(req.baseline_model.as_deref())
+    .bind(req.challenger_provider.as_deref())
+    .bind(req.challenger_model.as_deref())
+    .bind(req.target_id.as_deref())
+    .bind(req.repository.as_deref())
+    .bind(req.repeats.max(1))
+    .bind(req.total_trials.max(0))
+    .bind(req.passed_trials.max(0))
+    .bind(req.failed_trials.max(0))
+    .bind(req.error_trials.max(0))
+    .bind(req.false_holds.max(0))
+    .bind(req.defects_passed.max(0))
+    .bind(req.blocker_misses.max(0))
+    .bind(req.total_elapsed_ms.max(0))
+    .bind(req.total_tokens.max(0))
+    .bind(&summary_text)
+    .bind(error_message.as_deref())
+    .bind(&created_at)
+    .bind(finished_at.as_deref())
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    if !req.trials.is_empty() {
+        sqlx::query("DELETE FROM eval_trials WHERE eval_run_id = ?")
+            .bind(&id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+
+        for trial in &req.trials {
+            let trial_id = trial
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let detail_text = sanitize_json_text(&trial.detail_json)?;
+            let trial_created = trial
+                .created_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| created_at.clone());
+            sqlx::query(
+                "INSERT INTO eval_trials
+                 (id, eval_run_id, case_id, profile_id, provider, model, topology,
+                  repeat_index, outcome, passed, false_hold, defect_passed,
+                  expected_location_missed, elapsed_ms, input_tokens, output_tokens,
+                  total_tokens, advisor_calls, advisor_rescued, detail_json, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&trial_id)
+            .bind(&id)
+            .bind(clip_str(&trial.case_id, 128))
+            .bind(clip_str(&trial.profile_id, 128))
+            .bind(clip_str(&trial.provider, 128))
+            .bind(clip_str(&trial.model, 200))
+            .bind(trial.topology.as_deref().map(|s| clip_str(s, 64)))
+            .bind(trial.repeat_index.max(1))
+            .bind(clip_str(&trial.outcome, 64))
+            .bind(i64::from(trial.passed))
+            .bind(i64::from(trial.false_hold))
+            .bind(i64::from(trial.defect_passed))
+            .bind(trial.expected_location_missed.map(i64::from))
+            .bind(trial.elapsed_ms.max(0))
+            .bind(trial.input_tokens.max(0))
+            .bind(trial.output_tokens.max(0))
+            .bind(trial.total_tokens.max(0))
+            .bind(trial.advisor_calls.max(0))
+            .bind(i64::from(trial.advisor_rescued))
+            .bind(&detail_text)
+            .bind(&trial_created)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        }
+    }
+
+    let stored = sqlx::query(
+        "SELECT id, kind, suite_slug, title, status, trigger_source,
+                baseline_provider, baseline_model, challenger_provider, challenger_model,
+                target_id, repository, repeats, total_trials, passed_trials, failed_trials,
+                error_trials, false_holds, defects_passed, blocker_misses,
+                total_elapsed_ms, total_tokens, summary_json, error_message,
+                created_at, finished_at
+         FROM eval_runs
+         WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    eval_run_from_row(&stored)
+}
+
+/// Marks any orphaned `queued` or `running` eval runs as `cancelled` on controller startup.
+pub async fn cancel_in_progress_eval_runs(
+    conn: &mut SqliteConnection,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<u64> {
+    if !has_eval_runs_table(conn).await? {
+        return Ok(0);
+    }
+    let finished = format_utc_seconds(now);
+    let msg = clip_str(reason, MAX_ERROR_CHARS);
+    let res = sqlx::query(
+        "UPDATE eval_runs
+         SET status = 'cancelled',
+             error_message = COALESCE(error_message, ?),
+             finished_at = COALESCE(finished_at, ?)
+         WHERE status IN ('queued', 'running')",
+    )
+    .bind(msg)
+    .bind(finished)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected())
+}
+
+/// Persists an eval/benchmark run directly to a SQLite database file (used by standalone
+/// `order-up review-eval` and `order-up benchmark run` CLI commands).
+pub async fn persist_eval_run_to_sqlite_path(
+    db_path: &Path,
+    req: &RecordEvalRunRequest,
+) -> anyhow::Result<EvalRunRecord> {
+    if !db_path.is_file() {
+        bail!(
+            "SQLite database does not exist at {} (run `order-up migrate up --create --database {}` first)",
+            db_path.display(),
+            db_path.display()
+        );
+    }
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(10))
+        .foreign_keys(true);
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .with_context(|| format!("opening SQLite database {}", db_path.display()))?;
+    let mut tx = conn
+        .begin()
+        .await
+        .context("starting SQLite eval persistence transaction")?;
+    let record = record_eval_run(&mut tx, req, OffsetDateTime::now_utc())
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tx.commit()
+        .await
+        .context("committing SQLite eval persistence transaction")?;
+    Ok(record)
+}
+
+/// Live SQLite-derived model & advisor performance inputs combined with builder gate
+/// telemetry by `order-up-server`'s `GET /api/v1/models/performance` handler.
+#[derive(Debug, Clone, Default)]
+pub struct DbModelPerformance {
+    pub eval_summary: EvalRunSummary,
+    pub advisor_summary: AdvisorPerformanceSummary,
+    pub models: BTreeMap<(String, String), ModelPerformanceRow>,
+}
+
+fn ensure_model_row<'a>(
+    map: &'a mut BTreeMap<(String, String), ModelPerformanceRow>,
+    provider: &str,
+    model: &str,
+) -> &'a mut ModelPerformanceRow {
+    let p = provider.trim().to_owned();
+    let m = model.trim().to_owned();
+    map.entry((p.clone(), m.clone()))
+        .or_insert_with(|| ModelPerformanceRow {
+            provider: p,
+            model: m,
+            coding_runs: 0,
+            coding_verified: 0,
+            coding_failed: 0,
+            coding_pass_rate_pct: None,
+            review_rounds: 0,
+            review_passed: 0,
+            review_held: 0,
+            review_pass_rate_pct: None,
+            advisor_rounds: 0,
+            advisor_succeeded: 0,
+            advisor_rescued_runs: 0,
+            advisor_rescue_rate_pct: None,
+            recon_rounds: 0,
+            recon_succeeded: 0,
+            gate_agents: 0,
+            gates: 0,
+            gate_pass_rate_pct: None,
+            avg_fails_per_agent: None,
+            hung_gates: 0,
+            gate_run_minutes: 0.0,
+            gate_wait_minutes: 0.0,
+            latest_review_eval: None,
+            latest_benchmark: None,
+            benchmark_profiles: Vec::new(),
+        })
+}
+
+fn extract_actor(detail: &Value, key: &str) -> Option<(String, String)> {
+    let obj = detail.get(key)?;
+    let provider = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((provider.to_owned(), model.to_owned()))
+}
+
+fn pct(num: i64, den: i64) -> Option<f64> {
+    if den <= 0 {
+        None
+    } else {
+        Some(((num as f64 / den as f64) * 1000.0).round() / 10.0)
+    }
+}
+
+/// Computes live coding, independent review, advisor rescue, recon, and latest persisted
+/// eval/benchmark scores per `(provider, model)` in one read-only SQLite snapshot.
+pub async fn model_performance_from_db(
+    conn: &mut SqliteConnection,
+    window_days: i64,
+    now: OffsetDateTime,
+) -> Result<DbModelPerformance> {
+    let days = window_days.clamp(1, 365);
+    let cutoff = format_utc_seconds(now - time::Duration::days(days));
+    let eval_summary = summarize_eval_runs(conn).await?;
+
+    let mut models: BTreeMap<(String, String), ModelPerformanceRow> = BTreeMap::new();
+
+    // 1. Live runs within window + their terminal/verified status.
+    let run_rows = sqlx::query(
+        "SELECT id, stage, updated
+         FROM runs
+         WHERE updated >= ?",
+    )
+    .bind(&cutoff)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut run_stages: BTreeMap<String, String> = BTreeMap::new();
+    for r in run_rows {
+        let id: String = r.try_get("id").map_err(db_err)?;
+        let stage: String = r.try_get("stage").map_err(db_err)?;
+        run_stages.insert(id, stage);
+    }
+
+    // 2. Coding sessions fallback + rounds in window.
+    let mut coded_runs: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let cs_rows = sqlx::query(
+        "SELECT cs.run_id, cs.provider, cs.model
+         FROM coding_sessions cs
+         INNER JOIN runs r ON r.id = cs.run_id
+         WHERE r.updated >= ?
+         ORDER BY cs.attempt ASC",
+    )
+    .bind(&cutoff)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    for r in cs_rows {
+        let run_id: String = r.try_get("run_id").map_err(db_err)?;
+        let provider: String = r.try_get("provider").map_err(db_err)?;
+        let model: String = r.try_get("model").map_err(db_err)?;
+        if !provider.trim().is_empty() && !model.trim().is_empty() {
+            coded_runs.insert(run_id, (provider, model));
+        }
+    }
+
+    let round_rows = sqlx::query(
+        "SELECT rd.run_id, rd.kind, rd.outcome, rd.reviewer_provider, rd.detail, r.stage
+         FROM rounds rd
+         INNER JOIN runs r ON r.id = rd.run_id
+         WHERE r.updated >= ?
+           AND rd.kind IN ('coder_assignment', 'review', 'second_review', 'advisor', 'recon')
+         ORDER BY rd.id ASC",
+    )
+    .bind(&cutoff)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut advisor_total: i64 = 0;
+    let mut advisor_succeeded: i64 = 0;
+    let mut advisor_errors: i64 = 0;
+    let mut advisor_by_checkpoint: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut advisor_consulted_runs: BTreeSet<String> = BTreeSet::new();
+    let mut advisor_rescued_runs: BTreeSet<String> = BTreeSet::new();
+    let mut advisor_model_consulted: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut advisor_model_rescued: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+    for r in round_rows {
+        let run_id: String = r.try_get("run_id").map_err(db_err)?;
+        let kind: String = r.try_get("kind").map_err(db_err)?;
+        let outcome: Option<String> = r.try_get("outcome").map_err(db_err)?;
+        let rev_col: Option<String> = r.try_get("reviewer_provider").map_err(db_err)?;
+        let detail_str: Option<String> = r.try_get("detail").map_err(db_err)?;
+        let run_stage: String = r.try_get("stage").map_err(db_err)?;
+        let detail = detail_str
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+
+        match kind.as_str() {
+            "coder_assignment" => {
+                if let Some(actor) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
+                    coded_runs.insert(run_id, actor);
+                }
+            }
+            "review" | "second_review" => {
+                if let Some(actor) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
+                    coded_runs.entry(run_id.clone()).or_insert(actor);
+                }
+                let reviewer_actor = detail
+                    .as_ref()
+                    .and_then(|d| extract_actor(d, "reviewer"))
+                    .or_else(|| {
+                        rev_col
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|p| (p.to_owned(), "unknown".to_owned()))
+                    });
+                if let Some((provider, model)) = reviewer_actor {
+                    let row = ensure_model_row(&mut models, &provider, &model);
+                    match outcome.as_deref() {
+                        Some("pass") => {
+                            row.review_rounds += 1;
+                            row.review_passed += 1;
+                        }
+                        Some(
+                            "changes" | "escalate" | "hold" | "needs_owner" | "needs_you"
+                            | "reject",
+                        ) => {
+                            row.review_rounds += 1;
+                            row.review_held += 1;
+                        }
+                        Some(other) if !other.is_empty() && other != "in_progress" => {
+                            row.review_rounds += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "advisor" => {
+                let checkpoint = detail
+                    .as_ref()
+                    .and_then(|d| d.get("checkpoint"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unspecified")
+                    .to_owned();
+                let ok = matches!(outcome.as_deref(), Some("advised" | "ok"));
+                let is_err = matches!(outcome.as_deref(), Some("error" | "failed"));
+                if ok || is_err {
+                    advisor_total += 1;
+                    let cp = advisor_by_checkpoint.entry(checkpoint).or_insert((0, 0));
+                    cp.0 += 1;
+                    if ok {
+                        advisor_succeeded += 1;
+                        cp.1 += 1;
+                        advisor_consulted_runs.insert(run_id.clone());
+                        if is_verified_stage(&run_stage) {
+                            advisor_rescued_runs.insert(run_id.clone());
+                        }
+                    } else {
+                        advisor_errors += 1;
+                    }
+                }
+                let advisor_actor = detail
+                    .as_ref()
+                    .and_then(|d| extract_actor(d, "advisor"))
+                    .or_else(|| {
+                        rev_col
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|p| (p.to_owned(), "unknown".to_owned()))
+                    });
+                if let Some((provider, model)) = advisor_actor {
+                    let row = ensure_model_row(&mut models, &provider, &model);
+                    if ok || is_err {
+                        row.advisor_rounds += 1;
+                    }
+                    if ok {
+                        row.advisor_succeeded += 1;
+                        advisor_model_consulted
+                            .entry((provider.clone(), model.clone()))
+                            .or_default()
+                            .insert(run_id.clone());
+                        if is_verified_stage(&run_stage) {
+                            advisor_model_rescued
+                                .entry((provider, model))
+                                .or_default()
+                                .insert(run_id);
+                        }
+                    }
+                }
+            }
+            "recon" => {
+                let recon_actor = detail
+                    .as_ref()
+                    .and_then(|d| extract_actor(d, "recon"))
+                    .or_else(|| {
+                        rev_col
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|p| (p.to_owned(), "unknown".to_owned()))
+                    });
+                if let Some((provider, model)) = recon_actor {
+                    let row = ensure_model_row(&mut models, &provider, &model);
+                    row.recon_rounds += 1;
+                    if matches!(outcome.as_deref(), Some("ok" | "completed")) {
+                        row.recon_succeeded += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (run_id, (provider, model)) in coded_runs {
+        let row = ensure_model_row(&mut models, &provider, &model);
+        row.coding_runs += 1;
+        if let Some(stage) = run_stages.get(&run_id) {
+            if is_verified_stage(stage) {
+                row.coding_verified += 1;
+            } else if is_failed_coding_stage(stage) {
+                row.coding_failed += 1;
+            }
+        }
+    }
+
+    for (key, consulted) in &advisor_model_consulted {
+        let rescued = advisor_model_rescued
+            .get(key)
+            .map(|s| s.len() as i64)
+            .unwrap_or(0);
+        if let Some(row) = models.get_mut(key) {
+            row.advisor_rescued_runs = rescued;
+            row.advisor_rescue_rate_pct = pct(rescued, consulted.len() as i64);
+        }
+    }
+
+    // 3. Latest persisted reviewer-eval and coding-benchmark scores per (provider, model).
+    if has_eval_runs_table(conn).await? {
+        // Reviewer eval trials grouped by (eval_run_id, profile_id, provider, model)
+        // ordered newest-first so the first hit per (provider, model) is the latest run.
+        let rev_eval_rows = sqlx::query(
+            "SELECT
+                t.eval_run_id,
+                r.created_at AS run_at,
+                r.suite_slug,
+                t.profile_id,
+                t.provider,
+                t.model,
+                COUNT(*) AS trials,
+                COALESCE(SUM(CASE WHEN t.expected_location_missed IS NULL AND t.outcome != 'error' THEN 1 ELSE 0 END), 0) AS clean_reviews,
+                COALESCE(SUM(CASE WHEN t.expected_location_missed IS NOT NULL AND t.outcome != 'error' THEN 1 ELSE 0 END), 0) AS defect_reviews,
+                COALESCE(SUM(t.false_hold), 0) AS false_holds,
+                COALESCE(SUM(t.defect_passed), 0) AS defects_passed,
+                COALESCE(SUM(CASE WHEN t.expected_location_missed = 1 THEN 1 ELSE 0 END), 0) AS location_misses,
+                COALESCE(SUM(CASE WHEN t.outcome = 'error' THEN 1 ELSE 0 END), 0) AS errors,
+                COALESCE(SUM(t.elapsed_ms), 0) AS sum_elapsed_ms
+             FROM eval_trials t
+             INNER JOIN eval_runs r ON r.id = t.eval_run_id
+             WHERE r.kind = 'review_eval' AND r.status = 'completed'
+             GROUP BY t.eval_run_id, t.profile_id, t.provider, t.model
+             ORDER BY r.created_at DESC, r.rowid DESC",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        for r in rev_eval_rows {
+            let provider: String = r.try_get("provider").map_err(db_err)?;
+            let model: String = r.try_get("model").map_err(db_err)?;
+            let row = ensure_model_row(&mut models, &provider, &model);
+            if row.latest_review_eval.is_some() {
+                continue;
+            }
+            let trials: i64 = r.try_get("trials").map_err(db_err)?;
+            let sum_elapsed_ms: i64 = r.try_get("sum_elapsed_ms").map_err(db_err)?;
+            row.latest_review_eval = Some(ModelReviewEvalScore {
+                eval_run_id: r.try_get("eval_run_id").map_err(db_err)?,
+                at: r.try_get("run_at").map_err(db_err)?,
+                role: r.try_get("profile_id").map_err(db_err)?,
+                trials,
+                clean_reviews: r.try_get("clean_reviews").map_err(db_err)?,
+                defect_reviews: r.try_get("defect_reviews").map_err(db_err)?,
+                false_holds: r.try_get("false_holds").map_err(db_err)?,
+                defects_passed: r.try_get("defects_passed").map_err(db_err)?,
+                location_misses: r.try_get("location_misses").map_err(db_err)?,
+                errors: r.try_get("errors").map_err(db_err)?,
+                avg_elapsed_ms: if trials > 0 {
+                    sum_elapsed_ms / trials
+                } else {
+                    0
+                },
+            });
+        }
+
+        // Coding benchmark trials grouped by (eval_run_id, profile_id, provider, model).
+        let bench_rows = sqlx::query(
+            "SELECT
+                t.eval_run_id,
+                r.created_at AS run_at,
+                r.suite_slug,
+                t.profile_id,
+                t.provider,
+                t.model,
+                MAX(t.topology) AS topology,
+                COUNT(*) AS trials,
+                COALESCE(SUM(t.passed), 0) AS passed,
+                COALESCE(SUM(t.elapsed_ms), 0) AS sum_elapsed_ms,
+                COALESCE(SUM(t.total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(t.advisor_calls), 0) AS advisor_calls,
+                COALESCE(SUM(t.advisor_rescued), 0) AS advisor_rescued
+             FROM eval_trials t
+             INNER JOIN eval_runs r ON r.id = t.eval_run_id
+             WHERE r.kind = 'benchmark' AND r.status = 'completed'
+             GROUP BY t.eval_run_id, t.profile_id, t.provider, t.model
+             ORDER BY r.created_at DESC, r.rowid DESC",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        for r in bench_rows {
+            let provider: String = r.try_get("provider").map_err(db_err)?;
+            let model: String = r.try_get("model").map_err(db_err)?;
+            let suite_slug: String = r.try_get("suite_slug").map_err(db_err)?;
+            let profile_id: String = r.try_get("profile_id").map_err(db_err)?;
+            let row = ensure_model_row(&mut models, &provider, &model);
+            if row.benchmark_profiles.iter().any(|existing| {
+                existing.suite_slug == suite_slug && existing.profile_id == profile_id
+            }) {
+                continue;
+            }
+            let trials: i64 = r.try_get("trials").map_err(db_err)?;
+            let passed: i64 = r.try_get("passed").map_err(db_err)?;
+            let sum_elapsed_ms: i64 = r.try_get("sum_elapsed_ms").map_err(db_err)?;
+            let score = ModelBenchmarkScore {
+                eval_run_id: r.try_get("eval_run_id").map_err(db_err)?,
+                at: r.try_get("run_at").map_err(db_err)?,
+                suite_slug,
+                profile_id,
+                topology: r.try_get("topology").map_err(db_err)?,
+                trials,
+                passed,
+                pass_rate_pct: pct(passed, trials).unwrap_or(0.0),
+                avg_elapsed_ms: if trials > 0 {
+                    sum_elapsed_ms / trials
+                } else {
+                    0
+                },
+                total_tokens: r.try_get("total_tokens").map_err(db_err)?,
+                advisor_calls: r.try_get("advisor_calls").map_err(db_err)?,
+                advisor_rescued: r.try_get("advisor_rescued").map_err(db_err)?,
+            };
+            if row.latest_benchmark.is_none() {
+                row.latest_benchmark = Some(score.clone());
+            }
+            row.benchmark_profiles.push(score);
+        }
+    }
+
+    for row in models.values_mut() {
+        let coding_decided = row.coding_verified + row.coding_failed;
+        row.coding_pass_rate_pct = pct(row.coding_verified, coding_decided);
+        let review_decided = row.review_passed + row.review_held;
+        row.review_pass_rate_pct = pct(row.review_passed, review_decided);
+    }
+
+    let consulted_runs = advisor_consulted_runs.len() as i64;
+    let rescued_runs = advisor_rescued_runs.len() as i64;
+    let advisor_summary = AdvisorPerformanceSummary {
+        total_rounds: advisor_total,
+        succeeded_rounds: advisor_succeeded,
+        error_rounds: advisor_errors,
+        consulted_runs,
+        rescued_runs,
+        rescue_rate_pct: pct(rescued_runs, consulted_runs),
+        by_checkpoint: advisor_by_checkpoint
+            .into_iter()
+            .map(|(checkpoint, (total, succeeded))| AdvisorCheckpointCount {
+                checkpoint,
+                total,
+                succeeded,
+            })
+            .collect(),
+    };
+
+    Ok(DbModelPerformance {
+        eval_summary,
+        advisor_summary,
+        models,
+    })
+}
+
+/// Fast SQLite-only bounded list of active + recent runs with coder/reviewer/advisor
+/// attribution and work-lesson counts (zero Lific or Paseo calls).
+pub async fn recent_runs_fast(
+    conn: &mut SqliteConnection,
+    limit: i64,
+    stage_filter: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<FastRunsResponse> {
+    let clamped = limit.clamp(1, 200);
+    let active_list = ACTIVE_STAGES
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let counts_sql = format!(
+        "SELECT
+            COUNT(*) AS total_runs,
+            COALESCE(SUM(CASE WHEN stage IN ({active_list}) THEN 1 ELSE 0 END), 0) AS active_runs
+         FROM runs"
+    );
+    let count_row = sqlx::query(sqlx::AssertSqlSafe(counts_sql))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    let total_runs: i64 = count_row.try_get("total_runs").map_err(db_err)?;
+    let active_runs: i64 = count_row.try_get("active_runs").map_err(db_err)?;
+
+    let stage_clean = stage_filter.map(str::trim).filter(|s| !s.is_empty());
+    let run_rows = if let Some(stage) = stage_clean {
+        sqlx::query(
+            "SELECT id, issue_id, identifier, title, target_id, stage, attempt,
+                    created, updated, head, agent_id, summary, pr_url, order_id, task_spec
+             FROM runs
+             WHERE stage = ?
+             ORDER BY updated DESC, rowid DESC
+             LIMIT ?",
+        )
+        .bind(stage)
+        .bind(clamped)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?
+    } else {
+        let query_sql = format!(
+            "SELECT id, issue_id, identifier, title, target_id, stage, attempt,
+                    created, updated, head, agent_id, summary, pr_url, order_id, task_spec
+             FROM runs
+             ORDER BY CASE WHEN stage IN ({active_list}) THEN 0 ELSE 1 END,
+                      updated DESC, rowid DESC
+             LIMIT ?"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query_sql))
+            .bind(clamped)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?
+    };
+
+    let mut run_ids: Vec<String> = Vec::with_capacity(run_rows.len());
+    let mut out: Vec<FastRunSummary> = Vec::with_capacity(run_rows.len());
+    for r in run_rows {
+        let id: String = r.try_get("id").map_err(db_err)?;
+        let stage: String = r.try_get("stage").map_err(db_err)?;
+        let task_spec: Option<String> = r.try_get("task_spec").map_err(db_err)?;
+        let task_kind = task_spec
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("kind").and_then(Value::as_str).map(ToOwned::to_owned));
+        run_ids.push(id.clone());
+        out.push(FastRunSummary {
+            id,
+            issue_id: r.try_get("issue_id").map_err(db_err)?,
+            identifier: r.try_get("identifier").map_err(db_err)?,
+            title: r.try_get("title").map_err(db_err)?,
+            target_id: r.try_get("target_id").map_err(db_err)?,
+            active: is_active_stage(&stage),
+            stage,
+            attempt: r.try_get("attempt").map_err(db_err)?,
+            created: r.try_get("created").map_err(db_err)?,
+            updated: r.try_get("updated").map_err(db_err)?,
+            head: r.try_get("head").map_err(db_err)?,
+            agent_id: r.try_get("agent_id").map_err(db_err)?,
+            summary: r.try_get("summary").map_err(db_err)?,
+            pr_url: r.try_get("pr_url").map_err(db_err)?,
+            order_id: r.try_get("order_id").map_err(db_err)?,
+            task_kind,
+            coder_provider: None,
+            coder_model: None,
+            reviewer_provider: None,
+            reviewer_model: None,
+            advisor_rounds: 0,
+            recon_rounds: 0,
+            lessons_count: 0,
+        });
+    }
+
+    if !run_ids.is_empty() {
+        let placeholders = vec!["?"; run_ids.len()].join(", ");
+
+        // Coding sessions attribution for the returned runs only.
+        let cs_sql = format!(
+            "SELECT run_id, attempt, provider, model
+             FROM coding_sessions
+             WHERE run_id IN ({placeholders})
+             ORDER BY attempt ASC"
+        );
+        let mut cs_q = sqlx::query(sqlx::AssertSqlSafe(cs_sql));
+        for id in &run_ids {
+            cs_q = cs_q.bind(id);
+        }
+        let mut coder_by_run: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for r in cs_q.fetch_all(&mut *conn).await.map_err(db_err)? {
+            let run_id: String = r.try_get("run_id").map_err(db_err)?;
+            let provider: String = r.try_get("provider").map_err(db_err)?;
+            let model: String = r.try_get("model").map_err(db_err)?;
+            if !provider.trim().is_empty() {
+                coder_by_run.insert(run_id, (provider, model));
+            }
+        }
+
+        // Round attribution (coder_assignment, review, advisor, recon) for the returned runs only.
+        let rd_sql = format!(
+            "SELECT run_id, kind, reviewer_provider, detail
+             FROM rounds
+             WHERE run_id IN ({placeholders})
+               AND kind IN ('coder_assignment', 'review', 'second_review', 'advisor', 'recon')
+             ORDER BY id ASC"
+        );
+        let mut rd_q = sqlx::query(sqlx::AssertSqlSafe(rd_sql));
+        for id in &run_ids {
+            rd_q = rd_q.bind(id);
+        }
+        let mut reviewer_by_run: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        let mut advisor_counts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut recon_counts: BTreeMap<String, i64> = BTreeMap::new();
+        for r in rd_q.fetch_all(&mut *conn).await.map_err(db_err)? {
+            let run_id: String = r.try_get("run_id").map_err(db_err)?;
+            let kind: String = r.try_get("kind").map_err(db_err)?;
+            let rev_col: Option<String> = r.try_get("reviewer_provider").map_err(db_err)?;
+            let detail_str: Option<String> = r.try_get("detail").map_err(db_err)?;
+            let detail = detail_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            match kind.as_str() {
+                "coder_assignment" => {
+                    if let Some((p, m)) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
+                        coder_by_run.insert(run_id, (p, m));
+                    }
+                }
+                "review" | "second_review" => {
+                    if let Some((p, m)) = detail.as_ref().and_then(|d| extract_actor(d, "reviewer"))
+                    {
+                        reviewer_by_run.insert(run_id, (p, Some(m)));
+                    } else if let Some(p) = rev_col.filter(|s| !s.trim().is_empty()) {
+                        reviewer_by_run.insert(run_id, (p, None));
+                    }
+                }
+                "advisor" => {
+                    *advisor_counts.entry(run_id).or_insert(0) += 1;
+                }
+                "recon" => {
+                    *recon_counts.entry(run_id).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // Work lessons count per run (if migration 0007 is present).
+        let mut lesson_counts: BTreeMap<String, i64> = BTreeMap::new();
+        if has_work_lessons_table(conn).await? {
+            let wl_sql = format!(
+                "SELECT run_id, COUNT(*) AS cnt
+                 FROM work_lessons
+                 WHERE run_id IN ({placeholders})
+                 GROUP BY run_id"
+            );
+            let mut wl_q = sqlx::query(sqlx::AssertSqlSafe(wl_sql));
+            for id in &run_ids {
+                wl_q = wl_q.bind(id);
+            }
+            for r in wl_q.fetch_all(&mut *conn).await.map_err(db_err)? {
+                if let Some(run_id) = r.try_get::<Option<String>, _>("run_id").map_err(db_err)? {
+                    let cnt: i64 = r.try_get("cnt").map_err(db_err)?;
+                    lesson_counts.insert(run_id, cnt);
+                }
+            }
+        }
+
+        for row in &mut out {
+            if let Some((p, m)) = coder_by_run.get(&row.id) {
+                row.coder_provider = Some(p.clone());
+                if !m.is_empty() {
+                    row.coder_model = Some(m.clone());
+                }
+            }
+            if let Some((p, m)) = reviewer_by_run.get(&row.id) {
+                row.reviewer_provider = Some(p.clone());
+                row.reviewer_model = m.clone();
+            }
+            row.advisor_rounds = advisor_counts.get(&row.id).copied().unwrap_or(0);
+            row.recon_rounds = recon_counts.get(&row.id).copied().unwrap_or(0);
+            row.lessons_count = lesson_counts.get(&row.id).copied().unwrap_or(0);
+        }
+    }
+
+    Ok(FastRunsResponse {
+        observed_at: format_utc_seconds(now),
+        total_runs,
+        active_runs,
+        runs: out,
+    })
+}
+
+/// Fast SQLite-only snapshot of weekday triage schedule, builder watcher state,
+/// `skill-consolidate` backlog/latest run, and controller heartbeat (zero Lific/Paseo calls).
+pub async fn schedule_snapshot_fast(
+    conn: &mut SqliteConnection,
+    now: OffsetDateTime,
+) -> Result<ScheduleSnapshotResponse> {
+    let setting_rows = sqlx::query(
+        "SELECT key, value
+         FROM settings
+         WHERE key IN ('schedule', 'builder_watcher', 'heartbeat', 'execution_hold')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut settings: BTreeMap<String, Value> = BTreeMap::new();
+    for r in setting_rows {
+        let key: String = r.try_get("key").map_err(db_err)?;
+        let raw: String = r.try_get("value").map_err(db_err)?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            settings.insert(key, parsed);
+        }
+    }
+
+    let now_unix = now.unix_timestamp() as f64;
+    let hb = settings.get("heartbeat").and_then(Value::as_f64);
+    let controller_live = hb.is_some_and(|t| now_unix - t < 90.0);
+    let hold_enabled = settings
+        .get("execution_hold")
+        .and_then(|v| v.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hold_reason = settings
+        .get("execution_hold")
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("The builder is reserved.");
+    let health_message = if controller_live && hold_enabled {
+        format!("Execution on hold: {hold_reason}")
+    } else if controller_live {
+        "order up is ready. Coding and verification have separate queues.".to_owned()
+    } else {
+        "The order up controller is offline. Queued tasks are retained.".to_owned()
+    };
+
+    let schedule = settings.remove("schedule").unwrap_or_else(|| {
+        json!({
+            "enabled": false,
+            "hour": 9,
+            "minute": 0,
+            "last": null,
+        })
+    });
+    let builder_watcher = settings.remove("builder_watcher").unwrap_or_else(|| {
+        json!({
+            "config": {
+                "enabled": false,
+                "mode": "shadow",
+                "tripwire_interval_secs": 300,
+                "audit_interval_secs": 14400
+            },
+            "active_escalations": [],
+            "recent_runs": []
+        })
+    });
+
+    let mut skill_consolidate = SkillConsolidateSummary::default();
+    if has_work_lessons_table(conn).await? {
+        let row = sqlx::query(
+            "SELECT
+                COALESCE(SUM(CASE WHEN consolidated_at IS NULL THEN 1 ELSE 0 END), 0) AS unconsolidated,
+                COALESCE(SUM(CASE WHEN consolidated_at IS NULL AND repeat_violation = 1 THEN 1 ELSE 0 END), 0) AS repeats,
+                COALESCE(SUM(CASE WHEN consolidated_at IS NULL AND deterministic_check_candidate = 1 THEN 1 ELSE 0 END), 0) AS det_candidates
+             FROM work_lessons",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        skill_consolidate.unconsolidated_lessons = row.try_get("unconsolidated").map_err(db_err)?;
+        skill_consolidate.repeat_violations = row.try_get("repeats").map_err(db_err)?;
+        skill_consolidate.deterministic_candidates =
+            row.try_get("det_candidates").map_err(db_err)?;
+    }
+
+    let latest_sc = sqlx::query(
+        "SELECT id, stage, target_id, updated, pr_url
+         FROM runs
+         WHERE task_spec LIKE '%\"skill-consolidate\"%'
+            OR identifier LIKE 'skill-consolidate%'
+         ORDER BY updated DESC, rowid DESC
+         LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if let Some(row) = latest_sc {
+        skill_consolidate.latest_run_id = Some(row.try_get("id").map_err(db_err)?);
+        skill_consolidate.latest_run_stage = Some(row.try_get("stage").map_err(db_err)?);
+        skill_consolidate.latest_run_target = Some(row.try_get("target_id").map_err(db_err)?);
+        skill_consolidate.latest_run_updated = Some(row.try_get("updated").map_err(db_err)?);
+        skill_consolidate.latest_run_pr_url = row.try_get("pr_url").map_err(db_err)?;
+    }
+
+    Ok(ScheduleSnapshotResponse {
+        observed_at: format_utc_seconds(now),
+        read_only: true,
+        controller_live,
+        worker_ready: None,
+        health_message,
+        schedule,
+        builder_watcher,
+        skill_consolidate,
+    })
+}

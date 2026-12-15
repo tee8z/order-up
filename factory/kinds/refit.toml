@@ -1,0 +1,9 @@
+# Version 1 is today's route, station for station.
+version = 1
+kind = "refit"
+name = "Refit"
+description = "A planned change to something that exists."
+
+[[stations]]
+segment = "software-delivery"
+task = "implement"

@@ -1,0 +1,14 @@
+version = 1
+
+# Example rollout source bindings. A source is a root-published, atomic
+# Prometheus textfile. Each binding selects one app and identifies its
+# enrolled repository and environment.
+[sources.autodeploy]
+path = "/var/lib/prometheus-node-exporter/autodeploy.prom"
+
+[bindings.demo]
+source = "autodeploy"
+target = "demo"
+repository = "example/demo"
+environment = "staging"
+apps = ["demo"]

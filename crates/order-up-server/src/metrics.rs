@@ -1,0 +1,395 @@
+//! Health readiness (`/ready`) and Prometheus exposition (`/metrics`) handlers.
+
+use std::sync::atomic::Ordering;
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use order_up_core::model::OrderState;
+use serde::Serialize;
+
+use crate::actor::Actor;
+use crate::state::AppState;
+
+#[derive(Debug, Serialize)]
+pub struct ReadyResponse {
+    pub ready: bool,
+    pub mode: &'static str,
+    pub db: &'static str,
+    pub forecasts: &'static str,
+}
+
+/// Probes the dedicated 1-connection `sole_writer` health pool and readiness flag so
+/// saturated read traffic never blocks probes, while shutdown drain or writer failure
+/// immediately reports `503 Service Unavailable`.
+pub async fn ready(_actor: Actor, State(state): State<AppState>) -> Response {
+    let db_ok = state.db.is_ready().await;
+    let mode = if state.controller.is_some() {
+        "controller"
+    } else if state.writer.is_some() {
+        "read-write"
+    } else {
+        "read-only"
+    };
+    let forecasts_status = match &state.forecasts {
+        None => "absent",
+        Some(fdb) => {
+            if fdb.is_ready().await {
+                "ok"
+            } else {
+                "degraded"
+            }
+        }
+    };
+    let payload = ReadyResponse {
+        ready: db_ok,
+        mode,
+        db: if db_ok { "ok" } else { "error" },
+        forecasts: forecasts_status,
+    };
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response()
+}
+
+/// Prometheus text exposition (`0.0.4`) summarizing server counters, `sole-writer` kernel
+/// telemetry, DB readiness, runs, and builder gate.
+pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
+    let now_unix = state.now().unix_timestamp() as f64;
+    let (
+        db_ok,
+        overview,
+        open_orders,
+        board,
+        lessons_summary,
+        usage_summary,
+        worktree_hygiene,
+        nightly_state,
+        phase_summary,
+        loop_guard_summary,
+    ) = tokio::join!(
+        state.db.is_ready(),
+        state.db.runs_overview(now_unix),
+        state.db.list_orders(Some(OrderState::Open)),
+        state.order_up_board(),
+        state.db.summarize_work_lessons(None, false),
+        state.db.summarize_session_usage(None),
+        state
+            .db
+            .setting_json(order_up_controller::worktree_hygiene::WORKTREE_HYGIENE_SETTING_KEY),
+        state.db.nightly_sweep_state(),
+        state.db.summarize_phase_telemetry(None),
+        state.db.summarize_loop_guard_events(),
+    );
+    let (active_runs, needs_call_runs, closed_runs) = match overview {
+        Ok(o) => (o.active_count, o.needs_call_count, o.closed_count),
+        Err(_) => (0, 0, 0),
+    };
+    let open_orders_count = open_orders.map_or(0, |o| o.len());
+    let lessons_summary = lessons_summary.unwrap_or_default();
+    let usage_summary = usage_summary.unwrap_or_default();
+    let worktree_hygiene_state =
+        order_up_controller::worktree_hygiene::WorktreeHygieneState::from_setting(
+            worktree_hygiene.ok().flatten(),
+        );
+    // Uses `order_up_worktree_*` prefix (distinct from `factory_worktree_*` in factory.prom)
+    // so PromQL `sum(...)` never double-counts across scrape jobs.
+    let worktree_metrics =
+        order_up_controller::worktree_hygiene::format_prometheus_metrics(&worktree_hygiene_state);
+    let nightly_state = nightly_state.unwrap_or_default();
+    let phase_summary = phase_summary.unwrap_or_default();
+    let loop_guard_summary = loop_guard_summary.unwrap_or_default();
+    let nightly_targets_total = nightly_state.targets.len();
+    let nightly_targets_failing = nightly_state.failing_targets().len();
+    let nightly_failures_total: u64 = nightly_state
+        .targets
+        .values()
+        .map(|t| t.total_failures)
+        .sum();
+    let review_repeat_rate = if lessons_summary.review_findings > 0 {
+        lessons_summary.review_repeat_rate
+    } else {
+        lessons_summary.repeat_rate
+    };
+
+    let reqs = state.metrics.requests_total.load(Ordering::Relaxed);
+    let host_rej = state.metrics.rejected_host_total.load(Ordering::Relaxed);
+    let method_rej = state.metrics.rejected_method_total.load(Ordering::Relaxed);
+    let csrf_rej = state.metrics.rejected_csrf_total.load(Ordering::Relaxed);
+    let writes = state.metrics.writes_total.load(Ordering::Relaxed);
+    let errs = state.metrics.errors_total.load(Ordering::Relaxed);
+
+    let writer_active = state.metrics.writer_active.load(Ordering::Relaxed).max(0);
+    let writer_admitted = state.metrics.writer_admitted_total.load(Ordering::Relaxed);
+    let writer_committed = state.metrics.writer_committed_total.load(Ordering::Relaxed);
+    let writer_rolled_back = state
+        .metrics
+        .writer_rolled_back_total
+        .load(Ordering::Relaxed);
+    let writer_failed = state.metrics.writer_failed_total.load(Ordering::Relaxed);
+    let writer_rejected = state.metrics.writer_rejected_total.load(Ordering::Relaxed);
+    let writer_reply_lost = state
+        .metrics
+        .writer_reply_lost_total
+        .load(Ordering::Relaxed);
+    let writer_duration_secs = (state
+        .metrics
+        .writer_duration_nanos_total
+        .load(Ordering::Relaxed) as f64)
+        / 1e9;
+    let writer_duration_count = state.metrics.writer_duration_count.load(Ordering::Relaxed);
+
+    let body = format!(
+        "# HELP order_up_server_up Whether order-up-server is running.\n\
+         # TYPE order_up_server_up gauge\n\
+         order_up_server_up 1\n\
+         # HELP order_up_db_ready Whether the runs.sqlite3 health probe succeeded.\n\
+         # TYPE order_up_db_ready gauge\n\
+         order_up_db_ready {}\n\
+         # HELP order_up_server_requests_total Total HTTP requests handled.\n\
+         # TYPE order_up_server_requests_total counter\n\
+         order_up_server_requests_total {reqs}\n\
+         # HELP order_up_server_rejected_host_total Requests rejected with 421 Misdirected Request.\n\
+         # TYPE order_up_server_rejected_host_total counter\n\
+         order_up_server_rejected_host_total {host_rej}\n\
+         # HELP order_up_server_rejected_method_total Requests rejected with 405 Method Not Allowed.\n\
+         # TYPE order_up_server_rejected_method_total counter\n\
+         order_up_server_rejected_method_total {method_rej}\n\
+         # HELP order_up_server_rejected_csrf_total Mutating requests rejected by CSRF or local-API write guard (403).\n\
+         # TYPE order_up_server_rejected_csrf_total counter\n\
+         order_up_server_rejected_csrf_total {csrf_rej}\n\
+         # HELP order_up_server_writes_total Total write operations dispatched to sole-writer via HTTP handlers.\n\
+         # TYPE order_up_server_writes_total counter\n\
+         order_up_server_writes_total {writes}\n\
+         # HELP order_up_server_errors_total Internal handler errors.\n\
+         # TYPE order_up_server_errors_total counter\n\
+         order_up_server_errors_total {errs}\n\
+         # HELP order_up_writer_active Writes currently queued or executing on the sole writer.\n\
+         # TYPE order_up_writer_active gauge\n\
+         order_up_writer_active {writer_active}\n\
+         # HELP order_up_writer_admitted_total Total writes admitted to the sole-writer queue.\n\
+         # TYPE order_up_writer_admitted_total counter\n\
+         order_up_writer_admitted_total {writer_admitted}\n\
+         # HELP order_up_writer_outcomes_total Sole-writer queue and transaction outcomes.\n\
+         # TYPE order_up_writer_outcomes_total counter\n\
+         order_up_writer_outcomes_total{{outcome=\"committed\"}} {writer_committed}\n\
+         order_up_writer_outcomes_total{{outcome=\"rolled_back\"}} {writer_rolled_back}\n\
+         order_up_writer_outcomes_total{{outcome=\"failed\"}} {writer_failed}\n\
+         order_up_writer_outcomes_total{{outcome=\"rejected\"}} {writer_rejected}\n\
+         order_up_writer_outcomes_total{{outcome=\"reply_lost\"}} {writer_reply_lost}\n\
+         # HELP order_up_writer_duration_seconds End-to-end sole-writer admission-to-completion latency.\n\
+         # TYPE order_up_writer_duration_seconds summary\n\
+         order_up_writer_duration_seconds_sum {writer_duration_secs:.6}\n\
+         order_up_writer_duration_seconds_count {writer_duration_count}\n\
+         # HELP order_up_runs_active Latest runs currently active.\n\
+         # TYPE order_up_runs_active gauge\n\
+         order_up_runs_active {active_runs}\n\
+         # HELP order_up_runs_needs_call Latest runs waiting on owner decision or stopped.\n\
+         # TYPE order_up_runs_needs_call gauge\n\
+         order_up_runs_needs_call {needs_call_runs}\n\
+         # HELP order_up_runs_closed Latest runs in terminal closed/merged/done states.\n\
+         # TYPE order_up_runs_closed gauge\n\
+         order_up_runs_closed {closed_runs}\n\
+         # HELP order_up_orders_open Work orders currently in open state.\n\
+         # TYPE order_up_orders_open gauge\n\
+         order_up_orders_open {open_orders_count}\n\
+         # HELP order_up_builder_coding Active Paseo coding units on builder.\n\
+         # TYPE order_up_builder_coding gauge\n\
+         order_up_builder_coding {}\n\
+         # HELP order_up_builder_running Active gate claims running on builder.\n\
+         # TYPE order_up_builder_running gauge\n\
+         order_up_builder_running {}\n\
+         # HELP order_up_builder_waiting Queued gate tickets waiting on builder.\n\
+         # TYPE order_up_builder_waiting gauge\n\
+         order_up_builder_waiting {}\n\
+         # HELP order_up_work_lessons_total Total structured Orderup work lessons recorded.\n\
+         # TYPE order_up_work_lessons_total counter\n\
+         order_up_work_lessons_total {}\n\
+         # HELP order_up_review_repeat_violations_total Total work lessons tagged as repeat violations.\n\
+         # TYPE order_up_review_repeat_violations_total counter\n\
+         order_up_review_repeat_violations_total {}\n\
+         # HELP order_up_review_repeat_violation_rate Fraction of review findings (or lessons) tagged as repeat violations.\n\
+         # TYPE order_up_review_repeat_violation_rate gauge\n\
+         order_up_review_repeat_violation_rate {:.4}\n\
+         # HELP order_up_deterministic_check_candidates_total Total work lessons flagged as deterministic check candidates.\n\
+         # TYPE order_up_deterministic_check_candidates_total counter\n\
+         order_up_deterministic_check_candidates_total {}\n\
+         # HELP order_up_session_tokens_total Total agent session tokens recorded across coder and reviewer runs.\n\
+         # TYPE order_up_session_tokens_total counter\n\
+         order_up_session_tokens_total{{kind=\"input\"}} {}\n\
+         order_up_session_tokens_total{{kind=\"output\"}} {}\n\
+         order_up_session_tokens_total{{kind=\"cached\"}} {}\n\
+         order_up_session_tokens_total{{kind=\"cache_write\"}} {}\n\
+         # HELP order_up_session_cost_usd_total Total recorded USD cost across agent sessions.\n\
+         # TYPE order_up_session_cost_usd_total counter\n\
+         order_up_session_cost_usd_total {:.6}\n\
+         # HELP order_up_efficiency_suggestions_total Total advisory token-efficiency and agent-setup suggestions recorded.\n\
+         # TYPE order_up_efficiency_suggestions_total counter\n\
+         order_up_efficiency_suggestions_total {}\n\
+         {worktree_metrics}\
+         # HELP order_up_nightly_targets_total Enrolled targets with recorded scheduled nightly runs.\n\
+         # TYPE order_up_nightly_targets_total gauge\n\
+         order_up_nightly_targets_total {nightly_targets_total}\n\
+         # HELP order_up_nightly_targets_failing Enrolled targets whose latest scheduled nightly run failed or errored.\n\
+         # TYPE order_up_nightly_targets_failing gauge\n\
+         order_up_nightly_targets_failing {nightly_targets_failing}\n\
+         # HELP order_up_nightly_failures_total Cumulative failed or errored scheduled nightly runs across targets.\n\
+         # TYPE order_up_nightly_failures_total counter\n\
+         order_up_nightly_failures_total {nightly_failures_total}\n\
+         # HELP order_up_verification_phases_recorded_total Total verification phase telemetry entries recorded.\n\
+         # TYPE order_up_verification_phases_recorded_total counter\n\
+         order_up_verification_phases_recorded_total {}\n\
+         # HELP order_up_verification_phases_skipped_total Total verification phases skipped by scope planning.\n\
+         # TYPE order_up_verification_phases_skipped_total counter\n\
+         order_up_verification_phases_skipped_total {}\n\
+         # HELP order_up_coder_loops_detected_total Total intra-attempt coder loop detections recorded by loop_guard.\n\
+         # TYPE order_up_coder_loops_detected_total counter\n\
+         order_up_coder_loops_detected_total {}\n\
+         # HELP order_up_coder_loops_broken_total Total live coding sessions terminated by loop_guard in recover mode.\n\
+         # TYPE order_up_coder_loops_broken_total counter\n\
+         order_up_coder_loops_broken_total {}\n\
+         # HELP order_up_coder_loops_observed_total Total live coding loops recorded by loop_guard in observe mode.\n\
+         # TYPE order_up_coder_loops_observed_total counter\n\
+         order_up_coder_loops_observed_total {}\n",
+        u8::from(db_ok),
+        board.coding_count,
+        board.running_count,
+        board.waiting_count,
+        lessons_summary.total_lessons,
+        lessons_summary.repeat_violations,
+        review_repeat_rate,
+        lessons_summary.deterministic_check_candidates,
+        usage_summary.input_tokens,
+        usage_summary.output_tokens,
+        usage_summary.cached_tokens,
+        usage_summary.cache_write_tokens,
+        usage_summary.cost_usd,
+        usage_summary.efficiency_suggestions,
+        phase_summary.recorded_phases,
+        phase_summary.skipped_phases,
+        loop_guard_summary.detected_total,
+        loop_guard_summary.broken_total,
+        loop_guard_summary.observed_total,
+    );
+    let mut body = body;
+    append_nightly_target_metrics(&mut body, &nightly_state);
+
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn escape_prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('"', "\\\"")
+}
+
+fn append_nightly_target_metrics(
+    body: &mut String,
+    nightly_state: &order_up_core::nightly::NightlySweepState,
+) {
+    if nightly_state.targets.is_empty() {
+        return;
+    }
+    body.push_str(
+        "# HELP order_up_nightly_last_status Latest scheduled nightly check status per target (1 = passed, 0 = failed/error).\n\
+         # TYPE order_up_nightly_last_status gauge\n",
+    );
+    for (target_id, entry) in &nightly_state.targets {
+        let escaped = escape_prom_label(target_id);
+        body.push_str(&format!(
+            "order_up_nightly_last_status{{target=\"{escaped}\"}} {}\n",
+            u8::from(entry.status.is_healthy())
+        ));
+    }
+    body.push_str(
+        "# HELP order_up_nightly_last_run_timestamp_seconds Unix timestamp of latest scheduled nightly check per target.\n\
+         # TYPE order_up_nightly_last_run_timestamp_seconds gauge\n",
+    );
+    for (target_id, entry) in &nightly_state.targets {
+        let escaped = escape_prom_label(target_id);
+        body.push_str(&format!(
+            "order_up_nightly_last_run_timestamp_seconds{{target=\"{escaped}\"}} {}\n",
+            entry.last_run_unix
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_core::nightly::{NightlyStatus, NightlySweepState, NightlyTargetRunUpdate};
+
+    #[test]
+    fn append_nightly_target_metrics_renders_status_timestamps_and_escapes_labels() {
+        let mut st = NightlySweepState::default();
+        st.record_run(NightlyTargetRunUpdate {
+            target_id: "healthy-app".into(),
+            repository: "example/healthy".into(),
+            branch: "main".into(),
+            status: NightlyStatus::Passed,
+            head: Some("a".repeat(40)),
+            stages: vec!["flake-check".into()],
+            failed_stage: None,
+            summary: None,
+            duration_ms: Some(1_000),
+            log_path: None,
+            now_unix: 1_765_550_000,
+            now_iso: "2026-12-12T10:00:00+00:00".into(),
+            interval_secs: 86_400,
+        });
+        st.record_run(NightlyTargetRunUpdate {
+            target_id: "bad\"line\n\\target".into(),
+            repository: "example/bad".into(),
+            branch: "main".into(),
+            status: NightlyStatus::Error,
+            head: None,
+            stages: Vec::new(),
+            failed_stage: None,
+            summary: Some("timeout".into()),
+            duration_ms: Some(500),
+            log_path: None,
+            now_unix: 1_765_550_123,
+            now_iso: "2026-12-12T10:02:03+00:00".into(),
+            interval_secs: 86_400,
+        });
+
+        let mut out = String::new();
+        append_nightly_target_metrics(&mut out, &st);
+        assert!(
+            out.contains("order_up_nightly_last_status{target=\"healthy-app\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("order_up_nightly_last_status{target=\"bad\\\"line\\n\\\\target\"} 0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "order_up_nightly_last_run_timestamp_seconds{target=\"healthy-app\"} 1765550000\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "order_up_nightly_last_run_timestamp_seconds{target=\"bad\\\"line\\n\\\\target\"} 1765550123\n"
+            ),
+            "{out}"
+        );
+    }
+}

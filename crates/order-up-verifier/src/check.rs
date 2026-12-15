@@ -1,0 +1,2227 @@
+//! Credential-free isolated verifier (`paseo-factory-check`).
+//! Ports `factory/check.py` and `factory/verification_result.py`.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::FromRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, ensure, Result};
+use order_up_adapters::command::TokioCommandRunner;
+use order_up_controller::dead_dep_items::{
+    scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git, DeadDependencyItem,
+};
+use order_up_controller::integrity::{parse_git_diff_raw_z, protected_diff_entries_for_task};
+use order_up_controller::scope::{
+    partition_stages_by_scope, resolve_cargo_workspace, resolve_scope_for_scheduled_trigger,
+    resolve_scope_for_stages, ResolvedScope,
+};
+use order_up_controller::stages::{
+    plan_from_repo_with_fallback, DeadDependencyItemsMode, StagePlan, ALLOWED_PHASE_TIERS,
+    LEGACY_MANIFEST, MANIFEST, ORDERUP_MANIFEST,
+};
+use regex::Regex;
+use serde_json::{Map, Value};
+use tempfile::Builder as TempBuilder;
+
+use crate::browser::{self, UnavailableKind};
+use crate::candidate_paths::{self, json_strict_int};
+use crate::parts;
+use crate::projects::{
+    build_env, build_env_matrix, deployment_receipt, digest, target, warm_commands,
+};
+use crate::tasks;
+
+pub const DEFAULT_INPUT: &str = "/var/lib/paseo-factory/inputs";
+pub const DEFAULT_WORKSPACE: &str = "/var/lib/paseo-factory/checks";
+pub const STAGE_FAILED: i32 = 20;
+pub const SHARD_GRACE_SECONDS: u64 = 6;
+pub const MAX_SHARDS: i64 = 16;
+pub const SLOT_UNIT_CORES: i64 = 8;
+const PHASES: &[&str] = &[
+    "quick",
+    "verification",
+    "regression-proof",
+    "bootstrap-verify",
+    "extended",
+    "scheduled",
+    "pre-release",
+    "post-staging-deploy",
+];
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigterm(_sig: libc::c_int) {
+    STOPPING.store(true, Ordering::SeqCst);
+}
+
+pub fn install_stopping() {
+    STOPPING.store(false, Ordering::SeqCst);
+    // SAFETY: installing a signal handler that only performs an atomic store.
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = handle_sigterm as *const () as usize;
+        act.sa_flags = 0;
+        libc::sigemptyset(&mut act.sa_mask);
+        libc::sigaction(libc::SIGTERM, &act, std::ptr::null_mut());
+    }
+}
+
+fn check_stopping() -> Result<()> {
+    if STOPPING.load(Ordering::SeqCst) {
+        bail!("Verification received signal {}", libc::SIGTERM);
+    }
+    Ok(())
+}
+
+fn name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("valid regex"))
+}
+
+fn hex40_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-f0-9]{40}$").expect("valid regex"))
+}
+
+fn warmup_ext_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:\.[A-Za-z0-9]+){1,2}$").expect("valid regex"))
+}
+
+#[derive(Debug)]
+pub enum StageRunError {
+    CommandFailed(String),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for StageRunError {
+    fn from(value: anyhow::Error) -> Self {
+        Self::Internal(value)
+    }
+}
+
+#[derive(Debug)]
+pub struct StageFailure {
+    pub stage: String,
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub message: String,
+    pub browser: Option<BTreeMap<String, i64>>,
+    pub browser_error: Option<UnavailableKind>,
+    pub phase_durations_ms: BTreeMap<String, u64>,
+    pub skipped_phases: Vec<String>,
+}
+
+pub fn position() -> Option<i64> {
+    // SAFETY: lseek(1, 0, SEEK_CUR) is side-effect-free and returns -1 on pipes.
+    let off = unsafe { libc::lseek(1, 0, libc::SEEK_CUR) };
+    if off < 0 {
+        None
+    } else {
+        Some(off)
+    }
+}
+
+pub fn stage_check(stage: &Value) -> Result<Value> {
+    let obj = stage
+        .as_object()
+        .filter(|o| o.contains_key("argv"))
+        .ok_or_else(|| anyhow!("This stage is not runnable on the verifier"))?;
+    let env = build_env(obj.get("env"))?;
+    let env_json: Map<String, Value> = env
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    let env_matrix = build_env_matrix(obj.get("env_matrix"))?;
+    let mut check = Map::new();
+    check.insert(
+        "name".into(),
+        obj.get("name")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new())),
+    );
+    check.insert(
+        "cwd".into(),
+        obj.get("cwd")
+            .cloned()
+            .unwrap_or_else(|| Value::String(".".to_owned())),
+    );
+    check.insert("argv".into(), obj["argv"].clone());
+    check.insert("env".into(), Value::Object(env_json));
+    if !env_matrix.is_empty() {
+        let matrix_json: Vec<Value> = env_matrix
+            .into_iter()
+            .map(|entry| {
+                Value::Object(
+                    entry
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect(),
+                )
+            })
+            .collect();
+        check.insert("env_matrix".into(), Value::Array(matrix_json));
+    }
+    for key in [
+        "shard_flag",
+        "results_glob",
+        "merge_argv",
+        "warmup_artifact",
+        "warmup_into",
+    ] {
+        if let Some(val) = obj.get(key) {
+            check.insert(key.to_owned(), val.clone());
+        }
+    }
+    Ok(Value::Object(check))
+}
+
+pub fn shard_argv(check: &Value, k: i64, shards: i64) -> Result<Vec<String>> {
+    let mut argv: Vec<String> = check
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Missing check argv"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| anyhow!("Non-string argv item"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if argv.is_empty() || argv[0].trim().is_empty() {
+        bail!("Check argv must not be empty");
+    }
+    if shards == 1 {
+        return Ok(argv);
+    }
+    let flag = check
+        .get("shard_flag")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("This stage cannot be sharded"))?;
+    let expanded = flag
+        .replace("{k}", &k.to_string())
+        .replace("{n}", &shards.to_string());
+    argv.extend(expanded.split_whitespace().map(ToOwned::to_owned));
+    Ok(argv)
+}
+
+pub fn contained(root: &Path, path: &Path) -> Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let resolved = resolve_realpath(path)?;
+    if resolved != canon_root && !resolved.starts_with(&canon_root) {
+        bail!("Path escapes its tree: {}", path.display());
+    }
+    Ok(resolved)
+}
+
+fn resolve_realpath(path: &Path) -> Result<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Ok(c);
+    }
+    let mut suffix: Vec<String> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            let mut out = canon;
+            for comp in suffix.into_iter().rev() {
+                if comp == ".." {
+                    out.pop();
+                } else if comp != "." && !comp.is_empty() {
+                    out.push(comp);
+                }
+            }
+            return Ok(out);
+        }
+        let name = cur
+            .file_name()
+            .ok_or_else(|| anyhow!("Cannot resolve path {}", path.display()))?
+            .to_string_lossy()
+            .into_owned();
+        suffix.push(name);
+        if !cur.pop() {
+            bail!("Cannot resolve path {}", path.display());
+        }
+    }
+}
+
+pub fn apply_warmup(check: &Value, tree: &Path, artifact: Option<&Path>) -> Result<()> {
+    let Some(warmup_into) = check
+        .get("warmup_into")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(source) = artifact else {
+        println!("WARMUP not staged, building cold");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    };
+    if !source.is_file() {
+        println!("WARMUP absent, building cold: {}", source.display());
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+    let cwd = check.get("cwd").and_then(Value::as_str).unwrap_or(".");
+    let root = std::fs::canonicalize(tree)?;
+    let into = contained(&root, &tree.join(cwd).join(warmup_into))?;
+    std::fs::create_dir_all(&into)?;
+    println!("WARMUP {} -> {}", source.display(), into.display());
+    let _ = std::io::stdout().flush();
+
+    let mut cmd = Command::new("tar");
+    cmd.args([
+        "--extract",
+        "--no-same-owner",
+        "--no-same-permissions",
+        "--file",
+    ])
+    .arg(source)
+    .arg("--directory")
+    .arg(&into);
+    if source.extension().and_then(|e| e.to_str()) == Some("zst") {
+        cmd.arg("--zstd");
+    }
+    let status = cmd.status()?;
+    ensure!(status.success(), "Warmup tar extraction failed");
+    Ok(())
+}
+
+fn glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    glob_parts_match(&pat_parts, &path_parts)
+}
+
+fn glob_parts_match(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        if glob_parts_match(&pat[1..], path) {
+            return true;
+        }
+        if !path.is_empty() {
+            return glob_parts_match(pat, &path[1..]);
+        }
+        return false;
+    }
+    if path.is_empty() {
+        return false;
+    }
+    segment_match(pat[0].as_bytes(), path[0].as_bytes()) && glob_parts_match(&pat[1..], &path[1..])
+}
+
+fn segment_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+fn walk_glob_matches(
+    root: &Path,
+    base: &Path,
+    pattern: &str,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if !base.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(base)?.to_string_lossy();
+                if glob_matches(pattern, &rel) {
+                    let _ = contained(root, &p)?;
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+pub fn collect_results(check: &Value, trees: &[PathBuf], primary: &Path) -> Result<()> {
+    let Some(pattern) = check
+        .get("results_glob")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let cwd = check.get("cwd").and_then(Value::as_str).unwrap_or(".");
+    let root = std::fs::canonicalize(primary)?;
+    for tree in trees.iter().skip(1) {
+        let tree_root = std::fs::canonicalize(tree)?;
+        let source_root = tree_root.join(cwd);
+        let mut matches = Vec::new();
+        walk_glob_matches(&tree_root, &source_root, pattern, &mut matches)?;
+        for source in matches {
+            let _ = contained(&tree_root, &source)?;
+            let rel = source.strip_prefix(&source_root)?;
+            let destination = contained(&root, &primary.join(cwd).join(rel))?;
+            if destination.exists() {
+                let a = std::fs::read(&source)?;
+                let b = std::fs::read(&destination)?;
+                if a == b {
+                    continue;
+                }
+                bail!("Conflicting shard result: {}", destination.display());
+            }
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&source, &destination)?;
+            println!("COLLECT {}", destination.strip_prefix(&root)?.display());
+            let _ = std::io::stdout().flush();
+        }
+    }
+    Ok(())
+}
+
+pub fn stop_shards(running: &mut [Child]) {
+    for child in running.iter_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: each shard ran setsid() so its pid is its own process group id.
+            unsafe {
+                libc::killpg(pid, libc::SIGTERM);
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(SHARD_GRACE_SECONDS);
+    for child in running.iter_mut() {
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let pid = child.id() as libc::pid_t;
+                // SAFETY: escalate to SIGKILL on the shard's own session group.
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+const DEFAULT_VERIFIER_SCCACHE_SIZE: &str = "25G";
+const DEFAULT_VERIFIER_SCCACHE_IDLE_SECS: &str = "60";
+
+/// Best-effort cleanup guard for a per-verifier isolated `sccache` daemon.
+struct SccacheServerGuard {
+    sccache_bin: String,
+    uds_path: PathBuf,
+}
+
+impl Drop for SccacheServerGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.sccache_bin)
+            .arg("--stop-server")
+            .env("SCCACHE_SERVER_UDS", &self.uds_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::fs::remove_file(&self.uds_path);
+    }
+}
+
+/// Configure an isolated `factory-check`-owned `sccache` cache for verifier runs
+/// (including phased parts). Fails closed without setting `RUSTC_WRAPPER` unless
+/// a per-run UDS socket path fits within `UNIX_PATH_MAX` so compiler daemons
+/// always stay inside the current verifier unit's cgroup and shut down on drop.
+fn configure_verifier_sccache(
+    environment: &mut BTreeMap<String, String>,
+    sccache_bin: Option<&str>,
+    cache_size: Option<&str>,
+    uds_path: Option<PathBuf>,
+) -> Option<SccacheServerGuard> {
+    let bin = sccache_bin.map(str::trim).filter(|s| !s.is_empty())?;
+    let uds = uds_path?;
+    let uds_str = uds.to_string_lossy().into_owned();
+    if uds_str.is_empty() || uds_str.len() >= 104 {
+        return None;
+    }
+    let home = environment
+        .get("HOME")
+        .cloned()
+        .unwrap_or_else(|| "/var/lib/paseo-factory/checks".to_owned());
+    let cache_root = PathBuf::from(home).join(".cache");
+    let cache_dir = cache_root.join("sccache");
+    if let Some(parent) = uds.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+    }
+    environment.insert("RUSTC_WRAPPER".into(), bin.to_owned());
+    environment.insert(
+        "SCCACHE_DIR".into(),
+        cache_dir.to_string_lossy().into_owned(),
+    );
+    environment.insert(
+        "SCCACHE_CACHE_SIZE".into(),
+        cache_size
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_VERIFIER_SCCACHE_SIZE)
+            .to_owned(),
+    );
+    environment.insert(
+        "SCCACHE_IDLE_TIMEOUT".into(),
+        DEFAULT_VERIFIER_SCCACHE_IDLE_SECS.to_owned(),
+    );
+    environment.insert("SCCACHE_SERVER_UDS".into(), uds_str);
+    Some(SccacheServerGuard {
+        sccache_bin: bin.to_owned(),
+        uds_path: uds,
+    })
+}
+
+/// Merge stage-declared env overrides onto the verifier's base environment.
+/// Preserves explicit `RUSTC_WRAPPER = ""` opt-outs and automatically disables
+/// `RUSTC_WRAPPER` when a stage enables `CARGO_INCREMENTAL` without explicitly
+/// choosing a wrapper (since `sccache` rejects incremental compilation).
+fn apply_stage_env(
+    base_env: &BTreeMap<String, String>,
+    check: &Value,
+    jobs: i64,
+) -> BTreeMap<String, String> {
+    let mut env = base_env.clone();
+    let mut explicit_wrapper = false;
+    if let Some(stage_env) = check.get("env").and_then(Value::as_object) {
+        for (k, v) in stage_env {
+            if let Some(s) = v.as_str() {
+                if k == "RUSTC_WRAPPER" {
+                    explicit_wrapper = true;
+                }
+                env.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    if !explicit_wrapper
+        && env
+            .get("CARGO_INCREMENTAL")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        env.insert("RUSTC_WRAPPER".into(), String::new());
+    }
+    env.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
+    env
+}
+
+/// Runs a validated stage check, replaying every cell of `env_matrix` in a fresh
+/// process when declared (shared by `verify_request` and `execute_cargo_task`).
+pub fn run_stage_check_with_matrix(
+    stage_key: &str,
+    check: &Value,
+    work: &Path,
+    base_env: &BTreeMap<String, String>,
+    shards: i64,
+    jobs: i64,
+    warmup: Option<&Path>,
+) -> std::result::Result<(), StageRunError> {
+    let matrix_cases: Vec<Map<String, Value>> = check
+        .get("env_matrix")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_object().cloned()).collect())
+        .unwrap_or_default();
+
+    if matrix_cases.is_empty() {
+        return run_shards(check, work, base_env, shards, jobs, warmup);
+    }
+
+    let total_cases = matrix_cases.len();
+    for (idx, case_env) in matrix_cases.into_iter().enumerate() {
+        check_stopping().map_err(StageRunError::Internal)?;
+        let summary = case_env
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "STAGE_MATRIX {stage_key} [{}/{}] {summary}",
+            idx + 1,
+            total_cases
+        );
+        let _ = std::io::stdout().flush();
+
+        let mut cell_check = check.clone();
+        if let Some(cell_obj) = cell_check.as_object_mut() {
+            let mut merged_env = cell_obj
+                .get("env")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in case_env {
+                merged_env.insert(k, v);
+            }
+            cell_obj.insert("env".into(), Value::Object(merged_env));
+        }
+        if let Err(err) = run_shards(&cell_check, work, base_env, shards, jobs, warmup) {
+            return match err {
+                StageRunError::CommandFailed(msg) => Err(StageRunError::CommandFailed(format!(
+                    "{msg} (env_matrix [{}/{}]: {summary})",
+                    idx + 1,
+                    total_cases
+                ))),
+                StageRunError::Internal(e) => Err(StageRunError::Internal(e)),
+            };
+        }
+    }
+    Ok(())
+}
+
+pub fn run_shards(
+    check: &Value,
+    work: &Path,
+    base_env: &BTreeMap<String, String>,
+    shards: i64,
+    jobs: i64,
+    warmup: Option<&Path>,
+) -> std::result::Result<(), StageRunError> {
+    let env = apply_stage_env(base_env, check, jobs);
+
+    let name = check.get("name").and_then(Value::as_str).unwrap_or("stage");
+    let cwd = check.get("cwd").and_then(Value::as_str).unwrap_or(".");
+    let mut trees = vec![work.to_path_buf()];
+    let parent = work.parent().unwrap_or_else(|| Path::new("."));
+    let stem = work.file_name().and_then(|s| s.to_str()).unwrap_or("work");
+    for k in 2..=shards {
+        trees.push(parent.join(format!("{stem}-shard{k}")));
+    }
+
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut running: Vec<Child> = Vec::new();
+
+    let run_result: std::result::Result<(), StageRunError> =
+        (|| -> std::result::Result<(), StageRunError> {
+            for tree in trees.iter().skip(1) {
+                check_stopping()?;
+                let status = Command::new("git")
+                    .args(["-C"])
+                    .arg(work)
+                    .args(["worktree", "add", "--detach"])
+                    .arg(tree)
+                    .arg("HEAD")
+                    .status()
+                    .map_err(anyhow::Error::from)?;
+                if !status.success() {
+                    return Err(StageRunError::Internal(anyhow!("git worktree add failed")));
+                }
+                created.push(tree.clone());
+            }
+            for tree in &trees {
+                check_stopping()?;
+                apply_warmup(check, tree, warmup)?;
+            }
+            for (idx, tree) in trees.iter().enumerate() {
+                check_stopping()?;
+                let k = (idx + 1) as i64;
+                println!("SHARD {k}/{shards} {name}");
+                let _ = std::io::stdout().flush();
+                let argv = shard_argv(check, k, shards)?;
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..])
+                    .current_dir(tree.join(cwd))
+                    .env_clear()
+                    .envs(&env);
+                // SAFETY: setsid() is async-signal-safe and puts each shard in its own session/pgid.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = cmd.spawn().map_err(anyhow::Error::from)?;
+                running.push(child);
+            }
+
+            let mut codes: Vec<Option<i32>> = vec![None; running.len()];
+            loop {
+                if STOPPING.load(Ordering::SeqCst) {
+                    return Err(StageRunError::Internal(anyhow!(
+                        "Verification received signal {}",
+                        libc::SIGTERM
+                    )));
+                }
+                let mut all_done = true;
+                for (idx, child) in running.iter_mut().enumerate() {
+                    if codes[idx].is_none() {
+                        match child.try_wait().map_err(anyhow::Error::from)? {
+                            Some(st) => {
+                                use std::os::unix::process::ExitStatusExt;
+                                let code = st.code().unwrap_or_else(|| -st.signal().unwrap_or(1));
+                                codes[idx] = Some(code);
+                            }
+                            None => all_done = false,
+                        }
+                    }
+                }
+                if all_done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let failed: Vec<String> = codes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| match c {
+                    Some(0) => None,
+                    _ => Some((i + 1).to_string()),
+                })
+                .collect();
+            if !failed.is_empty() {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Stage shard(s) failed: {}",
+                    failed.join(", ")
+                )));
+            }
+
+            collect_results(check, &trees, work)?;
+
+            if let Some(merge_argv_val) = check.get("merge_argv").and_then(Value::as_array) {
+                if !merge_argv_val.is_empty() {
+                    check_stopping()?;
+                    println!("MERGE {name}");
+                    let _ = std::io::stdout().flush();
+                    let merge_argv: Vec<String> = merge_argv_val
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(ToOwned::to_owned)
+                                .ok_or_else(|| anyhow!("Non-string merge_argv item"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let status = Command::new(&merge_argv[0])
+                        .args(&merge_argv[1..])
+                        .current_dir(work.join(cwd))
+                        .env_clear()
+                        .envs(&env)
+                        .status()
+                        .map_err(anyhow::Error::from)?;
+                    if !status.success() {
+                        return Err(StageRunError::CommandFailed(format!(
+                            "Stage merge exited with status {}",
+                            status.code().unwrap_or(1)
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+    stop_shards(&mut running);
+    for (idx, child) in running.iter_mut().enumerate() {
+        if let Ok(Some(st)) = child.try_wait() {
+            use std::os::unix::process::ExitStatusExt;
+            let code = st.code().unwrap_or_else(|| -st.signal().unwrap_or(0));
+            if code != 0 {
+                let reason = if code > 0 {
+                    format!("exited with status {code}")
+                } else {
+                    format!("terminated by signal {}", -code)
+                };
+                println!("SHARD {}/{shards} {name} {reason}", idx + 1);
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    if let Err(err) = collect_results(check, &trees, work) {
+        println!("COLLECT incomplete: {err}");
+        let _ = std::io::stdout().flush();
+    }
+    for tree in created {
+        let _ = Command::new("git")
+            .args(["-C"])
+            .arg(work)
+            .args(["worktree", "remove", "--force"])
+            .arg(&tree)
+            .status();
+    }
+
+    run_result
+}
+
+pub enum VerifyOutcome {
+    Passed(Map<String, Value>),
+    StageFailed(StageFailure),
+}
+
+fn default_tier_for_stage(stage: &Value) -> &'static str {
+    let Some(triggers) = stage.get("trigger").and_then(Value::as_array) else {
+        return "full";
+    };
+    for candidate in ["pre-release", "scheduled", "extended"] {
+        if triggers.iter().any(|t| t.as_str() == Some(candidate)) {
+            return candidate;
+        }
+    }
+    "full"
+}
+
+fn parse_expected_stages(value: &Value) -> Result<Vec<String>> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid expected_stages: expected list of stage names"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Invalid expected_stages entry: expected non-empty string"))?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+pub async fn verify_request(
+    request: &Value,
+    inputs: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+) -> Result<VerifyOutcome> {
+    let target_id = request
+        .get("target_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing target_id"))?;
+    let profile_hash = request
+        .get("profile_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing profile_hash"))?;
+    let profile = target(target_id, &data_dir.join("projects.toml"))?;
+    ensure!(
+        digest(&profile) == profile_hash,
+        "Controller and verifier project policies differ"
+    );
+
+    let phase = request
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("verification");
+    let req_tier = match request.get("tier") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid verification tier"))?;
+            ensure!(
+                ALLOWED_PHASE_TIERS.contains(&s),
+                "Unknown verification tier `{s}`"
+            );
+            Some(s)
+        }
+    };
+    let part = match request.get("part") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let p =
+                json_strict_int(v).ok_or_else(|| anyhow!("Invalid verification part request"))?;
+            ensure!(
+                p >= 0
+                    && matches!(phase, "quick" | "verification")
+                    && request.get("warmup").is_none_or(Value::is_null)
+                    && request.get("result_format").and_then(json_strict_int) == Some(1),
+                "Invalid verification part request"
+            );
+            Some(p)
+        }
+    };
+    let req_stage = request
+        .get("stage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if req_stage.is_some() && phase != "verification" {
+        bail!("A stage run on the branch head has no candidate phase");
+    }
+    let only = match request.get("only") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow!("Only a candidate phase may select one stage"))?;
+            ensure!(
+                !matches!(phase, "quick" | "verification") && name_re().is_match(s),
+                "Only a candidate phase may select one stage"
+            );
+            Some(s)
+        }
+    };
+
+    let shards = match request.get("shards") {
+        None => 1,
+        Some(v) => json_strict_int(v).ok_or_else(|| anyhow!("Invalid run shape"))?,
+    };
+    let jobs = match request.get("jobs") {
+        None => SLOT_UNIT_CORES,
+        Some(v) => json_strict_int(v).ok_or_else(|| anyhow!("Invalid run shape"))?,
+    };
+    ensure!(
+        (1..=MAX_SHARDS).contains(&shards) && (1..=256).contains(&jobs),
+        "Invalid run shape"
+    );
+
+    let (run_id, attempt) = candidate_paths::identity(request)?;
+    let bundle = inputs.join(candidate_paths::bundle_name(request, "candidate")?);
+    let req_bundle = request
+        .get("bundle")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Invalid bundle"))?;
+    let bundle_meta = std::fs::symlink_metadata(&bundle).map_err(|_| anyhow!("Invalid bundle"))?;
+    ensure!(
+        bundle.to_string_lossy() == req_bundle && !bundle_meta.file_type().is_symlink(),
+        "Invalid bundle"
+    );
+
+    let warmup_path: Option<PathBuf> = match request.get("warmup") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
+            let cand = PathBuf::from(s);
+            let expected_prefix = format!("{run_id}-{attempt}-warmup");
+            let name = cand
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
+            let rest = name
+                .strip_prefix(&expected_prefix)
+                .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
+            let is_symlink = std::fs::symlink_metadata(&cand)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            ensure!(
+                cand.parent() == Some(inputs) && warmup_ext_re().is_match(rest) && !is_symlink,
+                "Invalid warmup artifact"
+            );
+            Some(cand)
+        }
+    };
+
+    let base = request
+        .get("base")
+        .and_then(Value::as_str)
+        .filter(|s| hex40_re().is_match(s))
+        .ok_or_else(|| anyhow!("Invalid commit"))?;
+    let head = request
+        .get("head")
+        .and_then(Value::as_str)
+        .filter(|s| hex40_re().is_match(s))
+        .ok_or_else(|| anyhow!("Invalid commit"))?;
+
+    let work = candidate_paths::workspace(workspace, request, phase, only)?;
+    if part.is_none() || part == Some(0) {
+        ensure!(!work.exists(), "Verification workspace already exists");
+        if let Some(parent) = work.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let st = Command::new("git")
+            .args(["clone", "--no-local"])
+            .arg(&bundle)
+            .arg(&work)
+            .current_dir(work.parent().unwrap_or(workspace))
+            .status()?;
+        ensure!(st.success(), "git clone failed");
+        let st = Command::new("git")
+            .args(["-C"])
+            .arg(&work)
+            .args(["checkout", "--detach", head])
+            .status()?;
+        ensure!(st.success(), "git checkout failed");
+    } else {
+        let meta = std::fs::symlink_metadata(&work)
+            .map_err(|_| anyhow!("Missing verification part workspace"))?;
+        ensure!(
+            !meta.file_type().is_symlink() && work.join(".git").is_dir(),
+            "Missing verification part workspace"
+        );
+    }
+
+    let git_text = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .args(["-C"])
+            .arg(&work)
+            .args(args)
+            .output()?;
+        ensure!(out.status.success(), "git {:?} failed", args);
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    let actual = git_text(&["rev-parse", "HEAD"])?.trim().to_owned();
+    ensure!(actual == head, "Candidate commit mismatch");
+    git_text(&["config", "core.hooksPath", "/dev/null"])?;
+    git_text(&["merge-base", "--is-ancestor", base, &actual])?;
+
+    let runner = TokioCommandRunner;
+    let types_dir = data_dir.join("types");
+    let fallback = crate::projects::resolve_fallback_manifest(&profile, data_dir)?;
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let policy =
+        plan_from_repo_with_fallback(&runner, &work, base, Some(&types_dir), fallback_ref).await?;
+    if let Some(req_manifest) = request.get("manifest") {
+        let actual_m = policy
+            .manifest
+            .as_deref()
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        ensure!(
+            *req_manifest == actual_m,
+            "Controller and verifier read different stage manifests"
+        );
+    }
+    ensure!(
+        request.get("stage_hash").and_then(Value::as_str) == Some(policy.hash.as_str()),
+        "Controller and verifier stage policies differ"
+    );
+
+    let task_kind = request
+        .get("task_kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let diff_out = Command::new("git")
+        .args(["-C"])
+        .arg(&work)
+        .args(["diff", "--raw", "--no-renames", "-z", base, &actual])
+        .output()?;
+    ensure!(
+        diff_out.status.success(),
+        "git diff --raw --no-renames -z failed"
+    );
+    let diff_raw = String::from_utf8(diff_out.stdout)
+        .map_err(|_| anyhow!("Candidate diff contains non-UTF-8 file paths"))?;
+    let diff_entries = parse_git_diff_raw_z(&diff_raw)?;
+    if !protected_diff_entries_for_task(&diff_entries, task_kind).is_empty() {
+        bail!("Verification policy changes require manual review");
+    }
+    let changed_paths: Vec<String> = diff_entries.into_iter().map(|e| e.path).collect();
+    if part.is_some()
+        && !git_text(&["status", "--porcelain", "--untracked-files=no"])?
+            .trim()
+            .is_empty()
+    {
+        bail!("Tracked source changed between verification parts");
+    }
+
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        "HOME".into(),
+        std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-factory/checks".to_owned()),
+    );
+    environment.insert("USER".into(), "factory-check".into());
+    environment.insert("LOGNAME".into(), "factory-check".into());
+    environment.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    environment.insert("LANG".into(), "C.UTF-8".into());
+    environment.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
+    environment.insert("CARGO_INCREMENTAL".into(), "0".into());
+    environment.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let _sccache_guard = {
+        let sccache_bin = std::env::var("ORDER_UP_VERIFIER_SCCACHE").ok();
+        let cache_size = std::env::var("ORDER_UP_VERIFIER_SCCACHE_SIZE").ok();
+        let home_dir = environment
+            .get("HOME")
+            .cloned()
+            .unwrap_or_else(|| "/var/lib/paseo-factory/checks".to_owned());
+        let uds = PathBuf::from(home_dir)
+            .join(".cache")
+            .join(format!("ou-scc-{}.sock", std::process::id()));
+        configure_verifier_sccache(
+            &mut environment,
+            sccache_bin.as_deref(),
+            cache_size.as_deref(),
+            Some(uds),
+        )
+    };
+
+    println!("Verifying commit {actual}");
+    let _ = std::io::stdout().flush();
+
+    let mut confirm_deployed = false;
+    let mut skipped_stages: Vec<String> = Vec::new();
+    let mut resolved_scope: Option<ResolvedScope> = None;
+    let mut selected: Vec<(String, Value)> = if let Some(stage_key) = req_stage {
+        let Some(stage) = policy.stages.get(stage_key) else {
+            let m = policy.manifest.as_deref().unwrap_or("stage manifest");
+            bail!("This stage is not declared in the repository’s {m}");
+        };
+        ensure!(
+            StagePlan::is_stage_queueable(stage),
+            "This stage runs only for a verified candidate"
+        );
+        if part.is_some() {
+            ensure!(
+                stage.get("phases").is_some(),
+                "This standalone stage does not declare verification parts"
+            );
+        }
+        let stage_vec = vec![(stage_key.to_owned(), stage.clone())];
+        let stage_tier = req_tier.unwrap_or_else(|| default_tier_for_stage(stage));
+        resolved_scope = Some(resolve_scope_for_stages(
+            &policy,
+            &stage_vec,
+            Some(&work),
+            Some(&changed_paths),
+            stage_tier,
+        ));
+        stage_vec
+    } else if phase == "warm" {
+        let planned = warm_commands(&work, &policy)?;
+        if planned.is_empty() {
+            println!("No locked development shell in the enrolled verification directories.");
+            let _ = std::io::stdout().flush();
+        }
+        for cmd in planned {
+            if let Err(err) = run_shards(&cmd, &work, &environment, 1, jobs, None) {
+                match err {
+                    StageRunError::CommandFailed(m) => bail!("{m}"),
+                    StageRunError::Internal(e) => return Err(e),
+                }
+            }
+        }
+        Vec::new()
+    } else if phase == "verification" {
+        let all_verif = policy.verification_stages()?;
+        let tier = req_tier.unwrap_or("verification");
+        let scope =
+            resolve_scope_for_stages(&policy, &all_verif, Some(&work), Some(&changed_paths), tier);
+        let (sel, skipped) = partition_stages_by_scope(all_verif, &scope);
+        let mut logged_skip = false;
+        for key in &skipped {
+            let reason = scope
+                .skip_reasons
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or("no matching changed paths");
+            println!("SKIP {key} ({reason})");
+            logged_skip = true;
+        }
+        if part.is_none() {
+            for phase_key in &scope.skipped_phases {
+                if let Some((stage_prefix, _)) = phase_key.split_once('/') {
+                    if !skipped.iter().any(|s| s == stage_prefix) {
+                        let reason = scope
+                            .skip_reasons
+                            .get(phase_key)
+                            .map(String::as_str)
+                            .unwrap_or("no matching changed paths");
+                        println!("SKIP {phase_key} ({reason})");
+                        logged_skip = true;
+                    }
+                }
+            }
+        }
+        if logged_skip {
+            let _ = std::io::stdout().flush();
+        }
+        if part.is_none() {
+            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+                let expected = parse_expected_stages(expected_val)?;
+                let actual_keys: Vec<String> = sel.iter().map(|(k, _)| k.clone()).collect();
+                ensure!(
+                    actual_keys == expected,
+                    "The controller and verifier disagree on the ordered verification stages"
+                );
+            }
+        }
+        skipped_stages = skipped;
+        resolved_scope = Some(scope);
+        sel
+    } else if phase == "regression-proof" {
+        ensure!(
+            task_kind == Some(tasks::REGRESSION_FIX),
+            "regression-proof phase requires task_kind=regression-fix"
+        );
+        if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+            let expected = parse_expected_stages(expected_val)?;
+            ensure!(
+                expected == vec!["regression-proof".to_owned()],
+                "The controller and verifier disagree on the regression-proof stage"
+            );
+        }
+        let test_name = request
+            .get("regression_test")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Missing regression_test for regression-proof phase"))?;
+        let ws_arg = request
+            .get("regression_workspace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let offset = position();
+        match tasks::run_regression_proof_in_repo(
+            &work,
+            base,
+            &actual,
+            ws_arg,
+            test_name,
+            &environment,
+            data_dir,
+            false,
+            work.parent().unwrap_or(workspace),
+            jobs,
+        ) {
+            Ok(rp) => {
+                println!("FACTORY_PHASE_PASS regression-proof {actual}");
+                let _ = std::io::stdout().flush();
+                let mut extra = Map::new();
+                extra.insert(
+                    "regression_proof".into(),
+                    serde_json::json!({
+                        "test": rp.test,
+                        "workspace": rp.workspace,
+                        "baseline_outcome": "failed",
+                        "candidate_outcome": "passed",
+                        "overlay_paths": rp.overlay_paths,
+                    }),
+                );
+                return Ok(VerifyOutcome::Passed(extra));
+            }
+            Err(StageRunError::CommandFailed(msg)) => {
+                println!("{msg}");
+                let _ = std::io::stdout().flush();
+                return Ok(VerifyOutcome::StageFailed(StageFailure {
+                    stage: "regression-proof".to_owned(),
+                    start: offset,
+                    end: position(),
+                    message: msg,
+                    browser: None,
+                    browser_error: None,
+                    phase_durations_ms: BTreeMap::new(),
+                    skipped_phases: Vec::new(),
+                }));
+            }
+            Err(StageRunError::Internal(err)) => return Err(err),
+        }
+    } else if phase == "bootstrap-verify" {
+        ensure!(
+            task_kind == Some(tasks::BOOTSTRAP_VERIFICATION),
+            "bootstrap-verify phase requires task_kind=bootstrap-verification"
+        );
+        if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+            let expected = parse_expected_stages(expected_val)?;
+            ensure!(
+                expected == vec!["bootstrap-verify".to_owned()],
+                "The controller and verifier disagree on the bootstrap-verify stage"
+            );
+        }
+        let offset = position();
+        match tasks::validate_bootstrap_verification_in_repo(&work, target_id, &actual, &types_dir)
+            .await
+        {
+            Ok(bv) => {
+                println!(
+                    "FACTORY_PHASE_PASS bootstrap-verify {actual} stages={} skills={}",
+                    bv.stage_keys.len(),
+                    bv.skill_paths.len()
+                );
+                let _ = std::io::stdout().flush();
+                let mut extra = Map::new();
+                extra.insert(
+                    "bootstrap_verify".into(),
+                    serde_json::json!({
+                        "manifest_hash": bv.manifest_hash,
+                        "stage_keys": bv.stage_keys,
+                        "browser_criteria": bv.browser_criteria,
+                        "skill_paths": bv.skill_paths,
+                        "pillars": bv.pillars,
+                    }),
+                );
+                return Ok(VerifyOutcome::Passed(extra));
+            }
+            Err(StageRunError::CommandFailed(msg)) => {
+                println!("{msg}");
+                let _ = std::io::stdout().flush();
+                return Ok(VerifyOutcome::StageFailed(StageFailure {
+                    stage: "bootstrap-verify".to_owned(),
+                    start: offset,
+                    end: position(),
+                    message: msg,
+                    browser: None,
+                    browser_error: None,
+                    phase_durations_ms: BTreeMap::new(),
+                    skipped_phases: Vec::new(),
+                }));
+            }
+            Err(StageRunError::Internal(err)) => return Err(err),
+        }
+    } else {
+        let raw_sel = policy.runnable(phase);
+        let dead_dep_scheduled_only = phase == "scheduled"
+            && only.is_none()
+            && policy
+                .scope
+                .as_ref()
+                .is_some_and(|c| c.effective_dead_dependency_items_scheduled().is_enabled());
+        ensure!(
+            !raw_sel.is_empty() || dead_dep_scheduled_only,
+            "The repository declares no runnable stage for this phase"
+        );
+        let (mut sel, skipped) = if phase == "quick" {
+            let tier = req_tier.unwrap_or("quick");
+            let scope = resolve_scope_for_stages(
+                &policy,
+                &raw_sel,
+                Some(&work),
+                Some(&changed_paths),
+                tier,
+            );
+            let partitioned = partition_stages_by_scope(raw_sel, &scope);
+            for key in &partitioned.1 {
+                let reason = scope
+                    .skip_reasons
+                    .get(key)
+                    .map(String::as_str)
+                    .unwrap_or("no matching changed paths");
+                println!("SKIP {key} ({reason})");
+            }
+            resolved_scope = Some(scope);
+            partitioned
+        } else {
+            let exported_tier = req_tier.unwrap_or(if phase == "post-staging-deploy" {
+                "full"
+            } else {
+                phase
+            });
+            let scope = resolve_scope_for_scheduled_trigger(
+                &policy,
+                &raw_sel,
+                Some(&work),
+                Some(&changed_paths),
+                phase,
+                exported_tier,
+            );
+            resolved_scope = Some(scope);
+            (raw_sel, Vec::new())
+        };
+        if !skipped.is_empty() {
+            let _ = std::io::stdout().flush();
+        }
+        skipped_stages = skipped;
+        if let Some(only_key) = only {
+            sel.retain(|(k, _)| k == only_key);
+            ensure!(
+                !sel.is_empty(),
+                "The repository declares no runnable stage for this phase"
+            );
+        }
+        if phase == "quick" && part.is_none() {
+            let expected_val = request
+                .get("expected_stages")
+                .ok_or_else(|| anyhow!("Missing expected_stages for quick phase"))?;
+            let expected = parse_expected_stages(expected_val)?;
+            let actual_keys: Vec<String> = sel.iter().map(|(k, _)| k.clone()).collect();
+            ensure!(
+                actual_keys == expected,
+                "The controller and verifier disagree on the ordered quick stages"
+            );
+        } else if matches!(phase, "scheduled" | "pre-release") && part.is_none() {
+            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+                let expected = parse_expected_stages(expected_val)?;
+                let actual_keys: Vec<String> = sel.iter().map(|(k, _)| k.clone()).collect();
+                ensure!(
+                    actual_keys == expected,
+                    "The controller and verifier disagree on the ordered {phase} stages"
+                );
+            }
+        }
+        if phase == "post-staging-deploy" {
+            let mon = data_dir.join("monitoring.toml");
+            let _ = deployment_receipt(target_id, &actual, &mon).await?;
+            confirm_deployed = true;
+            environment.insert("FACTORY_DEPLOYED_REVISION".into(), actual.clone());
+        }
+        sel
+    };
+
+    if let Some(ref scope) = resolved_scope {
+        for (k, v) in scope.to_env_vars() {
+            environment.insert(k, v);
+        }
+    }
+
+    let mut active_part_name: Option<String> = None;
+    if part.is_some() {
+        let (key, name, definition) = match resolved_scope.as_ref() {
+            Some(scope) => {
+                let (_, skipped_parts) = parts::parts_for_scope(&selected, &policy, scope);
+                if !skipped_parts.is_empty() {
+                    for (skey, pname, reason) in skipped_parts {
+                        println!("SKIP {skey}/{pname} ({reason})");
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                parts::checked_part_for_scope(inputs, request, &selected, &policy, scope)?
+            }
+            None => parts::checked_part(inputs, request, &selected, &policy)?,
+        };
+        println!("VERIFY_PART {key}/{name}");
+        let _ = std::io::stdout().flush();
+        environment.insert("FACTORY_VERIFICATION_PART".into(), name.clone());
+        environment.insert("NEXTEST_TEST_THREADS".into(), jobs.to_string());
+        environment.insert("RUST_TEST_THREADS".into(), jobs.to_string());
+        active_part_name = Some(name);
+        // Isolated per-PID UDS `sccache` stays active for phased parts unless the
+        // phase opts out via `env = { RUSTC_WRAPPER = "" }` or `CARGO_INCREMENTAL = "1"`
+        // (enforced uniformly by `apply_stage_env`).
+        selected = vec![(key, definition)];
+    }
+
+    let skipped_phases: Vec<String> = resolved_scope
+        .as_ref()
+        .map(|s| {
+            s.skipped_phases
+                .iter()
+                .filter(|p| !p.is_empty() && p.len() <= 128)
+                .take(64)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut phase_durations_ms: BTreeMap<String, u64> = BTreeMap::new();
+    let mut observations: Option<BTreeMap<String, i64>> = None;
+    let mut dead_dep_warnings: Vec<DeadDependencyItem> = Vec::new();
+
+    // Native static dead-dependency-item check (`LAB-172`):
+    // - On PR `verification` (once: unphased or part 0, when non-ignored and base != head):
+    //   diff-scoped check when `[scope].dead_dependency_items` is `"warn"` or `"fail"`.
+    // - On `scheduled` (unphased): full-workspace sweep when
+    //   `[scope].dead_dependency_items_scheduled` is `"warn"` or `"fail"`.
+    let dead_dep_run: Option<(DeadDependencyItemsMode, bool)> = if phase == "verification"
+        && req_stage.is_none()
+        && base != actual
+        && (part.is_none() || part == Some(0))
+        && resolved_scope.as_ref().is_none_or(|s| !s.ignored_only)
+    {
+        let mode = policy
+            .scope
+            .as_ref()
+            .map(|c| c.effective_dead_dependency_items())
+            .unwrap_or(DeadDependencyItemsMode::Off);
+        mode.is_enabled().then_some((mode, false))
+    } else if phase == "scheduled" && req_stage.is_none() && only.is_none() && part.is_none() {
+        let mode = policy
+            .scope
+            .as_ref()
+            .map(|c| c.effective_dead_dependency_items_scheduled())
+            .unwrap_or(DeadDependencyItemsMode::Off);
+        mode.is_enabled().then_some((mode, true))
+    } else {
+        None
+    };
+
+    if let Some((dead_mode, full_sweep)) = dead_dep_run {
+        let cargo_required = policy.scope.as_ref().is_some_and(|c| c.cargo_workspace);
+        if work.join("Cargo.toml").is_file() || cargo_required {
+            check_stopping()?;
+            let offset = position();
+            let scan_started = Instant::now();
+            let kind_label = if full_sweep {
+                "full-sweep"
+            } else {
+                "diff-scoped"
+            };
+            println!(
+                "CHECK {} ({kind_label}, mode={})",
+                order_up_adapters::verifier::DEAD_DEPENDENCY_ITEMS_STAGE_NAME,
+                dead_mode.as_str()
+            );
+            let _ = std::io::stdout().flush();
+
+            let scan_res = if full_sweep {
+                resolve_cargo_workspace(&work)
+                    .and_then(|graph| scan_dead_dependency_items_full_sweep(&work, &graph))
+            } else {
+                scan_dead_dependency_items_git(&work, base, &actual)
+            };
+            let elapsed_ms = scan_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            phase_durations_ms.insert(
+                order_up_adapters::verifier::DEAD_DEPENDENCY_ITEMS_STAGE_NAME.into(),
+                elapsed_ms,
+            );
+
+            match scan_res {
+                Ok(report) => {
+                    for finding in &report.findings {
+                        println!("{}", finding.format_diagnostic());
+                    }
+                    if !report.findings.is_empty() {
+                        let summary = format!(
+                            "Found {} dead workspace dependency item(s) with no non-test callers",
+                            report.findings.len()
+                        );
+                        if dead_mode == DeadDependencyItemsMode::Fail {
+                            println!("{summary}");
+                            let _ = std::io::stdout().flush();
+                            return Ok(VerifyOutcome::StageFailed(StageFailure {
+                                stage:
+                                    order_up_adapters::verifier::DEAD_DEPENDENCY_ITEMS_STAGE_NAME
+                                        .to_owned(),
+                                start: offset,
+                                end: position(),
+                                message: summary,
+                                browser: None,
+                                browser_error: None,
+                                phase_durations_ms,
+                                skipped_phases,
+                            }));
+                        }
+                        println!("WARN dead-dependency-items: {summary}");
+                        dead_dep_warnings = report.findings.into_iter().take(50).collect();
+                    } else {
+                        println!(
+                            "dead-dependency-items: ok (scanned {} dep crate(s), {} candidate(s))",
+                            report.scanned_dep_crates.len(),
+                            report.candidates_checked
+                        );
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                Err(err) => {
+                    let msg = format!("dead-dependency-items scan failed: {err:#}");
+                    if dead_mode == DeadDependencyItemsMode::Fail {
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                        return Ok(VerifyOutcome::StageFailed(StageFailure {
+                            stage: order_up_adapters::verifier::DEAD_DEPENDENCY_ITEMS_STAGE_NAME
+                                .to_owned(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: None,
+                            browser_error: None,
+                            phase_durations_ms,
+                            skipped_phases,
+                        }));
+                    }
+                    println!("WARN {msg}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+    }
+
+    for (key, stage) in &selected {
+        check_stopping()?;
+        let stage_started = Instant::now();
+        let timing_key = match active_part_name.as_deref() {
+            Some(pname) => format!("{key}/{pname}"),
+            None => key.clone(),
+        };
+        let cwd_rel = stage.get("cwd").and_then(Value::as_str).unwrap_or(".");
+        let cwd = contained(&work, &work.join(cwd_rel))?;
+        let scratch = TempBuilder::new()
+            .prefix("candidate-diff-")
+            .tempdir_in(work.parent().unwrap_or(workspace))?;
+        let delta = scratch.path().join("changes.diff");
+        {
+            let diff_file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&delta)?;
+            let st = Command::new("git")
+                .args(["-C"])
+                .arg(&cwd)
+                .args([
+                    "diff",
+                    "--relative",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    base,
+                    &actual,
+                    "--",
+                    ".",
+                ])
+                .stdout(Stdio::from(diff_file))
+                .status()?;
+            ensure!(st.success(), "git diff failed");
+            std::fs::set_permissions(&delta, std::fs::Permissions::from_mode(0o400))?;
+        }
+        let mut stage_env = environment.clone();
+        stage_env.insert("FACTORY_BASE".into(), base.to_owned());
+        stage_env.insert("FACTORY_DIFF".into(), delta.to_string_lossy().into_owned());
+
+        let offset = position();
+        let stage_name = stage.get("name").and_then(Value::as_str).unwrap_or(key);
+        println!("CHECK {stage_name}");
+        let _ = std::io::stdout().flush();
+
+        if key == browser::STAGE {
+            let app = stage
+                .get("app")
+                .ok_or_else(|| anyhow!("Missing browser app specification"))?;
+            browser::validate_app(app)?;
+            match browser::evaluate(&work, app) {
+                Ok(obs) => {
+                    let failed = obs.values().any(|&v| v != 0);
+                    observations = Some(obs);
+                    if failed {
+                        let elapsed_ms =
+                            stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        phase_durations_ms.insert(timing_key, elapsed_ms);
+                        let msg = "One or more browser criteria failed".to_owned();
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                        return Ok(VerifyOutcome::StageFailed(StageFailure {
+                            stage: key.clone(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: observations,
+                            browser_error: None,
+                            phase_durations_ms,
+                            skipped_phases,
+                        }));
+                    }
+                    let elapsed_ms =
+                        stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    phase_durations_ms.insert(timing_key, elapsed_ms);
+                    continue;
+                }
+                Err(unavail) => {
+                    let elapsed_ms =
+                        stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    phase_durations_ms.insert(timing_key, elapsed_ms);
+                    let msg = unavail.to_string();
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    return Ok(VerifyOutcome::StageFailed(StageFailure {
+                        stage: key.clone(),
+                        start: offset,
+                        end: position(),
+                        message: msg,
+                        browser: None,
+                        browser_error: Some(unavail.kind),
+                        phase_durations_ms,
+                        skipped_phases,
+                    }));
+                }
+            }
+        }
+
+        let check = stage_check(stage)?;
+        let effective_shards = if req_stage.is_some() { shards } else { 1 };
+        let effective_warmup = if req_stage.is_some() {
+            warmup_path.as_deref()
+        } else {
+            None
+        };
+        if let Err(err) = run_stage_check_with_matrix(
+            key,
+            &check,
+            &work,
+            &stage_env,
+            effective_shards,
+            jobs,
+            effective_warmup,
+        ) {
+            match err {
+                StageRunError::CommandFailed(msg) => {
+                    let elapsed_ms =
+                        stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    phase_durations_ms.insert(timing_key, elapsed_ms);
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    return Ok(VerifyOutcome::StageFailed(StageFailure {
+                        stage: key.clone(),
+                        start: offset,
+                        end: position(),
+                        message: msg,
+                        browser: observations,
+                        browser_error: None,
+                        phase_durations_ms,
+                        skipped_phases,
+                    }));
+                }
+                StageRunError::Internal(e) => return Err(e),
+            }
+        }
+        let elapsed_ms = stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        phase_durations_ms.insert(timing_key, elapsed_ms);
+    }
+
+    ensure!(
+        git_text(&["rev-parse", "HEAD"])?.trim() == actual,
+        "Gate changed HEAD"
+    );
+    ensure!(
+        git_text(&["status", "--porcelain", "--untracked-files=no"])?
+            .trim()
+            .is_empty(),
+        "Gate changed tracked source"
+    );
+
+    let observed = if confirm_deployed {
+        Some(deployment_receipt(target_id, &actual, &data_dir.join("monitoring.toml")).await?)
+    } else {
+        None
+    };
+
+    if let Some(p) = part {
+        println!("FACTORY_PART_PASS {p} {actual}");
+    } else if phase == "verification" {
+        println!("FACTORY_GATE_PASS {actual}");
+    } else {
+        println!("FACTORY_PHASE_PASS {phase} {actual}");
+    }
+    let _ = std::io::stdout().flush();
+
+    let mut extra = Map::new();
+    if !skipped_stages.is_empty() {
+        extra.insert(
+            "skipped_stages".into(),
+            Value::Array(skipped_stages.into_iter().map(Value::String).collect()),
+        );
+    }
+    if !phase_durations_ms.is_empty() {
+        if let Ok(val) = serde_json::to_value(&phase_durations_ms) {
+            extra.insert("phase_durations_ms".into(), val);
+        }
+    }
+    if !skipped_phases.is_empty() {
+        extra.insert(
+            "skipped_phases".into(),
+            Value::Array(skipped_phases.into_iter().map(Value::String).collect()),
+        );
+    }
+    if !dead_dep_warnings.is_empty() {
+        if let Ok(val) = serde_json::to_value(&dead_dep_warnings) {
+            extra.insert("dead_dependency_items".into(), val);
+        }
+    }
+    let checkout_name = work
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_owned();
+    if let Some(p) = part {
+        extra.insert("part".into(), Value::Number(p.into()));
+        extra.insert(
+            "peak_bytes".into(),
+            Value::Number(parts::peak_bytes()?.into()),
+        );
+        if let Some(obs) = observations {
+            extra.insert("browser".into(), serde_json::to_value(obs)?);
+            extra.insert("browser_checkout".into(), Value::String(checkout_name));
+        }
+        return Ok(VerifyOutcome::Passed(extra));
+    }
+    if let Some(obs) = observed {
+        extra.insert("staging".into(), obs);
+        return Ok(VerifyOutcome::Passed(extra));
+    }
+    if let Some(obs) = observations {
+        extra.insert("browser".into(), serde_json::to_value(obs)?);
+        extra.insert("browser_checkout".into(), Value::String(checkout_name));
+    }
+    Ok(VerifyOutcome::Passed(extra))
+}
+
+async fn dispatch_main(
+    request: &Value,
+    inputs: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+) -> Result<VerifyOutcome> {
+    if let Some(obj) = request.as_object() {
+        if obj.len() == 1 {
+            if let Some(probe) = obj.get("probe").and_then(Value::as_str) {
+                let reply = match probe {
+                    "verification-parts" => Some(serde_json::json!({"parts": 1})),
+                    "candidate-rounds" => Some(serde_json::json!({"rounds": 1})),
+                    "quick-verification" => Some(serde_json::json!({"quick": 1})),
+                    "scoped-stages" => Some(serde_json::json!({"scoped_stages": 1})),
+                    "native-scope-planner" => Some(serde_json::json!({"scope_planner": 1})),
+                    "environment-warm" => Some(serde_json::json!({"warm": 1})),
+                    "verification-result" => Some(serde_json::json!({"control": 1})),
+                    "verification-replay" => Some(serde_json::json!({"replay": 1})),
+                    "regression-proof" => Some(serde_json::json!({"regression_proof": 1})),
+                    "bootstrap-verify" => Some(serde_json::json!({"bootstrap_verify": 1})),
+                    "stage-manifests" => Some(serde_json::json!({
+                        "manifests": [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST]
+                    })),
+                    "factory-verifier" => Some(serde_json::json!({"protocol": 2, "stages": true})),
+                    _ => None,
+                };
+                if let Some(r) = reply {
+                    println!("{r}");
+                    return Ok(VerifyOutcome::Passed(Map::new()));
+                }
+            }
+        }
+    }
+
+    if request.get("phase").and_then(Value::as_str) == Some("warm") {
+        let base = request.get("base").and_then(Value::as_str);
+        let head = request.get("head").and_then(Value::as_str);
+        let shards = request.get("shards").and_then(json_strict_int).unwrap_or(1);
+        ensure!(
+            base.is_some()
+                && base == head
+                && request.get("stage").is_none_or(Value::is_null)
+                && request.get("only").is_none_or(Value::is_null)
+                && request.get("warmup").is_none_or(Value::is_null)
+                && request.get("generation").is_none()
+                && shards == 1,
+            "Warmup requires an enrolled branch head"
+        );
+        let scratch = TempBuilder::new().prefix("warm-").tempdir_in(workspace)?;
+        return verify_request(request, inputs, scratch.path(), data_dir).await;
+    }
+
+    let phase = request
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("verification");
+    ensure!(PHASES.contains(&phase), "Unknown verification phase");
+    verify_request(request, inputs, workspace, data_dir).await
+}
+
+pub async fn run_check_cli(inputs: &Path, workspace: &Path, data_dir: &Path) -> i32 {
+    // SAFETY: set restrictive umask 0077 before creating any checkouts or temp files.
+    unsafe {
+        libc::umask(0o077);
+    }
+    install_stopping();
+
+    let mut raw = Vec::new();
+    let mut stdin = std::io::stdin().take(100_001);
+    if let Err(err) = stdin.read_to_end(&mut raw) {
+        eprintln!("{err}");
+        return 1;
+    }
+    if raw.len() > 100_000 {
+        eprintln!("Oversized verifier request");
+        return 1;
+    }
+    let request: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+
+    if request == serde_json::json!({"probe": "cargo-tasks"}) {
+        println!(r#"{{"cargo_tasks":1}}"#);
+        return 0;
+    }
+    if request.get("op").and_then(Value::as_str) == Some("cargo-task") {
+        return match tasks::run_cargo_task_cli(&request, inputs, workspace, data_dir).await {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("{err:#}");
+                1
+            }
+        };
+    }
+
+    if request.get("result_format").and_then(json_strict_int) != Some(1) {
+        return match dispatch_main(&request, inputs, workspace, data_dir).await {
+            Ok(VerifyOutcome::Passed(_)) => 0,
+            Ok(VerifyOutcome::StageFailed(f)) => {
+                eprintln!("{}", f.message);
+                1
+            }
+            Err(err) => {
+                eprintln!("{err:#}");
+                1
+            }
+        };
+    }
+
+    // SAFETY: dup(1) + F_SETFD(FD_CLOEXEC) + dup2(2, 1) before launching any untrusted process.
+    let control_fd = unsafe {
+        let fd = libc::dup(1);
+        if fd < 0 {
+            eprintln!("dup(1) failed");
+            return 1;
+        }
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        if libc::dup2(2, 1) < 0 {
+            libc::close(fd);
+            eprintln!("dup2(2, 1) failed");
+            return 1;
+        }
+        fd
+    };
+    // SAFETY: control_fd is owned by this function.
+    let mut control = unsafe { std::fs::File::from_raw_fd(control_fd) };
+
+    let head = request.get("head").cloned().unwrap_or(Value::Null);
+    let phase = request
+        .get("phase")
+        .cloned()
+        .unwrap_or_else(|| Value::String("verification".to_owned()));
+
+    let mut outcome = Map::new();
+    outcome.insert("head".into(), head);
+    outcome.insert("phase".into(), phase);
+    outcome.insert("passed".into(), Value::Bool(true));
+    outcome.insert("failed_stage".into(), Value::Null);
+
+    match dispatch_main(&request, inputs, workspace, data_dir).await {
+        Ok(VerifyOutcome::Passed(extra)) => {
+            for (k, v) in extra {
+                outcome.insert(k, v);
+            }
+            trim_optional_telemetry_to_control_limit(&mut outcome);
+            if let Err(err) =
+                writeln!(control, "{}", Value::Object(outcome)).and_then(|()| control.flush())
+            {
+                eprintln!("{err}");
+                return 1;
+            }
+            0
+        }
+        Ok(VerifyOutcome::StageFailed(failure)) => {
+            if let Some(obs) = failure.browser {
+                if let Ok(val) = serde_json::to_value(obs) {
+                    outcome.insert("browser".into(), val);
+                }
+            }
+            if let Some(kind) = failure.browser_error {
+                outcome.insert(
+                    "browser_error".into(),
+                    Value::String(kind.as_str().to_owned()),
+                );
+            }
+            if !failure.phase_durations_ms.is_empty() {
+                if let Ok(val) = serde_json::to_value(&failure.phase_durations_ms) {
+                    outcome.insert("phase_durations_ms".into(), val);
+                }
+            }
+            if !failure.skipped_phases.is_empty() {
+                outcome.insert(
+                    "skipped_phases".into(),
+                    Value::Array(
+                        failure
+                            .skipped_phases
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
+            outcome.insert("passed".into(), Value::Bool(false));
+            outcome.insert("failed_stage".into(), Value::String(failure.stage));
+            outcome.insert(
+                "output_start".into(),
+                failure
+                    .start
+                    .map(|n| Value::Number(n.into()))
+                    .unwrap_or(Value::Null),
+            );
+            outcome.insert(
+                "output_end".into(),
+                failure
+                    .end
+                    .map(|n| Value::Number(n.into()))
+                    .unwrap_or(Value::Null),
+            );
+            if let Some(part) = request.get("part") {
+                outcome.insert("part".into(), part.clone());
+            }
+            trim_optional_telemetry_to_control_limit(&mut outcome);
+            if let Err(err) =
+                writeln!(control, "{}", Value::Object(outcome)).and_then(|()| control.flush())
+            {
+                eprintln!("{err}");
+                return 1;
+            }
+            STAGE_FAILED
+        }
+        Err(err) => {
+            eprintln!("{err:#}");
+            1
+        }
+    }
+}
+
+/// Ensures optional phase telemetry fields never push the verifier control record
+/// past `MAX_CONTROL_RECORD_BYTES` (4096 bytes).
+fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
+    const LIMIT: usize = order_up_adapters::verifier::MAX_CONTROL_RECORD_BYTES - 1;
+    let fits =
+        |m: &Map<String, Value>| serde_json::to_vec(m).is_ok_and(|bytes| bytes.len() <= LIMIT);
+    if fits(outcome) {
+        return;
+    }
+    outcome.remove("dead_dependency_items");
+    if fits(outcome) {
+        return;
+    }
+    outcome.remove("skipped_phases");
+    if fits(outcome) {
+        return;
+    }
+    outcome.remove("phase_durations_ms");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn glob_matches_nested_and_wildcard_paths() {
+        assert!(glob_matches(
+            "target/mutants/*.json",
+            "target/mutants/out.json"
+        ));
+        assert!(glob_matches("**/*.json", "a/b/c/out.json"));
+        assert!(!glob_matches("target/*.json", "target/sub/out.json"));
+    }
+
+    #[test]
+    fn contained_blocks_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(contained(&root, &link.join("file.txt")).is_err());
+        assert!(contained(&root, &root.join("sub/file.txt")).is_ok());
+    }
+
+    #[test]
+    fn shard_argv_expands_template() {
+        let check = json!({
+            "argv": ["cargo", "mutants"],
+            "shard_flag": "--shard {k}/{n}",
+        });
+        assert_eq!(shard_argv(&check, 1, 1).unwrap(), vec!["cargo", "mutants"]);
+        assert_eq!(
+            shard_argv(&check, 2, 4).unwrap(),
+            vec!["cargo", "mutants", "--shard", "2/4"]
+        );
+    }
+
+    #[test]
+    fn shard_argv_rejects_empty_argv() {
+        assert!(shard_argv(&json!({"argv": []}), 1, 1).is_err());
+        assert!(shard_argv(&json!({"argv": ["   "]}), 1, 1).is_err());
+    }
+
+    #[test]
+    fn configure_verifier_sccache_uses_isolated_home_cache_and_uds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let uds = tmp.path().join(".cache").join("ou-scc-test.sock");
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), home.clone());
+        let guard = configure_verifier_sccache(
+            &mut env,
+            Some("/nix/store/demo/bin/sccache"),
+            None,
+            Some(uds.clone()),
+        );
+        assert!(guard.is_some());
+        assert!(tmp.path().join(".cache").is_dir());
+        assert_eq!(
+            env.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/nix/store/demo/bin/sccache")
+        );
+        assert_eq!(
+            env.get("SCCACHE_DIR").map(String::as_str),
+            Some(tmp.path().join(".cache/sccache").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("SCCACHE_CACHE_SIZE").map(String::as_str),
+            Some(DEFAULT_VERIFIER_SCCACHE_SIZE)
+        );
+        assert_eq!(
+            env.get("SCCACHE_SERVER_UDS").map(String::as_str),
+            Some(uds.to_string_lossy().as_ref())
+        );
+        // Prevent Drop from invoking a fake binary path in this unit test.
+        std::mem::forget(guard);
+    }
+
+    #[test]
+    fn apply_stage_env_respects_wrapper_opt_out_and_disables_wrapper_for_incremental() {
+        let mut base = BTreeMap::new();
+        base.insert("CARGO_INCREMENTAL".into(), "0".into());
+        base.insert("RUSTC_WRAPPER".into(), "/nix/store/demo/bin/sccache".into());
+
+        // Normal stage inherits verifier sccache.
+        let normal = apply_stage_env(&base, &json!({ "argv": ["cargo", "test"] }), 6);
+        assert_eq!(
+            normal.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/nix/store/demo/bin/sccache")
+        );
+        assert_eq!(
+            normal.get("CARGO_BUILD_JOBS").map(String::as_str),
+            Some("6")
+        );
+
+        // Explicit opt-out clears RUSTC_WRAPPER.
+        let opt_out = apply_stage_env(&base, &json!({ "env": { "RUSTC_WRAPPER": "" } }), 4);
+        assert_eq!(opt_out.get("RUSTC_WRAPPER").map(String::as_str), Some(""));
+
+        // Enabling CARGO_INCREMENTAL=1 without explicit RUSTC_WRAPPER clears wrapper automatically.
+        let inc = apply_stage_env(&base, &json!({ "env": { "CARGO_INCREMENTAL": "1" } }), 4);
+        assert_eq!(inc.get("CARGO_INCREMENTAL").map(String::as_str), Some("1"));
+        assert_eq!(inc.get("RUSTC_WRAPPER").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn configure_verifier_sccache_fails_closed_when_uds_missing_or_oversized() {
+        let mut env_missing = BTreeMap::new();
+        env_missing.insert("HOME".into(), "/tmp".into());
+        assert!(configure_verifier_sccache(
+            &mut env_missing,
+            Some("/nix/store/demo/bin/sccache"),
+            None,
+            None,
+        )
+        .is_none());
+        assert!(!env_missing.contains_key("RUSTC_WRAPPER"));
+
+        let mut env_long = BTreeMap::new();
+        env_long.insert("HOME".into(), "/tmp".into());
+        let oversized = PathBuf::from(format!("/tmp/{}.sock", "a".repeat(110)));
+        assert!(configure_verifier_sccache(
+            &mut env_long,
+            Some("/nix/store/demo/bin/sccache"),
+            None,
+            Some(oversized),
+        )
+        .is_none());
+        assert!(!env_long.contains_key("RUSTC_WRAPPER"));
+        assert!(!env_long.contains_key("SCCACHE_SERVER_UDS"));
+    }
+
+    #[test]
+    fn trim_optional_telemetry_to_control_limit_stays_within_max_control_record_bytes() {
+        let max_bytes = order_up_adapters::verifier::MAX_CONTROL_RECORD_BYTES;
+        let base_record = || {
+            let mut m = Map::new();
+            m.insert("head".into(), json!("a".repeat(40)));
+            m.insert("phase".into(), json!("verification"));
+            m.insert("passed".into(), json!(true));
+            m.insert("failed_stage".into(), Value::Null);
+            m
+        };
+
+        // 1. Small record fits: keeps both `phase_durations_ms` and `skipped_phases`.
+        let mut small = base_record();
+        small.insert("phase_durations_ms".into(), json!({"gate/rust": 1200}));
+        small.insert("skipped_phases".into(), json!(["gate/ui"]));
+        trim_optional_telemetry_to_control_limit(&mut small);
+        assert!(small.contains_key("phase_durations_ms"));
+        assert!(small.contains_key("skipped_phases"));
+        assert!(
+            serde_json::to_vec(&Value::Object(small)).unwrap().len() < max_bytes,
+            "small control record with newline must stay <= {max_bytes}"
+        );
+
+        // 2. Oversized `skipped_phases` drops `skipped_phases` first and preserves `phase_durations_ms`.
+        let mut drop_skipped = base_record();
+        drop_skipped.insert("phase_durations_ms".into(), json!({"gate/rust": 1200}));
+        let big_skipped: Vec<String> = (0..64)
+            .map(|i| format!("gate/{}-{}", "s".repeat(90), i))
+            .collect();
+        drop_skipped.insert("skipped_phases".into(), json!(big_skipped));
+        assert!(
+            serde_json::to_vec(&Value::Object(drop_skipped.clone()))
+                .unwrap()
+                .len()
+                >= max_bytes
+        );
+        trim_optional_telemetry_to_control_limit(&mut drop_skipped);
+        assert!(!drop_skipped.contains_key("skipped_phases"));
+        assert!(drop_skipped.contains_key("phase_durations_ms"));
+        assert!(
+            serde_json::to_vec(&Value::Object(drop_skipped))
+                .unwrap()
+                .len()
+                < max_bytes
+        );
+
+        // 3. Oversized `phase_durations_ms` + `skipped_phases` drops both so record stays <= 4096 bytes.
+        let mut drop_both = base_record();
+        let mut big_durations = Map::new();
+        for i in 0..64 {
+            big_durations.insert(format!("stage/{}-{i}", "p".repeat(90)), json!(123_456));
+        }
+        drop_both.insert("phase_durations_ms".into(), Value::Object(big_durations));
+        drop_both.insert("skipped_phases".into(), json!(["gate/ui"]));
+        assert!(
+            serde_json::to_vec(&Value::Object(drop_both.clone()))
+                .unwrap()
+                .len()
+                >= max_bytes
+        );
+        trim_optional_telemetry_to_control_limit(&mut drop_both);
+        assert!(!drop_both.contains_key("skipped_phases"));
+        assert!(!drop_both.contains_key("phase_durations_ms"));
+        assert!(
+            serde_json::to_vec(&Value::Object(drop_both)).unwrap().len() < max_bytes,
+            "trimmed control record with newline must stay <= {max_bytes}"
+        );
+
+        // 4. Oversized `dead_dependency_items` drops before `skipped_phases` / `phase_durations_ms`.
+        let mut drop_dead = base_record();
+        drop_dead.insert(
+            "phase_durations_ms".into(),
+            json!({"dead-dependency-items": 15}),
+        );
+        drop_dead.insert("skipped_phases".into(), json!(["gate/ui"]));
+        let big_dead: Vec<Value> = (0..32)
+            .map(|i| json!({"crate_name": "dep", "item": format!("Store::dead_{}_{i}", "x".repeat(80))}))
+            .collect();
+        drop_dead.insert("dead_dependency_items".into(), Value::Array(big_dead));
+        assert!(
+            serde_json::to_vec(&Value::Object(drop_dead.clone()))
+                .unwrap()
+                .len()
+                >= max_bytes
+        );
+        trim_optional_telemetry_to_control_limit(&mut drop_dead);
+        assert!(!drop_dead.contains_key("dead_dependency_items"));
+        assert!(drop_dead.contains_key("skipped_phases"));
+        assert!(drop_dead.contains_key("phase_durations_ms"));
+        assert!(serde_json::to_vec(&Value::Object(drop_dead)).unwrap().len() < max_bytes);
+    }
+}

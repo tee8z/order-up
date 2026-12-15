@@ -1,0 +1,1715 @@
+//! Integration tests for `OrderUpWriteDb` controller mutations, startup recovery
+//! across all executing stages, stop settlement, station/offer ticks, and
+//! crash-safe WAL replay + deduplication of durable `outbox` and `publication_claims`
+//! commands via `sole-writer`'s `durable` journal.
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use order_up_core::kinds::{KindDefinition, StationDef};
+use order_up_db::{
+    verifier_identity, AbandonPublicationRequest, BrowserReviewCheckRequest,
+    BrowserReviewReplyRequest, ClaimPublicationRequest, CompletePublicationRequest,
+    DurableSplitCommand, EnqueueOutboxRequest, InsertRunRequest, KeepKindVersionRequest,
+    OrderUpWriteDb, PhaseActivityRequest, RecordCodingSessionRequest, RecordDeploymentRequest,
+    RecordRoundRequest, RecordRunEventRequest, RecordTerminalPrRequest,
+    RecordVerifierExecutionRequest, RecordWorkLessonRequest, RepeatRuleStat,
+    UpdateRunFieldsRequest, ORDER_SPLITS_QUEUE,
+};
+use sole_writer::durable::{journal_path, State as DurableState};
+use sole_writer::Writer;
+use tempfile::TempDir;
+use time::macros::datetime;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+async fn close_writer(writer: Writer) {
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    writer.run(shutdown).await.unwrap();
+}
+
+fn refit_v1() -> KindDefinition {
+    KindDefinition {
+        kind: "refit".to_owned(),
+        version: 1,
+        name: "Refit".to_owned(),
+        description: "Standard code refit.".to_owned(),
+        suggest_for: vec![],
+        inputs: vec!["issue".to_owned()],
+        stations: vec![StationDef {
+            id: "queued".to_owned(),
+            name: "Queued".to_owned(),
+            kind: "software.queue".to_owned(),
+            needs: vec![],
+            expects: vec![],
+            produces: vec!["run".to_owned()],
+            decider: "controller".to_owned(),
+            task: None,
+            segment: None,
+            segment_version: None,
+        }],
+    }
+}
+
+fn refit_v2() -> KindDefinition {
+    let mut def = refit_v1();
+    def.version = 2;
+    def.stations.push(StationDef {
+        id: "decision".to_owned(),
+        name: "Owner call".to_owned(),
+        kind: "software.decision".to_owned(),
+        needs: vec!["run".to_owned()],
+        expects: vec![],
+        produces: vec!["approval".to_owned()],
+        decider: "owner".to_owned(),
+        task: None,
+        segment: None,
+        segment_version: None,
+    });
+    def
+}
+
+fn sample_run_req(issue_id: i64, ident: &str, stage: &str) -> InsertRunRequest {
+    InsertRunRequest {
+        run_id: None,
+        issue_id,
+        identifier: ident.to_owned(),
+        title: format!("Task {ident}"),
+        instructions: "Implement feature with full test coverage and clean verification."
+            .to_owned(),
+        fingerprint: format!("fp-{ident}"),
+        target_id: "order-up".to_owned(),
+        profile_hash: "prof-hash-1".to_owned(),
+        stage_id: String::new(),
+        stage_hash: Some("stage-hash-1".to_owned()),
+        stage_spec: None,
+        task_spec: None,
+        feedback_parent: None,
+        attach_kind: Some("refit".to_owned()),
+        initial_stage: stage.to_owned(),
+        initial_summary: format!("Initial {stage}"),
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_reconciles_all_executing_stages_and_settles_stops() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-09 18:00:00 UTC)));
+
+    db.keep_kind_version(KeepKindVersionRequest {
+        definition: refit_v1(),
+        sha256: "sha-v1".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // 1. Run stuck in `publishing` with complete base/head/tree -> moves to `publication_attention`.
+    let pub_run = db
+        .insert_run(sample_run_req(101, "LAB-101", "publishing"))
+        .await
+        .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: pub_run.run_id.clone(),
+        base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+        head: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+        tree: Some("cccccccccccccccccccccccccccccccccccccccc".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 2. Run stuck in `checking` with matching verifier execution identity -> `verification_queued`.
+    let chk_run = db
+        .insert_run(sample_run_req(102, "LAB-102", "checking"))
+        .await
+        .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: chk_run.run_id.clone(),
+        base: Some("1111111111111111111111111111111111111111".to_owned()),
+        head: Some("2222222222222222222222222222222222222222".to_owned()),
+        tree: Some("3333333333333333333333333333333333333333".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let chk_row = db
+        .read_handle()
+        .run_by_id(&chk_run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_verifier_execution(RecordVerifierExecutionRequest {
+        run_id: chk_run.run_id.clone(),
+        attempt: 1,
+        generation: 1,
+        identity: verifier_identity(&chk_row),
+        inputs_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // 3. Run stuck in `coding` WITH coding_sessions row -> kept in `coding` for reattach.
+    let cod_run = db
+        .insert_run(sample_run_req(103, "LAB-103", "coding"))
+        .await
+        .unwrap();
+    db.record_coding_session(RecordCodingSessionRequest {
+        run_id: cod_run.run_id.clone(),
+        attempt: 1,
+        session: Uuid::new_v4().to_string(),
+        base: "4444444444444444444444444444444444444444".to_owned(),
+        bundle: "/tmp/base.bundle".to_owned(),
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: datetime!(2026-12-09 19:00:00 UTC).unix_timestamp() as f64,
+        agent_id: Some("agent-103".to_owned()),
+        coder_family: Some("openai".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    // 4. Run stuck in `preparing` (no recoverable checkpoint) -> moves to `interrupted`.
+    let prep_run = db
+        .insert_run(sample_run_req(104, "LAB-104", "preparing"))
+        .await
+        .unwrap();
+
+    // 5. Run stuck in `reviewing` with active review handle -> moves to `review_queued`.
+    let rev_run = db
+        .insert_run(sample_run_req(105, "LAB-105", "reviewing"))
+        .await
+        .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: rev_run.run_id.clone(),
+        head: Some("5555555555555555555555555555555555555555".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let round_id = db
+        .record_round(RecordRoundRequest {
+            run_id: rev_run.run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "review".to_owned(),
+            head: Some("5555555555555555555555555555555555555555".to_owned()),
+            started: "2026-12-09T17:50:00Z".to_owned(),
+            finished: None,
+            outcome: None,
+            detail: None,
+            reviewer_provider: Some("claude".to_owned()),
+        })
+        .await
+        .unwrap();
+    // Seed `review_handles` across a simulated restart so recovery finds the saved review handle.
+    close_writer(writer).await;
+    {
+        use sqlx::ConnectOptions;
+        let mut raw_conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO review_handles (round_id, session, deadline) VALUES (?, ?, ?)")
+            .bind(round_id)
+            .bind(Uuid::new_v4().to_string())
+            .bind(datetime!(2026-12-09 19:00:00 UTC).unix_timestamp() as f64)
+            .execute(&mut raw_conn)
+            .await
+            .unwrap();
+    }
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-09 18:00:00 UTC)));
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "order-up".to_owned(),
+        (
+            "example/order-up".to_owned(),
+            "main".to_owned(),
+            "prof-hash-1".to_owned(),
+        ),
+    );
+    let recovered = db.recover_interrupted_runs(profiles).await.unwrap();
+    assert_eq!(
+        recovered.moved_to_publication_attention,
+        vec![pub_run.run_id.clone()]
+    );
+    assert_eq!(
+        recovered.moved_to_review_queued,
+        vec![rev_run.run_id.clone()]
+    );
+    assert_eq!(
+        recovered.moved_to_verification_queued,
+        vec![chk_run.run_id.clone()]
+    );
+    assert_eq!(recovered.kept_coding_reattach, vec![cod_run.run_id.clone()]);
+    assert_eq!(recovered.interrupted_run_ids, vec![prep_run.run_id.clone()]);
+
+    let pub_after = db
+        .read_handle()
+        .run_by_id(&pub_run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pub_after.stage, "publication_attention");
+    assert!(db
+        .publication_claim(&pub_run.run_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Settle stops: request cancel on `chk_run` (now in verification_queued) and expire `cod_run` clock.
+    db.request_cancel(chk_run.run_id.clone()).await.unwrap();
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-09 20:00:00 UTC)));
+    let coder_stopped = db.settle_stops(HashSet::new()).await.unwrap();
+    assert!(coder_stopped);
+
+    let chk_final = db
+        .read_handle()
+        .run_by_id(&chk_run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chk_final.stage, "cancelled");
+    let cod_final = db
+        .read_handle()
+        .run_by_id(&cod_run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cod_final.stage, "needs_you");
+
+    // Offer tick & station tick.
+    db.keep_kind_version(KeepKindVersionRequest {
+        definition: refit_v2(),
+        sha256: "sha-v2".to_owned(),
+    })
+    .await
+    .unwrap();
+    let offer_out = db.run_offer_tick(String::new(), 10).await.unwrap();
+    assert!(offer_out.offers_created >= 1);
+
+    let station_out = db
+        .run_station_tick(String::new(), 10, vec!["staging".to_owned()])
+        .await
+        .unwrap();
+    assert!(station_out.visited >= 1);
+
+    // Phase activity + deployment + browser review round-trips.
+    let act = PhaseActivityRequest {
+        run_id: chk_run.run_id.clone(),
+        attempt: 1,
+        target: "order-up".to_owned(),
+        revision: "2222222222222222222222222222222222222222".to_owned(),
+        pid: 4242,
+        boot: "boot-test-1".to_owned(),
+        started: "2026-12-09T18:01:00Z".to_owned(),
+    };
+    db.record_phase_activity(act.clone()).await.unwrap();
+    db.clear_phase_activity(act).await.unwrap();
+    db.record_delivery_deployment(RecordDeploymentRequest {
+        run_id: chk_run.run_id.clone(),
+        attempt: 1,
+        target: "order-up".to_owned(),
+        revision: "2222222222222222222222222222222222222222".to_owned(),
+        environment: "staging".to_owned(),
+        observed_at: 1_796_840_000.0,
+    })
+    .await
+    .unwrap();
+    db.record_browser_review_reply(BrowserReviewReplyRequest {
+        session: "sess-1".to_owned(),
+        head: "2222222222222222222222222222222222222222".to_owned(),
+        request_id: "req-1".to_owned(),
+        command_json: r#"{"op":"navigate"}"#.to_owned(),
+        reply_json: Some(r#"{"ok":true}"#.to_owned()),
+    })
+    .await
+    .unwrap();
+    db.record_browser_review_check(BrowserReviewCheckRequest {
+        session: "sess-1".to_owned(),
+        head: "2222222222222222222222222222222222222222".to_owned(),
+        criterion: "renders header".to_owned(),
+        step: 1,
+    })
+    .await
+    .unwrap();
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn durable_outbox_and_publication_claims_survive_crash_replay_and_deduplicate() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("durable.sqlite3");
+
+    let run_id;
+    let outbox_req;
+    let claim_req;
+    let outbox_op_id;
+    let claim_op_id;
+
+    {
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let inserted = db
+            .insert_run(sample_run_req(200, "LAB-200", "publish_queued"))
+            .await
+            .unwrap();
+        run_id = inserted.run_id;
+        db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            head: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned()),
+            tree: Some("cafebabecafebabecafebabecafebabecafebabe".to_owned()),
+            base: Some("1234567812345678123456781234567812345678".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        outbox_req = EnqueueOutboxRequest {
+            op_key: "crash-test-msg".to_owned(),
+            issue_id: 200,
+            content: "Durable outbox message after crash".to_owned(),
+        };
+        claim_req = ClaimPublicationRequest {
+            run_id: run_id.clone(),
+            repository: "example/order-up".to_owned(),
+            base_ref: "main".to_owned(),
+            branch: "order-up/lab-200".to_owned(),
+            head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
+        };
+        let outbox_cmd = DurableSplitCommand::EnqueueOutbox(outbox_req.clone());
+        let claim_cmd = DurableSplitCommand::ClaimPublication(claim_req.clone());
+        outbox_op_id = outbox_cmd.operation_id();
+        claim_op_id = claim_cmd.operation_id();
+
+        // Hold writer so commands are fsynced to order-splits.wal BEFORE reaching SQLite.
+        let (reached, _release) = db.mutations().hold();
+        reached.await.unwrap();
+
+        let r1 = db.submit_durable_split(outbox_cmd).await.unwrap();
+        let r2 = db.submit_durable_split(claim_cmd).await.unwrap();
+        assert_eq!(r1.state, DurableState::Queued);
+        assert_eq!(r2.state, DurableState::Queued);
+
+        let wal = journal_path(&db_path, ORDER_SPLITS_QUEUE).unwrap();
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        assert!(db.publication_claim(&run_id).await.unwrap().is_none());
+
+        // Simulate abrupt crash before SQLite apply!
+        writer.abort_for_test().await;
+    }
+
+    // Reopen: sole-writer replays both durable commands from the WAL automatically.
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let s1 = db.durable_split_status(outbox_op_id).await.unwrap();
+        let s2 = db.durable_split_status(claim_op_id).await.unwrap();
+        if s1
+            .as_ref()
+            .is_some_and(|s| s.state == DurableState::Succeeded)
+            && s2
+                .as_ref()
+                .is_some_and(|s| s.state == DurableState::Succeeded)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "durable outbox/publication commands did not replay after restart: s1={s1:?} s2={s2:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Verify both materialized cleanly and deduplicate on identical resubmission.
+    let pending = db.list_unsent_outbox(10).await.unwrap();
+    let matching: Vec<_> = pending
+        .iter()
+        .filter(|r| r.content == outbox_req.content)
+        .collect();
+    assert_eq!(matching.len(), 1);
+    let outbox_id = matching[0].id;
+
+    let dedup = db.enqueue_outbox_durable(outbox_req.clone()).await.unwrap();
+    assert_eq!(dedup.operation_id, outbox_op_id);
+    assert_eq!(dedup.state, DurableState::Succeeded);
+    let still_one: Vec<_> = db
+        .list_unsent_outbox(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.content == outbox_req.content)
+        .collect();
+    assert_eq!(still_one.len(), 1);
+
+    // Durable mark_outbox_sent.
+    let sent_rcpt = db.mark_outbox_sent_durable(outbox_id).await.unwrap();
+    assert_eq!(sent_rcpt.state, DurableState::Succeeded);
+    assert!(db
+        .list_unsent_outbox(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .all(|r| r.id != outbox_id));
+
+    // Verify publication claim materialized & run moved to `publishing`.
+    let claim = db.publication_claim(&run_id).await.unwrap().unwrap();
+    assert_eq!(claim.branch, "order-up/lab-200");
+    let run_now = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+    assert_eq!(run_now.stage, "publishing");
+
+    // Complete publication durably -> `pr_open`, claim cleared.
+    let complete_rcpt = db
+        .complete_publication_durable(CompletePublicationRequest {
+            run_id: run_id.clone(),
+            pr_url: "https://github.com/example/order-up/pull/999".to_owned(),
+            summary: "Draft PR opened.".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(complete_rcpt.state, DurableState::Succeeded);
+    assert!(db.publication_claim(&run_id).await.unwrap().is_none());
+    let run_open = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+    assert_eq!(run_open.stage, "pr_open");
+    assert_eq!(
+        run_open.pr_url.as_deref(),
+        Some("https://github.com/example/order-up/pull/999")
+    );
+
+    // Test durable abandon_publication on a second run stuck in publication_attention.
+    let stuck = db
+        .insert_run(sample_run_req(201, "LAB-201", "publish_queued"))
+        .await
+        .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: stuck.run_id.clone(),
+        head: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    db.claim_publication_durable(ClaimPublicationRequest {
+        run_id: stuck.run_id.clone(),
+        repository: "example/order-up".to_owned(),
+        base_ref: "main".to_owned(),
+        branch: "order-up/lab-201".to_owned(),
+        head: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+    })
+    .await
+    .unwrap();
+    db.record_run_event(RecordRunEventRequest {
+        run_id: stuck.run_id.clone(),
+        stage: "publication_attention".to_owned(),
+        summary: "Stuck publish".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let ab_rcpt = db
+        .abandon_publication_durable(AbandonPublicationRequest {
+            run_id: stuck.run_id.clone(),
+            head: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            reason: "Owner confirmed no PR exists".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ab_rcpt.state, DurableState::Succeeded);
+    assert!(db.publication_claim(&stuck.run_id).await.unwrap().is_none());
+    assert!(db
+        .next_due_abandoned_publication(f64::MAX)
+        .await
+        .unwrap()
+        .is_some());
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn work_lessons_record_query_unconsolidated_and_summarize_repeat_rates() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("lessons.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-12 18:00:00 UTC)));
+
+    // Insert all four source kinds across two targets.
+    let id1 = db
+        .record_work_lesson(RecordWorkLessonRequest {
+            id: Some("rf-1".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-1".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-119".to_owned()),
+            pr_url: Some("https://github.com/example/order-up/pull/190".to_owned()),
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "area".to_owned(),
+            rule_ref: Some("AGENTS.md#gate-hygiene".to_owned()),
+            repeat_violation: true,
+            deterministic_check_candidate: true,
+            summary: "[major] Forgot cargo fmt before submitting gate".to_owned(),
+            file_path: Some("crates/order-up-controller/src/pipeline.rs".to_owned()),
+            created_at: Some("2026-12-12T18:00:01+00:00".to_owned()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(id1, "rf-1");
+
+    // Duplicate deterministic ID is ignored idempotently.
+    db.record_work_lesson(RecordWorkLessonRequest {
+        id: Some("rf-1".to_owned()),
+        target_id: "order-up".to_owned(),
+        run_id: Some("run-1".to_owned()),
+        attempt: Some(1),
+        issue_ref: Some("LAB-119".to_owned()),
+        pr_url: None,
+        source_kind: "review_finding".to_owned(),
+        explicitness: "observed".to_owned(),
+        scope: "area".to_owned(),
+        rule_ref: Some("AGENTS.md#gate-hygiene".to_owned()),
+        repeat_violation: true,
+        deterministic_check_candidate: true,
+        summary: "duplicate should be ignored".to_owned(),
+        file_path: None,
+        created_at: Some("2026-12-12T18:00:01+00:00".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    db.record_work_lessons(vec![
+        RecordWorkLessonRequest {
+            id: Some("rf-2".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-2".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-120".to_owned()),
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: Some("AGENTS.md#gate-hygiene".to_owned()),
+            repeat_violation: true,
+            deterministic_check_candidate: false,
+            summary: "[major] Ran unformatted crate through lab-gate".to_owned(),
+            file_path: Some("Cargo.toml".to_owned()),
+            created_at: Some("2026-12-12T18:00:02+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("rf-3".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-3".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-121".to_owned()),
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "area".to_owned(),
+            rule_ref: Some("docs/quality.md#traits".to_owned()),
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "[minor] Prefer borrowing slice".to_owned(),
+            file_path: Some("crates/order-up-db/src/store.rs".to_owned()),
+            created_at: Some("2026-12-12T18:00:03+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("gr-1".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-3".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-121".to_owned()),
+            pr_url: None,
+            source_kind: "gate_retry".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: true,
+            summary: "Verification stage `clippy` failed on unused import".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T18:00:04+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("pr-1".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-1".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-119".to_owned()),
+            pr_url: Some("https://github.com/example/order-up/pull/190".to_owned()),
+            source_kind: "pr_comment".to_owned(),
+            explicitness: "instructed".to_owned(),
+            scope: "area".to_owned(),
+            rule_ref: Some("docs/naming.md#product".to_owned()),
+            repeat_violation: true,
+            deterministic_check_candidate: false,
+            summary: "Use Orderup instead of legacy product name in comments".to_owned(),
+            file_path: Some("crates/order-up-server/src/api.rs".to_owned()),
+            created_at: Some("2026-12-12T18:00:05+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: None, // auto-generated UUID
+            target_id: "demo".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: Some("LAB-122".to_owned()),
+            pr_url: None,
+            source_kind: "owner_decision".to_owned(),
+            explicitness: "stated".to_owned(),
+            scope: "owner_profile".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Keep migration tests verifying every index explicitly".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T18:00:06+00:00".to_owned()),
+        },
+    ])
+    .await
+    .unwrap();
+
+    // Invalid source_kind / explicitness / scope / overlong rule_ref are rejected cleanly.
+    assert!(db
+        .record_work_lesson(RecordWorkLessonRequest {
+            id: None,
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "bogus".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "bad".to_owned(),
+            file_path: None,
+            created_at: None,
+        })
+        .await
+        .is_err());
+
+    // Query per target and summarize repeat rates + top repeated rules.
+    let order_up_lessons = db
+        .list_work_lessons(Some("order-up"), true, 50)
+        .await
+        .unwrap();
+    assert_eq!(order_up_lessons.len(), 5);
+    assert_eq!(order_up_lessons[0].id, "pr-1");
+
+    let order_up_summary = db
+        .summarize_work_lessons(Some("order-up"), false)
+        .await
+        .unwrap();
+    assert_eq!(order_up_summary.total_lessons, 5);
+    assert_eq!(order_up_summary.unconsolidated_lessons, 5);
+    assert_eq!(order_up_summary.review_findings, 3);
+    assert_eq!(order_up_summary.repeat_violations, 3);
+    assert_eq!(order_up_summary.review_repeat_violations, 2);
+    assert!((order_up_summary.repeat_rate - 0.6).abs() < 1e-9);
+    assert!((order_up_summary.review_repeat_rate - (2.0 / 3.0)).abs() < 1e-9);
+    assert_eq!(order_up_summary.deterministic_check_candidates, 2);
+    assert_eq!(
+        order_up_summary.top_repeated_rules,
+        vec![
+            RepeatRuleStat {
+                rule_ref: "AGENTS.md#gate-hygiene".to_owned(),
+                count: 2,
+            },
+            RepeatRuleStat {
+                rule_ref: "docs/naming.md#product".to_owned(),
+                count: 1,
+            },
+        ]
+    );
+
+    // Global metrics snapshot includes work_lessons rollups.
+    let snap = db.read_handle().metrics_snapshot_data().await.unwrap();
+    assert_eq!(snap.work_lessons.len(), 4);
+
+    close_writer(writer).await;
+
+    // Mark one lesson consolidated and verify `unconsolidated_only = true` filters it out via OrderUpReadDb.
+    let mut raw_conn = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE work_lessons SET consolidated_at = '2026-12-12T19:00:00+00:00' WHERE id = 'rf-1'",
+    )
+    .execute(&mut raw_conn)
+    .await
+    .unwrap();
+    sqlx::Connection::close(raw_conn).await.unwrap();
+
+    let read_db = order_up_db::OrderUpReadDb::open(&db_path).await.unwrap();
+    let (uncons_summary, uncons_lessons) = read_db
+        .lessons_report(Some("order-up"), true, 50)
+        .await
+        .unwrap();
+    assert_eq!(uncons_lessons.len(), 4);
+    assert!(uncons_lessons.iter().all(|l| l.id != "rf-1"));
+    assert_eq!(uncons_summary.total_lessons, 4);
+    assert_eq!(uncons_summary.repeat_violations, 2);
+    assert_eq!(uncons_summary.deterministic_check_candidates, 1);
+    read_db.close().await;
+}
+
+#[tokio::test]
+async fn work_lessons_mark_consolidated_is_idempotent_and_updates_brief() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("lessons-consolidate.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-12 20:00:00 UTC)));
+
+    db.record_work_lessons(vec![
+        RecordWorkLessonRequest {
+            id: Some("c-1".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-1".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-120".to_owned()),
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "area".to_owned(),
+            rule_ref: Some("AGENTS.md#gate-hygiene".to_owned()),
+            repeat_violation: true,
+            deterministic_check_candidate: true,
+            summary: "Run cargo fmt before gate submission".to_owned(),
+            file_path: Some("crates/order-up-db/src/store.rs".to_owned()),
+            created_at: Some("2026-12-12T19:00:01+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("c-2".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-2".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-120".to_owned()),
+            pr_url: None,
+            source_kind: "owner_decision".to_owned(),
+            explicitness: "instructed".to_owned(),
+            scope: "owner_profile".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Prefer telegraphic handoffs".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T19:00:02+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("c-3".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("run-3".to_owned()),
+            attempt: Some(1),
+            issue_ref: Some("LAB-120".to_owned()),
+            pr_url: None,
+            source_kind: "pr_comment".to_owned(),
+            explicitness: "stated".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Always use Orderup naming in docs".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T19:00:03+00:00".to_owned()),
+        },
+    ])
+    .await
+    .unwrap();
+
+    // Empty input is a zero-update no-op.
+    assert_eq!(
+        db.mark_work_lessons_consolidated(Vec::new(), None)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Consolidation brief sees all 3 unconsolidated rows.
+    let brief_before = db
+        .build_consolidation_brief(Some("order-up"), 50)
+        .await
+        .unwrap();
+    assert_eq!(brief_before.total_unconsolidated, 3);
+    assert_eq!(brief_before.included_lessons, 3);
+    assert_eq!(brief_before.owner_profile_count, 1);
+    assert_eq!(brief_before.deterministic_candidate_count, 1);
+
+    // Stamp c-1 and c-2 with an explicit timestamp (duplicate + unknown IDs handled cleanly).
+    let updated = db
+        .mark_work_lessons_consolidated(
+            vec![
+                "c-1".to_owned(),
+                "c-2".to_owned(),
+                "c-1".to_owned(),
+                "does-not-exist".to_owned(),
+            ],
+            Some("2026-12-12T20:10:00+00:00".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated, 2);
+
+    // Re-stamping c-1 and c-2 with a later timestamp is idempotent (0 updated, original stamp preserved).
+    let repeat_updated = db
+        .mark_work_lessons_consolidated(
+            vec!["c-1".to_owned(), "c-2".to_owned()],
+            Some("2026-12-12T21:00:00+00:00".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat_updated, 0);
+
+    // Stamping c-2 + c-3 with None uses writer clock and only updates c-3.
+    let partial_updated = db
+        .mark_work_lessons_consolidated(vec!["c-2".to_owned(), "c-3".to_owned()], None)
+        .await
+        .unwrap();
+    assert_eq!(partial_updated, 1);
+
+    let all = db
+        .list_work_lessons(Some("order-up"), false, 50)
+        .await
+        .unwrap();
+    let by_id: std::collections::HashMap<_, _> = all
+        .into_iter()
+        .map(|l| (l.id.clone(), l.consolidated_at))
+        .collect();
+    assert_eq!(
+        by_id.get("c-1").and_then(|v| v.as_deref()),
+        Some("2026-12-12T20:10:00+00:00")
+    );
+    assert_eq!(
+        by_id.get("c-2").and_then(|v| v.as_deref()),
+        Some("2026-12-12T20:10:00+00:00")
+    );
+    assert_eq!(
+        by_id.get("c-3").and_then(|v| v.as_deref()),
+        Some("2026-12-12T20:00:00+00:00")
+    );
+
+    let brief_after = db
+        .build_consolidation_brief(Some("order-up"), 50)
+        .await
+        .unwrap();
+    assert_eq!(brief_after.total_unconsolidated, 0);
+    assert_eq!(brief_after.included_lessons, 0);
+    assert!(brief_after.lesson_ids.is_empty());
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn work_lessons_consolidation_brief_prioritizes_explicitness_before_sql_limit() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("lessons-explicitness-sql.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+
+    // Seed older `instructed` and `stated` lessons, followed by 5 newer `observed` lessons.
+    let mut batch = vec![
+        RecordWorkLessonRequest {
+            id: Some("old-instructed".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "owner_decision".to_owned(),
+            explicitness: "instructed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Older explicit owner instruction".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-10T01:00:00+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("old-stated".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "pr_comment".to_owned(),
+            explicitness: "stated".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Older stated preference".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-10T02:00:00+00:00".to_owned()),
+        },
+    ];
+    for i in 0..5 {
+        batch.push(RecordWorkLessonRequest {
+            id: Some(format!("new-observed-{i}")),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "area".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: format!("Newer observed finding {i}"),
+            file_path: Some("crates/order-up-db/src/store.rs".to_owned()),
+            created_at: Some(format!("2026-12-12T20:00:0{i}+00:00")),
+        });
+    }
+    db.record_work_lessons(batch).await.unwrap();
+
+    // With SQL LIMIT = 2, explicitness-first ordering must retain `old-instructed` and `old-stated`
+    // rather than evicting them in favor of newer `observed` findings.
+    let brief = db
+        .build_consolidation_brief(Some("order-up"), 2)
+        .await
+        .unwrap();
+    assert_eq!(brief.total_unconsolidated, 7);
+    assert_eq!(brief.included_lessons, 2);
+    assert!(brief.truncated);
+    assert_eq!(
+        brief.lesson_ids,
+        vec!["old-instructed".to_owned(), "old-stated".to_owned()]
+    );
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn work_lessons_atomic_merge_stamping_on_terminal_pr_settlement() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("lessons-atomic-merge.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    db.mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-12 20:30:00 UTC)));
+
+    db.record_work_lessons(vec![
+        RecordWorkLessonRequest {
+            id: Some("m-1".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Lesson settled via settle_terminal_pr".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T19:00:01+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("m-2".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Lesson settled via settle_existing_terminal_pr".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T19:00:02+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("m-3".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Lesson settled via record_late_abandoned_pr".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T19:00:03+00:00".to_owned()),
+        },
+        RecordWorkLessonRequest {
+            id: Some("m-closed".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: None,
+            attempt: None,
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "Lesson from closed PR stays unconsolidated".to_owned(),
+            file_path: None,
+            created_at: Some("2026-12-12T19:00:04+00:00".to_owned()),
+        },
+    ])
+    .await
+    .unwrap();
+
+    let mk_spec = |ids: &[&str]| {
+        Some(
+            serde_json::json!({
+                "inputs": {
+                    "kind": "skill-consolidate",
+                    "target_id": "order-up",
+                    "lesson_ids": ids,
+                }
+            })
+            .to_string(),
+        )
+    };
+
+    // 1. Closed PR must NOT stamp m-closed consolidated.
+    let closed_run = db
+        .insert_run(InsertRunRequest {
+            run_id: Some("run-closed".to_owned()),
+            issue_id: -101,
+            identifier: "SKILLS-101".to_owned(),
+            title: "Close test".to_owned(),
+            instructions: "Consolidation test instructions long enough".to_owned(),
+            fingerprint: "fp-101".to_owned(),
+            target_id: "order-up".to_owned(),
+            profile_hash: "ph".to_owned(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: mk_spec(&["m-closed"]),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "open".to_owned(),
+        })
+        .await
+        .unwrap();
+    let closed_url = "https://github.com/example/order-up/pull/901".to_owned();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: closed_run.run_id.clone(),
+        pr_url: Some(closed_url.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(db
+        .settle_terminal_pr(
+            RecordTerminalPrRequest {
+                run_id: closed_run.run_id,
+                attempt: 1,
+                expected_stage: "pr_open".to_owned(),
+                expected_pr_url: Some(closed_url.clone()),
+                terminal_stage: "closed".to_owned(),
+                pr_url: closed_url,
+                opened_at: "2026-12-12T20:00:00+00:00".to_owned(),
+                finished_at: "2026-12-12T20:05:00+00:00".to_owned(),
+            },
+            None,
+        )
+        .await
+        .unwrap());
+
+    // 2. Merged PR via `settle_terminal_pr` atomically stamps m-1 with `finished_at`.
+    let merged_run = db
+        .insert_run(InsertRunRequest {
+            run_id: Some("run-merged".to_owned()),
+            issue_id: -102,
+            identifier: "SKILLS-102".to_owned(),
+            title: "Merge test".to_owned(),
+            instructions: "Consolidation test instructions long enough".to_owned(),
+            fingerprint: "fp-102".to_owned(),
+            target_id: "order-up".to_owned(),
+            profile_hash: "ph".to_owned(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: mk_spec(&["m-1"]),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "open".to_owned(),
+        })
+        .await
+        .unwrap();
+    let merged_url = "https://github.com/example/order-up/pull/902".to_owned();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: merged_run.run_id.clone(),
+        pr_url: Some(merged_url.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(db
+        .settle_terminal_pr(
+            RecordTerminalPrRequest {
+                run_id: merged_run.run_id,
+                attempt: 1,
+                expected_stage: "pr_open".to_owned(),
+                expected_pr_url: Some(merged_url.clone()),
+                terminal_stage: "merged".to_owned(),
+                pr_url: merged_url,
+                opened_at: "2026-12-12T20:00:00+00:00".to_owned(),
+                finished_at: "2026-12-12T20:15:00+00:00".to_owned(),
+            },
+            None,
+        )
+        .await
+        .unwrap());
+
+    // 3. Merged PR via `settle_existing_terminal_pr` atomically stamps m-2.
+    let existing_run = db
+        .insert_run(InsertRunRequest {
+            run_id: Some("run-existing-merged".to_owned()),
+            issue_id: -103,
+            identifier: "SKILLS-103".to_owned(),
+            title: "Existing merge test".to_owned(),
+            instructions: "Consolidation test instructions long enough".to_owned(),
+            fingerprint: "fp-103".to_owned(),
+            target_id: "order-up".to_owned(),
+            profile_hash: "ph".to_owned(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: mk_spec(&["m-2"]),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "publish_queued".to_owned(),
+            initial_summary: "publish".to_owned(),
+        })
+        .await
+        .unwrap();
+    db.settle_existing_terminal_pr(
+        "https://github.com/example/order-up/pull/903".to_owned(),
+        RecordRunEventRequest {
+            run_id: existing_run.run_id,
+            stage: "merged".to_owned(),
+            summary: "Already merged".to_owned(),
+            stamp: Some("2026-12-12T20:20:00+00:00".to_owned()),
+            notice: None,
+            emit_outbox: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 4. Merged late abandoned PR via `record_late_abandoned_pr` atomically stamps m-3.
+    let late_run = db
+        .insert_run(InsertRunRequest {
+            run_id: Some("run-late-merged".to_owned()),
+            issue_id: -104,
+            identifier: "SKILLS-104".to_owned(),
+            title: "Late abandoned merge test".to_owned(),
+            instructions: "Consolidation test instructions long enough".to_owned(),
+            fingerprint: "fp-104".to_owned(),
+            target_id: "order-up".to_owned(),
+            profile_hash: "ph".to_owned(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: mk_spec(&["m-3"]),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "publication_attention".to_owned(),
+            initial_summary: "abandoned".to_owned(),
+        })
+        .await
+        .unwrap();
+    db.record_late_abandoned_pr(
+        late_run.run_id,
+        "https://github.com/example/order-up/pull/904".to_owned(),
+        "merged".to_owned(),
+    )
+    .await
+    .unwrap();
+
+    let all = db
+        .list_work_lessons(Some("order-up"), false, 50)
+        .await
+        .unwrap();
+    let by_id: std::collections::HashMap<_, _> = all
+        .into_iter()
+        .map(|l| (l.id.clone(), l.consolidated_at))
+        .collect();
+    assert_eq!(
+        by_id.get("m-1").and_then(|v| v.as_deref()),
+        Some("2026-12-12T20:15:00+00:00")
+    );
+    assert_eq!(
+        by_id.get("m-2").and_then(|v| v.as_deref()),
+        Some("2026-12-12T20:20:00+00:00")
+    );
+    assert_eq!(
+        by_id.get("m-3").and_then(|v| v.as_deref()),
+        Some("2026-12-12T20:30:00+00:00")
+    );
+    assert_eq!(by_id.get("m-closed").and_then(|v| v.as_deref()), None);
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn session_usage_record_query_summarize_and_metrics_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("session-usage.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+
+    db.record_session_usage(order_up_db::RecordSessionUsageRequest {
+        id: Some("run-u1:1:implement:s1".to_owned()),
+        target_id: "order-up".to_owned(),
+        run_id: "run-u1".to_owned(),
+        attempt: 1,
+        role: "implement".to_owned(),
+        provider: "codex".to_owned(),
+        model: "gpt-6.2-sol".to_owned(),
+        input_tokens: 90_000,
+        output_tokens: 3_200,
+        cached_tokens: 80_000,
+        cache_write_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0.25,
+        duration_secs: Some(120),
+        tool_calls: 22,
+        tool_errors: 2,
+        repeated_file_reads: 3,
+        files_changed: 4,
+        insertions: 110,
+        deletions: 15,
+        efficiency_rating: None,
+        efficiency_suggestions: 0,
+        created_at: Some("2026-12-12T20:00:00+00:00".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    db.record_session_usage(order_up_db::RecordSessionUsageRequest {
+        id: Some("run-u1:1:review:s2".to_owned()),
+        target_id: "order-up".to_owned(),
+        run_id: "run-u1".to_owned(),
+        attempt: 1,
+        role: "review".to_owned(),
+        provider: "claude".to_owned(),
+        model: "claude-opus-5".to_owned(),
+        input_tokens: 25_000,
+        output_tokens: 1_500,
+        cached_tokens: 10_000,
+        cache_write_tokens: 4_000,
+        total_tokens: 0,
+        cost_usd: 0.18,
+        duration_secs: Some(45),
+        tool_calls: 6,
+        tool_errors: 0,
+        repeated_file_reads: 0,
+        files_changed: 4,
+        insertions: 110,
+        deletions: 15,
+        efficiency_rating: Some("moderate".to_owned()),
+        efficiency_suggestions: 2,
+        created_at: Some("2026-12-12T20:03:00+00:00".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    let run_rows = db.run_session_usage("run-u1", 1).await.unwrap();
+    assert_eq!(run_rows.len(), 2);
+    let coder = run_rows.iter().find(|r| r.role == "implement").unwrap();
+    assert_eq!(coder.input_tokens, 90_000);
+    assert_eq!(coder.total_tokens, 173_200);
+    assert_eq!(coder.repeated_file_reads, 3);
+
+    let summary = db.summarize_session_usage(Some("order-up")).await.unwrap();
+    assert_eq!(summary.total_sessions, 2);
+    assert_eq!(summary.input_tokens, 115_000);
+    assert_eq!(summary.output_tokens, 4_700);
+    assert_eq!(summary.cached_tokens, 90_000);
+    assert_eq!(summary.cache_write_tokens, 4_000);
+    assert!((summary.cost_usd - 0.43).abs() < 1e-9);
+    assert_eq!(summary.efficiency_suggestions, 2);
+    assert_eq!(summary.by_rating.get("moderate"), Some(&1));
+
+    let snap = db.read_handle().metrics_snapshot_data().await.unwrap();
+    assert_eq!(snap.session_usage.len(), 2);
+    assert_eq!(snap.efficiency_ratings.len(), 1);
+    assert_eq!(snap.efficiency_ratings[0].rating, "moderate");
+    assert_eq!(snap.efficiency_ratings[0].count, 1);
+
+    // Efficiency suggestions stored in `work_lessons` must NOT dilute `review_repeat_rate`.
+    db.record_work_lessons(vec![
+        RecordWorkLessonRequest {
+            id: Some("review-finding:r1:1:h1:0".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("r1".to_owned()),
+            attempt: Some(1),
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: Some("AGENTS.md#fmt".to_owned()),
+            repeat_violation: true,
+            deterministic_check_candidate: false,
+            summary: "[major] Repeat violation".to_owned(),
+            file_path: None,
+            created_at: None,
+        },
+        RecordWorkLessonRequest {
+            id: Some("review-efficiency:r1:1:h1:0".to_owned()),
+            target_id: "order-up".to_owned(),
+            run_id: Some("r1".to_owned()),
+            attempt: Some(1),
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".to_owned(),
+            explicitness: "observed".to_owned(),
+            scope: "repo".to_owned(),
+            rule_ref: Some("efficiency:prompt:implement-v2.txt".to_owned()),
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            summary: "[efficiency:high:prompt] Trim prompt".to_owned(),
+            file_path: None,
+            created_at: None,
+        },
+    ])
+    .await
+    .unwrap();
+    let lesson_summary = db
+        .summarize_work_lessons(Some("order-up"), false)
+        .await
+        .unwrap();
+    assert_eq!(lesson_summary.review_findings, 1);
+    assert_eq!(lesson_summary.review_repeat_violations, 1);
+    assert!((lesson_summary.review_repeat_rate - 1.0).abs() < 1e-9);
+    let snap2 = db.read_handle().metrics_snapshot_data().await.unwrap();
+    assert!(snap2
+        .work_lessons
+        .iter()
+        .any(|r| r.source_kind == "efficiency_review" && r.total == 1));
+    assert!(snap2
+        .work_lessons
+        .iter()
+        .any(|r| r.source_kind == "review_finding" && r.total == 1 && r.repeat_violations == 1));
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn session_usage_degrades_gracefully_on_pre_0012_database() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("pre-0012.sqlite3");
+    order_up_db::migrations::execute(order_up_db::migrations::Command {
+        action: order_up_db::migrations::Action::Up,
+        path: db_path.clone(),
+        target: Some(11),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    // Open read-only and read-write handles via raw migration-pinned DB.
+    let read_db = order_up_db::OrderUpReadDb::open(&db_path).await.unwrap();
+    assert!(read_db
+        .list_session_usage(None, None, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let summary = read_db.summarize_session_usage(None).await.unwrap();
+    assert_eq!(summary.total_sessions, 0);
+    let snap = read_db.metrics_snapshot_data().await.unwrap();
+    assert!(snap.session_usage.is_empty());
+    assert!(snap.efficiency_ratings.is_empty());
+
+    // Direct ControllerStore::record_session_usage is a no-op when `session_usage` table is absent.
+    use sqlx::ConnectOptions as _;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .connect()
+        .await
+        .unwrap();
+    let store = order_up_db::ControllerStore::new(
+        order_up_db::OrderUpReadStore,
+        order_up_db::OrderUpWriteStore::new(order_up_db::OrderUpReadStore),
+    );
+    let id = store
+        .record_session_usage(
+            &mut conn,
+            &order_up_db::RecordSessionUsageRequest {
+                id: Some("pre-0012-noop".to_owned()),
+                target_id: "order-up".to_owned(),
+                run_id: "r-old".to_owned(),
+                attempt: 1,
+                role: "implement".to_owned(),
+                provider: "codex".to_owned(),
+                model: "gpt-6.2-sol".to_owned(),
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                total_tokens: 150,
+                cost_usd: 0.01,
+                duration_secs: Some(10),
+                tool_calls: 1,
+                tool_errors: 0,
+                repeated_file_reads: 0,
+                files_changed: 1,
+                insertions: 5,
+                deletions: 1,
+                efficiency_rating: None,
+                efficiency_suggestions: 0,
+                created_at: None,
+            },
+            datetime!(2026-12-12 20:30:00 UTC),
+        )
+        .await
+        .unwrap();
+    assert_eq!(id, "pre-0012-noop");
+}
+
+#[tokio::test]
+async fn replayable_harness_events_checkpoints_and_stage_receipts_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("harness.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+
+    // 1. Idempotent attempt_events append with monotonic seq and dedup by source_event_id.
+    let batch = vec![
+        order_up_db::RecordAttemptEventRequest {
+            ts: None,
+            source: "paseo_tool".to_owned(),
+            kind: "tool_call".to_owned(),
+            tool_name: Some("read_file".to_owned()),
+            target: Some("crates/order-up-db/src/harness.rs".to_owned()),
+            status: Some("ok".to_owned()),
+            summary: "read_file(harness.rs) -> ok".to_owned(),
+            digest: Some("abc".to_owned()),
+            source_event_id: "paseo:tool:call-1".to_owned(),
+        },
+        order_up_db::RecordAttemptEventRequest {
+            ts: None,
+            source: "paseo_tool".to_owned(),
+            kind: "tool_call".to_owned(),
+            tool_name: Some("bash".to_owned()),
+            target: Some("cargo test".to_owned()),
+            status: Some("fail".to_owned()),
+            summary: "bash(cargo test) -> fail".to_owned(),
+            digest: Some("def".to_owned()),
+            source_event_id: "paseo:tool:call-2".to_owned(),
+        },
+    ];
+    let inserted = db
+        .append_attempt_events("run-h1".to_owned(), 1, batch.clone())
+        .await
+        .unwrap();
+    assert_eq!(inserted, 2);
+
+    // Re-appending the same batch + 1 new item inserts only the 1 new item at seq=3.
+    let mut batch2 = batch;
+    batch2.push(order_up_db::RecordAttemptEventRequest {
+        ts: None,
+        source: "buzz_thread".to_owned(),
+        kind: "checkpoint".to_owned(),
+        tool_name: None,
+        target: Some("pubkey".to_owned()),
+        status: Some("ok".to_owned()),
+        summary: "Saved milestone checkpoint".to_owned(),
+        digest: Some("ghi".to_owned()),
+        source_event_id: "buzz:evt-3".to_owned(),
+    });
+    let inserted2 = db
+        .append_attempt_events("run-h1".to_owned(), 1, batch2)
+        .await
+        .unwrap();
+    assert_eq!(inserted2, 1);
+
+    let events = db.list_attempt_events("run-h1", Some(1), 50).await.unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(events[2].kind, "checkpoint");
+
+    // Bounded limit returns the latest N rows in chronological order.
+    let tail_two = db.list_attempt_events("run-h1", Some(1), 2).await.unwrap();
+    assert_eq!(
+        tail_two.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+
+    // 2. Multi-backend run_checkpoints CRUD + verification status update.
+    let cp_id = db
+        .record_run_checkpoint(order_up_db::RecordRunCheckpointRequest {
+            id: None,
+            run_id: "run-h1".to_owned(),
+            attempt: 1,
+            created_at: None,
+            trigger: "coder_error".to_owned(),
+            storage_kind: "buzz_sandbox".to_owned(),
+            base_sha: "1".repeat(40),
+            head_sha: None,
+            tree_sha: None,
+            patch_path: None,
+            remote_branch: None,
+            buzz_channel_id: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            buzz_thread_root: Some("a".repeat(64)),
+            buzz_agent_pubkey: Some("b".repeat(64)),
+            buzz_sandbox_name: Some("sb-tyr-1".to_owned()),
+            buzz_checkpoint_key: Some("dev/gen1/cp.tar.gz".to_owned()),
+            buzz_checkpoint_src: Some("receipt".to_owned()),
+            provider: Some("tyr".to_owned()),
+            model: Some("buzz".to_owned()),
+            profile_hash: "prof-1".to_owned(),
+            stage_hash: Some("stage-1".to_owned()),
+            fingerprint: "fp-1".to_owned(),
+            changed_paths: vec!["crates/order-up-db/src/harness.rs".to_owned()],
+            diffstat: Some("1 file changed".to_owned()),
+            progress_json: "{\"next_step\":\"fix test\"}".to_owned(),
+            verification_status: "pending".to_owned(),
+            invalidation_reason: None,
+            verified_at: None,
+        })
+        .await
+        .unwrap()
+        .expect("checkpoint id");
+
+    let updated = db
+        .update_checkpoint_verification(cp_id.clone(), "valid".to_owned(), None)
+        .await
+        .unwrap();
+    assert!(updated);
+    let latest = db
+        .latest_run_checkpoint("run-h1", Some(1))
+        .await
+        .unwrap()
+        .expect("latest checkpoint");
+    assert_eq!(latest.id, cp_id);
+    assert_eq!(latest.seq, 1);
+    assert_eq!(latest.storage_kind, "buzz_sandbox");
+    assert_eq!(latest.verification_status, "valid");
+    assert!(latest.verified_at.is_some());
+
+    // 3. verifier_stage_receipts upsert and lookup.
+    db.record_verifier_stage_receipt(order_up_db::RecordVerifierStageReceiptRequest {
+        run_id: "run-h1".to_owned(),
+        head: "2".repeat(40),
+        tree: "3".repeat(40),
+        stage_hash: "stage-1".to_owned(),
+        phase: "quick".to_owned(),
+        stage_name: "clippy".to_owned(),
+        inputs_digest: "dig-1".to_owned(),
+        outcome: "pass".to_owned(),
+        duration_ms: Some(1250),
+        attempt: 1,
+        recorded_at: None,
+    })
+    .await
+    .unwrap();
+    let receipts = db
+        .list_verifier_stage_receipts(
+            "run-h1",
+            &"2".repeat(40),
+            &"3".repeat(40),
+            "stage-1",
+            "quick",
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].stage_name, "clippy");
+    assert_eq!(receipts[0].inputs_digest, "dig-1");
+    assert_eq!(receipts[0].outcome, "pass");
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn replayable_harness_degrades_gracefully_on_pre_0013_database() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("pre-0013.sqlite3");
+    order_up_db::migrations::execute(order_up_db::migrations::Command {
+        action: order_up_db::migrations::Action::Up,
+        path: db_path.clone(),
+        target: Some(12),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let read_db = order_up_db::OrderUpReadDb::open(&db_path).await.unwrap();
+    assert!(read_db
+        .list_attempt_events("r-old", Some(1), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(read_db
+        .latest_run_checkpoint("r-old", None)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(read_db
+        .list_verifier_stage_receipts("r-old", "h", "t", "s", "quick")
+        .await
+        .unwrap()
+        .is_empty());
+
+    use sqlx::ConnectOptions as _;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .connect()
+        .await
+        .unwrap();
+    let inserted = order_up_db::harness::append_attempt_events(
+        &mut conn,
+        "r-old",
+        1,
+        &[order_up_db::RecordAttemptEventRequest {
+            ts: None,
+            source: "controller".to_owned(),
+            kind: "note".to_owned(),
+            tool_name: None,
+            target: None,
+            status: None,
+            summary: "noop".to_owned(),
+            digest: None,
+            source_event_id: "noop-1".to_owned(),
+        }],
+        datetime!(2026-12-14 16:00:00 UTC),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted, 0);
+}

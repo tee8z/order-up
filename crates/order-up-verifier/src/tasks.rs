@@ -1,0 +1,1984 @@
+//! Task definitions, Rust maintenance task validation, and deterministic cargo-task runner.
+//! Ports `factory/task_definitions.py`, `factory/cargo_tasks.py`, and `factory/task_verifier.py`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::io::FromRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use order_up_adapters::command::TokioCommandRunner;
+use order_up_controller::integrity::parse_git_diff_raw_z;
+use order_up_controller::stages::{plan_from_repo, plan_from_repo_with_fallback};
+use regex::Regex;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tempfile::Builder as TempBuilder;
+use uuid::Uuid;
+
+use crate::candidate_paths::json_strict_int;
+use crate::check::{position, run_shards, run_stage_check_with_matrix, stage_check, StageRunError};
+use crate::projects::{digest, target};
+
+pub const DEPENDENCY: &str = "dependency-update";
+pub const FLAKY: &str = "flaky-test";
+pub const SKILL_CONSOLIDATE: &str = "skill-consolidate";
+pub const REGRESSION_FIX: &str = "regression-fix";
+pub const BOOTSTRAP_VERIFICATION: &str = "bootstrap-verification";
+pub const REQUIRED_VERIFICATION_PILLARS: &[&str] =
+    &["launch", "doctor", "drive", "evidence", "cleanup"];
+pub const REPETITIONS: usize = 20;
+pub const MAX_LOCK: usize = 4 * 1024 * 1024;
+pub const MAX_CODING_MINUTES: i64 = 45;
+
+fn crate_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$").expect("valid regex"))
+}
+
+fn version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+            .expect("valid regex")
+    })
+}
+
+fn test_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$").expect("valid regex")
+    })
+}
+
+fn ws_part_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$").expect("valid regex"))
+}
+
+fn prompt_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]*\.txt$").expect("valid regex"))
+}
+
+fn hex40_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{40}$").expect("valid regex"))
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplementationTask {
+    pub kind: String,
+    pub role: String,
+    pub max_minutes: i64,
+    pub sha256: String,
+    pub prompt_name: String,
+    pub prompt_sha256: String,
+    pub argv: Vec<String>,
+    pub repetitions: usize,
+}
+
+fn deterministic_spec(kind: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    match kind {
+        DEPENDENCY => Some((
+            "update-lock",
+            vec!["cargo", "update", "-p", "$crate", "--precise", "$version"],
+        )),
+        FLAKY => Some((
+            "repeat-test",
+            vec![
+                "cargo",
+                "test",
+                "--workspace",
+                "--locked",
+                "--tests",
+                "$test",
+                "--",
+                "--exact",
+            ],
+        )),
+        REGRESSION_FIX => Some((
+            "regression-proof",
+            vec![
+                "cargo",
+                "test",
+                "--workspace",
+                "--locked",
+                "--tests",
+                "$test",
+                "--",
+                "--exact",
+            ],
+        )),
+        _ => None,
+    }
+}
+
+fn template_identifiers(text: &str) -> Result<BTreeSet<String>> {
+    let bytes = text.as_bytes();
+    let mut ids = BTreeSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        ensure!(i < bytes.len(), "Invalid implementation prompt template");
+        if bytes[i] == b'$' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'}' {
+                i += 1;
+            }
+            ensure!(i < bytes.len(), "Invalid implementation prompt template");
+            let name = &text[start..i];
+            ensure!(is_py_ident(name), "Invalid implementation prompt template");
+            ids.insert(name.to_owned());
+            i += 1;
+        } else {
+            let start = i;
+            ensure!(
+                bytes[i].is_ascii_alphabetic() || bytes[i] == b'_',
+                "Invalid implementation prompt template"
+            );
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            ids.insert(text[start..i].to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+fn is_py_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_supported_task_kind(kind: &str) -> bool {
+    kind == "implement"
+        || kind == SKILL_CONSOLIDATE
+        || kind == BOOTSTRAP_VERIFICATION
+        || deterministic_spec(kind).is_some()
+}
+
+pub fn load_implementation(root: &Path, kind: &str) -> Result<ImplementationTask> {
+    ensure!(is_supported_task_kind(kind), "Unknown installed task type");
+    let task_path = root.join("tasks").join(format!("{kind}.toml"));
+    let raw = std::fs::read(&task_path)
+        .with_context(|| format!("read task definition {}", task_path.display()))?;
+    parse_task(&raw, kind, |name| {
+        let p = root.join("prompts").join(name);
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|_| anyhow!("Missing or invalid installed prompt: {name}"))?;
+        ensure!(
+            meta.file_type().is_file(),
+            "Missing or invalid installed prompt: {name}"
+        );
+        std::fs::read(&p).with_context(|| format!("read prompt {}", p.display()))
+    })
+}
+
+pub fn parse_task<F>(raw: &[u8], kind: &str, mut read_prompt: F) -> Result<ImplementationTask>
+where
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
+    ensure!(is_supported_task_kind(kind), "Unknown installed task type");
+    let text = std::str::from_utf8(raw)?;
+    let parsed: toml::Value = toml::from_str(text)?;
+    let spec = parsed
+        .as_table()
+        .ok_or_else(|| anyhow!("Invalid implementation task definition or version"))?;
+    let keys: BTreeSet<&str> = spec.keys().map(String::as_str).collect();
+    let expected_top: BTreeSet<&str> = ["version", "nodes"].into_iter().collect();
+    ensure!(
+        keys == expected_top && spec.get("version").and_then(toml::Value::as_integer) == Some(1),
+        "Invalid implementation task definition or version"
+    );
+
+    let nodes = spec
+        .get("nodes")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| anyhow!("Invalid implementation task definition or version"))?;
+
+    let mut argv = Vec::new();
+    let mut repetitions = 1usize;
+    let agent_node: &toml::map::Map<String, toml::Value>;
+
+    if let Some((expected_op, expected_argv)) = deterministic_spec(kind) {
+        ensure!(
+            nodes.len() == 2,
+            "This maintenance task requires two ordered nodes"
+        );
+        let det_idx = if kind == DEPENDENCY { 0 } else { 1 };
+        let det = nodes[det_idx]
+            .as_table()
+            .ok_or_else(|| anyhow!("Invalid deterministic task node"))?;
+        let mut expected_det_keys: BTreeSet<&str> =
+            ["kind", "operation", "argv"].into_iter().collect();
+        if kind == FLAKY {
+            expected_det_keys.insert("repetitions");
+        }
+        let actual_det_keys: BTreeSet<&str> = det.keys().map(String::as_str).collect();
+        ensure!(
+            actual_det_keys == expected_det_keys
+                && det.get("kind").and_then(toml::Value::as_str) == Some("deterministic")
+                && det.get("operation").and_then(toml::Value::as_str) == Some(expected_op),
+            "Invalid deterministic task node"
+        );
+        let actual_argv: Vec<&str> = det
+            .get("argv")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| anyhow!("Invalid deterministic task node"))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| anyhow!("Invalid deterministic task node"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            actual_argv == expected_argv,
+            "Invalid deterministic task node"
+        );
+        if kind == FLAKY {
+            ensure!(
+                det.get("repetitions").and_then(toml::Value::as_integer)
+                    == Some(REPETITIONS as i64),
+                "Invalid deterministic task node"
+            );
+            repetitions = REPETITIONS;
+        }
+        argv = actual_argv.into_iter().map(ToOwned::to_owned).collect();
+        agent_node = nodes[1 - det_idx]
+            .as_table()
+            .ok_or_else(|| anyhow!("The implementation task requires one coding node"))?;
+    } else {
+        ensure!(
+            nodes.len() == 1,
+            "The implementation task requires one coding node"
+        );
+        agent_node = nodes[0]
+            .as_table()
+            .ok_or_else(|| anyhow!("The implementation task requires one coding node"))?;
+    }
+
+    let expected_node_keys: BTreeSet<&str> = ["kind", "role", "prompt", "max_minutes"]
+        .into_iter()
+        .collect();
+    let actual_node_keys: BTreeSet<&str> = agent_node.keys().map(String::as_str).collect();
+    ensure!(
+        actual_node_keys == expected_node_keys
+            && agent_node.get("kind").and_then(toml::Value::as_str) == Some("agent")
+            && agent_node.get("role").and_then(toml::Value::as_str) == Some("implement"),
+        "Invalid implementation task node"
+    );
+    let minutes = agent_node
+        .get("max_minutes")
+        .and_then(toml::Value::as_integer)
+        .ok_or_else(|| anyhow!("Invalid implementation task node"))?;
+    ensure!(
+        (1..=MAX_CODING_MINUTES).contains(&minutes),
+        "Coding time must be between 1 and {MAX_CODING_MINUTES} minutes"
+    );
+    let prompt_name = agent_node
+        .get("prompt")
+        .and_then(toml::Value::as_str)
+        .filter(|n| prompt_name_re().is_match(n))
+        .ok_or_else(|| anyhow!("The implementation task requires an installed prompt filename"))?;
+    let prompt_bytes = read_prompt(prompt_name)?;
+    let prompt_text = std::str::from_utf8(&prompt_bytes)?;
+    let trimmed = prompt_text.strip_suffix('\n').unwrap_or(prompt_text);
+    let ids = template_identifiers(trimmed)?;
+    let expected_ids: BTreeSet<String> = if kind == SKILL_CONSOLIDATE {
+        [
+            "identifier",
+            "title",
+            "target_id",
+            "repeat_rules",
+            "instructions",
+            "discussion",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
+    } else if kind == BOOTSTRAP_VERIFICATION {
+        [
+            "identifier",
+            "title",
+            "target_id",
+            "instructions",
+            "discussion",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
+    } else {
+        ["identifier", "title", "instructions", "discussion"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    ensure!(
+        ids == expected_ids,
+        "Invalid implementation prompt template: {prompt_name}"
+    );
+
+    Ok(ImplementationTask {
+        kind: kind.to_owned(),
+        role: "implement".to_owned(),
+        max_minutes: minutes,
+        sha256: hex::encode(Sha256::digest(raw)),
+        prompt_name: prompt_name.to_owned(),
+        prompt_sha256: hex::encode(Sha256::digest(&prompt_bytes)),
+        argv,
+        repetitions,
+    })
+}
+
+pub fn workspace_name(value: &str) -> Result<&str> {
+    if value == "." {
+        return Ok(value);
+    }
+    ensure!(
+        value.len() <= 200 && value.split('/').all(|part| ws_part_re().is_match(part)),
+        "Enter a relative workspace directory, or . for the repository root."
+    );
+    Ok(value)
+}
+
+pub fn freeze(inputs: &Value, data_dir: &Path) -> Result<Value> {
+    let obj = inputs
+        .as_object()
+        .ok_or_else(|| anyhow!("Select a supported task."))?;
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Select a supported task."))?;
+    let mut required: BTreeSet<&str> = ["kind", "workspace"].into_iter().collect();
+    let fields: Vec<(&str, &Regex)> = match kind {
+        DEPENDENCY => {
+            required.insert("crate");
+            required.insert("version");
+            vec![("crate", crate_re()), ("version", version_re())]
+        }
+        FLAKY => {
+            required.insert("test");
+            required.insert("failure");
+            vec![("test", test_re())]
+        }
+        REGRESSION_FIX => {
+            required.insert("test");
+            required.insert("report");
+            vec![("test", test_re())]
+        }
+        _ => bail!("Select a supported task."),
+    };
+    let present: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+    ensure!(present == required, "Complete all fields for this task.");
+
+    let ws = obj
+        .get("workspace")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            anyhow!("Enter a relative workspace directory, or . for the repository root.")
+        })?;
+    workspace_name(ws)?;
+
+    for (key, re) in fields {
+        let val = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Invalid task field: {key}"))?;
+        ensure!(
+            val.len() <= 256 && re.is_match(val),
+            "Invalid task field: {key}"
+        );
+    }
+    if kind == FLAKY {
+        let failure = obj
+            .get("failure")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Include the failure output (up to 8 KiB)."))?;
+        ensure!(
+            !failure.trim().is_empty() && failure.len() <= 8192,
+            "Include the failure output (up to 8 KiB)."
+        );
+    }
+    if kind == REGRESSION_FIX {
+        let report = obj
+            .get("report")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Include the bug report (up to 8 KiB)."))?;
+        ensure!(
+            !report.trim().is_empty() && report.len() <= 8192,
+            "Include the bug report (up to 8 KiB)."
+        );
+    }
+
+    let task = load_implementation(data_dir, kind)?;
+    Ok(serde_json::json!({
+        "inputs": inputs,
+        "definition": task.sha256,
+        "prompt": task.prompt_sha256,
+    }))
+}
+
+pub fn lockfile(root: &Path, workspace: &str) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(root)?;
+    let directory = root.join(workspace_name(workspace)?);
+    let path = directory.join("Cargo.lock");
+    let toml_path = directory.join("Cargo.toml");
+    ensure!(
+        path.is_file()
+            && toml_path.is_file()
+            && std::fs::canonicalize(&path)? == path
+            && std::fs::canonicalize(&toml_path)? == toml_path,
+        "The selected workspace must contain a regular Cargo.toml and Cargo.lock."
+    );
+    Ok(path)
+}
+
+pub fn read_lock(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    ensure!(
+        meta.len() as usize <= MAX_LOCK,
+        "The dependency lockfile exceeds 4 MiB."
+    );
+    let contents = std::fs::read(path)?;
+    ensure!(
+        contents.len() <= MAX_LOCK,
+        "The dependency lockfile exceeds 4 MiB."
+    );
+    Ok(contents)
+}
+
+pub fn locked_version(contents: &[u8], crate_name: &str) -> Result<String> {
+    ensure!(
+        contents.len() <= MAX_LOCK,
+        "The dependency lockfile exceeds 4 MiB."
+    );
+    let parsed: toml::Value = toml::from_str(std::str::from_utf8(contents)?)?;
+    let packages = parsed
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| anyhow!("Cargo.lock missing [[package]] table"))?;
+    let versions: Vec<&str> = packages
+        .iter()
+        .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some(crate_name))
+        .filter_map(|p| p.get("version").and_then(toml::Value::as_str))
+        .collect();
+    ensure!(
+        versions.len() == 1,
+        "The lockfile must contain exactly one package with the selected name."
+    );
+    Ok(versions[0].to_owned())
+}
+
+pub fn repeat_test(test_name: &str, data_dir: &Path) -> Result<()> {
+    ensure!(test_re().is_match(test_name), "Invalid exact test name");
+    let definition = load_implementation(data_dir, FLAKY)?;
+    let mut argv: Vec<String> = definition
+        .argv
+        .iter()
+        .map(|arg| {
+            if arg == "$test" {
+                test_name.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    argv.extend([
+        "--test-threads=1".to_owned(),
+        "--format".to_owned(),
+        "pretty".to_owned(),
+    ]);
+    let expected_line = format!("test {test_name} ... ok");
+    for index in 0..definition.repetitions {
+        let mut count = 0usize;
+        println!("Test repetition {}/{}", index + 1, REPETITIONS);
+        let _ = std::io::stdout().flush();
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing stdout pipe"))?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            let _ = std::io::stdout().write_all(&line);
+            let stripped = std::str::from_utf8(&line)
+                .unwrap_or("")
+                .trim_end_matches(['\r', '\n']);
+            if stripped == expected_line {
+                count += 1;
+            }
+        }
+        let status = child.wait()?;
+        ensure!(
+            status.success() && count == 1,
+            "The selected test must execute and pass exactly once per repetition."
+        );
+    }
+    Ok(())
+}
+
+/// Expected outcome for one half of a red-to-green `regression-proof` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegressionExpect {
+    Fail,
+    Pass,
+}
+
+/// Structured result of running red-to-green regression proof on a candidate commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegressionProofOutcome {
+    pub test: String,
+    pub workspace: String,
+    pub overlay_paths: Vec<String>,
+}
+
+/// Refuses workspaces that declare custom test harnesses (`harness = false`),
+/// whose stdout and exit code are entirely attacker-controlled rather than
+/// produced by Cargo/libtest.
+fn reject_custom_test_harnesses() -> Result<()> {
+    let meta_out = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
+        .output()?;
+    ensure!(
+        meta_out.status.success(),
+        "cargo metadata --no-deps --format-version 1 --locked failed"
+    );
+    let meta: Value = serde_json::from_slice(&meta_out.stdout)?;
+    let packages = meta
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("cargo metadata missing packages array"))?;
+    for pkg in packages {
+        let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
+            continue;
+        };
+        let raw = std::fs::read_to_string(manifest_path)
+            .with_context(|| format!("read workspace manifest {manifest_path}"))?;
+        let parsed: toml::Value = toml::from_str(&raw)?;
+        for section in ["test", "bin", "example"] {
+            if let Some(arr) = parsed.get(section).and_then(toml::Value::as_array) {
+                for item in arr {
+                    if item.get("harness").and_then(toml::Value::as_bool) == Some(false) {
+                        let target_name = item
+                            .get("name")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("<unnamed>");
+                        bail!(
+                            "Refusing regression-proof on workspace with custom test harness (`harness = false` on {section} `{target_name}`)."
+                        );
+                    }
+                }
+            }
+        }
+        if parsed
+            .get("lib")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("harness"))
+            .and_then(toml::Value::as_bool)
+            == Some(false)
+        {
+            bail!("Refusing regression-proof on workspace with custom lib test harness (`harness = false`).");
+        }
+    }
+    Ok(())
+}
+
+/// Executes the named exact Rust test once using the standard libtest harness
+/// and asserts that it compiled and FAILED (`RegressionExpect::Fail`) or
+/// compiled and PASSED (`RegressionExpect::Pass`).
+pub fn regression_proof_test(
+    test_name: &str,
+    expect: RegressionExpect,
+    data_dir: &Path,
+) -> Result<()> {
+    ensure!(test_re().is_match(test_name), "Invalid exact test name");
+    reject_custom_test_harnesses()?;
+    let definition = load_implementation(data_dir, REGRESSION_FIX)?;
+    let base_argv: Vec<String> = definition
+        .argv
+        .iter()
+        .map(|arg| {
+            if arg == "$test" {
+                test_name.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+
+    // 1. Verify the exact test is registered by the standard libtest harness
+    //    via `--list --format terse` before executing it.
+    let mut list_argv = base_argv.clone();
+    list_argv.extend([
+        "--list".to_owned(),
+        "--format".to_owned(),
+        "terse".to_owned(),
+    ]);
+    let list_out = Command::new(&list_argv[0]).args(&list_argv[1..]).output()?;
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    let expected_list_entry = format!("{test_name}: test");
+    let listed_matches = list_stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|&l| l == expected_list_entry)
+        .count();
+    ensure!(
+        list_out.status.success() && listed_matches == 1,
+        "Baseline/candidate did not compile and register exact libtest `{test_name}` \
+         (listed={listed_matches}, exit={}). \
+         Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) \
+         that compiles against the baseline commit.",
+        list_out.status
+    );
+
+    // 2. Execute the exact test once (captured stdout, no `--nocapture`) and
+    //    parse only libtest's top-level status/summary lines (ignoring failure
+    //    stdout blocks so test print statements cannot spoof verdicts).
+    let mut argv = base_argv;
+    argv.extend([
+        "--test-threads=1".to_owned(),
+        "--format".to_owned(),
+        "pretty".to_owned(),
+    ]);
+    let pass_line = format!("test {test_name} ... ok");
+    let fail_line = format!("test {test_name} ... FAILED");
+    let pass_summary_prefix = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;";
+    let fail_summary_prefix = "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;";
+
+    let label = match expect {
+        RegressionExpect::Fail => "baseline (expect FAIL)",
+        RegressionExpect::Pass => "candidate (expect PASS)",
+    };
+    println!("Regression proof {label}: {test_name}");
+    let _ = std::io::stdout().flush();
+
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing stdout pipe"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    let mut ok_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut pass_summary_count = 0usize;
+    let mut fail_summary_count = 0usize;
+    let mut in_failures_block = false;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let _ = std::io::stdout().write_all(&line);
+        let stripped = std::str::from_utf8(&line)
+            .unwrap_or("")
+            .trim_end_matches(['\r', '\n']);
+        if stripped == "failures:" {
+            in_failures_block = true;
+            continue;
+        }
+        if stripped.starts_with("test result: ") {
+            in_failures_block = false;
+            if stripped.starts_with(pass_summary_prefix) {
+                pass_summary_count += 1;
+            } else if stripped.starts_with(fail_summary_prefix) {
+                fail_summary_count += 1;
+            }
+            continue;
+        }
+        if !in_failures_block {
+            if stripped == pass_line {
+                ok_count += 1;
+            } else if stripped == fail_line {
+                failed_count += 1;
+            }
+        }
+    }
+    let status = child.wait()?;
+    match expect {
+        RegressionExpect::Fail => {
+            if ok_count > 0 || pass_summary_count > 0 {
+                bail!(
+                    "Regression test `{test_name}` unexpectedly passed on the baseline commit \
+                     (a valid regression test must fail on baseline before passing on candidate)."
+                );
+            }
+            ensure!(
+                !status.success() && failed_count == 1 && fail_summary_count == 1,
+                "Baseline did not compile and fail exact test `{test_name}` \
+                 (failed={failed_count}, fail_summaries={fail_summary_count}, passed={ok_count}, exit={status}). \
+                 Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) \
+                 that compiles against the baseline commit."
+            );
+        }
+        RegressionExpect::Pass => {
+            ensure!(
+                status.success()
+                    && ok_count == 1
+                    && pass_summary_count == 1
+                    && failed_count == 0
+                    && fail_summary_count == 0,
+                "Candidate did not execute and pass exact regression test `{test_name}` \
+                 (passed={ok_count}, pass_summaries={pass_summary_count}, failed={failed_count}, exit={status})."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Returns true iff `path` is a safe dedicated test/fixture path relative to
+/// `workspace` eligible for overlaying from `head` onto a detached `base`
+/// worktree during `regression-proof`.
+pub fn is_regression_test_overlay_path(path: &str, workspace: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\0') || path.contains('\\') {
+        return false;
+    }
+    let rel = if workspace == "." {
+        path
+    } else {
+        let prefix = format!("{workspace}/");
+        let Some(stripped) = path.strip_prefix(&prefix) else {
+            return false;
+        };
+        stripped
+    };
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return false;
+    }
+    // Reject build, VCS, policy, and script directories anywhere in the path
+    // (including nested `tests/example/.cargo/config.toml`).
+    if parts.iter().any(|p| {
+        matches!(
+            *p,
+            ".git" | ".github" | ".cargo" | ".agents" | "nix" | "scripts"
+        )
+    }) {
+        return false;
+    }
+    let file = *parts.last().unwrap_or(&"");
+    if matches!(
+        file,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "build.rs"
+            | "lib.rs"
+            | "main.rs"
+            | "flake.nix"
+            | "flake.lock"
+            | ".order-up.toml"
+            | ".orderup.toml"
+            | ".factory.toml"
+            | "AGENTS.md"
+            | "CLAUDE.md"
+            | "rust-toolchain.toml"
+            | "rust-toolchain"
+            | "deny.toml"
+    ) {
+        return false;
+    }
+    // Reject `bin/` subtrees and nested `src/` production subtrees under
+    // `tests`/`test`/`__tests__` BEFORE applying either test-directory or
+    // filename rules (catches `tests/example/bin/smoke_test.rs`,
+    // `src/bin/tool/tests/helper.rs`, and `tests/example/src/bin/smoke_test.rs`).
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    if dirs.contains(&"bin") {
+        return false;
+    }
+    if let Some(test_dir_idx) = dirs
+        .iter()
+        .position(|p| matches!(*p, "tests" | "test" | "__tests__"))
+    {
+        return !dirs[test_dir_idx + 1..].contains(&"src");
+    }
+    file == "tests.rs"
+        || file.ends_with("_test.rs")
+        || file.ends_with("_tests.rs")
+        || file.ends_with("_test.go")
+        || file.ends_with("_test.py")
+        || (file.starts_with("test_") && file.ends_with(".py"))
+        || file.contains(".test.")
+        || file.contains(".spec.")
+}
+
+/// Overlays dedicated test files changed in `base..head` within `workspace`
+/// from commit `head` onto `baseline_worktree` without touching production
+/// source or build files.
+pub fn apply_regression_test_overlay(
+    repo: &Path,
+    baseline_worktree: &Path,
+    base: &str,
+    head: &str,
+    workspace: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let diff_out = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["diff", "--raw", "--no-renames", "-z", base, head])
+        .env_clear()
+        .envs(env)
+        .output()?;
+    ensure!(
+        diff_out.status.success(),
+        "git diff --raw --no-renames -z failed"
+    );
+    let diff_raw = String::from_utf8(diff_out.stdout)
+        .map_err(|_| anyhow!("Candidate diff contains non-UTF-8 file paths"))?;
+    let entries = parse_git_diff_raw_z(&diff_raw)?;
+
+    let mut overlaid = Vec::new();
+    for entry in entries {
+        if !is_regression_test_overlay_path(&entry.path, workspace) {
+            continue;
+        }
+        if entry.status == "D" {
+            continue;
+        }
+        ensure!(
+            entry.new_mode == "100644" || entry.new_mode == "100755",
+            "Refusing non-regular file mode `{}` in regression test overlay: {}",
+            entry.new_mode,
+            entry.path
+        );
+        let blob_spec = format!("{head}:{}", entry.path);
+        let show_out = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(repo)
+            .args(["show", &blob_spec])
+            .env_clear()
+            .envs(env)
+            .output()?;
+        ensure!(
+            show_out.status.success(),
+            "git show {blob_spec} failed for regression test overlay"
+        );
+
+        let mut cursor = baseline_worktree.to_path_buf();
+        let parts: Vec<&str> = entry.path.split('/').collect();
+        for dir in &parts[..parts.len().saturating_sub(1)] {
+            cursor.push(dir);
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+                    "Refusing symlink or non-directory component in regression test overlay: {}",
+                    entry.path
+                );
+            } else {
+                std::fs::create_dir(&cursor)?;
+            }
+        }
+        let dest = baseline_worktree.join(&entry.path);
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "Refusing symlink destination in regression test overlay: {}",
+                entry.path
+            );
+        }
+        std::fs::write(&dest, &show_out.stdout)?;
+        overlaid.push(entry.path);
+    }
+    overlaid.sort();
+    Ok(overlaid)
+}
+
+fn direct_command(repo: &Path, lock: &Path, argv: &[String]) -> Result<Value> {
+    let repo_canon = std::fs::canonicalize(repo)?;
+    let cwd_rel = lock
+        .parent()
+        .unwrap_or(&repo_canon)
+        .strip_prefix(&repo_canon)?;
+    let cwd_str = if cwd_rel.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        cwd_rel.to_string_lossy().into_owned()
+    };
+    Ok(serde_json::json!({
+        "name": "Regression proof node",
+        "cwd": cwd_str,
+        "argv": argv,
+    }))
+}
+
+/// Runs red-to-green regression proof on an already-verified candidate checkout:
+/// 1. Overlays dedicated test changes from `head` onto a fresh `base` worktree.
+/// 2. Proves the exact named test compiles and FAILS on `base`.
+/// 3. Proves the exact named test compiles and PASSES on `head`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_regression_proof_in_repo(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    workspace_arg: &str,
+    test_arg: &str,
+    env: &BTreeMap<String, String>,
+    data_dir: &Path,
+    require_nix_shell: bool,
+    scratch: &Path,
+    jobs: i64,
+) -> std::result::Result<RegressionProofOutcome, StageRunError> {
+    if !test_re().is_match(test_arg) {
+        return Err(StageRunError::Internal(anyhow!("Invalid exact test name")));
+    }
+    if let Err(err) = workspace_name(workspace_arg) {
+        return Err(StageRunError::Internal(err));
+    }
+    let git_out = |args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(repo)
+            .args(args)
+            .env_clear()
+            .envs(env)
+            .output()?;
+        ensure!(out.status.success(), "git {:?} failed", args);
+        Ok(out.stdout)
+    };
+
+    let lock = lockfile(repo, workspace_arg).map_err(StageRunError::Internal)?;
+    let repo_canon =
+        std::fs::canonicalize(repo).map_err(|e| StageRunError::Internal(anyhow!(e)))?;
+    let lock_rel = lock
+        .strip_prefix(&repo_canon)
+        .map_err(|e| StageRunError::Internal(anyhow!(e)))?;
+    let toml_rel = lock
+        .parent()
+        .unwrap()
+        .join("Cargo.toml")
+        .strip_prefix(&repo_canon)
+        .map_err(|e| StageRunError::Internal(anyhow!(e)))?
+        .to_path_buf();
+    git_out(&[
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        &lock_rel.to_string_lossy(),
+    ])
+    .map_err(StageRunError::Internal)?;
+    git_out(&[
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        &toml_rel.to_string_lossy(),
+    ])
+    .map_err(StageRunError::Internal)?;
+
+    let tmp = TempBuilder::new()
+        .prefix("regression-proof-")
+        .tempdir_in(scratch)
+        .map_err(|e| StageRunError::Internal(anyhow!(e)))?;
+
+    let original = tmp.path().join("base");
+    git_out(&[
+        "worktree",
+        "add",
+        "--detach",
+        &original.to_string_lossy(),
+        base,
+    ])
+    .map_err(StageRunError::Internal)?;
+
+    let base_lock = lockfile(&original, workspace_arg).map_err(StageRunError::Internal)?;
+    let nix_shell: Option<PathBuf> = if require_nix_shell {
+        let selected = locked_shell(repo, &lock).map_err(StageRunError::Internal)?;
+        let base_selected = locked_shell(&original, &base_lock).map_err(StageRunError::Internal)?;
+        let flake_nix_rel = selected.join("flake.nix");
+        let flake_lock_rel = selected.join("flake.lock");
+        let diff_shell = git_out(&[
+            "diff",
+            "--name-only",
+            base,
+            head,
+            "--",
+            &flake_nix_rel.to_string_lossy(),
+            &flake_lock_rel.to_string_lossy(),
+        ])
+        .map_err(StageRunError::Internal)?;
+        if selected != base_selected || !diff_shell.is_empty() {
+            return Err(StageRunError::Internal(anyhow!(
+                "The candidate changed the selected Nix development shell."
+            )));
+        }
+        Some(original.join(&selected))
+    } else if let Ok(base_selected) = locked_shell(&original, &base_lock) {
+        let selected = locked_shell(repo, &lock).map_err(StageRunError::Internal)?;
+        let flake_nix_rel = base_selected.join("flake.nix");
+        let flake_lock_rel = base_selected.join("flake.lock");
+        let diff_shell = git_out(&[
+            "diff",
+            "--name-only",
+            base,
+            head,
+            "--",
+            &flake_nix_rel.to_string_lossy(),
+            &flake_lock_rel.to_string_lossy(),
+        ])
+        .map_err(StageRunError::Internal)?;
+        if selected != base_selected || !diff_shell.is_empty() {
+            return Err(StageRunError::Internal(anyhow!(
+                "The candidate changed the selected Nix development shell."
+            )));
+        }
+        Some(original.join(&base_selected))
+    } else {
+        if locked_shell(repo, &lock).is_ok() {
+            return Err(StageRunError::Internal(anyhow!(
+                "The candidate introduced a Nix development shell."
+            )));
+        }
+        None
+    };
+
+    let baseline_repro = tmp.path().join("baseline-repro");
+    git_out(&[
+        "worktree",
+        "add",
+        "--detach",
+        &baseline_repro.to_string_lossy(),
+        base,
+    ])
+    .map_err(StageRunError::Internal)?;
+    let baseline_lock =
+        lockfile(&baseline_repro, workspace_arg).map_err(StageRunError::Internal)?;
+    let overlay_paths =
+        apply_regression_test_overlay(repo, &baseline_repro, base, head, workspace_arg, env)
+            .map_err(StageRunError::Internal)?;
+
+    // Isolate target directories per worktree so Cargo never reuses stale
+    // baseline artifacts when building the candidate (worktree checkouts share
+    // timestamps within the same second). `sccache` still shares dependencies.
+    let mut baseline_env = env.clone();
+    baseline_env.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        tmp.path()
+            .join("target-baseline")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let mut candidate_env = env.clone();
+    candidate_env.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        tmp.path()
+            .join("target-candidate")
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    let exe = std::env::current_exe().map_err(|e| StageRunError::Internal(anyhow!(e)))?;
+    let fail_argv = vec![
+        exe.to_string_lossy().into_owned(),
+        "regression-proof".to_owned(),
+        "--data-dir".to_owned(),
+        data_dir.to_string_lossy().into_owned(),
+        "--expect".to_owned(),
+        "fail".to_owned(),
+        test_arg.to_owned(),
+    ];
+    let pass_argv = vec![
+        exe.to_string_lossy().into_owned(),
+        "regression-proof".to_owned(),
+        "--data-dir".to_owned(),
+        data_dir.to_string_lossy().into_owned(),
+        "--expect".to_owned(),
+        "pass".to_owned(),
+        test_arg.to_owned(),
+    ];
+
+    let fail_node = match nix_shell.as_deref() {
+        Some(shell) => dev_command(&baseline_repro, &baseline_lock, shell, &fail_argv),
+        None => direct_command(&baseline_repro, &baseline_lock, &fail_argv),
+    }
+    .map_err(StageRunError::Internal)?;
+    let pass_node = match nix_shell.as_deref() {
+        Some(shell) => dev_command(repo, &lock, shell, &pass_argv),
+        None => direct_command(repo, &lock, &pass_argv),
+    }
+    .map_err(StageRunError::Internal)?;
+
+    let baseline_res = run_shards(&fail_node, &baseline_repro, &baseline_env, 1, jobs, None);
+    let candidate_res = match baseline_res {
+        Ok(()) => run_shards(&pass_node, repo, &candidate_env, 1, jobs, None),
+        Err(err) => Err(err),
+    };
+
+    // Always clean up detached worktrees attached to `repo` before checking tree state.
+    let _ = git_out(&[
+        "worktree",
+        "remove",
+        "--force",
+        &baseline_repro.to_string_lossy(),
+    ]);
+    let _ = git_out(&["worktree", "remove", "--force", &original.to_string_lossy()]);
+    let _ = git_out(&["worktree", "prune"]);
+
+    candidate_res?;
+
+    let rev_after =
+        String::from_utf8_lossy(&git_out(&["rev-parse", "HEAD"]).map_err(StageRunError::Internal)?)
+            .trim()
+            .to_owned();
+    let diff_after = git_out(&["diff", "--name-only", "HEAD"]).map_err(StageRunError::Internal)?;
+    if rev_after != head || !diff_after.is_empty() {
+        return Err(StageRunError::Internal(anyhow!(
+            "Regression proof changed the signed source."
+        )));
+    }
+
+    Ok(RegressionProofOutcome {
+        test: test_arg.to_owned(),
+        workspace: workspace_arg.to_owned(),
+        overlay_paths,
+    })
+}
+
+/// Structured result of statically validating a `bootstrap-verification` candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapVerifyOutcome {
+    pub manifest_hash: String,
+    pub stage_keys: Vec<String>,
+    pub browser_criteria: Vec<String>,
+    pub skill_paths: Vec<String>,
+    pub pillars: Vec<String>,
+}
+
+/// Statically validates a `bootstrap-verification` candidate commit WITHOUT
+/// executing unreviewed candidate-authored `.order-up.toml` commands:
+/// 1. Parses and validates `.order-up.toml` at `head` using the same
+///    `StagePlan::verification_stages()` admission invariant enforced for
+///    subsequent runs (plus `[app]`/`[app.criteria]` and contained `cwd` dirs).
+/// 2. Verifies a non-empty verification `SKILL.md` under `.agents/skills/`
+///    (preferring `.agents/skills/verify-*/SKILL.md`, otherwise any non-empty
+///    `.agents/skills/*/SKILL.md` added/updated in `base..head`) and validates
+///    all five pillars (`Launch`, `Doctor`, `Drive`, `Evidence`, `Cleanup`)
+///    strictly within that verification skill directory.
+pub async fn validate_bootstrap_verification_in_repo(
+    repo: &Path,
+    target_id: &str,
+    head: &str,
+    types_dir: &Path,
+) -> std::result::Result<BootstrapVerifyOutcome, StageRunError> {
+    if target_id.is_empty()
+        || target_id.contains('/')
+        || target_id.contains('\\')
+        || target_id.contains("..")
+        || target_id.contains('\0')
+    {
+        return Err(StageRunError::Internal(anyhow!(
+            "Invalid target_id for bootstrap-verify: {target_id}"
+        )));
+    }
+    let runner = TokioCommandRunner;
+    let types_opt = types_dir.is_dir().then_some(types_dir);
+    let policy = plan_from_repo(&runner, repo, head, types_opt)
+        .await
+        .map_err(|e| {
+            StageRunError::CommandFailed(format!(
+                "Drafted `.order-up.toml` failed static manifest validation: {e:#}"
+            ))
+        })?;
+    if policy.manifest.as_deref() != Some(".order-up.toml") {
+        return Err(StageRunError::CommandFailed(
+            "Bootstrap verification candidate must provide a valid root `.order-up.toml`."
+                .to_owned(),
+        ));
+    }
+
+    // Enforce the exact same admission invariant that `step_prepare` / `step_verify`
+    // require for subsequent runs: the manifest must declare at least one runnable
+    // `verification` stage (quick-only manifests are rejected).
+    if let Err(err) = policy.verification_stages() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Drafted `.order-up.toml` must declare at least one runnable `verification` stage: {err:#}"
+        )));
+    }
+
+    let repo_canon = std::fs::canonicalize(repo)
+        .map_err(|e| StageRunError::Internal(anyhow!("canonicalize repo: {e}")))?;
+    let validate_cwd = |label: &str, cwd_rel: &str| -> std::result::Result<(), StageRunError> {
+        let joined = repo_canon.join(cwd_rel);
+        let Ok(canon) = std::fs::canonicalize(&joined) else {
+            return Err(StageRunError::CommandFailed(format!(
+                "{label} declares cwd `{cwd_rel}` which does not exist in the candidate checkout."
+            )));
+        };
+        if !canon.starts_with(&repo_canon) || !canon.is_dir() {
+            return Err(StageRunError::CommandFailed(format!(
+                "{label} declares cwd `{cwd_rel}` outside the repository root."
+            )));
+        }
+        Ok(())
+    };
+    let mut stage_keys: Vec<String> = Vec::with_capacity(policy.stages.len());
+    for (key, stage) in &policy.stages {
+        stage_keys.push(key.clone());
+        let cwd_rel = stage.get("cwd").and_then(Value::as_str).unwrap_or(".");
+        validate_cwd(&format!("Stage `{key}`"), cwd_rel)?;
+        if let Some(phases) = stage.get("phases").and_then(Value::as_object) {
+            for (phase_name, phase_def) in phases {
+                if let Some(phase_cwd) = phase_def.get("cwd").and_then(Value::as_str) {
+                    validate_cwd(&format!("Stage `{key}` phase `{phase_name}`"), phase_cwd)?;
+                }
+            }
+        }
+    }
+
+    let mut browser_criteria = Vec::new();
+    if let Some(ref app) = policy.app {
+        if let Err(err) = crate::browser::validate_app(app) {
+            return Err(StageRunError::CommandFailed(format!(
+                "Drafted `[app]` browser contract failed validation: {err:#}"
+            )));
+        }
+        if let Some(criteria) = app.get("criteria").and_then(Value::as_object) {
+            browser_criteria = criteria.keys().cloned().collect();
+        }
+    }
+
+    // Scope inspection strictly to the requested target's verification skill
+    // directory (`.agents/skills/verify-<target_id>`) so unrelated existing
+    // skills (including pre-existing helper scripts) neither satisfy nor break
+    // bootstrap validation.
+    let target_skill_dir = format!(".agents/skills/verify-{target_id}");
+    let skill_md_path = format!("{target_skill_dir}/SKILL.md");
+    let features_prefix = format!("{target_skill_dir}/features/");
+
+    let ls_out = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["ls-tree", "-r", "-z", head, "--", &target_skill_dir])
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git ls-tree failed: {e}")))?;
+    if !ls_out.status.success() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Failed to inspect `{target_skill_dir}` in candidate commit."
+        )));
+    }
+
+    let mut skill_paths: Vec<String> = Vec::new();
+    for raw_entry in ls_out.stdout.split(|&b| b == 0) {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = raw_entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = std::str::from_utf8(&raw_entry[..tab_pos]).unwrap_or("");
+        let mode = meta.split(' ').next().unwrap_or("");
+        let Ok(path) = std::str::from_utf8(&raw_entry[tab_pos + 1..]) else {
+            return Err(StageRunError::CommandFailed(format!(
+                "Non-UTF-8 path found under `{target_skill_dir}`."
+            )));
+        };
+        if mode != "100644" {
+            return Err(StageRunError::CommandFailed(format!(
+                "Refusing non-regular file mode `{mode}` under `{target_skill_dir}`: {path}"
+            )));
+        }
+        skill_paths.push(path.to_owned());
+    }
+    skill_paths.sort();
+
+    if !skill_paths.iter().any(|p| p == &skill_md_path) {
+        return Err(StageRunError::CommandFailed(format!(
+            "Bootstrap verification requires a non-empty verification `SKILL.md` at `{skill_md_path}`."
+        )));
+    }
+
+    let show_skill = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["show", &format!("{head}:{skill_md_path}")])
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git show failed: {e}")))?;
+    if !show_skill.status.success() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Failed to read `{skill_md_path}` in candidate commit."
+        )));
+    }
+    let skill_text = String::from_utf8_lossy(&show_skill.stdout);
+    if skill_text.trim().is_empty() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Bootstrap verification requires a non-empty verification `SKILL.md` at `{skill_md_path}`."
+        )));
+    }
+
+    const MAX_SKILL_SCAN_BYTES: usize = 512 * 1024;
+    let mut combined_lower = skill_text
+        .chars()
+        .take(MAX_SKILL_SCAN_BYTES)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    combined_lower.push('\n');
+    for p in &skill_paths {
+        if p.starts_with(&features_prefix)
+            && p.ends_with(".md")
+            && combined_lower.len() < MAX_SKILL_SCAN_BYTES
+        {
+            let show = Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                .arg(repo)
+                .args(["show", &format!("{head}:{p}")])
+                .output()
+                .map_err(|e| StageRunError::Internal(anyhow!("git show failed: {e}")))?;
+            if show.status.success() {
+                let text = String::from_utf8_lossy(&show.stdout);
+                let remaining = MAX_SKILL_SCAN_BYTES.saturating_sub(combined_lower.len());
+                combined_lower.push_str(
+                    &text
+                        .chars()
+                        .take(remaining)
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                combined_lower.push('\n');
+            }
+        }
+    }
+
+    let mut pillars = Vec::new();
+    let mut missing = Vec::new();
+    for &pillar in REQUIRED_VERIFICATION_PILLARS {
+        if combined_lower.contains(pillar) {
+            pillars.push(pillar.to_owned());
+        } else {
+            missing.push(pillar);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Verification skill `{skill_md_path}` is missing required pillar section(s): {}.",
+            missing.join(", ")
+        )));
+    }
+
+    Ok(BootstrapVerifyOutcome {
+        manifest_hash: policy.hash,
+        stage_keys,
+        browser_criteria,
+        skill_paths,
+        pillars,
+    })
+}
+
+fn locked_shell(repo: &Path, lock: &Path) -> Result<PathBuf> {
+    let repo_canon = std::fs::canonicalize(repo)?;
+    let mut cursor = lock.parent();
+    while let Some(dir) = cursor {
+        if !dir.starts_with(&repo_canon) {
+            break;
+        }
+        let fnix = dir.join("flake.nix");
+        let flock = dir.join("flake.lock");
+        if fnix.is_file() && flock.is_file() {
+            ensure!(
+                std::fs::canonicalize(&fnix)? == fnix && std::fs::canonicalize(&flock)? == flock,
+                "The selected workspace needs a locked Nix development shell."
+            );
+            return Ok(dir.strip_prefix(&repo_canon)?.to_path_buf());
+        }
+        cursor = dir.parent();
+    }
+    bail!("The selected workspace needs a locked Nix development shell.")
+}
+
+fn dev_command(repo: &Path, lock: &Path, shell: &Path, argv: &[String]) -> Result<Value> {
+    let repo_canon = std::fs::canonicalize(repo)?;
+    let cwd_rel = lock
+        .parent()
+        .unwrap_or(&repo_canon)
+        .strip_prefix(&repo_canon)?;
+    let cwd_str = if cwd_rel.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        cwd_rel.to_string_lossy().into_owned()
+    };
+    let mut cmd = vec![
+        "nix".to_owned(),
+        "develop".to_owned(),
+        "--no-update-lock-file".to_owned(),
+        "--no-write-lock-file".to_owned(),
+        "--builders".to_owned(),
+        String::new(),
+        "--max-jobs".to_owned(),
+        "1".to_owned(),
+        shell.to_string_lossy().into_owned(),
+        "--command".to_owned(),
+    ];
+    cmd.extend(argv.iter().cloned());
+    Ok(serde_json::json!({
+        "name": "Rust maintenance node",
+        "cwd": cwd_str,
+        "argv": cmd,
+    }))
+}
+
+pub async fn execute_cargo_task(
+    request: &Value,
+    inputs: &Path,
+    scratch: &Path,
+    data_dir: &Path,
+) -> Result<Value> {
+    let task = request
+        .get("task")
+        .ok_or_else(|| anyhow!("Missing task in request"))?;
+    let task_inputs = task
+        .get("inputs")
+        .ok_or_else(|| anyhow!("Missing task.inputs"))?;
+    let target_id = request
+        .get("target_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing target_id"))?;
+    let profile_hash = request
+        .get("profile_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing profile_hash"))?;
+
+    let frozen = freeze(task_inputs, data_dir)?;
+    let profile = target(target_id, &data_dir.join("projects.toml"))?;
+    ensure!(
+        frozen == *task && digest(&profile) == profile_hash,
+        "Task or repository policy differs from the installed verifier"
+    );
+
+    let run_id = Uuid::parse_str(
+        request
+            .get("run_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Invalid run_id"))?,
+    )?
+    .hyphenated()
+    .to_string();
+    let attempt = request
+        .get("attempt")
+        .and_then(json_strict_int)
+        .ok_or_else(|| anyhow!("Invalid task attempt or revision"))?;
+    let base = request
+        .get("base")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Invalid task attempt or revision"))?;
+    let head = request
+        .get("head")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Invalid task attempt or revision"))?;
+    ensure!(
+        (1..=3).contains(&attempt) && hex40_re().is_match(base) && hex40_re().is_match(head),
+        "Invalid task attempt or revision"
+    );
+
+    let kind = task_inputs["kind"].as_str().unwrap();
+    let workspace_arg = task_inputs["workspace"].as_str().unwrap();
+    let dependency = kind == DEPENDENCY;
+    if dependency {
+        ensure!(
+            base == head,
+            "Dependency preparation requires the frozen base."
+        );
+    }
+    let label = if dependency { "base" } else { "candidate" };
+    let bundle = inputs.join(format!("{run_id}-{attempt}-{label}.bundle"));
+    let meta =
+        std::fs::symlink_metadata(&bundle).map_err(|_| anyhow!("Missing immutable task input"))?;
+    ensure!(meta.file_type().is_file(), "Missing immutable task input");
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/var/lib/paseo-factory/checks".to_owned());
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), home);
+    env.insert("USER".into(), "factory-check".into());
+    env.insert("LOGNAME".into(), "factory-check".into());
+    env.insert("PATH".into(), path_env);
+    env.insert("LANG".into(), "C.UTF-8".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("CARGO_INCREMENTAL".into(), "0".into());
+
+    let tmp = TempBuilder::new()
+        .prefix("cargo-task-")
+        .tempdir_in(scratch)?;
+    let repo = tmp.path().join("repo");
+    let clone = Command::new("git")
+        .args(["clone", "--no-local", "--no-checkout"])
+        .arg(&bundle)
+        .arg(&repo)
+        .env_clear()
+        .envs(&env)
+        .status()?;
+    ensure!(clone.success(), "git clone failed");
+
+    let git_out = |args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(&repo)
+            .args(args)
+            .env_clear()
+            .envs(&env)
+            .output()?;
+        ensure!(out.status.success(), "git {:?} failed", args);
+        Ok(out.stdout)
+    };
+
+    git_out(&["checkout", "--detach", head])?;
+    git_out(&["merge-base", "--is-ancestor", base, head])?;
+
+    let runner = TokioCommandRunner;
+    let types_dir = data_dir.join("types");
+    let fallback = crate::projects::resolve_fallback_manifest(&profile, data_dir)?;
+    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+    let policy =
+        plan_from_repo_with_fallback(&runner, &repo, base, Some(&types_dir), fallback_ref).await?;
+    if let Some(req_manifest) = request.get("manifest") {
+        let actual_m = policy
+            .manifest
+            .as_deref()
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        ensure!(
+            *req_manifest == actual_m,
+            "Controller and verifier read different stage manifests"
+        );
+    }
+    ensure!(
+        request.get("stage_hash").and_then(Value::as_str) == Some(policy.hash.as_str()),
+        "The enrolled stage policy changed."
+    );
+
+    let lock = lockfile(&repo, workspace_arg)?;
+    let repo_canon = std::fs::canonicalize(&repo)?;
+    let lock_rel = lock.strip_prefix(&repo_canon)?;
+    let toml_rel = lock.parent().unwrap().join("Cargo.toml");
+    let toml_rel = toml_rel.strip_prefix(&repo_canon)?;
+    git_out(&[
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        &lock_rel.to_string_lossy(),
+    ])?;
+    git_out(&[
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        &toml_rel.to_string_lossy(),
+    ])?;
+
+    let mut result = Map::new();
+    result.insert("task".into(), Value::String(digest(task)));
+    result.insert("head".into(), Value::String(head.to_owned()));
+
+    let selected = locked_shell(&repo, &lock)?;
+    let mut shell = repo_canon.join(&selected);
+    if !dependency {
+        let original = tmp.path().join("base");
+        git_out(&[
+            "worktree",
+            "add",
+            "--detach",
+            &original.to_string_lossy(),
+            base,
+        ])?;
+        let base_lock = lockfile(&original, workspace_arg)?;
+        let flake_nix_rel = selected.join("flake.nix");
+        let flake_lock_rel = selected.join("flake.lock");
+        let diff_shell = git_out(&[
+            "diff",
+            "--name-only",
+            base,
+            head,
+            "--",
+            &flake_nix_rel.to_string_lossy(),
+            &flake_lock_rel.to_string_lossy(),
+        ])?;
+        ensure!(
+            selected == locked_shell(&original, &base_lock)? && diff_shell.is_empty(),
+            "The candidate changed the selected Nix development shell."
+        );
+        shell = original.join(&selected);
+    }
+
+    if dependency {
+        let crate_arg = task_inputs["crate"].as_str().unwrap();
+        let ver_arg = task_inputs["version"].as_str().unwrap();
+        ensure!(
+            locked_version(&read_lock(&lock)?, crate_arg)? != ver_arg,
+            "The selected dependency already has this version."
+        );
+        let def = load_implementation(data_dir, DEPENDENCY)?;
+        let argv: Vec<String> = def
+            .argv
+            .iter()
+            .map(|word| {
+                if let Some(key) = word.strip_prefix('$') {
+                    task_inputs[key].as_str().unwrap_or(word).to_owned()
+                } else {
+                    word.clone()
+                }
+            })
+            .collect();
+        let node = dev_command(&repo, &lock, &shell, &argv)?;
+        run_shards(&node, &repo, &env, 1, 1, None).map_err(|e| anyhow!("{e:?}"))?;
+        let lock_after = lockfile(&repo, workspace_arg)?;
+        let data = read_lock(&lock_after)?;
+        ensure!(
+            locked_version(&data, crate_arg)? == ver_arg,
+            "The requested dependency version is missing from the updated lockfile."
+        );
+        let diff_z = git_out(&["diff", "--name-only", "-z", "HEAD"])?;
+        let mut expected_diff = lock_rel.to_string_lossy().as_bytes().to_vec();
+        expected_diff.push(0);
+        ensure!(
+            diff_z == expected_diff,
+            "Dependency preparation changed files other than the selected lockfile."
+        );
+
+        let quick = policy.runnable("quick");
+        let mut failed: Option<String> = None;
+        for (key, stage) in &quick {
+            let start = position();
+            let check = stage_check(stage)?;
+            match run_stage_check_with_matrix(key, &check, &repo, &env, 1, 1, None) {
+                Ok(()) => {}
+                Err(StageRunError::CommandFailed(_)) => {
+                    if let Some(s) = start {
+                        result.insert("output_start".into(), Value::Number(s.into()));
+                    }
+                    if let Some(e) = position() {
+                        result.insert("output_end".into(), Value::Number(e.into()));
+                    }
+                    failed = Some(key.clone());
+                    break;
+                }
+                Err(StageRunError::Internal(err)) => return Err(err),
+            }
+        }
+        result.insert("lock".into(), Value::String(String::from_utf8(data)?));
+        result.insert(
+            "quick".into(),
+            Value::Array(quick.into_iter().map(|(k, _)| Value::String(k)).collect()),
+        );
+        result.insert(
+            "failed".into(),
+            failed.map(Value::String).unwrap_or(Value::Null),
+        );
+    } else if kind == REGRESSION_FIX {
+        let test_arg = task_inputs["test"].as_str().unwrap();
+        let outcome = run_regression_proof_in_repo(
+            &repo,
+            base,
+            head,
+            workspace_arg,
+            test_arg,
+            &env,
+            data_dir,
+            true,
+            scratch,
+            1,
+        )
+        .map_err(|e| match e {
+            StageRunError::CommandFailed(msg) => anyhow!(msg),
+            StageRunError::Internal(err) => err,
+        })?;
+        result.insert("base".into(), Value::String(base.to_owned()));
+        result.insert("test".into(), Value::String(outcome.test));
+        result.insert("workspace".into(), Value::String(outcome.workspace));
+        result.insert(
+            "overlay_paths".into(),
+            Value::Array(
+                outcome
+                    .overlay_paths
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        result.insert(
+            "baseline_outcome".into(),
+            Value::String("failed".to_owned()),
+        );
+        result.insert(
+            "candidate_outcome".into(),
+            Value::String("passed".to_owned()),
+        );
+    } else {
+        let test_arg = task_inputs["test"].as_str().unwrap();
+        let exe = std::env::current_exe()?;
+        let argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "repeat-test".to_owned(),
+            "--data-dir".to_owned(),
+            data_dir.to_string_lossy().into_owned(),
+            test_arg.to_owned(),
+        ];
+        let node = dev_command(&repo, &lock, &shell, &argv)?;
+        run_shards(&node, &repo, &env, 1, 1, None).map_err(|e| anyhow!("{e:?}"))?;
+        let rev_after = String::from_utf8_lossy(&git_out(&["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        let diff_after = git_out(&["diff", "--name-only", "HEAD"])?;
+        ensure!(
+            rev_after == head && diff_after.is_empty(),
+            "The repeated test changed the signed source."
+        );
+        result.insert("test".into(), Value::String(test_arg.to_owned()));
+        result.insert("passed".into(), Value::Number((REPETITIONS as u64).into()));
+    }
+
+    Ok(Value::Object(result))
+}
+
+pub async fn run_cargo_task_cli(
+    request: &Value,
+    inputs: &Path,
+    scratch: &Path,
+    data_dir: &Path,
+) -> Result<()> {
+    // SAFETY: dup stdout, mark CLOEXEC so child builds cannot touch it, redirect fd 1 -> fd 2.
+    let control_fd = unsafe {
+        let fd = libc::dup(1);
+        ensure!(fd >= 0, "dup(1) failed");
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        ensure!(libc::dup2(2, 1) >= 0, "dup2(2, 1) failed");
+        fd
+    };
+    // SAFETY: control_fd is a freshly duped owned descriptor.
+    let mut control = unsafe { std::fs::File::from_raw_fd(control_fd) };
+    let out = execute_cargo_task(request, inputs, scratch, data_dir).await?;
+    writeln!(control, "{}", serde_json::to_string(&out)?)?;
+    control.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_task_definitions_and_freezes_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks_dir = dir.path().join("tasks");
+        let prompts_dir = dir.path().join("prompts");
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+
+        let prompt_body = "Issue $identifier: $title\n$instructions\n$discussion\n";
+        let skill_prompt_body =
+            "Task $identifier: $title\nTarget $target_id\n$repeat_rules\n$instructions\n$discussion\n";
+        std::fs::write(prompts_dir.join("implement-v2.txt"), prompt_body).unwrap();
+        std::fs::write(prompts_dir.join("dependency-update-v2.txt"), prompt_body).unwrap();
+        std::fs::write(prompts_dir.join("flaky-test-v2.txt"), prompt_body).unwrap();
+        std::fs::write(
+            prompts_dir.join("skill-consolidate-v1.txt"),
+            skill_prompt_body,
+        )
+        .unwrap();
+        let bootstrap_prompt_body =
+            "Task $identifier: $title\nTarget $target_id\n$instructions\n$discussion\n";
+        std::fs::write(prompts_dir.join("regression-fix-v1.txt"), prompt_body).unwrap();
+        std::fs::write(
+            prompts_dir.join("bootstrap-verification-v1.txt"),
+            bootstrap_prompt_body,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tasks_dir.join("implement.toml"),
+            "version = 1\n[[nodes]]\nkind = \"agent\"\nrole = \"implement\"\nprompt = \"implement-v2.txt\"\nmax_minutes = 45\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tasks_dir.join("dependency-update.toml"),
+            "version = 1\n[[nodes]]\nkind = \"deterministic\"\noperation = \"update-lock\"\nargv = [\"cargo\",\"update\",\"-p\",\"$crate\",\"--precise\",\"$version\"]\n[[nodes]]\nkind = \"agent\"\nrole = \"implement\"\nprompt = \"dependency-update-v2.txt\"\nmax_minutes = 45\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tasks_dir.join("flaky-test.toml"),
+            "version = 1\n[[nodes]]\nkind = \"agent\"\nrole = \"implement\"\nprompt = \"flaky-test-v2.txt\"\nmax_minutes = 45\n[[nodes]]\nkind = \"deterministic\"\noperation = \"repeat-test\"\nargv = [\"cargo\",\"test\",\"--workspace\",\"--locked\",\"--tests\",\"$test\",\"--\",\"--exact\"]\nrepetitions = 20\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tasks_dir.join("skill-consolidate.toml"),
+            "version = 1\n[[nodes]]\nkind = \"agent\"\nrole = \"implement\"\nprompt = \"skill-consolidate-v1.txt\"\nmax_minutes = 30\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tasks_dir.join("regression-fix.toml"),
+            "version = 1\n[[nodes]]\nkind = \"agent\"\nrole = \"implement\"\nprompt = \"regression-fix-v1.txt\"\nmax_minutes = 45\n[[nodes]]\nkind = \"deterministic\"\noperation = \"regression-proof\"\nargv = [\"cargo\",\"test\",\"--workspace\",\"--locked\",\"--tests\",\"$test\",\"--\",\"--exact\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tasks_dir.join("bootstrap-verification.toml"),
+            "version = 1\n[[nodes]]\nkind = \"agent\"\nrole = \"implement\"\nprompt = \"bootstrap-verification-v1.txt\"\nmax_minutes = 30\n",
+        )
+        .unwrap();
+
+        for kind in [
+            "implement",
+            DEPENDENCY,
+            FLAKY,
+            SKILL_CONSOLIDATE,
+            REGRESSION_FIX,
+            BOOTSTRAP_VERIFICATION,
+        ] {
+            let task = load_implementation(dir.path(), kind).unwrap();
+            assert_eq!(task.kind, kind);
+            assert_eq!(task.sha256.len(), 64);
+            assert_eq!(task.prompt_sha256.len(), 64);
+        }
+        let pkt = freeze(
+            &serde_json::json!({
+                "kind": DEPENDENCY,
+                "workspace": ".",
+                "crate": "serde",
+                "version": "1.0.229",
+            }),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(pkt["definition"].as_str().unwrap().len(), 64);
+
+        let reg_pkt = freeze(
+            &serde_json::json!({
+                "kind": REGRESSION_FIX,
+                "workspace": ".",
+                "test": "midnight_utc_boundary",
+                "report": "March 1 shows three orders instead of two.",
+            }),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(reg_pkt["definition"].as_str().unwrap().len(), 64);
+        assert_eq!(reg_pkt["prompt"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn regression_test_overlay_path_filter_enforces_strict_boundaries() {
+        assert!(is_regression_test_overlay_path("tests/orders_test.rs", "."));
+        assert!(is_regression_test_overlay_path(
+            "crates/foo/tests/fixtures/orders.json",
+            "."
+        ));
+        assert!(is_regression_test_overlay_path(
+            "crates/foo/src/day_tests.rs",
+            "."
+        ));
+        assert!(is_regression_test_overlay_path(
+            "crates/foo/src/tests.rs",
+            "."
+        ));
+        assert!(is_regression_test_overlay_path(
+            "crates/foo/tests/orders_test.rs",
+            "crates/foo"
+        ));
+
+        // Workspace-relative isolation and nested production/config rejection.
+        assert!(!is_regression_test_overlay_path(
+            "crates/other/tests/orders_test.rs",
+            "crates/foo"
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "tests/example/src/lib.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "tests/example/src/helper.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "tests/example/src/bin/smoke_test.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "tests/example/bin/smoke_test.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "src/bin/tool/tests/helper.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "crates/foo/src/bin/cli_test.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "tests/example/.cargo/config.toml",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path(
+            "crates/foo/src/day.rs",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path("tests/Cargo.toml", "."));
+        assert!(!is_regression_test_overlay_path("tests/build.rs", "."));
+        assert!(!is_regression_test_overlay_path(
+            ".github/tests/ci.yml",
+            "."
+        ));
+        assert!(!is_regression_test_overlay_path("scripts/test/run.sh", "."));
+        assert!(!is_regression_test_overlay_path("../tests/escape.rs", "."));
+        assert!(!is_regression_test_overlay_path("/abs/tests/foo.rs", "."));
+    }
+
+    #[test]
+    fn repository_task_definitions_validate_when_present() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../factory");
+        if !root.join("tasks/skill-consolidate.toml").is_file() {
+            return;
+        }
+        for kind in [
+            "implement",
+            DEPENDENCY,
+            FLAKY,
+            SKILL_CONSOLIDATE,
+            REGRESSION_FIX,
+            BOOTSTRAP_VERIFICATION,
+        ] {
+            let task = load_implementation(&root, kind)
+                .unwrap_or_else(|e| panic!("failed to load factory task `{kind}`: {e}"));
+            assert_eq!(task.kind, kind);
+            if kind == SKILL_CONSOLIDATE {
+                assert_eq!(task.prompt_name, "skill-consolidate-v1.txt");
+                assert_eq!(task.max_minutes, 30);
+            }
+            if kind == REGRESSION_FIX {
+                assert_eq!(task.prompt_name, "regression-fix-v1.txt");
+                assert_eq!(task.max_minutes, 45);
+            }
+            if kind == BOOTSTRAP_VERIFICATION {
+                assert_eq!(task.prompt_name, "bootstrap-verification-v1.txt");
+                assert_eq!(task.max_minutes, 30);
+            }
+        }
+    }
+}

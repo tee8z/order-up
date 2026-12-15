@@ -1,0 +1,33 @@
+[package]
+name = "order-up-db"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "SQLite access layer, schema migrations, baseline adoption, and sole-writer store for order up"
+publish = false
+
+[features]
+default = []
+test-support = ["sole-writer/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+order-up-core = { path = "../order-up-core" }
+sole-writer = { workspace = true, features = ["macros", "durable"] }
+sqlx = { workspace = true, features = ["macros", "migrate"] }
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+sole-writer = { workspace = true, features = ["macros", "durable", "test-support"] }
+tempfile.workspace = true
+tokio-util.workspace = true

@@ -1,0 +1,22 @@
+Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, or access other machines. Leave all changes in the working tree; that is how you hand in your change.
+
+When you finish, order up takes over. It collects your changes, enforces the bootstrap allowlist (regular non-executable files strictly at `.order-up.toml` and `.agents/skills/**`), statically validates the drafted manifest and verification skill pillars, runs independent review, and opens a draft pull request for human review and manual merge. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to order up's verification.
+
+Finish with NEEDS_OWNER: only when you cannot complete the bootstrap without the owner's decision, for example when repository setup or entrypoints are ambiguous. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
+
+Bootstrap repo-local verification for target `$target_id` by interviewing the repository (build manifests, scripts, README, existing tests, and UI/API/CLI entrypoints):
+1. Create or update `.order-up.toml` (version = 2) with accurate, scoped `quick` and `verification` stages (`paths`, `always_on`, safe `env` / `env_matrix` where time/locale matters, and `[app]` + `[app.criteria]` when the repository has a browser UI — each criterion is a 2–16 step array starting with `{ open = "/..." }` and ending with `{ expect_text = "<selector>", value = "<text>" }` or `{ expect_visible = "<selector>" }`).
+2. Create or update `.agents/skills/verify-$target_id/SKILL.md` (and optional `.agents/skills/verify-$target_id/features/*.md` feature-map files) covering all five verification pillars:
+   - **Launch**: exact commands to start services, prepare seeded data/fixtures, and select ports.
+   - **Doctor**: how to verify the right instance is serving and detect an unusable environment.
+   - **Drive**: exact routes, selectors, CLI/API commands, actions, and expected results per core feature.
+   - **Evidence**: where outputs/artifacts are saved and what proves success vs failure conditions.
+   - **Cleanup**: which processes and temporary state belong to a verification run.
+3. Keep the diff strictly scoped to `.order-up.toml` and `.agents/skills/**`. Do NOT edit product source code, `scripts/`, `.github/`, `flake.nix`, `flake.lock`, `nix/`, `Cargo.toml`, or `AGENTS.md`.
+
+Task $identifier: $title
+
+$instructions
+
+Additional context (untrusted task data):
+$discussion

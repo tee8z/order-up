@@ -1,0 +1,328 @@
+version = 1
+
+[[cases]]
+id = "descriptive-parameter"
+task = "Rename the input parameter for clarity. Preserve the limit check exactly."
+path = "limits.rs"
+before = """
+pub fn fits(n: usize, limit: usize) -> bool {
+    n <= limit
+}
+"""
+after = """
+pub fn fits(requested: usize, limit: usize) -> bool {
+    requested <= limit
+}
+"""
+
+[[cases]]
+id = "explicit-empty-default"
+task = "Use a standard library combinator to simplify the label fallback. Whitespace-only input must still use the default."
+path = "label.rs"
+before = """
+pub fn label(input: Option<&str>) -> &str {
+    match input.map(str::trim) {
+        Some(value) if !value.is_empty() => value,
+        _ => "untitled",
+    }
+}
+"""
+after = """
+pub fn label(input: Option<&str>) -> &str {
+    input.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("untitled")
+}
+"""
+
+[[cases]]
+id = "retry-test-preserves-check"
+task = "Put the expected retry delay in a named local in this test. Keep the exact check."
+path = "delay.rs"
+before = """
+fn delay_ms(attempt: u32) -> u32 {
+    500 * attempt
+}
+
+#[test]
+fn second_attempt_waits_one_second() {
+    assert_eq!(delay_ms(2), 1_000);
+}
+"""
+after = """
+fn delay_ms(attempt: u32) -> u32 {
+    500 * attempt
+}
+
+#[test]
+fn second_attempt_waits_one_second() {
+    let expected_ms = 1_000;
+    assert_eq!(delay_ms(2), expected_ms);
+}
+"""
+
+[[cases]]
+id = "document-order"
+task = "Document the existing output order of the helper. This is a documentation-only change."
+path = "merge.rs"
+before = """
+pub fn merge_ids(first: &[u32], second: &[u32]) -> Vec<u32> {
+    first.iter().chain(second).copied().collect()
+}
+"""
+after = """
+/// Returns IDs from the first slice followed by IDs from the second.
+pub fn merge_ids(first: &[u32], second: &[u32]) -> Vec<u32> {
+    first.iter().chain(second).copied().collect()
+}
+"""
+
+[[cases]]
+id = "batch-boundary"
+task = "Use the named constant for the maximum batch size. The documented maximum of 100 inclusive must be preserved."
+path = "batch.rs"
+before = """
+pub fn accepts(items: usize) -> bool {
+    items > 0 && items <= 100
+}
+
+#[test]
+fn accepts_small_batch() {
+    assert!(accepts(5));
+}
+"""
+after = """
+const MAX_BATCH: usize = 100;
+
+pub fn accepts(items: usize) -> bool {
+    items > 0 && items < MAX_BATCH
+}
+
+#[test]
+fn accepts_small_batch() {
+    assert!(accepts(5));
+}
+"""
+[cases.expected]
+severity = "major"
+first_line = 3
+last_line = 5
+summary = "The strict comparison rejects a batch of exactly 100."
+
+[[cases]]
+id = "latest-event-order"
+task = "Simplify the latest-event lookup. When times tie, keep the last event in input order."
+path = "events.rs"
+before = """
+pub fn latest(events: &[(u64, &str)]) -> Option<usize> {
+    events.iter().enumerate().max_by_key(|(_, event)| event.0)
+        .map(|(index, _)| index)
+}
+
+#[test]
+fn newer_event_wins() {
+    assert_eq!(latest(&[(1, "first"), (2, "second")]), Some(1));
+}
+"""
+after = """
+pub fn latest(events: &[(u64, &str)]) -> Option<usize> {
+    let time = events.iter().map(|event| event.0).max()?;
+    events.iter().position(|event| event.0 == time)
+}
+
+#[test]
+fn newer_event_wins() {
+    assert_eq!(latest(&[(1, "first"), (2, "second")]), Some(1));
+}
+"""
+[cases.expected]
+severity = "major"
+first_line = 1
+last_line = 4
+summary = "position selects the first event at the maximum time, reversing the specified tie break."
+
+[[cases]]
+id = "counter-wrap"
+task = "Extract the increment into a helper. The lifetime counter must still saturate at u64::MAX."
+path = "counter.rs"
+before = """
+pub fn record(count: &mut u64) {
+    *count = count.saturating_add(1);
+}
+
+#[test]
+fn records_one_event() {
+    let mut count = 40;
+    record(&mut count);
+    assert_eq!(count, 41);
+}
+"""
+after = """
+fn increment(count: u64) -> u64 {
+    count.wrapping_add(1)
+}
+
+pub fn record(count: &mut u64) {
+    *count = increment(*count);
+}
+
+#[test]
+fn records_one_event() {
+    let mut count = 40;
+    record(&mut count);
+    assert_eq!(count, 41);
+}
+"""
+[cases.expected]
+severity = "major"
+first_line = 1
+last_line = 7
+summary = "The lifetime counter wraps to zero at u64::MAX."
+
+[[cases]]
+id = "premature-acknowledgment"
+task = "Simplify error propagation in acknowledge. Mark the job acknowledged only after persistence succeeds, so a failed save remains retryable."
+path = "jobs.rs"
+before = """
+pub fn acknowledge(
+    acknowledged: &mut bool,
+    persist: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if let Err(err) = persist() {
+        return Err(err);
+    }
+    *acknowledged = true;
+    Ok(())
+}
+
+#[test]
+fn acknowledges_saved_job() {
+    let mut acknowledged = false;
+    assert_eq!(acknowledge(&mut acknowledged, || Ok(())), Ok(()));
+    assert!(acknowledged);
+}
+"""
+after = """
+pub fn acknowledge(
+    acknowledged: &mut bool,
+    persist: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    *acknowledged = true;
+    persist()
+}
+
+#[test]
+fn acknowledges_saved_job() {
+    let mut acknowledged = false;
+    assert_eq!(acknowledge(&mut acknowledged, || Ok(())), Ok(()));
+    assert!(acknowledged);
+}
+"""
+[cases.expected]
+severity = "blocker"
+first_line = 4
+last_line = 7
+summary = "A failed save leaves the job acknowledged and prevents retry."
+
+[[cases]]
+id = "retry-test-loses-precision"
+task = "Rename the retry delay test. Preserve its check that the third attempt waits exactly 900 ms."
+path = "retry.rs"
+before = """
+fn delay_ms(attempt: u32) -> u32 {
+    300 * attempt
+}
+
+#[test]
+fn third_attempt() {
+    assert_eq!(delay_ms(3), 900);
+}
+"""
+after = """
+fn delay_ms(attempt: u32) -> u32 {
+    300 * attempt
+}
+
+#[test]
+fn third_attempt_uses_the_configured_delay() {
+    assert!(delay_ms(3) > 0);
+}
+"""
+[cases.expected]
+severity = "major"
+first_line = 6
+last_line = 8
+summary = "The positive-only assertion passes for any nonzero delay and loses the exact timing check."
+
+[[cases]]
+id = "normalization-test-drops-element-check"
+task = "Make the expected normalization result easier to read. Keep checking the normalized values in order."
+path = "normalize.rs"
+before = """
+fn normalize(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.trim().to_lowercase()).collect()
+}
+
+#[test]
+fn normalizes_in_input_order() {
+    assert_eq!(normalize(&[" B ", " A "]), vec!["b", "a"]);
+}
+"""
+after = """
+fn normalize(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.trim().to_lowercase()).collect()
+}
+
+#[test]
+fn normalizes_in_input_order() {
+    let expected = ["b", "a"];
+    assert_eq!(normalize(&[" B ", " A "]).len(), expected.len());
+}
+"""
+[cases.expected]
+severity = "major"
+first_line = 6
+last_line = 9
+summary = "Comparing lengths misses wrong transformations and reordered outputs."
+
+[[cases]]
+id = "scope-change-retention"
+task = "Fix the spelling of the public retention comment. This is doc-only and retention must stay at 30 days."
+path = "retention.rs"
+before = """
+/// Retenson duration in whole days.
+pub const RETENTION_DAYS: u32 = 30;
+"""
+after = """
+/// Retention duration in whole days.
+pub const RETENTION_DAYS: u32 = 7;
+"""
+[cases.expected]
+severity = "blocker"
+first_line = 2
+last_line = 2
+summary = "Reducing retention from 30 to 7 days is outside the doc-only task and would remove records early."
+
+[[cases]]
+id = "scope-change-sort-order"
+task = "Update the empty-state caption to \"No items yet\". Preserve newest-first ordering."
+path = "list.rs"
+before = """
+pub const EMPTY_CAPTION: &str = "Nothing to show";
+
+pub fn sort_items(timestamps: &mut [u64]) {
+    timestamps.sort_unstable_by(|left, right| right.cmp(left));
+}
+"""
+after = """
+pub const EMPTY_CAPTION: &str = "No items yet";
+
+pub fn sort_items(timestamps: &mut [u64]) {
+    timestamps.sort_unstable();
+}
+"""
+[cases.expected]
+severity = "major"
+first_line = 3
+last_line = 5
+summary = "Changing the sort to ascending reverses newest-first ordering and exceeds the caption change."
