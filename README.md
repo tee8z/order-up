@@ -75,7 +75,7 @@ Otherwise verification can pass when GitHub reports no checks.
 
 Keep the dashboard private. Read the [security guide](SECURITY.md) before enabling writes or connecting a proxy.
 
-[Operations](ORDER-UP.md) · [Paseo plugin](plugin/OVERVIEW.md) · [Standalone board](crates/order-up-board/README.md)
+[Operations](ORDER-UP.md) · [Local PR gate](ORDER-UP.md#replace-github-actions-with-a-local-pr-gate) · [Paseo plugin](plugin/OVERVIEW.md) · [Standalone board](crates/order-up-board/README.md)
 
 ## License
 

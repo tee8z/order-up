@@ -17,5 +17,6 @@ name = "Demo App"
 project = "DEMO"
 repository = "example/demo"
 branch = "main"
-status_context = "kitchen/verification"
+# Use this exact name in the base branch's required checks.
+status_context = "order-up/verification"
 deployment = "Verified merges deploy to staging automatically. Production releases require fresh owner approval for the exact signed tag and commit."
