@@ -75,6 +75,18 @@ Keep the dashboard private. Read the [security guide](SECURITY.md) before enabli
 
 [Local PR gate](docs/operations.md#replace-github-actions-with-a-local-pr-gate) · [Paseo plugin](plugin/OVERVIEW.md) · [Standalone board](crates/order-up-board/README.md)
 
+## Search recent runs
+
+With the controller enabled, register `order-up advisor-mcp` as a stdio server for a trusted owner client. You can also send one request from the shell. Replace `order-up` in the arguments with the target key from your projects file.
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"history_search","arguments":{"target_id":"order-up","query":"clippy failed"}}}' | order-up advisor-mcp
+```
+
+Use `history_read` with the same `target_id` and a hit’s `run_id`, `attempt` and `seq` to inspect nearby events and related lesson IDs. Use `history_query` with the target and optional run or attempt filters to compare stage failures, fresh passes and replays. A verifier event may include the commit prefix it checked. Always verify the current change independently.
+
+The owner bridge can read any configured target. Each call matches the current target profile, so changing that profile can hide older runs. Search rebuilds a private SQLite FTS5 index in memory from scrubbed controller and verifier summaries. It samples up to 1,024 eligible events from the latest 512 events per run across the 64 most recently inserted runs. Counts describe this sample. Raw agent messages and tool calls are excluded.
+
 ## License
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

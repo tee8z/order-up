@@ -1670,6 +1670,17 @@ async fn replayable_harness_degrades_gracefully_on_pre_0013_database() {
     .unwrap();
 
     let read_db = order_up_db::OrderUpReadDb::open(&db_path).await.unwrap();
+    let unavailable = read_db
+        .history(
+            "demo",
+            "hash",
+            order_up_db::history::HistoryRequest::Search {
+                query: "test".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unavailable["available"], false);
     assert!(read_db
         .list_attempt_events("r-old", Some(1), 10)
         .await
@@ -1712,4 +1723,124 @@ async fn replayable_harness_degrades_gracefully_on_pre_0013_database() {
     .await
     .unwrap();
     assert_eq!(inserted, 0);
+}
+
+#[tokio::test]
+async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
+    use order_up_db::history::HistoryRequest::*;
+    use order_up_db::RecordAttemptEventRequest;
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("history.sqlite3"), 16, None)
+        .await
+        .unwrap();
+    let reader = db.read_handle();
+    let scope = ("order-up", "prof-hash-1");
+    let event = |source: &str, kind: &str, status: &str, summary: &str| RecordAttemptEventRequest {
+        ts: None,
+        source: source.into(),
+        kind: kind.into(),
+        status: Some(status.into()),
+        summary: summary.into(),
+        source_event_id: format!("{source}:1:0123456789ab:{status}"),
+        target: None,
+        tool_name: None,
+        digest: None,
+    };
+    for (i, id) in ["mine", "other", "retargeted"].into_iter().enumerate() {
+        let mut req = sample_run_req(i as i64 + 1, id, "done");
+        req.run_id = Some(id.into());
+        if i == 1 {
+            req.target_id = "another".into();
+        }
+        if i == 2 {
+            req.profile_hash = "old".into();
+        }
+        db.insert_run(req).await.unwrap();
+        db.append_attempt_events(
+            id.into(),
+            1,
+            vec![
+                event(
+                    "verifier",
+                    "stage_fail",
+                    "fail",
+                    "Clippy failed token=hiddenvalue",
+                ),
+                event("paseo_text", "note", "ok", "Clippy private transcript"),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    let search = |q: &str| Search { query: q.into() };
+    let read = |id: &str, seq| Read {
+        run_id: id.into(),
+        attempt: 1,
+        seq,
+    };
+    let hits = reader
+        .history(scope.0, scope.1, search("clippy failed"))
+        .await
+        .unwrap();
+    let hits = hits["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["run_id"], "mine");
+    assert_eq!(hits[0]["seq"], 1);
+    assert_eq!(hits[0]["head_prefix"], "0123456789ab");
+    assert!(!hits[0].to_string().contains("hiddenvalue"));
+    for q in ["hiddenvalue", "transcript"] {
+        let result = reader.history(scope.0, scope.1, search(q)).await.unwrap();
+        assert_eq!(result["result"]["hits"], serde_json::json!([]));
+    }
+    for (id, seq) in [("other", 1), ("retargeted", 1), ("mine", 2), ("missing", 1)] {
+        let result = reader
+            .history(scope.0, scope.1, read(id, seq))
+            .await
+            .unwrap();
+        assert_eq!(result["result"]["events"], serde_json::json!([]));
+    }
+    db.append_attempt_events(
+        "mine".into(),
+        2,
+        vec![
+            event("verifier", "stage_pass", "ok", "Clippy passed"),
+            event("verifier", "stage_pass", "replayed", "Replayed tests"),
+        ],
+    )
+    .await
+    .unwrap();
+    let result = reader
+        .history(scope.0, scope.1, read("mine", 1))
+        .await
+        .unwrap();
+    let window = &result["result"]["events"];
+    assert_eq!(window.as_array().unwrap().len(), 3);
+    assert!(window[0]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("[REDACTED]"));
+    assert_eq!(window[1]["attempt"], 2);
+    let result = reader
+        .history(
+            scope.0,
+            scope.1,
+            Query {
+                run_id: None,
+                attempt: None,
+            },
+        )
+        .await
+        .unwrap();
+    let rows = result["result"]["attempts"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["retry"], true);
+    assert_eq!(rows[0]["stage_passes"], 1);
+    assert_eq!(rows[0]["replayed"], 1);
+    assert_eq!(rows[1]["stage_failures"], 1);
+    assert!(reader.history(scope.0, "", search("test")).await.is_err());
+    assert!(reader
+        .history(scope.0, scope.1, search("***"))
+        .await
+        .is_err());
+    close_writer(writer).await;
 }

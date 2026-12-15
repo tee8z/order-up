@@ -7252,6 +7252,28 @@ impl Controller {
 
 #[async_trait::async_trait]
 impl crate::advisor_mcp::AdvisorMcpBackend for Controller {
+    async fn history(
+        &self,
+        target: &str,
+        request: order_up_db::history::HistoryRequest,
+    ) -> Result<Value> {
+        // The single-owner transport can access registered targets. Bind reads to
+        // the current profile so reusing a target ID cannot expose another repo.
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target)
+            .filter(|p| !p.repository.trim().is_empty())
+            .ok_or_else(|| anyhow!("Unknown history target"))?;
+        let data = self
+            .deps
+            .db
+            .read_handle()
+            .history(target, &profile.digest(), request)
+            .await?;
+        Ok(json!({"repository":profile.repository, "history":data}))
+    }
+
     async fn consult_advisor(
         &self,
         req: crate::advisor::ConsultAdvisorRequest,
