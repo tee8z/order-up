@@ -43,7 +43,19 @@ always_on = ["rust-toolchain.toml"]
 [stages.clippy]
 name = "Clippy"
 trigger = ["quick"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+argv = [
+  "nix", "develop", "--no-update-lock-file", "--command", "bash", "-ec",
+  '''
+packages=(--workspace)
+case ${ORDER_UP_TIER:-full} in
+  scoped|quick|pr)
+    if [[ -n ${ORDER_UP_CARGO_P_ARGS:-} ]]; then
+      read -ra packages <<< "$ORDER_UP_CARGO_P_ARGS"
+    fi ;;
+esac
+CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
+''',
+]
 hours = 1
 jobs_per_shard = 6
 mem_per_shard_gb = 6
@@ -61,23 +73,31 @@ paths = ["plugin/**"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.test]
-name = "Workspace tests"
+name = "Rust tests"
 trigger = ["verification"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "test", "--workspace", "--locked"]
+argv = [
+  "nix", "develop", "--no-update-lock-file", "--command", "bash", "-ec",
+  '''
+packages=(--workspace)
+case ${ORDER_UP_TIER:-full} in
+  scoped|quick|pr)
+    if [[ -n ${ORDER_UP_CARGO_P_ARGS:-} ]]; then
+      read -ra packages <<< "$ORDER_UP_CARGO_P_ARGS"
+    fi ;;
+esac
+# Kitchen fixtures affect multiple crates. A truncated file list can hide them,
+# so only narrow tests when the planner exported a complete changed-file scope.
+if [[ ${ORDER_UP_CRAP_SCOPE:-full} != changed-files || ${ORDER_UP_CHANGED_FILES:-} == *kitchen/* ]]; then
+  packages=(--workspace)
+fi
+# Cargo includes the property suites in this pass.
+PROPTEST_CASES=256 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked "${packages[@]}"
+''',
+]
 hours = 2
 jobs_per_shard = 6
 mem_per_shard_gb = 6
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "kitchen/**", "rust-toolchain.toml"]
-always_on = ["flake.nix", "flake.lock"]
-
-[stages.properties]
-name = "Workspace property tests"
-trigger = ["verification"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "just", "proptest", "256"]
-hours = 1
-jobs_per_shard = 6
-mem_per_shard_gb = 6
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "justfile"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "kitchen/**", "justfile", "rust-toolchain.toml"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.dependencies]
