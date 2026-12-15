@@ -1,8 +1,9 @@
 # order up
 
-Turn a tracker ticket or a Paseo task into a reviewed pull request. Follow the work in a local dashboard and step in when a decision needs you.
+Order Up coordinates AI coding agents from a tracker ticket or Paseo task to a reviewed pull request.
+It checks each change, asks a different model family to review it, and sends requested fixes back to the coding agent.
 
-[Try it locally](#try-it-locally) · [Set up NixOS](kitchen/ACTIVATION.md) · [Use hosted Paseo](docs/buzz-paseo.md) · [Contribute](CONTRIBUTING.md)
+[Try it locally](#try-it-locally) · [Set up NixOS](kitchen/ACTIVATION.md) · [Run in the cloud with Buzz and Paseo](docs/buzz-paseo.md) · [Contribute](CONTRIBUTING.md)
 
 ![Orders dashboard in dark mode with an empty queue](docs/orders.png)
 
@@ -23,6 +24,8 @@ Open [Orders](http://127.0.0.1:8741/) to see the empty queue. [Builder](http://1
 Check [readiness](http://127.0.0.1:8741/ready) for `"ready":true` and `"mode":"read-only"`. Press Ctrl+C to stop.
 
 ## How a ticket moves
+
+This diagram shows local verification. In the [hosted workflow](docs/buzz-paseo.md#follow-a-task-from-paseo-to-github), a Buzz agent opens the draft first so Order Up can check its commit on GitHub.
 
 ```mermaid
 flowchart TD

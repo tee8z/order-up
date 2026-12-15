@@ -1,10 +1,53 @@
-# Run order up alongside Buzz and Paseo
+# Run Order Up in the cloud with Buzz and Paseo
 
-Use one controller and one persistent SQLite directory per developer. The controller connects to the developer's Paseo daemon. Buzz agents in remote sandboxes do the coding and review.
+Start a task in **Paseo** and follow it there through review. **Buzz** runs the coding and review agents in remote sandboxes.
+**Order Up** keeps track of the work, checks the commit on GitHub, and sends feedback to the coding agent.
+
+## What runs where
+
+This guide assumes you already have a hosted Paseo daemon with Buzz providers and a working sandbox pool.
+Run one Order Up controller alongside each developer's daemon. In Kubernetes, the two containers share a pod.
+
+```mermaid
+flowchart TD
+    App["Paseo app"] <-->|Encrypted connection| Relay["Paseo relay"]
+    subgraph Pod["One pod per developer"]
+        Daemon["Paseo daemon · assistant and plugin"]
+        Controller["Order Up controller"]
+        Daemon -->|Tasks and status queries over loopback| Controller
+        Controller -->|Start and follow agent sessions| Daemon
+    end
+    Relay <--> Daemon
+    Controller -->|Run history| DB[("Persistent SQLite volume")]
+    Daemon <-->|Thread messages| Buzz["Buzz relay"]
+    Buzz <-->|Code and review tasks| Agents["Buzz agent sandboxes"]
+    Agents -->|Coding agent pushes branch and opens draft| GH["GitHub"]
+    Controller -->|Read branch, pull request and checks| GH
+```
+
+Keep the controller API on the pod's loopback interface. Only the Paseo daemon needs to reach it.
+Give each developer a separate persistent volume so the run history survives pod replacement.
+The Buzz relay carries agent messages. The sandbox manager starts or resumes a sandbox for each thread.
+
+## Follow a task from Paseo to GitHub
+
+After [setup](#package-the-image), try this request in Paseo using the `demo` target from this guide.
+
+> Hand this task to Order Up for target `demo`. Add local setup steps to README.md and open a draft pull request.
+
+1. **Hand off the task.** The assistant calls `order_up_write` with `enqueue_run`. Order Up records a run without requiring a tracker issue.
+2. **Open the draft.** Order Up starts a coding session through Paseo. The Buzz coding agent edits the README, pushes a branch, and opens a draft pull request (PR).
+3. **Check the commit.** Order Up reads GitHub checks for the exact commit the agent pushed. With this configuration, missing checks fail verification after the grace period.
+4. **Review the change.** After checks pass, Order Up starts a separate Paseo session with a reviewer from another model family. If the reviewer requests fixes, the coding agent revises the branch and Order Up checks the new commit.
+5. **Inspect the result.** Open **Builder** in the [Paseo plugin](../plugin/OVERVIEW.md) to follow the run. Open the draft on GitHub to inspect the diff and checks.
+
+If a Buzz agent is already working on the change, ask the assistant to [attach that session](#hand-off-one-task).
+Order Up can follow the existing session without starting a second coding agent.
 
 ## Package the image
 
-The Buzz daemon Dockerfile can build the server and copy the plugin from a source checkout. Add this argument to the existing Buzz image build.
+The Buzz daemon Dockerfile can build the server and copy the plugin from a source checkout.
+Use the same image for the Paseo daemon and the Order Up controller. Add this argument to the existing Buzz image build.
 
 ```sh
 --build-context order-up-src=/absolute/path/to/order-up
@@ -17,7 +60,7 @@ For a repeatable release build, supply both arguments below instead. Use a sourc
 --build-arg ORDER_UP_TARBALL_SHA256="$archive_sha256"
 ```
 
-Without either source, the daemon image omits order up. Check the resulting image before enabling the sibling container.
+Without either source, the daemon image omits Order Up. Check the resulting image before enabling the controller container.
 
 ```sh
 docker run --rm --entrypoint sh "$IMAGE" -ec '
@@ -59,16 +102,22 @@ Save the following as `/data/order-up/config.json`. Replace the owner and adjust
 }
 ```
 
-Share the daemon's `PASEO_HOME` with the controller. Check that `paseo provider ls --json` shows providers from two model families for independent review. Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](../ORDER-UP.md#remote-paseo-daemon-mode-buzz).
+Mount the same `PASEO_HOME` in both containers. From the controller container, run `paseo provider ls --json`.
+Confirm that the list includes providers from two model families for independent review.
+Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](../ORDER-UP.md#remote-paseo-daemon-mode-buzz).
 
-The example leaves GitHub writes disabled on the controller. Give the sandbox its own scoped permission to push a branch and create a draft PR.
+### GitHub access
+
+| Component | Access for this workflow |
+| --- | --- |
+| Order Up controller | Keep `github_write_enabled` off. For private repositories, supply `GITHUB_READ_TOKEN` with read access to contents, pull requests, checks and commit statuses. Configure Git credentials in `~/.gitconfig` for private checkouts. |
+| Buzz coding sandbox | Give the agent separate credentials scoped to the target repository so it can push a branch and open a draft PR. |
+
 Keep `remote_ci_require_checks` enabled. Omitting it allows verification to pass when GitHub reports no checks.
-
-Supply `GITHUB_READ_TOKEN` through the runtime environment for private repositories. Grant read access to repository contents, pull requests, checks and commit statuses. Remote Git operations also need Git credentials in `~/.gitconfig` for private checkouts. With the configuration above, verification fails if GitHub reports no checks after the grace period.
 
 ## Start and verify
 
-Run this command in the sibling container. The writer applies migrations on startup. Back up existing state before upgrading.
+Back up existing state before upgrading. Run this command in the controller container. The writer applies migrations on startup.
 
 ```sh
 order-up-server --read-write --controller --runtime remote \
@@ -78,7 +127,7 @@ order-up-server --read-write --controller --runtime remote \
 
 Set `ORDER_UP_SERVER_API=http://127.0.0.1:8741` and `ORDER_UP_HOST_ALIAS=buzz` on the Paseo daemon. The containers must share loopback. Keep the API private to this developer.
 
-Run these read-only checks from the daemon container. Expect HTTP 200 and controller mode from the readiness check. Confirm the order up plugin appears in Paseo.
+Run these read-only checks from the daemon container. Expect HTTP 200 and controller mode from the readiness check. Confirm the Order Up plugin appears in Paseo.
 
 ```sh
 curl -fsS http://127.0.0.1:8741/ready
@@ -87,7 +136,8 @@ curl -fsS http://127.0.0.1:8741/api/v1/summary
 
 ## Hand off one task
 
-Use a disposable repository for the first run. This request starts work and can incur model costs. Send the same JSON as the text of the assistant's `order_up_write` operation `enqueue_run`.
+Use a disposable repository for the first run. This request starts work and can incur model costs.
+Choose one way to start the task. Use the [Paseo prompt](#follow-a-task-from-paseo-to-github) or run this equivalent request from the daemon container.
 
 ```sh
 curl -fsS -H 'Content-Type: application/json' -H 'X-Order-Up-Local: 1' \
@@ -95,8 +145,22 @@ curl -fsS -H 'Content-Type: application/json' -H 'X-Order-Up-Local: 1' \
   http://127.0.0.1:8741/api/v1/runs
 ```
 
-To adopt an existing session instead, use `attach_session` or `POST /api/v1/runs/attach`. Include the same fields plus `agent_id` (Paseo agent UUID) and `provider` (registered provider ID).
+| Starting point | Assistant operation | Controller endpoint | Expected response |
+| --- | --- | --- | --- |
+| New task | `enqueue_run` | `POST /api/v1/runs` | `run_id` and stage `queued` |
+| Existing coding session | `attach_session` | `POST /api/v1/runs/attach` | `run_id` and stage `coding` |
+
+For either operation, pass the JSON body as the `text` argument to `order_up_write`.
+For `attach_session`, add `agent_id` (Paseo agent UUID) and `provider` (registered provider ID) to the example body.
 
 Find the run in Paseo and open its draft PR. Confirm GitHub checks cover the exact commit and a different model family reviews it. Verify that a restart preserves the run.
 
-To disable the integration, stop intake and wait for active runs to finish. Remove the daemon variables and sibling container together. Retain the volume for recovery.
+## Troubleshoot a stalled run
+
+| Symptom | What to check |
+| --- | --- |
+| The assistant has no `order_up_write` tool | Check `ORDER_UP_SERVER_API` on the daemon. Confirm that `/ready` responds from inside its container. |
+| A branch exists without a draft PR | Check the coding sandbox's PR permissions. Open a draft for the pushed branch and confirm its head matches the agent's commit. |
+| Verification reports no checks | Confirm the repository runs CI on draft PRs or branch pushes. Check the reported commit on GitHub and the controller's read permissions. |
+
+To disable the integration, stop intake and wait for active runs to finish. Remove the daemon variables and controller container together. Retain the volume for recovery.
