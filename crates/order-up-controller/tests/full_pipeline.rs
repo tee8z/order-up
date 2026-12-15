@@ -15014,3 +15014,143 @@ async fn land_queue_conflict_recovery_refuses_protected_paths_and_respects_budge
 
 #[path = "full_pipeline/buzz_intake.rs"]
 mod buzz_intake;
+
+const MIXED_POLICY: &str = r#"
+[providers.codex]
+models = ["gpt-6.2-sol"]
+[providers.claude]
+models = ["claude-opus-5"]
+[defaults]
+coder = ["codex", "claude"]
+[[floors]]
+targets = ["demo"]
+second_opinion = true
+below_other_provider = "mixed"
+"#;
+
+#[tokio::test]
+async fn review_pairing_changed_floor_requires_new_reviews_on_disjoint_rebase() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            let path = cfg.state.join("mixed.toml");
+            std::fs::write(&path, MIXED_POLICY.split("[[floors]]").next().unwrap()).unwrap();
+            cfg.agents_policy_file = Some(path);
+        },
+    )
+    .await;
+    let path = h.state_dir.join("mixed.toml");
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    assert_eq!(run_until_stage(&h, id, "ready", 20).await.0, "ready");
+    assert_eq!(h.paseo.review_providers.lock().unwrap().len(), 1);
+    std::fs::write(path, MIXED_POLICY).unwrap();
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "README.md",
+        "updated",
+        "docs: disjoint update",
+    );
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.to_owned(),
+        stage: "needs_you".to_owned(),
+        summary: "Trigger rebase retry.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.controller
+        .handle_rpc(json!({"action":"retry","run_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(run_until_stage(&h, id, "ready", 20).await.0, "ready");
+    assert_eq!(
+        *h.paseo.review_providers.lock().unwrap(),
+        ["claude", "claude", "codex"]
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            let path = cfg.state.join("mixed.toml");
+            std::fs::write(&path, MIXED_POLICY).unwrap();
+            cfg.agents_policy_file = Some(path);
+        },
+    )
+    .await;
+    for blocker in [false, true] {
+        let findings = if blocker {
+            json!([{"severity":"blocker","file":"src/lib.rs","line":1,"summary":"regression"}])
+        } else {
+            json!([])
+        };
+        h.paseo.push_verdict(json!({
+            "verdict":"pass","findings":findings,
+            "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"ok"},
+            "within_task_scope":true
+        }));
+    }
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    assert_eq!(
+        run_until_stage(&h, id, "needs_you", 16).await.0,
+        "needs_you"
+    );
+    let rounds = h.db.rounds_for_run_kind(id, "review").await.unwrap();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].outcome.as_deref(), Some("escalate"));
+    assert_eq!(
+        *h.paseo.review_providers.lock().unwrap(),
+        ["claude", "codex"]
+    );
+    let text = order_up_controller::metrics_export::render_snapshot(&h.db.read_handle(), 0.0)
+        .await
+        .unwrap();
+    for (name, labels) in [
+        (
+            "kitchen_review_pairing_verdicts_total",
+            r#"role="review",independence="other-provider",verdict="pass"} 1"#,
+        ),
+        (
+            "kitchen_review_pairing_verdicts_total",
+            r#"role="second-review",independence="fresh-session",verdict="escalate"} 1"#,
+        ),
+        (
+            "kitchen_review_findings_total",
+            r#"role="second-review",independence="fresh-session",severity="blocker"} 1"#,
+        ),
+        ("kitchen_review_overlap_total", r#"match="second_only"} 1"#),
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(name) && line.ends_with(labels)),
+            "{text}"
+        );
+    }
+}

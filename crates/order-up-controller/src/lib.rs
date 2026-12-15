@@ -22,6 +22,7 @@ pub mod metrics_export;
 pub mod monitoring;
 pub mod nightly;
 pub mod outbox;
+mod pairing;
 pub mod paseo_watch;
 pub mod pipeline;
 pub mod pr_evidence;

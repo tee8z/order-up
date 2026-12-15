@@ -13,8 +13,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
 use order_up_adapters::error::AdapterError;
 use order_up_adapters::paseo::{
-    evaluate_verdict, verdict_schema, LaunchReviewRequest, Paseo, PaseoCliClient, PaseoConfig,
-    ProviderInfo, ReviewVerdict,
+    evaluate_verdict, ordered_review_schema, verdict_schema, LaunchReviewRequest, Paseo,
+    PaseoCliClient, PaseoConfig, ProviderInfo, ReviewVerdict,
 };
 use order_up_core::evals::{
     EvalKind, EvalRunStatus, RecordEvalRunRequest, RecordEvalTrialRequest, ReviewerEvalCaseSummary,
@@ -362,7 +362,10 @@ impl Checkout {
             .prepare(&canonical_dir)
             .with_context(|| format!("Preparing case {}", case.id))?;
         let schema_path = canonical_dir.join(".git/order-up-review-schema.json");
-        std::fs::write(&schema_path, serde_json::to_vec(&verdict_schema(&[]))?)?;
+        std::fs::write(
+            &schema_path,
+            serde_json::to_vec(&ordered_review_schema(&verdict_schema(&[])))?,
+        )?;
         Ok(Self {
             dir,
             canonical_dir,

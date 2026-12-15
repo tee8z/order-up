@@ -63,7 +63,7 @@ use crate::land_queue::{
     run_standalone_pr_verify, InFlightLandFilter, LandQueueDeps, PrVerifyOutcome,
     MAX_CONCURRENT_LAND_REPOS,
 };
-use crate::metrics_export::{render_snapshot, write_atomic, DEFAULT_METRICS_PATH};
+use crate::metrics_export::{render_monitoring_snapshot, write_atomic, DEFAULT_METRICS_PATH};
 use crate::monitoring::{issue_needs_owner, triage_with_discovery, TriageSchedule};
 use crate::outbox::flush_outbox;
 use crate::paseo_watch::{
@@ -309,6 +309,7 @@ struct TickState {
     next_rollout_read: Option<Instant>,
     next_pub_watch: Option<Instant>,
     next_metrics: Option<Instant>,
+    pairing_table: String,
     next_board_refresh: Option<Instant>,
     next_land_queue: Option<Instant>,
     next_land_queue_by_repo: BTreeMap<String, Instant>,
@@ -435,6 +436,7 @@ impl Controller {
                 next_rollout_read: None,
                 next_pub_watch: None,
                 next_metrics: None,
+                pairing_table: String::new(),
                 next_board_refresh: None,
                 next_land_queue: None,
                 next_land_queue_by_repo: BTreeMap::new(),
@@ -1104,7 +1106,8 @@ impl Controller {
             let sched: TriageSchedule = sched_val
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            let health_msg = self.health().await.message;
+            let mut health_msg = self.health().await.message;
+            health_msg.push_str(&self.tick_state.lock().await.pairing_table);
             if let Ok(Some((day, discovery))) = triage_with_discovery(
                 self.deps.tracker.as_ref(),
                 &sched,
@@ -1233,8 +1236,29 @@ impl Controller {
                 .metrics_path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_METRICS_PATH));
-            match render_snapshot(&self.deps.db.read_handle(), now_unix).await {
-                Ok(text) => {
+            let settings = self
+                .deps
+                .config
+                .load_agent_policy()
+                .pairing
+                .unwrap_or_default();
+            if let Err(err) = self
+                .deps
+                .db
+                .reconcile_review_escapes(settings.followup_days)
+                .await
+            {
+                tracing::warn!(%err, "review signal reconciliation failed");
+            }
+            match render_monitoring_snapshot(
+                &self.deps.db.read_handle(),
+                now_unix,
+                settings.minimum_runs,
+            )
+            .await
+            {
+                Ok((text, table)) => {
+                    self.tick_state.lock().await.pairing_table = table;
                     if let Err(err) = write_atomic(&path, &text) {
                         tracing::warn!(
                             path = %path.display(),

@@ -22,6 +22,7 @@ pub mod forecasts;
 pub mod harness;
 pub mod history;
 pub mod migrations;
+pub mod review_escapes;
 pub mod store;
 pub mod write_db;
 pub mod write_store;

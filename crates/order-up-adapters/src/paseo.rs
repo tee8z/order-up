@@ -145,6 +145,55 @@ pub fn merge_dual_query_sessions(
     merged
 }
 
+/// Preserve deliberation order on the wire without enabling preserve_order for
+/// every serde_json user (which would change canonical hashes elsewhere).
+#[derive(Serialize)]
+pub struct OrderedSchema<'a> {
+    #[serde(rename = "type")]
+    kind: &'a Value,
+    #[serde(rename = "additionalProperties")]
+    additional_properties: &'a Value,
+    required: &'a Value,
+    #[serde(serialize_with = "serialize_review_properties")]
+    properties: &'a Value,
+}
+
+pub fn ordered_review_schema(schema: &Value) -> OrderedSchema<'_> {
+    OrderedSchema {
+        kind: &schema["type"],
+        additional_properties: &schema["additionalProperties"],
+        required: &schema["required"],
+        properties: &schema["properties"],
+    }
+}
+
+fn serialize_review_properties<S: serde::Serializer>(
+    properties: &Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let fields = properties.as_object().expect("review schema object");
+    let mut map = serializer.serialize_map(Some(fields.len()))?;
+    let first = [
+        "findings",
+        "test_integrity",
+        "within_task_scope",
+        "browser_criteria",
+    ];
+    for key in first {
+        if let Some(value) = fields.get(key) {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    for (key, value) in fields {
+        if key != "verdict" && !first.contains(&key.as_str()) {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.serialize_entry("verdict", &properties["verdict"])?;
+    map.end()
+}
+
 /// Build the structured review JSON Schema (`review.py::verdict_schema`).
 pub fn verdict_schema(browser_criteria: &[String]) -> Value {
     verdict_schema_with_decisions(browser_criteria, false)
@@ -341,7 +390,14 @@ pub fn recover_verdict(
     // separately validates the verdict against the run's decision requirements.
     let mut matched = None;
     // An in-flight session may have started before advisory assumptions were added.
-    for (required, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (required, legacy, ordered) in [
+        (false, false, true),
+        (true, false, true),
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
         let mut schema = verdict_schema_with_decisions(browser_criteria, required);
         if legacy {
             schema["properties"]
@@ -349,8 +405,12 @@ pub fn recover_verdict(
                 .expect("schema properties")
                 .remove("assumptions");
         }
-        let schema_pretty = serde_json::to_string_pretty(&schema)
-            .map_err(|err| AdapterError::malformed(format!("cannot serialize schema: {err}")))?;
+        let schema_pretty = if ordered {
+            serde_json::to_string_pretty(&ordered_review_schema(&schema))
+        } else {
+            serde_json::to_string_pretty(&schema)
+        }
+        .map_err(|err| AdapterError::malformed(format!("cannot serialize schema: {err}")))?;
         let initial = format!(
             "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
             prompt.trim(),
@@ -2527,7 +2587,7 @@ impl Paseo for PaseoCliClient {
                 "{}\n\n\
                  Reply with a fenced `{fence}` JSON verdict matching OrderUp's review schema:\n\
                  ```{fence}\n\
-                 {{\"verdict\":\"pass|changes|escalate\",\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true}}\n\
+                 {{\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true,\"verdict\":\"pass|changes|escalate\"}}\n\
                  ```",
                 req.prompt,
                 fence = crate::buzz::REVIEW_RESULT_FENCE,

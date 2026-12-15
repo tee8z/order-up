@@ -71,7 +71,18 @@ fn format_samples(
 /// Build the complete Prometheus textfile snapshot from a single consistent read-only
 /// snapshot of `runs.sqlite3` via [`OrderUpReadDb::metrics_snapshot_data`].
 pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Result<String> {
+    Ok(render_monitoring_snapshot(read_db, heartbeat_unix, 20)
+        .await?
+        .0)
+}
+
+pub(crate) async fn render_monitoring_snapshot(
+    read_db: &OrderUpReadDb,
+    heartbeat_unix: f64,
+    minimum_runs: u32,
+) -> Result<(String, String)> {
     let snap = read_db.metrics_snapshot_data().await?;
+    let mut pairing = crate::pairing::Pairings::default();
 
     let mut providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (provider, model) in snap.assignment_models {
@@ -164,6 +175,9 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     let mut legacy_authors: BTreeMap<(String, i64), Vec<String>> = BTreeMap::new();
 
     for row in snap.rounds {
+        if let Some((target, _)) = targets.get(&row.run_id) {
+            pairing.observe(&row, target, &providers);
+        }
         let run_id = row.run_id;
         let Some((target, _)) = targets.get(&run_id) else {
             continue;
@@ -311,6 +325,59 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         &["target", "coder_provider", "coder_model"],
         &coders,
     );
+    for (labels, count) in &pairing.secondary {
+        *reviewers.entry(labels.clone()).or_default() += count;
+    }
+    for (name, help, label, data) in [
+        (
+            "kitchen_review_pairing_verdicts_total",
+            "Independent review decisions by pairing.",
+            "verdict",
+            &pairing.verdicts,
+        ),
+        (
+            "kitchen_review_findings_total",
+            "Review findings by pairing and severity.",
+            "severity",
+            &pairing.findings,
+        ),
+        (
+            "kitchen_review_overlap_total",
+            "Second opinion overlap by location.",
+            "match",
+            &pairing.overlap,
+        ),
+        (
+            "kitchen_review_escapes_total",
+            "Distinct published runs with each escape signal.",
+            "signal",
+            &pairing.escapes,
+        ),
+        (
+            "factory_review_escapes_total",
+            "Alias of kitchen_review_escapes_total.",
+            "signal",
+            &pairing.escapes,
+        ),
+    ] {
+        emit_u64(
+            &mut lines,
+            name,
+            help,
+            "counter",
+            &[
+                "target",
+                "coder_provider",
+                "coder_model",
+                "reviewer_provider",
+                "reviewer_model",
+                "role",
+                "independence",
+                label,
+            ],
+            data,
+        );
+    }
     emit_u64(
         &mut lines,
         "kitchen_review_assignments_total",
@@ -754,7 +821,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         &wt_state,
     );
 
-    Ok(lines.join("\n") + "\n")
+    Ok((lines.join("\n") + "\n", pairing.table(minimum_runs)))
 }
 
 const GATE_LANES: &[&str] = &["background", "exclusive", "ordinary"];
@@ -897,7 +964,7 @@ pub fn append_gate_pool_metrics(lines: &mut Vec<String>, pool_dir: Option<&Path>
     ));
 }
 
-fn model_labels(
+pub(crate) fn model_labels(
     actor: Option<&Value>,
     providers: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<(String, String)> {

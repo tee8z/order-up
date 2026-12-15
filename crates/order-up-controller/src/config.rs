@@ -430,6 +430,8 @@ impl BuzzSettings {
             );
         }
         Some(AgentPolicy {
+            floors: Vec::new(),
+            pairing: None,
             use_builder_policy: false,
             cooldown_hours: default_cooldown_hours(),
             default_order: enrolled.clone(),
@@ -543,6 +545,8 @@ pub fn parse_buzz_paseo_agents_policy(
         return None;
     }
     Some(AgentPolicy {
+        floors: Vec::new(),
+        pairing: None,
         use_builder_policy: false,
         cooldown_hours: default_cooldown_hours(),
         default_order: enrolled.clone(),
@@ -1006,9 +1010,48 @@ pub struct AgentPolicyDefaults {
     pub recon: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewFallback {
+    #[default]
+    TwoFreshReviews,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewFloor {
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub second_opinion: bool,
+    #[serde(default)]
+    pub below_other_provider: ReviewFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairingSettings {
+    pub followup_days: u32,
+    pub minimum_runs: u32,
+}
+
+impl Default for PairingSettings {
+    fn default() -> Self {
+        Self {
+            followup_days: 14,
+            minimum_runs: 20,
+        }
+    }
+}
+
+pub(crate) type ReviewAssignment = (AgentActor, ReviewIndependence);
+
 /// Reviewed provider/model enrollment policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPolicy {
+    #[serde(default)]
+    pub floors: Vec<ReviewFloor>,
+    #[serde(default)]
+    pub pairing: Option<PairingSettings>,
     #[serde(default)]
     pub use_builder_policy: bool,
     #[serde(default = "default_cooldown_hours")]
@@ -1032,6 +1075,8 @@ impl AgentPolicy {
         let raw = std::fs::read_to_string(path).ok()?;
         let mut policy: Self = toml::from_str(&raw).ok()?;
         if policy.use_builder_policy && policy.providers.is_empty() {
+            let local_floors = policy.floors;
+            let local_pairing = policy.pairing;
             let local_enrolled = policy.enrolled;
             let local_default_order = policy.default_order;
             let local_defaults = policy.defaults;
@@ -1039,6 +1084,12 @@ impl AgentPolicy {
             let local_recon_policy = policy.recon_policy;
             let builder_raw = std::fs::read_to_string(BUILDER_AGENT_POLICY_PATH).ok()?;
             policy = toml::from_str(&builder_raw).ok()?;
+            if !local_floors.is_empty() {
+                policy.floors = local_floors;
+            }
+            if local_pairing.is_some() {
+                policy.pairing = local_pairing;
+            }
             if !local_enrolled.is_empty() {
                 policy.enrolled = local_enrolled;
             }
@@ -1112,6 +1163,8 @@ impl Default for AgentPolicy {
             },
         );
         Self {
+            floors: Vec::new(),
+            pairing: None,
             use_builder_policy: false,
             cooldown_hours: default_cooldown_hours(),
             default_order: vec!["codex".to_owned(), "claude".to_owned()],
@@ -1501,6 +1554,69 @@ impl AgentPolicy {
         ))
     }
 
+    /// Keep the primary assignment and its pin. A mixed floor pairs it with
+    /// the author's model when eligible, or another enrolled model if the
+    /// primary already uses the author's model.
+    pub(crate) fn review_plan(
+        &self,
+        target: &str,
+        prefs: &AgentPreferences,
+        available: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        author: &AgentActor,
+        family: Option<&str>,
+    ) -> Result<(ReviewAssignment, Option<ReviewAssignment>)> {
+        let primary = self.select_reviewer(prefs, available, cooldowns, author, family)?;
+        let Some(floor) = self
+            .floors
+            .iter()
+            .find(|f| f.second_opinion && f.targets.iter().any(|t| t == target))
+        else {
+            return Ok((primary, None));
+        };
+        if floor.below_other_provider == ReviewFallback::TwoFreshReviews {
+            let second = (primary.1 != ReviewIndependence::OtherProvider).then(|| primary.clone());
+            return Ok((primary, second));
+        }
+        let mut second = primary.clone();
+        let mut alternate = prefs.clone();
+        if primary.1 == ReviewIndependence::FreshSession {
+            // Explicit primary pins still apply. Try other enrolled providers,
+            // then another model on the same subscription.
+            alternate.reviewer = None;
+            alternate.review_models.clear();
+            for (name, spec) in &self.providers {
+                if let Some(model) = spec.models.iter().find(|model| {
+                    !self.same_model(
+                        &AgentActor {
+                            provider: name.clone(),
+                            model: (*model).clone(),
+                        },
+                        author,
+                        family,
+                    )
+                }) {
+                    alternate.review_models.insert(name.clone(), model.clone());
+                }
+            }
+        } else {
+            alternate.reviewer = Some(author.provider.clone());
+            alternate
+                .review_models
+                .insert(author.provider.clone(), author.model.clone());
+        }
+        if let Ok(candidate) =
+            self.select_reviewer(&alternate, available, cooldowns, author, family)
+        {
+            if (candidate.1 == ReviewIndependence::FreshSession)
+                != (primary.1 == ReviewIndependence::FreshSession)
+            {
+                second = candidate;
+            }
+        }
+        Ok((primary, Some(second)))
+    }
+
     pub fn preferred_model(&self, provider: &str, prefs: &AgentPreferences) -> Option<String> {
         let spec = self.providers.get(provider)?;
         if let Some(chosen) = prefs.models.get(provider) {
@@ -1796,6 +1912,8 @@ mod tests {
             },
         );
         let policy = AgentPolicy {
+            floors: Vec::new(),
+            pairing: None,
             use_builder_policy: false,
             cooldown_hours: 4,
             default_order: vec!["codex".to_owned(), "claude".to_owned()],
@@ -2305,5 +2423,71 @@ review_model = "gpt-6.3-astra"
         )
         .unwrap();
         assert!(ControllerConfig::from_json_file(&rel_cfg_path).is_err());
+    }
+}
+
+#[cfg(test)]
+mod review_pairing_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_pairs_models_and_falls_back_without_an_alternate() {
+        let mut policy = AgentPolicy::load_from_path(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kitchen/agents.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            policy.floors[0].below_other_provider,
+            ReviewFallback::TwoFreshReviews
+        );
+        let prefs = policy.effective_preferences(None);
+        let available = policy.enrolled_providers();
+        let author = policy
+            .select_coder(&prefs, &available, &BTreeSet::new())
+            .unwrap();
+        let plan = |p: &AgentPolicy, available: &BTreeSet<String>| {
+            p.review_plan(
+                "keymeld",
+                &prefs,
+                available,
+                &BTreeSet::new(),
+                &author,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(plan(&policy, &available).1.is_none());
+        policy.floors[0].below_other_provider = ReviewFallback::Mixed;
+        let (first, second) = plan(&policy, &available);
+        assert_eq!(first.1, ReviewIndependence::OtherProvider);
+        assert_eq!(
+            second.unwrap(),
+            (author.clone(), ReviewIndependence::FreshSession)
+        );
+        let only = BTreeSet::from([author.provider.clone()]);
+        let (first, second) = plan(&policy, &only);
+        assert_eq!(first.1, ReviewIndependence::OtherModel);
+        assert_eq!(second.unwrap().0, author);
+        // A same-model primary must keep its pin. The second review can
+        // still use another model from the same subscription.
+        let mut pinned = prefs.clone();
+        pinned.reviewer = Some(author.provider.clone());
+        pinned
+            .review_models
+            .insert(author.provider.clone(), author.model.clone());
+        let (pinned_first, pinned_second) = policy
+            .review_plan("keymeld", &pinned, &only, &BTreeSet::new(), &author, None)
+            .unwrap();
+        assert_eq!(
+            pinned_first,
+            (author.clone(), ReviewIndependence::FreshSession)
+        );
+        assert_eq!(pinned_second, Some(first));
+        let provider = policy.providers.get_mut(&author.provider).unwrap();
+        provider.models = vec![author.model.clone()];
+        provider.review_model = None;
+        let (first, second) = plan(&policy, &only);
+        assert_eq!(first.1, ReviewIndependence::FreshSession);
+        assert_eq!(Some(first), second);
     }
 }

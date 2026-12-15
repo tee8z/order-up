@@ -202,6 +202,14 @@ pub async fn watch_open_prs(
                             }),
                         );
                     }
+                    // Retain failed checks also when a rerun already exists.
+                    for check in ci_report.groups.values().flatten().filter(|c| {
+                        c.status == "COMPLETED" && c.conclusion.as_deref() == Some("FAILURE")
+                    }) {
+                        checks.entry(check.database_id.to_string()).or_insert_with(||json!({
+                            "completed":check.completed_at, "name":check.name, "url":check.details_url
+                        }));
+                    }
                     let checks_json = serde_json::to_string(&checks)?;
                     let _ = db
                         .upsert_pr_ci_observation(UpsertPrCiObservationRequest {
