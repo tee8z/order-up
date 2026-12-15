@@ -10,7 +10,7 @@ The shell includes Cargo Machete, Cargo Deny and Cargo Audit. The first audit ne
 
 For manual setup, install the [pinned Rust toolchain](rust-toolchain.toml), Git, Gitleaks, DuckDB development files, `just`, ripgrep, Node.js 22 and npm.
 Install `cargo-machete`, `cargo-deny` and `cargo-audit` for dependency checks. Run `npm ci --prefix plugin` to use local plugin tools without Nix.
-Use `just check` for Rust changes and `just plugin` for plugin changes. Shared builder operators should follow the [activation runbook](kitchen/ACTIVATION.md).
+Use `just check` for Rust changes and `just plugin` for plugin changes. Shared builder operators should follow the [activation runbook](docs/nixos.md).
 
 ```sh
 nix develop
@@ -77,5 +77,5 @@ just flake-all
 
 - Open pull requests against `main` from a feature branch using conventional commit messages (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
 - Keep commits focused and signed. Avoid mixing unrelated refactors with bug fixes.
-- Update [README.md](README.md), [ORDER-UP.md](ORDER-UP.md), or [plugin/OVERVIEW.md](plugin/OVERVIEW.md) when adding routes, CLI flags, or configuration keys, and verify with `just doc-check`.
+- Update [README.md](README.md), [operations guide](docs/operations.md), or [plugin/OVERVIEW.md](plugin/OVERVIEW.md) when adding routes, CLI flags, or configuration keys, and verify with `just doc-check`.
 - Never commit credentials, private keys, internal IPs, or personal environment paths.

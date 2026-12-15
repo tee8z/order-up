@@ -1,7 +1,7 @@
 ------------------------ MODULE SpeculativeLanes ------------------------
 (***************************************************************************)
 (* Model of the Land Queue speculative-lane train (`land_speculative_lanes`*)
-(* >= 2).  It follows the code, not only ORDER-UP.md:                      *)
+(* >= 2).  See docs/operations.md for the operator workflow.                *)
 (*                                                                         *)
 (*   plan_speculative_train      -> StartTrain                             *)
 (*   verify_land_commit (lane)   -> LaneFinish / LaneErr / LaneCancel      *)

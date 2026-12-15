@@ -2,7 +2,7 @@
 
 Install `plugin/` in Paseo (`>=0.17.3 <0.22.0`). The plugin ID is `lific-inbox`.
 Set `ORDER_UP_SERVER_API=http://127.0.0.1:8741` on the daemon. Give each connected host a distinct `ORDER_UP_HOST_ALIAS`.
-See [hosted setup](../docs/buzz-paseo.md) for containers.
+See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fleet.md) for activity across hosts.
 
 ## Daily workflow
 
