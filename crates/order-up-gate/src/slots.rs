@@ -269,6 +269,9 @@ pub struct MatchRule {
     pub unit: Option<String>,
 }
 
+mod backfill;
+pub use backfill::Backfill;
+
 /// Validated gate admission policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatePolicy {
@@ -276,6 +279,7 @@ pub struct GatePolicy {
     pub classes: BTreeMap<String, GateClass>,
     pub rules: Vec<MatchRule>,
     pub timeouts: TimeoutPolicy,
+    pub backfill: Backfill,
 }
 
 impl GatePolicy {
@@ -296,6 +300,7 @@ impl GatePolicy {
             classes,
             rules: Vec::new(),
             timeouts: TimeoutPolicy::default(),
+            backfill: Backfill::default(),
         }
     }
 
@@ -516,6 +521,12 @@ pub fn validate_policy(raw: &toml::Value) -> Result<GatePolicy> {
         classes,
         rules,
         timeouts,
+        backfill: root
+            .get("backfill")
+            .cloned()
+            .map(toml::Value::try_into)
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
@@ -701,6 +712,7 @@ pub fn bump_marker(home: &Path, owner: &str) -> PathBuf {
 pub enum AdmitError {
     /// Capacity, conflict, or queue turn blocked admission (`BlockingIOError`).
     Blocked(String),
+    Shadow(Option<u64>),
     /// Bumpable running work was asked to yield (`BumpRequested`).
     BumpRequested(String),
     /// Unrecoverable error (`RuntimeError` / `ValueError` / `OSError`).
@@ -711,6 +723,7 @@ impl std::fmt::Display for AdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Blocked(msg) | Self::BumpRequested(msg) => f.write_str(msg),
+            Self::Shadow(_) => f.write_str("Shadow backfill candidate"),
             Self::Fatal(err) => write!(f, "{err}"),
         }
     }
@@ -740,6 +753,7 @@ impl GateRequestGuard {
 impl Drop for GateRequestGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("passed"));
     }
 }
 
@@ -893,6 +907,7 @@ pub fn waiting(directory: &Path) -> Vec<(PathBuf, Map<String, Value>)> {
             }
             Ok(true) => {
                 let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(path.with_extension("passed"));
             }
             Err(_) => {}
         }
@@ -1178,6 +1193,8 @@ pub struct GateBudgetGuard {
     _claim_file: File,
     _legacy: LegacyLocksGuard,
     pub shape: (usize, usize, usize),
+    pub backfilled: bool,
+    pub window_secs: Option<u64>,
 }
 
 impl Drop for GateBudgetGuard {
@@ -1329,52 +1346,76 @@ pub fn claim_stage_budget(
     let policy = load_policy(None, false).map_err(AdmitError::Fatal)?;
     let default_priority = policy.default_priority();
 
-    let admit =
-        |running: &[Map<String, Value>]| -> std::result::Result<(usize, usize, usize), AdmitError> {
-            if running.iter().any(|item| conflicts(&current, item)) {
-                return Err(AdmitError::Blocked(
-                    "This repository or build directory already has a running gate".to_string(),
-                ));
-            }
-            let has_background = running
-                .iter()
-                .any(|item| str_field(item, "lane") == Some("background"));
-            if str_field(&current, "lane") == Some("background") && has_background {
-                return Err(AdmitError::Blocked(
-                    "The background lane is occupied".to_string(),
-                ));
-            }
-            if str_field(&current, "lane") == Some("ordinary")
-                && has_background
-                && !small_request(&current)
+    let admit = |running: &[Map<String, Value>]| {
+        if running.iter().any(|item| conflicts(&current, item)) {
+            return Err(AdmitError::Blocked(
+                "This repository or build directory already has a running gate".to_string(),
+            ));
+        }
+        let has_background = running
+            .iter()
+            .any(|item| str_field(item, "lane") == Some("background"));
+        if str_field(&current, "lane") == Some("background") && has_background {
+            return Err(AdmitError::Blocked(
+                "The background lane is occupied".to_string(),
+            ));
+        }
+        if str_field(&current, "lane") == Some("ordinary")
+            && has_background
+            && !small_request(&current)
+        {
+            return Err(AdmitError::Blocked(
+                "Only small checks share the reserved lane with background work".to_string(),
+            ));
+        }
+        let plan = match check_turn(&directory, request, running, &current, default_priority) {
+            Ok(()) => None,
+            Err(err @ AdmitError::Blocked(_))
+                if running.len() == active.len()
+                    && small_request(&current)
+                    && pool_mem == SHARED_MAX_GB
+                    && pool_jobs == SHARED_MAX_JOBS
+                    && max_claims == Some(MAX_GATES)
+                    && policy.backfill != Backfill::Off =>
             {
-                return Err(AdmitError::Blocked(
-                    "Only small checks share the reserved lane with background work".to_string(),
-                ));
+                let Some(path) = request else { return Err(err) };
+                Some(
+                    backfill::plan(
+                        &policy,
+                        &waiting(&directory),
+                        path,
+                        running,
+                        &current,
+                        unix_timestamp_f64(),
+                    )
+                    .ok_or(err)?,
+                )
             }
-            check_turn(&directory, request, running, &current, default_priority)?;
-            if let Some(max) = max_claims
-                && running.len() >= max
-            {
-                let msg = if max == 2 {
-                    "Both gate slots are occupied".to_string()
-                } else {
-                    format!("All {max} gate slots are occupied")
-                };
-                return Err(AdmitError::Blocked(msg));
-            }
-            let used_mem: usize = running.iter().map(|i| usize_field(i, "mem_gb")).sum();
-            let used_jobs: usize = running.iter().map(|i| usize_field(i, "jobs")).sum();
-            shape_request(
-                stage,
-                pool_mem.saturating_sub(used_mem),
-                pool_jobs.saturating_sub(used_jobs),
-                pool_mem,
-                pool_jobs,
-            )
+            Err(err) => return Err(err),
         };
+        if let Some(max) = max_claims
+            && running.len() >= max
+        {
+            let msg = if max == 2 {
+                "Both gate slots are occupied".to_string()
+            } else {
+                format!("All {max} gate slots are occupied")
+            };
+            return Err(AdmitError::Blocked(msg));
+        }
+        let used_mem: usize = running.iter().map(|i| usize_field(i, "mem_gb")).sum();
+        let used_jobs: usize = running.iter().map(|i| usize_field(i, "jobs")).sum();
+        shape_request(
+            stage,
+            pool_mem.saturating_sub(used_mem),
+            pool_jobs.saturating_sub(used_jobs),
+            pool_mem,
+            pool_jobs,
+        )
+        .map(|shape| (shape, plan))
+    };
 
-    let (shards, mem_gb, jobs) = match admit(&active) {
+    let ((shards, mem_gb, jobs), plan) = match admit(&active) {
         Ok(shape) => shape,
         Err(AdmitError::Blocked(blocked_msg)) => {
             let current_bumps: HashSet<&str> = current
@@ -1437,6 +1478,12 @@ pub fn claim_stage_budget(
 
     let legacy = acquire_legacy_locks(home, true)?;
 
+    if let Some(p) = &plan {
+        if policy.backfill == Backfill::Shadow {
+            return Err(AdmitError::Shadow(p.window));
+        }
+        p.commit().map_err(|e| AdmitError::Fatal(e.into()))?;
+    }
     let claim_path = directory.join(format!(
         "claim-{}-{}.json",
         std::process::id(),
@@ -1479,6 +1526,8 @@ pub fn claim_stage_budget(
         _claim_file: claim_file,
         _legacy: legacy,
         shape: (shards, mem_gb, jobs),
+        backfilled: plan.is_some(),
+        window_secs: plan.and_then(|p| p.window),
     })
 }
 

@@ -44,6 +44,7 @@ fn arb_record() -> impl Strategy<Value = Record> {
                 order_up_run: None,
                 owner: None,
                 queued_at: Some(ts),
+                typical_secs: None,
                 admitted_at: Some(ts + 5.0),
                 order: None,
             },

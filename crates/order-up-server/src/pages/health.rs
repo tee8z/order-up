@@ -128,6 +128,66 @@ fn render_gantt(report: &HealthReport) -> Markup {
     }
 }
 
+fn render_scheduling(report: &HealthReport) -> Markup {
+    let s = &report.scheduling;
+    html! {
+        section class="panel section" {
+            h2 { "Gate scheduling" }
+            @if !s.starts.is_empty() {
+                p { (s.free_slots) " shared slots free · " (format!("{:.1}",s.free_gib)) " GiB and " (s.free_jobs) " jobs unclaimed" }
+                details open {
+                    summary { "Estimated starts in priority order" }
+                    ol {
+                        @for item in &s.starts {
+                            li { (item.project) " · " (item.class) " · "
+                                @if let Some(at)=item.start_at { "in " (fmt_mins((at-report.now)/60.)) }
+                                @else { "unknown" }
+                            }
+                        }
+                    }
+                    p class="subtitle" { "Estimates use median runtimes and shared capacity. Locks and new arrivals can change the order." }
+                }
+            } @else { p { "No gates waiting" } }
+            p {
+                (format!("{:.1}",s.head_wait_minutes)) " gate-minutes behind older capacity requests · "
+                (s.shadow_candidates) " shadow candidates · " (s.backfilled) " admitted early"
+            }
+            @if s.predictions>0 {
+                p { "Median absolute runtime error " (fmt_opt_mins(s.median_error_minutes))
+                    " · " (s.within_p90) " of " (s.predictions) " finished within their p90 estimate" }
+            }
+            @if s.timed_completed>0 {
+                p { (s.within_window) " of " (s.timed_completed) " timed candidates ran within the predicted opening." }
+            }
+            @if !s.groups.is_empty() {
+                div class="table-wrap" {
+                    table class="data" {
+                        thead { tr {
+                            th { "Project" } th { "Class" } th { "Finished" }
+                            th { "Wait p50" } th { "Wait p95" } th { "Requested / peak GiB" }
+                        } }
+                        tbody {
+                            @for g in &s.groups {
+                                tr {
+                                    td { (g.project) } td { (g.class) } td { (g.gates) }
+                                    td { (fmt_opt_mins(g.wait_p50)) } td { (fmt_opt_mins(g.wait_p95)) }
+                                    td {
+                                        @if let (Some(req),Some(peak))=(g.mean_request_gib,g.mean_peak_gib) {
+                                            (format!("{req:.2} / {peak:.2} ({} samples)",g.peak_samples))
+                                        } @else { "—" }
+                                        @if let Some(advice)=&g.advice { div { (advice) } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                p class="subtitle" { "Memory averages include only runs with a recorded cgroup peak." }
+            }
+        }
+    }
+}
+
 /// Renders the `/health` page body.
 pub fn render_health(report: &HealthReport) -> Markup {
     let eff_cls = match report.flow_efficiency_pct {
@@ -204,6 +264,7 @@ pub fn render_health(report: &HealthReport) -> Markup {
         }
 
         (stat_strip(&stats))
+        (render_scheduling(report))
 
         section class="panel section" {
             h2 { "Last " (report.timeline_hours) "h builder swimlane" }
@@ -1037,6 +1098,27 @@ pub async fn json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduling_shows_capacity_and_escapes_queued_projects() {
+        let mut report =
+            order_up_board::health::build(&[], &Default::default(), &[], 100., 24, None, None);
+        assert!(render_scheduling(&report)
+            .into_string()
+            .contains("No gates waiting"));
+        report
+            .scheduling
+            .starts
+            .push(order_up_board::health::StartEstimate {
+                project: "<repo>".into(),
+                class: "normal".into(),
+                start_at: None,
+            });
+        let page = render_scheduling(&report).into_string();
+        assert!(page.contains("3 shared slots free"));
+        assert!(page.contains("&lt;repo&gt;"));
+        assert!(page.contains("unknown"));
+    }
 
     #[test]
     fn rule_promotion_form_posts_only_target_and_evidence_id() {

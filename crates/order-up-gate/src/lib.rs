@@ -3,6 +3,7 @@
 
 pub mod builder_slot;
 pub mod cleanup;
+mod forecast;
 pub mod gate;
 pub mod history;
 pub mod job_tools;
