@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -27,6 +28,19 @@ pub enum MirrorLockMode {
 pub enum RebaseOutcome {
     Clean { new_head: String },
     Conflict { detail: String },
+}
+
+/// A verified candidate can be squash-merged under a different commit SHA.
+#[derive(Debug)]
+pub struct VerifiedPrTree {
+    pub number: u64,
+    pub base: String,
+    pub tree: String,
+}
+
+fn is_pr_subject(subject: &str, pr: u64) -> bool {
+    subject.ends_with(&format!("(#{pr})"))
+        || subject.starts_with(&format!("Merge pull request #{pr} "))
 }
 
 /// Parameters for [`GitOps::rebase_onto`].
@@ -155,6 +169,51 @@ impl GitOps {
         .await
     }
 
+    /// Match recent first-parent commits against both sides of a verified change.
+    /// A PR number in a commit body or a stale receipt alone cannot select a title.
+    pub async fn verified_pr_titles(
+        &self,
+        repo: &Path,
+        candidates: &[VerifiedPrTree],
+    ) -> AdapterResult<BTreeMap<u64, String>> {
+        let mut titles = BTreeMap::new();
+        if candidates.is_empty() {
+            return Ok(titles);
+        }
+        let history = self
+            .run_git(
+                repo,
+                &[
+                    "log",
+                    "--first-parent",
+                    "--max-count=200",
+                    "--format=%T%x09%P%x09%s",
+                    "HEAD",
+                ],
+                Duration::from_secs(30),
+            )
+            .await?;
+        for line in history.lines() {
+            let mut fields = line.splitn(3, '\t');
+            let (Some(tree), Some(parents), Some(subject)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let Some(parent) = parents.split_whitespace().next() else {
+                continue;
+            };
+            for pr in candidates {
+                if tree == pr.tree && parent == pr.base && is_pr_subject(subject, pr.number) {
+                    titles
+                        .entry(pr.number)
+                        .or_insert_with(|| subject.to_owned());
+                }
+            }
+        }
+        Ok(titles)
+    }
+
     /// Find a first-parent merge or squash that mentions this PR and
     /// changed the cited source file. Exclude unrelated body references.
     pub async fn pr_touched_file(&self, repo: &Path, pr: u64, file: &str) -> AdapterResult<bool> {
@@ -176,11 +235,7 @@ impl GitOps {
                 Duration::from_secs(30),
             )
             .await?;
-        let squash = format!("(#{pr})");
-        let merge = format!("Merge pull request #{pr} ");
-        Ok(subjects
-            .lines()
-            .any(|s| s.ends_with(&squash) || s.starts_with(&merge)))
+        Ok(subjects.lines().any(|s| is_pr_subject(s, pr)))
     }
 
     pub async fn status_porcelain(&self, repo: &Path) -> AdapterResult<String> {

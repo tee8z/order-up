@@ -9242,7 +9242,7 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
     close_writer(h_fail.writer).await;
 }
 
-async fn discovery_harness() -> TestHarness {
+async fn discovery_without_runs() -> TestHarness {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
         MockVerifier::new(true),
@@ -9269,6 +9269,11 @@ async fn discovery_harness() -> TestHarness {
         "pub fn valid(_: &str) -> bool { true }",
         "add client",
     );
+    h
+}
+
+async fn discovery_harness() -> TestHarness {
+    let h = discovery_without_runs().await;
     seed_discovery_fix(&h, 17).await;
     h
 }
@@ -9402,6 +9407,130 @@ async fn discovery_retires_a_deleted_pending_proposal_and_reviews_later_merges()
     assert_eq!(later.len(), 1);
     assert!(later[0].title.ends_with("#18"));
     assert_eq!(later[0].waits.len(), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn discovery_checks_queue_receipts_against_git_before_asking_for_a_review() {
+    use order_up_core::land_queue::{LandQueueState, VerificationReceiptSource, VerificationTier};
+    use order_up_db::{
+        EnqueueLandOutcome, EnqueueLandRequest, RecordVerificationReceiptRequest,
+        UpdateLandQueueStateRequest,
+    };
+
+    let h = discovery_without_runs().await;
+    let monday = time::macros::datetime!(2026-12-14 18:00 UTC);
+    let day = time::Duration::days(1);
+    h.db.set_setting("schedule".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+
+    // Each squash matches a single receipt except for the field under test.
+    // The PR head itself is not the commit that landed on main.
+    for pr in [18, 19, 20, 21, 22, 23, 24, 25, 26, 17] {
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "main"]);
+        let subject = if pr == 18 {
+            "fix: unrelated (#180)".into()
+        } else {
+            format!("fix: reject blank IDs (#{pr})")
+        };
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "src/first.rs",
+            &format!("pub fn valid(id: &str) -> bool {{ !id.is_empty() }} // {pr}"),
+            &format!("{subject}\n\nPRIVATE_BODY (#{pr})"),
+        );
+        let tree = git_stdout(&h.bare_repo, &["rev-parse", "main^{tree}"]);
+        let head = format!("{pr:040x}");
+        let EnqueueLandOutcome::Queued(entry) =
+            h.db.enqueue_land_pr(EnqueueLandRequest {
+                target_id: "demo".into(),
+                repository: "example/demo".into(),
+                pr_number: pr,
+                pr_url: format!("https://github.com/example/demo/pull/{pr}"),
+                branch: format!("PRIVATE_BRANCH_{pr}"),
+                base_branch: if pr == 24 { "other" } else { "main" }.into(),
+                queued_head: "f".repeat(40),
+                patch_id: None,
+                run_id: None,
+                queued_by: "PRIVATE_OWNER".into(),
+                depends_on_pr: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a new queue entry")
+        };
+        if pr != 25 {
+            let mut receipt = RecordVerificationReceiptRequest {
+                target_id: "demo".into(),
+                repository: "example/demo".into(),
+                base_sha: base,
+                commit_sha: head.clone(),
+                tree_sha: tree,
+                policy_hash: "PRIVATE_POLICY".into(),
+                profile_hash: "PRIVATE_PROFILE".into(),
+                tier: VerificationTier::Pr,
+                source: VerificationReceiptSource::LandQueue,
+                patch_id: None,
+                changed_paths: vec!["src/first.rs".into()],
+                passed_stages: vec!["test".into()],
+                scope_json: r#"{"note":"PRIVATE_SCOPE"}"#.into(),
+                run_id: None,
+                pr_number: Some(pr),
+            };
+            match pr {
+                19 => receipt.base_sha = "0".repeat(40),
+                20 => receipt.tree_sha = "0".repeat(40),
+                21 => receipt.target_id = "other".into(),
+                22 => receipt.commit_sha = entry.queued_head,
+                23 => receipt.changed_paths = vec!["src/first.rs.bak".into()],
+                _ => {}
+            }
+            h.db.record_verification_receipt(receipt).await.unwrap();
+        }
+        h.db.update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: if pr == 26 {
+                LandQueueState::Dequeued
+            } else {
+                LandQueueState::Merged
+            },
+            rebased_head: Some(head),
+            patch_id: None,
+            reason: Some("PRIVATE_REASON".into()),
+            failing_checks: None,
+            batch_id: None,
+            failure_card: None,
+        })
+        .await
+        .unwrap();
+        if pr == 26 {
+            h.controller.run_scheduled_triage(monday, true).await;
+            assert!(h.paseo.review_prompts.lock().unwrap().is_empty());
+            assert!(discovery_proposals(&h).is_empty());
+        }
+    }
+    h.controller.run_scheduled_triage(monday + day, true).await;
+    h.controller
+        .run_scheduled_triage(monday + day * 2, true)
+        .await;
+    let prompts = h.paseo.review_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(!prompts[0].contains("PRIVATE_"));
+    let (_, data) = prompts[0].split_once("Data: ").unwrap();
+    let context: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(
+        context["merged"],
+        json!({"17":"fix: reject blank IDs (#17)"})
+    );
+    assert_eq!(context["reviewed_assumptions"], json!({}));
+    let proposals = discovery_proposals(&h);
+    assert_eq!(proposals.len(), 1);
+    assert!(proposals[0].title.ends_with("#17"));
+    assert_eq!(proposals[0].waits.len(), 1);
     close_writer(h.writer).await;
 }
 
