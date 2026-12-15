@@ -605,6 +605,22 @@ async fn reviewed_assumptions_follow_only_the_current_target_attempt_and_head() 
         None
     );
 
+    for (suffix, expected) in [
+        ("/", evidence.pr_url.as_deref()),
+        ("//", None),
+        ("/files", None),
+        ("?query=1", None),
+        ("#fragment", None),
+    ] {
+        sqlx::query("UPDATE runs SET pr_url = ? WHERE id = 'run-1'")
+            .bind(format!("https://github.com/Example/Demo/pull/999{suffix}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let updated = lookup().await.unwrap().unwrap();
+        assert_eq!(updated.pr_url.as_deref(), expected, "suffix {suffix}");
+    }
+
     conn.execute("UPDATE runs SET stage = 'closed', pr_url = 'file:///private'")
         .await
         .unwrap();
