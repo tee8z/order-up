@@ -23,11 +23,31 @@ pub enum MirrorLockMode {
     Exclusive,
 }
 
+/// Maximum bytes of conflict hunk diff retained from a failed rebase before aborting.
+const MAX_CONFLICT_DIFF_BYTES: usize = 8192;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... (truncated)", &s[..end])
+}
+
 /// Result of attempting a clean rebase onto an updated base branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebaseOutcome {
-    Clean { new_head: String },
-    Conflict { detail: String },
+    Clean {
+        new_head: String,
+    },
+    Conflict {
+        detail: String,
+        conflicting_files: Vec<String>,
+        conflict_diff: String,
+    },
 }
 
 /// A verified candidate can be squash-merged under a different commit SHA.
@@ -598,14 +618,120 @@ impl GitOps {
                 Ok(RebaseOutcome::Clean { new_head })
             }
             Err(err) => {
+                let conflicting_files: Vec<String> = self
+                    .run_git(
+                        repo,
+                        &["diff", "--name-only", "--diff-filter=U"],
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .ok()
+                    .map(|out| {
+                        let mut files: Vec<String> = out
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        files.sort();
+                        files.dedup();
+                        files
+                    })
+                    .unwrap_or_default();
+                let conflict_diff = self
+                    .run_git(repo, &["diff", "--no-color"], Duration::from_secs(10))
+                    .await
+                    .ok()
+                    .map(|raw| truncate_utf8(&raw, MAX_CONFLICT_DIFF_BYTES))
+                    .unwrap_or_default();
                 let _ = self
                     .run_git(repo, &["rebase", "--abort"], Duration::from_secs(30))
                     .await;
                 Ok(RebaseOutcome::Conflict {
                     detail: err.to_string(),
+                    conflicting_files,
+                    conflict_diff,
                 })
             }
         }
+    }
+
+    /// Return up to `max_count` one-line commit summaries in `from..to`.
+    pub async fn log_oneline_range(
+        &self,
+        repo: &Path,
+        from: &str,
+        to: &str,
+        max_count: usize,
+    ) -> AdapterResult<Vec<String>> {
+        if max_count == 0 {
+            return Ok(Vec::new());
+        }
+        let range = format!("{from}..{to}");
+        let max_arg = format!("-n{max_count}");
+        let out = self
+            .run_git(
+                repo,
+                &["log", "--no-decorate", "--oneline", &max_arg, &range],
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// Return a bounded `--no-color` diff excerpt between `from` and `to` scoped to `paths`.
+    pub async fn diff_excerpt_for_paths(
+        &self,
+        repo: &Path,
+        from: &str,
+        to: &str,
+        paths: &[String],
+        max_bytes: usize,
+    ) -> AdapterResult<String> {
+        if paths.is_empty() || max_bytes == 0 {
+            return Ok(String::new());
+        }
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "diff".into(),
+            "--no-color".into(),
+            "--unified=3".into(),
+            from.to_owned(),
+            to.to_owned(),
+            "--".into(),
+        ];
+        args.extend(paths.iter().cloned());
+        let spec = CommandSpec::new(&self.git_bin, args).with_timeout(Duration::from_secs(15));
+        let out = run_checked(self.runner.as_ref(), spec).await?;
+        Ok(truncate_utf8(&out.stdout_utf8()?, max_bytes))
+    }
+
+    /// Fetch a commit or branch from `remote_url` into a local ref (e.g., `refs/order-up/prior-head`).
+    pub async fn fetch_ref_to_local(
+        &self,
+        repo: &Path,
+        remote_url: &str,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> AdapterResult<()> {
+        let refspec = format!("+{remote_ref}:{local_ref}");
+        self.run_git(
+            repo,
+            &["fetch", "--no-tags", remote_url, &refspec],
+            Duration::from_secs(60),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Refresh or atomically initialize a bare mirror for `(target_id, repository, branch)`.

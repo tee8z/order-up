@@ -33,7 +33,8 @@ use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
 use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
 use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
-use order_up_core::config::{MergeMethod, ProjectRegistry, TargetProfile};
+use order_up_core::assumptions::parse_assumptions;
+use order_up_core::config::{MergeMethod, ProjectRegistry, RuntimeMode, TargetProfile};
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{
     bisect_batch, can_land_verified_batch_member, can_promote_speculative_lane,
@@ -42,15 +43,17 @@ use order_up_core::land_queue::{
     resolve_speculative_train, retry_command_for_stage, scrub_secrets, uncovered_batch_stages,
     CoalesceDecision, CulpritPlan, ExecErrorDecision, FailureCard, FailureKind, LandQueueEntry,
     LandQueueState, ParentPrState, SpeculativeLaneOutcome, SpeculativeLaneState, StackDecision,
-    VerificationReceiptSource, VerificationTier,
+    VerificationReceiptSource, VerificationTier, MAX_CONFLICT_RECOVERIES,
 };
+use order_up_core::lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK};
 use order_up_core::test_health::{
     decide_flaky_retry, extract_failing_tests_from_log, summarize_test_health, FlakyRetryDecision,
     TestHealthStatus,
 };
 use order_up_db::{
-    OrderUpWriteDb, RecordSpeculativeLaneRequest, RecordTestOutcomeRequest,
-    RecordVerificationReceiptRequest, UpdateLandQueueStateRequest,
+    OrderUpWriteDb, QueueLandConflictOutcome, QueueLandConflictRecoveryRequest,
+    RecordSpeculativeLaneRequest, RecordTestOutcomeRequest, RecordVerificationReceiptRequest,
+    UpdateLandQueueStateRequest,
 };
 
 use crate::config::ControllerConfig;
@@ -2150,14 +2153,23 @@ async fn process_single_entry(
                 }
                 new_head
             }
-            RebaseOutcome::Conflict { detail } => {
-                dequeue_entry(
+            RebaseOutcome::Conflict {
+                detail,
+                conflicting_files,
+                conflict_diff,
+            } => {
+                handle_direct_rebase_conflict(
                     deps,
+                    profile,
                     entry,
-                    FailureKind::Conflict,
-                    format!("REBASE_CONFLICT: {detail}"),
-                    Vec::new(),
-                    true,
+                    &work_dir,
+                    &old_base,
+                    &latest_base,
+                    &pr_head,
+                    &detail,
+                    conflicting_files,
+                    conflict_diff,
+                    false,
                 )
                 .await;
                 return Ok(AdvanceOutcome::Dequeued);
@@ -2933,16 +2945,37 @@ async fn process_batch(
                         expected_tree,
                     });
                 }
-                RebaseOutcome::Conflict { detail } => {
-                    dequeue_entry(
-                        deps,
-                        entry,
-                        FailureKind::Conflict,
-                        format!("REBASE_CONFLICT in batch: {detail}"),
-                        Vec::new(),
-                        true,
-                    )
-                    .await;
+                RebaseOutcome::Conflict {
+                    detail,
+                    conflicting_files,
+                    conflict_diff,
+                } => {
+                    if stacked.is_empty() {
+                        handle_direct_rebase_conflict(
+                            deps,
+                            profile,
+                            entry,
+                            &work_dir,
+                            &old_base,
+                            &latest_base,
+                            &pr_head,
+                            &detail,
+                            conflicting_files,
+                            conflict_diff,
+                            true,
+                        )
+                        .await;
+                    } else {
+                        dequeue_entry(
+                            deps,
+                            entry,
+                            FailureKind::Conflict,
+                            format!("REBASE_CONFLICT in batch: {detail}"),
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                    }
                     report.dequeued += 1;
                 }
             }
@@ -5056,6 +5089,437 @@ async fn dequeue_entry_with_card(
     }
 }
 
+const MAX_CONFLICT_FILES: usize = 32;
+const MAX_BASE_MOVED_COMMITS: usize = 15;
+const MAX_CONFLICT_DIFF_EXCERPT_BYTES: usize = 6144;
+const MAX_BASE_CONFLICT_DIFF_BYTES: usize = 4096;
+const MAX_PRIOR_FINDINGS: usize = 12;
+const MAX_PRIOR_ASSUMPTIONS: usize = 10;
+
+/// Structured, bounded context persisted on a `rounds(kind='land_conflict')` row when
+/// The Pass detects a direct rebase conflict against the base branch for a
+/// controller-owned PR and schedules a bounded, strike-free conflict-resolution attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LandConflictContext {
+    pub pr_number: u64,
+    pub pr_url: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub from_head: String,
+    pub from_base: String,
+    pub target_base: String,
+    pub queued_by: String,
+    pub recovery_index: u32,
+    pub max_recoveries: u32,
+    #[serde(default)]
+    pub conflicting_files: Vec<String>,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub base_moved_commits: Vec<String>,
+    #[serde(default)]
+    pub conflict_diff: String,
+    #[serde(default)]
+    pub base_conflicting_diff: String,
+    #[serde(default)]
+    pub prior_findings: Vec<String>,
+    #[serde(default)]
+    pub prior_assumptions: Vec<String>,
+}
+
+fn clamp_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... (truncated)", &raw[..end])
+}
+
+/// Extract deduplicated prior review findings and reviewed/disclosed assumptions from
+/// recent `review` and `review_revision` round JSON payloads for a run.
+pub(crate) fn extract_prior_review_context(
+    round_details: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let mut findings = Vec::new();
+    let mut seen_findings = BTreeSet::new();
+    let mut assumptions = Vec::new();
+    let mut seen_assumptions = BTreeSet::new();
+
+    let mut push_finding = |severity: &str, file: &str, line: u64, summary: &str| {
+        if findings.len() >= MAX_PRIOR_FINDINGS {
+            return;
+        }
+        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        if summary.is_empty() {
+            return;
+        }
+        let formatted = if file.is_empty() {
+            format!("[{severity}] {summary}")
+        } else if line > 0 {
+            format!("[{severity}] {file}:{line} — {summary}")
+        } else {
+            format!("[{severity}] {file} — {summary}")
+        };
+        let scrubbed = scrub_secrets(&clamp_utf8(&formatted, 320));
+        if seen_findings.insert(scrubbed.clone()) {
+            findings.push(scrubbed);
+        }
+    };
+
+    let mut push_assumptions = |val: &serde_json::Value, source_label: &str| {
+        for item in parse_assumptions(val) {
+            if assumptions.len() >= MAX_PRIOR_ASSUMPTIONS {
+                return;
+            }
+            let decision = item
+                .decision
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if decision.is_empty() {
+                continue;
+            }
+            let formatted = if item.line > 0 {
+                format!(
+                    "[{source_label}] {}:{} — {}",
+                    item.file, item.line, decision
+                )
+            } else {
+                format!("[{source_label}] {} — {}", item.file, decision)
+            };
+            let scrubbed = scrub_secrets(&clamp_utf8(&formatted, 320));
+            if seen_assumptions.insert(scrubbed.clone()) {
+                assumptions.push(scrubbed);
+            }
+        }
+    };
+
+    for (kind, raw) in round_details {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if kind == "review_revision" {
+            if let Some(arr) = val.get("findings").and_then(serde_json::Value::as_array) {
+                for f in arr {
+                    let severity = f
+                        .get("severity")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("finding");
+                    let file = f
+                        .get("file")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let line = f
+                        .get("line")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let summary = f
+                        .get("summary")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    push_finding(severity, file, line, summary);
+                }
+            }
+            continue;
+        }
+        if kind == "review" {
+            if let Some(verdict) = val.get("verdict") {
+                if let Some(arr) = verdict
+                    .get("findings")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for f in arr {
+                        let severity = f
+                            .get("severity")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("finding");
+                        let file = f
+                            .get("file")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let line = f
+                            .get("line")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let summary = f
+                            .get("summary")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        push_finding(severity, file, line, summary);
+                    }
+                }
+                if let Some(a) = verdict.get("assumptions") {
+                    push_assumptions(a, "reviewer");
+                }
+            }
+            if let Some(a) = val.get("coder").and_then(|c| c.get("assumptions")) {
+                push_assumptions(a, "coder");
+            }
+        }
+    }
+
+    (findings, assumptions)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_direct_rebase_conflict(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    work_dir: &Path,
+    old_base: &str,
+    latest_base: &str,
+    pr_head: &str,
+    detail: &str,
+    conflicting_files: Vec<String>,
+    conflict_diff: String,
+    in_batch: bool,
+) {
+    let prefix = if in_batch {
+        "REBASE_CONFLICT in batch"
+    } else {
+        "REBASE_CONFLICT"
+    };
+
+    let queued_recovery = try_queue_land_conflict_recovery(
+        deps,
+        profile,
+        entry,
+        work_dir,
+        old_base,
+        latest_base,
+        pr_head,
+        conflicting_files,
+        conflict_diff,
+    )
+    .await;
+
+    let reason = match queued_recovery {
+        Some((run_id, idx, max_rec, files_summary)) => format!(
+            "{prefix}: automatic conflict recovery ({idx}/{max_rec}) queued for run `{}` ({files_summary}). Original detail: {detail}",
+            &run_id[..run_id.len().min(8)],
+        ),
+        None => format!("{prefix}: {detail}"),
+    };
+
+    dequeue_entry(deps, entry, FailureKind::Conflict, reason, Vec::new(), true).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_queue_land_conflict_recovery(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    work_dir: &Path,
+    old_base: &str,
+    latest_base: &str,
+    pr_head: &str,
+    mut conflicting_files: Vec<String>,
+    conflict_diff: String,
+) -> Option<(String, i64, u32, String)> {
+    let max_recoveries = deps
+        .config
+        .land_conflict_recoveries
+        .min(MAX_CONFLICT_RECOVERIES);
+    if max_recoveries == 0 || entry.depends_on_pr.is_some() {
+        return None;
+    }
+    if deps.config.runtime == RuntimeMode::Remote && !deps.config.github_write_enabled {
+        return None;
+    }
+    let run_id = entry.run_id.as_deref()?;
+    let run = deps
+        .db
+        .read_handle()
+        .run_by_id(run_id)
+        .await
+        .ok()
+        .flatten()?;
+    if run.stage != "pr_open"
+        || run.is_cancelled()
+        || !run.stage_id.is_empty()
+        || run.feedback_parent.is_some()
+        || run.target_id != entry.target_id
+        || run.pr_url.as_deref() != Some(entry.pr_url.as_str())
+    {
+        return None;
+    }
+    let profile_hash = profile.digest();
+    if run.profile_hash != profile_hash {
+        return None;
+    }
+    let task_kind = run_task_kind(run.task_spec.as_deref());
+    if task_kind.as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK) {
+        return None;
+    }
+
+    // Fail-closed: inspect every changed and conflicting path and refuse automatic
+    // conflict resolution if any protected policy/build/agent file is involved.
+    let changed_paths = match deps.git.diff_name_only(work_dir, old_base, pr_head).await {
+        Ok(paths) if !paths.is_empty() => paths,
+        _ => return None,
+    };
+    conflicting_files.truncate(MAX_CONFLICT_FILES);
+    let mut all_paths = changed_paths.clone();
+    for f in &conflicting_files {
+        if !all_paths.contains(f) {
+            all_paths.push(f.clone());
+        }
+    }
+    let protected = crate::integrity::protected_paths_for_task(&all_paths, task_kind.as_deref());
+    if !protected.is_empty() {
+        tracing::info!(
+            run_id = %run.id,
+            pr = entry.pr_number,
+            protected = ?protected,
+            "order-up land queue: skipping automatic conflict recovery for protected paths"
+        );
+        return None;
+    }
+
+    let prior_conflicts = deps.db.count_land_conflicts(&run.id).await.ok()?;
+    if prior_conflicts >= max_recoveries as i64 {
+        return None;
+    }
+    let next_index = (prior_conflicts + 1) as u32;
+
+    let base_moved_commits: Vec<String> = deps
+        .git
+        .log_oneline_range(work_dir, old_base, latest_base, MAX_BASE_MOVED_COMMITS)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| scrub_secrets(&clamp_utf8(&s, 200)))
+        .collect();
+    let base_conflicting_diff = if !conflicting_files.is_empty() {
+        deps.git
+            .diff_excerpt_for_paths(
+                work_dir,
+                old_base,
+                latest_base,
+                &conflicting_files,
+                MAX_BASE_CONFLICT_DIFF_BYTES,
+            )
+            .await
+            .map(|d| scrub_secrets(&d))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let scrubbed_conflict_diff =
+        scrub_secrets(&clamp_utf8(&conflict_diff, MAX_CONFLICT_DIFF_EXCERPT_BYTES));
+
+    let prior_rounds = deps
+        .db
+        .prior_review_details_for_run(&run.id, 8)
+        .await
+        .unwrap_or_default();
+    let (prior_findings, prior_assumptions) = extract_prior_review_context(&prior_rounds);
+
+    let files_summary = if conflicting_files.is_empty() {
+        "conflicting files unavailable".to_owned()
+    } else {
+        let shown: Vec<&str> = conflicting_files
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        if conflicting_files.len() > 5 {
+            format!(
+                "conflicting files: {} (+{} more)",
+                shown.join(", "),
+                conflicting_files.len() - 5
+            )
+        } else {
+            format!("conflicting files: {}", shown.join(", "))
+        }
+    };
+
+    let ctx = LandConflictContext {
+        pr_number: entry.pr_number,
+        pr_url: entry.pr_url.clone(),
+        branch: entry.branch.clone(),
+        base_branch: entry.base_branch.clone(),
+        from_head: pr_head.to_owned(),
+        from_base: old_base.to_owned(),
+        target_base: latest_base.to_owned(),
+        queued_by: entry.queued_by.clone(),
+        recovery_index: next_index,
+        max_recoveries,
+        conflicting_files: conflicting_files.clone(),
+        changed_paths,
+        base_moved_commits,
+        conflict_diff: scrubbed_conflict_diff,
+        base_conflicting_diff,
+        prior_findings,
+        prior_assumptions,
+    };
+    let detail_json = serde_json::to_string(&ctx).ok()?;
+
+    let summary = format!(
+        "The Pass hit a rebase conflict on PR #{} against `{}` (`{}`); queued bounded conflict recovery ({next_index}/{max_recoveries}, {files_summary}).",
+        entry.pr_number,
+        entry.base_branch,
+        &latest_base[..latest_base.len().min(8)],
+    );
+    let outbox_notice = format!(
+        "PR #{} (`{}`) hit a textual rebase conflict against `{}` (`{}`) in The Pass ({files_summary}). Queued strike-free automatic conflict recovery ({next_index}/{max_recoveries}) with prior review findings and assumptions attached; full verification and a fresh independent review will run before re-queueing.",
+        entry.pr_number,
+        &pr_head[..pr_head.len().min(8)],
+        entry.base_branch,
+        &latest_base[..latest_base.len().min(8)],
+    );
+
+    match deps
+        .db
+        .queue_land_conflict_recovery(QueueLandConflictRecoveryRequest {
+            run_id: run.id.clone(),
+            pr_url: entry.pr_url.clone(),
+            target_id: entry.target_id.clone(),
+            profile_hash,
+            from_head: pr_head.to_owned(),
+            max_attempts: deps.config.limits.max_attempts as i64,
+            max_recoveries: max_recoveries as i64,
+            detail_json,
+            summary,
+            outbox_notice,
+        })
+        .await
+    {
+        Ok(QueueLandConflictOutcome::Queued { recovery_index, .. }) => {
+            tracing::info!(
+                run_id = %run.id,
+                pr = entry.pr_number,
+                recovery_index,
+                max_recoveries,
+                "order-up land queue: queued bounded conflict recovery for controller-owned PR"
+            );
+            Some((run.id, recovery_index, max_recoveries, files_summary))
+        }
+        Ok(QueueLandConflictOutcome::Skipped(why)) => {
+            tracing::debug!(
+                run_id = %run.id,
+                pr = entry.pr_number,
+                why,
+                "order-up land queue: skipped automatic conflict recovery"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                run_id = %run.id,
+                pr = entry.pr_number,
+                %err,
+                "order-up land queue: failed to queue automatic conflict recovery; falling back to plain dequeue"
+            );
+            None
+        }
+    }
+}
+
 async fn reset_non_settled_entries(deps: &LandQueueDeps, entries: &[LandQueueEntry], reason: &str) {
     let resettable: std::collections::BTreeSet<i64> = deps
         .db
@@ -5271,16 +5735,25 @@ async fn process_speculative_train(
                 stack_tip = new_head.clone();
                 stacked.push((entry.clone(), new_head, spec_tree, patch_id));
             }
-            RebaseOutcome::Conflict { detail } => {
+            RebaseOutcome::Conflict {
+                detail,
+                conflicting_files,
+                conflict_diff,
+            } => {
                 if stacked.is_empty() {
-                    // Direct conflict against real `origin/<base>`: dequeue cleanly and keep going.
-                    dequeue_entry(
+                    // Direct conflict against real `origin/<base>`: try bounded conflict recovery + dequeue cleanly.
+                    handle_direct_rebase_conflict(
                         deps,
+                        profile,
                         entry,
-                        FailureKind::Conflict,
-                        format!("REBASE_CONFLICT: {detail}"),
-                        Vec::new(),
-                        true,
+                        &stage_dir,
+                        &old_base,
+                        &latest_base,
+                        &pr_head,
+                        &detail,
+                        conflicting_files,
+                        conflict_diff,
+                        false,
                     )
                     .await;
                     report.dequeued += 1;
@@ -6625,5 +7098,81 @@ paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
         .await
         .expect("DB lookup error must fall back to Ok(None), never Err");
         assert!(db_err_res.is_none());
+    }
+
+    #[test]
+    fn extract_prior_review_context_collects_findings_and_assumptions_and_deduplicates() {
+        let rev_round = json!({
+            "from_attempt": 1,
+            "from_head": "1111111111111111111111111111111111111111",
+            "findings": [
+                {
+                    "severity": "blocker",
+                    "file": "src/lib.rs",
+                    "line": 12,
+                    "summary": "Use checked_mul to prevent integer overflow."
+                },
+                {
+                    "severity": "blocker",
+                    "file": "src/lib.rs",
+                    "line": 12,
+                    "summary": "Use checked_mul to prevent integer overflow."
+                }
+            ]
+        })
+        .to_string();
+        let pass_round = json!({
+            "coder": {
+                "assumptions": [
+                    {
+                        "file": "src/lib.rs",
+                        "line": 12,
+                        "decision": "Return 0 on i32 multiplication overflow",
+                        "basis": "Avoid panic on extreme inputs",
+                        "impact": "Callers receive 0 instead of panicking",
+                        "confidence": "high",
+                        "reversibility": "easy"
+                    }
+                ]
+            },
+            "verdict": {
+                "verdict": "pass",
+                "findings": [
+                    {
+                        "severity": "minor",
+                        "file": "src/lib.rs",
+                        "line": 4,
+                        "summary": "Keep wrapping_add semantics documented."
+                    }
+                ],
+                "assumptions": [
+                    {
+                        "file": "src/lib.rs",
+                        "line": 12,
+                        "decision": "Overflow saturates to zero rather than erroring",
+                        "basis": "Matches existing arithmetic helper style",
+                        "impact": "Callers cannot distinguish zero from overflow",
+                        "confidence": "medium",
+                        "reversibility": "easy"
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let (findings, assumptions) = extract_prior_review_context(&[
+            ("review".to_owned(), pass_round),
+            ("review_revision".to_owned(), rev_round),
+        ]);
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].contains("Keep wrapping_add semantics documented."));
+        assert!(findings[1].contains("checked_mul"));
+        assert_eq!(assumptions.len(), 2);
+        assert!(assumptions
+            .iter()
+            .any(|a| a.contains("[reviewer]") && a.contains("Overflow saturates to zero")));
+        assert!(assumptions.iter().any(
+            |a| a.contains("[coder]") && a.contains("Return 0 on i32 multiplication overflow")
+        ));
     }
 }

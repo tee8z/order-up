@@ -29,18 +29,20 @@ use order_up_core::OrderUpError;
 use crate::controller_store::{
     AbandonPublicationRequest, AbandonedPublicationRow, BrowserReviewCheckRequest,
     BrowserReviewReplyRequest, ClaimPublicationRequest, CodingSessionRow,
-    CompletePublicationRequest, ControllerStore, EnqueueLandOutcome, EnqueueLandRequest,
-    EnqueueOutboxRequest, InsertRunOutcome, InsertRunRequest, MarkChangeIdentityReviewedRequest,
-    MarkOutboxSentRequest, OfferTickOutcome, OutboxRow, PendingCoderCleanupRow,
-    PhaseActivityRequest, PrFlakeCheckRequest, PrFlakeProposalRow, PublicationClaimRow,
-    QueueReviewRevisionRequest, RecordChangeIdentityRequest, RecordCodingSessionRequest,
-    RecordDeliveryRolloutRequest, RecordDeploymentRequest, RecordPhaseTelemetryRequest,
-    RecordRoundRequest, RecordRunEventRequest, RecordSessionUsageRequest,
-    RecordSpeculativeLaneRequest, RecordTerminalPrRequest, RecordTestOutcomeRequest,
-    RecordVerificationReceiptRequest, RecordVerifierExecutionRequest, RecordWorkLessonRequest,
-    RecoveryOutcome, ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest, RoundRow,
-    StationTickOutcome, UpdateLandQueueStateRequest, UpdateRunFieldsRequest,
-    UpsertDeliveryPrRequest, UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
+    CompleteLandConflictRecoveryRequest, CompletePublicationRequest, ControllerStore,
+    EnqueueLandOutcome, EnqueueLandRequest, EnqueueOutboxRequest, InsertRunOutcome,
+    InsertRunRequest, MarkChangeIdentityReviewedRequest, MarkOutboxSentRequest, OfferTickOutcome,
+    OutboxRow, PendingCoderCleanupRow, PhaseActivityRequest, PrFlakeCheckRequest,
+    PrFlakeProposalRow, PublicationClaimRow, QueueLandConflictOutcome,
+    QueueLandConflictRecoveryRequest, QueueReviewRevisionRequest, RecordChangeIdentityRequest,
+    RecordCodingSessionRequest, RecordDeliveryRolloutRequest, RecordDeploymentRequest,
+    RecordPhaseTelemetryRequest, RecordRoundRequest, RecordRunEventRequest,
+    RecordSessionUsageRequest, RecordSpeculativeLaneRequest, RecordTerminalPrRequest,
+    RecordTestOutcomeRequest, RecordVerificationReceiptRequest, RecordVerifierExecutionRequest,
+    RecordWorkLessonRequest, RecoveryOutcome, ReserveAdvisorRoundOutcome,
+    ReserveAdvisorRoundRequest, RoundRow, StationTickOutcome, UpdateLandQueueStateRequest,
+    UpdateRunFieldsRequest, UpsertDeliveryPrRequest, UpsertPrCiObservationRequest,
+    UpsertPrOwnerFeedbackRequest,
 };
 use crate::db::OrderUpReadDb;
 use crate::durable_splits::{DurableSplitCommand, OrderUpDurableCommands};
@@ -412,6 +414,38 @@ impl OrderUpWriteDb {
         req: QueueReviewRevisionRequest,
     ) -> std::result::Result<bool, OrderWriteError> {
         self.controller.queue_review_revision(conn, &req, now).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn queue_land_conflict_recovery(
+        &self,
+        req: QueueLandConflictRecoveryRequest,
+    ) -> std::result::Result<QueueLandConflictOutcome, OrderWriteError> {
+        self.controller
+            .queue_land_conflict_recovery(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn complete_land_conflict_recovery(
+        &self,
+        req: CompleteLandConflictRecoveryRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .complete_land_conflict_recovery(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn close_land_conflict_round(
+        &self,
+        round_id: i64,
+        run_id: String,
+        outcome: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .close_land_conflict_round(conn, round_id, &run_id, &outcome, now)
+            .await
     }
 
     #[sole_writer::write(conn, now)]
@@ -1378,6 +1412,41 @@ impl OrderUpWriteDb {
     ) -> order_up_core::Result<Option<String>> {
         self.controller
             .review_revision_detail(self.db.readers(), run_id, from_attempt)
+            .await
+    }
+
+    pub async fn land_conflict_detail(
+        &self,
+        run_id: &str,
+        from_attempt: i64,
+    ) -> order_up_core::Result<Option<String>> {
+        self.controller
+            .land_conflict_detail(self.db.readers(), run_id, from_attempt)
+            .await
+    }
+
+    pub async fn active_land_conflict(
+        &self,
+        run_id: &str,
+    ) -> order_up_core::Result<Option<(i64, String)>> {
+        self.controller
+            .active_land_conflict(self.db.readers(), run_id)
+            .await
+    }
+
+    pub async fn count_land_conflicts(&self, run_id: &str) -> order_up_core::Result<i64> {
+        self.controller
+            .count_land_conflicts(self.db.readers(), run_id)
+            .await
+    }
+
+    pub async fn prior_review_details_for_run(
+        &self,
+        run_id: &str,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<(String, String)>> {
+        self.controller
+            .prior_review_details_for_run(self.db.readers(), run_id, limit)
             .await
     }
 
