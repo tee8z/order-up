@@ -1453,7 +1453,7 @@ impl Verifier for KitchenCheckRunner {
 }
 
 /// Polling settings for [`RemoteCiVerifier`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RemoteCiVerifierConfig {
     /// Interval between GitHub check polls.
     pub poll_interval: Duration,
@@ -1464,6 +1464,8 @@ pub struct RemoteCiVerifierConfig {
     /// `initial_grace_period`. If `false` (default), repos without CI checks pass
     /// with an explicit note.
     pub require_checks: bool,
+    /// Optional name of a GitHub Actions check that must explicitly succeed.
+    pub required_actions_check: Option<String>,
     /// Return `StageFailed` as soon as any check concludes with failure rather than
     /// waiting for all sibling checks to finish.
     pub fail_fast: bool,
@@ -1475,6 +1477,7 @@ impl Default for RemoteCiVerifierConfig {
             poll_interval: Duration::from_secs(10),
             initial_grace_period: Duration::from_secs(30),
             require_checks: false,
+            required_actions_check: None,
             fail_fast: true,
         }
     }
@@ -1715,7 +1718,21 @@ impl Verifier for RemoteCiVerifier {
             }
 
             if report.pending.is_empty() && report.failed.is_empty() {
-                if !report.passed.is_empty() {
+                let missing = self
+                    .config
+                    .required_actions_check
+                    .as_deref()
+                    .filter(|name| report.actions_successes.get(*name) != Some(&request.head));
+                if let Some(name) = missing {
+                    if started.elapsed() >= self.config.initial_grace_period {
+                        let tail = format!(
+                            "Required GitHub Actions check {name:?} did not succeed for {repository}@{}.",
+                            request.head
+                        );
+                        Self::append_log(log_path, &tail);
+                        return Ok(Self::evidence_failed(request, "ci-missing".into(), tail));
+                    }
+                } else if !report.passed.is_empty() {
                     let tail = format!(
                         "Remote GitHub CI passed for {repository}@{} ({} checks: {}).",
                         &request.head[..request.head.len().min(12)],
@@ -1724,8 +1741,7 @@ impl Verifier for RemoteCiVerifier {
                     );
                     Self::append_log(log_path, &tail);
                     return Ok(Self::evidence_passed(request, tail));
-                }
-                if started.elapsed() >= self.config.initial_grace_period {
+                } else if started.elapsed() >= self.config.initial_grace_period {
                     if self.config.require_checks {
                         let tail = format!(
                             "No GitHub CI checks reported for {repository}@{} after {:?}.",
@@ -2139,15 +2155,98 @@ mod remote_ci_tests {
         }
     }
 
+    async fn verify_named_check(
+        reports: Vec<CommitChecksReport>,
+        grace: Duration,
+    ) -> VerificationOutcome {
+        let verifier = RemoteCiVerifier::with_github(
+            Arc::new(ScriptedGitHub::new(reports.into_iter().map(Ok).collect())),
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(10),
+                initial_grace_period: grace,
+                required_actions_check: Some("CI Result".into()),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        verifier
+            .run(
+                &make_req("verification"),
+                &dir.path().join("verify.log"),
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn successful_run() -> serde_json::Value {
+        json!({
+            "id": 1, "name": "CI Result", "app": {"id": crate::github::ACTIONS_APP_ID},
+            "head_sha": "a".repeat(40), "status": "completed", "conclusion": "success"
+        })
+    }
+
+    #[tokio::test]
+    async fn named_check_requires_latest_actions_success_on_candidate() {
+        let legacy = json!({"statuses": [{"context":"CI Result", "state":"success"}]});
+        let success = successful_run();
+        let mut rerun = success.clone();
+        rerun["id"] = json!(2);
+        rerun["conclusion"] = json!("skipped");
+        let mut cases = vec![json!([]), json!([success, rerun])];
+        for (field, value) in [
+            ("name", json!("lint")),
+            ("name", json!("CI Result ")),
+            ("app", json!({"id": 42})),
+            ("head_sha", json!("b".repeat(40))),
+            ("conclusion", json!("neutral")),
+            ("conclusion", json!("skipped")),
+        ] {
+            let mut run = successful_run();
+            run[field] = value;
+            cases.push(json!([run]));
+        }
+        for runs in cases {
+            let report =
+                crate::github::parse_commit_checks(&json!({"check_runs": runs}), Some(&legacy));
+            let out = verify_named_check(vec![report], Duration::ZERO).await;
+            let VerificationOutcome::StageFailed(ev) = out else {
+                panic!("expected named check failure for {runs}, got {out:?}");
+            };
+            assert_eq!(ev.failed_stage.as_deref(), Some("ci-missing"));
+            assert!(ev.tail.contains("CI Result"));
+        }
+    }
+
+    #[tokio::test]
+    async fn named_check_waits_for_registration_and_completion() {
+        let mut other = successful_run();
+        other["name"] = json!("lint");
+        let mut pending = successful_run();
+        pending["status"] = json!("in_progress");
+        pending["conclusion"] = json!(null);
+        let reports = [other, pending, successful_run()]
+            .into_iter()
+            .map(|run| crate::github::parse_commit_checks(&json!({"check_runs": [run]}), None))
+            .collect();
+        let out = verify_named_check(reports, Duration::from_secs(1)).await;
+        assert!(
+            matches!(out, VerificationOutcome::Passed(Some(ev)) if ev.tail.contains("CI Result"))
+        );
+    }
+
     #[tokio::test]
     async fn remote_ci_verifier_polls_pending_then_passes() {
         let gh = Arc::new(ScriptedGitHub::new(vec![
             Ok(CommitChecksReport {
+                actions_successes: Default::default(),
                 passed: vec!["fmt".into()],
                 pending: vec!["cargo test".into()],
                 failed: vec![],
             }),
             Ok(CommitChecksReport {
+                actions_successes: Default::default(),
                 passed: vec!["fmt".into(), "cargo test".into()],
                 pending: vec![],
                 failed: vec![],
@@ -2159,6 +2258,7 @@ mod remote_ci_tests {
                 poll_interval: Duration::from_millis(15),
                 initial_grace_period: Duration::from_millis(30),
                 require_checks: true,
+                required_actions_check: None,
                 fail_fast: true,
             },
         );
@@ -2188,6 +2288,7 @@ mod remote_ci_tests {
     #[tokio::test]
     async fn remote_ci_verifier_fails_fast_with_diagnostic_tail() {
         let gh = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport {
+            actions_successes: Default::default(),
             passed: vec!["fmt".into()],
             pending: vec!["e2e".into()],
             failed: vec![FailedCheckDetail {
@@ -2203,6 +2304,7 @@ mod remote_ci_tests {
                 poll_interval: Duration::from_millis(15),
                 initial_grace_period: Duration::from_millis(30),
                 require_checks: true,
+                required_actions_check: None,
                 fail_fast: true,
             },
         );
@@ -2238,6 +2340,7 @@ mod remote_ci_tests {
                 poll_interval: Duration::from_millis(10),
                 initial_grace_period: Duration::from_millis(20),
                 require_checks: false,
+                required_actions_check: None,
                 fail_fast: true,
             },
         );
@@ -2258,6 +2361,7 @@ mod remote_ci_tests {
                 poll_interval: Duration::from_millis(10),
                 initial_grace_period: Duration::from_millis(20),
                 require_checks: true,
+                required_actions_check: None,
                 fail_fast: true,
             },
         );
@@ -2273,6 +2377,7 @@ mod remote_ci_tests {
         assert!(matches!(out_strict, VerificationOutcome::StageFailed(_)));
 
         let gh_pending = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport {
+            actions_successes: Default::default(),
             passed: vec![],
             pending: vec!["build".into()],
             failed: vec![],
@@ -2283,6 +2388,7 @@ mod remote_ci_tests {
                 poll_interval: Duration::from_millis(200),
                 initial_grace_period: Duration::from_millis(20),
                 require_checks: true,
+                required_actions_check: None,
                 fail_fast: true,
             },
         );

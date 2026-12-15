@@ -118,7 +118,8 @@ Save the following as `/data/order-up/config.json`. Replace the owner and adjust
   "buzz_agents_file": "/etc/paseo-buzz/agents/agents.json",
   "remote_paseo_cwd": "/home/paseo/assistant",
   "github_write_enabled": false,
-  "remote_ci_require_checks": true
+  "remote_ci_require_checks": true,
+  "remote_ci_required_actions_check": "CI Result"
 }
 ```
 
@@ -137,11 +138,20 @@ Omit the `buzz` block when using Paseo providers. Adding it selects the [direct 
 | Order Up controller | Keep `github_write_enabled` off. Use [a rotating token file](operations.md#remote-paseo-daemon-mode-buzz) or `GITHUB_READ_TOKEN` with read access to contents, pull requests, checks and commit statuses. Configure Git credentials separately for private checkouts. |
 | Buzz coding sandbox | Give the agent separate credentials scoped to the target repository so it can push a branch and open a draft PR. |
 
-For the default `remote_verifier = "forge-ci"`, keep `remote_ci_require_checks` enabled. Omitting it allows verification to pass when GitHub reports no checks.
+For the default `remote_verifier = "forge-ci"`, keep `remote_ci_require_checks` enabled.
+If both check settings are omitted, verification can pass when GitHub reports no checks.
+
+The example requires the GitHub Actions job `CI Result`. Omit `remote_ci_required_actions_check` for repositories without a required Actions job.
+Use the exact job name and keep it unique across workflows.
+Order Up checks the latest run by job name on the candidate commit. It does not match a specific workflow file.
+A matching legacy status, a different app, or a skipped or neutral run cannot satisfy this requirement.
+If the check never appears, verification fails even when other checks pass.
+With a named job, The Pass verifies each PR separately and checks its head again before merge.
+It skips receipt reuse, speculative lanes and batch verification for this mode.
 
 ### Verify in a dedicated sandbox
 
-To run the repository's stages without forge CI, merge these settings into the controller's JSON configuration.
+To run the repository’s stages in a sandbox, remove `remote_ci_required_actions_check` and merge these settings into the controller’s JSON configuration.
 
 ```json
 {

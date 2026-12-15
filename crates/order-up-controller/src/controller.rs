@@ -270,6 +270,7 @@ impl ControllerDeps {
                         github.clone(),
                         order_up_adapters::verifier::RemoteCiVerifierConfig {
                             require_checks: config.remote_ci_require_checks,
+                            required_actions_check: config.remote_ci_required_actions_check.clone(),
                             ..Default::default()
                         },
                     )),
