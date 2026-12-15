@@ -9,8 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
 
+use order_up_core::assumptions::{parse_assumptions, ReviewedAssumptions, RunAssumptions};
 use order_up_core::delivery::{
-    DeliveryDeploymentRow, ImportedPrRow, PublishedPrTime, RolloutAttemptRef, ScopedRollout,
+    canonical_pr_url, DeliveryDeploymentRow, ImportedPrRow, PublishedPrTime, RolloutAttemptRef,
+    ScopedRollout,
 };
 use order_up_core::flow_map::{CheckingRun, LatestEvent};
 use order_up_core::kinds::{KindChoice, KindDefinition, KindVersionRecord, RouteEntry};
@@ -40,6 +42,21 @@ fn db_err(e: sqlx::Error) -> OrderUpError {
 
 fn data_err(context: &str, e: impl std::fmt::Display) -> OrderUpError {
     OrderUpError::InvalidData(format!("{context}: {e}"))
+}
+
+// Carry-forward stores the previous JSON as an escaped string. Bound both
+// the outer record (in SQL) and the number of nested reviews we will decode.
+fn original_review(raw: &str, head: &str) -> Option<(String, Value)> {
+    let mut detail: Value = serde_json::from_str(raw).ok()?;
+    let mut reviewed_head = head.to_owned();
+    for _ in 0..8 {
+        if detail["verdict"].is_object() {
+            return Some((reviewed_head, detail));
+        }
+        reviewed_head = detail["carried_review_from_head"].as_str()?.to_owned();
+        detail = serde_json::from_str(detail["prior_review_detail"].as_str()?).ok()?;
+    }
+    None
 }
 
 /// Pure SQL read queries against `runs.sqlite3`.
@@ -605,6 +622,64 @@ impl OrderUpReadStore {
         .await
         .map_err(db_err)?;
         row.as_ref().map(Self::decode_run_row).transpose()
+    }
+
+    /// Read the latest completed review for this exact candidate. Use the live
+    /// run stage and PR, which are usually unknown when the review is recorded.
+    pub(crate) async fn run_assumptions(
+        &self,
+        conn: &mut SqliteConnection,
+        target_id: &str,
+        run_id: &str,
+    ) -> Result<Option<RunAssumptions>> {
+        if target_id.trim().is_empty() || run_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT r.attempt, r.head, r.stage, r.pr_url, q.outcome,
+                    CASE WHEN length(CAST(q.detail AS BLOB)) <= 262144 THEN q.detail END AS detail
+             FROM runs r JOIN rounds q ON q.run_id = r.id AND q.attempt = r.attempt AND q.head = r.head
+             WHERE r.id = ? AND r.target_id = ? AND q.kind = 'review' AND q.finished IS NOT NULL
+               AND r.head <> '' AND (r.published_head IS NULL OR r.published_head = r.head)
+             ORDER BY q.id DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .bind(target_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let detail: Option<String> = row.try_get("detail").map_err(db_err)?;
+        let outcome: Option<String> = row.try_get("outcome").map_err(db_err)?;
+        let Some(outcome) =
+            outcome.filter(|v| matches!(v.as_str(), "pass" | "changes" | "escalate"))
+        else {
+            return Ok(None);
+        };
+        let head: String = row.try_get("head").map_err(db_err)?;
+        let Some((reviewed_head, record)) =
+            detail.as_deref().and_then(|d| original_review(d, &head))
+        else {
+            return Ok(None);
+        };
+        let assumptions = parse_assumptions(&record["verdict"]["assumptions"]);
+        let coder_disclosures = parse_assumptions(&record["coder"]["assumptions"]);
+        if assumptions.is_empty() && coder_disclosures.is_empty() {
+            return Ok(None);
+        }
+        let pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
+        Ok(Some(RunAssumptions {
+            review: ReviewedAssumptions {
+                attempt: row.try_get("attempt").map_err(db_err)?,
+                head,
+                reviewed_head,
+                stage: row.try_get("stage").map_err(db_err)?,
+                outcome,
+                pr_url: pr_url.as_deref().and_then(canonical_pr_url),
+                assumptions,
+            },
+            coder_disclosures,
+        }))
     }
 
     pub async fn all_runs(&self, conn: &mut SqliteConnection) -> Result<Vec<RunRow>> {

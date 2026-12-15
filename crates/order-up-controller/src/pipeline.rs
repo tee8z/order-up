@@ -23,9 +23,9 @@ use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
-    evaluate_verdict_with_decisions, extract_attempt_events, summarize_agent_logs,
-    verdict_schema_with_decisions, CoderResumeTarget, FindSessionQuery, LaunchCoderRequest,
-    LaunchReviewRequest, ObservedSession, Paseo, ReviewFinding,
+    coder_assumptions, evaluate_verdict_with_decisions, extract_attempt_events,
+    summarize_agent_logs, verdict_schema_with_decisions, CoderResumeTarget, FindSessionQuery,
+    LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo, ReviewFinding,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
@@ -73,6 +73,12 @@ const PASEO_OWNER_RESPONSE_HEADER: &str = "**Owner response through Paseo**";
 const MAX_OWNER_DECISIONS: usize = 8;
 const MAX_DECISION_ENTRY_CHARS: usize = 1_200;
 const MAX_DECISIONS_TOTAL_CHARS: usize = 4_000;
+
+const ASSUMPTION_FIELDS: &str = "Include only consequential behavior left unspecified by the task and owner. \
+    Skip routine implementation details, explicit requirements, instructions, private data and secrets. \
+    Give up to five JSON objects with file (changed repository-relative path), line (positive integer), \
+    decision (behavior chosen, up to 240 characters), basis (why, up to 240), impact (effect, up to 160), \
+    confidence (low, medium or high), and reversibility (easy, costly or irreversible).";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReviewRevisionContext {
@@ -1747,7 +1753,12 @@ impl PipelineContext {
             ));
         }
 
-        let prompt = self.build_coder_prompt(run, &flaky_note, &extra_context);
+        let mut prompt = self.build_coder_prompt(run, &flaky_note, &extra_context);
+        prompt.push_str(
+            "\n\nOn success, disclose assumptions in your final reply as a JSON array in a fenced \
+             `order-up-assumptions` block before any result block. Omit it if empty. ",
+        );
+        prompt.push_str(ASSUMPTION_FIELDS);
         let agent_id = self
             .paseo
             .launch_coder(&LaunchCoderRequest {
@@ -3811,11 +3822,13 @@ impl PipelineContext {
         // Carry forward a prior passing independent review if this candidate has the
         // exact same logical `patch-id` and intervening `base` commits touched disjoint
         // non-manifest files (verification on the new base has already passed above).
-        if let Ok(Some(current_id)) = self
+        let identity = self
             .db
             .change_identity_for_head(&run.id, run.attempt, head)
             .await
-        {
+            .ok()
+            .flatten();
+        if let Some(current_id) = &identity {
             if let Ok(Some(prior_rev)) = self
                 .db
                 .latest_passing_review_by_patch_id(&run.id, &current_id.patch_id)
@@ -3978,7 +3991,7 @@ impl PipelineContext {
             .count_failed_verification_rounds(&run.id)
             .await
             .unwrap_or(0);
-        let coder_log_churn = match coding
+        let (coder_log_churn, mut disclosures) = match coding
             .agent_id
             .as_deref()
             .and_then(|raw| Uuid::parse_str(raw).ok())
@@ -3988,8 +4001,14 @@ impl PipelineContext {
                 .agent_logs(coder_agent_id, 200)
                 .await
                 .ok()
-                .map(|logs| summarize_agent_logs(&logs).1),
-            None => None,
+                .map(|logs| {
+                    (
+                        Some(summarize_agent_logs(&logs).1),
+                        coder_assumptions(&logs, coder_agent_id),
+                    )
+                })
+                .unwrap_or_default(),
+            None => (None, Vec::new()),
         };
         let top_tools = coder_log_churn
             .as_ref()
@@ -4016,7 +4035,13 @@ impl PipelineContext {
             &remote_ref_note,
             Some(&cost_brief),
         );
+        // Keep the review independent. Never feed coder disclosures back as instructions.
         prompt.push_str(&owner_decisions_note);
+        prompt.push_str(
+            "\n\nIndependently identify assumptions in the diff, including undisclosed choices. \
+             Report them in the optional `assumptions` array. Report defects in findings as usual. ",
+        );
+        prompt.push_str(ASSUMPTION_FIELDS);
 
         if cancel.is_cancelled() {
             return Ok(());
@@ -4158,6 +4183,20 @@ impl PipelineContext {
             }
         }
 
+        if !disclosures.is_empty() || !parsed.assumptions.is_empty() {
+            let changed_paths = match identity {
+                Some(id) if !id.changed_paths.is_empty() => id.changed_paths,
+                _ => self
+                    .git
+                    .diff_name_only(&repo, base, head)
+                    .await
+                    .unwrap_or_default(),
+            };
+            disclosures.retain(|a| changed_paths.contains(&a.file));
+            parsed
+                .assumptions
+                .retain(|a| changed_paths.contains(&a.file));
+        }
         let mut review_detail = json!({
             "assignment_version": 1,
             "role": "review",
@@ -4168,6 +4207,9 @@ impl PipelineContext {
             "reviewer_usage": reviewer_telemetry.as_ref().and_then(|(u, _)| u.as_ref()),
             "verdict": parsed,
         });
+        if !disclosures.is_empty() {
+            review_detail["coder"]["assumptions"] = serde_json::to_value(disclosures)?;
+        }
         if !specialist_outcomes.is_empty() {
             if let Some(obj) = review_detail.as_object_mut() {
                 obj.insert(

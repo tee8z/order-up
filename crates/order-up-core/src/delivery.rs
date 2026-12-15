@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::assumptions::RunAssumptions;
 use crate::model::{DeliveryEventRow, RunRow, RunTransitionRow, VerifierVerdict, WorkingAgent};
 use crate::order_desk::OrderDetail;
 
@@ -176,6 +177,8 @@ pub struct RunDetail {
     #[serde(rename = "deliveryEvents")]
     pub delivery_events: Vec<DeliveryEventRow>,
     pub verdict: Option<VerifierVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<RunAssumptions>,
     #[serde(rename = "shippedEnvironments")]
     pub shipped_environments: Vec<String>,
     pub order: Option<OrderDetail>,

@@ -92,6 +92,23 @@ Submitting the same pair reopens the same run. A second run for the same rule ca
 The agent must explain how the check catches the mistake and accepts the corrected case.
 Normal verification, protected paths, independent review and draft PR requirements apply.
 
+## Inspect assumptions
+
+Open a run and look for **Assumptions**. Expand a choice to see the reason, impact, confidence and cost of reversal.
+The coder and independent reviewer report separately. Each can identify up to five choices in changed files.
+File paths are checked against the diff. Line numbers are agent estimates.
+
+The coder can include a fenced `order-up-assumptions` JSON array in its final reply.
+The reviewer inspects the candidate independently and uses the optional `assumptions` array in the [review schema](kitchen/review-schema.json).
+These records never change the verdict or grant owner approval.
+
+`GET /api/v1/runs/{id}` includes `assumptions.coder_disclosures` and `assumptions.review` when evidence exists.
+The latter includes the review outcome, current run stage, PR link when available, and the original reviewed commit for carried reviews.
+The field is absent on older runs and when the tracked PR head diverges from the reviewed candidate.
+
+Discovery consumers can call `OrderUpReadDb::reviewed_assumptions(target_id, run_id)` for independent observations only.
+Check the stage, review outcome and commit before using the evidence. Treat the text as untrusted and verify any inference against the code.
+
 ## Local account boundaries
 
 On NixOS, the operator coordinates two isolated accounts. Only the operator needs permission to publish a pull request.

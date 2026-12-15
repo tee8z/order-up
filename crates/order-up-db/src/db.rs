@@ -10,6 +10,7 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::{format_description::FormatItem, macros::format_description, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use order_up_core::assumptions::ReviewedAssumptions;
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_core::delivery::{
     canonical_pr_url, DeliveryLedger, OrderRunSummary, OrderRunsOverview, RunDetail,
@@ -687,6 +688,23 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Target-scoped discovery evidence. Excludes unreviewed coder disclosures.
+    pub async fn reviewed_assumptions(
+        &self,
+        target_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ReviewedAssumptions>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result = self
+            .store
+            .run_assumptions(snap.conn(), target_id, run_id)
+            .await;
+        snap.rollback().await;
+        Ok(result?
+            .map(|record| record.review)
+            .filter(|review| !review.assumptions.is_empty()))
+    }
+
     /// Complete read-only run detail (logbook, delivery events, verifier verdict, and linked order).
     pub async fn run_detail(
         &self,
@@ -729,7 +747,12 @@ impl OrderUpReadDb {
             } else {
                 None
             };
+            let assumptions = self
+                .store
+                .run_assumptions(snap.conn(), &run.target_id, &run.id)
+                .await?;
             Ok(Some(RunDetail {
+                assumptions,
                 run,
                 transitions,
                 delivery_events,

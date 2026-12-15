@@ -13684,3 +13684,66 @@ async fn review_fanout_all_pass_reaches_ready_with_specialist_audit_trail() {
 
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn assumptions_are_independently_captured_for_the_verified_diff() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let disclosed = json!({
+        "decision":"Use signed operands", "basis":"Matches add", "impact":"Allows negatives",
+        "file":"src/lib.rs", "line":5, "confidence":"high", "reversibility":"costly"
+    });
+    let mut inferred = disclosed.clone();
+    inferred["decision"] = json!("Use the default overflow behavior");
+    let mut unrelated = disclosed.clone();
+    unrelated["file"] = json!("src/unrelated.rs");
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type":"assistant_message",
+        "text": format!("Private reply outside the block\n```order-up-assumptions\n{}\n```", json!([disclosed, unrelated]))
+    })];
+    h.paseo.push_verdict(json!({
+        "verdict":"pass", "findings":[], "within_task_scope":true,
+        "test_integrity":{"weakened":false, "hardcoded_or_special_cased":false, "notes":"ok"},
+        "assumptions":[inferred, unrelated]
+    }));
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action":"queue", "issue_id":92, "seq":1, "target_id":"demo"
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "ready", 20).await;
+    assert_eq!(stage, "ready", "{summary}");
+    assert!(h.paseo.coder_prompts.lock().unwrap()[0].contains("order-up-assumptions"));
+    {
+        let prompts = h.paseo.review_prompts.lock().unwrap();
+        assert!(prompts[0].contains("Independently identify assumptions"));
+        assert!(!prompts[0].contains("Use signed operands"));
+        assert!(!prompts[0].contains("Private reply"));
+    }
+    let db = h.db.read_handle();
+    let evidence = db.reviewed_assumptions("demo", id).await.unwrap().unwrap();
+    assert_eq!(evidence.stage, "ready");
+    assert_eq!(evidence.outcome, "pass");
+    assert_eq!(
+        serde_json::to_value(&evidence.assumptions).unwrap(),
+        json!([inferred])
+    );
+    let detail = db
+        .run_detail(id, &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .assumptions
+        .unwrap();
+    assert_eq!(detail.review, evidence);
+    assert_eq!(
+        serde_json::to_value(&detail.coder_disclosures).unwrap(),
+        json!([disclosed])
+    );
+    assert!(!serde_json::to_string(&detail)
+        .unwrap()
+        .contains("Private reply"));
+    close_writer(h.writer).await;
+}

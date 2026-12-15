@@ -274,7 +274,7 @@ struct Score {
 enum Outcome {
     Reviewed {
         decision: String,
-        verdict: ReviewVerdict,
+        verdict: Box<ReviewVerdict>,
         score: Score,
     },
     Error {
@@ -434,7 +434,7 @@ async fn run_trial(
             let score = case.score(&verdict, &decision, &checkout.canonical_dir);
             Outcome::Reviewed {
                 decision,
-                verdict,
+                verdict: Box::new(verdict),
                 score,
             }
         }

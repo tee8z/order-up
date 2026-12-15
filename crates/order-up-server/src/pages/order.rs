@@ -7,6 +7,7 @@ use axum::response::Response;
 use maud::{html, Markup};
 use order_up_core::actor::Actor as DomainActor;
 use order_up_core::amendments::RecordEntry;
+use order_up_core::assumptions::{Confidence, Reversibility, RunAssumptions};
 use order_up_core::delivery::{ForecastAssessmentRow, RunDetail};
 use order_up_core::model::RunRow;
 use order_up_core::offers::DescribedOffer;
@@ -667,6 +668,49 @@ fn unified_timeline(detail: &RunDetail) -> Vec<TimelineRow<'_>> {
     rows
 }
 
+fn render_assumptions(record: &RunAssumptions) -> Markup {
+    let review = &record.review;
+    html! {
+        section class="panel" {
+            h2 { "Assumptions" }
+            p class="muted small" {
+                "Agents inferred these choices. They do not change owner decisions."
+                @if review.reviewed_head != review.head {
+                    " Carried forward from " code { (short_id(&review.reviewed_head, 12)) } "."
+                }
+            }
+            @for (source, choices) in [
+                ("Independent reviewer", &review.assumptions),
+                ("Coder disclosures", &record.coder_disclosures),
+            ] {
+                @if !choices.is_empty() {
+                    h3 { (source) }
+                    @for choice in choices {
+                        @let confidence = match choice.confidence {
+                            Confidence::Low => "Low confidence",
+                            Confidence::Medium => "Medium confidence",
+                            Confidence::High => "High confidence",
+                        };
+                        @let reversal = match choice.reversibility {
+                            Reversibility::Easy => "Easy to reverse",
+                            Reversibility::Costly => "Costly to reverse",
+                            Reversibility::Irreversible => "Irreversible",
+                        };
+                        details class="station-disclosure" {
+                            summary class="wrap" {
+                                (choice.decision) " · " code { (choice.file) ":" (choice.line) }
+                            }
+                            p class="wrap" { strong { "Reason " } (choice.basis) }
+                            p class="wrap" { strong { "Impact " } (choice.impact) }
+                            p class="muted small" { (confidence) " · " (reversal) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_run_detail(
     detail: &RunDetail,
@@ -780,6 +824,10 @@ fn render_run_detail(
                     " · failed stage " (ref_badge(stage))
                 }
             }
+        }
+
+        @if let Some(record) = &detail.assumptions {
+            (render_assumptions(record))
         }
 
         @if let Some(tail) = log_tail {
