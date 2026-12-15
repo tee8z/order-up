@@ -101,6 +101,10 @@ Hosted controllers and Buzz relays skip discovery.
 
 After each new weekday report, a reviewer compares recent fixes with the other integrations in a temporary checkout.
 It receives up to ten PR titles and numbers per target from the latest 200 merged runs updated within seven days.
+For each PR, discovery can include one assumption from a passing independent review of the same run, attempt and commit.
+The cited file must belong to a configured integration. A carried review retains its original commit and line number.
+The reviewer uses this hint to guide the search and verifies the behavior in Git history and the current code.
+Runs without matching evidence still qualify. Discovery excludes coder disclosures and transcripts.
 Firing alerts and failed readiness checks from the same project provide context.
 The controller checks file locations and looks for a squash or merge subject containing the original PR number.
 

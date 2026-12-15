@@ -710,7 +710,10 @@ impl OrderUpReadStore {
                 reviewed_head,
                 stage: row.try_get("stage").map_err(db_err)?,
                 outcome,
-                pr_url: pr_url.as_deref().and_then(canonical_pr_url),
+                // Discovery accepts one trailing slash on a GitHub PR URL.
+                pr_url: pr_url
+                    .as_deref()
+                    .and_then(|url| canonical_pr_url(url.strip_suffix('/').unwrap_or(url))),
                 assumptions,
             },
             coder_disclosures,

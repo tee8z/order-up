@@ -9406,6 +9406,87 @@ async fn discovery_retires_a_deleted_pending_proposal_and_reviews_later_merges()
 }
 
 #[tokio::test]
+async fn discovery_only_sends_scoped_reviewer_hints_for_the_merged_run() {
+    let h = discovery_harness().await;
+    let monday = time::macros::datetime!(2026-12-14 18:00 UTC);
+    let run =
+        h.db.read_handle()
+            .recent_runs_fast(1, Some("merged"), monday)
+            .await
+            .unwrap()
+            .runs
+            .remove(0);
+    let head = "a".repeat(40);
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run.id.clone(),
+        head: Some(head.clone()),
+        published_head: Some(head.clone()),
+        pr_url: Some("https://github.com/example/demo/pull/17/".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let choice = |file: &str, decision: &str| {
+        json!({
+            "file":file,"line":1,"decision":decision,"basis":"PRIVATE_BASIS",
+            "impact":"Requests fail early","confidence":"medium","reversibility":"easy"
+        })
+    };
+    let original = json!({
+        "coder":{"assumptions":[choice("src/first.rs","PRIVATE_CODER")]},
+        "verdict":{"assumptions":[
+            choice("src/unrelated.rs","PRIVATE_OTHER"),
+            choice("src/first.rs","Reject an empty identifier locally"),
+            choice("src/first.rs","PRIVATE_OVER_BUDGET")
+        ]}
+    });
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: run.id.clone(),
+        attempt: run.attempt,
+        round: 1,
+        kind: "review".into(),
+        head: Some(head),
+        started: "2026-12-11T00:01:00Z".into(),
+        finished: Some("2026-12-11T00:02:00Z".into()),
+        outcome: Some("pass".into()),
+        reviewer_provider: None,
+        detail: Some(
+            json!({"carried_review_from_head":"b".repeat(40),
+            "prior_review_detail":original.to_string()})
+            .to_string(),
+        ),
+    })
+    .await
+    .unwrap();
+    h.db.set_setting("schedule".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    h.controller.run_scheduled_triage(monday, true).await;
+    let prompts = h.paseo.review_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(!prompts[0].contains("PRIVATE_"));
+    assert!(!prompts[0].contains(&run.id));
+    let (_, data) = prompts[0].split_once("Data: ").unwrap();
+    let context: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(context["merged"]["17"], "Reject blank IDs");
+    assert_eq!(
+        context["reviewed_assumptions"],
+        json!({"17":{
+            "reviewed_head":"b".repeat(40),"file":"src/first.rs","line":1,
+            "decision":"Reject an empty identifier locally","impact":"Requests fail early","confidence":"medium"
+        }})
+    );
+    let proposals = discovery_proposals(&h);
+    assert_eq!(proposals.len(), 1);
+    assert!(!proposals[0]
+        .description
+        .as_deref()
+        .unwrap()
+        .contains("Reject an empty identifier locally"));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn discovery_compares_merged_work_and_retries_only_the_missing_owner_call() {
     let h = discovery_harness().await;
     let monday = time::macros::datetime!(2026-12-14 18:00 UTC);
@@ -9465,6 +9546,7 @@ async fn discovery_compares_merged_work_and_retries_only_the_missing_owner_call(
     let prompts = h.paseo.review_prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains("Reject blank IDs"));
+    assert!(prompts[0].contains("\"reviewed_assumptions\":{}"));
     assert!(!prompts[0].contains("PRIVATE_"));
     assert!(h.paseo.coder_prompts.lock().unwrap().is_empty());
     close_writer(h.writer).await;
