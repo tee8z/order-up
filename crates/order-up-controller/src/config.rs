@@ -126,6 +126,9 @@ pub struct ControllerConfig {
     /// checks register for a candidate commit after the initial grace period.
     #[serde(default)]
     pub remote_ci_require_checks: bool,
+    /// Require a successful GitHub Actions check with this exact name on the candidate.
+    #[serde(default)]
+    pub remote_ci_required_actions_check: Option<String>,
     #[serde(default)]
     pub remote_verifier: RemoteVerifier,
     /// Dedicated SandboxWarmPool selecting the admitted credential-free verifier template.
@@ -637,6 +640,12 @@ impl ControllerConfig {
         self.runtime == RuntimeMode::Remote && self.remote_verifier == RemoteVerifier::Sandbox
     }
 
+    /// A tree or stage receipt cannot prove that a named job passed on this
+    /// exact revision, or that a sandbox ran under the current configuration.
+    pub(crate) fn can_reuse_verification(&self) -> bool {
+        !self.sandbox_verification() && self.remote_ci_required_actions_check.is_none()
+    }
+
     pub(crate) fn verifier_limits(
         &self,
         stages: &[(String, Value)],
@@ -657,6 +666,15 @@ impl ControllerConfig {
     pub fn from_json_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
+        if let Some(name) = &cfg.remote_ci_required_actions_check {
+            if cfg.runtime != RuntimeMode::Remote || cfg.remote_verifier != RemoteVerifier::ForgeCi
+            {
+                bail!("remote_ci_required_actions_check requires the remote forge-ci verifier");
+            }
+            if name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+                bail!("remote_ci_required_actions_check requires an exact, nonempty job name");
+            }
+        }
         cfg.state = expand_tilde(&cfg.state);
         if let Some(linear) = &mut cfg.linear {
             linear.key_file = expand_tilde(&linear.key_file);
@@ -2398,6 +2416,39 @@ review_model = "gpt-6.3-astra"
             policy.preferred_model("kitchen-codex", &prefs).as_deref(),
             Some("gpt-6.2-sol")
         );
+    }
+
+    #[test]
+    fn named_actions_check_requires_fresh_remote_forge_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controller.json");
+        let read = |runtime, verifier, name: Option<&str>| {
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "state": dir.path(), "owner": "alice", "runtime": runtime,
+                    "remote_verifier": verifier, "remote_ci_required_actions_check": name,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            ControllerConfig::from_json_file(&path)
+        };
+        let named = Some("CI Result");
+        assert!(read("remote", "forge-ci", None)
+            .unwrap()
+            .can_reuse_verification());
+        assert!(!read("remote", "forge-ci", named)
+            .unwrap()
+            .can_reuse_verification());
+        assert!(!read("remote", "sandbox", None)
+            .unwrap()
+            .can_reuse_verification());
+        assert!(read("remote", "sandbox", named).is_err());
+        assert!(read("local", "forge-ci", named).is_err());
+        for name in ["", " ", " CI Result", "CI Result ", "CI\nResult"] {
+            assert!(read("remote", "forge-ci", Some(name)).is_err());
+        }
     }
 
     #[test]
