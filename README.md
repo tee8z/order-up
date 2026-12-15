@@ -20,7 +20,8 @@ https://github.com/user-attachments/assets/af3dc55f-700a-445d-b301-11dd8638e237
 | [Structured agent handoffs](docs/protocol.md) | Pass bounded typed packets and schema-enforced verdicts instead of raw chat transcripts. |
 | [Self-correction](docs/self-correction.md) | Turn repeated mistakes into proposed skill updates or regression checks. |
 | [Automatic recovery](docs/recovery.md) | Detect an agent stuck in a loop and retry from a verified checkpoint when possible. |
-| [Verification](docs/verification.md) | See which checks ran on a specific commit and which checks the controller skipped. |
+| [Local PR gate & verification](docs/operations.md#replace-github-actions-with-a-local-pr-gate) | Replace GitHub Actions runners on your own box with diff-scoped local checks, warm caches and GitHub commit statuses. Inspect [verification receipts](docs/verification.md). |
+| [Paseo integration](plugin/OVERVIEW.md) | Start tasks, watch live runs and forecasts, open agent threads and answer **Calls** from desktop or mobile with the included Paseo plugin. |
 | [Fleet visibility](docs/fleet.md) | Compare activity, test health and model evaluations across controllers. |
 
 ![Orders dashboard with a decision, two drafts, active coding, review, verification and recent merges](docs/orders.png)
@@ -70,6 +71,8 @@ Production releases require fresh human approval.
 | Goal | Guide |
 | --- | --- |
 | Run agents and checks on a local builder | [NixOS setup](docs/nixos.md) |
+| Replace GitHub Actions runners on your own box | [Local PR gate](docs/operations.md#replace-github-actions-with-a-local-pr-gate) |
+| Follow runs and answer Calls from Paseo (desktop or mobile) | [Paseo plugin](plugin/OVERVIEW.md) |
 | Start tasks in Paseo and run agents in remote sandboxes | [Buzz and Paseo](docs/buzz-paseo.md) |
 | See activity and model evaluations across multiple controllers | [Fleet](docs/fleet.md) |
 | Enroll a repository, configure checks or recover a controller | [Operations](docs/operations.md) |
