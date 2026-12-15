@@ -17,6 +17,8 @@ pub(super) struct Verification {
     ts: String,
     revision: Option<String>,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_state: Option<String>,
     stages: Vec<String>,
     summary: String,
 }
@@ -109,6 +111,7 @@ pub(super) async fn load(
                 ts: row.try_get("verified_at")?,
                 revision: revision(row.try_get("commit_sha")?),
                 outcome,
+                queue_state: None,
                 stages,
                 summary: String::new(),
             });
@@ -117,13 +120,17 @@ pub(super) async fn load(
     if receipt.is_none() {
         // Queue failures predate profile digests. Require both the target and
         // repository, and only include genuine verification/check failures.
+        // Reconciliation can replace rebased_head with the eventual merge head.
+        // Only the failure card can identify the failed revision after that.
         let rows = sqlx::query(
-            "SELECT id, pr_number, updated_at,
-                    CAST(coalesce(failure_card->>'head',rebased_head,queued_head) AS TEXT) AS revision,
+            "SELECT id, pr_number, updated_at, state,
+                    CAST(coalesce(failure_card->>'head',
+                         CASE WHEN state='dequeued' THEN coalesce(rebased_head,queued_head) END)
+                         AS TEXT) AS revision,
                     CAST(failure_card->>'stage' AS TEXT) AS stage
                FROM land_queue
               WHERE repository=? COLLATE NOCASE AND target_id=? AND pr_number>0
-                AND state='dequeued' AND (? IS NULL OR id=?)
+                AND state IN ('dequeued','merged','cancelled') AND (? IS NULL OR id=?)
                 AND CASE WHEN json_valid(failure_card) THEN
                     failure_card->>'kind' IN ('verification_failed','checks_failed') ELSE 0 END
               ORDER BY id DESC LIMIT 128",
@@ -145,8 +152,11 @@ pub(super) async fn load(
                 pr_number: row.try_get("pr_number")?,
                 source: "land_queue".into(),
                 ts: row.try_get("updated_at")?,
-                revision: revision(row.try_get("revision")?),
+                revision: row
+                    .try_get::<Option<String>, _>("revision")?
+                    .and_then(revision),
                 outcome: "failed",
+                queue_state: Some(row.try_get("state")?),
                 stages: stage.filter(|s| stage_name(s)).into_iter().collect(),
                 summary: String::new(),
             });
