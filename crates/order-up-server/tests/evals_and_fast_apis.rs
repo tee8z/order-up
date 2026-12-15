@@ -40,7 +40,7 @@ async fn setup_app(read_write: bool) -> (TempDir, AppState, OrderUpWriteDb, Canc
         .parent()
         .unwrap()
         .to_path_buf();
-    let projects_file = repo_root.join("factory").join("projects.toml");
+    let projects_file = repo_root.join("kitchen").join("projects.toml");
 
     let builder = Arc::new(BuilderConfig {
         home: tmp.path().to_path_buf(),
@@ -349,7 +349,7 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
         "state": tmp.path().join("controller-state"),
         "runtime": "remote",
         "owner": "example",
-        "projects_file": repo_root.join("factory").join("projects.toml"),
+        "projects_file": repo_root.join("kitchen").join("projects.toml"),
     }))
     .unwrap();
     cfg.github_write_enabled = false;
@@ -531,7 +531,7 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
                 "state": tmp.path().join("controller-state-reserved"),
                 "runtime": "remote",
                 "owner": "example",
-                "projects_file": repo_root.join("factory").join("projects.toml"),
+                "projects_file": repo_root.join("kitchen").join("projects.toml"),
                 "builder_slot_helper": slot_script,
             }))
             .unwrap();

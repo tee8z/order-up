@@ -1,4 +1,4 @@
-//! Exact-revision deployment receipt collector (`factory/rollout_receipts.py`).
+//! Exact-revision deployment receipt collector.
 //!
 //! Reads Prometheus textfile snapshots written by `lab-autodeploy` (verifying
 //! regular file + `O_NOFOLLOW` + owner/permissions + `<= 1 MiB`), records them

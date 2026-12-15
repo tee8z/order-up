@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-// One work order, as the order desk (factory/order_desk.py) prints it: the planned route
+// One work order, as the order desk prints it: the planned route
 // beside the actual one, each station's status and evidence, every amendment, what the
 // controller recorded under the soft rules, the open offer and the split receipts. Read
 // from the store only; no tracker or GitHub read is involved.

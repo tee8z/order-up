@@ -1,5 +1,5 @@
 //! Loopback delivery-times & forecast endpoint (`POST /api/v1/delivery`),
-//! replacing `factory/delivery_times.py` with direct `OrderUpReadDb::delivery_ledger`
+//! using direct `OrderUpReadDb::delivery_ledger`
 //! + `ForecastReadDb` computation matching `plugin/shared/delivery.ts`.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,5 +1,4 @@
 //! Input and workspace identities shared by the controller and isolated workers.
-//! Ports `factory/candidate_paths.py`.
 
 use std::path::{Path, PathBuf};
 

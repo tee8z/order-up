@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { orderUpDelivery } from "./shared/delivery";
 import { deliveryTimes } from "./server/delivery";
-import { factoryRpc } from "./shared/contracts";
+import { kitchenRpc } from "./shared/contracts";
 import { request } from "./server/bridge";
 import { orderUpSnapshot, orderUpDiscuss, orderUpIntake } from "./shared/decisions";
 import { decisionBoard, decisionTurnEnded, discuss, bringFinding } from "./server/decisions";
@@ -56,7 +56,7 @@ import {
   scheduleSnapshotHandler,
 } from "./server/ops-api";
 export default function contribute(server: PluginServerContext) {
-  server.handle(factoryRpc, request);
+  server.handle(kitchenRpc, request);
   server.handle(orderUpDelivery, deliveryTimes);
   server.handle(orderUpSnapshot, decisionBoard);
   server.handle(orderUpBoard, orderUpBoardState);

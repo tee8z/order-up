@@ -1,6 +1,5 @@
 //! Pure route-amendment planners, station evidence validation, and canonical
-//! JSON serialization matching `factory/amendments.py`, `factory/stations.py`,
-//! and `factory/kinds.py`.
+//! JSON serialization.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

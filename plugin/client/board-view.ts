@@ -93,7 +93,7 @@ export type Agent = {id:string; provider:string; model?:string|null; status:stri
 // The chip beside a row: who is working, and whether it is waiting on a person.
 export function chip(agent:Agent):{label:string; attention:boolean} {
   const cleanModel = agent.model?.trim() || "";
-  const bare = agent.provider.replace(/^factory-/, "");
+  const bare = agent.provider.replace(/^kitchen-/, "");
   const who = cleanModel && cleanModel.toLowerCase() !== bare.toLowerCase() && cleanModel.toLowerCase() !== agent.provider.toLowerCase()
     ? `${agent.provider} · ${cleanModel}`
     : agent.provider;
@@ -143,7 +143,7 @@ export function filedUnder(agent:Agent):string|null {
 export const RUN_LABEL = "order-up.run";
 // The name it replaced. Sessions started before the rename carry this one until they
 // finish, and a board that read only the new name would show them as unfiled.
-export const FORMER_RUN_LABEL = "factory.run";
+export const FORMER_RUN_LABEL = "kitchen.run";
 export const UNFILED = "unfiled";
 
 export function isOrderUpThread(agent:Agent):boolean {

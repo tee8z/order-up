@@ -1,6 +1,6 @@
 //! Strict, zero-dependency YAML subset parser for benchmark suite and task manifests.
 //!
-//! Supports the Open Factory Spec YAML constructs: block mappings, block sequences
+//! Supports the Open Kitchen Spec YAML constructs: block mappings, block sequences
 //! (including inline `- key: value` map items), flow arrays/objects (`[...]`, `{...}`),
 //! literal/folded block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`), single/double quoted
 //! strings, booleans, integers, floats, null, and `#` comments. Rejects duplicate keys,
@@ -726,9 +726,9 @@ profiles:
   - id: sonnet-opus-advisor
     prompt_version: implement-v2
     coder:
-      provider: factory-claude
+      provider: kitchen-claude
       model: claude-sonnet-5
-    advisor: {provider: factory-codex, model: gpt-6.2-astra}
+    advisor: {provider: kitchen-codex, model: gpt-6.2-astra}
     advisor_policy:
       max_calls: 3
       require_other_family: true
@@ -753,7 +753,7 @@ summary: >-
         assert_eq!(val["profiles"][0]["id"], json!("sonnet-opus-advisor"));
         assert_eq!(
             val["profiles"][0]["advisor"]["provider"],
-            json!("factory-codex")
+            json!("kitchen-codex")
         );
         assert_eq!(val["profiles"][0]["advisor_policy"]["max_calls"], json!(3));
         assert_eq!(

@@ -569,7 +569,7 @@ pub(crate) fn normalize_volatile_tokens(line: &str) -> String {
     // Collapse ephemeral `/tmp/...` segments so different tempdirs normalize identically.
     let mut parts = Vec::new();
     for token in out.split_whitespace() {
-        if token.starts_with("/tmp/") || token.starts_with("/var/lib/paseo-factory/checks/") {
+        if token.starts_with("/tmp/") || token.starts_with("/var/lib/paseo-kitchen/checks/") {
             parts.push("<tmp>");
         } else {
             parts.push(token);

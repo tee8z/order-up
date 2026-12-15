@@ -1,10 +1,10 @@
 # Operating order up
 
-[Local demo](README.md#try-it-locally) · [NixOS](factory/ACTIVATION.md) · [Hosted Paseo](docs/buzz-paseo.md) · [Security](SECURITY.md)
+[Local demo](README.md#try-it-locally) · [NixOS](kitchen/ACTIVATION.md) · [Hosted Paseo](docs/buzz-paseo.md) · [Security](SECURITY.md)
 
 ## Enroll a repository
 
-1. Copy [the sample registry](factory/projects.toml). Set the repository, base branch and tracker project for each target.
+1. Copy [the sample registry](kitchen/projects.toml). Set the repository, base branch and tracker project for each target.
 2. Put `.order-up.toml` on the target's base branch. Review the commands before you enable the target.
 3. Pass the registry to the Head Chef with `--projects FILE` or `projects_file` in the controller configuration. The CLI flag takes precedence.
 4. Give the Expeditor the same registry and type definitions. If profile digests differ, update both copies before retrying.
@@ -27,19 +27,24 @@ hours = 2
 ```
 
 See [this repository's manifest](.order-up.toml) for path filters, resource budgets and quick checks.
-[Project types](factory/types) supply reusable stages.
+[Project types](kitchen/types) supply reusable stages.
 Inspect the resolved plan before submitting work.
 
 ```sh
 order-up-verifier plan --repo DIR --target ID
 ```
 
+## Find repeated setup steps
+
+Run `order-up-worktree suggest --repo DIR` to find setup commands that recur across worktrees.
+This opt-in command reads local agent logs. Review its output for sensitive details before sharing it.
+
 ## Follow a ticket
 
 | Question | Where to look |
 | --- | --- |
 | Who owns the next step? | Open **Orders** and select the ticket. Check **Calls** for approval requests. |
-| Why is work waiting? | **Flow** shows available slots. [Builder](docs/builder.png) shows the Kitchen Brigade and queued checks. |
+| Why is work waiting? | **Flow** shows available slots. [Builder in dark mode](docs/builder.png) shows the Kitchen Brigade and queued checks. |
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
 
@@ -68,7 +73,7 @@ sequenceDiagram
 ```
 
 The coding account uses provider credentials for separate coding and review sessions. The verifier receives no provider or publishing credentials.
-See [provider policy](factory/agents.toml), [review criteria](factory/review-schema.json) and [hosted setup](docs/buzz-paseo.md) for remote workers.
+See [provider policy](kitchen/agents.toml), [review criteria](kitchen/review-schema.json) and [hosted setup](docs/buzz-paseo.md) for remote workers.
 
 ## Merge through The Pass
 

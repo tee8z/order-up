@@ -887,7 +887,7 @@ export function HealthView({
         {openWebHealth && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Open factory health in web browser"
+            accessibilityLabel="Open kitchen health in web browser"
             hitSlop={10}
             onPress={() => openWebHealth(hours)}
             style={{ minHeight: 30, justifyContent: "center", paddingVertical: 4 }}
@@ -903,7 +903,7 @@ export function HealthView({
     return (
       <View>
         {toolbar}
-        <Text style={{ color: c.foregroundMuted, fontSize: 14 }}>Reading factory health history…</Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 14 }}>Reading kitchen health history…</Text>
       </View>
     );
   }

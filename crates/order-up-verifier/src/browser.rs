@@ -1,6 +1,5 @@
 //! Browser acceptance criteria validation, sandboxed evaluation, interactive review target
 //! (`order-up-review-browser`), and interactive review command validation.
-//! Ports `factory/browser.py`, `factory/browser_target.py`, and `factory/browser_review.py` core validators.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;

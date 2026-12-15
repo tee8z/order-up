@@ -1,7 +1,7 @@
-{ pkgs, factoryModule }:
+{ pkgs, kitchenModule }:
 let
   orderUpVerifier = pkgs.callPackage ../nix/order-up-verifier-package.nix { };
-  scenario = pkgs.writeText "factory-parts-rust.py" ''
+  scenario = pkgs.writeText "kitchen-parts-rust.py" ''
     """Exercise real Rust order-up-verifier parts, cgroup limits, and Rust lab-gate-cleanup in a VM."""
     import json, os, shutil, subprocess, tempfile, time, uuid
     from pathlib import Path
@@ -34,7 +34,7 @@ let
 
     verifier = str(Path(shutil.which("order-up-expo")).resolve())
     cleanup = str(Path(shutil.which("lab-gate-cleanup")).resolve())
-    inputs = Path("/var/lib/paseo-factory/inputs")
+    inputs = Path("/var/lib/paseo-kitchen/inputs")
 
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -48,7 +48,7 @@ let
             repo = root / mode
             repo.mkdir()
             rid = str(uuid.uuid4())
-            marker = Path("/tmp") / ("factory-cancel-" + rid)
+            marker = Path("/tmp") / ("kitchen-cancel-" + rid)
             receipt_file = inputs / f"{rid}-1-candidate-verification-1-parts.json"
 
             first = "\n".join([
@@ -111,7 +111,7 @@ let
 
             planned = json.loads(subprocess.check_output([
                 "${orderUpVerifier}/bin/order-up-verifier", "plan",
-                "--data-dir", "${../factory}", "--repo", str(repo), "--target", "demo", "--rev", head,
+                "--data-dir", "${../kitchen}", "--repo", str(repo), "--target", "demo", "--rev", head,
             ], text=True))
 
             IDENTITY_KEYS = (
@@ -145,7 +145,7 @@ let
                     f"--unit={unit}",
                     "-p", "MemoryMax=1G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill",
                     "-p", "CPUQuota=100%", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=15s",
-                    "-p", "BindsTo=paseo-factory.service", "-p", "After=paseo-factory.service",
+                    "-p", "BindsTo=paseo-kitchen.service", "-p", "After=paseo-kitchen.service",
                     "-p", f"ExecStopPost=-/run/wrappers/bin/sudo -k -n {cleanup} --unit {unit}",
                     "--", "/run/wrappers/bin/sudo", "-k", "-n", "-u", "order-up-expo", verifier,
                 ]
@@ -160,7 +160,7 @@ let
                             assert time.monotonic() < deadline, "timed out waiting for child marker"
                             time.sleep(0.05)
                         if mode == "controller-stop":
-                            subprocess.run(["systemctl", "--user", "stop", "paseo-factory.service"], check=True)
+                            subprocess.run(["systemctl", "--user", "stop", "paseo-kitchen.service"], check=True)
                             proc.wait(timeout=30)
                         else:
                             stop_unit(unit)
@@ -184,7 +184,7 @@ let
                 assert "bounded phase and cleanup verified" in err2, err2
             else:
                 if mode == "controller-stop":
-                    subprocess.run(["systemctl", "--user", "start", "paseo-factory.service"], check=True)
+                    subprocess.run(["systemctl", "--user", "start", "paseo-kitchen.service"], check=True)
                 rc, out, err = run_part(0, watch_cancel=True)
                 assert rc != 0, (rc, out, err)
                 deadline = time.monotonic() + 10
@@ -192,13 +192,13 @@ let
                 while not gone(pid) and time.monotonic() < deadline:
                     time.sleep(0.05)
                 assert gone(pid), f"{mode}: cancelled worker left a descendant pid={pid}"
-        print("FACTORY_PARTS_VM_PASS", flush=True)
+        print("KITCHEN_PARTS_VM_PASS", flush=True)
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "factory-verification-parts";
+  name = "kitchen-verification-parts";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = { enable = true; user = "operator"; };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1536;
@@ -207,7 +207,7 @@ pkgs.testers.runNixOSTest {
     services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     users.users.operator = { isNormalUser = true; homeMode = "0700"; };
     environment.systemPackages = [ pkgs.git pkgs.python3 ];
-    systemd.user.services.paseo-factory = {
+    systemd.user.services.paseo-kitchen = {
       wantedBy = [ "default.target" ];
       serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
     };
@@ -219,7 +219,7 @@ pkgs.testers.runNixOSTest {
     uid = machine.succeed("id -u operator").strip()
     machine.wait_for_unit("user@" + uid + ".service")
     operator = "runuser -u operator -- env XDG_RUNTIME_DIR=/run/user/" + uid + " "
-    machine.succeed(operator + "systemctl --user start paseo-factory.service")
+    machine.succeed(operator + "systemctl --user start paseo-kitchen.service")
     machine.succeed(operator + "${pkgs.python3}/bin/python3 ${scenario}", timeout=180)
   '';
 }

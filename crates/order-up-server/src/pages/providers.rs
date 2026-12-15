@@ -28,7 +28,7 @@ fn strip_ascii_prefix_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn normalized_provider_name(provider: &str, label: Option<&str>) -> String {
     if let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) {
-        let stripped = strip_ascii_prefix_ci(raw, "factory ")
+        let stripped = strip_ascii_prefix_ci(raw, "kitchen ")
             .or_else(|| strip_ascii_prefix_ci(raw, "order up "))
             .or_else(|| strip_ascii_prefix_ci(raw, "order-up "))
             .or_else(|| strip_ascii_prefix_ci(raw, "orderup "))
@@ -39,7 +39,7 @@ fn normalized_provider_name(provider: &str, label: Option<&str>) -> String {
     }
     let bare = provider
         .trim()
-        .strip_prefix("factory-")
+        .strip_prefix("kitchen-")
         .unwrap_or(provider.trim());
     match bare.to_ascii_lowercase().as_str() {
         "antigravity" => "Antigravity".to_owned(),
@@ -55,7 +55,7 @@ fn normalized_provider_name(provider: &str, label: Option<&str>) -> String {
 fn provider_family_badge(provider: &str, info: Option<&Value>, is_catalog: bool) -> Option<String> {
     let bare = provider
         .trim()
-        .strip_prefix("factory-")
+        .strip_prefix("kitchen-")
         .unwrap_or(provider.trim());
     if bare.eq_ignore_ascii_case("openrouter") {
         return Some("Multi-vendor".to_owned());
@@ -108,8 +108,8 @@ fn find_perf<'a>(
     if provider.is_empty() || model.is_empty() {
         return None;
     }
-    let bare = provider.strip_prefix("factory-").unwrap_or(provider);
-    let isolated = format!("factory-{bare}");
+    let bare = provider.strip_prefix("kitchen-").unwrap_or(provider);
+    let isolated = format!("kitchen-{bare}");
     rows.iter()
         .find(|r| r.provider.eq_ignore_ascii_case(provider) && r.model.eq_ignore_ascii_case(model))
         .or_else(|| {

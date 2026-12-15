@@ -203,7 +203,7 @@ function resolveNodeModules(pluginDir, explicitPath) {
   const candidates = [
     explicitPath,
     join(pluginDir, "node_modules"),
-    join(process.env.HOME ?? "", "repos", "paseo-lific-factory", "node_modules"),
+    join(process.env.HOME ?? "", "repos", "paseo-lific-kitchen", "node_modules"),
   ].filter(Boolean);
   for (const dir of candidates) {
     if (existsSync(join(dir, ".bin", "tsc")) && existsSync(join(dir, "@getpaseo", "plugin"))) {
@@ -258,7 +258,7 @@ async function verifyAgainstTargetSdk({ repoRoot, pluginDir, nodeModulesDir, tar
     execFileSync("tar", ["-xzf", tgzPath, "-C", sdkExtract], { stdio: "pipe" });
 
     // Symlink sibling repo directories needed by agent-tools.test.mjs.
-    for (const sibling of ["factory", "nix", "ORDER-UP.md"]) {
+    for (const sibling of ["kitchen", "nix", "ORDER-UP.md"]) {
       const src = join(repoRoot, sibling);
       if (existsSync(src)) symlinkSync(src, join(workRepo, sibling));
     }

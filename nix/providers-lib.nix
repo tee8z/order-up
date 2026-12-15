@@ -1,6 +1,6 @@
 { lib }:
 let
-  legacyPolicy = builtins.fromTOML (builtins.readFile ../factory/agents.toml);
+  legacyPolicy = builtins.fromTOML (builtins.readFile ../kitchen/agents.toml);
   adapters = [ "codex" "claude" "antigravity" "opencode" "gemini" ];
 
   defaultProxyHosts = {
@@ -37,9 +37,9 @@ let
   };
 
   defaultLabel = name:
-    if name == "codex" then "Factory Codex"
-    else if name == "claude" then "Factory Claude"
-    else "Factory ${name}";
+    if name == "codex" then "Kitchen Codex"
+    else if name == "claude" then "Kitchen Claude"
+    else "Kitchen ${name}";
 
   effectiveProviders = config:
     let
@@ -52,7 +52,7 @@ let
         adapter = "codex";
         package = legacy.codex;
         enable = builtins.elem "codex" legacy.enabledProviders;
-        label = "Factory Codex";
+        label = "Kitchen Codex";
         models = legacyPolicy.providers.codex.models;
         reviewModel = legacyPolicy.providers.codex.review_model;
         family = "openai";
@@ -67,7 +67,7 @@ let
         adapter = "claude";
         package = legacy.claude;
         enable = builtins.elem "claude" legacy.enabledProviders;
-        label = "Factory Claude";
+        label = "Kitchen Claude";
         models = legacyPolicy.providers.claude.models;
         reviewModel = legacyPolicy.providers.claude.review_model;
         family = "anthropic";

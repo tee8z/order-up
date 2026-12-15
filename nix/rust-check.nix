@@ -17,10 +17,10 @@ rustPlatform.buildRustPackage {
       ../.order-up.toml
       ../benchmarks/order-up-core
       ../crates
-      ../factory/agents.toml
-      ../factory/projects.toml
-      ../factory/prompts
-      ../factory/types
+      ../kitchen/agents.toml
+      ../kitchen/projects.toml
+      ../kitchen/prompts
+      ../kitchen/types
     ];
   };
 

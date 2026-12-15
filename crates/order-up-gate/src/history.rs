@@ -3,7 +3,6 @@
 //! The builder board reads both. Nothing here takes part in admission, and a failed
 //! history write never stops a gate.
 //!
-//! Ports `factory/gate_history.py`.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;

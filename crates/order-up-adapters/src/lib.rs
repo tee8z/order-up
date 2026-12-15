@@ -8,7 +8,7 @@
 //! - [`notify`]: Push notification channels (`NotifyChannel` / `NtfyClient`).
 //! - [`github`]: GitHub PR, CI rollup, owner review, and flake adapters (`GitHub` / `GhCliClient`).
 //! - [`paseo`]: Paseo agent daemon adapter and failure classifier (`Paseo` / `PaseoCliClient`).
-//! - [`verifier`]: `order-up-expo` privileged verifier boundary and control-record parser (`Verifier` / `FactoryCheckRunner`).
+//! - [`verifier`]: `order-up-expo` privileged verifier boundary and control-record parser (`Verifier` / `KitchenCheckRunner`).
 //! - [`git`]: Hardened git mirror cache, checkout preparation, and atomic bundle staging (`GitOps`).
 //! - [`command`]: Bounded subprocess execution (`CommandRunner` / `TokioCommandRunner`).
 

@@ -1,6 +1,5 @@
 //! Project policy registry, canonical JSON digest (matching Python `projects.digest`),
 //! build-env allow-list, warm commands, and staging deployment Prometheus receipt verification.
-//! Ports `factory/projects.py`, `factory/environment_warm.py::commands`, and `factory/deployment.py`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -117,7 +116,7 @@ pub fn digest(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical_json_bytes(value)))
 }
 
-/// Loads and validates `projects.toml` (version 2) identically to `factory/projects.py::registry`.
+/// Loads and validates `projects.toml` (version 2).
 pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read project registry {}", path.display()))?;
@@ -402,7 +401,7 @@ pub fn warm_commands(repo: &Path, policy: &StagePlan) -> Result<Vec<Value>> {
     Ok(result)
 }
 
-/// Requires fresh Prometheus staging deployment evidence (`factory/deployment.py::receipt`).
+/// Requires fresh Prometheus staging deployment evidence.
 pub async fn deployment_receipt(
     target_id: &str,
     head: &str,
@@ -532,13 +531,13 @@ mod tests {
 
     #[test]
     fn repository_projects_registry_validates_when_present() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../factory/projects.toml");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kitchen/projects.toml");
         if !path.is_file() {
             return;
         }
-        let reg = load_registry(&path).expect("load factory/projects.toml");
+        let reg = load_registry(&path).expect("load kitchen/projects.toml");
         let core_reg = order_up_core::config::ProjectRegistry::from_file(&path)
-            .expect("load core factory/projects.toml");
+            .expect("load core kitchen/projects.toml");
         let order_up = reg.get("order-up").expect("order-up target enrolled");
         assert_eq!(order_up["repository"].as_str(), Some("example/order-up"));
         assert_eq!(order_up["branch"].as_str(), Some("main"));
@@ -567,7 +566,7 @@ name = "Legacy · Unicode"
 project = "OPS"
 repository = "example/legacy"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.external]

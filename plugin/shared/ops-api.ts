@@ -510,7 +510,7 @@ export const orderUpConsolidationBrief = defineRpc({
 
 /**
  * Match a `(provider, model)` pair against `ModelPerformanceRow[]`, restricted strictly
- * to exact `(provider, model)` or isolated `factory-<provider>` <-> bare `<provider>` aliases
+ * to exact `(provider, model)` or isolated `kitchen-<provider>` <-> bare `<provider>` aliases
  * so one provider never inherits another provider's metrics for the same model ID.
  */
 export function findModelPerformance(
@@ -528,8 +528,8 @@ export function findModelPerformance(
   );
   if (exact) return exact;
 
-  const bareProv = prov.replace(/^factory-/, "");
-  const isolatedProv = bareProv ? `factory-${bareProv}` : "";
+  const bareProv = prov.replace(/^kitchen-/, "");
+  const isolatedProv = bareProv ? `kitchen-${bareProv}` : "";
   return (
     rows.find((r) => {
       const rp = r.provider.trim().toLowerCase();

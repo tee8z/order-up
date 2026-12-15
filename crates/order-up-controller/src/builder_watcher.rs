@@ -9,7 +9,7 @@
 //!
 //! Modes:
 //! - `shadow` (default): logs validated would-be Tier 0 remediations without
-//!   mutating controller state, files deduplicated `factory-proposed` issues for
+//!   mutating controller state, files deduplicated `kitchen-proposed` issues for
 //!   recurring bottlenecks, and escalates unfixable blockers to the owner in Paseo.
 //! - `remediate`: additionally executes allowlisted, reversible Tier 0 actions
 //!   (`prefer_provider`, `disable_provider`, `release_coder_slot`, `retry_run`)
@@ -108,7 +108,7 @@ pub struct BuilderWatcherConfig {
     /// Maximum Tier 0 remediations allowed per rolling hour (default 3).
     #[serde(default = "default_max_remediations_per_hour")]
     pub max_remediations_per_hour: usize,
-    /// Maximum `factory-proposed` issues filed per rolling 24h (default 4).
+    /// Maximum `kitchen-proposed` issues filed per rolling 24h (default 4).
     #[serde(default = "default_max_issues_per_day")]
     pub max_issues_per_day: usize,
 }
@@ -1343,7 +1343,7 @@ pub async fn file_proposed_issues(
                 title,
                 description,
                 source,
-                labels: vec!["factory-proposed".to_owned(), "builder-watcher".to_owned()],
+                labels: vec!["kitchen-proposed".to_owned(), "builder-watcher".to_owned()],
             })
             .await
         {
@@ -1984,7 +1984,7 @@ mod tests {
             pr_url: None,
             cancel: 0,
             base: None,
-            target_id: "shipyard".to_owned(),
+            target_id: "orderup".to_owned(),
             profile_hash: String::new(),
             stage_id: String::new(),
             stage_hash: None,
@@ -2061,7 +2061,7 @@ mod tests {
         snap.pending_coder_slots.push(PendingSlotDiag {
             run_id: "r1".to_owned(),
             session: "s1".to_owned(),
-            provider: "factory-claude".to_owned(),
+            provider: "kitchen-claude".to_owned(),
             age_minutes: 45.0,
             manual: false,
         });
@@ -2080,7 +2080,7 @@ mod tests {
         let now = sample_now();
         let mut snap = BuilderDiagnosticSnapshot::default();
         snap.providers.push(ProviderDiag {
-            provider: "factory-claude".to_owned(),
+            provider: "kitchen-claude".to_owned(),
             enrolled: true,
             disabled: false,
             available: true,
@@ -2090,7 +2090,7 @@ mod tests {
         snap.pending_coder_slots.push(PendingSlotDiag {
             run_id: "run-slot".to_owned(),
             session: "sess-1".to_owned(),
-            provider: "factory-claude".to_owned(),
+            provider: "kitchen-claude".to_owned(),
             age_minutes: 45.0,
             manual: true,
         });
@@ -2101,7 +2101,7 @@ mod tests {
         // Refuses disabling last healthy provider.
         let disable_last = ProposedRemediation {
             action: "disable_provider".to_owned(),
-            target: "factory-claude".to_owned(),
+            target: "kitchen-claude".to_owned(),
             session: None,
             reason: "slow".to_owned(),
             reversible: true,
@@ -2115,7 +2115,7 @@ mod tests {
         // Batch guard: with 2 healthy providers, disabling both in one verdict rejects the second.
         let mut two_snap = snap.clone();
         two_snap.providers.push(ProviderDiag {
-            provider: "factory-codex".to_owned(),
+            provider: "kitchen-codex".to_owned(),
             enrolled: true,
             disabled: false,
             available: true,
@@ -2124,7 +2124,7 @@ mod tests {
         });
         let disable_codex = ProposedRemediation {
             action: "disable_provider".to_owned(),
-            target: "factory-codex".to_owned(),
+            target: "kitchen-codex".to_owned(),
             session: None,
             reason: "slow".to_owned(),
             reversible: true,
@@ -2141,7 +2141,7 @@ mod tests {
         );
         assert!(matches!(first_check, RemediationCheck::Allow { .. }));
         apply_planned_remediation_to_snapshot(&disable_last, &mut two_snap);
-        planned_cd.insert("disable_provider:factory-claude".to_owned());
+        planned_cd.insert("disable_provider:kitchen-claude".to_owned());
         assert!(matches!(
             validate_remediation(
                 &disable_codex,
@@ -2207,7 +2207,7 @@ mod tests {
             snap.recent_attention_runs.push(StalledRunDiag {
                 run_id: format!("run-{idx}"),
                 identifier: format!("LAB-{idx}"),
-                target_id: "shipyard".to_owned(),
+                target_id: "orderup".to_owned(),
                 stage: "needs_you".to_owned(),
                 attempt: 1,
                 age_minutes: 10.0,

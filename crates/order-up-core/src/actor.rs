@@ -1,5 +1,4 @@
-//! Actor identities and station-decider authorization matching `factory/stations.py`
-//! and `factory/kinds.py`.
+//! Actor identities and station-decider authorization.
 
 use std::fmt;
 

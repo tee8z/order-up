@@ -1,5 +1,5 @@
-//! Live application monitoring (`factory/monitoring.py`) and daily owner triage
-//! report composition (`factory/triage.py`).
+//! Live application monitoring and daily owner triage
+//! report composition.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,8 +14,8 @@ use order_up_adapters::tracker::{CreateIssueRequest, Issue, Tracker};
 use order_up_core::format_utc_seconds;
 
 /// Triage title prefixes accepted by readers; writers emit `TRIAGE_TITLES[0]`.
-pub const TRIAGE_TITLES: &[&str] = &["order up triage · ", "Factory triage · "];
-pub const TRIAGE_SOURCES: &[&str] = &["order-up:triage:", "factory:triage:"];
+pub const TRIAGE_TITLES: &[&str] = &["order up triage · ", "Kitchen triage · "];
+pub const TRIAGE_SOURCES: &[&str] = &["order-up:triage:", "kitchen:triage:"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriageSchedule {

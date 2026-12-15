@@ -1,4 +1,4 @@
-//! Factory-wide throughput, bottleneck, wait-cause, and stuck-agent health diagnostics.
+//! Kitchen-wide throughput, bottleneck, wait-cause, and stuck-agent health diagnostics.
 //!
 //! Pure read-only aggregation over `lab-gate`'s append-only JSONL history, the active
 //! pool ledger, and Paseo's local agent metadata.
@@ -461,7 +461,7 @@ fn build_timeline(admissions: &[Admission<'_>], ledger: &Ledger, now: f64) -> Ve
     spans
 }
 
-/// Build the complete factory health diagnostics report for `window_hours` (24, 48, or 168).
+/// Build the complete kitchen health diagnostics report for `window_hours` (24, 48, or 168).
 pub fn build(
     events: &[Event],
     ledger: &Ledger,

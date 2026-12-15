@@ -1,5 +1,4 @@
 //! Fixed, aggregate-only monitoring snapshot collector & private HTTP server.
-//! Ports `factory/linode/snapshot.py` and `factory/linode/serve.py`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;

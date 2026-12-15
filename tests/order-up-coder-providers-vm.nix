@@ -1,6 +1,6 @@
-{ pkgs, factoryModule, codex, claude }:
+{ pkgs, kitchenModule, codex, claude }:
 let
-  handshake = pkgs.writeText "factory-provider-handshake.py" ''
+  handshake = pkgs.writeText "kitchen-provider-handshake.py" ''
     import json
     import os
     import signal
@@ -41,7 +41,7 @@ let
 in pkgs.testers.runNixOSTest {
   name = "order-up-cook-providers";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = { enable = true; user = "operator"; };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1536;

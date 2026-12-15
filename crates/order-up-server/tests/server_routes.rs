@@ -290,7 +290,7 @@ name = "order up"
 project = "LAB"
 repository = "example/order-up"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual review and rollout."
 "#,
     )
@@ -644,7 +644,7 @@ async fn serves_loopback_json_api_ready_and_metrics() {
     assert!(metrics_text.contains("order_up_worktree_trash_reclaimed_bytes_total 0"));
     assert!(metrics_text.contains("order_up_worktree_gc_purged_total 0"));
     assert!(metrics_text.contains("order_up_worktree_hygiene_errors_total 0"));
-    assert!(!metrics_text.contains("factory_worktree_"));
+    assert!(!metrics_text.contains("kitchen_worktree_"));
 
     let (status, _, body) = send(
         &state,
@@ -838,7 +838,7 @@ async fn health_html_and_json_routes_serve_strict_csp_and_window_clamping() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let html = String::from_utf8_lossy(&body_bytes);
-    assert!(html.contains("Factory health &amp; bottlenecks"), "{html}");
+    assert!(html.contains("Kitchen health &amp; bottlenecks"), "{html}");
     assert!(html.contains("Flow efficiency"), "{html}");
     assert!(
         !html.contains("style=\""),
@@ -1511,7 +1511,7 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
         (
             "/health",
             vec![
-                "Factory health &amp; bottlenecks",
+                "Kitchen health &amp; bottlenecks",
                 "Self-correction &amp; learning",
                 "Top repeated rules by target",
                 "order-up: 2 unconsolidated",

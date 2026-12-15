@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { factoryRpc } from "../shared/contracts";
+import { kitchenRpc } from "../shared/contracts";
 import {
   builderPulse,
   type BuilderCodingUnit,
@@ -937,7 +937,7 @@ function WitnessStrip({
               {openHealth && (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`Inspect ${alert.project ?? "factory"} in Health`}
+                  accessibilityLabel={`Inspect ${alert.project ?? "kitchen"} in Health`}
                   onPress={() => openHealth(alert.project ?? undefined)}
                   style={{
                     minHeight: 34,
@@ -1357,7 +1357,7 @@ function ManagedRunsPanel({
   openUrl?: (url: string) => void;
   c: Colors;
 }) {
-  const factory = useRpc(factoryRpc);
+  const kitchen = useRpc(kitchenRpc);
   const askSchedule = useRpc(orderUpSchedule);
   const cache = useQueryClient();
   const [scope, setScope] = useState<"active" | "all">("all");
@@ -1374,7 +1374,7 @@ function ManagedRunsPanel({
   );
 
   const actionMutation = useMutation({
-    mutationFn: (input: Parameters<typeof factory>[0]) => factory(input),
+    mutationFn: (input: Parameters<typeof kitchen>[0]) => kitchen(input),
     onSuccess: (res) => {
       setNotice(res.message ?? "Updated run.");
       void cache.invalidateQueries({ queryKey: ["order-up.runs", hostId] });

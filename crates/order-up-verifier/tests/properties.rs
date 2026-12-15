@@ -28,7 +28,7 @@ proptest! {
             req["generation"] = json!(g);
         }
 
-        let root = Path::new("/var/lib/paseo-factory/checks");
+        let root = Path::new("/var/lib/paseo-kitchen/checks");
         let res = workspace(root, &req, phase, None);
         if generation.is_some() && !matches!(phase, "quick" | "verification") {
             prop_assert!(res.is_err());

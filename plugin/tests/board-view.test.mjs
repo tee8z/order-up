@@ -21,7 +21,7 @@ test("a hand-filed chat, its worker and its reviewer map to one ticket on their 
   const place = {project:"Lab repo", issue:"LAB-17", title:"Pilot"};
   assert.deepEqual(sidebarPlace(filed, directory), place);
   assert.deepEqual(sidebarPlace(workers[0], directory), place);
-  assert.deepEqual(sidebarPlace({...filed, labels:{"factory.run":"current"}}, directory), place);
+  assert.deepEqual(sidebarPlace({...filed, labels:{"kitchen.run":"current"}}, directory), place);
   assert.deepEqual(sidebarPlace({...filed, hostId:"another"}, directory),
     {project:"Other repo", issue:"LAB-17", title:"Ticket title"});
   assert.deepEqual(sidebarPlace({...filed, hostId:"offline"}, directory),
@@ -126,8 +126,8 @@ test("an agent is grouped by the run it carries, and otherwise as unfiled", () =
 });
 
 test("a session started before the rename is still placed on the board", () => {
-  assert.equal(runOf(agent("a", {labels:{"factory.run":"run-1"}})), "run-1");
-  assert.equal(runOf(agent("b", {labels:{"order-up.run":"run-2", "factory.run":"run-1"}})), "run-2",
+  assert.equal(runOf(agent("a", {labels:{"kitchen.run":"run-1"}})), "run-1");
+  assert.equal(runOf(agent("b", {labels:{"order-up.run":"run-2", "kitchen.run":"run-1"}})), "run-2",
     "the current name wins where a session carries both");
 });
 

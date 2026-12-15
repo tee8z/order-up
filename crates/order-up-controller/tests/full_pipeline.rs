@@ -468,9 +468,9 @@ impl Paseo for MockPaseo {
 
     async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>> {
         let models: &[(&str, &str)] = match provider {
-            "factory-codex" => &[("gpt-6.3-astra", "GPT-6.3 Astra")],
-            "factory-claude" => &[("claude-opus-5-5", "Opus 5.5")],
-            "factory-antigravity" => &[
+            "kitchen-codex" => &[("gpt-6.3-astra", "GPT-6.3 Astra")],
+            "kitchen-claude" => &[("claude-opus-5-5", "Opus 5.5")],
+            "kitchen-antigravity" => &[
                 ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
                 ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
                 ("gemini-pro-orchestrator", "Orchestrator"),
@@ -1581,7 +1581,7 @@ name = "Demo"
 project = "LAB"
 repository = "example/demo"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual merge and rollout."
 "#,
     )
@@ -1621,7 +1621,7 @@ apps = ["demo"]
 
     let key_file = tmp.path().join("lific.key");
     std::fs::write(&key_file, "test-key\n").unwrap();
-    let metrics_path = tmp.path().join("factory.prom");
+    let metrics_path = tmp.path().join("kitchen.prom");
 
     let db_path = state_dir.join("runs.sqlite3");
     let (wdb, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
@@ -1786,7 +1786,7 @@ async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_fo
 
     // Verify Prometheus textfile was exported cleanly on first tick.
     let prom_text = std::fs::read_to_string(&h.metrics_path).unwrap();
-    assert!(prom_text.contains("factory_controller_heartbeat_timestamp_seconds"));
+    assert!(prom_text.contains("kitchen_controller_heartbeat_timestamp_seconds"));
 
     // 4. Tick 2: coding -> packaging -> verification_queued (stages, checks integrity, bundles).
     let r2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
@@ -2217,7 +2217,7 @@ name = "Demo"
 project = "LAB"
 repository = "example/demo"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual merge and rollout."
 "#,
     )
@@ -3155,7 +3155,7 @@ async fn pr_watch_records_flaky_reruns_proposes_once_and_injects_into_coder_prom
         .lock()
         .unwrap()
         .values()
-        .filter(|i| i.labels.iter().any(|l| l == "factory-proposed"))
+        .filter(|i| i.labels.iter().any(|l| l == "kitchen-proposed"))
         .cloned()
         .collect();
     assert_eq!(
@@ -5358,7 +5358,7 @@ name = "Repo A"
 project = "LAB"
 repository = "owner/repo-a"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.repo-b]
@@ -5366,7 +5366,7 @@ name = "Repo B"
 project = "LAB"
 repository = "owner/repo-b"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 "#,
     )
@@ -5625,7 +5625,7 @@ name = "Shared Main"
 project = "LAB"
 repository = "Owner/Shared"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.shared-b]
@@ -5633,7 +5633,7 @@ name = "Shared Release"
 project = "LAB"
 repository = "owner/shared"
 branch = "release"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.other]
@@ -5641,7 +5641,7 @@ name = "Other Repo"
 project = "LAB"
 repository = "owner/other"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 "#,
     )
@@ -6084,7 +6084,7 @@ name = "Repo A"
 project = "LAB"
 repository = "owner/repo-a"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.repo-b]
@@ -6092,7 +6092,7 @@ name = "Repo B"
 project = "LAB"
 repository = "owner/repo-b"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 "#,
     )
@@ -6343,7 +6343,7 @@ name = "Repo A"
 project = "LAB"
 repository = "owner/repo-a"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.repo-b]
@@ -6351,7 +6351,7 @@ name = "Repo B"
 project = "LAB"
 repository = "owner/repo-b"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.repo-c]
@@ -6359,7 +6359,7 @@ name = "Repo C"
 project = "LAB"
 repository = "owner/repo-c"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 
 [targets.repo-d]
@@ -6367,7 +6367,7 @@ name = "Repo D"
 project = "LAB"
 repository = "owner/repo-d"
 branch = "main"
-status_context = "factory/verification"
+status_context = "kitchen/verification"
 deployment = "Manual."
 "#,
     )
@@ -7990,37 +7990,37 @@ async fn snapshot_projects_legacy_prefs_exposes_gemini_and_builder_providers_and
         r#"
 version = 2
 cooldown_hours = 4
-enrolled = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter"]
+enrolled = ["kitchen-codex", "kitchen-claude", "kitchen-antigravity", "kitchen-openrouter"]
 
 [defaults]
-coder = ["factory-codex", "factory-claude", "factory-antigravity", "factory-openrouter"]
+coder = ["kitchen-codex", "kitchen-claude", "kitchen-antigravity", "kitchen-openrouter"]
 reviewer = "other-provider"
 
-[providers.factory-codex]
+[providers.kitchen-codex]
 adapter = "codex"
 family = "openai"
 models = ["gpt-6.2-sol", "gpt-6.2-astra"]
 review_model = "gpt-6.2-astra"
 catalog = true
 
-[providers.factory-claude]
+[providers.kitchen-claude]
 adapter = "claude"
 family = "anthropic"
 models = ["claude-opus-5", "claude-sonnet-5"]
 review_model = "claude-sonnet-5"
 catalog = true
 
-[providers.factory-antigravity]
+[providers.kitchen-antigravity]
 adapter = "antigravity"
 family = "google"
 models = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"]
 review_model = "gemini-4-carbon"
 catalog = true
 
-[providers.factory-antigravity.model_families]
+[providers.kitchen-antigravity.model_families]
 claude-opus-5-5 = "anthropic"
 
-[providers.factory-openrouter]
+[providers.kitchen-openrouter]
 adapter = "opencode"
 catalog = true
 family = "moonshotai"
@@ -8050,10 +8050,10 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         { "provider": "claude", "label": "Claude", "status": "available", "enabled": "Enabled" },
         { "provider": "codex", "label": "Codex", "status": "available", "enabled": "Enabled" },
         { "provider": "copilot", "label": "Copilot", "status": "unavailable", "enabled": "Enabled" },
-        { "provider": "factory-codex", "label": "Factory Codex", "status": "available", "enabled": "Enabled" },
-        { "provider": "factory-claude", "label": "Factory Claude", "status": "available", "enabled": "Enabled" },
-        { "provider": "factory-antigravity", "label": "order up Antigravity", "status": "available", "enabled": "Enabled" },
-        { "provider": "factory-openrouter", "label": "order up OpenRouter", "status": "available", "enabled": "Enabled" }
+        { "provider": "kitchen-codex", "label": "Kitchen Codex", "status": "available", "enabled": "Enabled" },
+        { "provider": "kitchen-claude", "label": "Kitchen Claude", "status": "available", "enabled": "Enabled" },
+        { "provider": "kitchen-antigravity", "label": "order up Antigravity", "status": "available", "enabled": "Enabled" },
+        { "provider": "kitchen-openrouter", "label": "order up OpenRouter", "status": "available", "enabled": "Enabled" }
     ]))
     .unwrap();
     *h.paseo.custom_providers.lock().unwrap() = Some(live_providers);
@@ -8092,14 +8092,14 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         .unwrap();
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
     h.db.begin_coding_assignment(
-        ("factory-antigravity".to_owned(), "gemini-4-neon".to_owned()),
+        ("kitchen-antigravity".to_owned(), "gemini-4-neon".to_owned()),
         order_up_db::RecordCodingSessionRequest {
             run_id: run_id.clone(),
             attempt: 1,
             session: Uuid::new_v4().to_string(),
             base: "a".repeat(40),
             bundle: "/tmp/b".to_owned(),
-            provider: "factory-antigravity".to_owned(),
+            provider: "kitchen-antigravity".to_owned(),
             model: "gemini-4-neon".to_owned(),
             preferences_json: "{}".to_owned(),
             deadline_unix: 9_999_999_999.0,
@@ -8116,7 +8116,7 @@ review_model = "openrouter/kimi-k3-fireworks-us"
             finished: None,
             outcome: Some("assigned".to_owned()),
             detail: Some(
-                json!({ "coder": { "provider": "factory-antigravity", "model": "gemini-4-neon" } })
+                json!({ "coder": { "provider": "kitchen-antigravity", "model": "gemini-4-neon" } })
                     .to_string(),
             ),
             reviewer_provider: None,
@@ -8134,10 +8134,10 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         finished: Some("2026-12-11T00:02:00Z".to_owned()),
         outcome: Some("pass".to_owned()),
         detail: Some(
-            json!({ "reviewer": { "provider": "factory-claude", "model": "claude-sonnet-5" } })
+            json!({ "reviewer": { "provider": "kitchen-claude", "model": "claude-sonnet-5" } })
                 .to_string(),
         ),
-        reviewer_provider: Some("factory-claude".to_owned()),
+        reviewer_provider: Some("kitchen-claude".to_owned()),
     })
     .await
     .unwrap();
@@ -8148,18 +8148,18 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         .unwrap();
     let agents = &snap["agents"];
     assert_eq!(
-        agents["catalog_models"]["factory-codex"],
+        agents["catalog_models"]["kitchen-codex"],
         json!([{ "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra" }])
     );
     assert_eq!(
-        agents["pinned_models"]["factory-codex"],
+        agents["pinned_models"]["kitchen-codex"],
         json!(["gpt-6.2-sol", "gpt-6.2-astra"])
     );
     assert_eq!(
-        agents["catalog_models"]["factory-claude"],
+        agents["catalog_models"]["kitchen-claude"],
         json!([{ "id": "claude-opus-5-5", "label": "Opus 5.5" }])
     );
-    let antigravity_families = &agents["provider_info"]["factory-antigravity"]["model_families"];
+    let antigravity_families = &agents["provider_info"]["kitchen-antigravity"]["model_families"];
     assert_eq!(antigravity_families["gemini-4-hydrogen"], json!("google"));
     assert_eq!(
         antigravity_families["claude-sonnet-5-5"],
@@ -8171,36 +8171,36 @@ review_model = "openrouter/kimi-k3-fireworks-us"
     assert_eq!(
         agents["order"],
         json!([
-            "factory-claude",
-            "factory-codex",
-            "factory-antigravity",
-            "factory-openrouter"
+            "kitchen-claude",
+            "kitchen-codex",
+            "kitchen-antigravity",
+            "kitchen-openrouter"
         ])
     );
-    assert_eq!(agents["coder"], json!("factory-claude"));
+    assert_eq!(agents["coder"], json!("kitchen-claude"));
     assert_eq!(
-        agents["provider_info"]["factory-antigravity"]["available"],
+        agents["provider_info"]["kitchen-antigravity"]["available"],
         json!(true)
     );
     assert_eq!(
-        agents["provider_info"]["factory-antigravity"]["family"],
+        agents["provider_info"]["kitchen-antigravity"]["family"],
         json!("google")
     );
     assert_eq!(
-        agents["provider_info"]["factory-antigravity"]["coding_model"],
+        agents["provider_info"]["kitchen-antigravity"]["coding_model"],
         json!("gemini-4-neon")
     );
     assert_eq!(
-        agents["provider_info"]["factory-antigravity"]["review_model"],
+        agents["provider_info"]["kitchen-antigravity"]["review_model"],
         json!("gemini-4-carbon")
     );
     assert_eq!(
         agents["effective_coder"]["provider"],
-        json!("factory-claude")
+        json!("kitchen-claude")
     );
     assert_eq!(
         agents["effective_reviewer"]["provider"],
-        json!("factory-codex")
+        json!("kitchen-codex")
     );
     assert_eq!(
         agents["effective_reviewer"]["independence"],
@@ -8223,24 +8223,24 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         .iter()
         .find(|r| r["id"] == run_id)
         .expect("run present");
-    assert_eq!(run_entry["coder_provider"], json!("factory-antigravity"));
+    assert_eq!(run_entry["coder_provider"], json!("kitchen-antigravity"));
     assert_eq!(run_entry["coder_model"], json!("gemini-4-neon"));
-    assert_eq!(run_entry["reviewer_provider"], json!("factory-claude"));
+    assert_eq!(run_entry["reviewer_provider"], json!("kitchen-claude"));
     assert_eq!(run_entry["reviewer_model"], json!("claude-sonnet-5"));
 
-    // Pin coder to Gemini via factory-antigravity and pick gemini-4-carbon.
+    // Pin coder to Gemini via kitchen-antigravity and pick gemini-4-carbon.
     let updated = controller
         .handle_rpc(json!({
             "action": "agents",
             "revision": 6,
             "operation": "coder",
-            "provider": "factory-antigravity"
+            "provider": "kitchen-antigravity"
         }))
         .await
         .unwrap();
     assert_eq!(
         updated["agents"]["effective_coder"]["provider"],
-        json!("factory-antigravity")
+        json!("kitchen-antigravity")
     );
     assert_eq!(
         updated["agents"]["effective_coder"]["model"],
@@ -8252,7 +8252,7 @@ review_model = "openrouter/kimi-k3-fireworks-us"
             "action": "agents",
             "revision": 7,
             "operation": "model",
-            "provider": "factory-antigravity",
+            "provider": "kitchen-antigravity",
             "model": "gemini-4-carbon"
         }))
         .await
@@ -8273,7 +8273,7 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         finished: Some("2026-12-11T00:04:00Z".to_owned()),
         outcome: Some("pass".to_owned()),
         detail: None,
-        reviewer_provider: Some("factory-codex".to_owned()),
+        reviewer_provider: Some("kitchen-codex".to_owned()),
     })
     .await
     .unwrap();
@@ -8287,7 +8287,7 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         .iter()
         .find(|r| r["id"] == run_id)
         .expect("run present");
-    assert_eq!(run_entry2["reviewer_provider"], json!("factory-codex"));
+    assert_eq!(run_entry2["reviewer_provider"], json!("kitchen-codex"));
     assert!(
         run_entry2.get("reviewer_model").is_none() || run_entry2["reviewer_model"].is_null(),
         "stale reviewer_model from earlier round must not leak onto newer reviewer_provider"
@@ -8810,7 +8810,7 @@ async fn trackerless_pa_enqueue_and_attach_session_work_without_lific() {
             "title": "Adopted PA Buzz Sandbox task",
             "instructions": "Finish feature branch, verify CI, and run independent cross-model review.",
             "agent_id": external_agent.to_string(),
-            "provider": "factory-claude",
+            "provider": "kitchen-claude",
             "model": "buzz",
             "branch": "feat/pa-adopted",
             "pr_url": "https://github.com/example/demo/pull/777"
@@ -12077,16 +12077,16 @@ argv = ["true"]
             .await
             .unwrap();
     assert!(
-        prom_pass.contains("factory_nightly_last_status{target=\"demo\"} 1"),
+        prom_pass.contains("kitchen_nightly_last_status{target=\"demo\"} 1"),
         "{prom_pass}"
     );
     assert!(
-        prom_pass.contains("factory_nightly_failures_total{target=\"demo\"} 0"),
+        prom_pass.contains("kitchen_nightly_failures_total{target=\"demo\"} 0"),
         "{prom_pass}"
     );
     assert!(
         prom_pass.contains(
-            "factory_verification_phase_duration_seconds_count{target=\"demo\",stage=\"flake-check\",phase=\"flake-check\"} 1"
+            "kitchen_verification_phase_duration_seconds_count{target=\"demo\",stage=\"flake-check\",phase=\"flake-check\"} 1"
         ),
         "{prom_pass}"
     );
@@ -12130,19 +12130,19 @@ argv = ["true"]
     .await
     .unwrap();
     assert!(
-        prom_fail.contains("factory_nightly_last_status{target=\"demo\"} 0"),
+        prom_fail.contains("kitchen_nightly_last_status{target=\"demo\"} 0"),
         "{prom_fail}"
     );
     assert!(
-        prom_fail.contains("factory_nightly_failures_total{target=\"demo\"} 1"),
+        prom_fail.contains("kitchen_nightly_failures_total{target=\"demo\"} 1"),
         "{prom_fail}"
     );
     assert!(
-        prom_fail.contains("factory_nightly_consecutive_failures{target=\"demo\"} 1"),
+        prom_fail.contains("kitchen_nightly_consecutive_failures{target=\"demo\"} 1"),
         "{prom_fail}"
     );
     assert!(
-        prom_fail.contains("factory_nightly_last_run_timestamp_seconds{target=\"demo\"}"),
+        prom_fail.contains("kitchen_nightly_last_run_timestamp_seconds{target=\"demo\"}"),
         "{prom_fail}"
     );
 
@@ -12584,15 +12584,15 @@ async fn land_queue_post_merge_prune_and_periodic_sweep_integrate_with_controlle
             .await
             .unwrap();
     assert!(
-        snap_after_merge.contains("factory_worktree_pruned_total 1"),
+        snap_after_merge.contains("kitchen_worktree_pruned_total 1"),
         "{snap_after_merge}"
     );
     assert!(
-        snap_after_merge.contains("factory_worktree_gc_purged_total 0"),
+        snap_after_merge.contains("kitchen_worktree_gc_purged_total 0"),
         "{snap_after_merge}"
     );
     assert!(
-        snap_after_merge.contains("factory_worktree_hygiene_errors_total 0"),
+        snap_after_merge.contains("kitchen_worktree_hygiene_errors_total 0"),
         "{snap_after_merge}"
     );
     assert!(
@@ -12654,22 +12654,22 @@ async fn land_queue_post_merge_prune_and_periodic_sweep_integrate_with_controlle
             .await
             .unwrap();
     assert!(
-        snap_after_sweep.contains("factory_worktree_pruned_total 2"),
+        snap_after_sweep.contains("kitchen_worktree_pruned_total 2"),
         "{snap_after_sweep}"
     );
     assert!(
-        snap_after_sweep.contains("factory_worktree_gc_purged_total 1"),
+        snap_after_sweep.contains("kitchen_worktree_gc_purged_total 1"),
         "{snap_after_sweep}"
     );
     assert!(
         snap_after_sweep.contains(&format!(
-            "factory_worktree_trash_reclaimed_bytes_total {}",
+            "kitchen_worktree_trash_reclaimed_bytes_total {}",
             sweep.gc_freed_bytes
         )),
         "{snap_after_sweep}"
     );
     assert!(
-        snap_after_sweep.contains("factory_worktree_hygiene_errors_total 0"),
+        snap_after_sweep.contains("kitchen_worktree_hygiene_errors_total 0"),
         "{snap_after_sweep}"
     );
     assert!(

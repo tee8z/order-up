@@ -439,8 +439,8 @@ async fn model_performance_recent_runs_and_schedule_snapshot_fast() {
     sqlx::query(
         "INSERT INTO coding_sessions (run_id, attempt, session, base, bundle, provider, model, preferences, deadline, coder_family)
          VALUES
-         ('run-done', 1, 's1', 'main', '/tmp/b', 'factory-claude', 'claude-opus-5', '{}', 1900000000.0, 'anthropic'),
-         ('run-active', 1, 's2', 'main', '/tmp/b2', 'factory-claude', 'claude-opus-5', '{}', 1900000000.0, 'anthropic')",
+         ('run-done', 1, 's1', 'main', '/tmp/b', 'kitchen-claude', 'claude-opus-5', '{}', 1900000000.0, 'anthropic'),
+         ('run-active', 1, 's2', 'main', '/tmp/b2', 'kitchen-claude', 'claude-opus-5', '{}', 1900000000.0, 'anthropic')",
     )
     .execute(&mut conn)
     .await
@@ -449,10 +449,10 @@ async fn model_performance_recent_runs_and_schedule_snapshot_fast() {
     sqlx::query(
         "INSERT INTO rounds (run_id, attempt, round, kind, outcome, reviewer_provider, detail)
          VALUES
-         ('run-done', 1, 1, 'review', 'pass', 'factory-codex', '{\"reviewer\":{\"provider\":\"factory-codex\",\"model\":\"gpt-6.3-astra\"}}'),
-         ('run-active', 1, 1, 'review', 'escalate', 'factory-codex', '{\"reviewer\":{\"provider\":\"factory-codex\",\"model\":\"gpt-6.3-astra\"}}'),
-         ('run-done', 1, 1, 'advisor', 'advised', 'factory-codex', '{\"checkpoint\":\"repeated_error\",\"advisor\":{\"provider\":\"factory-codex\",\"model\":\"gpt-6.3-astra\"}}'),
-         ('run-done', 1, 1, 'recon', 'ok', 'factory-antigravity', '{\"recon\":{\"provider\":\"factory-antigravity\",\"model\":\"gemini-4-flash\"}}')",
+         ('run-done', 1, 1, 'review', 'pass', 'kitchen-codex', '{\"reviewer\":{\"provider\":\"kitchen-codex\",\"model\":\"gpt-6.3-astra\"}}'),
+         ('run-active', 1, 1, 'review', 'escalate', 'kitchen-codex', '{\"reviewer\":{\"provider\":\"kitchen-codex\",\"model\":\"gpt-6.3-astra\"}}'),
+         ('run-done', 1, 1, 'advisor', 'advised', 'kitchen-codex', '{\"checkpoint\":\"repeated_error\",\"advisor\":{\"provider\":\"kitchen-codex\",\"model\":\"gpt-6.3-astra\"}}'),
+         ('run-done', 1, 1, 'recon', 'ok', 'kitchen-antigravity', '{\"recon\":{\"provider\":\"kitchen-antigravity\",\"model\":\"gemini-4-flash\"}}')",
     )
     .execute(&mut conn)
     .await
@@ -490,9 +490,9 @@ async fn model_performance_recent_runs_and_schedule_snapshot_fast() {
     assert_eq!(runs.active_runs, 2); // coding + pr_open
     assert!(runs.runs[0].active);
     let done_row = runs.runs.iter().find(|r| r.id == "run-done").unwrap();
-    assert_eq!(done_row.coder_provider.as_deref(), Some("factory-claude"));
+    assert_eq!(done_row.coder_provider.as_deref(), Some("kitchen-claude"));
     assert_eq!(done_row.coder_model.as_deref(), Some("claude-opus-5"));
-    assert_eq!(done_row.reviewer_provider.as_deref(), Some("factory-codex"));
+    assert_eq!(done_row.reviewer_provider.as_deref(), Some("kitchen-codex"));
     assert_eq!(done_row.reviewer_model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(done_row.advisor_rounds, 1);
     assert_eq!(done_row.recon_rounds, 1);
@@ -511,14 +511,14 @@ async fn model_performance_recent_runs_and_schedule_snapshot_fast() {
 
     let claude = perf
         .models
-        .get(&("factory-claude".to_owned(), "claude-opus-5".to_owned()))
+        .get(&("kitchen-claude".to_owned(), "claude-opus-5".to_owned()))
         .expect("claude model row");
     assert_eq!(claude.coding_runs, 2);
     assert_eq!(claude.coding_verified, 1);
 
     let codex = perf
         .models
-        .get(&("factory-codex".to_owned(), "gpt-6.3-astra".to_owned()))
+        .get(&("kitchen-codex".to_owned(), "gpt-6.3-astra".to_owned()))
         .expect("codex model row");
     assert_eq!(codex.review_rounds, 2);
     assert_eq!(codex.review_passed, 1);

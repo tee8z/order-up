@@ -166,7 +166,7 @@ let
     name = "order-up-pr";
     runtimeInputs = [ pkgs.gh pkgs.jq pkgs.curl pkgs.coreutils pkgs.gitMinimal orderUpVerifier ];
     text = ''
-      ORDER_UP_DEFAULT_TYPES_DIR=''${ORDER_UP_DEFAULT_TYPES_DIR:-${../factory/types}}
+      ORDER_UP_DEFAULT_TYPES_DIR=''${ORDER_UP_DEFAULT_TYPES_DIR:-${../kitchen/types}}
       ${builtins.readFile ./order-up-pr.sh}
     '';
   };

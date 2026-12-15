@@ -6,7 +6,7 @@ Create the [controller configuration](../README.md#configuring-it) for the opera
 ## Enable the stack
 
 The all-in-one module provides the server, board, workers, Paseo and local Lific. The Head Chef stays off until you enable the controller.
-Replace `operator` and prepare [the registry](../ORDER-UP.md#enroll-a-repository) under `./factory` with the monitoring file, policies and `types/` directory.
+Replace `operator` and prepare [the registry](../ORDER-UP.md#enroll-a-repository) under `./kitchen` with the monitoring file, policies and `types/` directory.
 Nix copies these files to the store. Keep credentials elsewhere.
 
 ```nix
@@ -17,10 +17,10 @@ Nix copies these files to the store. Keep credentials elsewhere.
     server = {
       controller = true;
       configFile = "/home/operator/.config/order-up/config.json";
-      projectsFile = "${./factory}/projects.toml";
+      projectsFile = "${./kitchen}/projects.toml";
     };
-    verifier.projectsFile = ./factory/projects.toml;
-    verifier.monitoringFile = ./factory/monitoring.toml;
+    verifier.projectsFile = ./kitchen/projects.toml;
+    verifier.monitoringFile = ./kitchen/monitoring.toml;
   };
 }
 ```
@@ -45,7 +45,7 @@ Use a disposable repository and confirm the draft PR matches the verified commit
 
 ## Upgrade safely
 
-The Line Cook uses `/var/lib/order-up-cook/home` for provider credentials. The Expeditor owns `/var/lib/paseo-factory/checks`.
+The Line Cook uses `/var/lib/order-up-cook/home` for provider credentials. The Expeditor owns `/var/lib/paseo-kitchen/checks`.
 If you used earlier account names, drain jobs and stop the controller first.
 Back up the database and provision fresh accounts together with the matching launchers, firewall and sudo rules.
 Sign in again with `order-up-cook-login`. Never share provider credentials with the Expeditor.

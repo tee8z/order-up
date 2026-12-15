@@ -48,7 +48,7 @@ function sampleBuilder(overrides = {}) {
           title: "integration-tests",
           place: "feat/wal",
           agentId: "agent-slot-1",
-          agentProvider: "factory-claude",
+          agentProvider: "kitchen-claude",
           agentModel: "claude-sonnet",
           issueRef: "LAB-103",
           signal: "moving",
@@ -86,7 +86,7 @@ function sampleBuilder(overrides = {}) {
         title: "vm-browser",
         place: "feat/ui",
         agentId: "agent-wait-1",
-        agentProvider: "factory-codex",
+        agentProvider: "kitchen-codex",
         agentModel: null,
         issueRef: "LAB-102",
         signal: "waiting",
@@ -116,7 +116,7 @@ function sampleBuilder(overrides = {}) {
         agents: [
           {
             id: "agent-slot-1",
-            provider: "factory-claude",
+            provider: "kitchen-claude",
             model: "claude",
             role: "implement",
             status: "running",
@@ -359,7 +359,7 @@ test("buildWorkInMotion marks active work as refired when its latest matching ga
   });
   const isolatedRows = buildWorkInMotion(sameProjectOtherAgent);
   assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-103")?.refiredFromGate, false);
-  assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-103")?.provider, "factory-claude");
+  assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-103")?.provider, "kitchen-claude");
   assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-103")?.model, "claude-sonnet");
   assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-104")?.provider, "antigravity");
   assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-104")?.model, "gemini-4-neon");

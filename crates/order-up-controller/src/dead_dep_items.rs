@@ -562,6 +562,7 @@ fn parse_hunk_range(spec: &str) -> Option<(usize, usize)> {
 enum TokKind {
     Ident,
     Str,
+    ByteOrCStr,
     Punct,
 }
 
@@ -570,8 +571,9 @@ struct Token {
     kind: TokKind,
     text: String,
     line: usize,
-    /// True for raw identifiers (`r#use`, `r#match`) so they never trigger keyword parsing
-    /// and are never filtered out by `is_rust_keyword`.
+    /// Last 1-based line spanned by this token (differs from `line` for multi-line string literals).
+    end_line: usize,
+    /// True for raw identifiers (`r#use`, `r#match`) and raw string literals (`r"..."`, `r#"..."#`).
     is_raw: bool,
 }
 
@@ -637,13 +639,21 @@ fn lex_rust(src: &str) -> Vec<Token> {
         }
         // Raw string: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
         if let Some((content, next_i, newlines)) = try_lex_raw_string(src, bytes, i) {
+            let start_line = line;
+            let end_line = start_line + newlines;
+            let is_byte_or_c = b == b'b' || b == b'c';
             tokens.push(Token {
-                kind: TokKind::Str,
+                kind: if is_byte_or_c {
+                    TokKind::ByteOrCStr
+                } else {
+                    TokKind::Str
+                },
                 text: content,
-                line,
-                is_raw: false,
+                line: start_line,
+                end_line,
+                is_raw: true,
             });
-            line += newlines;
+            line = end_line;
             i = next_i;
             continue;
         }
@@ -655,6 +665,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
                 kind: TokKind::Ident,
                 text: src[start..end].to_owned(),
                 line,
+                end_line: line,
                 is_raw: true,
             });
             i = end;
@@ -663,7 +674,8 @@ fn lex_rust(src: &str) -> Vec<Token> {
         // Regular, byte, or c-string literal: "...", b"...", c"..."
         if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"') {
             let start_line = line;
-            let mut j = if b == b'"' { i + 1 } else { i + 2 };
+            let is_byte_or_c = b != b'"';
+            let mut j = if is_byte_or_c { i + 2 } else { i + 1 };
             let content_start = j;
             while j < n && bytes[j] != b'"' {
                 if bytes[j] == b'\\' && j + 1 < n {
@@ -680,9 +692,14 @@ fn lex_rust(src: &str) -> Vec<Token> {
             }
             let content_end = j;
             tokens.push(Token {
-                kind: TokKind::Str,
+                kind: if is_byte_or_c {
+                    TokKind::ByteOrCStr
+                } else {
+                    TokKind::Str
+                },
                 text: src[content_start..content_end].to_owned(),
                 line: start_line,
+                end_line: line,
                 is_raw: false,
             });
             i = if j < n { j + 1 } else { n };
@@ -712,6 +729,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
                 kind: TokKind::Ident,
                 text: src[i..end].to_owned(),
                 line,
+                end_line: line,
                 is_raw: false,
             });
             i = end;
@@ -731,6 +749,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
                 kind: TokKind::Punct,
                 text: "->".to_owned(),
                 line,
+                end_line: line,
                 is_raw: false,
             });
             i += 2;
@@ -741,6 +760,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
                 kind: TokKind::Punct,
                 text: "=>".to_owned(),
                 line,
+                end_line: line,
                 is_raw: false,
             });
             i += 2;
@@ -751,6 +771,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
                 kind: TokKind::Punct,
                 text: "::".to_owned(),
                 line,
+                end_line: line,
                 is_raw: false,
             });
             i += 2;
@@ -761,6 +782,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
             kind: TokKind::Punct,
             text: ch.to_string(),
             line,
+            end_line: line,
             is_raw: false,
         });
         i += ch.len_utf8();
@@ -1201,6 +1223,9 @@ struct ParsedRustFile {
     /// along with their source line numbers.
     attr_string_refs: HashSet<String>,
     attr_string_ref_lines: Vec<(String, usize)>,
+    /// Identifiers interpolated inside non-test, non-doc Rust format strings
+    /// (`{IDENT}`, `{val:WIDTH$}`, `{val:.PREC$}`), with 1-based source line numbers.
+    format_string_ref_lines: Vec<(String, usize)>,
     /// Non-test `use ...::orig as alias;` edges (`orig -> aliases`).
     use_aliases: HashMap<String, Vec<String>>,
     /// Token spans of `impl ... Target { ... }` keyed by `Target` name (excluded only when
@@ -1579,7 +1604,7 @@ fn parse_rust_file(
 
     if parsed.whole_file_test_only {
         if let (Some(first), Some(last)) = (tokens.first(), tokens.last()) {
-            parsed.test_line_spans.push((first.line, last.line));
+            parsed.test_line_spans.push((first.line, last.end_line));
         }
     } else {
         for (s, e) in inner_attr_slices {
@@ -1620,12 +1645,26 @@ fn parse_rust_file(
     );
 
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.is_trackable_ident() && !excluded_non_ref_tokens[idx] {
+        if excluded_non_ref_tokens[idx] {
+            continue;
+        }
+        if tok.is_trackable_ident() {
             parsed
                 .ident_occ_positions
                 .entry(tok.text.clone())
                 .or_default()
                 .push(idx);
+        } else if tok.kind == TokKind::Str {
+            for (ident, line) in
+                extract_format_interpolated_idents_with_lines(&tok.text, tok.line, tok.is_raw)
+            {
+                parsed.format_string_ref_lines.push((ident.clone(), line));
+                parsed
+                    .ident_occ_positions
+                    .entry(ident)
+                    .or_default()
+                    .push(idx);
+            }
         }
     }
 
@@ -1722,7 +1761,7 @@ impl<'a> ParseCtx<'a> {
                         if end > i {
                             self.parsed
                                 .test_line_spans
-                                .push((self.tokens[i].line, self.tokens[end - 1].line));
+                                .push((self.tokens[i].line, self.tokens[end - 1].end_line));
                             self.mark_excluded(i, end - 1);
                         }
                     }
@@ -1799,7 +1838,7 @@ impl<'a> ParseCtx<'a> {
                 if item_test {
                     self.parsed
                         .test_line_spans
-                        .push((attr_first_line, self.tokens[stmt_end].line));
+                        .push((attr_first_line, self.tokens[stmt_end].end_line));
                     self.mark_excluded(item_start, stmt_end);
                 } else {
                     self.process_use_statement(cursor, stmt_end);
@@ -1819,7 +1858,7 @@ impl<'a> ParseCtx<'a> {
                     if item_test {
                         self.parsed
                             .test_line_spans
-                            .push((attr_first_line, self.tokens[stmt_end].line));
+                            .push((attr_first_line, self.tokens[stmt_end].end_line));
                     }
                     self.parsed.mod_decls.push(ModDecl {
                         name: mod_name,
@@ -1837,7 +1876,7 @@ impl<'a> ParseCtx<'a> {
                             if !in_test {
                                 self.parsed
                                     .test_line_spans
-                                    .push((attr_first_line, self.tokens[close].line));
+                                    .push((attr_first_line, self.tokens[close].end_line));
                             }
                             self.mark_excluded(item_start, close);
                             inline_stack.push(mod_name);
@@ -1880,7 +1919,7 @@ impl<'a> ParseCtx<'a> {
                     if item_test {
                         self.parsed
                             .test_line_spans
-                            .push((attr_first_line, self.tokens[close].line));
+                            .push((attr_first_line, self.tokens[close].end_line));
                         self.mark_excluded(item_start, close);
                     } else {
                         let (is_trait_impl, target_type) =
@@ -1931,7 +1970,7 @@ impl<'a> ParseCtx<'a> {
                     if item_test {
                         self.parsed
                             .test_line_spans
-                            .push((attr_first_line, self.tokens[close].line));
+                            .push((attr_first_line, self.tokens[close].end_line));
                         self.mark_excluded(item_start, close);
                     }
                     i = close + 1;
@@ -1981,7 +2020,7 @@ impl<'a> ParseCtx<'a> {
                 if item_test {
                     self.parsed
                         .test_line_spans
-                        .push((attr_first_line, self.tokens[item_end].line));
+                        .push((attr_first_line, self.tokens[item_end].end_line));
                     self.mark_excluded(item_start, item_end);
                 } else {
                     self.mark_excluded(fn_cursor + 1, fn_cursor + 1);
@@ -2031,7 +2070,7 @@ impl<'a> ParseCtx<'a> {
                 if item_test {
                     self.parsed
                         .test_line_spans
-                        .push((attr_first_line, self.tokens[item_end].line));
+                        .push((attr_first_line, self.tokens[item_end].end_line));
                     self.mark_excluded(item_start, item_end);
                 } else {
                     let name_tok = &self.tokens[name_idx];
@@ -2072,7 +2111,7 @@ impl<'a> ParseCtx<'a> {
                 let item_end = find_item_end(self.tokens, self.pairs, cursor, end);
                 self.parsed
                     .test_line_spans
-                    .push((attr_first_line, self.tokens[item_end].line));
+                    .push((attr_first_line, self.tokens[item_end].end_line));
                 self.mark_excluded(item_start, item_end);
                 i = item_end + 1;
                 continue;
@@ -2172,7 +2211,7 @@ impl<'a> ParseCtx<'a> {
                         };
                         self.parsed
                             .test_line_spans
-                            .push((self.tokens[i].line, self.tokens[block_end].line));
+                            .push((self.tokens[i].line, self.tokens[block_end].end_line));
                         self.mark_excluded(i, block_end);
                         i = block_end + 1;
                         continue;
@@ -2233,7 +2272,7 @@ impl<'a> ParseCtx<'a> {
                     );
                     self.parsed
                         .test_line_spans
-                        .push((first_line, self.tokens[item_end].line));
+                        .push((first_line, self.tokens[item_end].end_line));
                     self.mark_excluded(i, item_end);
                     i = item_end + 1;
                     continue;
@@ -2520,20 +2559,23 @@ fn extract_removed_non_test_idents_from_base(
     let tokens = lex_rust(base_src);
     let mut idents = BTreeSet::new();
     for tok in &tokens {
-        if !tok.is_trackable_ident() {
-            continue;
+        if tok.is_trackable_ident()
+            && removed_line_set.contains(&tok.line)
+            && !line_in_spans(tok.line, &parsed.test_line_spans)
+        {
+            idents.insert(tok.text.clone());
         }
-        if !removed_line_set.contains(&tok.line) {
-            continue;
-        }
-        if line_in_spans(tok.line, &parsed.test_line_spans) {
-            continue;
-        }
-        idents.insert(tok.text.clone());
     }
     // Also capture non-doc attribute string references (e.g. `#[serde(default = "dep::fn")]`)
-    // located on removed non-test lines.
+    // and non-test, non-doc Rust format-string references (`{IDENT}`, `{val:WIDTH$}`, `{val:.PREC$}`)
+    // located on removed non-test lines. Both lists were collected after `excluded_non_ref_tokens`
+    // filtering so `#[doc = "..."]`, `#[cfg(test)]`, and `b"..."`/`c"..."` strings never leak.
     for (ident, line) in &parsed.attr_string_ref_lines {
+        if removed_line_set.contains(line) && !line_in_spans(*line, &parsed.test_line_spans) {
+            idents.insert(ident.clone());
+        }
+    }
+    for (ident, line) in &parsed.format_string_ref_lines {
         if removed_line_set.contains(line) && !line_in_spans(*line, &parsed.test_line_spans) {
             idents.insert(ident.clone());
         }
@@ -2545,17 +2587,255 @@ fn extract_idents_from_removed_lines_fallback(
     removed_lines: &[(usize, String)],
 ) -> BTreeSet<String> {
     let mut combined = String::new();
-    for (_, line) in removed_lines {
+    let mut idents = BTreeSet::new();
+    for (line_no, line) in removed_lines {
         combined.push_str(line);
         combined.push('\n');
+        // Capture `{IDENT}` / `{val:WIDTH$}` format interpolations even when the diff only
+        // removed middle lines of a multi-line string literal without enclosing quotes.
+        for (ident, _) in extract_format_interpolated_idents_with_lines(line, *line_no, false) {
+            idents.insert(ident);
+        }
     }
-    let mut idents = BTreeSet::new();
     for tok in lex_rust(&combined) {
         if tok.is_trackable_ident() {
             idents.insert(tok.text);
+        } else if tok.kind == TokKind::Str {
+            for (ident, _) in
+                extract_format_interpolated_idents_with_lines(&tok.text, tok.line, tok.is_raw)
+            {
+                idents.insert(ident);
+            }
         }
     }
     idents
+}
+
+/// Parses an optional `[r#]IDENT` starting at `pos` inside `text`, returning
+/// `Some((ident, is_raw_ident, end_byte))`.
+fn scan_format_ident_at(text: &str, pos: usize) -> Option<(&str, bool, usize)> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let (ident_start, is_raw) = if pos + 2 < n
+        && bytes[pos] == b'r'
+        && bytes[pos + 1] == b'#'
+        && is_ident_start_at(text, pos + 2)
+    {
+        (pos + 2, true)
+    } else if pos < n && is_ident_start_at(text, pos) {
+        (pos, false)
+    } else {
+        return None;
+    };
+    let ident_end = scan_ident_end(text, ident_start);
+    Some((&text[ident_start..ident_end], is_raw, ident_end))
+}
+
+fn is_valid_format_ident(ident: &str, is_raw: bool) -> bool {
+    !ident.is_empty() && ident != "_" && (is_raw || !is_rust_keyword(ident))
+}
+
+/// Parses `std::fmt` width/precision parameter captures (`{val:WIDTH$}`, `{:WIDTH$}`,
+/// `{val:.PREC$}`, `{val:0>WIDTH$.PREC$}`, `{n:0WIDTH$}`, `{n:r#kw$}`) inside `text[spec_start..close]`.
+fn extract_format_spec_param_idents(
+    text: &str,
+    spec_start: usize,
+    close: usize,
+    cur_line: usize,
+    out: &mut Vec<(String, usize)>,
+) {
+    let bytes = text.as_bytes();
+    let mut s = spec_start;
+    if s >= close {
+        return;
+    }
+
+    // 1. Optional `[fill]align` where `align` is `<` | `^` | `>` (UTF-8-safe fill char peek).
+    if let Some(c1) = text[s..close].chars().next() {
+        let after_c1 = s + c1.len_utf8();
+        if after_c1 < close && matches!(bytes[after_c1], b'<' | b'^' | b'>') {
+            s = after_c1 + 1;
+        } else if matches!(c1, '<' | '^' | '>') {
+            s = after_c1;
+        }
+    }
+
+    // 2. Optional sign (`+` | `-`), alternate (`#`), and zero-pad (`0`).
+    if s < close && matches!(bytes[s], b'+' | b'-') {
+        s += 1;
+    }
+    if s < close && bytes[s] == b'#' {
+        s += 1;
+    }
+    if s < close && bytes[s] == b'0' && !(s + 1 < close && bytes[s + 1] == b'$') {
+        s += 1;
+    }
+
+    // 3. Optional width (`[r#]IDENT$` or digits[$]).
+    if s < close {
+        if let Some((ident, is_raw, end)) = scan_format_ident_at(text, s) {
+            if end < close && bytes[end] == b'$' {
+                if is_valid_format_ident(ident, is_raw) {
+                    out.push((ident.to_owned(), cur_line));
+                }
+                s = end + 1;
+            }
+        } else if bytes[s].is_ascii_digit() {
+            while s < close && bytes[s].is_ascii_digit() {
+                s += 1;
+            }
+            if s < close && bytes[s] == b'$' {
+                s += 1;
+            }
+        }
+    }
+
+    // 4. Optional `.precision` (`.[r#]IDENT$`, `.*`, or `.digits[$]`).
+    if s < close && bytes[s] == b'.' {
+        s += 1;
+        if s < close {
+            if let Some((ident, is_raw, end)) = scan_format_ident_at(text, s) {
+                if end < close && bytes[end] == b'$' && is_valid_format_ident(ident, is_raw) {
+                    out.push((ident.to_owned(), cur_line));
+                }
+            }
+        }
+    }
+}
+
+/// Extracts Rust format-string interpolated identifiers (`{IDENT}`, `{IDENT:...}`, `{val:WIDTH$}`,
+/// `{:WIDTH$}`, `{val:.PREC$}`, `{val:0>WIDTH$.PREC$}`, `{n:0WIDTH$}`, `{n:r#kw$}`) from string
+/// literal contents along with their 1-based source line numbers, skipping escaped `{{` / `}}`,
+/// non-raw `\u{...}` / `\\` / `\\\n` escapes, positional `{0}`, JSON `{"key": ...}`, and keywords.
+fn extract_format_interpolated_idents_with_lines(
+    text: &str,
+    start_line: usize,
+    is_raw: bool,
+) -> Vec<(String, usize)> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut cur_line = start_line;
+
+    while i < n {
+        if !is_raw && bytes[i] == b'\\' {
+            if i + 1 >= n {
+                i += 1;
+                continue;
+            }
+            match bytes[i + 1] {
+                b'\n' => {
+                    cur_line += 1;
+                    i += 2;
+                }
+                b'u' if i + 2 < n && bytes[i + 2] == b'{' => {
+                    // Skip Unicode escape `\u{HEX}` so e.g. `"\u{dead}"` / `"\u{feff}"` is never
+                    // misparsed as a format placeholder.
+                    let mut j = i + 3;
+                    while j < n && bytes[j] != b'}' && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'}' {
+                        i = j + 1;
+                    } else {
+                        i = j;
+                    }
+                }
+                b if b < 0x80 => {
+                    i += 2;
+                }
+                _ => {
+                    i += 1 + text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'\n' => {
+                cur_line += 1;
+                i += 1;
+            }
+            b'{' => {
+                if i + 1 < n && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                let p = i + 1;
+                let (arg_ident, arg_end) =
+                    if let Some((ident, is_raw_ident, end)) = scan_format_ident_at(text, p) {
+                        (Some((ident, is_raw_ident)), end)
+                    } else {
+                        let mut d = p;
+                        while d < n && bytes[d].is_ascii_digit() {
+                            d += 1;
+                        }
+                        (None, d)
+                    };
+
+                if arg_end < n && bytes[arg_end] == b'}' {
+                    if let Some((ident, is_raw_ident)) = arg_ident {
+                        if is_valid_format_ident(ident, is_raw_ident) {
+                            out.push((ident.to_owned(), cur_line));
+                        }
+                    }
+                    i = arg_end + 1;
+                    continue;
+                }
+
+                if arg_end < n && bytes[arg_end] == b':' {
+                    // Find matching `}` for the format specifier on the same line without crossing `{`.
+                    let spec_start = arg_end + 1;
+                    let mut close = spec_start;
+                    while close < n && !matches!(bytes[close], b'}' | b'{' | b'\n') {
+                        if !is_raw && bytes[close] == b'\\' && close + 1 < n {
+                            if bytes[close + 1] == b'\n' {
+                                break;
+                            }
+                            close += if bytes[close + 1] < 0x80 {
+                                2
+                            } else {
+                                1 + text[close + 1..].chars().next().map_or(1, char::len_utf8)
+                            };
+                        } else if bytes[close] < 0x80 {
+                            close += 1;
+                        } else {
+                            close += text[close..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    }
+                    if close < n && bytes[close] == b'}' {
+                        if let Some((ident, is_raw_ident)) = arg_ident {
+                            if is_valid_format_ident(ident, is_raw_ident) {
+                                out.push((ident.to_owned(), cur_line));
+                            }
+                        }
+                        extract_format_spec_param_idents(
+                            text, spec_start, close, cur_line, &mut out,
+                        );
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            b'}' => {
+                if i + 1 < n && bytes[i + 1] == b'}' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            b if b < 0x80 => {
+                i += 1;
+            }
+            _ => {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    out
 }
 
 fn line_in_spans(line: usize, spans: &[(usize, usize)]) -> bool {
@@ -4122,5 +4402,227 @@ mod whole_file_test_parent;
             "deleting a src/*_tests.rs file must not flag preexisting unused dep: {:?}",
             report.findings
         );
+    }
+
+    #[test]
+    fn format_string_interpolations_keep_live_consts_and_catch_deleted_format_callers() {
+        let (tmp, _base) = build_workspace_fixture();
+        let root = tmp.path();
+
+        write_file(
+            root,
+            "crates/orch-domain/src/fmt_consts.rs",
+            r#"pub const STORE_MEDIA_PREFIX: &str = "stores/";
+pub const FORMATTED_WIDTH_CONST: &str = "ok";
+pub const REMOVED_FMT_CONST: &str = "legacy";
+pub const REMOVED_WIDTH_CONST: usize = 6;
+pub const WIDTH_CONST: usize = 8;
+pub const BARE_WIDTH_CONST: usize = 10;
+pub const PREC_CONST: usize = 2;
+pub const PAD_WIDTH_CONST: usize = 12;
+pub const PAD_PREC_CONST: usize = 3;
+pub const ZERO_WIDTH_CONST: usize = 4;
+pub const UTF8_WIDTH_CONST: usize = 5;
+pub const r#type: usize = 7;
+pub const ODD_BRACES_LIVE: &str = "odd";
+pub const RAW_FMT_CONST: &str = "raw";
+pub const ESCAPED_BACKSLASH_LIVE: &str = "bs";
+pub const ALIASED_FMT_CONST: &str = "aliased";
+
+pub const ESCAPED_ONLY_CONST: &str = "never";
+pub const TEST_ONLY_FMT_CONST: &str = "test";
+pub const SELF_REF_CONST: &str = "{SELF_REF_CONST}";
+pub const BYTE_STR_DEAD: &str = "b";
+pub const RAW_BYTE_DEAD: &str = "br";
+pub const C_STR_DEAD: &str = "c";
+pub const RAW_C_DEAD: &str = "cr";
+pub const cafe: &str = "unicode_escape_collision";
+pub const DOC_ONLY_DEAD: &str = "doc";
+pub const TEST_MULTILINE_DEAD: &str = "ml";
+pub const CASCADING_FMT_CONST: &str = "cascade";
+
+pub fn dead_fn_using_fmt_const() -> String {
+    format!("{CASCADING_FMT_CONST}")
+}
+"#,
+        );
+        let lib_src = std::fs::read_to_string(root.join("crates/orch-domain/src/lib.rs")).unwrap();
+        write_file(
+            root,
+            "crates/orch-domain/src/lib.rs",
+            &format!("pub mod fmt_consts;\n{lib_src}"),
+        );
+        write_file(
+            root,
+            "crates/orchestrator/src/fmt_use.rs",
+            r##"use orch_domain::fmt_consts::{
+    ALIASED_FMT_CONST as LOCAL_FMT, BARE_WIDTH_CONST, ESCAPED_BACKSLASH_LIVE,
+    FORMATTED_WIDTH_CONST, ODD_BRACES_LIVE, PAD_PREC_CONST, PAD_WIDTH_CONST, PREC_CONST,
+    RAW_FMT_CONST, REMOVED_FMT_CONST, REMOVED_WIDTH_CONST, STORE_MEDIA_PREFIX, UTF8_WIDTH_CONST,
+    WIDTH_CONST, ZERO_WIDTH_CONST, r#type,
+};
+
+fn take_two(_a: &str, _b: &str) {}
+
+#[doc = "preexisting doc ref {DOC_ONLY_DEAD}"]
+pub fn build_query(val: f64, n: usize) -> String {
+    let _ = b"{BYTE_STR_DEAD}";
+    let _ = br#"{RAW_BYTE_DEAD}"#;
+    let _ = c"{C_STR_DEAD}";
+    let _ = cr#"{RAW_C_DEAD}"#;
+    let _ = "\u{cafe}";
+    take_two(
+        #[cfg(test)]
+        "line1
+{TEST_MULTILINE_DEAD}",
+        "ok",
+    );
+    let _ = format!(r#"{RAW_FMT_CONST}"#);
+    let _ = format!("\\u{ESCAPED_BACKSLASH_LIVE}");
+    let _ = format!("{{{ODD_BRACES_LIVE}}}");
+    let _ = format!("{val:WIDTH_CONST$} {:BARE_WIDTH_CONST$} {val:.PREC_CONST$}");
+    let _ = format!("{val:0>PAD_WIDTH_CONST$.PAD_PREC_CONST$} {n:0ZERO_WIDTH_CONST$}");
+    let _ = format!("{val:🚀>UTF8_WIDTH_CONST$} {n:r#type$} {LOCAL_FMT}");
+    let _ = format!("{n:REMOVED_WIDTH_CONST$}");
+    let a = format!(
+        "prefix={STORE_MEDIA_PREFIX}\n\
+         extra={REMOVED_FMT_CONST}\n\
+         padded={FORMATTED_WIDTH_CONST:>8}\n\
+         literal={{ESCAPED_ONLY_CONST}}"
+    );
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_domain::fmt_consts::TEST_ONLY_FMT_CONST;
+
+    #[test]
+    fn test_only_fmt() {
+        let _ = format!("{TEST_ONLY_FMT_CONST}");
+    }
+}
+"##,
+        );
+        let main_src =
+            std::fs::read_to_string(root.join("crates/orchestrator/src/main.rs")).unwrap();
+        write_file(
+            root,
+            "crates/orchestrator/src/main.rs",
+            &format!("mod fmt_use;\n{main_src}"),
+        );
+        let base_fmt = git_commit(root, "add format string const callers");
+
+        // 1. Full sweep verification.
+        let graph = resolve_cargo_workspace(root).unwrap();
+        let full = scan_dead_dependency_items_full_sweep(root, &graph).unwrap();
+        let full_items: BTreeSet<String> = full.findings.iter().map(|f| f.item.clone()).collect();
+        for live in [
+            "STORE_MEDIA_PREFIX",
+            "FORMATTED_WIDTH_CONST",
+            "REMOVED_FMT_CONST",
+            "REMOVED_WIDTH_CONST",
+            "WIDTH_CONST",
+            "BARE_WIDTH_CONST",
+            "PREC_CONST",
+            "PAD_WIDTH_CONST",
+            "PAD_PREC_CONST",
+            "ZERO_WIDTH_CONST",
+            "UTF8_WIDTH_CONST",
+            "type",
+            "ODD_BRACES_LIVE",
+            "RAW_FMT_CONST",
+            "ESCAPED_BACKSLASH_LIVE",
+            "ALIASED_FMT_CONST",
+        ] {
+            assert!(
+                !full_items.contains(live),
+                "format-interpolated const `{live}` must stay live: {full_items:?}"
+            );
+        }
+        for dead in [
+            "ESCAPED_ONLY_CONST",
+            "TEST_ONLY_FMT_CONST",
+            "SELF_REF_CONST",
+            "BYTE_STR_DEAD",
+            "RAW_BYTE_DEAD",
+            "C_STR_DEAD",
+            "RAW_C_DEAD",
+            "cafe",
+            "DOC_ONLY_DEAD",
+            "TEST_MULTILINE_DEAD",
+            "dead_fn_using_fmt_const",
+            "CASCADING_FMT_CONST",
+        ] {
+            assert!(
+                full_items.contains(dead),
+                "non-live item `{dead}` must be flagged dead: {full_items:?}"
+            );
+        }
+
+        // 2. Diff-scoped check: deleting ONLY the doc line + multi-line `#[cfg(test)]` string
+        // line must produce ZERO findings (neither `DOC_ONLY_DEAD` nor `TEST_MULTILINE_DEAD` leaks).
+        let orig_fmt_use =
+            std::fs::read_to_string(root.join("crates/orchestrator/src/fmt_use.rs")).unwrap();
+        let doc_and_test_deleted = orig_fmt_use
+            .replace("#[doc = \"preexisting doc ref {DOC_ONLY_DEAD}\"]\n", "")
+            .replace("{TEST_MULTILINE_DEAD}\",\n", "\",\n");
+        assert_ne!(doc_and_test_deleted, orig_fmt_use);
+        write_file(
+            root,
+            "crates/orchestrator/src/fmt_use.rs",
+            &doc_and_test_deleted,
+        );
+        let head_doc_test = git_commit(root, "delete doc and multiline cfg(test) string lines");
+
+        let clean_diff = scan_dead_dependency_items_git(root, &base_fmt, &head_doc_test).unwrap();
+        assert!(
+            clean_diff.findings.is_empty(),
+            "deleting doc/cfg(test) format placeholders must not flag preexisting dead items: {:?}",
+            clean_diff.findings
+        );
+
+        // 3. Diff-scoped check: deleting real format callers (`REMOVED_FMT_CONST`,
+        // `REMOVED_WIDTH_CONST`, and aliased `LOCAL_FMT`) catches all three.
+        let real_deleted = doc_and_test_deleted
+            .replace("         extra={REMOVED_FMT_CONST}\\n\\\n", "")
+            .replace("    let _ = format!(\"{n:REMOVED_WIDTH_CONST$}\");\n", "")
+            .replace(" {LOCAL_FMT}", "");
+        write_file(root, "crates/orchestrator/src/fmt_use.rs", &real_deleted);
+        let head_removed = git_commit(root, "remove real format const callers");
+
+        let diff_report =
+            scan_dead_dependency_items_git(root, &head_doc_test, &head_removed).unwrap();
+        let diff_items: BTreeSet<String> = diff_report
+            .findings
+            .iter()
+            .map(|f| f.item.clone())
+            .collect();
+        for caught in [
+            "REMOVED_FMT_CONST",
+            "REMOVED_WIDTH_CONST",
+            "ALIASED_FMT_CONST",
+        ] {
+            assert!(
+                diff_items.contains(caught),
+                "deleting last format-string caller must flag `{caught}`: {diff_items:?}"
+            );
+        }
+        assert!(
+            !diff_items.contains("STORE_MEDIA_PREFIX"),
+            "still-interpolated STORE_MEDIA_PREFIX must stay live: {diff_items:?}"
+        );
+
+        // 4. Fallback path handles middle lines of multi-line format strings with `$` params.
+        let fallback = extract_idents_from_removed_lines_fallback(&[(
+            42,
+            "         mid={MID_LINE:MID_W$.MID_P$}".to_owned(),
+        )]);
+        assert!(fallback.contains("MID_LINE"), "got: {fallback:?}");
+        assert!(fallback.contains("MID_W"), "got: {fallback:?}");
+        assert!(fallback.contains("MID_P"), "got: {fallback:?}");
+
+        let pos_zero = extract_format_interpolated_idents_with_lines("{1:0$.PREC_ZERO$}", 1, false);
+        assert_eq!(pos_zero, vec![("PREC_ZERO".to_owned(), 1)]);
     }
 }

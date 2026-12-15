@@ -830,7 +830,7 @@ export function EvalsView({
               )}
               <TextInput
                 accessibilityLabel="Baseline provider"
-                placeholder="Baseline provider (required, e.g. factory-codex)"
+                placeholder="Baseline provider (required, e.g. kitchen-codex)"
                 placeholderTextColor={c.foregroundMuted}
                 value={baselineProvider}
                 onChangeText={setBaselineProvider}
@@ -846,7 +846,7 @@ export function EvalsView({
               />
               <TextInput
                 accessibilityLabel="Challenger provider"
-                placeholder="Challenger provider (required, e.g. factory-claude)"
+                placeholder="Challenger provider (required, e.g. kitchen-claude)"
                 placeholderTextColor={c.foregroundMuted}
                 value={challengerProvider}
                 onChangeText={setChallengerProvider}

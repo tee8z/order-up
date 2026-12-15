@@ -243,4 +243,4 @@ export const result = z.object({
   log: z.string().optional(),
 });
 export type Result = z.infer<typeof result>;
-export const factoryRpc = defineRpc({name: "factory.request", input: action, output: result});
+export const kitchenRpc = defineRpc({name: "kitchen.request", input: action, output: result});

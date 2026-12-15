@@ -1,7 +1,7 @@
-//! Prometheus textfile exporter matching `factory/metrics.py`.
+//! Prometheus textfile exporter.
 //!
 //! Renders bounded operational metrics from `runs.sqlite3`'s read-only pool and
-//! atomically replaces `factory.prom` (mode `0644`) so node_exporter never sees
+//! atomically replaces `kitchen.prom` (mode `0644`) so node_exporter never sees
 //! a partial file.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-pub const DEFAULT_METRICS_PATH: &str = "/var/lib/prometheus-node-exporter/factory/factory.prom";
+pub const DEFAULT_METRICS_PATH: &str = "/var/lib/prometheus-node-exporter/kitchen/kitchen.prom";
 
 const OUTCOMES: &[&str] = &[
     "done",
@@ -273,7 +273,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
 
     emit_u64(
         &mut lines,
-        "factory_runs_total",
+        "kitchen_runs_total",
         "Runs that reached each outcome.",
         "counter",
         &["target", "kind", "outcome"],
@@ -281,7 +281,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
     emit_u64(
         &mut lines,
-        "factory_verification_first_pass_total",
+        "kitchen_verification_first_pass_total",
         "Runs passing their first full verification.",
         "counter",
         &["target"],
@@ -289,7 +289,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
     emit_u64(
         &mut lines,
-        "factory_rounds_total",
+        "kitchen_rounds_total",
         "Recorded rounds.",
         "counter",
         &["target", "kind"],
@@ -297,7 +297,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
     emit_u64(
         &mut lines,
-        "factory_review_verdicts_total",
+        "kitchen_review_verdicts_total",
         "Completed reviews by provider and verdict.",
         "counter",
         &["target", "reviewer_provider", "verdict"],
@@ -305,7 +305,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
     emit_u64(
         &mut lines,
-        "factory_coding_assignments_total",
+        "kitchen_coding_assignments_total",
         "Coding assignments by selected provider and model.",
         "counter",
         &["target", "coder_provider", "coder_model"],
@@ -313,7 +313,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
     emit_u64(
         &mut lines,
-        "factory_review_assignments_total",
+        "kitchen_review_assignments_total",
         "Review assignments by coder, reviewer and independence level.",
         "counter",
         &[
@@ -332,7 +332,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         open_prs.into_iter().map(|(k, v)| (vec![k], v)).collect();
     emit_u64(
         &mut lines,
-        "factory_prs_open",
+        "kitchen_prs_open",
         "Runs awaiting PR disposition.",
         "gauge",
         &["target"],
@@ -343,41 +343,41 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         queue.into_iter().map(|(k, v)| (vec![k], v)).collect();
     emit_u64(
         &mut lines,
-        "factory_queue_depth",
+        "kitchen_queue_depth",
         "Pending runs by queue.",
         "gauge",
         &["stage"],
         &queue_map,
     );
 
-    lines.push("# HELP factory_hold_enabled Whether dispatch is on hold.".to_owned());
-    lines.push("# TYPE factory_hold_enabled gauge".to_owned());
+    lines.push("# HELP kitchen_hold_enabled Whether dispatch is on hold.".to_owned());
+    lines.push("# TYPE kitchen_hold_enabled gauge".to_owned());
     lines.push(format!(
-        "factory_hold_enabled {}",
+        "kitchen_hold_enabled {}",
         usize::from(hold_enabled)
     ));
 
     lines.push(
-        "# HELP factory_controller_heartbeat_timestamp_seconds Unix time of the latest controller heartbeat."
+        "# HELP kitchen_controller_heartbeat_timestamp_seconds Unix time of the latest controller heartbeat."
             .to_owned(),
     );
-    lines.push("# TYPE factory_controller_heartbeat_timestamp_seconds gauge".to_owned());
+    lines.push("# TYPE kitchen_controller_heartbeat_timestamp_seconds gauge".to_owned());
     lines.push(format!(
-        "factory_controller_heartbeat_timestamp_seconds {heartbeat_unix}"
+        "kitchen_controller_heartbeat_timestamp_seconds {heartbeat_unix}"
     ));
 
     lines.push(
-        "# HELP factory_cycle_seconds Elapsed time between recorded stages of an attempt."
+        "# HELP kitchen_cycle_seconds Elapsed time between recorded stages of an attempt."
             .to_owned(),
     );
-    lines.push("# TYPE factory_cycle_seconds summary".to_owned());
+    lines.push("# TYPE kitchen_cycle_seconds summary".to_owned());
     let sum_fmt: BTreeMap<Vec<String>, String> = duration_sum
         .into_iter()
         .map(|(k, v)| (k, format!("{v:.3}")))
         .collect();
     format_samples(
         &mut lines,
-        "factory_cycle_seconds_sum",
+        "kitchen_cycle_seconds_sum",
         &["target", "span"],
         &sum_fmt,
     );
@@ -387,7 +387,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         .collect();
     format_samples(
         &mut lines,
-        "factory_cycle_seconds_count",
+        "kitchen_cycle_seconds_count",
         &["target", "span"],
         &cnt_fmt,
     );
@@ -401,10 +401,10 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
             .push((secs * 1000.0).round() / 1000.0);
     }
     lines.push(
-        "# HELP factory_start_to_first_quick_seconds Median time from preparation to the first completed quick phase per attempt."
+        "# HELP kitchen_start_to_first_quick_seconds Median time from preparation to the first completed quick phase per attempt."
             .to_owned(),
     );
-    lines.push("# TYPE factory_start_to_first_quick_seconds gauge".to_owned());
+    lines.push("# TYPE kitchen_start_to_first_quick_seconds gauge".to_owned());
     let mut medians = BTreeMap::new();
     for (target, mut vals) in quick_durations {
         vals.sort_by(|a, b| a.total_cmp(b));
@@ -418,7 +418,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     }
     format_samples(
         &mut lines,
-        "factory_start_to_first_quick_seconds",
+        "kitchen_start_to_first_quick_seconds",
         &["target"],
         &medians,
     );
@@ -443,30 +443,30 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         .map_or(0, Vec::len);
 
     lines.push(
-        "# HELP factory_paseo_version_info Running Paseo release and the release order up was verified against."
+        "# HELP kitchen_paseo_version_info Running Paseo release and the release order up was verified against."
             .to_owned(),
     );
-    lines.push("# TYPE factory_paseo_version_info gauge".to_owned());
+    lines.push("# TYPE kitchen_paseo_version_info gauge".to_owned());
     lines.push(format!(
-        "factory_paseo_version_info{{running=\"{}\",verified=\"{}\"}} 1",
+        "kitchen_paseo_version_info{{running=\"{}\",verified=\"{}\"}} 1",
         escape_label(running),
         escape_label(verified)
     ));
     lines.push(
-        "# HELP factory_paseo_verified Whether the running Paseo matches the verified release."
+        "# HELP kitchen_paseo_verified Whether the running Paseo matches the verified release."
             .to_owned(),
     );
-    lines.push("# TYPE factory_paseo_verified gauge".to_owned());
+    lines.push("# TYPE kitchen_paseo_verified gauge".to_owned());
     lines.push(format!(
-        "factory_paseo_verified {}",
+        "kitchen_paseo_verified {}",
         usize::from(verified_match)
     ));
     lines.push(
-        "# HELP factory_paseo_clients_refused Connected apps the inbox plugin range excludes, which are shown no screens."
+        "# HELP kitchen_paseo_clients_refused Connected apps the inbox plugin range excludes, which are shown no screens."
             .to_owned(),
     );
-    lines.push("# TYPE factory_paseo_clients_refused gauge".to_owned());
-    lines.push(format!("factory_paseo_clients_refused {refused_clients}"));
+    lines.push("# TYPE kitchen_paseo_clients_refused gauge".to_owned());
+    lines.push(format!("kitchen_paseo_clients_refused {refused_clients}"));
 
     // Work-lesson and repeat-violation metrics (LAB-119).
     let mut lessons_by_target_kind: BTreeMap<Vec<String>, u64> = BTreeMap::new();
@@ -499,7 +499,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
 
     emit_u64(
         &mut lines,
-        "factory_work_lessons_total",
+        "kitchen_work_lessons_total",
         "Structured Orderup work lessons recorded by target and source kind.",
         "counter",
         &["target", "source_kind"],
@@ -512,7 +512,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         .collect();
     emit_u64(
         &mut lines,
-        "factory_review_repeat_violations_total",
+        "kitchen_review_repeat_violations_total",
         "Recorded work lessons tagged as repeat violations by target.",
         "counter",
         &["target"],
@@ -520,10 +520,10 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
 
     lines.push(
-        "# HELP factory_review_repeat_violation_rate Fraction of review findings (or recorded lessons) tagged as repeat violations by target."
+        "# HELP kitchen_review_repeat_violation_rate Fraction of review findings (or recorded lessons) tagged as repeat violations by target."
             .to_owned(),
     );
-    lines.push("# TYPE factory_review_repeat_violation_rate gauge".to_owned());
+    lines.push("# TYPE kitchen_review_repeat_violation_rate gauge".to_owned());
     let mut rate_map: BTreeMap<Vec<String>, String> = BTreeMap::new();
     for (target, total) in &total_by_target {
         let review_findings = review_findings_by_target.get(target).copied().unwrap_or(0);
@@ -543,7 +543,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     }
     format_samples(
         &mut lines,
-        "factory_review_repeat_violation_rate",
+        "kitchen_review_repeat_violation_rate",
         &["target"],
         &rate_map,
     );
@@ -554,7 +554,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         .collect();
     emit_u64(
         &mut lines,
-        "factory_deterministic_check_candidates_total",
+        "kitchen_deterministic_check_candidates_total",
         "Work lessons flagged as candidates for deterministic verification checks by target.",
         "counter",
         &["target"],
@@ -600,24 +600,24 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     }
     emit_u64(
         &mut lines,
-        "factory_session_tokens_total",
+        "kitchen_session_tokens_total",
         "Recorded agent session tokens by target, role, provider, and token kind.",
         "counter",
         &["target", "role", "provider", "kind"],
         &session_tokens,
     );
     lines.push(
-        "# HELP factory_session_cost_usd_total Recorded agent session USD cost by target, role, and provider."
+        "# HELP kitchen_session_cost_usd_total Recorded agent session USD cost by target, role, and provider."
             .to_owned(),
     );
-    lines.push("# TYPE factory_session_cost_usd_total counter".to_owned());
+    lines.push("# TYPE kitchen_session_cost_usd_total counter".to_owned());
     let cost_samples: BTreeMap<Vec<String>, String> = session_cost_usd
         .into_iter()
         .map(|(k, v)| (k, format!("{v:.6}")))
         .collect();
     format_samples(
         &mut lines,
-        "factory_session_cost_usd_total",
+        "kitchen_session_cost_usd_total",
         &["target", "role", "provider"],
         &cost_samples,
     );
@@ -630,7 +630,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     }
     emit_u64(
         &mut lines,
-        "factory_efficiency_reviews_total",
+        "kitchen_efficiency_reviews_total",
         "Independent reviews by target and advisory token-efficiency rating.",
         "counter",
         &["target", "rating"],
@@ -642,7 +642,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         .collect();
     emit_u64(
         &mut lines,
-        "factory_efficiency_suggestions_total",
+        "kitchen_efficiency_suggestions_total",
         "Advisory token-efficiency and agent-setup suggestions emitted by reviewers by target.",
         "counter",
         &["target"],
@@ -664,26 +664,26 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     }
     emit_u64(
         &mut lines,
-        "factory_nightly_last_status",
+        "kitchen_nightly_last_status",
         "Latest scheduled nightly check status per target (1 = passed, 0 = failed/error).",
         "gauge",
         &["target"],
         &nightly_last_status,
     );
     lines.push(
-        "# HELP factory_nightly_last_run_timestamp_seconds Unix timestamp of the latest scheduled nightly check per target."
+        "# HELP kitchen_nightly_last_run_timestamp_seconds Unix timestamp of the latest scheduled nightly check per target."
             .to_owned(),
     );
-    lines.push("# TYPE factory_nightly_last_run_timestamp_seconds gauge".to_owned());
+    lines.push("# TYPE kitchen_nightly_last_run_timestamp_seconds gauge".to_owned());
     format_samples(
         &mut lines,
-        "factory_nightly_last_run_timestamp_seconds",
+        "kitchen_nightly_last_run_timestamp_seconds",
         &["target"],
         &nightly_last_run,
     );
     emit_u64(
         &mut lines,
-        "factory_nightly_failures_total",
+        "kitchen_nightly_failures_total",
         "Cumulative failed or errored scheduled nightly runs per target.",
         "counter",
         &["target"],
@@ -691,7 +691,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
     );
     emit_u64(
         &mut lines,
-        "factory_nightly_consecutive_failures",
+        "kitchen_nightly_consecutive_failures",
         "Consecutive failing scheduled nightly runs per target.",
         "gauge",
         &["target"],
@@ -718,25 +718,25 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         }
     }
     lines.push(
-        "# HELP factory_verification_phase_duration_seconds Elapsed duration of executed verification phases by target, stage, and phase."
+        "# HELP kitchen_verification_phase_duration_seconds Elapsed duration of executed verification phases by target, stage, and phase."
             .to_owned(),
     );
-    lines.push("# TYPE factory_verification_phase_duration_seconds summary".to_owned());
+    lines.push("# TYPE kitchen_verification_phase_duration_seconds summary".to_owned());
     format_samples(
         &mut lines,
-        "factory_verification_phase_duration_seconds_sum",
+        "kitchen_verification_phase_duration_seconds_sum",
         &["target", "stage", "phase"],
         &phase_dur_sum,
     );
     format_samples(
         &mut lines,
-        "factory_verification_phase_duration_seconds_count",
+        "kitchen_verification_phase_duration_seconds_count",
         &["target", "stage", "phase"],
         &phase_dur_count,
     );
     emit_u64(
         &mut lines,
-        "factory_verification_phases_skipped_total",
+        "kitchen_verification_phases_skipped_total",
         "Verification phases skipped by scope planning per target, stage, and phase.",
         "counter",
         &["target", "stage", "phase"],
@@ -750,7 +750,7 @@ pub async fn render_snapshot(read_db: &OrderUpReadDb, heartbeat_unix: f64) -> Re
         crate::worktree_hygiene::WorktreeHygieneState::from_setting(snap.worktree_hygiene);
     crate::worktree_hygiene::append_prometheus_metrics_with_prefix(
         &mut lines,
-        "factory_worktree",
+        "kitchen_worktree",
         &wt_state,
     );
 
@@ -1102,26 +1102,26 @@ mod tests {
             .unwrap();
         assert!(
             text.contains(
-                "factory_work_lessons_total{target=\"order-up\",source_kind=\"review_finding\"} 2"
+                "kitchen_work_lessons_total{target=\"order-up\",source_kind=\"review_finding\"} 2"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "factory_work_lessons_total{target=\"order-up\",source_kind=\"gate_retry\"} 1"
+                "kitchen_work_lessons_total{target=\"order-up\",source_kind=\"gate_retry\"} 1"
             ),
             "{text}"
         );
         assert!(
-            text.contains("factory_review_repeat_violations_total{target=\"order-up\"} 1"),
+            text.contains("kitchen_review_repeat_violations_total{target=\"order-up\"} 1"),
             "{text}"
         );
         assert!(
-            text.contains("factory_review_repeat_violation_rate{target=\"order-up\"} 0.5000"),
+            text.contains("kitchen_review_repeat_violation_rate{target=\"order-up\"} 0.5000"),
             "{text}"
         );
         assert!(
-            text.contains("factory_deterministic_check_candidates_total{target=\"order-up\"} 2"),
+            text.contains("kitchen_deterministic_check_candidates_total{target=\"order-up\"} 2"),
             "{text}"
         );
 
@@ -1185,24 +1185,24 @@ mod tests {
             .unwrap();
         assert!(
             text_with_usage.contains(
-                "factory_session_tokens_total{target=\"order-up\",role=\"implement\",provider=\"codex\",kind=\"input\"} 50000"
+                "kitchen_session_tokens_total{target=\"order-up\",role=\"implement\",provider=\"codex\",kind=\"input\"} 50000"
             ),
             "{text_with_usage}"
         );
         assert!(
             text_with_usage.contains(
-                "factory_session_cost_usd_total{target=\"order-up\",role=\"implement\",provider=\"codex\"} 0.250000"
+                "kitchen_session_cost_usd_total{target=\"order-up\",role=\"implement\",provider=\"codex\"} 0.250000"
             ),
             "{text_with_usage}"
         );
         assert!(
             text_with_usage.contains(
-                "factory_efficiency_reviews_total{target=\"order-up\",rating=\"wasteful\"} 1"
+                "kitchen_efficiency_reviews_total{target=\"order-up\",rating=\"wasteful\"} 1"
             ),
             "{text_with_usage}"
         );
         assert!(
-            text_with_usage.contains("factory_efficiency_suggestions_total{target=\"order-up\"} 2"),
+            text_with_usage.contains("kitchen_efficiency_suggestions_total{target=\"order-up\"} 2"),
             "{text_with_usage}"
         );
 
@@ -1223,24 +1223,24 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            empty_text.contains("factory_worktree_pruned_total 0"),
+            empty_text.contains("kitchen_worktree_pruned_total 0"),
             "{empty_text}"
         );
         assert!(
-            empty_text.contains("factory_worktree_trash_reclaimed_bytes_total 0"),
+            empty_text.contains("kitchen_worktree_trash_reclaimed_bytes_total 0"),
             "{empty_text}"
         );
         assert!(
-            empty_text.contains("factory_worktree_gc_purged_total 0"),
+            empty_text.contains("kitchen_worktree_gc_purged_total 0"),
             "{empty_text}"
         );
         assert!(
-            empty_text.contains("factory_worktree_hygiene_errors_total 0"),
+            empty_text.contains("kitchen_worktree_hygiene_errors_total 0"),
             "{empty_text}"
         );
         assert!(
             !empty_text.contains("order_up_worktree_"),
-            "factory.prom must use factory_worktree_* prefix to avoid cross-job double counting: {empty_text}"
+            "kitchen.prom must use kitchen_worktree_* prefix to avoid cross-job double counting: {empty_text}"
         );
 
         let state = crate::worktree_hygiene::WorktreeHygieneState {
@@ -1265,23 +1265,23 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            populated.contains("factory_worktree_pruned_total 7"),
+            populated.contains("kitchen_worktree_pruned_total 7"),
             "{populated}"
         );
         assert!(
-            populated.contains("factory_worktree_trash_reclaimed_bytes_total 65536"),
+            populated.contains("kitchen_worktree_trash_reclaimed_bytes_total 65536"),
             "{populated}"
         );
         assert!(
-            populated.contains("factory_worktree_gc_purged_total 4"),
+            populated.contains("kitchen_worktree_gc_purged_total 4"),
             "{populated}"
         );
         assert!(
-            populated.contains("factory_worktree_hygiene_errors_total 1"),
+            populated.contains("kitchen_worktree_hygiene_errors_total 1"),
             "{populated}"
         );
         assert!(
-            populated.contains("factory_worktree_last_sweep_timestamp_seconds 1700000000"),
+            populated.contains("kitchen_worktree_last_sweep_timestamp_seconds 1700000000"),
             "{populated}"
         );
         assert!(!populated.contains("order_up_worktree_"), "{populated}");
@@ -1395,42 +1395,42 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            text.contains("factory_nightly_last_status{target=\"ok-repo\"} 1"),
+            text.contains("kitchen_nightly_last_status{target=\"ok-repo\"} 1"),
             "{text}"
         );
         assert!(
-            text.contains("factory_nightly_last_status{target=\"red-repo\"} 0"),
+            text.contains("kitchen_nightly_last_status{target=\"red-repo\"} 0"),
             "{text}"
         );
         assert!(
             text.contains(
-                "factory_nightly_last_run_timestamp_seconds{target=\"ok-repo\"} 1765550000"
+                "kitchen_nightly_last_run_timestamp_seconds{target=\"ok-repo\"} 1765550000"
             ),
             "{text}"
         );
         assert!(
-            text.contains("factory_nightly_failures_total{target=\"red-repo\"} 2"),
+            text.contains("kitchen_nightly_failures_total{target=\"red-repo\"} 2"),
             "{text}"
         );
         assert!(
-            text.contains("factory_nightly_consecutive_failures{target=\"red-repo\"} 2"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "factory_verification_phase_duration_seconds_sum{target=\"ok-repo\",stage=\"gate\",phase=\"rust\"} 2.500"
-            ),
+            text.contains("kitchen_nightly_consecutive_failures{target=\"red-repo\"} 2"),
             "{text}"
         );
         assert!(
             text.contains(
-                "factory_verification_phase_duration_seconds_count{target=\"ok-repo\",stage=\"gate\",phase=\"rust\"} 1"
+                "kitchen_verification_phase_duration_seconds_sum{target=\"ok-repo\",stage=\"gate\",phase=\"rust\"} 2.500"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "factory_verification_phases_skipped_total{target=\"ok-repo\",stage=\"gate\",phase=\"ui\"} 1"
+                "kitchen_verification_phase_duration_seconds_count{target=\"ok-repo\",stage=\"gate\",phase=\"rust\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "kitchen_verification_phases_skipped_total{target=\"ok-repo\",stage=\"gate\",phase=\"ui\"} 1"
             ),
             "{text}"
         );

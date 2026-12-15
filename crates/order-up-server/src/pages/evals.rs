@@ -211,7 +211,7 @@ fn render_evals_page(
                             p class="muted small" { "Compare baseline vs challenger reviewer across the labeled diff corpus (all 4 provider/model fields required)." }
                             label class="small" {
                                 "Baseline provider"
-                                input type="text" name="baseline_provider" required value=(defaults.baseline_provider) placeholder="e.g. factory-codex";
+                                input type="text" name="baseline_provider" required value=(defaults.baseline_provider) placeholder="e.g. kitchen-codex";
                             }
                             label class="small" {
                                 "Baseline model"
@@ -219,7 +219,7 @@ fn render_evals_page(
                             }
                             label class="small" {
                                 "Challenger provider"
-                                input type="text" name="challenger_provider" required value=(defaults.challenger_provider) placeholder="e.g. factory-claude";
+                                input type="text" name="challenger_provider" required value=(defaults.challenger_provider) placeholder="e.g. kitchen-claude";
                             }
                             label class="small" {
                                 "Challenger model"

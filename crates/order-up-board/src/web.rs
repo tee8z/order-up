@@ -228,7 +228,7 @@ pub struct HealthQuery {
     pub hours: Option<u32>,
 }
 
-/// Read multi-day gate history, active pool ledger, and Paseo agents for factory health diagnostics.
+/// Read multi-day gate history, active pool ledger, and Paseo agents for kitchen health diagnostics.
 pub async fn health_snapshot(config: &Config, hours: Option<u32>) -> HealthReport {
     let window_hours = health::normalize_window_hours(hours);
     let days = health::history_days_for_window(window_hours);

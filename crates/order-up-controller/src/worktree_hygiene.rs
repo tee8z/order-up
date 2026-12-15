@@ -1086,7 +1086,7 @@ fn sanitize_error(raw: &str) -> String {
 }
 
 /// Append low-cardinality Prometheus worktree hygiene metrics to `lines` (no trailing newline)
-/// using `prefix` (e.g. `"factory_worktree"` for `factory.prom` textfile export or
+/// using `prefix` (e.g. `"kitchen_worktree"` for `kitchen.prom` textfile export or
 /// `"order_up_worktree"` for `order-up-server` `/metrics`).
 pub fn append_prometheus_metrics_with_prefix(
     lines: &mut Vec<String>,
@@ -1140,10 +1140,10 @@ pub fn append_prometheus_metrics_with_prefix(
     ));
 }
 
-/// Append low-cardinality Prometheus worktree hygiene metrics with the `factory_worktree` prefix
-/// for `factory.prom` textfile export (no trailing newline).
+/// Append low-cardinality Prometheus worktree hygiene metrics with the `kitchen_worktree` prefix
+/// for `kitchen.prom` textfile export (no trailing newline).
 pub fn append_prometheus_metrics(lines: &mut Vec<String>, state: &WorktreeHygieneState) {
-    append_prometheus_metrics_with_prefix(lines, "factory_worktree", state);
+    append_prometheus_metrics_with_prefix(lines, "kitchen_worktree", state);
 }
 
 /// Format low-cardinality Prometheus worktree hygiene metrics with the `order_up_worktree` prefix

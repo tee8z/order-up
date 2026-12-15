@@ -10,7 +10,7 @@ The shell includes Cargo Machete, Cargo Deny and Cargo Audit. The first audit ne
 
 For manual setup, install the [pinned Rust toolchain](rust-toolchain.toml), Git, Gitleaks, DuckDB development files, `just`, ripgrep, Node.js 22 and npm.
 Install `cargo-machete`, `cargo-deny` and `cargo-audit` for dependency checks. Run `npm ci --prefix plugin` to use local plugin tools without Nix.
-Use `just check` for Rust changes and `just plugin` for plugin changes. Shared builder operators should follow the [activation runbook](factory/ACTIVATION.md).
+Use `just check` for Rust changes and `just plugin` for plugin changes. Shared builder operators should follow the [activation runbook](kitchen/ACTIVATION.md).
 
 ```sh
 nix develop

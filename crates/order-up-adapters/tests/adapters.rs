@@ -34,7 +34,7 @@ use order_up_adapters::tracker::{
     WaitRecord,
 };
 use order_up_adapters::verifier::{
-    parse_browser_checkout_identity, strip_ansi_and_bound_tail, FactoryCheckRunner,
+    parse_browser_checkout_identity, strip_ansi_and_bound_tail, KitchenCheckRunner,
     VerificationOutcome, Verifier, VerifierLimits, VerifierRequest,
 };
 use serde_json::{json, Value};
@@ -839,7 +839,7 @@ async fn gh_cli_client_open_order_up_prs_and_branch_match() {
     let open_lines = format!(
         "[\"example/order-up\",\"order-up/lab-91-abcd1234\",\"{head}\",\"main\",135]\n\
          [null,\"order-up/deleted-fork\",\"{head}\",\"main\",136]\n\
-         [\"other/fork\",\"factory/legacy\",\"{head}\",\"main\",137]\n"
+         [\"other/fork\",\"kitchen/legacy\",\"{head}\",\"main\",137]\n"
     );
     let pr_list = json!([
         {"isCrossRepository": true, "headRefName": "order-up/lab-91-abcd1234", "headRefOid": head, "baseRefName": "main", "number": 1, "state": "OPEN"},
@@ -894,8 +894,8 @@ fn paseo_provider_failure_classification_and_labels() {
     );
 
     let mut legacy = BTreeMap::new();
-    legacy.insert("factory.run".into(), "r1".into());
-    legacy.insert("factory.session".into(), "s1".into());
+    legacy.insert("kitchen.run".into(), "r1".into());
+    legacy.insert("kitchen.session".into(), "s1".into());
     assert_eq!(session_label(&legacy, LABEL_RUN), Some("r1"));
     let mut wanted = BTreeMap::new();
     wanted.insert(LABEL_RUN.into(), "r1".into());
@@ -1167,10 +1167,10 @@ fn paseo_verdict_supports_legacy_and_repeat_violation_finding_fields() {
 
 #[test]
 fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
-    // `factory/review-schema.json` stays in exact sync with `verdict_schema(&[])`.
+    // `kitchen/review-schema.json` stays in exact sync with `verdict_schema(&[])`.
     let schema_file = std::fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../factory/review-schema.json"),
+            .join("../../kitchen/review-schema.json"),
     )
     .unwrap();
     let on_disk: serde_json::Value = serde_json::from_str(&schema_file).unwrap();
@@ -1189,7 +1189,7 @@ fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
             "suggestions": [
                 {
                     "category": "prompt",
-                    "target": "  factory/prompts/implement-v2.txt  ",
+                    "target": "  kitchen/prompts/implement-v2.txt  ",
                     "summary": "  Remind coders to use rg + line ranges instead of whole-file reads.  ",
                     "estimated_impact": "high",
                     "rule_ref": "  AGENTS.md#read-hygiene  ",
@@ -1217,7 +1217,7 @@ fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
     assert_eq!(eff.suggestions.len(), 2);
     assert_eq!(
         eff.suggestions[0].target,
-        "factory/prompts/implement-v2.txt"
+        "kitchen/prompts/implement-v2.txt"
     );
     assert_eq!(
         eff.suggestions[0].rule_ref.as_deref(),
@@ -1256,7 +1256,7 @@ fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
                 },
                 {
                     "category": "prompt",
-                    "target": "factory/prompts/implement-v2.txt",
+                    "target": "kitchen/prompts/implement-v2.txt",
                     "summary": "y".repeat(600),
                     "estimated_impact": "high",
                     "extra_field": 123
@@ -1350,7 +1350,7 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
     labels.insert(LABEL_HEAD.to_string(), head.clone());
 
     let runner = MockCommandRunner::new(vec![
-        // observe_review: order-up.* query, factory.* query, inspect, logs
+        // observe_review: order-up.* query, kitchen.* query, inspect, logs
         MockCommandRunner::ok_stdout(
             serde_json::to_vec(&json!([{"id": agent_id.to_string(), "labels": labels}])).unwrap(),
         ),
@@ -1450,7 +1450,7 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
 fn paseo_provider_info_parses_live_cli_status_and_enabled_strings() {
     let raw = json!([
         {
-            "provider": "factory-antigravity",
+            "provider": "kitchen-antigravity",
             "label": "order up Antigravity",
             "status": "available",
             "enabled": "Enabled"
@@ -1596,7 +1596,7 @@ exit 1
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let runner =
-        FactoryCheckRunner::with_argv(vec!["sh".into(), script.to_string_lossy().into_owned()])
+        KitchenCheckRunner::with_argv(vec!["sh".into(), script.to_string_lossy().into_owned()])
             .unwrap();
     let probed = runner.probe("verification-result").await.unwrap();
     assert_eq!(probed, Some(json!({"control": 1})));

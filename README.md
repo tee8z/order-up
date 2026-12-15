@@ -2,21 +2,21 @@
 
 Turn a tracker ticket or a Paseo task into a reviewed pull request. Follow the work in a local dashboard and step in when a decision needs you.
 
-[Try it locally](#try-it-locally) · [Set up NixOS](factory/ACTIVATION.md) · [Use hosted Paseo](docs/buzz-paseo.md) · [Contribute](CONTRIBUTING.md)
+[Try it locally](#try-it-locally) · [Set up NixOS](kitchen/ACTIVATION.md) · [Use hosted Paseo](docs/buzz-paseo.md) · [Contribute](CONTRIBUTING.md)
 
-![Orders dashboard in a fresh read-only session](docs/orders.png)
+![Orders dashboard in dark mode with an empty queue](docs/orders.png)
 
 ## Try it locally
 
 From the repository root, use the [pinned Rust toolchain](rust-toolchain.toml). This read-only demo needs no credentials and starts no agents.
-Use a fresh database. Private development builds used a different schema baseline.
+Use a fresh database. Earlier development builds have a different baseline checksum.
 
 ```sh
 cargo build --release --locked -p order-up-server --bins
 state="$(mktemp -d)"
 ./target/release/order-up migrate up --database "$state/runs.sqlite3" --create
 ./target/release/order-up-server --listen 127.0.0.1:8741 \
-  --db "$state/runs.sqlite3" --projects ./factory/projects.toml
+  --db "$state/runs.sqlite3" --projects ./kitchen/projects.toml
 ```
 
 Open [Orders](http://127.0.0.1:8741/) to see the empty queue. [Builder](http://127.0.0.1:8741/builder/) shows worker activity.
@@ -40,6 +40,24 @@ The Sous Chef reviews independently using a different model family. If a decisio
 **Kitchen Brigade** shows the worker pool. Open **Flow** to see where a ticket is waiting.
 Production releases require fresh human approval.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    UI["Orders dashboard"] -->|HTTP| Server["order-up-server"]
+    Plugin["Paseo plugin"] -->|Local API| Server
+    Server -->|Runs and events| DB[("SQLite")]
+    Server -->|Write mode| Chef["Head Chef · controller"]
+    Chef <-->|Tickets and decisions| Tracker["Issue tracker"]
+    Chef -->|Code and review| Sessions["Paseo sessions"]
+    Chef -->|Signed bundle| Checks["Expeditor"]
+    Checks --> Gate["Local build queue"]
+    Gate -->|Status| Board["Builder board"]
+    Chef <-->|Pull requests and remote CI| GitHub["GitHub"]
+```
+
+The local demo reads from SQLite. Enable the controller to assign tickets, run checks and open pull requests.
+
 ## Configuring it
 
 For a local controller, save this minimal JSON as `~/.config/order-up/config.json`. Replace the owner with your tracker identity.
@@ -51,7 +69,7 @@ For a local controller, save this minimal JSON as `~/.config/order-up/config.jso
 }
 ```
 
-This file sets the controller owner and state directory. Follow the [NixOS setup](factory/ACTIVATION.md) to connect providers and repositories.
+This file sets the controller owner and state directory. Follow the [NixOS setup](kitchen/ACTIVATION.md) to connect providers and repositories.
 For hosted workers, [configure Paseo](docs/buzz-paseo.md) and set `remote_ci_require_checks` to `true`.
 Otherwise verification can pass when GitHub reports no checks.
 

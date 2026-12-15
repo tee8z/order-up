@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
 use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
-use order_up_adapters::verifier::FactoryCheckRunner;
+use order_up_adapters::verifier::KitchenCheckRunner;
 use order_up_core::evals::{
     BenchmarkProfileCatalogEntry, BenchmarkSuiteCatalogEntry, BenchmarkTaskCatalogEntry, EvalKind,
     EvalRunStatus, RecordEvalRunRequest, RecordEvalTrialRequest,
@@ -34,11 +34,11 @@ use runner::{
 use spec::LoadedSuite;
 
 const DEFAULT_SUITE_PATH: &str = "benchmarks/order-up-core";
-const DEFAULT_AGENTS_CONFIG: &str = "factory/agents.toml";
-const DEFAULT_PROMPTS_DIR: &str = "factory/prompts";
-const DEFAULT_TYPES_DIR: &str = "factory/types";
-const DEFAULT_PROJECTS_FILE: &str = "factory/projects.toml";
-const DEFAULT_VERIFIER_INPUTS_DIR: &str = "/var/lib/paseo-factory/inputs";
+const DEFAULT_AGENTS_CONFIG: &str = "kitchen/agents.toml";
+const DEFAULT_PROMPTS_DIR: &str = "kitchen/prompts";
+const DEFAULT_TYPES_DIR: &str = "kitchen/types";
+const DEFAULT_PROJECTS_FILE: &str = "kitchen/projects.toml";
+const DEFAULT_VERIFIER_INPUTS_DIR: &str = "/var/lib/paseo-kitchen/inputs";
 const DEFAULT_CODER_WORK_ROOT: &str = "/var/lib/order-up-cook/work";
 
 const USAGE: &str = "\
@@ -50,11 +50,11 @@ Usage:
 Options for `run`:
   --suite PATH            Suite directory or suite.{yaml,toml} path (same as positional SUITE_PATH)
   --repo DIR              Local Git repository or mirror containing pinned starting_refs
-  --agents-config FILE    Path to agents.toml policy (default: factory/agents.toml)
-  --prompts-dir DIR       Directory containing prompt templates (default: factory/prompts)
-  --types-dir DIR         Directory containing project types (default: factory/types if present)
-  --projects-file FILE    Path to projects.toml registry (default: factory/projects.toml if present)
-  --inputs-dir DIR        Directory for staged verifier candidate bundles (default: /var/lib/paseo-factory/inputs if present)
+  --agents-config FILE    Path to agents.toml policy (default: kitchen/agents.toml)
+  --prompts-dir DIR       Directory containing prompt templates (default: kitchen/prompts)
+  --types-dir DIR         Directory containing project types (default: kitchen/types if present)
+  --projects-file FILE    Path to projects.toml registry (default: kitchen/projects.toml if present)
+  --inputs-dir DIR        Directory for staged verifier candidate bundles (default: /var/lib/paseo-kitchen/inputs if present)
   --work-root DIR         Root for order-up-cook session checkouts (default: /var/lib/order-up-cook/work if present)
   --profile ID            Filter to one routing profile (repeatable)
   --task SLUG             Filter to one task slug (repeatable)
@@ -810,8 +810,8 @@ async fn run_execute_cli(args: Vec<String>) -> Result<()> {
     let paseo = Arc::new(PaseoCliClient::new(Arc::new(TokioCommandRunner), paseo_cfg));
 
     let verifier = match verifier_bin {
-        Some(bin) => Arc::new(FactoryCheckRunner::with_argv(vec![bin])?),
-        None => Arc::new(FactoryCheckRunner::from_system_default()?),
+        Some(bin) => Arc::new(KitchenCheckRunner::with_argv(vec![bin])?),
+        None => Arc::new(KitchenCheckRunner::from_system_default()?),
     };
 
     let report = run_suite(

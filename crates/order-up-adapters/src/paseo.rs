@@ -39,7 +39,7 @@ pub const MAX_EFFICIENCY_SUGGESTION_CHARS: usize = 500;
 /// Maximum number of efficiency suggestions accepted per structured review verdict.
 pub const MAX_EFFICIENCY_SUGGESTIONS: usize = 10;
 
-/// Current (`order-up.*`) and legacy (`factory.*`) Paseo session label keys.
+/// Paseo session label keys in the `order-up.*` and `kitchen.*` namespaces.
 pub const LABEL_RUN: &str = "order-up.run";
 pub const LABEL_SESSION: &str = "order-up.session";
 pub const LABEL_ROLE: &str = "order-up.role";
@@ -49,11 +49,11 @@ pub const LABEL_WATCHER_RUN: &str = "order-up.watcher-run";
 
 pub fn former_label(key: &str) -> Option<&'static str> {
     match key {
-        LABEL_RUN => Some("factory.run"),
-        LABEL_SESSION => Some("factory.session"),
-        LABEL_ROLE => Some("factory.role"),
-        LABEL_REVIEW => Some("factory.review"),
-        LABEL_HEAD => Some("factory.head"),
+        LABEL_RUN => Some("kitchen.run"),
+        LABEL_SESSION => Some("kitchen.session"),
+        LABEL_ROLE => Some("kitchen.role"),
+        LABEL_REVIEW => Some("kitchen.review"),
+        LABEL_HEAD => Some("kitchen.head"),
         _ => None,
     }
 }
@@ -110,7 +110,7 @@ pub fn classify_provider_failure(status: &str, message: &str) -> Option<Provider
     None
 }
 
-/// Look up one session label under its current `order-up.*` name or former `factory.*` name.
+/// Look up one session label under its `order-up.*` or `kitchen.*` name.
 pub fn session_label<'a>(labels: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     labels
         .get(key)
@@ -128,7 +128,7 @@ pub fn carries_labels(
         .all(|(k, v)| session_label(labels, k) == Some(v.as_str()))
 }
 
-/// Merge results from dual `order-up.*` and `factory.*` queries: deduplicate overlap
+/// Merge results from dual `order-up.*` and `kitchen.*` queries: deduplicate overlap
 /// between the two queries without collapsing distinct claimants inside one answer.
 pub fn merge_dual_query_sessions(
     current: Vec<SessionSummary>,
@@ -429,7 +429,7 @@ pub struct ReviewEfficiency {
     pub suggestions: Vec<EfficiencySuggestion>,
 }
 
-/// Structured review verdict matching `factory/review-schema.json`.
+/// Structured review verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewVerdict {

@@ -56,7 +56,7 @@ test("paseo-job-guard allows wrapped and benign commands", () => {
 });
 
 test("v2 prompts place static instructions before variable placeholders for prefix caching", () => {
-  const promptsDir = join(root, "factory", "prompts");
+  const promptsDir = join(root, "kitchen", "prompts");
   const prefixes = new Set();
   for (const name of ["implement-v2.txt", "dependency-update-v2.txt", "flaky-test-v2.txt"]) {
     const text = readFileSync(join(promptsDir, name), "utf8");

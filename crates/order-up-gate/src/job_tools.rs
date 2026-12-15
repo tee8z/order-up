@@ -1031,7 +1031,7 @@ pub fn run_paseo_handoff(args: &[String]) -> i32 {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
             })
-            .unwrap_or_else(|| PathBuf::from("/var/lib/paseo-factory/runs.sqlite3"));
+            .unwrap_or_else(|| PathBuf::from("/var/lib/paseo-kitchen/runs.sqlite3"));
         if let Some(db_section) = read_order_up_run_handoff(&resolved_db, rid) {
             sections.push(format!("## Order Up checkpoints & ledger\n{db_section}"));
         }

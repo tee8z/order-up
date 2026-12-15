@@ -1,7 +1,7 @@
 //! End-to-end integration tests for `order-up-verifier`:
 //! - All verifier capability probes
 //! - Full `result_format: 1` control-FD pass & stage-fail (exit code 20) runs
-//! - Protected-path refusal (`.order-up.toml`, `.orderup.toml`, `.factory.toml`)
+//! - Protected-path refusal (`.order-up.toml`, `.orderup.toml`, `.kitchen.toml`)
 //! - Ordered verification parts + controller receipt verification
 //! - Byte-for-byte policy hash & project digest parity with Python `stages.py` / `projects.py`
 
@@ -119,7 +119,7 @@ fn probes_return_exact_protocol_replies() {
     let dir = TempDir::new().unwrap();
     let data = seed_data_dir(dir.path());
     let expected = [
-        ("factory-verifier", json!({"protocol": 2, "stages": true})),
+        ("kitchen-verifier", json!({"protocol": 2, "stages": true})),
         ("verification-parts", json!({"parts": 1})),
         ("candidate-rounds", json!({"rounds": 1})),
         ("quick-verification", json!({"quick": 1})),
@@ -132,7 +132,7 @@ fn probes_return_exact_protocol_replies() {
         ("cargo-tasks", json!({"cargo_tasks": 1})),
         (
             "stage-manifests",
-            json!({"manifests": [".order-up.toml", ".orderup.toml", ".factory.toml"]}),
+            json!({"manifests": [".order-up.toml", ".orderup.toml", ".kitchen.toml"]}),
         ),
     ];
     for (probe, want) in expected {
@@ -204,7 +204,7 @@ argv = ["sh", "-c", "test \"$(cat state.txt)\" = ok && echo VERIFIED_OK"]
     let (code, stdout, stderr) = run_check_json(&inputs, &checks, &data, &req1);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stderr.contains("VERIFIED_OK"), "stderr: {stderr}");
-    assert!(stderr.contains("FACTORY_GATE_PASS"), "stderr: {stderr}");
+    assert!(stderr.contains("KITCHEN_GATE_PASS"), "stderr: {stderr}");
     let ctrl: Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(ctrl["passed"], true);
     assert_eq!(ctrl["failed_stage"], Value::Null);

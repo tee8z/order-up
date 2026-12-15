@@ -1,4 +1,4 @@
-//! Pure station-status derivation matching `factory/stations.py`.
+//! Pure station-status derivation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

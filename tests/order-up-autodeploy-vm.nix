@@ -1,4 +1,4 @@
-{ pkgs, factoryModule }:
+{ pkgs, kitchenModule }:
 # Proves order up's user-space auto-deployer module (nix/autodeploy.nix) and
 # builder-board runtime entrypoint (nix/order-up-board.nix):
 # - installs the timer/service and CLI for services.order-up.user only;
@@ -40,7 +40,7 @@ let
       status=$(cat "$state")
     fi
     if [ "''${1:-}" = "plugin" ] && [ "''${2:-}" = "ls" ]; then
-      printf '[{"id":"lific-inbox","path":"%s/repos/paseo-lific-factory","status":"%s"}]\n' "$HOME" "$status"
+      printf '[{"id":"lific-inbox","path":"%s/repos/paseo-lific-kitchen","status":"%s"}]\n' "$HOME" "$status"
       exit 0
     fi
     if [ "''${1:-}" = "plugin" ] && [ "''${2:-}" = "reload" ]; then
@@ -51,9 +51,9 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "factory-autodeploy";
+  name = "kitchen-autodeploy";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = {
       enable = true;
       user = "operator";
@@ -71,7 +71,7 @@ pkgs.testers.runNixOSTest {
         enable = true;
         repo = "/var/tmp/order-up-origin.git";
         branch = "main";
-        pluginDir = "/home/operator/repos/paseo-lific-factory";
+        pluginDir = "/home/operator/repos/paseo-lific-kitchen";
         hostRevisionFile = "/var/tmp/host-order-up-revision";
         interval = "10min";
       };
@@ -138,12 +138,12 @@ pkgs.testers.runNixOSTest {
     # Seed plugin directory (preserving node_modules and .git) and test entrypoint security.
     setup_script = """
     set -eu
-    mkdir -p /home/operator/repos/paseo-lific-factory/node_modules/keeppkg
-    echo 'keep' > /home/operator/repos/paseo-lific-factory/node_modules/keeppkg/index.js
-    mkdir -p /home/operator/repos/paseo-lific-factory/.git
-    echo 'ref: refs/heads/main' > /home/operator/repos/paseo-lific-factory/.git/HEAD
-    printf '{"id":"lific-inbox"}\n' > /home/operator/repos/paseo-lific-factory/paseo-plugin.json
-    echo 'v0' > /home/operator/repos/paseo-lific-factory/index.client.tsx
+    mkdir -p /home/operator/repos/paseo-lific-kitchen/node_modules/keeppkg
+    echo 'keep' > /home/operator/repos/paseo-lific-kitchen/node_modules/keeppkg/index.js
+    mkdir -p /home/operator/repos/paseo-lific-kitchen/.git
+    echo 'ref: refs/heads/main' > /home/operator/repos/paseo-lific-kitchen/.git/HEAD
+    printf '{"id":"lific-inbox"}\n' > /home/operator/repos/paseo-lific-kitchen/paseo-plugin.json
+    echo 'v0' > /home/operator/repos/paseo-lific-kitchen/index.client.tsx
     mkdir -p /home/operator/.paseo
     printf '{"pluginsEnabled":true}\n' > /home/operator/.paseo/config.json
     mkdir -p /home/operator/.local/state/order-up-autodeploy
@@ -217,7 +217,7 @@ pkgs.testers.runNixOSTest {
     # and order-up-autodeploy quiescence checks run against the production schema.
     seed_db = """
     import pathlib, sqlite3
-    state = pathlib.Path("/home/operator/.local/state/paseo-lific-factory")
+    state = pathlib.Path("/home/operator/.local/state/paseo-lific-kitchen")
     state.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(state / "runs.sqlite3")
     conn.execute("PRAGMA journal_mode = WAL")
@@ -261,7 +261,7 @@ pkgs.testers.runNixOSTest {
     # Park the active run (needs_you must not block deploy) and verify rollout completes cleanly.
     clear_busy = """
     import sqlite3
-    conn = sqlite3.connect("/home/operator/.local/state/paseo-lific-factory/runs.sqlite3")
+    conn = sqlite3.connect("/home/operator/.local/state/paseo-lific-kitchen/runs.sqlite3")
     conn.execute("UPDATE runs SET stage = 'needs_you' WHERE id = 'busy-1'")
     conn.commit()
     conn.close()
@@ -272,9 +272,9 @@ pkgs.testers.runNixOSTest {
     # Verify BOTH altServer and altBoard are actually executing inside their systemd units!
     machine.wait_until_succeeds("test -f /home/operator/.local/state/order-up-autodeploy/alt-server-ran", timeout=15)
     machine.wait_until_succeeds("test -f /home/operator/.local/state/order-up-autodeploy/alt-board-ran", timeout=15)
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/index.client.tsx").strip() == "v2"
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/node_modules/keeppkg/index.js").strip() == "keep"
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/.git/HEAD").strip() == "ref: refs/heads/main"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/index.client.tsx").strip() == "v2"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/node_modules/keeppkg/index.js").strip() == "keep"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/.git/HEAD").strip() == "ref: refs/heads/main"
 
     # Exercise the real systemd user unit (NoNewPrivileges=true, UMask=0077) on an idempotent noop pass!
     machine.succeed(op + "systemctl --user start order-up-autodeploy.service")
@@ -293,9 +293,9 @@ pkgs.testers.runNixOSTest {
 
     # Rollback restores v0 plugin and removes current-server & current-board (falling back to packaged bins).
     machine.succeed(op + "order-up-autodeploy --skip-controller rollback")
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/index.client.tsx").strip() == "v0"
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/node_modules/keeppkg/index.js").strip() == "keep"
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/.git/HEAD").strip() == "ref: refs/heads/main"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/index.client.tsx").strip() == "v0"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/node_modules/keeppkg/index.js").strip() == "keep"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/.git/HEAD").strip() == "ref: refs/heads/main"
     machine.fail("test -L /home/operator/.local/state/order-up-autodeploy/current-server")
     machine.fail("test -L /home/operator/.local/state/order-up-autodeploy/current-board")
     machine.wait_until_succeeds(
@@ -311,7 +311,7 @@ pkgs.testers.runNixOSTest {
 
     # Next pass skips the rolled-back commit instead of re-deploying it.
     machine.succeed(run_cmd)
-    assert machine.succeed("cat /home/operator/repos/paseo-lific-factory/index.client.tsx").strip() == "v0"
+    assert machine.succeed("cat /home/operator/repos/paseo-lific-kitchen/index.client.tsx").strip() == "v0"
 
     # paseo.service was never restarted across deploy or rollback.
     paseo_id_after = machine.succeed("systemctl show paseo.service -p InvocationID -p MainPID").strip()

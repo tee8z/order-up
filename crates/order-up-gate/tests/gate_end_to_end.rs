@@ -59,7 +59,7 @@ fn builder_slot_cli_enforces_released_reserved_and_fail_closed() {
 
     // 2. Legacy config path fallback -> released (exit 0).
     rt.block_on(create_hold_db(&state, r#"{"enabled":false}"#));
-    let legacy_cfg = home.join(".config/paseo-lific-factory/config.json");
+    let legacy_cfg = home.join(".config/paseo-lific-kitchen/config.json");
     std::fs::create_dir_all(legacy_cfg.parent().unwrap()).unwrap();
     std::fs::write(
         &legacy_cfg,

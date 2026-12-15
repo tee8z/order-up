@@ -199,7 +199,7 @@ impl AppState {
         builder_snapshot(&self.builder).await
     }
 
-    /// Reads aggregated factory throughput, bottleneck, and stuck-agent health diagnostics.
+    /// Reads aggregated kitchen throughput, bottleneck, and stuck-agent health diagnostics.
     pub async fn order_up_health(
         &self,
         hours: Option<u32>,

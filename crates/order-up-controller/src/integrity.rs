@@ -1,5 +1,5 @@
-//! Candidate test-integrity diffing (`factory/integrity.py`) and staged secret
-//! scanning (`factory/secret_scan.py`) without executing repository code.
+//! Candidate test-integrity diffing and staged secret
+//! scanning without executing repository code.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,7 +16,7 @@ use tokio::process::Command;
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 use order_up_core::lessons::{BOOTSTRAP_VERIFICATION_TASK, SKILL_CONSOLIDATE_TASK};
 
-pub const INTEGRITY_OVERRIDE: &str = "Factory: tests may be removed";
+pub const INTEGRITY_OVERRIDE: &str = "Kitchen: tests may be removed";
 pub const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BLOBS: usize = 256;
 pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -489,7 +489,7 @@ async fn scan_diff_bytes(diff: &[u8]) -> Result<()> {
 pub const PROTECTED_PATHS: &[&str] = &[
     ".order-up.toml",
     ".orderup.toml",
-    ".factory.toml",
+    ".kitchen.toml",
     "scripts/",
     "nixos/",
     "justfile",
@@ -546,7 +546,7 @@ const SKILL_CONSOLIDATE_FORBIDDEN_PREFIXES: &[&str] = &[
     "nixos/",
     ".order-up.toml/",
     ".orderup.toml/",
-    ".factory.toml/",
+    ".kitchen.toml/",
     "flake.nix/",
     "flake.lock/",
     "v2/flake.nix/",
@@ -923,7 +923,7 @@ mod tests {
             ".agents/hooks/pre-commit.sh",
             ".order-up.toml",
             ".orderup.toml",
-            ".factory.toml",
+            ".kitchen.toml",
             "scripts/local-gate.sh",
             "flake.nix",
             "flake.lock",
@@ -1049,7 +1049,7 @@ mod tests {
             "scripts/check.sh",
             "flake.nix",
             ".orderup.toml",
-            ".factory.toml",
+            ".kitchen.toml",
             ".agents/hooks/pre-commit",
             ".agents/skills/../escape.md",
         ] {

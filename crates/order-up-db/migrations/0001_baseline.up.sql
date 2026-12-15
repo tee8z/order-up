@@ -1,12 +1,10 @@
--- Baseline Shipyard runs.sqlite3 schema captured from Python factory/
--- (factory.py, orders.py, stations.py, task_definitions.py, delivery_history.py, phase.py).
---
--- Includes all 48 tables (45 core tables created by factory.Store plus the 3 lazily-created
+-- Baseline orderup runs.sqlite3 schema.
+-- Includes all 48 tables (45 core tables plus the 3 lazily-created
 -- tables yard_delivery_prs, yard_delivery_poll, and delivery_phase_activity), all 12 explicit
 -- indexes (including partial unique indexes one_open_issue, one_open_offer, order_primary_issue),
 -- and all 3 triggers (record_stage, delivery_start, delivery_transition).
 
--- Core runs and stage transition history (factory.py)
+-- Core runs and stage transition history
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
     issue_id INTEGER NOT NULL,

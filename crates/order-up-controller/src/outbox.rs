@@ -3,7 +3,7 @@
 //! Reads unsent rows from `outbox`, posts them to Lific via [`Tracker::comment`],
 //! and marks each row sent through `sole-writer`'s durable WAL journal
 //! (`mark_outbox_sent_durable`). Because every order up comment includes its
-//! deterministic `<!-- factory:run:attempt:stage -->` marker, crash recovery
+//! deterministic `<!-- kitchen:run:attempt:stage -->` marker, crash recovery
 //! remains idempotent end-to-end.
 
 use anyhow::Result;

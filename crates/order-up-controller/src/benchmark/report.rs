@@ -525,13 +525,13 @@ mod tests {
             id: "sonnet-codex-advisor".into(),
             description: None,
             coder: ModelTier {
-                provider: "factory-claude".into(),
+                provider: "kitchen-claude".into(),
                 model: "claude-sonnet-5".into(),
                 mode: None,
             },
             prompt_version: "implement-v2".into(),
             advisor: Some(ModelTier {
-                provider: "factory-codex".into(),
+                provider: "kitchen-codex".into(),
                 model: "gpt-6.2-astra".into(),
                 mode: None,
             }),
@@ -586,7 +586,7 @@ mod tests {
             advisor_calls: vec![AdvisorCallRecord {
                 checkpoint: AdvisorCheckpoint::RepeatedError,
                 attempt: 1,
-                provider: "factory-codex".into(),
+                provider: "kitchen-codex".into(),
                 model: "gpt-6.2-astra".into(),
                 elapsed_ms: 500,
                 tokens: Some(TokenUsage {
@@ -601,7 +601,7 @@ mod tests {
             }],
             advisor_unstuck_retry: true,
             review: Some(ReviewSummary {
-                provider: "factory-gemini".into(),
+                provider: "kitchen-gemini".into(),
                 model: "gemini-4-carbon".into(),
                 independence: "other-provider".into(),
                 decision: "pass".into(),

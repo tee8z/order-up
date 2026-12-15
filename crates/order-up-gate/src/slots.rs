@@ -1,6 +1,5 @@
 //! Capacity model: resource-aware sizing, admission policy, and budget-based builder claims.
 //!
-//! Ports `factory/slots.py`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};

@@ -4,6 +4,29 @@ version = 2
 type = "rust-workspace"
 omit = ["check"]
 
+[scope]
+cargo_workspace = true
+dead_dependency_items = "fail"
+dead_dependency_items_scheduled = "warn"
+ignore = [
+  "docs/**",
+  "README.md",
+  "CHANGELOG.md",
+  "LICENSE*",
+  ".gitignore",
+]
+escalate_all = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "crates/**/Cargo.toml",
+  "crates/**/build.rs",
+  "flake.nix",
+  "flake.lock",
+  "rust-toolchain.toml",
+  ".order-up.toml",
+  "nix/**",
+]
+
 [stages.fmt]
 name = "Formatting"
 trigger = ["quick"]
@@ -41,7 +64,7 @@ argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "test",
 hours = 2
 jobs_per_shard = 6
 mem_per_shard_gb = 6
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "factory/**", "rust-toolchain.toml"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "kitchen/**", "rust-toolchain.toml"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.nix-eval]
@@ -51,7 +74,7 @@ argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-l
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 3
-paths = ["nix/**", "factory/**", "tests/**"]
+paths = ["nix/**", "kitchen/**", "tests/**"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.flake-check]

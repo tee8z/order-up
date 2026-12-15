@@ -4,7 +4,7 @@ import { ExternalLink, Markdown } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { factoryRpc, type Issue, type Run } from "../shared/contracts";
+import { kitchenRpc, type Issue, type Run } from "../shared/contracts";
 import { orderUpSnapshot } from "../shared/decisions";
 import { MaintenanceForm } from "./maintenance";
 import { AgentChip } from "./agent-chip";
@@ -344,7 +344,7 @@ function HostInbox({
   backLabel,
   onBack,
 }: InboxProps) {
-  const rpc = useRpc(factoryRpc);
+  const rpc = useRpc(kitchenRpc);
   const refreshWorkstreams = useRpc(orderUpSnapshot);
   const cache = useQueryClient();
   const [tab, setTab] = useState(only ? only[0] : "Needs you");
@@ -367,7 +367,7 @@ function HostInbox({
   // Tickets whose earlier runs the owner asked to see. Collapsed by default.
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   // Scope caches to this host: never display another daemon's inbox after switching hosts.
-  const key = ["lific-factory", host.id];
+  const key = ["lific-kitchen", host.id];
   const snapshot = useQuery({
     queryKey: key,
     queryFn: () => rpc({ action: "snapshot" }),
@@ -389,7 +389,7 @@ function HostInbox({
     onError: () => setNotice("Could not refresh the Paseo decision chat."),
   });
   const mutation = useMutation({
-    mutationFn: (input: RpcInput<typeof factoryRpc>) => rpc(input),
+    mutationFn: (input: RpcInput<typeof kitchenRpc>) => rpc(input),
     onSuccess: async (data, input) => {
       setNotice(data.message || "Saved.");
       setReply("");
@@ -497,7 +497,7 @@ function HostInbox({
     );
   }
 
-  const act = (input: RpcInput<typeof factoryRpc>) => {
+  const act = (input: RpcInput<typeof kitchenRpc>) => {
     setNotice("");
     mutation.mutate(input);
   };
@@ -3225,7 +3225,7 @@ function HostInbox({
                     {comment.username || "order up"} · {comment.created_at}
                   </Text>
                   <View style={{ marginTop: 8 }}>
-                    <Markdown>{comment.content.replace(/<!-- (?:factory:|order-up-paseo-decision:).*?-->/g, "").trim()}</Markdown>
+                    <Markdown>{comment.content.replace(/<!-- (?:kitchen:|order-up-paseo-decision:).*?-->/g, "").trim()}</Markdown>
                   </View>
                 </View>
               ))}

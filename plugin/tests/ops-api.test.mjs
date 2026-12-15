@@ -43,10 +43,10 @@ function listen(handler) {
   });
 }
 
-test("findModelPerformance matches exact, factory-prefixed, and bare provider pairs", () => {
+test("findModelPerformance matches exact, kitchen-prefixed, and bare provider pairs", () => {
   const rows = [
     {
-      provider: "factory-claude",
+      provider: "kitchen-claude",
       model: "claude-sonnet-4-6",
       coding_runs: 10,
       coding_verified: 9,
@@ -68,10 +68,10 @@ test("findModelPerformance matches exact, factory-prefixed, and bare provider pa
       benchmark_profiles: [],
     },
   ];
-  assert.equal(findModelPerformance(rows, "factory-claude", "claude-sonnet-4-6")?.coding_verified, 9);
+  assert.equal(findModelPerformance(rows, "kitchen-claude", "claude-sonnet-4-6")?.coding_verified, 9);
   assert.equal(findModelPerformance(rows, "claude", "claude-sonnet-4-6")?.coding_verified, 9);
-  // Must NOT cross-attribute factory-claude's score to a different provider carrying the same model ID.
-  assert.equal(findModelPerformance(rows, "factory-openrouter", "claude-sonnet-4-6"), null);
+  // Must NOT cross-attribute kitchen-claude's score to a different provider carrying the same model ID.
+  assert.equal(findModelPerformance(rows, "kitchen-openrouter", "claude-sonnet-4-6"), null);
   assert.equal(findModelPerformance(rows, "codex", "gpt-5.4"), null);
   assert.equal(formatElapsedMs(450), "450ms");
   assert.equal(formatElapsedMs(2300), "2.3s");
@@ -223,7 +223,7 @@ test("ops-api server readers round-trip all Phase 1 endpoints over loopback and 
               eval_run_id: "eval-1",
               case_id: "clean-1",
               profile_id: "baseline",
-              provider: "factory-codex",
+              provider: "kitchen-codex",
               model: "gpt-5.4",
               repeat_index: 0,
               outcome: "passed",
@@ -340,12 +340,12 @@ test("ops-api server readers round-trip all Phase 1 endpoints over loopback and 
           health: { worker_ready: true, controller_live: true, message: "ok" },
           agents: {
             revision: 3,
-            order: ["factory-claude", "factory-codex"],
+            order: ["kitchen-claude", "kitchen-codex"],
             disabled: [],
-            coder: "factory-claude",
-            reviewer: "factory-codex",
-            advisor: "factory-codex",
-            recon: "factory-claude",
+            coder: "kitchen-claude",
+            reviewer: "kitchen-codex",
+            advisor: "kitchen-codex",
+            recon: "kitchen-claude",
           },
         }),
       );
@@ -439,7 +439,7 @@ test("ops-api server readers round-trip all Phase 1 endpoints over loopback and 
     const prov = await readProvidersSnapshot({}, env);
     assert.equal(prov.reachable, true);
     assert.equal(prov.read_only, false);
-    assert.equal(prov.agents?.advisor, "factory-codex");
+    assert.equal(prov.agents?.advisor, "kitchen-codex");
 
     const les = await readLessons({}, env);
     assert.equal(les.reachable, true);
@@ -463,7 +463,7 @@ test("readProvidersSnapshot fails closed to read_only=true when omitted or unrea
         health: { worker_ready: true, controller_live: true, message: "ok" },
         agents: {
           revision: 1,
-          order: ["factory-claude"],
+          order: ["kitchen-claude"],
           disabled: [],
           coder: null,
           reviewer: null,

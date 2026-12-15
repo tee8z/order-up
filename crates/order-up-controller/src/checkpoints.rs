@@ -2027,12 +2027,12 @@ mod tests {
         );
         run_git_sync(&work, &["push", "--quiet", "origin", "main"]);
 
-        run_git_sync(&work, &["checkout", "--quiet", "-b", "factory/wip-1"]);
+        run_git_sync(&work, &["checkout", "--quiet", "-b", "kitchen/wip-1"]);
         std::fs::write(work.join("src/lib.rs"), "pub fn a() -> u32 { 2 }\n").unwrap();
         run_git_sync(&work, &["add", "-A"]);
         run_git_sync(&work, &["commit", "--quiet", "-m", "wip"]);
         let wip_head = run_git_sync(&work, &["rev-parse", "HEAD"]);
-        run_git_sync(&work, &["push", "--quiet", "origin", "factory/wip-1"]);
+        run_git_sync(&work, &["push", "--quiet", "origin", "kitchen/wip-1"]);
         run_git_sync(&work, &["checkout", "--quiet", "main"]);
 
         let run_id = "run-remote-cp".to_owned();
@@ -2091,7 +2091,7 @@ mod tests {
                 model: Some("buzz"),
                 last_error: Some("spot pod lost"),
                 sandbox: Some(&good_sb),
-                remote_branch: Some("factory/wip-1"),
+                remote_branch: Some("kitchen/wip-1"),
                 head_sha: Some(&wip_head),
                 tree_sha: None,
             },
@@ -2158,14 +2158,14 @@ mod tests {
         assert!(failover_out.resume_target.is_none());
         assert_eq!(
             failover_out.verified_remote_branch.as_deref(),
-            Some("factory/wip-1")
+            Some("kitchen/wip-1")
         );
         assert_eq!(
             failover_out.verified_remote_head.as_deref(),
             Some(wip_head.as_str())
         );
         let failover_brief = format_remote_recovery_brief(&failover_out, &[]);
-        assert!(failover_brief.contains("git fetch origin factory/wip-1"));
+        assert!(failover_brief.contains("git fetch origin kitchen/wip-1"));
 
         // 3. Quarantined Buzz checkpoint is HARD-REJECTED for S3 auto-restore.
         let mut q_sb = good_sb;

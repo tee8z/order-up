@@ -17,7 +17,7 @@ export async function orderUpBoardState(): Promise<OrderUpBoard> {
   return orderUpBoardDocument.parse(JSON.parse(reply.body));
 }
 
-// Each repository's factory as a flow map, read from order-up-server over loopback HTTP.
+// Each repository's kitchen as a flow map, read from order-up-server over loopback HTTP.
 export async function orderUpFlowMap(): Promise<FlowDocument> {
   const reply = await orderUpGet("/api/v1/flow", { timeoutMs: 10_000 });
   if (reply.status !== 200) {

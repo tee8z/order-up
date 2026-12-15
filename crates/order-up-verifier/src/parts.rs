@@ -1,5 +1,4 @@
 //! Ordered verifier parts with controller-owned receipts between bounded workers.
-//! Ports `factory/verification_parts.py`.
 
 use std::fs::OpenOptions;
 use std::io::Write;

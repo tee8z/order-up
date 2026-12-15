@@ -1,4 +1,4 @@
-//! Factory health, bottleneck, wait-cause, and stuck-agent diagnostics (`/health` and `/builder/api/health.json`).
+//! Kitchen health, bottleneck, wait-cause, and stuck-agent diagnostics (`/health` and `/builder/api/health.json`).
 
 use std::collections::BTreeMap;
 
@@ -182,7 +182,7 @@ pub fn render_health(report: &HealthReport) -> Markup {
     html! {
         div class="page-head" {
             div {
-                h1 { "Factory health & bottlenecks" }
+                h1 { "Kitchen health & bottlenecks" }
                 p class="subtitle" {
                     "Last " (report.window_hours) "h of builder gate history correlated with Paseo agents."
                 }

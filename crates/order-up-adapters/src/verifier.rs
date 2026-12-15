@@ -60,8 +60,7 @@ const GATE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 static VERIFIER_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Resolve the sudoers-matching immutable store path of `order-up-expo`
-/// (`factory.py::verifier_command`).
+/// Resolve the sudoers-matching immutable store path of `order-up-expo`.
 pub fn resolve_default_verifier_argv() -> AdapterResult<Vec<String>> {
     let resolved = std::fs::canonicalize(DEFAULT_VERIFIER_LINK)?;
     Ok(vec![
@@ -84,7 +83,7 @@ struct TransientVerifierUnit {
     cgroup_dir: PathBuf,
 }
 
-/// Resolved subprocess invocation for [`FactoryCheckRunner::run`].
+/// Resolved subprocess invocation for [`KitchenCheckRunner::run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VerifierInvocation {
     argv: Vec<String>,
@@ -160,7 +159,7 @@ fn is_user_manager_unit(segment: &str) -> bool {
 }
 
 /// Detect the supervising user `systemd` service unit (for example
-/// `order-up-server.service` or `paseo-factory.service`) from `/proc/self/cgroup`.
+/// `order-up-server.service` or `paseo-kitchen.service`) from `/proc/self/cgroup`.
 ///
 /// Only units beneath `user@<uid>.service/` are returned so `BindsTo=` always
 /// references a unit managed by the same user `systemd` instance.
@@ -1123,11 +1122,11 @@ pub trait Verifier: Send + Sync {
 /// Production verifier runner invoking `/run/wrappers/bin/sudo -k -n -u order-up-expo <verifier>`
 /// (or a custom argv in tests).
 #[derive(Debug, Clone)]
-pub struct FactoryCheckRunner {
+pub struct KitchenCheckRunner {
     argv: Vec<String>,
 }
 
-impl FactoryCheckRunner {
+impl KitchenCheckRunner {
     pub fn from_system_default() -> AdapterResult<Self> {
         Ok(Self {
             argv: resolve_default_verifier_argv()?,
@@ -1147,7 +1146,7 @@ impl FactoryCheckRunner {
 }
 
 #[async_trait]
-impl Verifier for FactoryCheckRunner {
+impl Verifier for KitchenCheckRunner {
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>> {
         let mut cmd = Command::new(&self.argv[0]);
         cmd.args(&self.argv[1..])
@@ -2617,10 +2616,10 @@ mod systemd_slice_tests {
         );
         assert_eq!(
             detect_supervising_service_from_cgroup(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo-factory.service/worker\n"
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo-kitchen.service/worker\n"
             )
             .as_deref(),
-            Some("paseo-factory.service")
+            Some("paseo-kitchen.service")
         );
         // System services and scopes must never be used as user BindsTo targets.
         assert_eq!(
@@ -3200,7 +3199,7 @@ esac
         std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let runner = FactoryCheckRunner::with_argv(vec![
+        let runner = KitchenCheckRunner::with_argv(vec![
             "sh".to_string(),
             script.to_string_lossy().into_owned(),
         ])

@@ -990,7 +990,7 @@ fn collect_flow_threads<'a>(board: &'a Board) -> Vec<FlowThreadRow<'a>> {
         let refired_outcome = find_recent_gate_failure(
             board,
             unit.agents.first().map(|a| a.id.as_str()),
-            unit.factory_run.as_deref(),
+            unit.kitchen_run.as_deref(),
             unit.project.as_deref(),
             &unit.phases,
         );
@@ -1008,7 +1008,7 @@ fn collect_flow_threads<'a>(board: &'a Board) -> Vec<FlowThreadRow<'a>> {
             gate_minutes: None,
             exclusive: false,
             phases: &unit.phases,
-            run: unit.factory_run.as_deref(),
+            run: unit.kitchen_run.as_deref(),
             anchor: "#coding-bench",
             refired_outcome,
         });
@@ -1488,7 +1488,7 @@ fn layout(board: &Board, link_runs: bool) -> Markup {
 
 fn format_provider_model(provider: Option<&str>, model: Option<&str>) -> Option<String> {
     let raw_prov = provider.map(str::trim).filter(|s| !s.is_empty());
-    let bare_prov = raw_prov.map(|p| p.strip_prefix("factory-").unwrap_or(p));
+    let bare_prov = raw_prov.map(|p| p.strip_prefix("kitchen-").unwrap_or(p));
     let prov_label = bare_prov.map(|p| match p.to_ascii_lowercase().as_str() {
         "antigravity" => "Antigravity".to_owned(),
         "claude" => "Claude".to_owned(),
@@ -2301,7 +2301,7 @@ mod tests {
             station: "coding".into(),
             signal: SignalState::Decision,
             attention_reason: Some("Confirm layout".into()),
-            factory_run: None,
+            kitchen_run: None,
             minutes: Some(4.0),
             agents: vec![WorkAgent {
                 id: "2390c5b3-cd6b-4af2-8bb0-5c376370f602".into(),
@@ -2311,7 +2311,7 @@ mod tests {
                 status: "running".into(),
                 requires_attention: true,
                 attention_reason: Some("Confirm layout".into()),
-                factory_run: None,
+                kitchen_run: None,
                 activity_minutes: Some(4.0),
                 paseo_url: Some(
                     "https://paseo.example.test/h/srv_1/agent/2390c5b3-cd6b-4af2-8bb0-5c376370f602"
@@ -2589,7 +2589,7 @@ mod tests {
             station: "coding".into(),
             signal: SignalState::Moving,
             attention_reason: None,
-            factory_run: None,
+            kitchen_run: None,
             minutes: Some(3.0),
             agents: vec![],
             gate_lane: None,

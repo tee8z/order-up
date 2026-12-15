@@ -636,7 +636,7 @@ async fn run_plan_inner(
             p.is_dir().then_some(p)
         })
         .or_else(|| {
-            let p = repo_root.join("factory/types");
+            let p = repo_root.join("kitchen/types");
             p.is_dir().then_some(p)
         });
     let types_opt = types_dir_resolved.as_deref();
@@ -980,7 +980,7 @@ async fn run_dead_deps_inner(
             p.is_dir().then_some(p)
         })
         .or_else(|| {
-            let p = repo_root.join("factory/types");
+            let p = repo_root.join("kitchen/types");
             p.is_dir().then_some(p)
         });
     let types_opt = types_dir_resolved.as_deref();

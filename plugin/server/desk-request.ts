@@ -15,7 +15,7 @@ export function stationId(name:string):string {
   return words || "station";
 }
 
-// The order desk's request (factory/order_desk.py) for one change. A split and its retry
+// The order desk's request for one change. A split and its retry
 // are run in the background by the server, not here.
 export function deskRequest(input:Exclude<OrderChange, {action:"retry_split"}>):Record<string, unknown> {
   const common = {actor:ACTOR, order_id:input.orderId, expected_rev:input.expectedRev, reason:input.reason};

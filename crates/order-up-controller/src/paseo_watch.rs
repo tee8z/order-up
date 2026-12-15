@@ -4,7 +4,7 @@
 //! against the installed plugin's `paseo-plugin.json` compatibility range
 //! (`requirements.paseo`, e.g. `>=0.17.3 <0.22.0`). When a newer Paseo minor
 //! line appears (including pre-release `beta` builds, before mobile/desktop
-//! clients auto-update to stable), files a deduplicated `factory-proposed`
+//! clients auto-update to stable), files a deduplicated `kitchen-proposed`
 //! issue in the tracker so backward-compatible support is verified and landed
 //! before users are locked out.
 
@@ -597,7 +597,7 @@ pub async fn watch_paseo_releases(
             title,
             description,
             source,
-            labels: vec!["factory-proposed".to_owned()],
+            labels: vec!["kitchen-proposed".to_owned()],
         })
         .await?;
 
@@ -1073,8 +1073,8 @@ mod tests {
         // Without `order-up` key, matches target whose repository ends with `/order-up`.
         let mut reg_suffix = ProjectRegistry::default();
         reg_suffix.targets.insert(
-            "factory".to_owned(),
-            sample_target("factory", "FAC", "org/order-up"),
+            "kitchen".to_owned(),
+            sample_target("kitchen", "FAC", "org/order-up"),
         );
         assert_eq!(
             resolve_target_project(&reg_suffix, "LAB"),
@@ -1103,7 +1103,7 @@ mod tests {
             serde_json::json!({
                 "state": dir.path().join("state"),
                 "owner": "alice",
-                "plugin_dir": "~/repos/paseo-lific-factory",
+                "plugin_dir": "~/repos/paseo-lific-kitchen",
                 "paseo_npm_url": "https://registry.npmjs.org/@getpaseo/plugin"
             })
             .to_string(),
@@ -1111,8 +1111,8 @@ mod tests {
         .unwrap();
         let cfg = crate::config::ControllerConfig::from_json_file(&ok_path).unwrap();
         let expected_dir = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("repos/paseo-lific-factory"))
-            .unwrap_or_else(|| PathBuf::from("~/repos/paseo-lific-factory"));
+            .map(|h| PathBuf::from(h).join("repos/paseo-lific-kitchen"))
+            .unwrap_or_else(|| PathBuf::from("~/repos/paseo-lific-kitchen"));
         assert_eq!(cfg.plugin_dir, Some(expected_dir));
         assert_eq!(
             cfg.paseo_npm_url.as_deref(),
@@ -1526,7 +1526,7 @@ mod tests {
             assert_eq!(created.len(), 1);
             let req = &created[0];
             assert_eq!(req.source, "order-up:paseo-compat:0.22");
-            assert_eq!(req.labels, vec!["factory-proposed".to_owned()]);
+            assert_eq!(req.labels, vec!["kitchen-proposed".to_owned()]);
             assert!(req
                 .description
                 .contains("latest=none`, `beta=0.22.0-beta.1`"));

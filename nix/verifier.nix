@@ -4,10 +4,10 @@
 # (projects.toml, monitoring.toml, types/, tasks/, prompts/) from `source`.
 let
   inherit (pkgs) lib;
-  browserDriver = import ./factory-browser.nix { inherit pkgs source; };
+  browserDriver = import ./kitchen-browser.nix { inherit pkgs source; };
   orderUpVerifier = pkgs.callPackage ./order-up-verifier-package.nix { };
   runtimePath = "/run/current-system/sw/bin:${lib.makeBinPath [ pkgs.git pkgs.bash pkgs.coreutils pkgs.python3 pkgs.nix pkgs.gnutar pkgs.zstd pkgs.sccache ]}";
-  verifier = pkgs.runCommand "paseo-factory-verifier" { } ''
+  verifier = pkgs.runCommand "paseo-kitchen-verifier" { } ''
     mkdir -p $out/share/order-up $out/bin
     cp ${lib.escapeShellArg "${projectsFile}"} $out/share/order-up/projects.toml
     cp ${lib.escapeShellArg "${monitoringFile}"} $out/share/order-up/monitoring.toml

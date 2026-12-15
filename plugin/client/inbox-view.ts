@@ -113,7 +113,7 @@ export type CatalogModel = {id:string; label:string};
 export const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9.[\]_:/-]{0,99}$/;
 const FAMILY_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
-// Vendor segment of a 3-part `<route>/<vendor>/<model>` slug, matching factory/agents.py.
+// Vendor segment of a 3-part `<route>/<vendor>/<model>` slug.
 export function slugFamily(model:string|null|undefined):string|null {
   if (!model) return null;
   const parts = model.split("/");

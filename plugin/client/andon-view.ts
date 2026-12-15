@@ -592,7 +592,7 @@ function resolveProject(
   return ensure("other", "Other");
 }
 
-function classifyFactoryAttention(item: Attention): {
+function classifyKitchenAttention(item: Attention): {
   signal: "stopped" | "decision";
   badgeLabel: string;
   priority: number;
@@ -747,7 +747,7 @@ export function buildAndonBoard(input: {
   }
   const builderAgentSet = new Set(builderUnitByAgent.keys());
 
-  // Map factory workstreams so we know which attention items have attempt history.
+  // Map kitchen workstreams so we know which attention items have attempt history.
   const historyRows = new Set<string>();
   if (board && !board.pending) {
     const allRows: readonly Workstream[] = [
@@ -761,7 +761,7 @@ export function buildAndonBoard(input: {
     }
   }
 
-  // Index live agents by runId / issueRef to link them with factory runs and avoid duplicates.
+  // Index live agents by runId / issueRef to link them with kitchen runs and avoid duplicates.
   const agentsByRunId = new Map<string, AndonAgentInput[]>();
   const agentsByIssueRef = new Map<string, AndonAgentInput[]>();
   for (const agent of agents) {
@@ -803,7 +803,7 @@ export function buildAndonBoard(input: {
     }
   }
 
-  // 1. Factory runs / tracker decisions from order-up-server (when built).
+  // 1. Kitchen runs / tracker decisions from order-up-server (when built).
   if (board && !board.pending) {
     for (const item of board.needsYou) {
       const candidates = [
@@ -829,7 +829,7 @@ export function buildAndonBoard(input: {
         runId: item.runId ?? null,
         projectLabel: linkedAgent?.projectLabel ?? null,
       });
-      const kindInfo = classifyFactoryAttention(item);
+      const kindInfo = classifyKitchenAttention(item);
       const spent = attempts(item);
       const sortTimeMs = item.movedAt ? Date.parse(item.movedAt) || 0 : 0;
       const confidence = computeVerificationConfidence({

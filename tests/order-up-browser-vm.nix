@@ -1,4 +1,4 @@
-{ pkgs, factoryModule }:
+{ pkgs, kitchenModule }:
 let
   fixture = import ./fixtures/browser-form/package.nix { inherit pkgs; };
   orderUpVerifier = pkgs.callPackage ../nix/order-up-verifier-package.nix { };
@@ -8,7 +8,7 @@ let
 
     verifier = str(Path(shutil.which("order-up-expo")).resolve())
     review_target = str(Path(shutil.which("order-up-review-browser")).resolve())
-    inputs = Path("/var/lib/paseo-factory/inputs")
+    inputs = Path("/var/lib/paseo-kitchen/inputs")
     shared_work = Path("/var/lib/order-up-cook/work")
 
     def prepare_review_checkout(run_id, session, base, bundle):
@@ -81,7 +81,7 @@ let
             bundle.chmod(0o640)
             planned = json.loads(subprocess.check_output([
                 "${orderUpVerifier}/bin/order-up-verifier", "plan",
-                "--data-dir", "${../factory}", "--repo", str(repo), "--target", "demo", "--rev", base,
+                "--data-dir", "${../kitchen}", "--repo", str(repo), "--target", "demo", "--rev", base,
             ], text=True))
             request = dict(
                 run_id=rid, attempt=1, bundle=str(bundle), target_id="demo",
@@ -113,7 +113,7 @@ let
                 os.mkfifo(fifo, 0o660)
                 os.chmod(fifo, 0o660)
                 helper_sh = checkout / ".git" / "order-up-browser.sh"
-                helper_sh.write_text(Path("${../factory}/review-browser.sh").read_text())
+                helper_sh.write_text(Path("${../kitchen}/review-browser.sh").read_text())
                 helper_sh.chmod(0o640)
 
                 launch = dict(
@@ -174,7 +174,7 @@ let
 in pkgs.testers.runNixOSTest {
   name = "order-up-browser-acceptance";
   nodes.machine = {
-    imports = [ factoryModule ];
+    imports = [ kitchenModule ];
     services.order-up = { enable = true; user = "operator"; };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1792;
