@@ -1,0 +1,66 @@
+# Follow a change through delivery
+
+A draft pull request (PR), a merge and a deployment are separate events.
+Use the run to inspect coding and review, the merge queue to follow integration, and rollout records to identify a deployed revision.
+
+## From ticket to draft
+
+The controller assigns the task, coordinates [verification](verification.md) and requests [independent review](review.md).
+If the reviewer asks for changes, the coder gets another attempt within the configured limits.
+If the run needs a decision, open **Calls**.
+
+| Setup | When the draft appears |
+| --- | --- |
+| [Local builder](architecture.md#local-builder) | The controller can open the draft after checks and review. |
+| [Hosted Buzz agents](buzz-paseo.md) | The coding agent opens the draft first. Order Up checks its commit on GitHub before independent review. |
+
+## Verify and merge through The Pass
+
+For a reviewed PR, [queue it through The Pass](operations.md#merge-through-the-pass) when you intend to merge.
+For verification alone, use the [local PR gate](operations.md#replace-github-actions-with-a-local-pr-gate).
+
+Use these read-only commands to follow an example PR. Replace the repository and number.
+
+```sh
+order-up-pr status 42 --repo example/demo
+order-up-pr queue show 42 --repo example/demo
+order-up-pr receipts 42 --repo example/demo
+```
+
+Compare the queued head, the rebased candidate and the verification receipt.
+The queue can reuse a passing receipt when the Git tree and verification policy match.
+If the base changes, the queue must establish that the receipt still applies.
+To revise a queued branch, cancel the entry before pushing another commit.
+
+## How parallel verification works
+
+The controller defaults to one lane per repository.
+On builders with capacity, `land_speculative_lanes` can enable two to eight lanes.
+For three queued changes, the queue can check these candidates concurrently.
+
+| Lane | Candidate |
+| --- | --- |
+| 1 | Current base plus A |
+| 2 | Current base plus A and B |
+| 3 | Current base plus A, B and C |
+
+Merges still follow queue order.
+If B drops out, the result for A + B + C cannot establish that A + C passes.
+The queue checks the new combination against available receipts.
+The [formal queue model](../formal/tla/README.md) describes the assumptions behind this behavior.
+
+## Interpret a forecast
+
+When a forecast is available in Paseo, select **View forecasts**.
+Read the endpoint, prediction time and comparable group together.
+The typical estimate is the 50th percentile of remaining time. The upper estimate is the 80th percentile.
+
+For example, a 20-minute typical estimate made at noon points to 12:20.
+It does not restart each time you open the panel. Check how many comparable runs finished and how many remain unresolved.
+A missing estimate gives no completion time.
+
+## Confirm deployment separately
+
+When [rollout receipts](../crates/order-up-controller/src/rollout_receipts.rs) are configured, compare the observed revision with the merged change for the intended environment.
+If the receipt is missing, check the deployment system before reporting success.
+Production releases require separate human approval.
