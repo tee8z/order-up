@@ -198,12 +198,58 @@ a.brand-tag:hover { text-decoration: underline; }
   color: var(--fg);
   font-size: 0.92rem;
   font-weight: 500;
+  white-space: nowrap;
 }
 .nav a:hover { background: var(--surface); text-decoration: none; }
 .nav a.active {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+  background: color-mix(in srgb, var(--brand) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 42%, transparent);
+  color: var(--fg);
   font-weight: 600;
+}
+.subnav {
+  border-top: 1px solid color-mix(in srgb, var(--brand) 16%, var(--line));
+  background: color-mix(in srgb, var(--surface) 62%, var(--box));
+}
+.subnav-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.subnav-eyebrow {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--brand);
+  padding-right: 10px;
+  margin-right: 4px;
+  border-right: 1px solid var(--line);
+  white-space: nowrap;
+}
+.subnav-inner a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 500;
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.subnav-inner a:hover {
+  color: var(--fg);
+  text-decoration: none;
+}
+.subnav-inner a.active {
+  color: var(--fg);
+  font-weight: 600;
+  border-bottom-color: var(--brand);
 }
 .nav-pill {
   display: inline-block;

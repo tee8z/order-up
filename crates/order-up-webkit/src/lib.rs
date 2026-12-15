@@ -77,6 +77,41 @@ impl NavItem {
             Self::Providers => "Providers",
         }
     }
+
+    /// Primary top-bar section that owns this page.
+    pub fn primary(self) -> Self {
+        match self {
+            Self::Workstreams => Self::Flow,
+            Self::Signals | Self::Evals | Self::Providers => Self::Health,
+            other => other,
+        }
+    }
+
+    /// Label shown in a section's secondary rail.
+    pub fn sub_label(self) -> &'static str {
+        match self {
+            Self::Health => "Overview",
+            other => other.label(),
+        }
+    }
+
+    /// Eyebrow label for a section's secondary rail.
+    pub fn sub_rail_eyebrow(self) -> Option<&'static str> {
+        match self.primary() {
+            Self::Flow => Some("Brigade"),
+            Self::Health => Some("Kitchen"),
+            _ => None,
+        }
+    }
+
+    /// Contextual sub-navigation items for sections with drill-down views.
+    pub fn sub_nav(self) -> &'static [Self] {
+        match self.primary() {
+            Self::Flow => &[Self::Flow, Self::Workstreams],
+            Self::Health => &[Self::Health, Self::Signals, Self::Evals, Self::Providers],
+            _ => &[],
+        }
+    }
 }
 
 /// Lightweight live badge counts rendered in the top navigation bar.
@@ -150,30 +185,27 @@ pub fn render_brand_status(counts: &NavCounts, oob: bool) -> Markup {
     }
 }
 
-/// Renders the primary navigation bar (`#primary-nav`) with live Andon counts.
+/// Renders the focused 5-tab primary navigation bar (`#primary-nav`) with live Andon counts.
 pub fn render_primary_nav(active: Option<NavItem>, counts: &NavCounts, oob: bool) -> Markup {
     let nav_items = [
         NavItem::Orders,
         NavItem::Calls,
         NavItem::Flow,
-        NavItem::Workstreams,
-        NavItem::Signals,
         NavItem::Builder,
-        NavItem::Evals,
         NavItem::Health,
-        NavItem::Providers,
     ];
+    let active_primary = active.map(NavItem::primary);
     let oob_attr = oob.then_some("outerHTML");
     html! {
         nav id="primary-nav" class="nav" aria-label="Primary" hx-swap-oob=[oob_attr] {
             @for item in nav_items {
-                a href=(item.href()) class=(if active == Some(item) { "active" } else { "" }) {
+                a href=(item.href()) class=(if active_primary == Some(item) { "active" } else { "" }) {
                     (item.label())
                     @match item {
                         NavItem::Calls if counts.needs_call > 0 => {
                             span class="nav-pill bad" title="Orders waiting on your call" { (counts.needs_call) }
                         }
-                        NavItem::Signals if counts.signals > 0 => {
+                        NavItem::Health if counts.signals > 0 => {
                             span class="nav-pill warn" title="Active operational signals" { (counts.signals) }
                         }
                         NavItem::Builder if counts.builder_running + counts.builder_waiting > 0 => {
@@ -204,11 +236,41 @@ pub fn render_primary_nav(active: Option<NavItem>, counts: &NavCounts, oob: bool
     }
 }
 
+/// Renders the contextual secondary rail (`#sub-nav`) for sections with drill-down views.
+pub fn render_sub_nav(active: Option<NavItem>, counts: &NavCounts, oob: bool) -> Markup {
+    let Some(current) = active else {
+        return html! {};
+    };
+    let items = current.sub_nav();
+    if items.is_empty() {
+        return html! {};
+    }
+    let oob_attr = oob.then_some("outerHTML");
+    html! {
+        div id="sub-nav" class="subnav" hx-swap-oob=[oob_attr] {
+            nav class="subnav-inner" aria-label="Section" {
+                @if let Some(eyebrow) = current.sub_rail_eyebrow() {
+                    span class="subnav-eyebrow" { (eyebrow) }
+                }
+                @for &item in items {
+                    a href=(item.href()) class=(if active == Some(item) { "active" } else { "" }) {
+                        (item.sub_label())
+                        @if item == NavItem::Signals && counts.signals > 0 {
+                            span class="nav-pill warn" title="Active operational signals" { (counts.signals) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Renders out-of-band topbar updates so htmx fragment polls keep header counts & lamps fresh.
 pub fn topbar_oob(active: Option<NavItem>, counts: &NavCounts) -> Markup {
     html! {
         (render_brand_status(counts, true))
         (render_primary_nav(active, counts, true))
+        (render_sub_nav(active, counts, true))
     }
 }
 
@@ -263,6 +325,7 @@ pub fn page_shell(opts: &ShellOptions<'_>, content: Markup) -> Markup {
                             }
                         }
                     }
+                    (render_sub_nav(opts.active, opts.counts, false))
                 }
                 main class="shell-main" {
                     (content)
@@ -382,5 +445,63 @@ mod tests {
             "Open"
         )
         .is_none());
+    }
+
+    #[test]
+    fn focused_five_tab_primary_nav_and_contextual_subnav() {
+        let counts = NavCounts {
+            signals: 3,
+            ..NavCounts::default()
+        };
+        let orders_html = page_shell(
+            &ShellOptions {
+                title: "Orders",
+                active: Some(NavItem::Orders),
+                counts: &counts,
+                paseo_url: None,
+                extra_stylesheets: &[],
+                read_only: true,
+            },
+            html! {},
+        )
+        .into_string();
+        assert!(!orders_html.contains(r#"id="sub-nav""#));
+        assert!(orders_html.contains(r#"href="/health""#));
+        assert!(!orders_html.contains(r#"href="/evals""#));
+
+        let signals_html = page_shell(
+            &ShellOptions {
+                title: "Signals",
+                active: Some(NavItem::Signals),
+                counts: &counts,
+                paseo_url: None,
+                extra_stylesheets: &[],
+                read_only: true,
+            },
+            html! {},
+        )
+        .into_string();
+        assert!(signals_html.contains(r#"href="/health" class="active""#));
+        assert!(signals_html.contains(r#"id="sub-nav""#));
+        assert!(signals_html.contains("Overview"));
+        assert!(signals_html.contains(r#"href="/signals" class="active""#));
+        assert!(signals_html.contains(r#"href="/evals""#));
+        assert!(signals_html.contains(r#"href="/providers""#));
+
+        let workstreams_html = page_shell(
+            &ShellOptions {
+                title: "Workstreams",
+                active: Some(NavItem::Workstreams),
+                counts: &counts,
+                paseo_url: None,
+                extra_stylesheets: &[],
+                read_only: true,
+            },
+            html! {},
+        )
+        .into_string();
+        assert!(workstreams_html.contains(r#"href="/flow" class="active""#));
+        assert!(workstreams_html.contains(r#"id="sub-nav""#));
+        assert!(workstreams_html.contains(r#"href="/workstreams" class="active""#));
     }
 }
