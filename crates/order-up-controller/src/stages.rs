@@ -1755,31 +1755,42 @@ mod tests {
             .expect("verification stages")
             .is_empty());
 
-        // Scoped selection on the repository manifest: plugin-only diff skips Rust stages.
+        fn stage_names(stages: &[StageEntry]) -> Vec<&str> {
+            stages.iter().map(|(name, _)| name.as_str()).collect()
+        }
+
+        // Documentation changes must not be skipped by the inherited workspace ignore list.
+        for path in ["README.md", "docs/buzz-paseo.md"] {
+            let paths = [path.to_owned()];
+            let (quick, _) = plan.runnable_for_paths("quick", &paths);
+            let (verification, _) = plan.verification_stages_for_paths(&paths).unwrap();
+            assert_eq!(stage_names(&quick), ["docs"], "{path}");
+            assert_eq!(stage_names(&verification), ["dependencies"], "{path}");
+        }
+
+        // Plugin changes also run the common checks, without compiling Rust.
         let plugin_only = vec!["plugin/client/board.tsx".to_owned()];
         let (quick_sel, quick_skip) = plan.runnable_for_paths("quick", &plugin_only);
-        assert_eq!(
-            quick_sel
-                .iter()
-                .map(|(k, _)| k.as_str())
-                .collect::<Vec<_>>(),
-            vec!["plugin"]
-        );
+        assert_eq!(stage_names(&quick_sel), ["docs", "plugin"]);
         assert!(quick_skip.contains(&"fmt".to_owned()));
         assert!(quick_skip.contains(&"clippy".to_owned()));
         let (verif_sel, verif_skip) = plan
             .verification_stages_for_paths(&plugin_only)
             .expect("scoped verification");
-        assert!(verif_sel.is_empty());
+        assert_eq!(stage_names(&verif_sel), ["dependencies"]);
         assert!(verif_skip.contains(&"test".to_owned()));
+        assert!(verif_skip.contains(&"properties".to_owned()));
         assert!(verif_skip.contains(&"nix-eval".to_owned()));
 
-        // Flake lock change triggers always_on across Rust, plugin, and nix stages.
+        // A flake lock change triggers every verification stage.
         let flake_change = vec!["flake.lock".to_owned()];
         let (verif_all, verif_none) = plan
             .verification_stages_for_paths(&flake_change)
             .expect("flake always_on");
-        assert_eq!(verif_all.len(), 2);
+        assert_eq!(
+            stage_names(&verif_all),
+            ["test", "properties", "dependencies", "nix-eval"]
+        );
         assert!(verif_none.is_empty());
     }
 

@@ -31,8 +31,14 @@ Compare the queued head, the rebased candidate and the verification receipt.
 The queue can reuse a passing receipt when the Git tree and verification policy match.
 If the base changes, the queue must establish that the receipt still applies.
 To revise a queued branch, cancel the entry before pushing another commit.
-When a controller-owned PR hits a direct textual rebase conflict against the base branch, The Pass dequeues the entry so other PRs keep moving and can queue a bounded, strike-free conflict-resolution attempt (`land_conflict_recoveries`, default `1`, range `0..=2`; `0` disables).
-The recovery attempt applies the PR diff onto the latest base, attaches prior review findings and assumptions, requires full verification and a fresh independent review, skips protected paths, and re-queues the PR guarded by `--force-with-lease`.
+
+If a controller-owned PR has a textual conflict during rebase, The Pass dequeues it so other PRs can proceed.
+The controller can retry without counting a strike.
+`land_conflict_recoveries` defaults to one attempt per PR. Set it to zero to disable recovery or two to allow a second attempt.
+
+Recovery skips protected paths. It applies the PR diff to the latest base and includes prior review findings and assumptions.
+The controller requires full verification and a fresh independent review.
+It pushes with `--force-with-lease` before requeuing the PR.
 
 ## How parallel verification works
 
