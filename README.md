@@ -22,7 +22,6 @@ https://github.com/user-attachments/assets/af3dc55f-700a-445d-b301-11dd8638e237
 | [Automatic recovery](docs/recovery.md) | Detect an agent stuck in a loop and retry from a verified checkpoint when possible. |
 | [Local PR gate & verification](docs/operations.md#replace-github-actions-with-a-local-pr-gate) | Replace GitHub Actions runners on your own box with diff-scoped local checks, warm caches and GitHub commit statuses. Inspect [verification receipts](docs/verification.md). |
 | [Paseo integration](plugin/OVERVIEW.md) | Start tasks, watch live runs and forecasts, open agent threads and answer **Calls** from desktop or mobile with the included Paseo plugin. |
-| [Fleet visibility](docs/fleet.md) | Compare activity, test health and model evaluations across controllers. |
 
 ![Orders dashboard with a decision, two drafts, active coding, review, verification and recent merges](docs/orders.png)
 
@@ -45,8 +44,6 @@ Open [Orders](http://127.0.0.1:8741/) to see the empty queue. [Builder](http://1
 Check [readiness](http://127.0.0.1:8741/ready) for `"ready":true` and `"mode":"read-only"`. Press Ctrl+C to stop.
 
 ## How a ticket moves
-
-This diagram shows local verification. In the [hosted workflow](docs/buzz-paseo.md#follow-a-task-from-paseo-to-github), a Buzz agent opens the draft first so Order Up can check its commit on GitHub.
 
 ```mermaid
 flowchart TD
@@ -73,11 +70,7 @@ Production releases require fresh human approval.
 | Run agents and checks on a local builder | [NixOS setup](docs/nixos.md) |
 | Replace GitHub Actions runners on your own box | [Local PR gate](docs/operations.md#replace-github-actions-with-a-local-pr-gate) |
 | Follow runs and answer Calls from Paseo (desktop or mobile) | [Paseo plugin](plugin/OVERVIEW.md) |
-| Start tasks in Paseo and run agents in remote sandboxes | [Buzz and Paseo](docs/buzz-paseo.md) |
-| See activity and model evaluations across multiple controllers | [Fleet](docs/fleet.md) |
 | Enroll a repository, configure checks or recover a controller | [Operations](docs/operations.md) |
-
-Fleet is optional. Each controller manages its own work.
 
 ## Configuring it
 
@@ -93,8 +86,6 @@ For a local controller, save this minimal JSON as `~/.config/order-up/config.jso
 ```
 
 This file sets the controller owner and state directory. Follow the [NixOS setup](docs/nixos.md) to connect providers and repositories.
-For hosted workers, [configure Paseo](docs/buzz-paseo.md) and set `remote_ci_require_checks` to `true`.
-Otherwise verification can pass when GitHub reports no checks.
 
 Keep the dashboard private. Read the [security guide](SECURITY.md) before enabling writes or connecting a proxy.
 
