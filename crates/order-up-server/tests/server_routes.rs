@@ -680,6 +680,55 @@ async fn serves_loopback_json_api_ready_and_metrics() {
 }
 
 #[tokio::test]
+async fn replication_failure_is_visible_without_disabling_readiness() {
+    use order_up_server::replication::{check_once, ReplicationConfig};
+    let (tmp, state) = seed_fixture().await;
+    let get = |path| send(&state, Method::GET, path, Some("127.0.0.1"), false);
+    let path = "/api/v1/replication";
+    let (status, headers, body) = get(path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        serde_json::json!({"configured":false})
+    );
+    let (_, _, body) = get("/metrics").await;
+    assert!(!String::from_utf8(body)
+        .unwrap()
+        .contains("order_up_litestream_"));
+
+    let config = ReplicationConfig::new(
+        tmp.path().join("unavailable.sock"),
+        tmp.path().join("runs.sqlite3"),
+        "file:///private-replica".into(),
+        std::time::Duration::from_secs(900),
+    )
+    .unwrap();
+    check_once(&config, &state.metrics.replication).await;
+    let (status, _, body) = get(path).await;
+    assert_eq!(status, StatusCode::OK);
+    let report: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(report["configured"], true);
+    assert_eq!(report["state"], "failed");
+    assert!(report["last_success_at"].is_null());
+    assert!(report["observed_txid"].is_null());
+    assert!(!report.to_string().contains("private-replica"));
+    let (status, _, body) = get("/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = String::from_utf8(body).unwrap();
+    assert!(metrics.contains("order_up_litestream_failed 1\n"));
+    assert!(metrics.contains("order_up_litestream_last_success_timestamp_seconds 0\n"));
+    assert!(!metrics.contains("order_up_litestream_observed_txid"));
+    assert_eq!(get("/ready").await.0, StatusCode::OK);
+    assert_eq!(
+        send(&state, Method::GET, path, Some("untrusted.example"), false)
+            .await
+            .0,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn enforces_421_host_allow_list_and_405_read_only_methods() {
     let (_tmp, state) = seed_fixture().await;
 

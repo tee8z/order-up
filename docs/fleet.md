@@ -167,14 +167,14 @@ Check the data path separately.
 ## Recover a controller on startup
 
 Add `--restore-from s3://example/replicas/alice` to the existing `order-up-server --read-write --controller --config …` command.
-Use one replica URL per controller. Give the service a Litestream executable on its path and read access through its environment.
+Use one replica URL per controller. Provide the Litestream CLI on `PATH` and supply credentials through the environment. For the S3 URL above, allow bucket location lookup, prefix listing and object reads.
 Use a version that supports `ltx -level all -json`, such as Litestream 0.5.18.
 Keep credentials out of the command line.
 
-The controller takes its lock first. If the database exists, startup skips recovery.
+The controller takes its lock first. An existing database skips the download but must match its saved kitchen identity. See [restore and replication](kubernetes-litestream.md) for the identity file, recovery checks and sidecar startup order.
 For a missing database, [Litestream restore](https://litestream.io/reference/restore/) runs with `-if-replica-exists` in a private directory beside the intended database.
 If Litestream exits successfully without writing a database, Order Up lists transaction files across all compaction levels.
-Only a successful empty listing allows normal initialization. Any remaining transaction files may indicate a damaged replica and stop startup.
+Only a successful empty listing with no saved kitchen identity allows normal initialization. Any remaining transaction files may indicate a damaged replica and stop startup.
 Check the URL carefully because an unused prefix also looks empty.
 
 Order Up checks SQLite integrity and the runs table before installing the restored file.

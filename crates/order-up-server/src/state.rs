@@ -43,6 +43,8 @@ pub struct ServerMetrics {
     pub writer_duration_count: AtomicU64,
     pub live_notify: broadcast::Sender<()>,
     pub sse_permits: Arc<Semaphore>,
+    /// Latest Litestream replication confirmation; unconfigured by default.
+    pub replication: crate::replication::ReplicationCell,
 }
 
 impl Default for ServerMetrics {
@@ -66,6 +68,7 @@ impl Default for ServerMetrics {
             writer_duration_count: AtomicU64::new(0),
             live_notify,
             sse_permits: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
+            replication: Default::default(),
         }
     }
 }
