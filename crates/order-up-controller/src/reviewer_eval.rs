@@ -83,6 +83,12 @@ impl Severity {
     }
 }
 
+/// SHA-256 of an embedded suite definition, recorded with every run of it.
+fn corpus_hash(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(source.as_bytes()))
+}
+
 /// Self-explaining catalog description of the embedded synthetic reviewer eval corpus.
 pub fn catalog() -> ReviewerEvalCatalog {
     let corpus: Corpus = toml::from_str(CORPUS).expect("embedded reviewer-eval.toml is valid");
@@ -117,6 +123,7 @@ pub fn catalog() -> ReviewerEvalCatalog {
     ReviewerEvalCatalog {
         suite_slug: format!("reviewer-eval-v{}", corpus.version),
         version: corpus.version,
+        suite_hash: corpus_hash(CORPUS),
         name: "Independent Reviewer Labeled-Diff Eval".to_owned(),
         description: "Baseline vs challenger comparison of independent structured reviewers on synthetic labeled Git diffs, measuring false holds on clean refactors and defect/blocker catch accuracy on injected bugs.".to_owned(),
         clean_cases,
@@ -690,6 +697,14 @@ impl Suite {
         }
     }
 
+    fn source(self) -> &'static str {
+        match self {
+            Self::Standard => CORPUS,
+            Self::FaultsV1 => include_str!("reviewer_eval/faults.toml"),
+            Self::FaultsV2 => include_str!("reviewer_eval/faults-v2.toml"),
+        }
+    }
+
     fn load(self, filter: Option<&str>) -> Result<Corpus> {
         match self {
             Self::Standard => {
@@ -700,8 +715,7 @@ impl Suite {
                     .retain(|case| filter.is_none_or(|id| case.id == id));
                 Ok(corpus)
             }
-            Self::FaultsV1 => faults::load(include_str!("reviewer_eval/faults.toml"), filter),
-            Self::FaultsV2 => faults::load(include_str!("reviewer_eval/faults-v2.toml"), filter),
+            Self::FaultsV1 | Self::FaultsV2 => faults::load(self.source(), filter),
         }
     }
 
@@ -899,6 +913,8 @@ async fn execute_suite(
         id: run_id,
         kind: EvalKind::ReviewEval,
         suite_slug: suite.slug(version),
+        suite_version: Some(version.to_string()),
+        suite_hash: Some(corpus_hash(suite.source())),
         title,
         status,
         trigger_source: trigger_source.to_owned(),

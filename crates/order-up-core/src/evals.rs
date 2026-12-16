@@ -71,6 +71,12 @@ pub struct EvalRunRecord {
     pub id: String,
     pub kind: EvalKind,
     pub suite_slug: String,
+    /// Version of the suite definition this run executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_version: Option<String>,
+    /// SHA-256 of the suite definition this run executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_hash: Option<String>,
     pub title: String,
     pub status: EvalRunStatus,
     pub trigger_source: String,
@@ -156,6 +162,10 @@ pub struct RecordEvalRunRequest {
     pub id: Option<String>,
     pub kind: EvalKind,
     pub suite_slug: String,
+    #[serde(default)]
+    pub suite_version: Option<String>,
+    #[serde(default)]
+    pub suite_hash: Option<String>,
     pub title: String,
     pub status: EvalRunStatus,
     pub trigger_source: String,
@@ -233,6 +243,9 @@ pub struct ReviewerEvalCaseSummary {
 pub struct ReviewerEvalCatalog {
     pub suite_slug: String,
     pub version: u32,
+    /// SHA-256 of the embedded corpus, recorded on every run of this suite.
+    #[serde(default)]
+    pub suite_hash: String,
     pub name: String,
     pub description: String,
     pub clean_cases: usize,
@@ -275,6 +288,11 @@ pub struct BenchmarkSuiteCatalogEntry {
     pub slug: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub version: u32,
+    /// SHA-256 of the suite manifest and its task manifests.
+    #[serde(default)]
+    pub suite_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,12 +308,25 @@ pub struct EvalCatalogResponse {
     pub benchmark_suites: Vec<BenchmarkSuiteCatalogEntry>,
 }
 
+/// Always `"synthetic"`: eval and benchmark scores never mix with live outcomes.
+pub const SYNTHETIC_BASIS: &str = "synthetic";
+
+fn synthetic_basis() -> String {
+    SYNTHETIC_BASIS.to_owned()
+}
+
 /// Latest persisted reviewer-eval scorecard metrics for one `(provider, model)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelReviewEvalScore {
     pub eval_run_id: String,
     pub at: String,
     pub role: String,
+    #[serde(default = "synthetic_basis")]
+    pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_hash: Option<String>,
     pub trials: i64,
     pub clean_reviews: i64,
     pub defect_reviews: i64,
@@ -312,6 +343,12 @@ pub struct ModelBenchmarkScore {
     pub eval_run_id: String,
     pub at: String,
     pub suite_slug: String,
+    #[serde(default = "synthetic_basis")]
+    pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_hash: Option<String>,
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<String>,
@@ -326,7 +363,7 @@ pub struct ModelBenchmarkScore {
 
 /// Unified per-model scorecard combining live runs, independent reviews,
 /// advisor rescues, builder gate telemetry, and latest eval/benchmark results.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelPerformanceRow {
     pub provider: String,
     pub model: String,
@@ -356,6 +393,18 @@ pub struct ModelPerformanceRow {
     pub hung_gates: i64,
     pub gate_run_minutes: f64,
     pub gate_wait_minutes: f64,
+    /// Live coding attempts from persisted execution intervals in the gate window.
+    #[serde(default)]
+    pub live_attempts: i64,
+    #[serde(default)]
+    pub live_passed: i64,
+    #[serde(default)]
+    pub live_failed: i64,
+    /// Attempts lost to infrastructure; never counted for or against the model.
+    #[serde(default)]
+    pub live_infra_excluded: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_pass_rate_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_review_eval: Option<ModelReviewEvalScore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

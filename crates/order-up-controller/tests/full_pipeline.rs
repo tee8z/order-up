@@ -11375,6 +11375,8 @@ async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_mode
         id: Some("orphan-eval-run".to_owned()),
         kind: order_up_core::evals::EvalKind::ReviewEval,
         suite_slug: "reviewer-eval-v1".to_owned(),
+        suite_version: None,
+        suite_hash: None,
         title: "orphaned".to_owned(),
         status: order_up_core::evals::EvalRunStatus::Running,
         trigger_source: "api".to_owned(),

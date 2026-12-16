@@ -10,7 +10,7 @@ use order_up_core::evals::{
     AdvisorCheckpointCount, AdvisorPerformanceSummary, EvalKind, EvalRunDetail, EvalRunRecord,
     EvalRunStatus, EvalRunSummary, EvalTrialRecord, FastRunSummary, FastRunsResponse,
     ModelBenchmarkScore, ModelPerformanceRow, ModelReviewEvalScore, RecordEvalRunRequest,
-    ScheduleSnapshotResponse, SkillConsolidateSummary,
+    ScheduleSnapshotResponse, SkillConsolidateSummary, SYNTHETIC_BASIS,
 };
 use order_up_core::{format_utc_seconds, OrderUpError, Result};
 use serde_json::{json, Value};
@@ -25,6 +25,14 @@ const MAX_TITLE_CHARS: usize = 240;
 const MAX_SUITE_CHARS: usize = 128;
 const MAX_ERROR_CHARS: usize = 1_000;
 const MAX_JSON_BYTES: usize = 256 * 1024;
+
+/// Columns shared by the current and pre-0018 evaluation schemas.
+const EVAL_RUN_COLUMNS: &str = "id, kind, suite_slug, title, status, trigger_source,
+    baseline_provider, baseline_model, challenger_provider, challenger_model,
+    target_id, repository, repeats, total_trials, passed_trials, failed_trials,
+    error_trials, false_holds, defects_passed, blocker_misses,
+    total_elapsed_ms, total_tokens, summary_json, error_message,
+    created_at, finished_at";
 
 /// Stages indicating a run's candidate code passed verification.
 const VERIFIED_STAGES: &[&str] = &[
@@ -99,6 +107,31 @@ async fn has_work_lessons_table(conn: &mut SqliteConnection) -> Result<bool> {
     .map_err(db_err)
 }
 
+// Read-only servers also open older databases, without applying migrations.
+async fn has_suite_identity(conn: &mut SqliteConnection) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) = 2 FROM pragma_table_info('eval_runs')
+         WHERE name IN ('suite_version', 'suite_hash')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)
+}
+
+fn eval_select(has_identity: bool) -> sqlx::QueryBuilder<sqlx::Sqlite> {
+    sqlx::QueryBuilder::new(if has_identity {
+        "SELECT r.suite_version, r.suite_hash, "
+    } else {
+        "SELECT NULL AS suite_version, NULL AS suite_hash, "
+    })
+}
+
+fn run_select(has_identity: bool) -> sqlx::QueryBuilder<sqlx::Sqlite> {
+    let mut query = eval_select(has_identity);
+    query.push(EVAL_RUN_COLUMNS).push(" FROM eval_runs r");
+    query
+}
+
 fn eval_run_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<EvalRunRecord> {
     let kind_raw: String = r.try_get("kind").map_err(db_err)?;
     let kind = EvalKind::parse(&kind_raw)
@@ -113,6 +146,8 @@ fn eval_run_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<EvalRunRecord> {
         id: r.try_get("id").map_err(db_err)?,
         kind,
         suite_slug: r.try_get("suite_slug").map_err(db_err)?,
+        suite_version: r.try_get("suite_version").map_err(db_err)?,
+        suite_hash: r.try_get("suite_hash").map_err(db_err)?,
         title: r.try_get("title").map_err(db_err)?,
         status,
         trigger_source: r.try_get("trigger_source").map_err(db_err)?,
@@ -209,42 +244,17 @@ pub async fn list_eval_runs(
         return Ok((EvalRunSummary::default(), Vec::new()));
     }
     let summary = summarize_eval_runs(conn).await?;
-    let clamped = limit.clamp(1, 200);
-    let rows = if let Some(kind) = kind {
-        sqlx::query(
-            "SELECT id, kind, suite_slug, title, status, trigger_source,
-                    baseline_provider, baseline_model, challenger_provider, challenger_model,
-                    target_id, repository, repeats, total_trials, passed_trials, failed_trials,
-                    error_trials, false_holds, defects_passed, blocker_misses,
-                    total_elapsed_ms, total_tokens, summary_json, error_message,
-                    created_at, finished_at
-             FROM eval_runs
-             WHERE kind = ?
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?",
-        )
-        .bind(kind.as_str())
-        .bind(clamped)
+    let mut query = run_select(has_suite_identity(conn).await?);
+    if let Some(kind) = kind {
+        query.push(" WHERE kind = ").push_bind(kind.as_str());
+    }
+    let rows = query
+        .push(" ORDER BY created_at DESC, rowid DESC LIMIT ")
+        .push_bind(limit.clamp(1, 200))
+        .build()
         .fetch_all(&mut *conn)
         .await
-        .map_err(db_err)?
-    } else {
-        sqlx::query(
-            "SELECT id, kind, suite_slug, title, status, trigger_source,
-                    baseline_provider, baseline_model, challenger_provider, challenger_model,
-                    target_id, repository, repeats, total_trials, passed_trials, failed_trials,
-                    error_trials, false_holds, defects_passed, blocker_misses,
-                    total_elapsed_ms, total_tokens, summary_json, error_message,
-                    created_at, finished_at
-             FROM eval_runs
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?",
-        )
-        .bind(clamped)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?
-    };
+        .map_err(db_err)?;
 
     let mut runs = Vec::with_capacity(rows.len());
     for row in rows {
@@ -261,20 +271,14 @@ pub async fn eval_run_detail(
     if !has_eval_runs_table(conn).await? {
         return Ok(None);
     }
-    let row = sqlx::query(
-        "SELECT id, kind, suite_slug, title, status, trigger_source,
-                baseline_provider, baseline_model, challenger_provider, challenger_model,
-                target_id, repository, repeats, total_trials, passed_trials, failed_trials,
-                error_trials, false_holds, defects_passed, blocker_misses,
-                total_elapsed_ms, total_tokens, summary_json, error_message,
-                created_at, finished_at
-         FROM eval_runs
-         WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    let has_identity = has_suite_identity(conn).await?;
+    let row = run_select(has_identity)
+        .push(" WHERE id = ")
+        .push_bind(id)
+        .build()
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
 
     let Some(row) = row else {
         return Ok(None);
@@ -425,6 +429,22 @@ pub async fn record_eval_run(
     .await
     .map_err(db_err)?;
 
+    // The launch row records the suite identity; a later update without one keeps it.
+    let has_identity = has_suite_identity(conn).await?;
+    if has_identity {
+        sqlx::query(
+            "UPDATE eval_runs SET suite_version = COALESCE(?, suite_version),
+                                  suite_hash = COALESCE(?, suite_hash)
+             WHERE id = ?",
+        )
+        .bind(req.suite_version.as_deref().map(|s| clip_str(s, 64)))
+        .bind(req.suite_hash.as_deref().map(|s| clip_str(s, 128)))
+        .bind(&id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    }
+
     if !req.trials.is_empty() {
         sqlx::query("DELETE FROM eval_trials WHERE eval_run_id = ?")
             .bind(&id)
@@ -483,20 +503,13 @@ pub async fn record_eval_run(
         }
     }
 
-    let stored = sqlx::query(
-        "SELECT id, kind, suite_slug, title, status, trigger_source,
-                baseline_provider, baseline_model, challenger_provider, challenger_model,
-                target_id, repository, repeats, total_trials, passed_trials, failed_trials,
-                error_trials, false_holds, defects_passed, blocker_misses,
-                total_elapsed_ms, total_tokens, summary_json, error_message,
-                created_at, finished_at
-         FROM eval_runs
-         WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    let stored = run_select(has_identity)
+        .push(" WHERE id = ")
+        .push_bind(&id)
+        .build()
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
     eval_run_from_row(&stored)
 }
 
@@ -580,30 +593,7 @@ fn ensure_model_row<'a>(
         .or_insert_with(|| ModelPerformanceRow {
             provider: p,
             model: m,
-            coding_runs: 0,
-            coding_verified: 0,
-            coding_failed: 0,
-            coding_pass_rate_pct: None,
-            review_rounds: 0,
-            review_passed: 0,
-            review_held: 0,
-            review_pass_rate_pct: None,
-            advisor_rounds: 0,
-            advisor_succeeded: 0,
-            advisor_rescued_runs: 0,
-            advisor_rescue_rate_pct: None,
-            recon_rounds: 0,
-            recon_succeeded: 0,
-            gate_agents: 0,
-            gates: 0,
-            gate_pass_rate_pct: None,
-            avg_fails_per_agent: None,
-            hung_gates: 0,
-            gate_run_minutes: 0.0,
-            gate_wait_minutes: 0.0,
-            latest_review_eval: None,
-            latest_benchmark: None,
-            benchmark_profiles: Vec::new(),
+            ..Default::default()
         })
 }
 
@@ -859,11 +849,11 @@ pub async fn model_performance_from_db(
 
     // 3. Latest persisted reviewer-eval and coding-benchmark scores per (provider, model).
     if has_eval_runs_table(conn).await? {
+        let has_identity = has_suite_identity(conn).await?;
         // Reviewer eval trials grouped by (eval_run_id, profile_id, provider, model)
         // ordered newest-first so the first hit per (provider, model) is the latest run.
-        let rev_eval_rows = sqlx::query(
-            "SELECT
-                t.eval_run_id,
+        let rev_eval_rows = eval_select(has_identity).push(
+            "t.eval_run_id,
                 r.created_at AS run_at,
                 r.suite_slug,
                 t.profile_id,
@@ -881,8 +871,8 @@ pub async fn model_performance_from_db(
              INNER JOIN eval_runs r ON r.id = t.eval_run_id
              WHERE r.kind = 'review_eval' AND r.status = 'completed'
              GROUP BY t.eval_run_id, t.profile_id, t.provider, t.model
-             ORDER BY r.created_at DESC, r.rowid DESC",
-        )
+             ORDER BY r.created_at DESC, r.rowid DESC"
+        ).build()
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
@@ -900,6 +890,9 @@ pub async fn model_performance_from_db(
                 eval_run_id: r.try_get("eval_run_id").map_err(db_err)?,
                 at: r.try_get("run_at").map_err(db_err)?,
                 role: r.try_get("profile_id").map_err(db_err)?,
+                basis: SYNTHETIC_BASIS.to_owned(),
+                suite_version: r.try_get("suite_version").map_err(db_err)?,
+                suite_hash: r.try_get("suite_hash").map_err(db_err)?,
                 trials,
                 clean_reviews: r.try_get("clean_reviews").map_err(db_err)?,
                 defect_reviews: r.try_get("defect_reviews").map_err(db_err)?,
@@ -916,9 +909,9 @@ pub async fn model_performance_from_db(
         }
 
         // Coding benchmark trials grouped by (eval_run_id, profile_id, provider, model).
-        let bench_rows = sqlx::query(
-            "SELECT
-                t.eval_run_id,
+        let bench_rows = eval_select(has_identity)
+            .push(
+                "t.eval_run_id,
                 r.created_at AS run_at,
                 r.suite_slug,
                 t.profile_id,
@@ -936,10 +929,11 @@ pub async fn model_performance_from_db(
              WHERE r.kind = 'benchmark' AND r.status = 'completed'
              GROUP BY t.eval_run_id, t.profile_id, t.provider, t.model
              ORDER BY r.created_at DESC, r.rowid DESC",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?;
+            )
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
 
         for r in bench_rows {
             let provider: String = r.try_get("provider").map_err(db_err)?;
@@ -959,6 +953,9 @@ pub async fn model_performance_from_db(
                 eval_run_id: r.try_get("eval_run_id").map_err(db_err)?,
                 at: r.try_get("run_at").map_err(db_err)?,
                 suite_slug,
+                basis: SYNTHETIC_BASIS.to_owned(),
+                suite_version: r.try_get("suite_version").map_err(db_err)?,
+                suite_hash: r.try_get("suite_hash").map_err(db_err)?,
                 profile_id,
                 topology: r.try_get("topology").map_err(db_err)?,
                 trials,

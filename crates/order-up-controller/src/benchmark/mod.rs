@@ -128,6 +128,7 @@ pub fn discover_catalog(
         if !seen_slugs.insert(loaded.spec.slug.clone()) {
             continue;
         }
+        let (_, suite_hash) = suite_identity(&loaded);
         let tasks = loaded
             .tasks
             .iter()
@@ -160,6 +161,8 @@ pub fn discover_catalog(
             slug: loaded.spec.slug,
             name: loaded.spec.name,
             description: loaded.spec.description,
+            version: loaded.spec.version,
+            suite_hash,
             default_target: loaded.spec.default_target,
             default_repository: loaded.spec.default_repository,
             tasks,
@@ -167,6 +170,18 @@ pub fn discover_catalog(
         });
     }
     out
+}
+
+/// Schema version and SHA-256 of a suite manifest plus its task manifests,
+/// recorded with every run so history shows exactly which suite ran.
+pub(crate) fn suite_identity(suite: &LoadedSuite) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::to_vec(&(&suite.spec, &suite.tasks))
+        .expect("validated suite manifests serialize to JSON");
+    (
+        suite.spec.version.to_string(),
+        hex::encode(Sha256::digest(&canonical)),
+    )
 }
 
 fn trial_status_str(status: TrialStatus) -> &'static str {
@@ -273,6 +288,17 @@ pub fn report_to_eval_record(
                 "base_sha": trial.base_sha,
                 "attempts": trial.attempts.len(),
                 "verified": trial.status.is_verified(),
+                "recon": trial.recon.as_ref().map(|r| json!({
+                    "provider": r.provider,
+                    "model": r.model,
+                    "succeeded": r.succeeded,
+                })),
+                "advisors": trial.advisor_calls.iter().map(|a| json!({
+                    "provider": a.provider,
+                    "model": a.model,
+                    "attempt": a.attempt,
+                    "succeeded": a.succeeded,
+                })).collect::<Vec<_>>(),
                 "review": trial.review.as_ref().map(|r| json!({
                     "provider": r.provider,
                     "model": r.model,
@@ -306,10 +332,13 @@ pub fn report_to_eval_record(
         report.summaries.len(),
         suite.tasks.len()
     );
+    let (suite_version, suite_hash) = suite_identity(suite);
     RecordEvalRunRequest {
         id: run_id,
         kind: EvalKind::Benchmark,
         suite_slug: report.suite_slug.clone(),
+        suite_version: Some(suite_version),
+        suite_hash: Some(suite_hash),
         title,
         status,
         trigger_source: trigger_source.to_owned(),

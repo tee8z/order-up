@@ -269,11 +269,12 @@ fn render_evals_page(
                             tr {
                                 th { "Provider · Model" }
                                 th { "Live coding" }
+                                th { "Live attempts (" (report.gate_window_hours) "h)" }
                                 th { "Sous Chef review" }
                                 th { "Builder gates" }
                                 th { "Advisor" }
-                                th { "Latest Sous Chef Eval" }
-                                th { "Benchmarks (by topology)" }
+                                th { "Latest Sous Chef Eval (synthetic)" }
+                                th { "Synthetic benchmarks by topology" }
                             }
                         }
                         tbody {
@@ -289,6 +290,20 @@ fn render_evals_page(
                                             strong { (fmt_pct(row.coding_pass_rate_pct)) }
                                             br;
                                             span class="muted small" { (row.coding_verified) "/" (row.coding_runs) " verified" }
+                                        } @else {
+                                            span class="muted" { "—" }
+                                        }
+                                    }
+                                    td class="nowrap" {
+                                        @if row.live_attempts > 0 {
+                                            strong { (fmt_pct(row.live_pass_rate_pct)) }
+                                            br;
+                                            span class="muted small" {
+                                                (row.live_passed) " passed · " (row.live_failed) " failed"
+                                                @if row.live_infra_excluded > 0 {
+                                                    " · " (row.live_infra_excluded) " lost to infrastructure"
+                                                }
+                                            }
                                         } @else {
                                             span class="muted" { "—" }
                                         }
@@ -449,6 +464,7 @@ fn render_evals_page(
                             div class="meta-row" {
                                 strong { (suite.name) }
                                 (ref_badge(&suite.slug))
+                                span class="muted small" { "Version " (suite.version) }
                                 (signal_chip(Tone::Waiting, &format!("{} tasks", suite.tasks.len())))
                                 (signal_chip(Tone::Moving, &format!("{} topologies", suite.profiles.len())))
                             }
@@ -549,6 +565,14 @@ fn render_evals_page(
                         }
                         a href=(format!("/evals?days={}", report.window_days)) { "Close trial detail ×" }
                     }
+                    p class="mono small" {
+                        (detail.run.suite_slug)
+                        @if let Some(version) = &detail.run.suite_version { " · version " (version) }
+                        @if let Some(hash) = &detail.run.suite_hash { " · SHA-256 " (hash) }
+                    }
+                    @if let Some(message) = &detail.run.error_message {
+                        p class="small" { (message) }
+                    }
                     @if detail.trials.is_empty() {
                         p class="muted small" { "No trial rows recorded yet." }
                     } @else {
@@ -623,7 +647,9 @@ fn render_evals_page(
                                         strong { (run.title) }
                                         br;
                                         span class="muted small" {
-                                            (run.kind.as_str()) " · via " (run.trigger_source)
+                                            (run.kind.as_str()) " · " (run.suite_slug)
+                                            @if let Some(version) = &run.suite_version { " · version " (version) }
+                                            " · via " (run.trigger_source)
                                             @if let Some(t) = &run.target_id { " · " (t) }
                                         }
                                     }

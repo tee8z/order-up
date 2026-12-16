@@ -27,6 +27,8 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
         id: Some("eval-1".to_owned()),
         kind: EvalKind::ReviewEval,
         suite_slug: "reviewer-eval-v1".to_owned(),
+        suite_version: Some("1".to_owned()),
+        suite_hash: Some("a1b2c3".to_owned()),
         title: "codex/gpt-6.3-astra vs claude/claude-opus-5".to_owned(),
         status: EvalRunStatus::Running,
         trigger_source: "api".to_owned(),
@@ -68,6 +70,8 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
         id: Some("eval-1".to_owned()),
         kind: EvalKind::ReviewEval,
         suite_slug: "reviewer-eval-v1".to_owned(),
+        suite_version: None,
+        suite_hash: None,
         title: "codex/gpt-6.3-astra vs claude/claude-opus-5".to_owned(),
         status: EvalRunStatus::Completed,
         trigger_source: "api".to_owned(),
@@ -152,6 +156,8 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
         id: Some("eval-orphan".to_owned()),
         kind: EvalKind::ReviewEval,
         suite_slug: "reviewer-eval-v1".to_owned(),
+        suite_version: None,
+        suite_hash: None,
         title: "orphaned eval".to_owned(),
         status: EvalRunStatus::Running,
         trigger_source: "api".to_owned(),
@@ -207,6 +213,19 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
         .trials
         .iter()
         .any(|t| t.profile_id == "challenger" && t.passed));
+    // The launch row's suite identity survives the completion upsert, so history
+    // and detail reopen exactly which versioned suite ran, with role attribution.
+    assert_eq!(detail.run.suite_version.as_deref(), Some("1"));
+    assert_eq!(detail.run.suite_hash.as_deref(), Some("a1b2c3"));
+    assert_eq!(detail.run.baseline_model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(detail.run.challenger_provider.as_deref(), Some("claude"));
+    let (_, history) = rdb.list_eval_runs(None, 20).await.unwrap();
+    let reopened = history.iter().find(|r| r.id == "eval-1").unwrap();
+    assert_eq!(reopened.suite_hash.as_deref(), Some("a1b2c3"));
+    assert_eq!(
+        orphan_after.run.suite_hash, None,
+        "a run launched without a suite identity never invents one"
+    );
 
     cancel.cancel();
     let _ = handle.await;
@@ -216,6 +235,8 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
         id: Some("bench-1".to_owned()),
         kind: EvalKind::Benchmark,
         suite_slug: "order-up-core".to_owned(),
+        suite_version: Some("1".to_owned()),
+        suite_hash: Some("feedface".to_owned()),
         title: "Order Up Core (1 profile × 1 task)".to_owned(),
         status: EvalRunStatus::Completed,
         trigger_source: "cli".to_owned(),
@@ -278,12 +299,16 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
     assert_eq!(sum2.benchmark_runs, 1);
     assert_eq!(only_bench.len(), 1);
     assert_eq!(only_bench[0].id, "bench-1");
+    assert_eq!(only_bench[0].suite_hash.as_deref(), Some("feedface"));
+    check_legacy_suite_reads(&tmp.path().join("legacy.sqlite3"), &bench_req).await;
 
     // 4. Multi-profile benchmark run sharing (claude, claude-sonnet-5) preserves both solo & advisor topologies.
     let multi_bench = RecordEvalRunRequest {
         id: Some("bench-multi".to_owned()),
         kind: EvalKind::Benchmark,
         suite_slug: "order-up-core".to_owned(),
+        suite_version: None,
+        suite_hash: None,
         title: "Order Up Core (2 profiles × 1 task)".to_owned(),
         status: EvalRunStatus::Completed,
         trigger_source: "cli".to_owned(),
@@ -376,12 +401,76 @@ async fn eval_runs_record_upsert_list_detail_and_cli_persist() {
         .any(|p| p.profile_id == "claude-sonnet-codex-advisor"
             && p.topology.as_deref() == Some("coder+advisor")
             && p.advisor_rescued == 1));
+    // Synthetic benchmark scores are labeled apart from live outcomes.
+    assert!(sonnet
+        .benchmark_profiles
+        .iter()
+        .all(|p| p.basis == order_up_core::evals::SYNTHETIC_BASIS));
+    assert_eq!(sonnet.live_attempts, 0);
+    assert_eq!(sonnet.live_pass_rate_pct, None);
 
     // Missing DB path fails clearly.
     let err = persist_eval_run_to_sqlite_path(&tmp.path().join("missing.sqlite3"), &bench_req)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not exist"));
+}
+
+async fn check_legacy_suite_reads(path: &std::path::Path, benchmark: &RecordEvalRunRequest) {
+    execute(Command {
+        action: Action::Up,
+        path: path.to_owned(),
+        target: Some(17),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let saved = persist_eval_run_to_sqlite_path(path, benchmark)
+        .await
+        .unwrap();
+    assert!(saved.suite_hash.is_none() && saved.suite_version.is_none());
+    let read = OrderUpReadDb::open(path).await.unwrap();
+    for kind in [None, Some(EvalKind::Benchmark)] {
+        let (_, rows) = read.list_eval_runs(kind, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, saved.id);
+        assert!(rows[0].suite_version.is_none() && rows[0].suite_hash.is_none());
+    }
+    let detail = read.eval_run_detail(&saved.id).await.unwrap().unwrap();
+    assert_eq!(detail.trials.len(), 1);
+    assert!(detail.run.suite_hash.is_none());
+    let performance = read
+        .model_performance_from_db(14, datetime!(2026-12-13 12:00:00 UTC))
+        .await
+        .unwrap();
+    let scores = &performance.models[&("claude".to_owned(), "claude-sonnet-5".to_owned())]
+        .benchmark_profiles;
+    assert_eq!(scores.len(), 1);
+    assert!(scores[0].suite_version.is_none() && scores[0].suite_hash.is_none());
+}
+
+#[tokio::test]
+async fn health_reads_event_schema_before_sandbox_receipts() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("events.sqlite3");
+    execute(Command {
+        action: Action::Up,
+        path: path.clone(),
+        target: Some(18),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let read = OrderUpReadDb::open(&path).await.unwrap();
+    let now = datetime!(2026-12-13 12:00:00 UTC).unix_timestamp_nanos() as i64;
+    let report = order_up_db::health::report(read.readers(), now, 24)
+        .await
+        .unwrap();
+    assert_eq!(report.attempts, 0);
 }
 
 #[tokio::test]

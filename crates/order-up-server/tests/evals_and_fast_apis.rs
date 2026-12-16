@@ -113,6 +113,411 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn remote_health_reconciles_retry_flake_and_worker_loss_from_replayed_events() {
+    use order_up_db::controller_events::{decode_batch, kitchen_id};
+    let (_tmp, mut state, db, cancel) = setup_app(false).await;
+    let (_, standalone) = send_json(&state, Method::GET, "/api/v1/health", false, None).await;
+    assert_eq!(standalone["mode"], "standalone");
+    assert_eq!(standalone["persisted"]["coverage"], "missing");
+    assert!(standalone["persisted"]["utilization"].is_null());
+    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
+    let now = state.now().unix_timestamp_nanos() as i64;
+    let at = |seconds: i64| now - (200 - seconds) * 1_000_000_000;
+    let mut events = Vec::new();
+    // Each tuple gives the run, attempt, phase, start, end and reason in seconds.
+    for (run, attempt, phase, start, end, reason) in [
+        ("one", 1, "queue", 0, 10, "admitted"),
+        ("one", 1, "coding", 10, 50, "completed"),
+        ("one", 1, "provision", 10, 20, "ready"),
+        ("one", 1, "setup", 20, 25, "ready"),
+        ("one", 1, "verify", 50, 60, "failed"),
+        ("one", 2, "coding", 60, 80, "completed"),
+        ("one", 2, "verify", 80, 85, "passed"),
+        ("one", 2, "review", 85, 95, "passed"),
+        ("one", 2, "land", 95, 100, "passed"),
+        ("two", 1, "coding", 0, 15, "worker_lost"),
+        ("two", 1, "verify", 5, 15, "worker_lost"),
+    ] {
+        let id = format!("{run}-{attempt}-{phase}");
+        for (kind, instant) in [("start", start), ("end", end)] {
+            let mut payload = json!({
+                "interval_kind": phase, "runtime": "remote",
+                "claim_uid": format!("claim-{run}-{attempt}"),
+                "provider": "codex", "model": "sample"
+            });
+            if kind == "end" {
+                payload["end_reason"] = json!(reason);
+                if phase == "verify" {
+                    payload["test_cases"] = json!([{
+                        "suite": "unit", "case_name": "timing",
+                        "outcome": if reason == "passed" { "passed" } else { "failed" }
+                    }]);
+                }
+            }
+            events.push(json!({
+                "schema_version": 1, "observer": "verifier", "kind": kind,
+                "source_event_id": format!("{id}-{kind}"), "interval_id": id,
+                "kitchen_id": kid, "repo": "example/demo", "run_id": run,
+                "attempt": attempt, "source_time_ns": at(instant), "payload": payload
+            }));
+        }
+    }
+    // Later repository samples and future kitchen samples cannot replace the
+    // latest kitchen-wide denominator available at the report cutoff.
+    for (instant, scope, slots) in [
+        (190, "kitchen", 1),
+        (199, "kitchen", 2),
+        (200, "repository", 4),
+        (201, "kitchen", 8),
+    ] {
+        events.push(json!({
+            "schema_version": 1, "observer": "controller", "kind": "point",
+            "source_event_id": format!("capacity-{instant}"), "kitchen_id": kid,
+            "repo": "example/demo", "source_time_ns": at(instant),
+            "payload": {"capacity": {"scope": scope, "slots_total": slots}}
+        }));
+    }
+    let body = serde_json::to_vec(&events).unwrap();
+    for replay in [false, true] {
+        let ack = db
+            .ingest_controller_events(kid.clone(), decode_batch(&body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            if replay { ack.duplicates } else { ack.accepted },
+            events.len()
+        );
+    }
+    let (status, view) =
+        send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["mode"], "remote");
+    assert_eq!(view["kitchen_id"], kid);
+    assert!(view["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "gate_history" && s["status"] == "not_applicable"));
+    let p = &view["persisted"];
+    assert_eq!(p["attempts"], 3);
+    assert_eq!(p["unique_deliveries"], 2);
+    assert_eq!(p["landed_deliveries"], 1);
+    assert_eq!(p["retries"], 1);
+    assert_eq!(p["passed_attempts"], 1);
+    assert_eq!(p["failed_attempts"], 1);
+    assert_eq!(p["infra_lost_attempts"], 1);
+    assert_eq!(p["lost_workers"], 1);
+    assert_eq!(p["tests"]["cases"], 1);
+    assert_eq!(p["tests"]["flaky"], 1);
+    assert_eq!(p["tests"]["flaky_cases"][0]["attempts"], 2);
+    assert_eq!(p["tests"]["infra_excluded_rows"], 1);
+    assert_eq!(p["utilization"]["busy_slot_ms"], 105_000);
+    assert_eq!(p["utilization"]["slots_total"], 2);
+    assert_eq!(
+        p["utilization"]["capacity_observed_ms"],
+        at(199) / 1_000_000
+    );
+    assert_eq!(p["utilization"]["utilization_pct"], 0.1);
+    assert_eq!(p["throughput"][11]["attempts"], 3);
+    assert_eq!(p["throughput"][11]["landed"], 1);
+    for (phase, p50, p95) in [
+        ("intake_to_landing", 100_000, 100_000),
+        ("queue", 10_000, 10_000),
+        ("provisioning", 10_000, 10_000),
+        ("setup", 5_000, 5_000),
+        ("coding", 20_000, 25_000),
+        ("gate_verify", 5_000, 10_000),
+        ("review", 10_000, 10_000),
+        ("rework", 20_000, 20_000),
+        ("landing", 5_000, 5_000),
+    ] {
+        let stat = p["latency"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["phase"] == phase)
+            .unwrap();
+        assert_eq!(stat["p50_ms"], p50, "{phase}");
+        assert_eq!(stat["p95_ms"], p95, "{phase}");
+    }
+    let (status, builder) = send_json(
+        &state,
+        Method::GET,
+        "/builder/api/health.json?hours=24",
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(builder["persisted"], *p);
+    let (status, page) = send_json(&state, Method::GET, "/health?hours=24", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = page["raw"].as_str().unwrap();
+    assert!(html.contains("3 attempts · 2 unique deliveries"));
+    assert!(html.contains("unit · timing · 2 attempts"));
+    assert!(!html.contains("Gate scheduling"));
+    let (_, perf) = send_json(
+        &state,
+        Method::GET,
+        "/api/v1/models/performance?hours=24",
+        false,
+        None,
+    )
+    .await;
+    let model = &perf["models"][0];
+    assert_eq!(model["live_attempts"], 3);
+    assert_eq!(model["live_infra_excluded"], 1);
+    assert_eq!(model["live_pass_rate_pct"], 50.0);
+    assert!(model["latest_benchmark"].is_null());
+    assert_eq!(perf["eval_summary"]["total_runs"], 0);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn live_scorecard_includes_models_beyond_the_health_display_limit() {
+    use order_up_db::controller_events::{decode_batch, kitchen_id};
+    let (_tmp, mut state, db, cancel) = setup_app(false).await;
+    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
+    let now = state.now().unix_timestamp_nanos() as i64;
+    let events: Vec<_> = (0..17)
+        .map(|n| {
+            json!({
+                "schema_version": 1, "observer": "agent", "kind": "end",
+                "source_event_id": format!("coding-{n}-end"), "interval_id": format!("coding-{n}"),
+                "kitchen_id": kid, "repo": "example/demo", "run_id": format!("run-{n}"),
+                "attempt": 1, "source_time_ns": now,
+                "payload": {
+                    "interval_kind": "coding", "runtime": "remote",
+                    "provider": "codex", "model": format!("model-{n:02}"),
+                    "end_reason": if n == 16 { "failed" } else { "passed" }
+                }
+            })
+        })
+        .collect();
+    let batch = decode_batch(&serde_json::to_vec(&events).unwrap()).unwrap();
+    db.ingest_controller_events(kid, batch).await.unwrap();
+
+    let (status, view) =
+        send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health = &view["persisted"];
+    assert_eq!(health["models_total"], 17);
+    assert_eq!(health["models"].as_array().unwrap().len(), 16);
+    let (status, report) = send_json(
+        &state,
+        Method::GET,
+        "/api/v1/models/performance?hours=24",
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let models = report["models"].as_array().unwrap();
+    assert_eq!(models.len(), 17);
+    let last = models.iter().find(|m| m["model"] == "model-16").unwrap();
+    assert_eq!(last["live_attempts"], 1);
+    assert_eq!(last["live_failed"], 1);
+    assert_eq!(last["live_pass_rate_pct"], 0.0);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_health_counts_bound_sandbox_loss_only_without_exit_evidence() {
+    use order_up_core::sandbox::{
+        SandboxAttempt, SandboxCompletion, SandboxDisposition, SandboxUpdate,
+    };
+    let (_tmp, mut state, db, cancel) = setup_app(false).await;
+    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    let now = db.now().unix_timestamp_nanos() as i64;
+    for (task, exit_code) in [("gone", None), ("invalid", Some(0)), ("unbound", None)] {
+        let bound = task != "unbound";
+        let attempt: SandboxAttempt = serde_json::from_value(json!({
+            "task_id": task, "started_at_ns": now - 90_000_000_000_i64,
+            "claimed_at_ns": bound.then_some(now - 80_000_000_000_i64),
+            "lease_expires_at_ns": now + 60_000_000_000_i64,
+            "request": {
+                "repository": "example/demo", "head": "a".repeat(40), "base": "b".repeat(40),
+                "stage_hash": "c".repeat(64), "profile_hash": "d".repeat(64),
+                "run_id": task, "attempt": 1, "phase": "verification"
+            },
+            "claim": bound.then(|| json!({
+                "task_id": task, "namespace": "test", "claim_name": format!("worker-{task}"),
+                "claim_uid": format!("uid-{task}")
+            }))
+        }))
+        .unwrap();
+        if bound {
+            db.record_sandbox_update(attempt.clone(), SandboxUpdate::Claimed)
+                .await
+                .unwrap();
+        }
+        let result = SandboxCompletion {
+            outcome: SandboxDisposition::InfraLoss,
+            observed_at_ns: now - 70_000_000_000,
+            worker: None,
+            node_name: None,
+            exit_code,
+            evidence: None,
+        };
+        db.record_sandbox_update(attempt.clone(), SandboxUpdate::Finished(result))
+            .await
+            .unwrap();
+        if bound {
+            db.record_sandbox_update(attempt, SandboxUpdate::Released)
+                .await
+                .unwrap();
+        }
+    }
+    state.fixed_now = Some(db.now());
+    let (status, view) =
+        send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let p = &view["persisted"];
+    assert_eq!(p["attempts"], 3);
+    assert_eq!(p["infra_lost_attempts"], 3);
+    assert_eq!(p["lost_workers"], 1);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_health_clips_old_cleanup_and_requires_an_affirmative_landing() {
+    use order_up_db::controller_events::{decode_batch, kitchen_id};
+    let (_tmp, mut state, db, cancel) = setup_app(false).await;
+    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
+    let now = state.now().unix_timestamp_nanos() as i64;
+    let event = |run: &str, phase: &str, kind: &str, age: i64, reason: Option<&str>| {
+        json!({
+            "schema_version": 1, "observer": "verifier", "kind": kind,
+            "source_event_id": format!("{run}-{phase}-{kind}"),
+            "interval_id": format!("{run}-{phase}"),
+            "kitchen_id": kid, "repo": "example/demo", "run_id": run, "attempt": 1,
+            "source_time_ns": now - age * 1_000_000_000,
+            "payload": {
+                "interval_kind": phase, "runtime": "remote", "end_reason": reason,
+                "claim_uid": (run == "old").then_some("old-uid"),
+                "model": (phase == "coding").then_some("ambiguous-model")
+            }
+        })
+    };
+    let events = [
+        // Only the last hour of cleanup overlaps the reporting window.
+        event("old", "verify", "start", 26 * 3600, None),
+        event("old", "verify", "end", 25 * 3600, Some("passed")),
+        event("old", "cleanup", "start", 25 * 3600, None),
+        event("old", "cleanup", "end", 23 * 3600, None),
+        event("merged", "land", "end", 60, Some("merged")),
+        event("stopped", "land", "end", 55, Some("aborted")),
+        event("missing", "land", "end", 50, None),
+        event("ambiguous", "coding", "end", 45, Some("completed")),
+        event("ambiguous", "land", "end", 40, Some("pending")),
+        json!({
+            "schema_version": 1, "observer": "controller", "kind": "point",
+            "source_event_id": "capacity", "kitchen_id": kid, "repo": "example/demo",
+            "source_time_ns": now, "payload": {"capacity": {"scope": "kitchen", "slots_total": 1}}
+        }),
+    ];
+    let batch = decode_batch(&serde_json::to_vec(&events).unwrap()).unwrap();
+    db.ingest_controller_events(kid, batch).await.unwrap();
+    let (status, view) =
+        send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let p = &view["persisted"];
+    assert_eq!(p["attempts"], 4);
+    assert_eq!(p["unique_deliveries"], 4);
+    assert_eq!(p["landed_deliveries"], 1);
+    assert_eq!(p["passed_attempts"], 1);
+    assert_eq!(p["cancelled_attempts"], 1);
+    assert_eq!(p["unknown_attempts"], 2);
+    assert_eq!(p["models"][0]["attempts"], 1);
+    assert!(p["models"][0]["pass_rate_pct"].is_null());
+    assert_eq!(p["throughput"][11]["landed"], 1);
+    assert_eq!(p["utilization"]["busy_slot_ms"], 3_600_000);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_health_keeps_verdict_time_during_cleanup_and_never_counts_heartbeats_as_ends() {
+    use order_up_db::controller_events::{decode_batch, kitchen_id};
+    let (_tmp, mut state, db, cancel) = setup_app(false).await;
+    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
+    let now = state.now().unix_timestamp_nanos() as i64;
+    let event = |run: &str, phase: &str, kind: &str, age: i64| {
+        json!({
+            "schema_version": 1, "observer": "verifier", "kind": kind,
+            "source_event_id": format!("{run}-{phase}-{kind}"),
+            "interval_id": format!("{run}-{phase}"),
+            "kitchen_id": kid, "repo": "example/demo", "run_id": run, "attempt": 1,
+            "source_time_ns": now - age * 1_000_000_000,
+            "payload": {
+                "interval_kind": phase, "runtime": "remote",
+                "claim_uid": (kind != "end" || phase == "cleanup").then(|| format!("claim-{run}")),
+                "provider": "codex", "model": "sample"
+            }
+        })
+    };
+    let mut events = Vec::new();
+    // A conclusive sandbox receipt starts cleanup immediately. Release can be
+    // delayed for hours, including across a throughput bucket boundary.
+    for (run, age, verdict, test) in [
+        ("slow", 10_800, "passed", "passed"),
+        ("fresh", 20, "stage_failed", "failed"),
+    ] {
+        events.push(event(run, "coding", "start", age + 60));
+        events.push(event(run, "coding", "end", age + 30));
+        events.push(event(run, "verify", "start", age + 30));
+        let mut end = event(run, "verify", "end", age);
+        end["payload"]["end_reason"] = json!(verdict);
+        end["payload"]["test_cases"] = json!([{
+            "suite": "unit", "case_name": "timing", "outcome": test
+        }]);
+        events.push(end);
+        events.push(event(run, "cleanup", "start", age));
+    }
+    // Neither a stale heartbeat alone nor a completed earlier phase gives
+    // evidence that verification finished.
+    events.push(event("partial", "coding", "start", 800));
+    events.push(event("partial", "coding", "end", 750));
+    for run in ["partial", "abandoned"] {
+        events.push(event(run, "verify", "start", 700));
+        events.push(event(run, "verify", "heartbeat", 600));
+    }
+    let batch = decode_batch(&serde_json::to_vec(&events).unwrap()).unwrap();
+    db.ingest_controller_events(kid.clone(), batch)
+        .await
+        .unwrap();
+
+    let path = "/api/v1/health?hours=24";
+    let (status, view) = send_json(&state, Method::GET, path, false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let p = &view["persisted"];
+    assert_eq!(p["attempts"], 4);
+    assert_eq!(p["passed_attempts"], 1);
+    assert_eq!(p["failed_attempts"], 1);
+    assert_eq!(p["open_attempts"], 0);
+    assert_eq!(p["infra_lost_attempts"], 2);
+    assert_eq!(p["lost_workers"], 2);
+    assert_eq!(p["models"][0]["infra_excluded"], 1);
+    assert_eq!(p["models"][0]["pass_rate_pct"], 50.0);
+    assert_eq!(p["tests"]["passed"], 1);
+    assert_eq!(p["tests"]["failed"], 1);
+    assert_eq!(p["throughput"][10]["attempts"], 1);
+    assert_eq!(p["throughput"][11]["attempts"], 1);
+
+    let released = [event("slow", "cleanup", "end", 1)];
+    let batch = decode_batch(&serde_json::to_vec(&released).unwrap()).unwrap();
+    db.ingest_controller_events(kid, batch).await.unwrap();
+    let (_, after) = send_json(&state, Method::GET, path, false, None).await;
+    for field in ["throughput", "models", "tests", "lost_workers"] {
+        assert_eq!(after["persisted"][field], p[field], "{field}");
+    }
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn eval_catalog_runs_models_schedule_runs_and_providers_endpoints() {
     let (_tmp, state, write_db, cancel) = setup_app(false).await;
 
@@ -122,6 +527,8 @@ async fn eval_catalog_runs_models_schedule_runs_and_providers_endpoints() {
             id: Some("rev-eval-1".to_owned()),
             kind: EvalKind::ReviewEval,
             suite_slug: "reviewer-eval-v1".to_owned(),
+            suite_version: Some("1".to_owned()),
+            suite_hash: Some("0123abcd".to_owned()),
             title: "codex/gpt-6.3-astra vs claude/claude-opus-5".to_owned(),
             status: EvalRunStatus::Completed,
             trigger_source: "cli".to_owned(),
@@ -207,6 +614,13 @@ async fn eval_catalog_runs_models_schedule_runs_and_providers_endpoints() {
         "expected order-up-core suite in catalog: {cat}"
     );
 
+    let core = suites
+        .iter()
+        .find(|s| s["slug"] == "order-up-core")
+        .unwrap();
+    assert_eq!(core["version"], 1);
+    assert_eq!(core["suite_hash"].as_str().unwrap().len(), 64);
+
     // 2. GET /api/v1/evals/runs & detail & invalid kind
     let (status, runs) = send_json(
         &state,
@@ -242,6 +656,19 @@ async fn eval_catalog_runs_models_schedule_runs_and_providers_endpoints() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["run"]["id"], "rev-eval-1");
     assert_eq!(detail["trials"].as_array().unwrap().len(), 2);
+    // History and detail reopen the versioned suite and role attribution.
+    assert_eq!(runs["runs"][0]["suite_version"], "1");
+    assert_eq!(runs["runs"][0]["suite_hash"], "0123abcd");
+    assert_eq!(detail["run"]["suite_hash"], "0123abcd");
+    assert_eq!(detail["run"]["baseline_provider"], "codex");
+    assert_eq!(detail["run"]["challenger_provider"], "claude");
+    let (status, page) = send_json(&state, Method::GET, "/evals?run=rev-eval-1", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = page["raw"].as_str().unwrap();
+    assert!(html.contains("reviewer-eval-v1 · version 1 · SHA-256 0123abcd"));
+    assert!(html.contains("baseline") && html.contains("challenger"));
+    let hash = cat["reviewer_eval"]["suite_hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64, "catalog exposes the corpus SHA-256: {hash}");
 
     let (status, _) = send_json(
         &state,
@@ -269,6 +696,11 @@ async fn eval_catalog_runs_models_schedule_runs_and_providers_endpoints() {
     assert!(models.iter().any(
         |m| m["provider"] == "codex" && m["latest_review_eval"]["eval_run_id"] == "rev-eval-1"
     ));
+    // Synthetic scores carry their basis and suite identity; live outcomes stay separate.
+    let codex = models.iter().find(|m| m["provider"] == "codex").unwrap();
+    assert_eq!(codex["latest_review_eval"]["basis"], "synthetic");
+    assert_eq!(codex["latest_review_eval"]["suite_hash"], "0123abcd");
+    assert_eq!(codex["live_attempts"], 0);
 
     // 4. GET /api/v1/schedule (fast SQLite-only)
     let (status, sched) = send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
@@ -508,7 +940,7 @@ async fn launch_eval_run_enforces_local_csrf_guard_and_controller_availability()
     let (_tmp, state, _write_db, cancel) = setup_app(true).await;
 
     // Without X-Order-Up-Local header -> 403 Forbidden.
-    let (status, _) = send_json(
+    let (status, denied) = send_json(
         &state,
         Method::POST,
         "/api/v1/evals/run",
@@ -517,6 +949,7 @@ async fn launch_eval_run_enforces_local_csrf_guard_and_controller_availability()
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(denied["raw"].as_str().unwrap().contains("X-Order-Up-Local"));
 
     // With header, but no controller attached -> 503 Service Unavailable.
     let (status, body) = send_json(
@@ -560,6 +993,13 @@ async fn assert_provider_denial(state: &AppState, run_id: &str) {
         "Paseo provider nonexistent-test-provider is unavailable or disabled"
     );
     assert_eq!(detail["trials"], json!([]));
+    assert_eq!(detail["run"]["suite_version"], "1");
+    assert_eq!(
+        detail["run"]["suite_hash"],
+        order_up_controller::reviewer_eval::catalog().suite_hash
+    );
+    assert_eq!(detail["run"]["baseline_model"], "test-model-a");
+    assert_eq!(detail["run"]["challenger_model"], "test-model-b");
 }
 
 #[tokio::test]
@@ -632,6 +1072,30 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (status, missing) = send_json(
+        &state,
+        Method::POST,
+        "/api/v1/evals/run",
+        true,
+        Some(json!({"kind":"benchmark", "suite_slug":"missing-suite"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(missing["error"]
+        .as_str()
+        .unwrap()
+        .contains("benchmark suite `missing-suite` not found"));
+    assert_eq!(
+        state
+            .db
+            .list_eval_runs(None, 10)
+            .await
+            .unwrap()
+            .0
+            .total_runs,
+        0
+    );
 
     // 4. Unconfigured benchmark target_id -> 400 Bad Request (no arbitrary path execution).
     let (status, bad_bench) = send_json(

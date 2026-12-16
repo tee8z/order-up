@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::actor::Actor;
+use crate::health_view::HealthView;
 use crate::pages::{encode_segment, render_error, render_view};
 use crate::state::AppState;
 
@@ -183,6 +184,86 @@ fn render_scheduling(report: &HealthReport) -> Markup {
                     }
                 }
                 p class="subtitle" { "Memory averages include only runs with a recorded cgroup peak." }
+            }
+        }
+    }
+}
+
+fn fmt_ms(ms: Option<i64>) -> String {
+    match ms {
+        None => "—".to_string(),
+        Some(v) if v < 1000 => format!("{v}ms"),
+        Some(v) if v < 60_000 => format!("{:.1}s", v as f64 / 1000.0),
+        Some(v) => fmt_mins(v as f64 / 60_000.0),
+    }
+}
+
+/// Persisted attempt metrics from SQLite, with explicit per-source status.
+fn render_persisted(view: &HealthView) -> Markup {
+    html! {
+        section class="panel section" {
+            h2 { "Pipeline health from persisted events" }
+            p class="subtitle" {
+                "Sources: "
+                @for (idx, source) in view.sources.iter().enumerate() {
+                    @if idx > 0 { " · " }
+                    (source.name) " " (source.status)
+                    @if let Some(rows) = source.rows { " (" (rows) ")" }
+                    @if let Some(detail) = source.detail {
+                        @if source.status != "not_applicable" { " · " (detail) }
+                    }
+                }
+            }
+            @match &view.persisted {
+                None => { p class="quiet-empty" { "Persisted health is unavailable." } }
+                Some(ph) => {
+                    p {
+                        (ph.attempts) " attempts · " (ph.unique_deliveries) " unique deliveries · "
+                        (ph.retries) " retries · " (ph.landed_deliveries) " landed · "
+                        (ph.infra_lost_attempts) " infra-lost (excluded from quality) · "
+                        (ph.lost_workers) " lost workers · "
+                        (ph.tests.flaky) " flaky tests"
+                    }
+                    p {
+                        @match &ph.utilization {
+                            Some(u) => { "Utilization " (format!("{:.1}%", u.utilization_pct)) " of " (u.slots_total) " observed slots" }
+                            None => { "Utilization unknown: " (ph.utilization_unavailable.unwrap_or("no capacity")) }
+                        }
+                    }
+                    @if !ph.failure_categories.is_empty() {
+                        h3 { "Failed intervals by category" }
+                        ul {
+                            @for failure in &ph.failure_categories {
+                                li {
+                                    (failure.category) " · " (failure.count)
+                                    @if failure.infra { " (infrastructure)" }
+                                }
+                            }
+                        }
+                    }
+                    @if !ph.tests.flaky_cases.is_empty() {
+                        h3 { "Flaky tests" }
+                        ul {
+                            @for case in &ph.tests.flaky_cases {
+                                li { (case.repo) " · " (case.suite) " · " (case.case_name) " · " (case.attempts) " attempts" }
+                            }
+                        }
+                    }
+                    div class="table-wrap" {
+                        table class="data" {
+                            thead { tr { th { "Phase" } th { "Samples" } th { "p50" } th { "p90" } th { "p95" } th { "Max" } } }
+                            tbody {
+                                @for row in &ph.latency {
+                                    tr {
+                                        td { (row.phase) } td { (row.samples) }
+                                        td { (fmt_ms(row.p50_ms)) } td { (fmt_ms(row.p90_ms)) }
+                                        td { (fmt_ms(row.p95_ms)) } td { (fmt_ms(row.max_ms)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1001,8 +1082,8 @@ pub async fn page(
     Query(query): Query<HealthQuery>,
 ) -> Response {
     let now = state.now();
-    let (report, lessons_res, promotion_res, brief_res, schedule_res, perf_res, land_res) = tokio::join!(
-        state.order_up_health(query.hours),
+    let (view, lessons_res, promotion_res, brief_res, schedule_res, perf_res, land_res) = tokio::join!(
+        state.health_view(query.hours),
         state.db.lessons_report(None, false, 500),
         state.db.promotion_lessons(None, now),
         state.db.consolidation_brief_at(None, 200, now),
@@ -1062,7 +1143,23 @@ pub async fn page(
     };
 
     let body = html! {
-        (render_health(&report))
+        @if view.is_remote() {
+            div class="page-head" {
+                div {
+                    h1 { "Kitchen health & bottlenecks" }
+                    p class="subtitle" { "Remote kitchen: last " (view.report.window_hours) "h of persisted attempt events." }
+                }
+            }
+            div class="health-window" {
+                @for (hours, label) in [(24u32, "24h"), (48u32, "48h"), (168u32, "7d")] {
+                    a class=(if view.report.window_hours == hours { "btn primary" } else { "btn" }) href=(format!("/health?hours={hours}")) { (label) }
+                }
+            }
+            (render_persisted(&view))
+        } @else {
+            (render_health(&view.report))
+            (render_persisted(&view))
+        }
         (render_self_correction_and_schedule(
             promotion_res.as_deref().unwrap_or_default(),
             lessons_report.as_ref(),
@@ -1077,20 +1174,21 @@ pub async fn page(
     render_view(&state, &headers, "Health", Some(NavItem::Health), &[], body).await
 }
 
-/// `GET /builder/api/health.json` & `GET /api/v1/health` — JSON health report.
+/// `GET /builder/api/health.json` — JSON health report: the gate report plus
+/// `mode`, per-source `sources` status and the persisted SQLite report.
 pub async fn json(
     _actor: Actor,
     State(state): State<AppState>,
     Query(query): Query<HealthQuery>,
 ) -> Response {
-    let report = state.order_up_health(query.hours).await;
+    let view = state.health_view(query.hours).await;
     (
         StatusCode::OK,
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        Json(report),
+        Json(view),
     )
         .into_response()
 }

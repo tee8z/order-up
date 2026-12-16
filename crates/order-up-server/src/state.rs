@@ -275,10 +275,30 @@ impl AppState {
     }
 
     /// Reads aggregated kitchen throughput, bottleneck, and stuck-agent health diagnostics.
+    ///
+    /// Remote kitchens have no lab-gate files or Paseo home, so they get an empty gate
+    /// report without touching the filesystem; persisted metrics come from
+    /// `health_view`.
     pub async fn order_up_health(
         &self,
         hours: Option<u32>,
     ) -> order_up_board::health::HealthReport {
+        if matches!(self.builder.units, Units::Remote) {
+            let now = self.now().unix_timestamp_nanos() as f64 / 1e9;
+            let window = order_up_board::health::normalize_window_hours(hours);
+            let mut report = order_up_board::health::build(
+                &[],
+                &Default::default(),
+                &[],
+                now,
+                window,
+                None,
+                None,
+            );
+            // Lab-gate slot capacity does not exist remotely; never show fixed free slots.
+            report.scheduling = Default::default();
+            return report;
+        }
         order_up_board::web::health_snapshot(&self.builder, hours).await
     }
 

@@ -768,6 +768,25 @@ success_criteria:
     }
 
     #[test]
+    fn suite_hash_tracks_task_and_profile_changes() {
+        use crate::benchmark::suite_identity;
+        let tmp = TempDir::new().unwrap();
+        let dir = write_sample_suite(tmp.path(), false);
+        let mut loaded = LoadedSuite::load(&dir, None).unwrap();
+        let original = suite_identity(&loaded);
+        assert_eq!(original.0, "1");
+        assert_eq!(
+            original,
+            suite_identity(&LoadedSuite::load(&dir, None).unwrap())
+        );
+        loaded.tasks[0].instructions.push_str(" New criterion.");
+        let updated = suite_identity(&loaded);
+        assert_ne!(original, updated);
+        loaded.spec.profiles[0].coder.model.push_str("-new");
+        assert_ne!(updated, suite_identity(&loaded));
+    }
+
+    #[test]
     fn rejects_non_40_char_starting_ref() {
         let tmp = TempDir::new().unwrap();
         let suite_dir = write_sample_suite(tmp.path(), true);

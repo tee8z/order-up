@@ -3740,6 +3740,8 @@ impl Controller {
                     id: Some(run_id.clone()),
                     kind: EvalKind::ReviewEval,
                     suite_slug: catalog.suite_slug,
+                    suite_version: Some(catalog.version.to_string()),
+                    suite_hash: Some(catalog.suite_hash),
                     title: title.clone(),
                     status: EvalRunStatus::Running,
                     trigger_source: "api".to_owned(),
@@ -3969,10 +3971,13 @@ impl Controller {
                     suite.spec.profiles.len(),
                     suite.tasks.len()
                 );
+                let (suite_version, suite_hash) = crate::benchmark::suite_identity(&suite);
                 let initial = RecordEvalRunRequest {
                     id: Some(run_id.clone()),
                     kind: EvalKind::Benchmark,
                     suite_slug: suite.spec.slug.clone(),
+                    suite_version: Some(suite_version),
+                    suite_hash: Some(suite_hash),
                     title,
                     status: EvalRunStatus::Running,
                     trigger_source: "api".to_owned(),
