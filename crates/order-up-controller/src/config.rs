@@ -124,6 +124,12 @@ pub struct ControllerConfig {
     /// strictly read-only on GitHub while remote Sandboxes perform writes.
     #[serde(default)]
     pub github_write_enabled: bool,
+    /// Hosted Land Queue dry-run (default `false`; local behavior is unchanged). When
+    /// `true`, the Land Queue's GitHub client is wrapped so every forge write is
+    /// suppressed and recorded, and at most one landing is simulated per process. See
+    /// `docs/hosted-land-dry-run.md`. This is not merge authority.
+    #[serde(default)]
+    pub land_dry_run: bool,
     /// When `true` in `runtime = "remote"`, `RemoteCiVerifier` fails if no GitHub CI
     /// checks register for a candidate commit after the initial grace period.
     #[serde(default)]

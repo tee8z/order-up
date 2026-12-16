@@ -1833,6 +1833,7 @@ apps = ["demo"]
         land_exec_error_retries: order_up_core::land_queue::DEFAULT_EXEC_ERROR_RETRIES,
         land_conflict_recoveries: order_up_core::land_queue::DEFAULT_CONFLICT_RECOVERIES,
         github_write_enabled: false,
+        land_dry_run: false,
         remote_ci_require_checks: false,
         remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
@@ -3741,6 +3742,79 @@ async fn land_queue_rebases_verifies_and_merges_pr() {
     close_writer(h.writer).await;
 }
 
+async fn run_hosted_dry_run_landing(
+    approval: Option<&str>,
+) -> (order_up_core::land_queue::LandQueueEntry, TestHarness) {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |config| config.land_dry_run = true,
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-301",
+        Some(&initial_main),
+        "src/dry.rs",
+        "pub fn dry() {}\n",
+        "feat: dry run",
+    );
+    register_open_pr(&h.github, 301, "feat/pr-301", &pr_head);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&301)
+        .unwrap()
+        .review_decision = approval.map(str::to_owned);
+    queue_pr(&h, 301).await;
+    for _ in 0..4 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let entry = land_entry(&h, 301).await;
+    (entry, h)
+}
+
+#[tokio::test]
+async fn hosted_land_dry_run_simulates_one_landing_without_forge_writes() {
+    let (entry, h) = run_hosted_dry_run_landing(Some("APPROVED")).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued);
+    assert!(
+        entry.reason.contains("DRY_RUN_SIMULATED") && entry.reason.contains("nothing was merged"),
+        "unexpected reason: {}",
+        entry.reason
+    );
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(h.github.merge_methods.lock().unwrap().is_empty());
+    assert!(h.github.statuses.lock().unwrap().is_empty());
+    assert!(h.github.comments.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn hosted_land_dry_run_refuses_unapproved_pr_without_forge_writes() {
+    let (entry, h) = run_hosted_dry_run_landing(None).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued);
+    assert!(
+        entry.reason.contains("DRY_RUN_SIMULATED") && entry.reason.contains("refused"),
+        "unexpected reason: {}",
+        entry.reason
+    );
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(h.github.merge_methods.lock().unwrap().is_empty());
+    assert!(h.github.statuses.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
 fn register_stack_child(
     gh: &MockGitHub,
     number: u64,
@@ -5603,6 +5677,7 @@ deployment = "Manual."
         land_exec_error_retries: 2,
         land_conflict_recoveries: 1,
         github_write_enabled: false,
+        land_dry_run: false,
         remote_ci_require_checks: false,
         remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
@@ -5894,6 +5969,7 @@ deployment = "Manual."
         land_exec_error_retries: 2,
         land_conflict_recoveries: 1,
         github_write_enabled: false,
+        land_dry_run: false,
         remote_ci_require_checks: false,
         remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
@@ -6341,6 +6417,7 @@ deployment = "Manual."
         land_exec_error_retries: 2,
         land_conflict_recoveries: 1,
         github_write_enabled: false,
+        land_dry_run: false,
         remote_ci_require_checks: false,
         remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),
@@ -6624,6 +6701,7 @@ deployment = "Manual."
         land_exec_error_retries: 2,
         land_conflict_recoveries: 1,
         github_write_enabled: false,
+        land_dry_run: false,
         remote_ci_require_checks: false,
         remote_ci_required_actions_check: None,
         remote_verifier: Default::default(),

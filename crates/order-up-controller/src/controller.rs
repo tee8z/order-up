@@ -439,6 +439,9 @@ pub struct Controller {
     decision_chats_lock: Arc<Mutex<()>>,
     eval_run_semaphore: Arc<Semaphore>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
+    /// Present only when `land_dry_run` is enabled; shared across ticks so the
+    /// one-simulated-landing budget survives between Land Queue ticks.
+    land_dry_run_github: Option<Arc<crate::land_dry_run::DryRunGitHub>>,
 }
 
 /// Serialize only the blocker code. Keep the private hold reason for guarded launch errors.
@@ -504,7 +507,14 @@ pub struct LaunchEvalRequest {
 
 impl Controller {
     pub fn new(deps: ControllerDeps) -> Self {
+        let land_dry_run_github = deps.config.land_dry_run.then(|| {
+            Arc::new(crate::land_dry_run::DryRunGitHub::new(
+                deps.github.clone(),
+                crate::land_dry_run::DryRunOptions::default(),
+            ))
+        });
         Self {
+            land_dry_run_github,
             review_authority: None,
             deps: Arc::new(deps),
             tick_state: Arc::new(Mutex::new(TickState {
@@ -716,10 +726,14 @@ impl Controller {
     }
 
     fn land_queue_deps(&self) -> LandQueueDeps {
+        let github: Arc<dyn GitHub> = match &self.land_dry_run_github {
+            Some(dry_run) => dry_run.clone(),
+            None => self.deps.github.clone(),
+        };
         LandQueueDeps {
             config: self.deps.config.clone(),
             db: self.deps.db.clone(),
-            github: self.deps.github.clone(),
+            github,
             verifier: self.deps.verifier.clone(),
             git: self.deps.git.clone(),
             runner: self.deps.runner.clone(),
