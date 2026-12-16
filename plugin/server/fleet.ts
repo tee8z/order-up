@@ -1,5 +1,6 @@
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
+  FLEET_TODAY_HOURS,
   fleetAnalyticsSchema,
   fleetSnapshotSchema,
   type FleetAnalytics,
@@ -14,6 +15,8 @@ import {
 
 const FLEET_FETCH_TIMEOUT_MS = 10_000;
 const FLEET_SSE_CONNECT_TIMEOUT_MS = 5_000;
+// Fleet sends a keepalive every 15 seconds even when no runs change.
+const FLEET_SSE_IDLE_TIMEOUT_MS = 35_000;
 const FLEET_SSE_RETRY_MS = 2_000;
 const FLEET_FALLBACK_POLL_MS = 5_000;
 const MAX_SSE_BUFFER_CHARS = 512 * 1024;
@@ -48,6 +51,7 @@ export function parseFleetSnapshotJson(raw: string): FleetSnapshot {
   return fleetSnapshotSchema.parse({
     ...(parsed as Record<string, unknown>),
     reachable: true,
+    polling: false,
     errorMessage: null,
   });
 }
@@ -84,7 +88,7 @@ export async function readFleetDigest(
         extractErrorMessage(reply.body, `Fleet digest failed (HTTP ${reply.status}).`),
       );
     }
-    return parseFleetSnapshotJson(reply.body);
+    return { ...parseFleetSnapshotJson(reply.body), polling: true };
   } catch (err) {
     return unreachableSnapshot(err instanceof Error ? err.message : "Fleet digest unavailable.");
   }
@@ -167,15 +171,17 @@ function startFleetStream(
   }
 
   async function pushFromHttp(): Promise<void> {
-    const next = await readFleetDigest({}, env);
+    const next = await readFleetDigest({ hours: FLEET_TODAY_HOURS }, env);
     await pushIfChanged(next);
   }
 
-  async function consumeSse(streamUrl: string): Promise<"connected" | "not_found" | "error"> {
+  async function consumeSse(streamUrl: string): Promise<"connected" | "not_found" | "denied" | "error"> {
+    let receivedSnapshot = false;
     const reqController = new AbortController();
     const onAbort = () => reqController.abort();
     signal.addEventListener("abort", onAbort, { once: true });
-    const connectTimer = setTimeout(() => reqController.abort(), FLEET_SSE_CONNECT_TIMEOUT_MS);
+    // Headers alone do not prove the stream can deliver its initial snapshot.
+    let deadline = setTimeout(onAbort, FLEET_SSE_CONNECT_TIMEOUT_MS);
     try {
       const response = await fetch(streamUrl, {
         method: "GET",
@@ -183,14 +189,13 @@ function startFleetStream(
         redirect: "error",
         signal: reqController.signal,
       });
-      clearTimeout(connectTimer);
       if (response.status === 404) {
         await response.body?.cancel().catch(() => {});
         return "not_found";
       }
       if (!response.ok || !response.body) {
         await response.body?.cancel().catch(() => {});
-        return "error";
+        return response.status === 401 || response.status === 403 ? "denied" : "error";
       }
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -199,10 +204,10 @@ function startFleetStream(
         while (!signal.aborted) {
           const { done, value } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
           if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-            buffer = "";
-            continue;
+            // The bounded HTTP reader can accept larger fleet snapshots.
+            return "error";
           }
           let sepIdx = buffer.indexOf("\n\n");
           while (sepIdx !== -1) {
@@ -217,10 +222,15 @@ function startFleetStream(
             if (dataLines.length > 0) {
               try {
                 const snap = parseFleetSnapshotJson(dataLines.join("\n"));
+                receivedSnapshot = true;
                 await pushIfChanged(snap);
               } catch {
-                // Ignore malformed partial SSE frame; next frame or reconnect recovers.
+                return "error";
               }
+            }
+            if (receivedSnapshot) {
+              clearTimeout(deadline);
+              deadline = setTimeout(onAbort, FLEET_SSE_IDLE_TIMEOUT_MS);
             }
             sepIdx = buffer.indexOf("\n\n");
           }
@@ -230,26 +240,34 @@ function startFleetStream(
         await reader.cancel().catch(() => {});
         reader.releaseLock();
       }
-      return "connected";
+      return receivedSnapshot ? "connected" : "error";
     } catch {
       return "error";
     } finally {
-      clearTimeout(connectTimer);
+      clearTimeout(deadline);
       reqController.abort();
       signal.removeEventListener("abort", onAbort);
+      // A clean EOF can mean access was revoked. Invalidate the hub replay
+      // and mounted clients before reconnecting or trying the HTTP fallback.
+      if (receivedSnapshot) await pushIfChanged(unreachableSnapshot("Fleet stream disconnected."));
     }
   }
 
   void (async () => {
     try {
       const base = resolveServerApi(env);
-      const streamUrl = `${base}/api/v1/fleet/stream`;
+      const streamUrl = `${base}/api/v1/fleet/stream?hours=${FLEET_TODAY_HOURS}`;
       while (!signal.aborted) {
         const status = await consumeSse(streamUrl);
         if (signal.aborted) break;
         if (status === "not_found") {
           await pushIfChanged(unreachableSnapshot("Fleet is not configured on this host."));
           return;
+        }
+        if (status === "denied") {
+          await pushIfChanged(unreachableSnapshot("Fleet access denied."));
+          await waitAbortable(FLEET_FALLBACK_POLL_MS, signal);
+          continue;
         }
         if (status === "connected") {
           await waitAbortable(FLEET_SSE_RETRY_MS, signal);
@@ -259,7 +277,7 @@ function startFleetStream(
         await waitAbortable(FLEET_FALLBACK_POLL_MS, signal);
       }
     } catch {
-      // Aborted or loopback guard failed cleanly.
+      await pushIfChanged(unreachableSnapshot("Fleet connection unavailable."));
     }
   })();
 }

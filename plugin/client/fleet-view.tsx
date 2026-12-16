@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
@@ -18,9 +18,12 @@ import {
   type FleetAnalyticsWindow,
   type FleetModelEvalScore,
   type FleetReplicaStatus,
+  type FleetSnapshot,
 } from "../shared/fleet";
 import { runStageLabel } from "./board-view";
-import { HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
+import { fleetCoverage, fleetDay } from "./fleet-today";
+import { FleetToday } from "./fleet-today-view";
+import { PASS_BRASS } from "./pass-ui";
 import { formatObservedTime } from "./plugin-views";
 import { formatProviderModel } from "./provider-format";
 import { useFleetLive } from "./use-fleet-live";
@@ -112,81 +115,58 @@ function KpiCard({
   );
 }
 
-export function FleetView({
-  hostId,
-  compact,
-  openUrl,
-  c,
-}: {
+type FleetProps = {
   hostId: string;
   compact: boolean;
   openUrl: (url: string) => void;
   c: Colors;
-}) {
-  const [window, setWindow] = useState<FleetAnalyticsWindow>("7d");
-  const [repoFilter, setRepoFilter] = useState<string | null>(null);
+};
 
+export function FleetView(props: FleetProps) {
+  return <FleetHost key={props.hostId} {...props} />;
+}
+
+function FleetHost({ hostId, compact, openUrl, c }: FleetProps) {
   const live = useFleetLive(hostId);
-  const fetchAnalytics = useRpc(orderUpFleetAnalytics);
-  const analytics = useQuery({
-    queryKey: ["order-up.fleet.analytics", hostId, window, repoFilter ?? "all"],
-    queryFn: () => fetchAnalytics({ window, repo: repoFilter ?? undefined }),
-    staleTime: 15_000,
-    refetchInterval: 30_000,
-    retry: false,
-  });
+  const [day, setDay] = useState(() => fleetDay());
+  useEffect(() => {
+    // A quiet fleet may send no new snapshot overnight.
+    const timer = setTimeout(() => setDay(fleetDay()), Math.max(1, day.end - Date.now()));
+    return () => clearTimeout(timer);
+  }, [day]);
 
   const snap = live.data;
-  const digest = snap?.digest ?? null;
-  const activeItems = (digest?.items ?? []).filter((item) => item.active || item.needs_you);
-  const recentShipped = (digest?.items ?? []).filter(
-    (item) => !item.active && (item.stage === "pr_open" || item.stage === "merged" || item.stage === "done"),
-  );
-  const activeLandQueue = (snap?.land_queue ?? []).filter((lq) =>
+  const coverage = snap ? fleetCoverage(snap, day) : "offline";
+  const available = coverage !== "offline";
+  const replicas = available ? snap?.replicas ?? [] : [];
+  const observedLabel = available ? formatObservedTime(snap?.observed_at) : null;
+  const activeLandQueue = (available ? snap?.land_queue ?? [] : []).filter((lq) =>
     ["queued", "rebasing", "verifying", "waiting_checks", "merging", "blocked"].includes(lq.state),
   );
-  const replicas = snap?.replicas ?? [];
-  const unhealthy = unhealthyFleetTests(analytics.data?.test_health ?? snap?.test_health);
-  const observedLabel = formatObservedTime(snap?.observed_at);
 
   return (
     <View>
-      {/* Live Fleet Pulse Header & Replica Freshness */}
-      <View
-        style={{
-          backgroundColor: c.surface1,
-          borderRadius: 10,
-          padding: 13,
-          marginBottom: 14,
-          borderWidth: 1,
-          borderColor: c.border,
-        }}
-      >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
-            <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}>
-              <Text style={{ color: PASS_BRASS }}>FLEET PULSE</Text> · LIVE ACROSS DEVELOPERS
-            </Text>
-            <Text
-              style={{
-                color: live.liveStream ? c.statusSuccess : c.foregroundMuted,
-                fontSize: 11.5,
-                fontWeight: "700",
-              }}
-            >
-              {live.liveStream ? "● SSE live" : live.isLoading ? "Connecting…" : "Polling"}
-            </Text>
-          </View>
-          {observedLabel && (
-            <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-              Synced {observedLabel}
-            </Text>
-          )}
+      <View style={{ backgroundColor: c.surface1, borderRadius: 10, padding: 13, marginBottom: 12, borderWidth: 1, borderColor: c.border }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center" }}>
+          <Text accessibilityRole="header" style={{ color: c.foreground, fontSize: 19, fontWeight: "800" }}>
+            Today <Text style={{ color: c.foregroundMuted, fontSize: 13, fontWeight: "500" }}>· {day.label} · {day.zone}</Text>
+          </Text>
+          <Text style={{ color: available ? c.statusSuccess : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+            {live.isLoading ? "Connecting…" : !available ? "Offline" : live.liveStream ? "● Connected" : "Polling"}
+            {observedLabel ? ` · Synced ${observedLabel}` : ""}
+          </Text>
         </View>
-
-        {snap && !snap.reachable && (
+        <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 4 }}>
+          Active runs and pending decisions from any day, plus changes since midnight across your authorized repositories.
+        </Text>
+        {!live.isLoading && !available && (
           <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, marginTop: 8 }}>
-            Fleet aggregator unreachable: {snap.errorMessage ?? "check order-up-fleet connection"}
+            Fleet data unavailable. Check your connection and access.
+          </Text>
+        )}
+        {coverage === "partial" && (
+          <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, marginTop: 8 }}>
+            Partial data · Some activity may be missing or out of date.
           </Text>
         )}
 
@@ -224,7 +204,7 @@ export function FleetView({
                     {rep.host_alias ?? rep.dev_id}
                   </Text>
                   <Text style={{ color: c.foregroundMuted, fontSize: 11, marginLeft: 5 }}>
-                    {rep.health === "error" ? "err" : formatLag(rep.lag_secs)}
+                    {rep.health === "healthy" ? formatLag(rep.lag_secs) : rep.health}
                   </Text>
                 </View>
               );
@@ -233,29 +213,18 @@ export function FleetView({
         )}
       </View>
 
-      {/* Active In-Flight Across Fleet */}
-      <View style={{ marginBottom: 16 }}>
-        <Text
-          accessibilityRole="header"
-          style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 8 }}
-        >
-          <Text style={{ color: PASS_BRASS }}>IN FLIGHT</Text> · ACTIVE ACROSS FLEET ({activeItems.length})
-        </Text>
-        {activeItems.length === 0 ? (
-          <View
-            style={{
-              backgroundColor: c.surface1,
-              borderRadius: 10,
-              padding: 12,
-              borderWidth: 1,
-              borderColor: c.border,
-            }}
+      {available && snap?.digest && (
+        <FleetToday day={day} items={snap.digest.items} partial={coverage === "partial"} c={c} openUrl={openUrl} />
+      )}
+
+      {activeLandQueue.length > 0 && (
+        <View style={{ marginBottom: 12 }}>
+          <Text
+            accessibilityRole="header"
+            style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 6 }}
           >
-            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
-              {live.isLoading ? "Loading live fleet state…" : "No active runs across authorized repositories right now."}
-            </Text>
-          </View>
-        ) : (
+            <Text style={{ color: PASS_BRASS }}>THE PASS</Text> · ACTIVE ({activeLandQueue.length})
+          </Text>
           <View
             style={{
               backgroundColor: c.surface1,
@@ -266,41 +235,31 @@ export function FleetView({
               borderColor: c.border,
             }}
           >
-            {activeItems.slice(0, 20).map((item, idx) => {
-              const safePr = safeFleetPrUrl(item.pr_url);
+            {activeLandQueue.map((lq, idx) => {
+              const prUrl = safeFleetPrUrl(lq.pr_url);
               return (
                 <View
-                  key={`${item.source}:${item.run_id}`}
+                  key={`${lq.source}:${lq.repository}#${lq.pr_number}`}
                   style={{
-                    paddingVertical: 9,
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    paddingVertical: 8,
                     borderTopWidth: idx === 0 ? 0 : 1,
                     borderTopColor: c.surface2,
-                    backgroundColor: item.needs_you ? HEAT_LAMP_TINT : "transparent",
                   }}
                 >
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center" }}>
-                    <Text style={{ color: c.foreground, fontSize: 13.5, fontWeight: "600", flexShrink: 1, marginRight: 8 }}>
-                      {item.identifier ? `${item.identifier} · ` : ""}
-                      {item.title}
+                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
+                    {lq.repository} #{lq.pr_number} · {lq.source}
+                  </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700", marginRight: 8 }}>
+                      {lq.state}
                     </Text>
-                    <Text
-                      style={{
-                        color: item.needs_you ? c.statusWarning : c.accent,
-                        fontSize: 12,
-                        fontWeight: "700",
-                      }}
-                    >
-                      {runStageLabel(item.stage)}
-                    </Text>
-                  </View>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 3 }}>
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                      {item.source}
-                      {item.repository ? ` · ${item.repository}` : ""}
-                    </Text>
-                    {safePr && (
-                      <Pressable onPress={() => openUrl(safePr)} style={{ marginLeft: 8 }}>
-                        <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>PR ↗</Text>
+                    {prUrl && (
+                      <Pressable onPress={() => openUrl(prUrl)}>
+                        <Text style={{ color: c.accent, fontSize: 12 }}>PR ↗</Text>
                       </Pressable>
                     )}
                   </View>
@@ -308,128 +267,30 @@ export function FleetView({
               );
             })}
           </View>
-        )}
-      </View>
-
-      {/* Fleet activity at The Pass & Recent PRs/Merges */}
-      {(activeLandQueue.length > 0 || recentShipped.length > 0) && (
-        <View style={{ marginBottom: 16 }}>
-          {activeLandQueue.length > 0 && (
-            <View style={{ marginBottom: 12 }}>
-              <Text
-                accessibilityRole="header"
-                style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 6 }}
-              >
-                <Text style={{ color: PASS_BRASS }}>THE PASS</Text> · ACTIVE ({activeLandQueue.length})
-              </Text>
-              <View
-                style={{
-                  backgroundColor: c.surface1,
-                  borderRadius: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 4,
-                  borderWidth: 1,
-                  borderColor: c.border,
-                }}
-              >
-                {activeLandQueue.slice(0, 10).map((lq, idx) => {
-                  const prUrl = safeFleetPrUrl(lq.pr_url);
-                  return (
-                    <View
-                      key={`${lq.source}:${lq.repository}#${lq.pr_number}`}
-                      style={{
-                        flexDirection: "row",
-                        flexWrap: "wrap",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        paddingVertical: 8,
-                        borderTopWidth: idx === 0 ? 0 : 1,
-                        borderTopColor: c.surface2,
-                      }}
-                    >
-                      <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
-                        {lq.repository} #{lq.pr_number} · {lq.source}
-                      </Text>
-                      <View style={{ flexDirection: "row", alignItems: "center" }}>
-                        <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700", marginRight: 8 }}>
-                          {lq.state}
-                        </Text>
-                        {prUrl && (
-                          <Pressable onPress={() => openUrl(prUrl)}>
-                            <Text style={{ color: c.accent, fontSize: 12 }}>PR ↗</Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-            </View>
-          )}
-
-          {recentShipped.length > 0 && (
-            <View>
-              <Text
-                accessibilityRole="header"
-                style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 6 }}
-              >
-                <Text style={{ color: PASS_BRASS }}>RECENT SHIPPED</Text> · PRs & MERGES (24h)
-              </Text>
-              <View
-                style={{
-                  backgroundColor: c.surface1,
-                  borderRadius: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 4,
-                  borderWidth: 1,
-                  borderColor: c.border,
-                }}
-              >
-                {recentShipped.slice(0, 8).map((item, idx) => {
-                  const prUrl = safeFleetPrUrl(item.pr_url);
-                  return (
-                    <View
-                      key={`recent:${item.source}:${item.run_id}`}
-                      style={{
-                        flexDirection: "row",
-                        flexWrap: "wrap",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        paddingVertical: 7,
-                        borderTopWidth: idx === 0 ? 0 : 1,
-                        borderTopColor: c.surface2,
-                      }}
-                    >
-                      <Text style={{ color: c.foreground, fontSize: 12.5, flexShrink: 1, marginRight: 8 }}>
-                        <Text style={{ fontWeight: "600" }}>{item.source}</Text>
-                        {item.repository ? ` · ${item.repository}` : ""} · {item.title}
-                      </Text>
-                      <View style={{ flexDirection: "row", alignItems: "center" }}>
-                        <Text
-                          style={{
-                            color: item.stage === "merged" || item.stage === "done" ? c.statusSuccess : c.accent,
-                            fontSize: 12,
-                            fontWeight: "700",
-                            marginRight: prUrl ? 8 : 0,
-                          }}
-                        >
-                          {runStageLabel(item.stage)}
-                        </Text>
-                        {prUrl && (
-                          <Pressable onPress={() => openUrl(prUrl)}>
-                            <Text style={{ color: c.accent, fontSize: 12 }}>PR ↗</Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-            </View>
-          )}
         </View>
       )}
 
+      {available && snap && <FleetAnalytics hostId={hostId} compact={compact} c={c} snap={snap} />}
+    </View>
+  );
+}
+
+function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"> & { snap: FleetSnapshot }) {
+  const [window, setWindow] = useState<FleetAnalyticsWindow>("7d");
+  const [repoFilter, setRepoFilter] = useState<string | null>(null);
+
+  const fetchAnalytics = useRpc(orderUpFleetAnalytics);
+  const analytics = useQuery({
+    queryKey: ["order-up.fleet.analytics", hostId, window, repoFilter ?? "all"],
+    queryFn: () => fetchAnalytics({ window, repo: repoFilter ?? undefined }),
+    gcTime: 0,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+
+  const unhealthy = unhealthyFleetTests(analytics.data?.test_health ?? snap.test_health);
+  return (
+    <View>
       {/* Company Velocity & Usage (DuckDB Analytics) */}
       <View style={{ marginTop: 6 }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
@@ -501,7 +362,7 @@ export function FleetView({
           </Text>
         )}
 
-        {analytics.data && analytics.data.reachable && (
+        {!analytics.isError && analytics.data && analytics.data.reachable && (
           <>
             {/* Throughput Funnel KPI Strip */}
             <View style={{ flexDirection: "row", flexWrap: "wrap", marginRight: -8, marginBottom: 8 }}>

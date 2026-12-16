@@ -1,6 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import {
+  FLEET_TODAY_HOURS,
   orderUpFleetDigest,
   orderUpFleetStream,
   type FleetSnapshot,
@@ -25,31 +27,30 @@ export type LiveFleetResult = {
  */
 export function useFleetLive(hostId: string): LiveFleetResult {
   const readDigest = useRpc(orderUpFleetDigest);
-  const cache = useQueryClient();
-  const queryKey = ["order-up.fleet.live", hostId] as const;
-
-  const stream = useSubscription(orderUpFleetStream, EMPTY_SUB_INPUT, (next: FleetSnapshot) => {
-    cache.setQueryData(queryKey, next);
-  });
-
+  // Stream snapshots belong only to this mounted viewer. Keep polling data
+  // separate so a delayed HTTP reply can never overwrite a newer stream event.
+  const [snapshot, setSnapshot] = useState<FleetSnapshot>();
+  const stream = useSubscription(orderUpFleetStream, EMPTY_SUB_INPUT, (next: FleetSnapshot) => setSnapshot(next));
   const needsFallback = stream.status === "error" || stream.status === "closed";
+  useEffect(() => {
+    if (needsFallback) setSnapshot(undefined);
+  }, [needsFallback]);
 
   const query = useQuery({
-    queryKey,
-    queryFn: () => readDigest({ hours: 24 }),
+    queryKey: ["order-up.fleet.fallback", hostId, needsFallback],
+    queryFn: () => readDigest({ hours: FLEET_TODAY_HOURS }),
     enabled: needsFallback,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
+    gcTime: 0,
     refetchInterval: needsFallback ? 15_000 : false,
     retry: false,
   });
 
+  const data = needsFallback ? (query.isError ? undefined : query.data) : snapshot;
   return {
-    data: query.data,
-    isLoading: !query.data && (stream.status === "connecting" || query.isLoading),
+    data,
+    isLoading: !data && (!needsFallback || query.isLoading),
     isError: needsFallback && query.isError,
-    liveStream: stream.status === "live",
+    liveStream: stream.status === "live" && !data?.polling,
     streamStatus: stream.status,
     refetch: () => query.refetch(),
   };

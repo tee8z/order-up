@@ -104,6 +104,22 @@ Use credentials with access to list and read the replication objects.
 2. Set `ORDER_UP_FLEET_TOKEN_FILE` to a private file containing only the matching token. Restart the server.
 3. Open **Fleet** in the [Paseo plugin](../plugin/OVERVIEW.md). Confirm a known run from an allowed repository appears after replication.
 
+### Read the Today dashboard
+
+**Today** shows work across the developers and repositories your host can access. It uses the local date and time zone shown in the heading.
+
+| Group | What it includes |
+| --- | --- |
+| Needs you | Runs waiting for a decision, including older requests |
+| Active | Queued and running work, including overnight runs |
+| Other activity today | Other runs created or updated since local midnight, including open pull requests, completions, failures and cancellations |
+
+Each run appears once under its latest status. Two developers can have different runs with the same ID.
+Search by developer, repository, issue, title or stage. Search covers every row, including those behind **Show all**.
+The analytics window below the dashboard is independent of the day filter.
+
+**Partial data** means some activity may be missing or out of date. If Fleet is offline, check the connection and your access before treating a quiet dashboard as a quiet day.
+
 ## Access and privacy
 
 The local server authenticates to Fleet on behalf of its clients. Scope its token to developers and repositories every user of that server may see. Omitting either list or leaving it empty grants no data access.
