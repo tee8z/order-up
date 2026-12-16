@@ -73,8 +73,21 @@ async fn admission_rollback_lost_reply_and_restart() {
     let intake = h.controller.buzz_intake();
     assert_eq!(intake.lookup(&auth, id).await.unwrap(), None);
     let uncertain = "9".repeat(64);
-    assert!(h.db.begin_buzz_claim(uncertain.clone()).await.unwrap());
-    assert!(!h.db.begin_buzz_claim(uncertain.clone()).await.unwrap());
+    let scope = || order_up_db::buzz_builds::BuildScope {
+        channel: auth.task.channel,
+        root: auth.task.root.clone(),
+        scope_hash: "d".repeat(64),
+    };
+    assert!(h
+        .db
+        .begin_buzz_claim(scope(), uncertain.clone())
+        .await
+        .unwrap());
+    assert!(!h
+        .db
+        .begin_buzz_claim(scope(), uncertain.clone())
+        .await
+        .unwrap());
     h.db.mutations().fail_commit_after(0).await;
     assert!(intake.admit(&auth, id).await.is_err());
     assert_eq!(count(&h.db).await, 0);
@@ -108,7 +121,7 @@ async fn admission_rollback_lost_reply_and_restart() {
     drop(h.db);
 
     let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
-    assert!(!db.begin_buzz_claim(uncertain).await.unwrap());
+    assert!(!db.begin_buzz_claim(scope(), uncertain).await.unwrap());
     let fresh = BuzzIntake::new(&config, &db);
     assert_eq!(fresh.lookup(&viewer, id).await.unwrap(), Some(run.clone()));
     assert_eq!(fresh.admit(&auth, id).await.unwrap(), run);

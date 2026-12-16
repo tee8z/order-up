@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (0003..=0020) and confirm status + tables.
+    // Now apply remaining migrations (0003..=0021) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 20);
+    assert_eq!(applied.len(), 21);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -246,6 +246,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[17]["version"], 18);
     assert_eq!(applied[18]["version"], 19);
     assert_eq!(applied[19]["version"], 20);
+    assert_eq!(applied[20]["version"], 21);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -259,7 +260,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 20);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 21);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -476,7 +477,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 20);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 21);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -608,7 +609,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 20);
+    assert_eq!(applied.len(), 21);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -629,6 +630,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[17]["version"], 18);
     assert_eq!(applied[18]["version"], 19);
     assert_eq!(applied[19]["version"], 20);
+    assert_eq!(applied[20]["version"], 21);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -864,7 +866,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 20);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 21);
 }
 
 #[tokio::test]
@@ -1178,7 +1180,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 20);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 21);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1572,4 +1574,83 @@ async fn migration_0020_preserves_previous_verifier_data_and_rolls_back() {
         }
         conn.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn migration_0021_preserves_ordinary_admission_and_fences_older_writers() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("brief.sqlite3");
+    let migrate = |action, target, create| {
+        execute(Command {
+            action,
+            path: path.clone(),
+            target: Some(target),
+            create,
+            allow_data_loss: false,
+            backup: None,
+        })
+    };
+    migrate(Action::Up, 20, true).await.unwrap();
+    let legacy = "INSERT INTO buzz_intents
+        (handoff_id, channel, root, author, owner, repository, target_id, request_hash, run_id)
+        VALUES (?, 'channel', ?, 'author', 'owner', 'repo', 'target', 'hash', ?)";
+    let mut conn = connect_rw(&path).await;
+    sqlx::query(legacy)
+        .bind("a".repeat(64))
+        .bind("old")
+        .bind("old")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    migrate(Action::Up, 21, false).await.unwrap();
+    migrate(Action::Down, 20, false).await.unwrap();
+    migrate(Action::Up, 21, false).await.unwrap();
+    let mut conn = connect_rw(&path).await;
+    let old: Option<String> =
+        sqlx::query_scalar("SELECT planning_scope FROM buzz_intents WHERE run_id='old'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(old, None);
+    let accepted = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO buzz_build_offers
+        (channel, root, revision, scope_hash, brief_hash, offer_id, decision_id, handoff_id)
+        VALUES ('channel', 'reserved', 1, ?, ?, 'offer', 'decision', ?)",
+    )
+    .bind("c".repeat(64))
+    .bind("d".repeat(64))
+    .bind(&accepted)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query("INSERT INTO buzz_claim_attempts(handoff_id) VALUES (?)")
+            .bind(&accepted)
+            .execute(&mut conn)
+            .await
+            .is_err()
+    );
+    sqlx::query("INSERT INTO buzz_claim_attempts(handoff_id) VALUES (?)")
+        .bind("f".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(sqlx::query(legacy)
+        .bind(accepted)
+        .bind("reserved")
+        .bind("blocked")
+        .execute(&mut conn)
+        .await
+        .is_err());
+    sqlx::query(legacy)
+        .bind("e".repeat(64))
+        .bind("other")
+        .bind("other")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(migrate(Action::Down, 20, false).await.is_err());
 }

@@ -241,6 +241,7 @@ impl IntentAuthority for Authority<'_> {
                 destination: host.scope.destination,
                 gateway: host.scope.gateway.clone(),
                 delivery_id: self.1,
+                planning_scope: host.scope.build_scope()?.scope_hash,
             }),
             handoff_id: id.into(),
             author: host.scope.owner_key.clone(),
@@ -269,6 +270,9 @@ impl IntentAuthority for Authority<'_> {
 
 #[derive(Clone, serde::Serialize)]
 pub struct DeliveryBinding {
+    // Preserve the historical hosted task fingerprint for lookup and launch.
+    #[serde(skip)]
+    pub(super) planning_scope: String,
     community: Uuid,
     destination: Uuid,
     gateway: String,
@@ -312,5 +316,6 @@ impl BuzzIntake<'_> {
     }
 }
 
+pub mod planning;
 mod relay;
 pub use relay::reconcile;

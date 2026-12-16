@@ -152,7 +152,12 @@ impl BuzzIntake<'_> {
         }
         // Commit the attempt before sending. A transport failure cannot
         // establish whether the relay committed, even after process restart.
-        if !self.db.begin_buzz_claim(id.to_owned()).await.ok()? {
+        if !self
+            .db
+            .begin_buzz_claim(scope.build_scope().ok()?, id.to_owned())
+            .await
+            .ok()?
+        {
             return None;
         }
         let (receipt, expires) = relay

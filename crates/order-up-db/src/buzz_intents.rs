@@ -7,6 +7,7 @@ use time::OffsetDateTime;
 use crate::{ControllerStore, InsertRunRequest};
 
 pub struct BuzzIntent {
+    pub planning_scope: Option<String>,
     pub valid_until: Option<OffsetDateTime>,
     pub handoff_id: String,
     pub channel: String,
@@ -77,8 +78,8 @@ impl BuzzIntent {
         let run = store.insert_run(conn, req, now).await?;
         sqlx::query(
             "INSERT INTO buzz_intents
-            (handoff_id,channel,root,author,owner,repository,target_id,request_hash,run_id)
-            VALUES (?,?,?,?,?,?,?,?,?)",
+            (handoff_id,channel,root,author,owner,repository,target_id,request_hash,run_id,planning_scope)
+            VALUES (?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&self.handoff_id)
         .bind(&self.channel)
@@ -89,6 +90,7 @@ impl BuzzIntent {
         .bind(&self.target_id)
         .bind(&self.request_hash)
         .bind(&run.run_id)
+        .bind(&self.planning_scope)
         .execute(conn)
         .await
         .map_err(|e| OrderUpError::Database(e.to_string()))?;

@@ -125,6 +125,10 @@ impl<'a> BuzzIntake<'a> {
             None => payload,
         };
         let intent = BuzzIntent {
+            planning_scope: task
+                .delivery
+                .as_ref()
+                .map(|binding| binding.planning_scope.clone()),
             valid_until: task.valid_until,
             handoff_id: id.into(),
             channel: task.channel.to_string(),
