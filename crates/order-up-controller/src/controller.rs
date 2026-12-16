@@ -3,13 +3,12 @@
 //! RPC command dispatcher for the order up controller.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -386,7 +385,7 @@ struct TickState {
 /// Exclusive `flock` guard preventing two controller processes from running on
 /// the same state directory.
 pub struct ControllerLock {
-    _file: File,
+    file: File,
 }
 
 impl ControllerLock {
@@ -394,12 +393,23 @@ impl ControllerLock {
         std::fs::create_dir_all(state_dir)?;
         let path = state_dir.join("controller.lock");
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        // SAFETY: `file` owns a valid file descriptor.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            bail!("The controller is already running");
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(TryLockError::WouldBlock) => bail!("The controller is already running"),
+            Err(TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("lock {}", path.display()))
+            }
         }
-        Ok(Self { _file: file })
+    }
+}
+
+impl Drop for ControllerLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        // Release the lock as soon as the last guard owner is gone.
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "failed to release controller.lock");
+        }
     }
 }
 
@@ -7592,6 +7602,22 @@ fn format_cluster_wait_summary(view: &CapacityView, verdict: &CapacityVerdict) -
             verdict.describe()
         ),
     }
+}
+
+#[test]
+fn last_controller_guard_releases_lock_even_with_an_inherited_descriptor() {
+    let state = tempfile::tempdir().unwrap();
+    let server = Arc::new(ControllerLock::acquire(state.path()).unwrap());
+    let controller = Arc::clone(&server);
+    // Like a descriptor inherited at fork, this shares the open file description.
+    let inherited = server.file.try_clone().unwrap();
+
+    drop(controller);
+    assert!(ControllerLock::acquire(state.path()).is_err());
+    drop(server);
+    let _next_writer = ControllerLock::acquire(state.path()).unwrap();
+    drop(inherited);
+    assert!(ControllerLock::acquire(state.path()).is_err());
 }
 
 #[cfg(test)]
