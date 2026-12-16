@@ -23,11 +23,13 @@ import { orderUpHostInfo } from "./shared/host";
 import { hostInfoHandler } from "./server/host";
 import {
   orderUpFleetAnalytics,
+  orderUpFleetDelivery,
   orderUpFleetDigest,
   orderUpFleetStream,
 } from "./shared/fleet";
 import {
   fleetAnalyticsHandler,
+  fleetDeliveryHandler,
   fleetDigestHandler,
   fleetStreamHandler,
 } from "./server/fleet";
@@ -74,6 +76,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpTestsHealth, testHealthHandler);
   server.handle(orderUpHostInfo, hostInfoHandler);
   server.handle(orderUpFleetDigest, fleetDigestHandler);
+  server.handle(orderUpFleetDelivery, fleetDeliveryHandler);
   server.handle(orderUpFleetAnalytics, fleetAnalyticsHandler);
   server.handle(orderUpFleetStream, fleetStreamHandler);
   server.handle(orderUpEvalCatalog, evalCatalogHandler);

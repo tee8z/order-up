@@ -205,6 +205,15 @@ pub async fn digest(
     proxy_json_get(&state, "/api/v1/fleet/digest", query).await
 }
 
+/// `GET /api/v1/fleet/delivery` — proxies a filtered page of delivery evidence.
+pub async fn delivery(
+    _actor: Actor,
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    proxy_json_get(&state, "/api/v1/fleet/delivery", query).await
+}
+
 /// `GET /api/v1/fleet/analytics` — proxies DuckDB company analytics JSON from `order-up-fleet`.
 pub async fn analytics(
     _actor: Actor,

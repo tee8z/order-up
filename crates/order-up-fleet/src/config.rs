@@ -116,6 +116,10 @@ impl SourceRegistry {
         Ok(registry)
     }
 
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = &SourceBinding> {
+        self.0.values()
+    }
+
     pub(crate) fn get(&self, prefix: &str) -> Option<&SourceBinding> {
         self.0.get(prefix)
     }

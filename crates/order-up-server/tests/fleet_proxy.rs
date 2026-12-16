@@ -93,6 +93,7 @@ async fn summary_hides_fleet_and_routes_404_when_unconfigured() {
 
     for path in [
         "/api/v1/fleet/digest",
+        "/api/v1/fleet/delivery",
         "/api/v1/fleet/analytics",
         "/api/v1/fleet/evals",
         "/api/v1/fleet/stream",
@@ -111,6 +112,60 @@ async fn summary_hides_fleet_and_routes_404_when_unconfigured() {
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "path={path}");
     }
 
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn delivery_preserves_filters_and_uses_only_the_configured_fleet_identity() {
+    const QUERY: &str = "from=2026-12-01T05%3A00%3A00Z&until=2026-12-02T05%3A00%3A00Z&kind=deployed&repo=org%2Falpha&project=app&team=R%26D&offset=2&limit=1";
+    let upstream = Router::new().route(
+        "/api/v1/fleet/delivery",
+        get(|req: Request<Body>| async move {
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer viewer");
+            assert_eq!(req.uri().query(), Some(QUERY));
+            axum::Json(json!({ "total": 3, "items": [{ "kind": "deployed" }] }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let config =
+        FleetProxyConfig::new(format!("http://{addr}"), Some("viewer".into()), None).unwrap();
+    let (_tmp, state, shutdown, handle) = build_state(Some(config)).await;
+    let app = router(state);
+    let request = |host: &str| {
+        Request::builder()
+            .uri(format!("/api/v1/fleet/delivery?{QUERY}"))
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, "Bearer caller")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let denied = app
+        .clone()
+        .oneshot(request("unknown.invalid"))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::MISDIRECTED_REQUEST);
+    let mut write = request("127.0.0.1:8741");
+    *write.method_mut() = axum::http::Method::POST;
+    write
+        .headers_mut()
+        .insert("x-order-up-local", "1".parse().unwrap());
+    let rejected = app.clone().oneshot(write).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let response = app.oneshot(request("127.0.0.1:8741")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["items"][0]["kind"], "deployed");
+    upstream_handle.abort();
+    let _ = upstream_handle.await;
     shutdown.cancel();
     let _ = handle.await;
 }

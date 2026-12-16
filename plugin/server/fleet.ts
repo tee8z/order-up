@@ -2,9 +2,13 @@ import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
   FLEET_TODAY_HOURS,
   fleetAnalyticsSchema,
+  fleetDeliveryQuerySchema,
+  fleetDeliverySchema,
   fleetSnapshotSchema,
   type FleetAnalytics,
   type FleetAnalyticsWindow,
+  type FleetDelivery,
+  type FleetDeliveryQuery,
   type FleetSnapshot,
 } from "../shared/fleet";
 import {
@@ -91,6 +95,28 @@ export async function readFleetDigest(
     return { ...parseFleetSnapshotJson(reply.body), polling: true };
   } catch (err) {
     return unreachableSnapshot(err instanceof Error ? err.message : "Fleet digest unavailable.");
+  }
+}
+
+export async function readFleetDelivery(
+  input: FleetDeliveryQuery,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FleetDelivery> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(fleetDeliveryQuerySchema.parse(input))) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  const reply = await orderUpGet(`/api/v1/fleet/delivery?${params}`, {
+    timeoutMs: FLEET_FETCH_TIMEOUT_MS,
+    env,
+  });
+  if (reply.status !== 200) {
+    throw new Error(`Fleet delivery failed (HTTP ${reply.status}).`);
+  }
+  try {
+    return fleetDeliverySchema.parse(JSON.parse(reply.body));
+  } catch {
+    throw new Error("Unexpected Fleet delivery payload.");
   }
 }
 
@@ -344,6 +370,10 @@ let defaultFleetHub: ReturnType<typeof createFleetStreamHub> | null = null;
 
 export async function fleetDigestHandler(input: { hours?: number }): Promise<FleetSnapshot> {
   return readFleetDigest(input);
+}
+
+export async function fleetDeliveryHandler(input: FleetDeliveryQuery): Promise<FleetDelivery> {
+  return readFleetDelivery(input);
 }
 
 export async function fleetAnalyticsHandler(input: {

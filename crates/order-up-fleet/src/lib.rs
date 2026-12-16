@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod config;
+mod delivery;
 pub mod engine;
 pub mod ltx;
 pub mod mcp;

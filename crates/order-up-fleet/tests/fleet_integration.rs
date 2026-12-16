@@ -23,6 +23,9 @@ use sqlx::ConnectOptions;
 use time::macros::datetime;
 use tower::ServiceExt;
 
+#[path = "fleet_integration/delivery.rs"]
+mod delivery;
+
 fn source(dev: &str) -> SourceBinding {
     let id = match dev {
         "alice" => 1,
