@@ -42,6 +42,16 @@ pub enum AdapterError {
     #[error("{0}")]
     SandboxLost(&'static str),
 
+    /// Sandbox infrastructure produced no verdict: a capacity deferral, a
+    /// lost, evicted or unprovisioned worker, or an unknown create outcome.
+    /// Never evidence about the candidate. Retry the same attempt after
+    /// `retry_after` instead of treating it as a verification failure.
+    #[error("{message}")]
+    SandboxInfra {
+        retry_after: Duration,
+        message: String,
+    },
+
     /// A legacy tracker comment is too large to fit in a page, even by itself.
     #[error("A historical tracker comment is too large to include in a page.")]
     OversizedTrackerComment,
@@ -118,7 +128,10 @@ impl AdapterError {
 
     /// Whether retrying the operation later may succeed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. } | Self::Timeout { .. })
+        matches!(
+            self,
+            Self::Unavailable { .. } | Self::Timeout { .. } | Self::SandboxInfra { .. }
+        )
     }
 
     pub fn is_conflict(&self) -> bool {

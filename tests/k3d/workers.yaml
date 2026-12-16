@@ -44,6 +44,10 @@ spec:
           args:
             - |
               test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+              # Keep all quota slots occupied until the harness deletes the live claims.
+              if [ "$HOLD_FOR_CANCEL" = true ]; then
+                exec sleep 120
+              fi
               export GIT_TERMINAL_PROMPT=0 HOME=/tmp
               # New pod IPs can take time to appear in the network policy.
               # Reject any cross-namespace success, including during startup.

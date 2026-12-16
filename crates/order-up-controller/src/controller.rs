@@ -6282,13 +6282,25 @@ impl Controller {
                 cancel_c,
             )
             .await;
-            if matches!(&result, Ok(PrVerifyOutcome::Failed { .. }) | Err(_)) {
+            let status = match &result {
+                Err(err)
+                    if matches!(
+                        err.downcast_ref(),
+                        Some(order_up_adapters::AdapterError::SandboxInfra { .. })
+                    ) =>
+                {
+                    Some("error")
+                }
+                Ok(PrVerifyOutcome::Failed { .. }) | Err(_) => Some("failure"),
+                _ => None,
+            };
+            if let Some(status) = status {
                 sandbox_status(
                     &deps.config,
                     deps.github.as_ref(),
                     &profile_c,
                     &head_c,
-                    "failure",
+                    status,
                 )
                 .await;
             }

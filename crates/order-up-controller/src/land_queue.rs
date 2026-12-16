@@ -29,10 +29,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use order_up_adapters::command::CommandRunner;
-use order_up_adapters::error::AdapterError;
+use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
 use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierRequest};
+use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
 use order_up_core::assumptions::parse_assumptions;
 use order_up_core::config::{
     LandStrategy, MergeMethod, MergeMode, ProjectRegistry, RuntimeMode, TargetProfile,
@@ -936,7 +936,9 @@ fn detect_policy_refusal_in_log(log_path: &Path) -> Option<&'static str> {
 fn map_verifier_run_error(err: AdapterError, log_path: &Path) -> AdapterError {
     if matches!(
         err,
-        AdapterError::Refused { .. } | AdapterError::Cancelled { .. }
+        AdapterError::Refused { .. }
+            | AdapterError::Cancelled { .. }
+            | AdapterError::SandboxInfra { .. }
     ) {
         return err;
     }
@@ -4370,6 +4372,24 @@ async fn flaky_health_map(
     .collect()
 }
 
+// The sandbox task also hashes the request's target, phase, revisions and policy.
+// Batch and train UUIDs are ephemeral, so use the ordered queue entries instead.
+fn sandbox_land_run_id(
+    entry_id: i64,
+    watched_ids: &[i64],
+    mode: CancelWatchMode,
+    flaky_retries: u32,
+) -> Uuid {
+    let key = json!([
+        "order-up-land",
+        entry_id,
+        watched_ids,
+        mode == CancelWatchMode::AnyTerminal,
+        flaky_retries,
+    ]);
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, key.to_string().as_bytes())
+}
+
 /// Verify, re-running the same head up to `land_flaky_retries` times when every failing
 /// test is known-flaky (see `decide_flaky_retry`). A pass after a retry records the
 /// failed tests as `flaky`; failures are recorded by the caller as before.
@@ -4424,6 +4444,11 @@ async fn verify_land_commit(
                 head,
                 watch.token(),
                 pass,
+                if deps.config.sandbox_verification() {
+                    sandbox_land_run_id(entry.id, watched_ids, watch_mode, retries)
+                } else {
+                    Uuid::new_v4()
+                },
             )
         })
         .await
@@ -4543,8 +4568,52 @@ pub(crate) async fn verify_git_candidate(
         head,
         cancel,
         PolicyPass::Frozen,
+        Uuid::new_v4(),
     )
     .await
+}
+
+// Land and standalone PR verification own an in-flight task. Keep the same
+// request while waiting for capacity, with one phase timeout of total backoff.
+// A worker still receives its full lease, and only stage failures reach flake logic.
+async fn run_verifier_phase(
+    verifier: &dyn Verifier,
+    request: &VerifierRequest,
+    log_path: &Path,
+    limits: VerifierLimits,
+    cancel: &CancellationToken,
+) -> AdapterResult<VerificationOutcome> {
+    let mut remaining = limits.timeout;
+    loop {
+        let result = verifier
+            .run(request, log_path, limits, cancel.clone())
+            .await;
+        let Err(AdapterError::SandboxInfra { retry_after, .. }) = &result else {
+            return result;
+        };
+        let delay = (*retry_after).max(Duration::from_millis(1));
+        let Some(budget) = remaining.checked_sub(delay) else {
+            // Cancellation can arrive while the last ambiguous create returns.
+            // Give its durable intent the same stop signal as during backoff.
+            if cancel.is_cancelled() {
+                return verifier
+                    .run(request, log_path, limits, cancel.clone())
+                    .await;
+            }
+            return result;
+        };
+        remaining = budget;
+        tracing::info!(phase = %request.phase, ?delay, "Deferring sandbox verification");
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // An ambiguous create can still own an intent. The cancelled
+                // call records cancellation on adoption and cannot issue a POST.
+                return verifier.run(request, log_path, limits, cancel.clone()).await;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4557,6 +4626,7 @@ async fn verify_land_commit_once(
     head: &str,
     watch: CancellationToken,
     pass: PolicyPass,
+    run_id: Uuid,
 ) -> Result<LandVerifyResult> {
     if watch.is_cancelled() {
         return Ok(LandVerifyResult::Cancelled);
@@ -4610,7 +4680,7 @@ async fn verify_land_commit_once(
     let quick_keys: Vec<String> = quick_stages.iter().map(|(k, _)| k.clone()).collect();
     let verif_keys: Vec<String> = verif_stages.iter().map(|(k, _)| k.clone()).collect();
 
-    let land_uuid = Uuid::new_v4().hyphenated().to_string();
+    let land_uuid = run_id.hyphenated().to_string();
     let bundle_name = format!("{land_uuid}-1-candidate.bundle");
     let bundle_path = deps
         .git
@@ -4685,15 +4755,14 @@ async fn verify_land_commit_once(
             payload: payload.clone(),
         };
         let quick_started = Instant::now();
-        match deps
-            .verifier
-            .run(
-                &quick_req,
-                &log_path,
-                deps.config.verifier_limits(&quick_stages),
-                watch.clone(),
-            )
-            .await
+        match run_verifier_phase(
+            deps.verifier.as_ref(),
+            &quick_req,
+            &log_path,
+            deps.config.verifier_limits(&quick_stages),
+            &watch,
+        )
+        .await
         {
             Ok(VerificationOutcome::Passed(maybe_ev)) => {
                 let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -4779,15 +4848,14 @@ async fn verify_land_commit_once(
         payload,
     };
     let verif_started = Instant::now();
-    match deps
-        .verifier
-        .run(
-            &verif_req,
-            &log_path,
-            deps.config.verifier_limits(&verif_stages),
-            watch.clone(),
-        )
-        .await
+    match run_verifier_phase(
+        deps.verifier.as_ref(),
+        &verif_req,
+        &log_path,
+        deps.config.verifier_limits(&verif_stages),
+        &watch,
+    )
+    .await
     {
         Ok(VerificationOutcome::Passed(maybe_ev)) => {
             if watch.is_cancelled() {
@@ -6681,15 +6749,14 @@ pub(crate) async fn run_standalone_pr_verify(
             payload: payload.clone(),
         };
         let quick_started = Instant::now();
-        match deps
-            .verifier
-            .run(
-                &quick_req,
-                log_path,
-                deps.config.verifier_limits(&quick_stages),
-                cancel.clone(),
-            )
-            .await
+        match run_verifier_phase(
+            deps.verifier.as_ref(),
+            &quick_req,
+            log_path,
+            deps.config.verifier_limits(&quick_stages),
+            &cancel,
+        )
+        .await
         {
             Ok(VerificationOutcome::Passed(maybe_ev)) => {
                 let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -6758,15 +6825,14 @@ pub(crate) async fn run_standalone_pr_verify(
         payload,
     };
     let verif_started = Instant::now();
-    match deps
-        .verifier
-        .run(
-            &verif_req,
-            log_path,
-            deps.config.verifier_limits(&verif_stages),
-            cancel.clone(),
-        )
-        .await
+    match run_verifier_phase(
+        deps.verifier.as_ref(),
+        &verif_req,
+        log_path,
+        deps.config.verifier_limits(&verif_stages),
+        &cancel,
+    )
+    .await
     {
         Ok(VerificationOutcome::Passed(maybe_ev)) => {
             if cancel.is_cancelled() {
@@ -6845,6 +6911,137 @@ pub(crate) async fn run_standalone_pr_verify(
         }
         Err(_) if cancel.is_cancelled() => Ok(PrVerifyOutcome::Cancelled),
         Err(err) => Err(map_verifier_run_error(err, log_path).into()),
+    }
+}
+
+#[cfg(test)]
+mod sandbox_phase_tests {
+    use super::*;
+
+    #[test]
+    fn land_identity_survives_restart_but_separates_lanes_and_flaky_retries() {
+        use CancelWatchMode::{AllTerminal, AnyTerminal};
+        let id = sandbox_land_run_id(4, &[4], AllTerminal, 0);
+        assert_eq!(id, sandbox_land_run_id(4, &[4], AllTerminal, 0));
+        assert_ne!(id, sandbox_land_run_id(5, &[5], AllTerminal, 0));
+        assert_ne!(id, sandbox_land_run_id(4, &[4], AllTerminal, 1));
+        assert_ne!(id, sandbox_land_run_id(4, &[3, 4], AllTerminal, 0));
+        assert_ne!(id, sandbox_land_run_id(4, &[4], AnyTerminal, 0));
+    }
+
+    #[derive(Default)]
+    struct DeferredOnce {
+        requests: Mutex<Vec<serde_json::Value>>,
+        retry_after: Duration,
+        cancel_on_deferral: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Verifier for DeferredOnce {
+        async fn probe(&self, _: &str) -> AdapterResult<Option<serde_json::Value>> {
+            unreachable!()
+        }
+
+        async fn run(
+            &self,
+            request: &VerifierRequest,
+            _: &Path,
+            _: VerifierLimits,
+            cancel: CancellationToken,
+        ) -> AdapterResult<VerificationOutcome> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(json!(request));
+            if cancel.is_cancelled() {
+                return Err(AdapterError::Cancelled {
+                    operation: "sandbox".into(),
+                });
+            }
+            if requests.len() == 1 {
+                if self.cancel_on_deferral {
+                    cancel.cancel();
+                }
+                return Err(AdapterError::SandboxInfra {
+                    retry_after: self.retry_after,
+                    message: "waiting for capacity".into(),
+                });
+            }
+            Ok(VerificationOutcome::Passed(None))
+        }
+    }
+
+    #[tokio::test]
+    async fn deferral_reuses_the_exact_phase_and_respects_the_wait_budget() {
+        let request = serde_json::from_value(json!({
+            "head":"candidate", "phase":"quick", "run_id":"land", "attempt":1
+        }))
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let run = |verifier| {
+            run_verifier_phase(
+                verifier,
+                &request,
+                Path::new("log"),
+                VerifierLimits::default(),
+                &cancel,
+            )
+        };
+        let verifier = DeferredOnce::default();
+        assert!(matches!(
+            run(&verifier).await,
+            Ok(VerificationOutcome::Passed(_))
+        ));
+        assert_eq!(*verifier.requests.lock().unwrap(), vec![json!(request); 2]);
+
+        let over_budget = DeferredOnce {
+            retry_after: VerifierLimits::default().timeout + Duration::from_secs(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            run(&over_budget).await,
+            Err(AdapterError::SandboxInfra { .. })
+        ));
+        assert_eq!(over_budget.requests.lock().unwrap().len(), 1);
+
+        let stopped = DeferredOnce {
+            retry_after: over_budget.retry_after,
+            cancel_on_deferral: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            run(&stopped).await,
+            Err(AdapterError::Cancelled { .. })
+        ));
+        assert_eq!(stopped.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_backoff_reaches_the_pending_intent() {
+        let request = serde_json::from_value(json!({"head":"candidate"})).unwrap();
+        let verifier = DeferredOnce {
+            retry_after: Duration::from_secs(300),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let phase = run_verifier_phase(
+            &verifier,
+            &request,
+            Path::new("log"),
+            VerifierLimits::default(),
+            &cancel,
+        );
+        tokio::pin!(phase);
+        tokio::select! {
+            biased;
+            _ = &mut phase => panic!("phase ended before cancellation"),
+            _ = std::future::ready(()) => cancel.cancel(),
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), phase)
+                .await
+                .unwrap(),
+            Err(AdapterError::Cancelled { .. })
+        ));
+        assert_eq!(*verifier.requests.lock().unwrap(), vec![json!(request); 2]);
     }
 }
 

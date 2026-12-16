@@ -236,6 +236,10 @@ impl ClusterCapacitySource for Claims {
 
 #[async_trait]
 impl RemoteExecutionBackend for Claims {
+    fn verifier_namespace(&self) -> &str {
+        "dev"
+    }
+
     async fn spawn_worker(&self, _: &WorkerTaskRequest) -> AdapterResult<WorkerTaskHandle> {
         panic!("unexpected generic worker dispatch")
     }
@@ -250,11 +254,11 @@ impl RemoteExecutionBackend for Claims {
 
     async fn spawn_verifier(
         &self,
-        template: &str,
+        create: &SandboxCreate,
         task: &SandboxTask,
         _: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle> {
-        assert_eq!(template, "dedicated");
+        assert_eq!(create.template, "dedicated");
         tokio::task::yield_now().await;
         match task.task_id.as_str() {
             "reject" => Err(AdapterError::refused(Some(403), "quota exhausted")),
@@ -299,7 +303,11 @@ async fn launch(backend: &ShadowBackend<Claims>, id: &str) -> AdapterResult<Work
     tokio::time::timeout(
         Duration::from_millis(500),
         backend.spawn_verifier(
-            "dedicated",
+            &SandboxCreate {
+                namespace: backend.verifier_namespace().into(),
+                template: "dedicated".into(),
+                marker: uuid::Uuid::new_v4(),
+            },
             &task,
             backend.db.now() + Duration::from_secs(60),
         ),

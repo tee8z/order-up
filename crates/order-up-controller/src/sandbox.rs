@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use order_up_adapters::verifier::SandboxJournal;
 use order_up_adapters::{AdapterError, AdapterResult};
-use order_up_core::sandbox::{SandboxAttempt, SandboxUpdate};
+use order_up_core::sandbox::{SandboxAttempt, SandboxCompletion, SandboxUpdate};
 use order_up_db::OrderUpWriteDb;
 use std::sync::Arc;
 
@@ -25,5 +25,16 @@ impl SandboxJournal for OwnerJournal {
             .pending_sandbox_claims(after)
             .await
             .map_err(|err| AdapterError::unavailable(format!("pending sandbox receipts: {err}")))
+    }
+
+    async fn dispatches(
+        &self,
+        prefix: &str,
+    ) -> AdapterResult<Vec<(SandboxAttempt, Option<SandboxCompletion>)>> {
+        self.0
+            .read_handle()
+            .sandbox_dispatches(prefix)
+            .await
+            .map_err(|err| AdapterError::unavailable(format!("sandbox dispatch receipts: {err}")))
     }
 }
