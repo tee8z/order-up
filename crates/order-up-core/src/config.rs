@@ -211,6 +211,157 @@ impl PolicyReview {
     }
 }
 
+/// Longest accepted GitHub Actions check (job) name.
+const MAX_ACTIONS_CHECK_NAME_LEN: usize = 256;
+
+fn is_valid_actions_check_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_ACTIONS_CHECK_NAME_LEN
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
+/// GitHub Actions checks that must pass on the exact candidate revision.
+///
+/// `skipped` never satisfies a check unless that check is listed in `allow_skipped`
+/// (for workflow jobs that are conditional by design), and even then only when no
+/// other check on the same revision failed. Accepts either a plain list of check
+/// names or a `{ checks = [...], allow_skipped = [...] }` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawRequiredActionsChecks")]
+pub struct RequiredActionsChecks {
+    pub checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_skipped: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawActionsChecksTable {
+    checks: Vec<String>,
+    #[serde(default)]
+    allow_skipped: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRequiredActionsChecks {
+    Names(Vec<String>),
+    Table(RawActionsChecksTable),
+}
+
+impl TryFrom<RawRequiredActionsChecks> for RequiredActionsChecks {
+    type Error = OrderUpError;
+
+    fn try_from(raw: RawRequiredActionsChecks) -> Result<Self> {
+        let checks = match raw {
+            RawRequiredActionsChecks::Names(checks) => Self {
+                checks,
+                allow_skipped: Vec::new(),
+            },
+            RawRequiredActionsChecks::Table(table) => Self {
+                checks: table.checks,
+                allow_skipped: table.allow_skipped,
+            },
+        };
+        checks.validate()?;
+        Ok(checks)
+    }
+}
+
+impl RequiredActionsChecks {
+    /// Require at least one exact, distinct check name; skipped allowances must name required checks.
+    pub fn validate(&self) -> Result<()> {
+        let invalid =
+            |detail: &str| OrderUpError::Config(format!("required Actions checks {detail}"));
+        if self.checks.is_empty() {
+            return Err(invalid("must list at least one check name"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &self.checks {
+            if !is_valid_actions_check_name(name) {
+                return Err(invalid("require exact, nonempty check names"));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(invalid(&format!("list {name:?} more than once")));
+            }
+        }
+        let mut allowed = std::collections::BTreeSet::new();
+        for name in &self.allow_skipped {
+            if !seen.contains(name.as_str()) || !allowed.insert(name.as_str()) {
+                return Err(invalid(&format!(
+                    "may allow skipped {name:?} only once and only for a listed check"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `skipped` is an accepted conclusion for this conditional check.
+    pub fn allows_skipped(&self, name: &str) -> bool {
+        self.allow_skipped.iter().any(|allowed| allowed == name)
+    }
+}
+
+/// Controller-wide `remote_ci_required_actions_check`: one legacy check name required
+/// for every repository, or required checks keyed by `owner/repository`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ActionsCheckGate {
+    Every(String),
+    PerRepository(BTreeMap<String, RequiredActionsChecks>),
+}
+
+impl From<&str> for ActionsCheckGate {
+    fn from(name: &str) -> Self {
+        Self::Every(name.to_owned())
+    }
+}
+
+impl ActionsCheckGate {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Every(name) if is_valid_actions_check_name(name) => Ok(()),
+            Self::Every(_) => Err(OrderUpError::Config(
+                "remote_ci_required_actions_check requires an exact, nonempty job name".into(),
+            )),
+            Self::PerRepository(repos) => {
+                if repos.is_empty() {
+                    return Err(OrderUpError::Config(
+                        "remote_ci_required_actions_check must name at least one repository".into(),
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for (repository, checks) in repos {
+                    if !is_valid_repository(repository)
+                        || !seen.insert(repository.to_ascii_lowercase())
+                    {
+                        return Err(OrderUpError::Config(format!(
+                            "remote_ci_required_actions_check has an invalid or duplicate repository: {repository}"
+                        )));
+                    }
+                    checks.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Checks this gate requires for `repository` (GitHub names compare case-insensitively).
+    pub fn for_repository(&self, repository: &str) -> Option<RequiredActionsChecks> {
+        match self {
+            Self::Every(name) => Some(RequiredActionsChecks {
+                checks: vec![name.clone()],
+                allow_skipped: Vec::new(),
+            }),
+            Self::PerRepository(repos) => repos
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(repository))
+                .map(|(_, checks)| checks.clone()),
+        }
+    }
+}
+
 /// One enrolled repository entry in `projects.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,6 +392,10 @@ pub struct TargetProfile {
     /// Set only in the trusted registry after reviewing both policies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_review: Option<PolicyReview>,
+    /// GitHub Actions checks this target requires on the exact candidate revision,
+    /// overriding the controller's `remote_ci_required_actions_check` for its repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_actions_checks: Option<RequiredActionsChecks>,
 }
 
 impl TargetProfile {
@@ -303,6 +458,9 @@ impl TargetProfile {
         if self.post_review_comment {
             map.insert("post_review_comment", serde_json::Value::Bool(true));
         }
+        if let Some(checks) = &self.required_actions_checks {
+            map.insert("required_actions_checks", serde_json::json!(checks));
+        }
         let mut canonical = String::new();
         write_canonical_json_object(&mut canonical, &map);
         hex::encode(Sha256::digest(canonical.as_bytes()))
@@ -312,6 +470,9 @@ impl TargetProfile {
         self.merge.validate()?;
         if let Some(review) = &self.policy_review {
             review.validate()?;
+        }
+        if let Some(checks) = &self.required_actions_checks {
+            checks.validate()?;
         }
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
@@ -632,6 +793,114 @@ post_review_comment = true
         assert!(!is_valid_manifest_rel_path("/etc/manifest.toml"));
         assert!(!is_valid_manifest_rel_path("manifests/bad.json"));
         assert!(is_valid_manifest_rel_path("manifests/widget.toml"));
+    }
+
+    #[test]
+    fn required_actions_checks_keep_legacy_digests_and_reject_ambiguous_policies() {
+        let read = |settings: &str| {
+            ProjectRegistry::from_toml_str(&format!(
+                r#"
+version = 2
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual"
+{settings}
+"#
+            ))
+            .map(|mut registry| registry.targets.remove("demo").unwrap())
+        };
+        let legacy = read("").unwrap();
+        assert_eq!(legacy.required_actions_checks, None);
+        let canonical = r#"{"branch":"main","deployment":"Manual","name":"Demo","project":"DEMO","repository":"example/demo"}"#;
+        assert_eq!(
+            legacy.digest(),
+            hex::encode(Sha256::digest(canonical.as_bytes()))
+        );
+
+        let list =
+            read(r#"required_actions_checks = ["test", "build (admin)", "build (web)"]"#).unwrap();
+        let checks = list.required_actions_checks.clone().unwrap();
+        assert_eq!(checks.checks, ["test", "build (admin)", "build (web)"]);
+        assert!(!checks.allows_skipped("test"));
+        assert_ne!(list.digest(), legacy.digest());
+        let table = read(
+            r#"required_actions_checks = { checks = ["test", "build (admin)", "build (web)"] }"#,
+        )
+        .unwrap();
+        assert_eq!(table.digest(), list.digest());
+        let conditional = read(
+            r#"required_actions_checks = { checks = ["test", "e2e"], allow_skipped = ["e2e"] }"#,
+        )
+        .unwrap();
+        assert!(conditional
+            .required_actions_checks
+            .as_ref()
+            .unwrap()
+            .allows_skipped("e2e"));
+        assert_ne!(conditional.digest(), list.digest());
+
+        for bad in [
+            "required_actions_checks = []",
+            r#"required_actions_checks = [""]"#,
+            r#"required_actions_checks = [" test"]"#,
+            r#"required_actions_checks = ["test", "test"]"#,
+            r#"required_actions_checks = { checks = ["test"], allow_skipped = ["other"] }"#,
+            r#"required_actions_checks = { checks = ["test"], reject_skipped = false }"#,
+            r#"required_actions_checks = "test""#,
+        ] {
+            assert!(read(bad).is_err(), "unexpectedly accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn actions_check_gate_accepts_legacy_name_or_per_repository_checks() {
+        let legacy: ActionsCheckGate = serde_json::from_str(r#""CI Result""#).unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(legacy, ActionsCheckGate::from("CI Result"));
+        assert_eq!(
+            legacy.for_repository("any/repo").unwrap().checks,
+            ["CI Result"]
+        );
+
+        let per_repo: ActionsCheckGate = serde_json::from_value(serde_json::json!({
+            "voltagecloud/buzz": ["CI Result"],
+            "voltagecloud/backend": ["test"],
+            "voltagecloud/auth-service": ["checks"],
+            "voltagecloud/frontend-turbo": ["test", "build (admin)", "build (web)"],
+        }))
+        .unwrap();
+        per_repo.validate().unwrap();
+        assert_eq!(
+            per_repo
+                .for_repository("VoltageCloud/Frontend-Turbo")
+                .unwrap()
+                .checks,
+            ["test", "build (admin)", "build (web)"]
+        );
+        assert_eq!(per_repo.for_repository("voltagecloud/other"), None);
+
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!(" CI Result"),
+            serde_json::json!({}),
+            serde_json::json!({"not-a-repo": ["test"]}),
+            serde_json::json!({"a/b": ["x"], "A/B": ["y"]}),
+        ] {
+            let parsed = serde_json::from_value::<ActionsCheckGate>(bad.clone());
+            assert!(
+                parsed.map_or(true, |gate| gate.validate().is_err()),
+                "unexpectedly accepted {bad}"
+            );
+        }
+        for bad in [
+            serde_json::json!({"a/b": []}),
+            serde_json::json!({"a/b": ["dup", "dup"]}),
+        ] {
+            assert!(serde_json::from_value::<ActionsCheckGate>(bad).is_err());
+        }
     }
 
     #[test]

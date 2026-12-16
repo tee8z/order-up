@@ -30,6 +30,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "worker",
     "post_review_comment",
     "policy_review",
+    "required_actions_checks",
 ];
 
 fn project_id_re() -> &'static Regex {
@@ -190,6 +191,16 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
             let review: order_up_core::config::PolicyReview = raw.clone().try_into()?;
             review.validate()?;
             obj.insert("policy_review".to_owned(), serde_json::to_value(review)?);
+        }
+        if let Some(raw) = profile.get("required_actions_checks") {
+            let checks: order_up_core::config::RequiredActionsChecks = raw
+                .clone()
+                .try_into()
+                .map_err(|e| anyhow!("Target {key} field required_actions_checks: {e}"))?;
+            obj.insert(
+                "required_actions_checks".to_owned(),
+                serde_json::to_value(checks)?,
+            );
         }
         let policy = order_up_core::git_queue::MergePolicy::take_from_target(&mut profile.clone())?;
         if policy != Default::default() {
@@ -624,5 +635,63 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
                 dir.path().join("manifests/widget.toml")
             ))
         );
+    }
+
+    #[test]
+    fn required_actions_checks_hash_identically_in_core_and_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let target = |key: &str, extra: &str| {
+            format!(
+                "[targets.{key}]\nname = \"{key}\"\nproject = \"OPS\"\nrepository = \"voltagecloud/{key}\"\nbranch = \"main\"\ndeployment = \"Manual.\"\n{extra}\n"
+            )
+        };
+        let raw = [
+            "version = 2\n".to_owned(),
+            target("legacy", ""),
+            target("buzz", r#"required_actions_checks = ["CI Result"]"#),
+            target(
+                "frontend-turbo",
+                r#"required_actions_checks = ["test", "build (admin)", "build (web)"]"#,
+            ),
+            target(
+                "backend",
+                r#"required_actions_checks = { checks = ["test", "e2e"], allow_skipped = ["e2e"] }"#,
+            ),
+        ]
+        .concat();
+        std::fs::write(&path, raw).unwrap();
+        let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let ver_reg = load_registry(&path).unwrap();
+        for key in ["legacy", "buzz", "frontend-turbo", "backend"] {
+            assert_eq!(
+                core_reg.targets[key].digest(),
+                digest(&ver_reg[key]),
+                "core and verifier digests must match for target `{key}`"
+            );
+        }
+        // The omitted default hashes exactly like a profile written before the field existed.
+        assert!(ver_reg["legacy"].get("required_actions_checks").is_none());
+        let mut stripped = core_reg.targets["buzz"].clone();
+        stripped.required_actions_checks = None;
+        assert_ne!(stripped.digest(), digest(&ver_reg["buzz"]));
+        assert_eq!(
+            ver_reg["backend"]["required_actions_checks"],
+            json!({"checks": ["test", "e2e"], "allow_skipped": ["e2e"]})
+        );
+
+        for bad in [
+            r#"required_actions_checks = []"#,
+            r#"required_actions_checks = ["test", "test"]"#,
+            r#"required_actions_checks = { checks = ["test"], allow_skipped = ["e2e"] }"#,
+            r#"required_actions_checks = { checks = ["test"], unknown = true }"#,
+        ] {
+            std::fs::write(&path, format!("version = 2\n{}", target("bad", bad))).unwrap();
+            assert!(load_registry(&path).is_err(), "verifier accepted {bad}");
+            assert!(
+                order_up_core::config::ProjectRegistry::from_file(&path).is_err(),
+                "core accepted {bad}"
+            );
+        }
     }
 }

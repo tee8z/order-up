@@ -737,7 +737,7 @@ async fn process_target_land_queue(
     //    serially so their stack boundary is handled by the single-entry path.
     let plannable = plannable_entries(&entries);
     // A speculative or combined tip cannot supply an Actions check for each published SHA.
-    let named_check = deps.config.remote_ci_required_actions_check.is_some();
+    let named_check = deps.config.required_actions_checks(profile).is_some();
     let spec_lanes = if named_check {
         1
     } else {
@@ -1854,30 +1854,41 @@ async fn advance_waiting_checks(
     }
 
     // A waiting entry may predate the named gate or a newer Actions rerun.
-    if let Some(name) = &deps.config.remote_ci_required_actions_check {
+    if let Some(required) = deps.config.required_actions_checks(profile) {
         let report = deps
             .github
             .commit_checks(&entry.repository, expected_head)
             .await?;
-        if !report.pending.is_empty() && report.failed.is_empty() {
+        let gate = report.required_actions_gate(expected_head, &required);
+        if (!report.pending.is_empty() || !gate.pending.is_empty())
+            && report.failed.is_empty()
+            && gate.failed.is_empty()
+        {
             clear_exec_error_count(deps, entry.id).await;
             return Ok(AdvanceOutcome::Waiting);
         }
         let mut failed: Vec<_> = report.failed.into_iter().map(|f| f.name).collect();
-        if report.actions_successes.get(name).map(String::as_str) != Some(expected_head)
-            && !failed.contains(name)
-        {
-            failed.push(name.clone());
+        for (name, _) in &gate.failed {
+            if !failed.contains(name) {
+                failed.push(name.clone());
+            }
+        }
+        for name in &gate.missing {
+            if !failed.contains(name) {
+                failed.push(name.clone());
+            }
         }
         if !failed.is_empty() {
+            let expected = required.checks.join(", ");
             dequeue_entry(
                 deps,
                 entry,
                 FailureKind::ChecksFailed,
-                format!("CHECKS_FAILED: expected passing checks including Actions job {name:?} on {expected_head}."),
+                format!("CHECKS_FAILED: expected passing checks including Actions jobs [{expected}] on {expected_head}."),
                 failed,
                 true,
-            ).await;
+            )
+            .await;
             return Ok(AdvanceOutcome::Dequeued);
         }
     }
@@ -4634,6 +4645,12 @@ async fn verify_land_commit_once(
     }
     if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
         payload.insert("repository".into(), json!(profile.repository));
+        if let Some(checks) = deps.config.required_actions_checks(profile) {
+            payload.insert(
+                "required_actions_checks".into(),
+                serde_json::to_value(checks)?,
+            );
+        }
     }
 
     let telemetry_source = if entry.batch {
@@ -6629,6 +6646,12 @@ pub(crate) async fn run_standalone_pr_verify(
     }
     if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
         payload.insert("repository".into(), json!(profile.repository));
+        if let Some(checks) = deps.config.required_actions_checks(profile) {
+            payload.insert(
+                "required_actions_checks".into(),
+                serde_json::to_value(checks)?,
+            );
+        }
     }
 
     let pr_telemetry_ctx = crate::scope::PhaseTelemetryContext {

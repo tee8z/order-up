@@ -12,6 +12,7 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::command::{run_checked, run_tail_checked, CommandRunner, CommandSpec};
 use crate::error::{AdapterError, AdapterResult};
+use order_up_core::config::RequiredActionsChecks;
 
 /// GitHub's official Actions App ID. Checks from other apps are excluded from
 /// required GitHub Actions diagnostics and rerun flake detection.
@@ -289,21 +290,107 @@ pub struct FailedCheckDetail {
     pub summary: Option<String>,
 }
 
+/// Latest GitHub Actions check run (app [`ACTIONS_APP_ID`]) recorded for one check name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionsCheckRun {
+    pub head_sha: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+}
+
 /// Aggregated GitHub check runs and legacy commit statuses for a commit SHA.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitChecksReport {
-    /// Successful GitHub Actions check names and their exact head revisions.
-    /// Legacy statuses and neutral or skipped checks cannot satisfy a named gate.
+    /// Latest GitHub Actions run per check name. Runs from other apps and legacy
+    /// statuses never appear here, so they cannot satisfy or mask a named gate.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub actions_successes: BTreeMap<String, String>,
+    pub actions_runs: BTreeMap<String, ActionsCheckRun>,
     pub passed: Vec<String>,
     pub pending: Vec<String>,
     pub failed: Vec<FailedCheckDetail>,
 }
 
+/// How a report measures up against [`RequiredActionsChecks`] on one exact revision.
+///
+/// Every required check lands in exactly one bucket, or in none when it is satisfied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionsGateReport {
+    /// Required checks with a rejecting conclusion, as `(name, reason)`.
+    pub failed: Vec<(String, String)>,
+    /// Required checks still queued or running (or allowed skips awaiting siblings).
+    pub pending: Vec<String>,
+    /// Required checks with no GitHub Actions run on this revision.
+    pub missing: Vec<String>,
+}
+
+impl ActionsGateReport {
+    pub fn is_satisfied(&self) -> bool {
+        self.failed.is_empty() && self.pending.is_empty() && self.missing.is_empty()
+    }
+
+    /// Human-readable `name (reason)` list of rejected checks.
+    pub fn describe_failed(&self) -> String {
+        self.failed
+            .iter()
+            .map(|(name, reason)| format!("{name:?} ({reason})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 impl CommitChecksReport {
     pub fn total(&self) -> usize {
         self.passed.len() + self.pending.len() + self.failed.len()
+    }
+
+    /// Evaluate required GitHub Actions checks against the exact candidate `head`.
+    ///
+    /// Only `success` satisfies a check. A run on another revision, `neutral`,
+    /// `stale`, `failure`, `cancelled`, `timed_out`, `action_required`, and
+    /// `startup_failure` all reject. `skipped` rejects unless the policy allows it
+    /// for that check and no other check on the revision failed.
+    pub fn required_actions_gate(
+        &self,
+        head: &str,
+        policy: &RequiredActionsChecks,
+    ) -> ActionsGateReport {
+        let mut gate = ActionsGateReport::default();
+        let sibling_failed = !self.failed.is_empty()
+            || self.actions_runs.values().any(|run| {
+                run.status == "completed"
+                    && !matches!(
+                        run.conclusion.as_deref(),
+                        None | Some("success" | "skipped" | "neutral")
+                    )
+            });
+        for name in &policy.checks {
+            let Some(run) = self.actions_runs.get(name) else {
+                gate.missing.push(name.clone());
+                continue;
+            };
+            if run.head_sha != head {
+                gate.failed
+                    .push((name.clone(), format!("ran on {}", run.head_sha)));
+                continue;
+            }
+            match (run.status.as_str(), run.conclusion.as_deref()) {
+                ("completed", Some("success")) => {}
+                ("completed", Some("skipped")) if policy.allows_skipped(name) => {
+                    if sibling_failed {
+                        gate.failed
+                            .push((name.clone(), "skipped after another check failed".into()));
+                    } else if !self.pending.is_empty() {
+                        gate.pending.push(name.clone());
+                    }
+                }
+                ("completed", Some(conclusion)) => {
+                    gate.failed.push((name.clone(), conclusion.to_owned()));
+                }
+                _ => gate.pending.push(name.clone()),
+            }
+        }
+        gate
     }
 }
 
@@ -810,12 +897,13 @@ pub(crate) fn test_step_regex() -> &'static Regex {
 ///
 /// When a check run or status context appears multiple times (e.g. reruns), the
 /// highest `id` (or latest array entry when ids are equal/absent) wins so reruns
-/// supersede earlier failed attempts.
+/// supersede earlier failed attempts. Check runs are keyed by `(name, app id)`, so
+/// another app's run with the same name never supersedes a GitHub Actions run.
 pub fn parse_commit_checks(
     check_runs_payload: &Value,
     combined_status_payload: Option<&Value>,
 ) -> CommitChecksReport {
-    let mut latest_runs: BTreeMap<String, (u64, &Value)> = BTreeMap::new();
+    let mut latest_runs: BTreeMap<(String, Option<u64>), (u64, &Value)> = BTreeMap::new();
     if let Some(runs) = check_runs_payload
         .get("check_runs")
         .and_then(Value::as_array)
@@ -830,10 +918,14 @@ pub fn parse_commit_checks(
                 continue;
             };
             let id = run.get("id").and_then(Value::as_u64).unwrap_or(0);
-            match latest_runs.get(name) {
+            let key = (
+                name.to_owned(),
+                run.pointer("/app/id").and_then(Value::as_u64),
+            );
+            match latest_runs.get(&key) {
                 Some((prev_id, _)) if *prev_id > id => {}
                 _ => {
-                    latest_runs.insert(name.to_owned(), (id, run));
+                    latest_runs.insert(key, (id, run));
                 }
             }
         }
@@ -842,7 +934,7 @@ pub fn parse_commit_checks(
     let mut report = CommitChecksReport::default();
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
 
-    for (name, (_, run)) in latest_runs {
+    for ((name, app_id), (_, run)) in latest_runs {
         seen_names.insert(name.clone());
         let status = run
             .get("status")
@@ -853,19 +945,19 @@ pub fn parse_commit_checks(
             .get("conclusion")
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
+        if app_id == Some(ACTIONS_APP_ID) && run["name"] == name {
+            report.actions_runs.insert(
+                name.clone(),
+                ActionsCheckRun {
+                    head_sha: run["head_sha"].as_str().unwrap_or_default().to_owned(),
+                    status: status.clone(),
+                    conclusion: conclusion.clone(),
+                },
+            );
+        }
         if status != "completed" {
             report.pending.push(name);
             continue;
-        }
-        if conclusion.as_deref() == Some("success")
-            && run.pointer("/app/id").and_then(Value::as_u64) == Some(ACTIONS_APP_ID)
-            && run["name"] == name
-        {
-            if let Some(sha) = run["head_sha"].as_str() {
-                report
-                    .actions_successes
-                    .insert(name.clone(), sha.to_owned());
-            }
         }
         match conclusion.as_deref() {
             Some("success" | "neutral" | "skipped") => report.passed.push(name),

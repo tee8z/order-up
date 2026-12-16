@@ -210,10 +210,46 @@ impl HttpGitHubClient {
         body: Option<Value>,
         extra_range: Option<&str>,
     ) -> AdapterResult<Response> {
+        let token = match &self.read_token_file {
+            Some(path) => Some(read_token(path).await?),
+            None => self.token.clone(),
+        };
+        let resp = self
+            .send_once(
+                method.clone(),
+                url,
+                body.clone(),
+                extra_range,
+                token.as_deref(),
+            )
+            .await?;
+        // A projected token can rotate while a request is in flight. Re-read it once
+        // after a 401 and retry only with a different token; never fall back to env.
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            if let (Some(path), Some(used)) = (&self.read_token_file, token.as_deref()) {
+                if let Ok(fresh) = read_token(path).await {
+                    if fresh != used {
+                        let retry = self
+                            .send_once(method, url, body, extra_range, Some(&fresh))
+                            .await?;
+                        return check_response_status(retry).await;
+                    }
+                }
+            }
+        }
+        check_response_status(resp).await
+    }
+
+    async fn send_once(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+        extra_range: Option<&str>,
+        token: Option<&str>,
+    ) -> AdapterResult<Response> {
         let mut req = self.client.request(method, url);
-        if let Some(path) = &self.read_token_file {
-            req = req.bearer_auth(read_token(path).await?);
-        } else if let Some(ref token) = self.token {
+        if let Some(token) = token {
             req = req.bearer_auth(token);
         }
         if let Some(range) = extra_range {
@@ -222,7 +258,7 @@ impl HttpGitHubClient {
         if let Some(payload) = body {
             req = req.json(&payload);
         }
-        let resp = req.send().await.map_err(|err| {
+        req.send().await.map_err(|err| {
             if err.is_timeout() {
                 AdapterError::Timeout {
                     operation: format!("GitHub HTTP {url}"),
@@ -231,8 +267,7 @@ impl HttpGitHubClient {
             } else {
                 AdapterError::unavailable(format!("GitHub HTTP request failed: {err}"))
             }
-        })?;
-        check_response_status(resp).await
+        })
     }
 
     async fn get_json(&self, path: &str) -> AdapterResult<Value> {
@@ -1494,6 +1529,123 @@ mod tests {
             ..config
         })
         .is_err());
+    }
+
+    /// Lay out a projected Secret like kubelet: `token -> ..data/token`, `..data -> ..<ts>`.
+    #[cfg(unix)]
+    fn project_token(dir: &Path, generation: &str, value: &str) {
+        let versioned = dir.join(format!("..{generation}"));
+        std::fs::create_dir(&versioned).unwrap();
+        std::fs::write(versioned.join("token"), value).unwrap();
+        let staged = dir.join("..data_tmp");
+        std::os::unix::fs::symlink(format!("..{generation}"), &staged).unwrap();
+        // kubelet swaps `..data` with one atomic rename.
+        std::fs::rename(&staged, dir.join("..data")).unwrap();
+        let link = dir.join("token");
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink("..data/token", &link).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn token_rotation_client(
+        rotate_on_first: bool,
+        accept_second: bool,
+    ) -> (
+        tempfile::TempDir,
+        HttpGitHubClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        project_token(dir.path(), "2026_12_15_00_00_00.1", "first\n");
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let projected = dir.path().to_path_buf();
+        let counter = hits.clone();
+        let app = Router::new()
+            .route(
+                "/repos/example/app/commits/abc/check-runs",
+                get(move |headers: AxumHeaderMap| {
+                    let projected = projected.clone();
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers["authorization"].to_str().unwrap().to_owned();
+                        if auth == "Bearer first" {
+                            if rotate_on_first {
+                                project_token(&projected, "2026_12_15_01_00_00.2", "second");
+                            }
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({"message": "Bad credentials"})),
+                            )
+                                .into_response();
+                        }
+                        assert_eq!(auth, "Bearer second");
+                        if !accept_second {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({"message": "Bad credentials"})),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({"check_runs": []})).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/example/app/commits/abc/status",
+                get(|headers: AxumHeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer second");
+                    Json(json!({"statuses": []}))
+                }),
+            );
+        let base = spawn_mock_github(app).await;
+        let token_path = dir.path().join("token");
+        let config = HttpGitHubConfig::resolve(None, |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(token_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base.clone().into()),
+            "GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_READ_TOKEN" => Some("ambient".into()),
+            _ => None,
+        });
+        (dir, HttpGitHubClient::new(config).unwrap(), hits)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unauthorized_request_retries_once_after_projected_symlink_swap() {
+        use std::sync::atomic::Ordering;
+        let (_dir, client, hits) = token_rotation_client(true, true).await;
+        client.commit_checks("example/app", "abc").await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unauthorized_request_with_unchanged_token_is_refused_without_retry() {
+        use std::sync::atomic::Ordering;
+        let (_dir, client, hits) = token_rotation_client(false, true).await;
+        let err = client
+            .commit_checks("example/app", "abc")
+            .await
+            .unwrap_err();
+        assert!(err.is_refused());
+        assert_eq!(err.status_code(), Some(401));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unauthorized_retry_with_rotated_token_is_attempted_only_once() {
+        use std::sync::atomic::Ordering;
+        let (_dir, client, hits) = token_rotation_client(true, false).await;
+        let err = client
+            .commit_checks("example/app", "abc")
+            .await
+            .unwrap_err();
+        assert!(err.is_refused());
+        assert_eq!(err.status_code(), Some(401));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

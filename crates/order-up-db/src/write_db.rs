@@ -2135,6 +2135,7 @@ mod tests {
                 merge: Default::default(),
                 post_review_comment: false,
                 policy_review: None,
+                required_actions_checks: None,
             },
         );
         let meta = FleetInstanceMeta::from_registry(
