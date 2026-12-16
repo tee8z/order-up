@@ -1967,6 +1967,14 @@ function LandQueuePanel({
   );
 }
 
+// The counters above already describe managed work, so only say something when
+// the board is not doing any: the raw enum word is not a label for a reader.
+function activityLabel(activity: "idle" | "observed" | "managed"): string {
+  if (activity === "observed") return " · watching CI only";
+  if (activity === "idle") return " · idle";
+  return "";
+}
+
 function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilder; c: Colors }) {
   const read = useRpc(orderUpBuilderBoard);
   const [offset, setOffset] = useState(0);
@@ -1996,7 +2004,7 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
       </Text>
       {(first.observed_ms !== null || first.observed > 0) && (
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-          {first.running} running · {first.provisioning} provisioning · {first.queued} queued · {first.observed} observed · {first.activity}
+          {first.running} running · {first.provisioning} provisioning · {first.queued} queued · {first.observed} observed{activityLabel(first.activity)}
         </Text>
       )}
       {!page && <Text style={{ color: c.foregroundMuted }}>{query.isLoading ? "Loading workers…" : "Worker page unavailable"}</Text>}

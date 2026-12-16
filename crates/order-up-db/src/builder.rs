@@ -6,7 +6,11 @@ use sqlx::{Row, SqlitePool};
 
 const STALE_NS: i64 = 300_000_000_000;
 const PAGE_SIZE: i64 = 24;
-/// Observed CI that has not been seen for this long is no longer shown.
+/// Observed CI that has not been seen for this long is no longer shown. It is
+/// far longer than [`STALE_NS`] on purpose: the Land Queue only polls a PR while
+/// it is waiting, so an interval for a job still running when the entry settles
+/// is never closed by a later poll and would otherwise sit on the board forever.
+/// Freshness, not this horizon, decides whether a row counts as activity.
 const OBSERVED_HORIZON_NS: i64 = 6 * 3_600_000_000_000;
 
 fn coverage(observed: Option<i64>, now: i64) -> Coverage {
@@ -39,6 +43,9 @@ pub async fn snapshot(
         offset: offset as usize,
         ..Default::default()
     };
+    // Observed rows within [`OBSERVED_HORIZON_NS`] but outside [`STALE_NS`]:
+    // kept visible, not counted as activity. See the `board.activity` note.
+    let mut observed_fresh = 0usize;
     let capacity = sqlx::query(
         "SELECT * FROM capacity_samples WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
          ORDER BY observed_at_ns DESC, id DESC LIMIT 1",
@@ -97,6 +104,7 @@ pub async fn snapshot(
         ), totals AS (
             SELECT COUNT(*) FILTER (WHERE origin='managed') AS total,
                    COUNT(*) FILTER (WHERE origin='observed') AS observed_count,
+                   COUNT(*) FILTER (WHERE origin='observed' AND NOT stale) AS observed_fresh,
                    COUNT(*) FILTER (WHERE origin='managed' AND state='running') AS running,
                    COUNT(*) FILTER (WHERE origin='managed' AND state='running' AND role IN ('agent','coding')) AS coding,
                    COUNT(*) FILTER (WHERE origin='managed' AND state='provisioning') AS provisioning,
@@ -115,6 +123,7 @@ pub async fn snapshot(
     for row in rows {
         board.total = row.try_get::<i64, _>("total")? as usize;
         board.observed = row.try_get::<i64, _>("observed_count")? as usize;
+        observed_fresh = row.try_get::<i64, _>("observed_fresh")? as usize;
         board.running = row.try_get::<i64, _>("running")? as usize;
         board.coding = row.try_get::<i64, _>("coding")? as usize;
         board.provisioning = row.try_get::<i64, _>("provisioning")? as usize;
@@ -141,9 +150,14 @@ pub async fn snapshot(
         });
     }
     board.omitted = (board.total + board.observed).saturating_sub(board.workers.len());
+    // Only a *freshly* observed job means activity. `board.observed` keeps the
+    // wider [`OBSERVED_HORIZON_NS`] set so an orphaned interval stays visible
+    // (flagged stale) instead of vanishing, but an interval last seen hours ago
+    // is not activity, and saying so would contradict Health, which calls the
+    // same row stale after [`STALE_NS`].
     board.activity = if board.total > 0 {
         Activity::Managed
-    } else if board.observed > 0 {
+    } else if observed_fresh > 0 {
         Activity::Observed
     } else {
         Activity::Idle

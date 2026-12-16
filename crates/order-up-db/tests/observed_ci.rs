@@ -265,6 +265,23 @@ async fn a_job_that_never_completes_stays_open_and_is_reported_stale() {
         .unwrap();
     assert_eq!(builder.workers.len(), 1);
     assert!(builder.workers[0].stale);
+    // Builder and Health must not disagree about the same row: Health calls it
+    // stale, so Builder must not call the board active on the strength of it.
+    // The row stays visible and counted, which is how an orphan is noticed.
+    assert_eq!(
+        builder.activity,
+        Activity::Idle,
+        "a job last seen ten minutes ago is not current activity"
+    );
+    assert_eq!(builder.observed, 1, "but it is still shown, flagged stale");
+
+    // Past the retention horizon it is gone from the board entirely, so an
+    // interval the Land Queue stopped polling cannot sit there for ever.
+    let (aged, _) = order_up_db::builder::snapshot(&pool, base + 7 * 3_600_000_000_000, 0)
+        .await
+        .unwrap();
+    assert_eq!((aged.observed, aged.workers.len()), (0, 0));
+    assert_eq!(aged.activity, Activity::Idle);
     stop(writer).await;
 }
 

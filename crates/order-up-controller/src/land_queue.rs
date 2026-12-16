@@ -1798,22 +1798,42 @@ async fn advance_waiting_checks(
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
         .await?;
     // Side effect only: durable observed-CI timing. It cannot change the
-    // decisions below and swallows every failure.
+    // decisions below and swallows every failure. The report is fetched once
+    // here and handed to the named-gate check below, so recording adds no
+    // second `commit_checks` request to a poll that already makes one.
+    let mut checks_report = None;
     if info.state == PullRequestState::Open && info.head_ref_oid == expected_head {
-        let required = deps
-            .config
-            .required_actions_checks(profile)
-            .map(|r| r.checks)
-            .unwrap_or_default();
-        crate::observed_ci::record_waiting_pr(
-            &deps.db,
-            deps.github.as_ref(),
-            &entry.repository,
-            entry.pr_number,
-            expected_head,
-            &required,
-        )
-        .await;
+        match deps
+            .github
+            .commit_checks(&entry.repository, expected_head)
+            .await
+        {
+            Ok(report) => {
+                let required = deps
+                    .config
+                    .required_actions_checks(profile)
+                    .map(|r| r.checks)
+                    .unwrap_or_default();
+                crate::observed_ci::record_waiting_pr(
+                    &deps.db,
+                    &entry.repository,
+                    entry.pr_number,
+                    expected_head,
+                    &report,
+                    &required,
+                )
+                .await;
+                checks_report = Some(report);
+            }
+            // The gate below re-fetches and propagates; only the recording is
+            // lost, which is what best-effort means.
+            Err(error) => tracing::warn!(
+                repo = entry.repository,
+                pr = entry.pr_number,
+                error = %error,
+                "order-up observed CI: checks fetch failed, timing history has a gap"
+            ),
+        }
     }
     let status = validate_waiting_pr_info(deps, profile, entry, expected_head, info).await?;
     match status {
@@ -1875,10 +1895,16 @@ async fn advance_waiting_checks(
 
     // A waiting entry may predate the named gate or a newer Actions rerun.
     if let Some(required) = deps.config.required_actions_checks(profile) {
-        let report = deps
-            .github
-            .commit_checks(&entry.repository, expected_head)
-            .await?;
+        // Reuse the report the recorder already fetched for this exact head;
+        // only re-fetch when that fetch failed, where the error must propagate.
+        let report = match checks_report {
+            Some(report) => report,
+            None => {
+                deps.github
+                    .commit_checks(&entry.repository, expected_head)
+                    .await?
+            }
+        };
         let gate = report.required_actions_gate(expected_head, &required);
         if (!report.pending.is_empty() || !gate.pending.is_empty())
             && report.failed.is_empty()
