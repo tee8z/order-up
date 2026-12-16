@@ -929,6 +929,7 @@ mod tests {
                 merge: Default::default(),
                 post_review_comment: false,
                 policy_review: None,
+                required_actions_checks: None,
             },
         );
         reg.targets.insert(
@@ -946,6 +947,7 @@ mod tests {
                 merge: Default::default(),
                 post_review_comment: false,
                 policy_review: None,
+                required_actions_checks: None,
             },
         );
         reg

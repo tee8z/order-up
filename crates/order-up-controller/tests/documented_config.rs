@@ -30,8 +30,8 @@ fn hosted_example_requires_checks_and_limits_daemon_permissions() {
     assert_eq!(cfg.runtime, RuntimeMode::Remote);
     assert!(cfg.remote_ci_require_checks);
     assert_eq!(
-        cfg.remote_ci_required_actions_check.as_deref(),
-        Some("CI Result")
+        cfg.remote_ci_required_actions_check,
+        Some(order_up_core::config::ActionsCheckGate::from("CI Result"))
     );
     assert_eq!(cfg.remote_verifier, RemoteVerifier::ForgeCi);
     assert_eq!(cfg.remote_verifier_template, None);

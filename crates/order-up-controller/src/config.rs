@@ -13,7 +13,9 @@ use order_up_adapters::cluster::{
     KubernetesClusterConfig, DEFAULT_K8S_CA_PATH, DEFAULT_K8S_TOKEN_PATH, DEFAULT_WORKER_POOL,
 };
 use order_up_adapters::notify::NtfyConfig;
-use order_up_core::config::{Limits, ProjectRegistry, RuntimeMode, TargetProfile};
+use order_up_core::config::{
+    ActionsCheckGate, Limits, ProjectRegistry, RequiredActionsChecks, RuntimeMode, TargetProfile,
+};
 
 /// Backend for remote verification. Existing hosted installations poll forge checks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,9 +128,11 @@ pub struct ControllerConfig {
     /// checks register for a candidate commit after the initial grace period.
     #[serde(default)]
     pub remote_ci_require_checks: bool,
-    /// Require a successful GitHub Actions check with this exact name on the candidate.
+    /// GitHub Actions checks that must succeed on the exact candidate revision: one
+    /// legacy job name for every repository (`"CI Result"`), or job names keyed by
+    /// `owner/repository`. A target's `required_actions_checks` overrides this.
     #[serde(default)]
-    pub remote_ci_required_actions_check: Option<String>,
+    pub remote_ci_required_actions_check: Option<ActionsCheckGate>,
     #[serde(default)]
     pub remote_verifier: RemoteVerifier,
     /// Dedicated SandboxWarmPool selecting the admitted credential-free verifier template.
@@ -632,8 +636,31 @@ impl ControllerConfig {
                 "repository".into(),
                 Value::String(profile.repository.clone()),
             );
+            if let Some(checks) = self.required_actions_checks(profile) {
+                fields.insert(
+                    "required_actions_checks".into(),
+                    serde_json::to_value(checks)?,
+                );
+            }
         }
         Ok(fields)
+    }
+
+    /// GitHub Actions checks a forge-CI target must pass on its exact candidate revision:
+    /// the target's own `required_actions_checks`, else the controller-wide gate for its
+    /// repository. Other verifiers run the repository's stages and never consult them.
+    pub(crate) fn required_actions_checks(
+        &self,
+        profile: &TargetProfile,
+    ) -> Option<RequiredActionsChecks> {
+        if self.runtime != RuntimeMode::Remote || self.remote_verifier != RemoteVerifier::ForgeCi {
+            return None;
+        }
+        profile.required_actions_checks.clone().or_else(|| {
+            self.remote_ci_required_actions_check
+                .as_ref()
+                .and_then(|gate| gate.for_repository(&profile.repository))
+        })
     }
 
     pub(crate) fn sandbox_verification(&self) -> bool {
@@ -643,7 +670,13 @@ impl ControllerConfig {
     /// A tree or stage receipt cannot prove that a named job passed on this
     /// exact revision, or that a sandbox ran under the current configuration.
     pub(crate) fn can_reuse_verification(&self) -> bool {
-        !self.sandbox_verification() && self.remote_ci_required_actions_check.is_none()
+        !self.sandbox_verification()
+            && self.remote_ci_required_actions_check.is_none()
+            && !self
+                .load_registry()
+                .targets
+                .values()
+                .any(|profile| self.required_actions_checks(profile).is_some())
     }
 
     pub(crate) fn verifier_limits(
@@ -666,14 +699,12 @@ impl ControllerConfig {
     pub fn from_json_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
-        if let Some(name) = &cfg.remote_ci_required_actions_check {
+        if let Some(gate) = &cfg.remote_ci_required_actions_check {
             if cfg.runtime != RuntimeMode::Remote || cfg.remote_verifier != RemoteVerifier::ForgeCi
             {
                 bail!("remote_ci_required_actions_check requires the remote forge-ci verifier");
             }
-            if name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control) {
-                bail!("remote_ci_required_actions_check requires an exact, nonempty job name");
-            }
+            gate.validate()?;
         }
         cfg.state = expand_tilde(&cfg.state);
         if let Some(linear) = &mut cfg.linear {
@@ -719,6 +750,12 @@ impl ControllerConfig {
             }
         }
         cfg.worktree_hygiene.validate_and_expand()?;
+        // An invalid registry must stop startup instead of silently unenrolling every target.
+        if let Some(path) = cfg.projects_file.as_deref() {
+            if path.exists() {
+                cfg.try_load_registry()?;
+            }
+        }
         Ok(cfg)
     }
 
@@ -771,10 +808,47 @@ impl ControllerConfig {
         let Some(ref path) = self.projects_file else {
             return ProjectRegistry::default();
         };
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| ProjectRegistry::from_toml_str(&raw).ok())
-            .unwrap_or_default()
+        match self.try_load_registry() {
+            Ok(registry) => {
+                let mut cache = registry_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = cache.entry(path.clone()).or_default();
+                entry.last_good = Some(registry.clone());
+                entry.last_error = None;
+                registry
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let mut cache = registry_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = cache.entry(path.clone()).or_default();
+                // Report each distinct failure once rather than on every tick.
+                if entry.last_error.as_deref() != Some(message.as_str()) {
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %message,
+                        kept_last_good = entry.last_good.is_some(),
+                        "projects.toml is invalid; keeping the last valid registry instead of unenrolling targets"
+                    );
+                    entry.last_error = Some(message);
+                }
+                entry.last_good.clone().unwrap_or_default()
+            }
+        }
+    }
+
+    /// Read and strictly validate `projects.toml`, surfacing read and parse errors.
+    /// Returns an empty registry only when no `projects_file` is configured.
+    pub fn try_load_registry(&self) -> Result<ProjectRegistry> {
+        let Some(ref path) = self.projects_file else {
+            return Ok(ProjectRegistry::default());
+        };
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| anyhow!("cannot read projects.toml {}: {e}", path.display()))?;
+        ProjectRegistry::from_toml_str(&raw)
+            .map_err(|e| anyhow!("invalid projects.toml {}: {e}", path.display()))
     }
 
     /// Resolve a target profile's optional out-of-tree stage manifest relative to
@@ -834,6 +908,18 @@ impl ControllerConfig {
         }
         AgentPolicy::default()
     }
+}
+
+#[derive(Default)]
+struct CachedRegistryEntry {
+    last_good: Option<ProjectRegistry>,
+    last_error: Option<String>,
+}
+
+fn registry_cache() -> &'static std::sync::Mutex<BTreeMap<PathBuf, CachedRegistryEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, CachedRegistryEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -2457,6 +2543,197 @@ review_model = "gpt-6.3-astra"
         for name in ["", " ", " CI Result", "CI Result ", "CI\nResult"] {
             assert!(read("remote", "forge-ci", Some(name)).is_err());
         }
+    }
+
+    #[test]
+    fn per_repository_actions_check_map_and_target_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controller.json");
+        let projects_path = dir.path().join("projects.toml");
+        std::fs::write(
+            &projects_path,
+            r#"
+version = 2
+
+[targets.buzz]
+name = "Buzz"
+project = "BUZZ"
+repository = "voltagecloud/buzz"
+branch = "main"
+deployment = "Manual."
+
+[targets.frontend]
+name = "Frontend"
+project = "FE"
+repository = "voltagecloud/frontend-turbo"
+branch = "main"
+deployment = "Manual."
+
+[targets.override-target]
+name = "Override"
+project = "OVR"
+repository = "voltagecloud/backend"
+branch = "main"
+deployment = "Manual."
+required_actions_checks = ["custom-check"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "state": dir.path(),
+                "owner": "alice",
+                "runtime": "remote",
+                "remote_verifier": "forge-ci",
+                "projects_file": projects_path,
+                "remote_ci_required_actions_check": {
+                    "voltagecloud/buzz": ["CI Result"],
+                    "voltagecloud/backend": ["test"],
+                    "voltagecloud/auth-service": ["checks"],
+                    "voltagecloud/frontend-turbo": ["test", "build (admin)", "build (web)"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = ControllerConfig::from_json_file(&path).unwrap();
+        assert!(!cfg.can_reuse_verification());
+        let reg = cfg.load_registry();
+        assert_eq!(
+            cfg.required_actions_checks(&reg.targets["buzz"])
+                .unwrap()
+                .checks,
+            ["CI Result"]
+        );
+        assert_eq!(
+            cfg.required_actions_checks(&reg.targets["frontend"])
+                .unwrap()
+                .checks,
+            ["test", "build (admin)", "build (web)"]
+        );
+        // Target's own required_actions_checks overrides the controller map.
+        assert_eq!(
+            cfg.required_actions_checks(&reg.targets["override-target"])
+                .unwrap()
+                .checks,
+            ["custom-check"]
+        );
+        let payload = cfg.verification_source(&reg.targets["frontend"]).unwrap();
+        assert_eq!(
+            payload["required_actions_checks"],
+            serde_json::json!({ "checks": ["test", "build (admin)", "build (web)"] })
+        );
+
+        // Invalid check names / empty map / duplicate case-insensitive repo are rejected.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "voltagecloud/buzz": [] }),
+            serde_json::json!({ "voltagecloud/buzz": [""] }),
+            serde_json::json!({ "voltagecloud/buzz": [" CI Result"] }),
+            serde_json::json!({ "not-a-repo": ["test"] }),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "state": dir.path(),
+                    "owner": "alice",
+                    "runtime": "remote",
+                    "remote_verifier": "forge-ci",
+                    "remote_ci_required_actions_check": bad
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                ControllerConfig::from_json_file(&path).is_err(),
+                "unexpectedly accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_projects_toml_fails_closed_at_load_and_keeps_last_good_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects_path = dir.path().join("projects.toml");
+        let cfg_path = dir.path().join("controller.json");
+
+        // Unknown key in projects.toml fails closed at ControllerConfig::from_json_file.
+        std::fs::write(
+            &projects_path,
+            r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual."
+unknown_typo_field = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "state": dir.path(),
+                "owner": "alice",
+                "projects_file": projects_path
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = ControllerConfig::from_json_file(&cfg_path).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid projects.toml"),
+            "unexpected error: {err:#}"
+        );
+
+        // Valid projects.toml loads cleanly and populates the last-good cache.
+        std::fs::write(
+            &projects_path,
+            r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual."
+"#,
+        )
+        .unwrap();
+        let cfg = ControllerConfig::from_json_file(&cfg_path).unwrap();
+        let loaded = cfg.load_registry();
+        assert!(loaded.targets.contains_key("demo"));
+
+        // Subsequent corruption on disk keeps the last-good registry instead of dropping targets,
+        // while try_load_registry() surfaces the parse error explicitly.
+        std::fs::write(
+            &projects_path,
+            r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual."
+rogue_key = "boom"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.try_load_registry().is_err());
+        let preserved = cfg.load_registry();
+        assert!(
+            preserved.targets.contains_key("demo"),
+            "load_registry must preserve last-good targets instead of returning empty"
+        );
     }
 
     #[test]

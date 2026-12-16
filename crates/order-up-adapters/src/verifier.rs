@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AdapterError, AdapterResult};
 use crate::github::{CommitChecksReport, GitHub};
+use order_up_core::config::{ActionsCheckGate, RequiredActionsChecks};
 
 mod sandbox;
 pub use sandbox::{RemoteSandboxVerifier, SandboxResult, SandboxTask};
@@ -1464,8 +1465,10 @@ pub struct RemoteCiVerifierConfig {
     /// `initial_grace_period`. If `false` (default), repos without CI checks pass
     /// with an explicit note.
     pub require_checks: bool,
-    /// Optional name of a GitHub Actions check that must explicitly succeed.
-    pub required_actions_check: Option<String>,
+    /// Controller-wide GitHub Actions checks that must succeed on the exact candidate
+    /// revision (one legacy name, or checks per repository). A request payload's
+    /// `required_actions_checks` (the enrolled target's own policy) takes precedence.
+    pub required_actions_check: Option<ActionsCheckGate>,
     /// Return `StageFailed` as soon as any check concludes with failure rather than
     /// waiting for all sibling checks to finish.
     pub fail_fast: bool,
@@ -1644,6 +1647,21 @@ impl Verifier for RemoteCiVerifier {
             ));
         };
 
+        let required_checks: Option<RequiredActionsChecks> =
+            match request.payload.get("required_actions_checks") {
+                Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|e| {
+                    AdapterError::refused(
+                        None,
+                        format!("invalid required_actions_checks in verifier request payload: {e}"),
+                    )
+                })?),
+                None => self
+                    .config
+                    .required_actions_check
+                    .as_ref()
+                    .and_then(|gate| gate.for_repository(repository)),
+            };
+
         let started = Instant::now();
         let poll_interval = self.config.poll_interval.max(Duration::from_millis(10));
         let mut last_status_line = String::new();
@@ -1717,17 +1735,47 @@ impl Verifier for RemoteCiVerifier {
                 return Ok(Self::evidence_failed(request, stage, tail));
             }
 
+            let gate = required_checks
+                .as_ref()
+                .map(|checks| report.required_actions_gate(&request.head, checks));
+            if let Some(gate) = gate.as_ref().filter(|gate| !gate.failed.is_empty()) {
+                if self.config.fail_fast || report.pending.is_empty() {
+                    let stage = gate.failed[0].0.clone();
+                    let tail = format!(
+                        "Required GitHub Actions checks were rejected for {repository}@{}: {}.",
+                        request.head,
+                        gate.describe_failed()
+                    );
+                    Self::append_log(log_path, &tail);
+                    return Ok(Self::evidence_failed(request, stage, tail));
+                }
+            }
+
             if report.pending.is_empty() && report.failed.is_empty() {
-                let missing = self
-                    .config
-                    .required_actions_check
-                    .as_deref()
-                    .filter(|name| report.actions_successes.get(*name) != Some(&request.head));
-                if let Some(name) = missing {
+                if let Some(gate) = gate {
+                    if gate.is_satisfied() {
+                        let checks = required_checks
+                            .as_ref()
+                            .map(|c| c.checks.join(", "))
+                            .unwrap_or_default();
+                        let tail = format!(
+                            "Remote GitHub CI passed for {repository}@{}: required GitHub Actions checks {checks} succeeded on this exact revision ({} checks passed).",
+                            request.head,
+                            report.passed.len(),
+                        );
+                        Self::append_log(log_path, &tail);
+                        return Ok(Self::evidence_passed(request, tail));
+                    }
                     if started.elapsed() >= self.config.initial_grace_period {
                         let tail = format!(
-                            "Required GitHub Actions check {name:?} did not succeed for {repository}@{}.",
-                            request.head
+                            "Required GitHub Actions checks did not run for {repository}@{}: {}.",
+                            request.head,
+                            gate.missing
+                                .iter()
+                                .chain(&gate.pending)
+                                .map(|name| format!("{name:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         );
                         Self::append_log(log_path, &tail);
                         return Ok(Self::evidence_failed(request, "ci-missing".into(), tail));
@@ -2214,9 +2262,272 @@ mod remote_ci_tests {
             let VerificationOutcome::StageFailed(ev) = out else {
                 panic!("expected named check failure for {runs}, got {out:?}");
             };
-            assert_eq!(ev.failed_stage.as_deref(), Some("ci-missing"));
+            // Absent Actions runs are missing; Actions runs that ran but did not
+            // succeed on this exact revision are rejected under their own name.
+            assert!(
+                matches!(ev.failed_stage.as_deref(), Some("ci-missing" | "CI Result")),
+                "unexpected stage {:?} for {runs}",
+                ev.failed_stage
+            );
             assert!(ev.tail.contains("CI Result"));
         }
+    }
+
+    fn actions_run(id: u64, name: &str, conclusion: Option<&str>) -> serde_json::Value {
+        json!({
+            "id": id, "name": name, "app": {"id": crate::github::ACTIONS_APP_ID},
+            "head_sha": "a".repeat(40),
+            "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+            "conclusion": conclusion,
+        })
+    }
+
+    async fn verify_policy(
+        repository: &str,
+        gate: Option<ActionsCheckGate>,
+        target_checks: Option<serde_json::Value>,
+        runs: Vec<Vec<serde_json::Value>>,
+    ) -> VerificationOutcome {
+        let reports = runs
+            .into_iter()
+            .map(|runs| {
+                Ok(crate::github::parse_commit_checks(
+                    &json!({ "check_runs": runs }),
+                    None,
+                ))
+            })
+            .collect();
+        let verifier = RemoteCiVerifier::with_github(
+            Arc::new(ScriptedGitHub::new(reports)),
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(5),
+                initial_grace_period: Duration::from_millis(40),
+                required_actions_check: gate,
+                ..Default::default()
+            },
+        );
+        let mut req = make_req("verification");
+        req.payload.insert("repository".into(), json!(repository));
+        if let Some(checks) = target_checks {
+            req.payload.insert("required_actions_checks".into(), checks);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        verifier
+            .run(
+                &req,
+                &dir.path().join("verify.log"),
+                VerifierLimits {
+                    timeout: Duration::from_secs(5),
+                    ..VerifierLimits::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn voltage_gate() -> ActionsCheckGate {
+        serde_json::from_value(json!({
+            "voltagecloud/buzz": ["CI Result"],
+            "voltagecloud/backend": ["test"],
+            "voltagecloud/auth-service": ["checks"],
+            "voltagecloud/frontend-turbo": ["test", "build (admin)", "build (web)"],
+        }))
+        .unwrap()
+    }
+
+    fn failed_stage(out: &VerificationOutcome) -> Option<&str> {
+        match out {
+            VerificationOutcome::StageFailed(ev) => ev.failed_stage.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn frontend_turbo_requires_every_configured_check_on_the_exact_revision() {
+        let repo = "voltagecloud/frontend-turbo";
+        let all = vec![
+            actions_run(1, "test", Some("success")),
+            actions_run(2, "build (admin)", Some("success")),
+            actions_run(3, "build (web)", Some("success")),
+        ];
+        // One build still running, then all three succeed.
+        let mut running = all.clone();
+        running[2] = actions_run(3, "build (web)", None);
+        let out = verify_policy(repo, Some(voltage_gate()), None, vec![running, all.clone()]).await;
+        assert!(
+            matches!(&out, VerificationOutcome::Passed(Some(ev)) if ev.tail.contains("build (web)")),
+            "{out:?}"
+        );
+
+        // A build that never registers keeps the gate closed until it is reported missing.
+        let out = verify_policy(repo, Some(voltage_gate()), None, vec![all[..2].to_vec()]).await;
+        assert_eq!(failed_stage(&out), Some("ci-missing"), "{out:?}");
+        let VerificationOutcome::StageFailed(ev) = out else {
+            unreachable!()
+        };
+        assert!(ev.tail.contains("build (web)"));
+
+        // A failing matrix leg rejects even though the other two succeeded.
+        let mut cancelled = all.clone();
+        cancelled[1] = actions_run(2, "build (admin)", Some("cancelled"));
+        let out = verify_policy(repo, Some(voltage_gate()), None, vec![cancelled]).await;
+        assert_eq!(failed_stage(&out), Some("build (admin)"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn ci_only_change_with_no_triggered_workflow_never_passes() {
+        // `paths-ignore: ci/**` means no Actions run registers at all.
+        for runs in [
+            vec![],
+            vec![
+                json!({"id": 9, "name": "test", "app": {"id": 7}, "head_sha": "a".repeat(40),
+                        "status": "completed", "conclusion": "success"}),
+            ],
+        ] {
+            let out = verify_policy(
+                "voltagecloud/frontend-turbo",
+                Some(voltage_gate()),
+                None,
+                vec![runs],
+            )
+            .await;
+            assert_eq!(failed_stage(&out), Some("ci-missing"), "{out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_test_skipped_after_format_failure_is_rejected() {
+        let repo = "voltagecloud/backend";
+        let format_failed = vec![
+            actions_run(1, "Format", Some("failure")),
+            actions_run(2, "Unused Deps", Some("success")),
+            actions_run(3, "test", Some("skipped")),
+        ];
+        let out = verify_policy(
+            repo,
+            Some(voltage_gate()),
+            None,
+            vec![format_failed.clone()],
+        )
+        .await;
+        assert_eq!(failed_stage(&out), Some("Format"), "{out:?}");
+
+        // Even an explicit skipped allowance cannot pass when a sibling failed.
+        let report =
+            crate::github::parse_commit_checks(&json!({"check_runs": format_failed}), None);
+        let lenient: RequiredActionsChecks =
+            serde_json::from_value(json!({"checks": ["test"], "allow_skipped": ["test"]})).unwrap();
+        let gate = report.required_actions_gate(&"a".repeat(40), &lenient);
+        assert_eq!(gate.failed[0].0, "test");
+
+        // Without an allowance, a lone skipped `test` is rejected outright.
+        let out = verify_policy(
+            repo,
+            Some(voltage_gate()),
+            None,
+            vec![vec![actions_run(3, "test", Some("skipped"))]],
+        )
+        .await;
+        assert_eq!(failed_stage(&out), Some("test"), "{out:?}");
+
+        // An explicitly conditional check may be skipped when nothing else failed.
+        let out = verify_policy(
+            repo,
+            None,
+            Some(json!({"checks": ["test", "e2e"], "allow_skipped": ["e2e"]})),
+            vec![vec![
+                actions_run(3, "test", Some("success")),
+                actions_run(4, "e2e", Some("skipped")),
+            ]],
+        )
+        .await;
+        assert!(matches!(out, VerificationOutcome::Passed(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn wrong_revision_and_non_success_conclusions_are_rejected() {
+        for (field, value) in [
+            ("head_sha", json!("b".repeat(40))),
+            ("conclusion", json!("timed_out")),
+            ("conclusion", json!("action_required")),
+            ("conclusion", json!("startup_failure")),
+            ("conclusion", json!("neutral")),
+        ] {
+            let mut run = actions_run(1, "checks", Some("success"));
+            run[field] = value.clone();
+            let out = verify_policy(
+                "voltagecloud/auth-service",
+                Some(voltage_gate()),
+                None,
+                vec![vec![run]],
+            )
+            .await;
+            assert!(
+                matches!(&out, VerificationOutcome::StageFailed(_)),
+                "{field}={value} unexpectedly passed: {out:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn third_party_check_with_the_same_name_cannot_spoof_or_mask_actions() {
+        let third_party = |id: u64, conclusion: &str| {
+            json!({"id": id, "name": "CI Result", "app": {"id": 99}, "head_sha": "a".repeat(40),
+                   "status": "completed", "conclusion": conclusion})
+        };
+        // A newer third-party success does not supersede the failed Actions run.
+        let out = verify_policy(
+            "voltagecloud/buzz",
+            Some(voltage_gate()),
+            None,
+            vec![vec![
+                actions_run(1, "CI Result", Some("failure")),
+                third_party(2, "success"),
+            ]],
+        )
+        .await;
+        assert_eq!(failed_stage(&out), Some("CI Result"), "{out:?}");
+        // A third-party success alone never satisfies the Actions gate.
+        let report = crate::github::parse_commit_checks(
+            &json!({"check_runs": [third_party(5, "success")]}),
+            None,
+        );
+        assert!(report.actions_runs.is_empty());
+        let out = verify_policy(
+            "voltagecloud/buzz",
+            Some(voltage_gate()),
+            None,
+            vec![vec![third_party(5, "success")]],
+        )
+        .await;
+        assert_eq!(failed_stage(&out), Some("ci-missing"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn buzz_ci_result_success_on_the_exact_revision_passes() {
+        for gate in [voltage_gate(), ActionsCheckGate::from("CI Result")] {
+            let out = verify_policy(
+                "voltagecloud/buzz",
+                Some(gate),
+                None,
+                vec![vec![actions_run(1, "CI Result", Some("success"))]],
+            )
+            .await;
+            assert!(
+                matches!(&out, VerificationOutcome::Passed(Some(ev)) if ev.tail.contains("CI Result")),
+                "{out:?}"
+            );
+        }
+        // The target's own policy overrides the controller-wide gate.
+        let out = verify_policy(
+            "voltagecloud/buzz",
+            Some(voltage_gate()),
+            Some(json!(["CI Result", "deploy"])),
+            vec![vec![actions_run(1, "CI Result", Some("success"))]],
+        )
+        .await;
+        assert_eq!(failed_stage(&out), Some("ci-missing"), "{out:?}");
     }
 
     #[tokio::test]
@@ -2240,13 +2551,13 @@ mod remote_ci_tests {
     async fn remote_ci_verifier_polls_pending_then_passes() {
         let gh = Arc::new(ScriptedGitHub::new(vec![
             Ok(CommitChecksReport {
-                actions_successes: Default::default(),
+                actions_runs: Default::default(),
                 passed: vec!["fmt".into()],
                 pending: vec!["cargo test".into()],
                 failed: vec![],
             }),
             Ok(CommitChecksReport {
-                actions_successes: Default::default(),
+                actions_runs: Default::default(),
                 passed: vec!["fmt".into(), "cargo test".into()],
                 pending: vec![],
                 failed: vec![],
@@ -2288,7 +2599,7 @@ mod remote_ci_tests {
     #[tokio::test]
     async fn remote_ci_verifier_fails_fast_with_diagnostic_tail() {
         let gh = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport {
-            actions_successes: Default::default(),
+            actions_runs: Default::default(),
             passed: vec!["fmt".into()],
             pending: vec!["e2e".into()],
             failed: vec![FailedCheckDetail {
@@ -2377,7 +2688,7 @@ mod remote_ci_tests {
         assert!(matches!(out_strict, VerificationOutcome::StageFailed(_)));
 
         let gh_pending = Arc::new(ScriptedGitHub::new(vec![Ok(CommitChecksReport {
-            actions_successes: Default::default(),
+            actions_runs: Default::default(),
             passed: vec![],
             pending: vec!["build".into()],
             failed: vec![],
