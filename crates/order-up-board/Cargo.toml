@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 axum = "0.8.9"
 maud = { version = "0.27.0", features = ["axum"] }
+order-up-core = { path = "../order-up-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tokio = { version = "1.54.1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }

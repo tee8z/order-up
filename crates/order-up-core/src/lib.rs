@@ -8,6 +8,7 @@
 pub mod actor;
 pub mod amendments;
 pub mod assumptions;
+pub mod capacity;
 pub mod config;
 pub mod delivery;
 pub mod digest;
