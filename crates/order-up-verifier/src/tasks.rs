@@ -40,6 +40,9 @@ pub const MAX_WITNESS_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_WITNESS_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Total bytes accepted from `--list --format terse`.
 pub const MAX_WITNESS_LIST_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on the untracked-path listing used to detect planted witness source. A witness
+/// can create arbitrarily many files, so this enumeration is bounded and fails closed.
+pub const MAX_UNTRACKED_LIST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CODING_MINUTES: i64 = 45;
 
 fn crate_re() -> &'static Regex {
@@ -1114,7 +1117,35 @@ pub fn run_acceptance_tests_in_repo(
     // candidate ignore `tests/` and plant freely. Pre-existing untracked sources are
     // whitelisted by the baseline rather than rejected outright.
     let untracked_sources = |dir: &Path| -> Result<BTreeSet<String>> {
-        let out = git_out_in(dir, &["ls-files", "--others", "-z"])?;
+        // Buffering the whole listing would hand a witness an easy memory exhaustion: it
+        // controls how many files exist. Stream it under a hard bound and fail closed,
+        // because an unenumerable checkout cannot be shown to be free of planted source.
+        let mut child = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(dir)
+            .args(["ls-files", "--others", "-z"])
+            .env_clear()
+            .envs(env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("git ls-files --others produced no stdout pipe"))?;
+        let out = match read_bounded(pipe, MAX_UNTRACKED_LIST_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.context(format!(
+                    "The candidate checkout holds more than {MAX_UNTRACKED_LIST_BYTES} bytes \
+                     of untracked path names, so planted witness source cannot be ruled out"
+                )));
+            }
+        };
+        let status = child.wait()?;
+        ensure!(status.success(), "git ls-files --others failed");
         Ok(String::from_utf8_lossy(&out)
             .split('\0')
             .filter(|path| !path.is_empty() && is_compilable_source_path(path))

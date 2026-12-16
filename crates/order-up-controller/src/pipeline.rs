@@ -3399,11 +3399,16 @@ impl PipelineContext {
             // read as "no witnesses were required".
             //
             // The read is scoped to this generation, not the newest for the head, so a
-            // later execution's evidence cannot authorize this replay. Tasks that request
-            // no witnesses skip the read entirely and keep their prior replay behaviour,
-            // including when the database is unavailable.
+            // later execution's evidence cannot authorize this replay.
+            //
+            // A task that requests no witnesses still reads: the stored evidence is what
+            // a replaying attempt carries forward, and dropping it would let a later
+            // bootstrap verification overwrite real verification evidence. Only a task
+            // that names witnesses *depends* on the read to authorize the replay, so only
+            // there does a read error force a rerun; without names the read stays
+            // best-effort, exactly as it was before witnesses existed.
             let mut replayed_ev: Option<String> = None;
-            if verif_replayed && !acceptance_tests.is_empty() {
+            if verif_replayed {
                 match self
                     .db
                     .pr_evidence_records_at_generation(&run.id, run.attempt, head, generation)
@@ -3418,7 +3423,9 @@ impl PipelineContext {
                             "Could not read stored verifier evidence; rerunning verification \
                              instead of replaying receipts."
                         );
-                        verif_replayed = false;
+                        if !acceptance_tests.is_empty() {
+                            verif_replayed = false;
+                        }
                     }
                 }
             }

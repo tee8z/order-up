@@ -81,8 +81,15 @@ All of a run's witnesses share one writable checkout and build directory. After 
 witness, Order Up re-checks that the checkout still matches the signed commit: a moved
 `HEAD`, a modified tracked file, or a new untracked path Cargo could compile — a
 `tests/<name>.rs`, a manifest, a `build.rs` — fails the stage and names the test that
-left it. Ignored files count, because `.gitignore` is itself tracked. One witness
-therefore cannot supply a later witness's missing test.
+left it. Ignored files count, because `.gitignore` is itself tracked.
+
+That catches a witness planting another witness's source directly, but it is not
+isolation and does not claim to be. Two routes survive it. A tracked `build.rs` can
+generate a test from a file the filter does not read as source — a fixture an earlier
+witness wrote — so the generated test appears without any untracked `.rs` ever existing.
+Build artifacts in the shared target directory are likewise unchecked. Both require the
+candidate's own tracked code to cooperate, which is exactly what a reviewer is reading
+the diff for.
 
 What remains is the verdict itself: it is read from the test process's own standard
 output, which a registered test can write directly before exiting successfully, without
