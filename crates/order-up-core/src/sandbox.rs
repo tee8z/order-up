@@ -15,6 +15,15 @@ pub struct WorkerTaskHandle {
     pub sandbox_name: Option<String>,
 }
 
+/// Persisted before POST. A stable task name identifies a dispatch, while
+/// this marker distinguishes independent creates for that same name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCreate {
+    pub namespace: String,
+    pub template: String,
+    pub marker: uuid::Uuid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxAttempt {
     pub task_id: String,
@@ -22,6 +31,13 @@ pub struct SandboxAttempt {
     pub request: Value,
     pub started_at_ns: i64,
     pub lease_expires_at_ns: i64,
+    /// Legacy bound attempts recover by their Kubernetes UID alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<SandboxCreate>,
+    /// An interrupted create can outlive its caller. Recover this intent only
+    /// to release its claim, never to accept a late worker result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_requested: bool,
     pub claim: Option<WorkerTaskHandle>,
     pub claimed_at_ns: Option<i64>,
 }
@@ -60,6 +76,11 @@ pub const PLACEMENT_REFRESH_NS: i64 = 60_000_000_000;
 
 #[derive(Debug, Clone)]
 pub enum SandboxUpdate {
+    /// Durable intent, committed before the create request leaves the owner.
+    /// The attempt has no claim yet. Its stable claim name lets recovery find
+    /// a claim whose create response was lost, ambiguous or interrupted.
+    Intent,
+    CancelRequested,
     Claimed,
     Observed {
         placement: SandboxPlacement,

@@ -17,6 +17,7 @@ use order_up_core::capacity::{
     CapacityLimits, CapacityScope, CapacityUsage, CapacityVerdict, CapacityView, ReservationLedger,
     ReserveOutcome, ReserveRequest,
 };
+use order_up_core::sandbox::SandboxCreate;
 use order_up_core::OrderUpError;
 use order_up_db::{OrderUpWriteDb, OrderWriteError};
 use serde::{Deserialize, Serialize};
@@ -313,9 +314,23 @@ impl<B: RemoteExecutionBackend + ClusterCapacitySource> RemoteExecutionBackend
         self.client.poll_verifier(handle).await
     }
 
+    fn verifier_namespace(&self) -> &str {
+        self.client.verifier_namespace()
+    }
+
+    async fn find_verifier(
+        &self,
+        create: &SandboxCreate,
+        task: &SandboxTask,
+        deadline: OffsetDateTime,
+    ) -> AdapterResult<Option<WorkerTaskHandle>> {
+        // Adoption keeps the original hold. A missing claim leaves it to expire.
+        self.client.find_verifier(create, task, deadline).await
+    }
+
     async fn spawn_verifier(
         &self,
-        template: &str,
+        create: &SandboxCreate,
         task: &SandboxTask,
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle> {
@@ -352,7 +367,7 @@ impl<B: RemoteExecutionBackend + ClusterCapacitySource> RemoteExecutionBackend
         };
         // Start the real POST first. If it finishes before the sample, drop
         // observation immediately so shadow I/O never delays claim creation.
-        let mut spawn = self.client.spawn_verifier(template, task, deadline);
+        let mut spawn = self.client.spawn_verifier(create, task, deadline);
         let result = tokio::select! {
             biased;
             result = &mut spawn => result,

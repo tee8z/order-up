@@ -2144,6 +2144,369 @@ async fn history_cites_scoped_pr_evidence_without_agent_attempts() {
 }
 
 #[tokio::test]
+async fn verifier_pass_and_start_require_the_current_uncancelled_candidate() {
+    use order_up_core::land_queue::{VerificationReceiptSource, VerificationTier};
+    use order_up_db::RecordVerificationReceiptRequest;
+
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("runs.sqlite3"), 32, None)
+        .await
+        .unwrap();
+    for (number, case) in ["queued_stop", "running_stop", "stale", "pass"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = db
+            .insert_run(sample_run_req(
+                301 + number as i64,
+                case,
+                "verification_queued",
+            ))
+            .await
+            .unwrap()
+            .run_id;
+        db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            base: Some("a".repeat(40)),
+            head: Some("b".repeat(40)),
+            tree: Some("c".repeat(40)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let read = db.read_handle();
+        let run = read.run_by_id(&id).await.unwrap().unwrap();
+        let event = |stage: &str| RecordRunEventRequest {
+            run_id: id.clone(),
+            stage: stage.into(),
+            summary: stage.into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: true,
+        };
+        let start = || {
+            db.begin_verification(
+                RecordVerifierExecutionRequest {
+                    run_id: id.clone(),
+                    attempt: run.attempt,
+                    generation: 1,
+                    identity: verifier_identity(&run),
+                    inputs_json: "{}".into(),
+                },
+                event("checking"),
+            )
+        };
+        if case == "queued_stop" {
+            db.request_cancel(id.clone()).await.unwrap();
+        }
+        assert_eq!(start().await.unwrap().is_some(), case != "queued_stop");
+        assert!(start().await.unwrap().is_none());
+        if case == "running_stop" {
+            db.request_cancel(id.clone()).await.unwrap();
+        }
+        if case == "stale" {
+            db.update_run_fields(UpdateRunFieldsRequest {
+                run_id: id.clone(),
+                head: Some("d".repeat(40)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let pass = || {
+            db.complete_verification_pass(
+                verifier_identity(&run),
+                Some((1, r#"{"phase":"verification","passed":true}"#.into())),
+                RecordRoundRequest {
+                    run_id: id.clone(),
+                    attempt: run.attempt,
+                    round: 1,
+                    kind: "full".into(),
+                    head: run.head.clone(),
+                    started: "2026-12-09T18:00:00Z".into(),
+                    finished: None,
+                    outcome: Some("pass".into()),
+                    detail: None,
+                    reviewer_provider: None,
+                },
+                event("review_queued"),
+                Some(RecordVerificationReceiptRequest {
+                    target_id: run.target_id.clone(),
+                    repository: "example/demo".into(),
+                    base_sha: run.base.clone().unwrap(),
+                    commit_sha: run.head.clone().unwrap(),
+                    tree_sha: run.tree.clone().unwrap(),
+                    policy_hash: run.stage_hash.clone().unwrap(),
+                    profile_hash: run.profile_hash.clone(),
+                    tier: VerificationTier::Pr,
+                    source: VerificationReceiptSource::Pipeline,
+                    patch_id: None,
+                    changed_paths: vec![],
+                    passed_stages: vec!["test".into()],
+                    scope_json: "{}".into(),
+                    run_id: Some(id.clone()),
+                    pr_number: None,
+                }),
+            )
+        };
+        assert_eq!(pass().await.unwrap().is_some(), case == "pass");
+        assert!(pass().await.unwrap().is_none());
+        let actual = read.run_by_id(&id).await.unwrap().unwrap();
+        let expected_stage = match case {
+            "pass" => "review_queued",
+            "stale" => "checking",
+            _ => "cancelled",
+        };
+        assert_eq!(actual.stage, expected_stage);
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM verifier_executions WHERE run_id = ?1),
+                    (SELECT count(*) FROM verifier_results WHERE run_id = ?1),
+                    (SELECT count(*) FROM rounds WHERE run_id = ?1),
+                    (SELECT count(*) FROM verification_receipts WHERE run_id = ?1)",
+        )
+        .bind(&id)
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+        let written = i64::from(case == "pass");
+        assert_eq!(
+            counts,
+            (i64::from(case != "queued_stop"), written, written, written),
+            "{case}"
+        );
+    }
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn verifier_stop_fences_late_creates_and_results_but_allows_uid_cleanup() {
+    use order_up_core::sandbox::{
+        SandboxAttempt, SandboxCompletion, SandboxCreate, SandboxDisposition, SandboxUpdate,
+        WorkerTaskHandle,
+    };
+    use serde_json::json;
+
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("runs.sqlite3"), 32, None)
+        .await
+        .unwrap();
+    let read = db.read_handle();
+    let id = db
+        .insert_run(sample_run_req(303, "STOP-1", "checking"))
+        .await
+        .unwrap()
+        .run_id;
+    let other = db
+        .insert_run(sample_run_req(304, "STOP-2", "checking"))
+        .await
+        .unwrap()
+        .run_id;
+    let now = db.now().unix_timestamp_nanos() as i64;
+    let intent = |task: &str, run_id: &str| SandboxAttempt {
+        task_id: task.into(),
+        request: json!({
+            "run_id": run_id, "attempt": 1, "phase": "quick", "repository": "example/demo",
+            "head": "a".repeat(40), "base": "b".repeat(40),
+            "stage_hash": "c".repeat(64), "profile_hash": "d".repeat(64)
+        }),
+        started_at_ns: now,
+        lease_expires_at_ns: now + 120_000_000_000,
+        create: Some(SandboxCreate {
+            namespace: "kitchen".into(),
+            template: "verify".into(),
+            marker: Uuid::new_v4(),
+        }),
+        cancel_requested: false,
+        claim: None,
+        claimed_at_ns: None,
+    };
+    let mut active = intent("verify-active", &id);
+    let sibling = intent("verify-sibling", &other);
+    for attempt in [&active, &sibling] {
+        db.record_sandbox_update(attempt.clone(), SandboxUpdate::Intent)
+            .await
+            .unwrap();
+    }
+    db.request_cancel(id.clone()).await.unwrap();
+    db.request_cancel(id.clone()).await.unwrap();
+    assert!(
+        read.sandbox_receipt(&active.task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .cancel_requested
+    );
+    assert_eq!(
+        read.sandbox_receipt(&sibling.task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        sibling
+    );
+    for stale in [active.clone(), intent("verify-next", &id)] {
+        assert!(db
+            .record_sandbox_update(stale, SandboxUpdate::Intent)
+            .await
+            .is_err());
+    }
+    // The POST returned after the stop. A stale caller can still bind the
+    // exact UID for cleanup, but can neither clear the stop nor commit a pass.
+    active.claimed_at_ns = Some(now + 1);
+    active.claim = Some(WorkerTaskHandle {
+        namespace: "kitchen".into(),
+        claim_name: format!("worker-{}", active.task_id),
+        claim_uid: Some(Uuid::new_v4().to_string()),
+        task_id: active.task_id.clone(),
+        sandbox_name: None,
+    });
+    db.record_sandbox_update(active.clone(), SandboxUpdate::Claimed)
+        .await
+        .unwrap();
+    let mut result = SandboxCompletion {
+        outcome: SandboxDisposition::Passed,
+        observed_at_ns: now + 2,
+        worker: None,
+        node_name: None,
+        exit_code: Some(0),
+        evidence: Some(json!({"passed":true})),
+    };
+    assert!(db
+        .record_sandbox_update(active.clone(), SandboxUpdate::Finished(result.clone()))
+        .await
+        .is_err());
+    result.outcome = SandboxDisposition::Cancelled;
+    result.exit_code = None;
+    result.evidence = None;
+    db.record_sandbox_update(active.clone(), SandboxUpdate::Finished(result.clone()))
+        .await
+        .unwrap();
+    db.record_sandbox_update(active.clone(), SandboxUpdate::Released)
+        .await
+        .unwrap();
+    let (saved, completion, released) = read
+        .sandbox_receipt(&active.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.cancel_requested);
+    assert_eq!(completion, Some(result));
+    assert!(released.is_some());
+    db.settle_stops(HashSet::from([id.clone()])).await.unwrap();
+    assert_eq!(
+        read.run_by_id(&id).await.unwrap().unwrap().stage,
+        "checking"
+    );
+    db.settle_stops(HashSet::new()).await.unwrap();
+    assert_eq!(
+        read.run_by_id(&id).await.unwrap().unwrap().stage,
+        "cancelled"
+    );
+    assert_eq!(
+        read.run_by_id(&other).await.unwrap().unwrap().stage,
+        "checking"
+    );
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn verifier_deferral_requeues_only_the_current_uncancelled_attempt() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+    let id = db
+        .insert_run(sample_run_req(229, "VERIFY-1", "checking"))
+        .await
+        .unwrap()
+        .run_id;
+    let read = db.read_handle();
+    let expected = read.run_by_id(&id).await.unwrap().unwrap();
+    let until = (db.now().unix_timestamp() + 30) as f64;
+    let mut stale_attempt = expected.clone();
+    stale_attempt.attempt += 1;
+    let mut stale_candidate = expected.clone();
+    stale_candidate.head = Some("a".repeat(40));
+    for stale in [stale_attempt, stale_candidate] {
+        db.record_verifier_deferral(stale, until, "stale".into())
+            .await
+            .unwrap();
+        assert!(db.verifier_deferrals().await.unwrap().is_empty());
+        assert_eq!(read.run_by_id(&id).await.unwrap().unwrap(), expected);
+    }
+
+    db.record_verifier_deferral(expected.clone(), until, "waiting for capacity".into())
+        .await
+        .unwrap();
+    // A late delivery after the stage transition must not extend the wait.
+    db.record_verifier_deferral(expected, until + 30.0, "duplicate".into())
+        .await
+        .unwrap();
+    let queued = read.run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(queued.stage, "verification_queued");
+    assert_eq!(queued.attempt, 1);
+    assert_eq!(queued.summary, "waiting for capacity");
+    let deadlines = BTreeMap::from([((id, 1), until)]);
+    assert_eq!(db.verifier_deferrals().await.unwrap(), deadlines);
+
+    let stopped = db
+        .insert_run(sample_run_req(230, "VERIFY-2", "checking"))
+        .await
+        .unwrap()
+        .run_id;
+    let expected = read.run_by_id(&stopped).await.unwrap().unwrap();
+    db.request_cancel(stopped.clone()).await.unwrap();
+    db.record_verifier_deferral(expected, until, "waiting for capacity".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        read.run_by_id(&stopped).await.unwrap().unwrap().stage,
+        "cancelled"
+    );
+    assert_eq!(db.verifier_deferrals().await.unwrap(), deadlines);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn verifier_deferral_rolls_back_deadline_when_stage_change_fails() {
+    use sqlx::ConnectOptions as _;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+    let id = db
+        .insert_run(sample_run_req(229, "VERIFY-1", "checking"))
+        .await
+        .unwrap()
+        .run_id;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_requeue BEFORE UPDATE OF stage ON runs
+         WHEN NEW.stage = 'verification_queued'
+         BEGIN SELECT RAISE(ABORT, 'forced requeue failure'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+
+    let read = db.read_handle();
+    let expected = read.run_by_id(&id).await.unwrap().unwrap();
+    let until = (db.now().unix_timestamp() + 30) as f64;
+    let err = db
+        .record_verifier_deferral(expected.clone(), until, "waiting for capacity".into())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("forced requeue failure"), "{err}");
+    assert!(db.verifier_deferrals().await.unwrap().is_empty());
+    assert_eq!(read.run_by_id(&id).await.unwrap().unwrap(), expected);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
 async fn verifier_results_and_executions_refuse_terminal_state_regression() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("verifier-guard.sqlite3");

@@ -112,6 +112,11 @@ function kitchen() {
     local_kubectl -n "$ns" --as="system:serviceaccount:$ns:controller" "$@"
 }
 
+function wait_for_quota() {
+    local ns=$1 field=$2 expected=$3
+    local_kubectl -n "$ns" wait --for=jsonpath="{.status.$field.count/sandboxclaims\.extensions\.agents\.x-k8s\.io}=$expected" resourcequota/workers --timeout=40s
+}
+
 function prepare_kitchen() {
     local ns=$1
     local_kubectl create namespace "$ns"
@@ -124,12 +129,12 @@ function prepare_kitchen() {
         local_kubectl -n "$ns" create rolebinding "$role" --role="$role" --serviceaccount="$ns:controller"
     done
     local_kubectl -n "$ns" apply -f storage.yaml -f workers.yaml -f owner.yaml
-    local_kubectl -n "$ns" wait --for=jsonpath='{.status.used.count/sandboxclaims\.extensions\.agents\.x-k8s\.io}'=0 resourcequota/workers --timeout=40s
+    wait_for_quota "$ns" used 0
     kitchen "$ns" get pods -l app=verifier -o json | jq -e '.items|length==0' >/dev/null
 }
 
 function submit_claim() {
-    local ns=$1 claim=$2 other=$3 mirror_ip other_ip
+    local ns=$1 claim=$2 other=$3 hold=${4:-false} mirror_ip other_ip
     mirror_ip=$(local_kubectl -n "$ns" get pod owner -o jsonpath='{.status.podIP}')
     other_ip=$(local_kubectl -n "$other" get pod owner -o jsonpath='{.status.podIP}')
     [[ -n $mirror_ip && -n $other_ip && $mirror_ip != "$other_ip" ]]
@@ -143,6 +148,7 @@ spec:
   warmPoolRef: {name: verify}
   env:
     - {name: ORDER_UP_VERIFY, containerName: verifier, value: "$ns-result"}
+    - {name: HOLD_FOR_CANCEL, containerName: verifier, value: "$hold"}
     - {name: MIRROR, containerName: verifier, value: "$mirror_ip"}
     - {name: OTHER, containerName: verifier, value: "$other_ip"}
   additionalPodMetadata:
@@ -152,6 +158,14 @@ spec:
     shutdownPolicy: Delete
     ttlSecondsAfterFinished: 240
 YAML
+}
+
+function expect_quota_refusal() {
+    if submit_claim "$@" 2>"$tmp/quota"; then
+        echo "quota not enforced" >&2
+        return 1
+    fi
+    grep -q 'exceeded quota' "$tmp/quota" || { cat "$tmp/quota" >&2; return 1; }
 }
 
 function validate_kitchen() {
@@ -164,11 +178,7 @@ function validate_kitchen() {
         fi
         grep -q 'Forbidden' "$tmp/denied" || { cat "$tmp/denied" >&2; return 1; }
     done
-    if submit_claim "$ns" overflow "$other" 2>"$tmp/quota"; then
-        echo "quota not enforced" >&2
-        return 1
-    fi
-    grep -q 'exceeded quota' "$tmp/quota" || { cat "$tmp/quota" >&2; return 1; }
+    expect_quota_refusal "$ns" overflow "$other"
     kitchen "$ns" wait --for=create pods -l "$task_label=task" --timeout=50s
     kitchen "$ns" wait --for=jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' pods -l "$task_label=task" --timeout=80s
     local sandbox message
@@ -188,9 +198,63 @@ function validate_kitchen() {
     echo "PASS $ns isolation, quota, Git fetch and cold result"
 }
 
+function wait_for_live_worker() {
+    local ns=$1 claim=$2
+    kitchen "$ns" wait --for=create pods -l "$task_label=$claim" --timeout=50s
+    kitchen "$ns" wait --for=condition=Ready pods -l "$task_label=$claim" --timeout=40s
+}
+
+# Check every slot is still running and return the identities outside the slot being replaced.
+function surviving_workers() {
+    local ns=$1 limit=$2 exclude=$3
+    kitchen "$ns" get pods -l app=verifier -o json |
+        jq -ce --arg label "$task_label" --arg exclude "$exclude" --argjson limit "$limit" '
+            .items | select(length == $limit and all(.[];
+                .metadata.deletionTimestamp == null and .status.containerStatuses[0].state.running != null)) |
+            map(select(.metadata.labels[$label] != $exclude) | .metadata.uid) |
+            select(length == $limit - 1) | sort'
+}
+
+function exercise_quota_recovery() {
+    local ns=$1 other=$2 limit=$3 i survivors after
+    local_kubectl -n "$ns" patch resourcequota workers --type=merge \
+        -p '{"spec":{"hard":{"count/sandboxclaims.extensions.agents.x-k8s.io":"'"$limit"'"}}}'
+    wait_for_quota "$ns" hard "$limit"
+    for ((i=1; i<=limit; i++)); do
+        submit_claim "$ns" "slot-$i" "$other" true
+    done
+    for ((i=1; i<=limit; i++)); do
+        wait_for_live_worker "$ns" "slot-$i"
+    done
+    expect_quota_refusal "$ns" waiting "$other" true
+    survivors=$(surviving_workers "$ns" "$limit" slot-1)
+    kitchen "$ns" delete sandboxclaims/worker-slot-1 --cascade=foreground --timeout=60s
+    kitchen "$ns" wait --for=delete pods -l "$task_label=slot-1" --timeout=60s
+    wait_for_quota "$ns" used "$((limit-1))"
+
+    # The fixture retries the same refused request once the API reports a free slot.
+    submit_claim "$ns" waiting "$other" true
+    wait_for_live_worker "$ns" waiting
+    wait_for_quota "$ns" used "$limit"
+    after=$(surviving_workers "$ns" "$limit" waiting)
+    [[ $after == "$survivors" ]]
+
+    # Delete only expected claims so an extra dispatch would fail the drain check.
+    local -a remaining=(worker-waiting)
+    for ((i=2; i<=limit; i++)); do
+        remaining+=("worker-slot-$i")
+    done
+    kitchen "$ns" delete sandboxclaims "${remaining[@]}" --cascade=foreground --timeout=60s
+    kitchen "$ns" wait --for=delete pods -l app=verifier --timeout=60s
+    wait_for_quota "$ns" used 0
+    local_kubectl -n "$ns" get pods,sandboxes,sandboxclaims -o json |
+        jq -e '.items | length == 1 and .[0].kind == "Pod" and .[0].metadata.name == "owner"' >/dev/null
+    echo "PASS $ns quota $limit, live cancellation, waiting claim retry and drain"
+}
+
 function fixture_diagnostics() {
     trap - ERR
-    local_kubectl get pods,sandboxclaims,sandboxes -A || true
+    local_kubectl get pods,sandboxclaims,sandboxes,resourcequotas -A || true
     local_kubectl get sandboxclaims -A -o json | jq -r '.items[] | .status.conditions[]? | [.reason,.message] | @tsv' || true
     for ns in kitchen-a kitchen-b; do
         local_kubectl -n "$ns" logs owner -c seed --tail=4 2>/dev/null || true
@@ -223,4 +287,6 @@ for kitchen_id in kitchen-a kitchen-b; do
     [[ $result == "$kitchen_id-result" ]]
     echo "PASS $kitchen_id independent PVC after pod replacement"
 done
+exercise_quota_recovery kitchen-a kitchen-b 4
+exercise_quota_recovery kitchen-a kitchen-b 2
 echo "PASS two kitchens drained at ${SECONDS}s"

@@ -647,12 +647,28 @@ impl OrderUpWriteDb {
         &self,
         exec: RecordVerifierExecutionRequest,
         event: RecordRunEventRequest,
-    ) -> std::result::Result<RunRow, OrderWriteError> {
+    ) -> std::result::Result<Option<RunRow>, OrderWriteError> {
+        if event.run_id != exec.run_id
+            || self
+                .controller
+                .current_verification(
+                    conn,
+                    &exec.run_id,
+                    exec.attempt,
+                    &exec.identity,
+                    "verification_queued",
+                    now,
+                )
+                .await?
+                .is_none()
+        {
+            return Ok(None);
+        }
         self.controller
             .record_verifier_execution(conn, &exec)
             .await?;
         let row = self.controller.record_run_event(conn, &event, now).await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     /// Atomically records verifier output (when present), the passing `full` round,
@@ -660,11 +676,42 @@ impl OrderUpWriteDb {
     #[sole_writer::write(conn, now)]
     pub async fn complete_verification_pass(
         &self,
+        identity: String,
         verifier_result: Option<(i64, String)>,
         mut round: RecordRoundRequest,
         event: RecordRunEventRequest,
         receipt: Option<RecordVerificationReceiptRequest>,
-    ) -> std::result::Result<RunRow, OrderWriteError> {
+    ) -> std::result::Result<Option<RunRow>, OrderWriteError> {
+        let Some(run) = self
+            .controller
+            .current_verification(
+                conn,
+                &round.run_id,
+                round.attempt,
+                &identity,
+                "checking",
+                now,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if event.run_id != run.id
+            || round.head != run.head
+            || receipt.as_ref().is_some_and(|r| {
+                r.run_id.as_deref() != Some(run.id.as_str())
+                    || r.target_id != run.target_id
+                    || r.profile_hash != run.profile_hash
+                    || Some(r.policy_hash.as_str()) != run.stage_hash.as_deref()
+                    || Some(r.base_sha.as_str()) != run.base.as_deref()
+                    || Some(r.commit_sha.as_str()) != run.head.as_deref()
+                    || Some(r.tree_sha.as_str()) != run.tree.as_deref()
+            })
+        {
+            return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                "verification evidence does not match the current candidate".to_owned(),
+            )));
+        }
         if let Some((generation, result_json)) = verifier_result {
             self.controller
                 .record_verifier_result(
@@ -686,7 +733,7 @@ impl OrderUpWriteDb {
                 .await?;
         }
         let row = self.controller.record_run_event(conn, &event, now).await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     #[sole_writer::write(conn, now)]
@@ -840,15 +887,16 @@ impl OrderUpWriteDb {
             .await
     }
 
-    #[sole_writer::write(conn)]
+    /// Atomically defer the current verification and requeue its attempt.
+    #[sole_writer::write(conn, now)]
     pub async fn record_verifier_deferral(
         &self,
-        run_id: String,
-        attempt: i64,
+        expected: RunRow,
         until_unix: f64,
+        summary: String,
     ) -> std::result::Result<(), OrderWriteError> {
         self.controller
-            .record_verifier_deferral(conn, &run_id, attempt, until_unix)
+            .record_verifier_deferral(conn, &expected, until_unix, summary, now)
             .await
     }
 

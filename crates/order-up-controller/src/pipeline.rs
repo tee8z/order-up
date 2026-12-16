@@ -6,7 +6,7 @@
 //! publishing -> pr_open`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use order_up_adapters::cluster::SandboxControl;
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
+use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
@@ -460,6 +461,7 @@ pub(crate) async fn sandbox_status(
         let description = match state {
             "success" => "Configured sandbox checks passed",
             "pending" => "Running sandbox checks",
+            "error" => "Sandbox infrastructure unavailable. Retry verification.",
             _ => "Sandbox verification failed",
         };
         if let Err(error) = github
@@ -1501,6 +1503,34 @@ impl PipelineContext {
         };
 
         if let Err(err) = outcome {
+            if run.stage == "verification_queued" && self.config.sandbox_verification() {
+                let deferral = match err.downcast_ref::<AdapterError>() {
+                    Some(AdapterError::SandboxInfra {
+                        retry_after,
+                        message,
+                    }) => {
+                        let secs = retry_after.as_secs().max(1);
+                        Some((secs, format!(
+                            "{message}. Verification retries in {secs}s without consuming an attempt."
+                        )))
+                    }
+                    // The writer settles an owner stop, ignores stale work and
+                    // requeues a shutdown interruption of a still-current run.
+                    Some(AdapterError::Cancelled { .. }) => Some((
+                        0,
+                        "Sandbox verification interrupted. Retrying the same attempt.".into(),
+                    )),
+                    _ => None,
+                };
+                if let Some((delay, summary)) = deferral {
+                    let until = self
+                        .db
+                        .now()
+                        .unix_timestamp()
+                        .saturating_add_unsigned(delay) as f64;
+                    return self.defer_verification(run, until, summary, &cancel).await;
+                }
+            }
             let msg: String = err.to_string().chars().take(3000).collect();
             // Re-read the run's current stage and publication claim from DB: a failure
             // in `step_publish` starting from `publish_queued` may have already claimed
@@ -2677,6 +2707,103 @@ impl PipelineContext {
         Ok(())
     }
 
+    async fn defer_verification(
+        &self,
+        run: &RunRow,
+        until: f64,
+        summary: String,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        let summary: String = summary.chars().take(3000).collect();
+        loop {
+            match self
+                .db
+                .record_verifier_deferral(run.clone(), until, summary.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                // The writer did not admit this operation. Retain the lane until
+                // the guarded transition commits or startup recovery takes over.
+                Err(err) if err.is_unavailable() => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return Err(err.into()),
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(run_id = %run.id, %err, "Failed to defer verification");
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
+    async fn ensure_sandbox_current(&self, run: &RunRow) -> Result<()> {
+        let current = self
+            .db
+            .read_handle()
+            .run_by_id(&run.id)
+            .await
+            .map_err(|err| AdapterError::SandboxInfra {
+                retry_after: Duration::from_secs(5),
+                message: format!("Cannot confirm sandbox ownership: {err}"),
+            })?;
+        if !current.is_some_and(|row| {
+            row.stage == "checking"
+                && !row.is_cancelled()
+                && row.attempt == run.attempt
+                && verifier_identity(&row) == verifier_identity(run)
+        }) {
+            return Err(AdapterError::Cancelled {
+                operation: "sandbox verification".into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The owner stop is durable and can arrive outside the controller RPC.
+    /// Cancel only this worker and let it journal its outcome and release the UID.
+    async fn run_verification_phase(
+        &self,
+        run: &RunRow,
+        request: &VerifierRequest,
+        log: &Path,
+        limits: VerifierLimits,
+        shutdown: &CancellationToken,
+    ) -> Result<VerificationOutcome> {
+        if !self.config.sandbox_verification() {
+            return Ok(self
+                .verifier
+                .run(request, log, limits, shutdown.clone())
+                .await?);
+        }
+        self.ensure_sandbox_current(run).await?;
+        let token = shutdown.child_token();
+        let worker = self.verifier.run(request, log, limits, token.clone());
+        tokio::pin!(worker);
+        let stop = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Err(err) = self.ensure_sandbox_current(run).await {
+                    break err;
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            result = &mut worker => result,
+            err = stop => {
+                token.cancel();
+                let _ = worker.await;
+                return Err(err);
+            }
+        };
+        // A stop can land while the verifier journals a verdict or deletes the
+        // claim. Check again before emitting status or launching another gate.
+        self.ensure_sandbox_current(run).await?;
+        Ok(outcome?)
+    }
+
     /// `verification_queued -> checking -> review_queued` (or `done` for branch stage runs).
     async fn step_verify(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
         let base = run
@@ -2817,7 +2944,8 @@ impl PipelineContext {
                 expected_stages.join(", ")
             )
         };
-        self.db
+        if self
+            .db
             .begin_verification(
                 RecordVerifierExecutionRequest {
                     run_id: run.id.clone(),
@@ -2835,11 +2963,18 @@ impl PipelineContext {
                     emit_outbox: false,
                 },
             )
-            .await?;
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
 
         let status_profile =
             target_profile.filter(|_| run.stage_id.is_empty() && has_base_verification_gate);
         if let Some(profile) = status_profile {
+            if self.config.sandbox_verification() {
+                self.ensure_sandbox_current(run).await?;
+            }
             sandbox_status(&self.config, self.github.as_ref(), profile, head, "pending").await;
         }
         base_payload.insert("run_id".into(), json!(run.id));
@@ -2971,12 +3106,12 @@ impl PipelineContext {
                     payload: base_payload.clone(),
                 };
                 let quick_outcome = self
-                    .verifier
-                    .run(
+                    .run_verification_phase(
+                        run,
                         &quick_req,
                         &log_path,
                         self.config.verifier_limits(&quick_stages),
-                        cancel.clone(),
+                        &cancel,
                     )
                     .await?;
                 let quick_elapsed_u64 =
@@ -3282,12 +3417,12 @@ impl PipelineContext {
                 };
 
                 let outcome = self
-                    .verifier
-                    .run(
+                    .run_verification_phase(
+                        run,
                         &req,
                         &log_path,
                         self.config.verifier_limits(&stages_to_run),
-                        cancel.clone(),
+                        &cancel,
                     )
                     .await?;
                 let verif_elapsed_u64 =
@@ -3612,12 +3747,12 @@ impl PipelineContext {
                         payload: rp_payload,
                     };
                     let rp_outcome = self
-                        .verifier
-                        .run(
+                        .run_verification_phase(
+                            run,
                             &rp_req,
                             &log_path,
                             VerifierLimits::default(),
-                            cancel.clone(),
+                            &cancel,
                         )
                         .await?;
                     let rp_elapsed_ms = rp_timer.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -3775,8 +3910,13 @@ impl PipelineContext {
                     payload: base_payload,
                 };
                 let bv_outcome = self
-                    .verifier
-                    .run(&bv_req, &log_path, VerifierLimits::default(), cancel)
+                    .run_verification_phase(
+                        run,
+                        &bv_req,
+                        &log_path,
+                        VerifierLimits::default(),
+                        &cancel,
+                    )
                     .await?;
                 let bv_finished = format_utc_seconds(self.db.now());
                 match bv_outcome {
@@ -3948,8 +4088,10 @@ impl PipelineContext {
             None
         };
         let publish_status = receipt_req.is_some();
-        self.db
+        let committed = self
+            .db
             .complete_verification_pass(
+                verifier_identity(run),
                 verifier_result,
                 RecordRoundRequest {
                     run_id: run.id.clone(),
@@ -3967,7 +4109,7 @@ impl PipelineContext {
                 receipt_req,
             )
             .await?;
-        if let Some(profile) = status_profile.filter(|_| publish_status) {
+        if let Some(profile) = status_profile.filter(|_| publish_status && committed.is_some()) {
             sandbox_status(&self.config, self.github.as_ref(), profile, head, "success").await;
         }
         Ok(())

@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::verifier::{SandboxPoll, SandboxResult, SandboxTask};
-use order_up_core::sandbox::SandboxPlacement;
+use order_up_core::sandbox::{SandboxCreate, SandboxPlacement};
 
 pub const DEFAULT_K8S_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 pub const DEFAULT_K8S_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
@@ -41,6 +41,7 @@ pub const SANDBOX_API_GROUP: &str = "apis/agents.x-k8s.io/v1beta1";
 pub const WORKER_CLAIM_API_GROUP: &str = "apis/extensions.agents.x-k8s.io/v1beta1";
 pub const DEFAULT_WORKER_POOL: &str = "agent-worker";
 pub const WORKER_TASK_LABEL: &str = "voltage.cloud/worker-task";
+const CREATE_MARKER_LABEL: &str = "order-up.dev/create";
 const VERIFIER_TASK_LABEL: &str = "sandbox.users.io/order-up-verification";
 pub const AGENT_CONTAINER_NAME: &str = "agent";
 
@@ -307,17 +308,36 @@ pub trait RemoteExecutionBackend: Send + Sync {
     /// Delete only the verifier claim this task created.
     async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()>;
 
+    /// Namespace pinned in the durable intent before claim creation.
+    fn verifier_namespace(&self) -> &str;
+
     /// Separate from coding-worker inputs so the public spawn endpoint cannot
     /// override admission, template, or command for a verification claim.
     async fn spawn_verifier(
         &self,
-        template: &str,
+        create: &SandboxCreate,
         task: &SandboxTask,
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle>;
 
     /// Read the bound verifier pod’s placement or its trusted terminal result.
     async fn poll_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<SandboxPoll>;
+
+    /// Find the claim for `task` by its stable name after a lost, ambiguous
+    /// or interrupted create. `Ok(None)` means no claim has that name. A claim
+    /// whose ownership labels differ is a conflict: never adopt or delete it.
+    /// Backends that cannot look up a claim fail closed, so an unbound intent
+    /// stays pending instead of being treated as never created.
+    async fn find_verifier(
+        &self,
+        _create: &SandboxCreate,
+        _task: &SandboxTask,
+        _deadline: OffsetDateTime,
+    ) -> AdapterResult<Option<WorkerTaskHandle>> {
+        Err(AdapterError::unavailable(
+            "verifier claim lookup unsupported",
+        ))
+    }
 }
 
 /// Configuration for [`KubernetesClusterClient`].
@@ -692,6 +712,10 @@ impl SandboxControl for KubernetesClusterClient {
 
 #[async_trait]
 impl RemoteExecutionBackend for KubernetesClusterClient {
+    fn verifier_namespace(&self) -> &str {
+        &self.namespace
+    }
+
     async fn spawn_worker(&self, req: &WorkerTaskRequest) -> AdapterResult<WorkerTaskHandle> {
         validate_worker_task_id(&req.task_id)?;
         if !matches!(req.runtime.as_str(), "claude" | "codex") {
@@ -761,11 +785,15 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
 
     async fn spawn_verifier(
         &self,
-        template: &str,
+        create: &SandboxCreate,
         task: &SandboxTask,
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle> {
         validate_worker_task_id(&task.task_id)?;
+        if create.namespace != self.namespace {
+            return Err(AdapterError::refused(None, "wrong verifier namespace"));
+        }
+        let template = create.template.as_str();
         validate_k8s_dns_label(template, "remote_verifier_template")?;
         if template == self.worker_pool {
             return Err(AdapterError::refused(
@@ -776,12 +804,18 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         let shutdown = deadline
             .format(&Rfc3339)
             .map_err(|e| AdapterError::malformed(format!("format shutdownTime: {e}")))?;
+        let mut labels = serde_json::Map::new();
+        labels.insert(WORKER_TASK_LABEL.into(), json!(task.task_id));
+        labels.insert(CREATE_MARKER_LABEL.into(), json!(create.marker));
+        for (key, value) in task.labels() {
+            labels.insert(key, json!(value));
+        }
         let payload = json!({
             "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
             "kind": "SandboxClaim",
             "metadata": {
                 "name": format!("worker-{}", task.task_id),
-                "labels": { WORKER_TASK_LABEL: task.task_id }
+                "labels": labels
             },
             "spec": {
                 "warmPoolRef": { "name": template },
@@ -900,6 +934,69 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         Ok(placement())
     }
 
+    async fn find_verifier(
+        &self,
+        create: &SandboxCreate,
+        task: &SandboxTask,
+        deadline: OffsetDateTime,
+    ) -> AdapterResult<Option<WorkerTaskHandle>> {
+        if create.namespace != self.namespace {
+            // Keep the original intent pending until its namespace is available.
+            return Err(AdapterError::unavailable("verifier namespace changed"));
+        }
+        validate_worker_task_id(&task.task_id)?;
+        let name = format!("worker-{}", task.task_id);
+        let path = format!(
+            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims/{name}",
+            self.namespace
+        );
+        let raw: Value = match self.k8s_request(Method::GET, &path, None).await {
+            Ok(resp) => resp
+                .json()
+                .await
+                .map_err(|e| AdapterError::malformed(format!("invalid SandboxClaim JSON: {e}")))?,
+            Err(err) if err.status_code() == Some(404) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let labels = &raw["metadata"]["labels"];
+        // Kubernetes may serialize lifecycle times at whole-second precision.
+        let lease_matches = raw["spec"]["lifecycle"]["shutdownTime"]
+            .as_str()
+            .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+            .is_some_and(|at| {
+                at == deadline
+                    || (at.nanosecond() == 0 && at.unix_timestamp() == deadline.unix_timestamp())
+            });
+        let owned = raw["metadata"]["name"] == name.as_str()
+            && raw["metadata"]["namespace"] == create.namespace
+            && labels[CREATE_MARKER_LABEL] == json!(create.marker)
+            && raw["spec"]["warmPoolRef"]["name"] == create.template
+            && lease_matches
+            && labels[WORKER_TASK_LABEL] == task.task_id.as_str()
+            && task
+                .labels()
+                .iter()
+                .all(|(key, value)| labels[key] == value.as_str());
+        if !owned {
+            return Err(AdapterError::conflict(
+                Some(409),
+                "verifier claim name is held by a claim this intent does not own",
+            ));
+        }
+        let summary = parse_worker_claim(&raw);
+        let uid = summary
+            .uid
+            .filter(|uid| !uid.is_empty())
+            .ok_or_else(|| AdapterError::malformed("verifier claim has no UID"))?;
+        Ok(Some(WorkerTaskHandle {
+            claim_name: name,
+            task_id: task.task_id.clone(),
+            namespace: self.namespace.clone(),
+            claim_uid: Some(uid),
+            sandbox_name: summary.sandbox_name,
+        }))
+    }
+
     async fn worker_status(&self, claim_name: &str) -> AdapterResult<Option<WorkerClaimSummary>> {
         validate_k8s_dns_label(claim_name, "claim_name")?;
         let path = format!(
@@ -940,6 +1037,23 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         match self.k8s_request(Method::DELETE, &path, Some(options)).await {
             Ok(_) => Ok(()),
             Err(err) if err.status_code() == Some(404) => Ok(()),
+            Err(err) if err.status_code() == Some(409) => {
+                // Never retry with a new UID. Retire the old handle only once
+                // we confirm that the original object is gone.
+                match self.worker_status(&handle.claim_name).await? {
+                    None => Ok(()),
+                    Some(current)
+                        if current.name == handle.claim_name
+                            && current
+                                .uid
+                                .as_deref()
+                                .is_some_and(|id| !id.is_empty() && id != uid) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(err),
+                }
+            }
             Err(err) => Err(err),
         }
     }
@@ -2116,6 +2230,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbox_claim_recovery_checks_create_and_retires_only_a_replaced_uid() {
+        let request = serde_json::from_value(json!({
+            "head":"a".repeat(40),"base":"b".repeat(40),"repository":"example/demo",
+            "stage_hash":"c".repeat(64),"profile_hash":"d".repeat(64),"run_id":"one","attempt":1
+        }))
+        .unwrap();
+        let task = SandboxTask::new(&request).unwrap();
+        let create = SandboxCreate {
+            namespace: "test".into(),
+            template: "check-only".into(),
+            marker: uuid::Uuid::new_v4(),
+        };
+        let deadline = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let claims = format!("/{WORKER_CLAIM_API_GROUP}/namespaces/test/sandboxclaims");
+        let object = Arc::new(std::sync::Mutex::new(Value::Null));
+        let post = object.clone();
+        let read = object.clone();
+        let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = deletes.clone();
+        let app = Router::new()
+            .route(
+                &claims,
+                axum::routing::post(move |Json(mut body): Json<Value>| async move {
+                    body["metadata"]["namespace"] = json!("test");
+                    body["metadata"]["uid"] = json!("original");
+                    *post.lock().unwrap() = body.clone();
+                    Json(body)
+                }),
+            )
+            .route(
+                &format!("{claims}/worker-{}", task.task_id),
+                get(move || async move { Json(read.lock().unwrap().clone()) }).delete(
+                    move |Json(options): Json<Value>| async move {
+                        assert_eq!(options["preconditions"]["uid"], "original");
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::CONFLICT
+                    },
+                ),
+            );
+        let client = KubernetesClusterClient::new(KubernetesClusterConfig {
+            api_server: spawn_mock_k8s(app).await,
+            namespace: "test".to_owned(),
+            token_path: None,
+            token_override: Some("secret".to_owned()),
+            ca_cert_path: None,
+            worker_pool: DEFAULT_WORKER_POOL.to_owned(),
+            gate_status_url: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let handle = client
+            .spawn_verifier(&create, &task, deadline)
+            .await
+            .unwrap();
+        let raw = object.lock().unwrap().clone();
+        assert_eq!(
+            raw["metadata"]["labels"][CREATE_MARKER_LABEL],
+            json!(create.marker)
+        );
+        assert!(!raw["spec"]["env"]
+            .to_string()
+            .contains(&create.marker.to_string()));
+        assert_eq!(
+            client
+                .find_verifier(&create, &task, deadline)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&handle)
+        );
+        let moved = SandboxCreate {
+            namespace: "other".into(),
+            ..create.clone()
+        };
+        assert!(client
+            .find_verifier(&moved, &task, deadline)
+            .await
+            .unwrap_err()
+            .is_retryable());
+        for (path, value) in [
+            ("/metadata/namespace", json!("other")),
+            (
+                "/metadata/labels/order-up.dev~1create",
+                json!(uuid::Uuid::new_v4()),
+            ),
+            ("/metadata/labels/order-up.dev~1create", Value::Null),
+            ("/spec/warmPoolRef/name", json!("another-pool")),
+            (
+                "/spec/lifecycle/shutdownTime",
+                json!("2035-02-03T00:00:00Z"),
+            ),
+        ] {
+            let mut changed = raw.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            *object.lock().unwrap() = changed;
+            assert!(
+                client
+                    .find_verifier(&create, &task, deadline)
+                    .await
+                    .unwrap_err()
+                    .is_conflict(),
+                "{path}"
+            );
+        }
+
+        *object.lock().unwrap() = raw;
+        assert!(client
+            .cancel_verifier(&handle)
+            .await
+            .unwrap_err()
+            .is_conflict());
+        object.lock().unwrap()["metadata"]["uid"] = json!("replacement");
+        client.cancel_verifier(&handle).await.unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn sandbox_claim_uses_only_dedicated_template_and_reads_verifier_termination() {
         let request = serde_json::from_value(json!({
             "head":"a".repeat(40),"base":"b".repeat(40),"repository":"example/demo",
@@ -2123,6 +2354,11 @@ mod tests {
         }))
         .unwrap();
         let task = SandboxTask::new(&request).unwrap();
+        let create = SandboxCreate {
+            namespace: "test".into(),
+            template: "check-only".into(),
+            marker: uuid::Uuid::new_v4(),
+        };
         let claim = format!("/{}/namespaces/test/sandboxclaims", WORKER_CLAIM_API_GROUP);
         let deadline = OffsetDateTime::now_utc() + time::Duration::hours(2);
         let current = json!({
@@ -2173,11 +2409,18 @@ mod tests {
         })
         .unwrap();
         assert!(client
-            .spawn_verifier(DEFAULT_WORKER_POOL, &task, deadline)
+            .spawn_verifier(
+                &SandboxCreate {
+                    template: DEFAULT_WORKER_POOL.into(),
+                    ..create.clone()
+                },
+                &task,
+                deadline
+            )
             .await
             .is_err());
         let handle = client
-            .spawn_verifier("check-only", &task, deadline)
+            .spawn_verifier(&create, &task, deadline)
             .await
             .unwrap();
         let SandboxPoll::Active(placement) = client.poll_verifier(&handle).await.unwrap() else {

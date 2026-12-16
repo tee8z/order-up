@@ -213,7 +213,11 @@ The claim supplies `ORDER_UP_VERIFY` with the exact candidate and base SHAs and 
 
 Use a read-only Git cache that can serve both SHAs anonymously inside the sandbox. For private repositories, configure Git's `url.<mirror>.insteadOf` in the template to map the source URL to an HTTPS or filesystem mirror. Keep upstream authentication on the cache. A commit that exists only on the controller, such as an unpublished rebase, cannot pass until the cache can serve it.
 
-The worker fetches read-only, checks ancestry, reads the base manifest and checks the policy digest. A candidate manifest edit requires manual review. Each phase uses the shortest selected stage's `hours` budget (default one hour). The controller reads the verifier's exit code and bounded control record from its Kubernetes termination message (`/dev/termination-log`). A lost or expired worker, stale claim, wrong SHA or policy mismatch fails verification. A fresh pass enters the existing receipt store.
+The worker fetches read-only, checks ancestry, reads the base manifest and checks the policy digest. A candidate manifest edit requires manual review. Each phase uses the shortest selected stage's `hours` budget (default one hour). The controller reads the verifier's exit code and bounded control record from its Kubernetes termination message (`/dev/termination-log`). A lost or expired worker, stale claim, wrong SHA or policy mismatch cannot produce a passing receipt.
+
+The controller records its intent before requesting a claim. If the create response is lost, it looks up the original name and checks the namespace, pool, lease, task labels and a unique creation marker. Restrict claim creation to the controller. Before the API returns a UID, a copy of all claim metadata would be indistinguishable from the original. A missing claim can still arrive until its lease expires. A bound claim is deleted only with a matching Kubernetes UID. The controller saves the result before requesting deletion and retries cleanup after a restart.
+
+When quota is full, the pipeline requeues the same attempt with a retry deadline. Capacity delays and lost workers are separate from failed checks. Three infrastructure losses for the same gate stop automatic replacement. The pipeline checks the attempt, candidate, stage and cancellation flag in the same transaction that stores the verification receipt. A late pass cannot advance a cancelled run.
 
 For branch protection set `status_context` on the target in `projects.toml`. Give only the controller a `GITHUB_TOKEN` with commit status write permission.
 Require that context on the branch. Leave `github_write_enabled` off for a read-only controller that records receipts without publishing statuses.
@@ -267,6 +271,11 @@ Each namespace has its own controller identity, one-claim quota, Git mirror and 
 A cold worker checks its mirror, tries the other mirror and writes a synthetic result.
 The test checks the claim and pod relationship, then saves the result to the owner's volume.
 After removing workers and replacing the owner pods, both results must still be readable.
+
+The test then raises one kitchen's claim quota to four and fills every slot.
+The API must refuse a fifth claim. The fixture cancels one live worker, waits for quota to return and resubmits the waiting claim.
+The other worker pods must keep their UIDs. The same exercise runs at a quota of two.
+Each round ends with zero claims, sandboxes and worker pods.
 
 The worker and owner are test doubles. The test covers Kubernetes behavior.
 It does not run the Order Up controller or test a hosted cluster, private CA or real repository.

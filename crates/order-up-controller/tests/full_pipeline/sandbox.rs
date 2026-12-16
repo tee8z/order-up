@@ -9,7 +9,10 @@ use order_up_controller::config::RemoteVerifier;
 use order_up_controller::sandbox::OwnerJournal;
 use order_up_core::config::RuntimeMode;
 use order_up_core::land_queue::{VerificationReceiptSource, VerificationTier};
-use order_up_core::sandbox::{SandboxAttempt, SandboxDisposition, SandboxPlacement, SandboxUpdate};
+use order_up_core::sandbox::{
+    SandboxAttempt, SandboxCompletion, SandboxCreate, SandboxDisposition, SandboxPlacement,
+    SandboxUpdate,
+};
 
 #[derive(Default)]
 struct Worker {
@@ -18,14 +21,51 @@ struct Worker {
     deleted: AtomicBool,
     fail_delete: AtomicBool,
     fail_lookup: AtomicBool,
+    /// The stable claim name is held by a claim with other ownership labels.
+    foreign: AtomicBool,
     task: Mutex<String>,
+    creates: Mutex<BTreeMap<String, (SandboxCreate, OffsetDateTime)>>,
+    /// Claims that exist in the namespace, by task ID, with their UID.
+    live: Mutex<BTreeMap<String, String>>,
     spawns: std::sync::atomic::AtomicUsize,
     reads: std::sync::atomic::AtomicUsize,
     deletes: std::sync::atomic::AtomicUsize,
+    lookups: std::sync::atomic::AtomicUsize,
+    created: tokio::sync::Notify,
+    cleaning_up: tokio::sync::Notify,
+    allow_cleanup: tokio::sync::Notify,
+    capacity: Option<usize>,
+}
+
+impl Worker {
+    fn with(mode: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            ..Default::default()
+        })
+    }
+
+    fn handle(&self, task_id: &str) -> WorkerTaskHandle {
+        WorkerTaskHandle {
+            claim_name: format!("worker-{task_id}"),
+            claim_uid: Some(format!("uid-{task_id}")),
+            task_id: task_id.to_owned(),
+            namespace: "test".to_owned(),
+            sandbox_name: None,
+        }
+    }
+
+    fn live(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
 }
 
 #[async_trait]
 impl RemoteExecutionBackend for Worker {
+    fn verifier_namespace(&self) -> &str {
+        "test"
+    }
+
     async fn spawn_worker(&self, _: &WorkerTaskRequest) -> AdapterResult<WorkerTaskHandle> {
         panic!("must never use a coding worker")
     }
@@ -36,20 +76,29 @@ impl RemoteExecutionBackend for Worker {
 
     async fn spawn_verifier(
         &self,
-        template: &str,
+        create: &SandboxCreate,
         task: &SandboxTask,
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle> {
-        assert_eq!(template, "isolated-verifier");
+        assert_eq!(create.template, "isolated-verifier");
+        assert_eq!(create.namespace, "test");
+        self.creates
+            .lock()
+            .unwrap()
+            .insert(task.task_id.clone(), (create.clone(), deadline));
         self.spawns.fetch_add(1, Ordering::SeqCst);
         *self.task.lock().unwrap() = task.task_id.clone();
-        if self.mode == "deferred" {
-            return Err(AdapterError::unavailable("admission unavailable"));
+        if self.mode == "invalid" {
+            return Err(AdapterError::conflict(Some(422), "invalid template"));
         }
-        if self.mode == "git" {
+        if self.mode == "deferred" || self.capacity.is_some_and(|limit| self.live() >= limit) {
+            return Err(AdapterError::refused(Some(403), "exceeded quota"));
+        }
+        if task.request.payload.contains_key("enrolled_git_source") {
             assert!(task.repository_url.is_none());
             assert_eq!(task.request.payload["enrolled_git_source"], true);
         } else {
+            assert_ne!(self.mode, "git");
             assert_eq!(
                 task.repository_url.as_deref(),
                 Some("https://github.com/example/demo.git")
@@ -61,6 +110,20 @@ impl RemoteExecutionBackend for Worker {
         if self.mode.is_empty() {
             assert!((7190..=7200).contains(&(deadline - OffsetDateTime::now_utc()).whole_seconds()));
         }
+        let labels = task.labels();
+        let (owner, repo) = task.request.payload["repository"]
+            .as_str()
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        assert_eq!(labels["order-up.dev/owner"], owner);
+        assert_eq!(labels["order-up.dev/repo"], repo);
+        assert_eq!(labels["order-up.dev/head"], &task.request.head[..12]);
+        assert_eq!(labels["order-up.dev/gate"], task.request.phase);
+        assert_eq!(
+            labels["order-up.dev/run"],
+            task.request.payload["run_id"].as_str().unwrap()
+        );
         let mut receipt = task
             .receipt(json!({"head": task.request.head,"phase": task.request.phase,"passed":true}));
         match self.mode {
@@ -74,16 +137,51 @@ impl RemoteExecutionBackend for Worker {
             "base" => receipt["base"] = json!("c".repeat(40)),
             "policy" => receipt["stage_hash"] = json!("d".repeat(64)),
             "stale" => receipt["task_id"] = json!("another-claim"),
+            // A completion produced for the previous dispatch of this attempt.
+            "prior" => {
+                let (prefix, n) = task.task_id.rsplit_once('-').unwrap();
+                let n: u32 = n.parse().unwrap();
+                receipt["task_id"] = json!(format!("{prefix}-{}", n.saturating_sub(1)));
+            }
             _ => {}
         }
         *self.receipt.lock().unwrap() = Some(receipt);
-        Ok(WorkerTaskHandle {
-            claim_name: format!("worker-{}", task.task_id),
-            claim_uid: Some(format!("uid-{}", task.task_id)),
-            task_id: task.task_id.clone(),
-            namespace: "test".to_owned(),
-            sandbox_name: None,
-        })
+        self.live
+            .lock()
+            .unwrap()
+            .insert(task.task_id.clone(), format!("uid-{}", task.task_id));
+        self.created.notify_one();
+        match self.mode {
+            // Kubernetes accepted the POST, but the response never arrived.
+            "ambiguous" => Err(AdapterError::unavailable("connection reset after create")),
+            "hang" => std::future::pending().await,
+            _ => Ok(self.handle(&task.task_id)),
+        }
+    }
+
+    async fn find_verifier(
+        &self,
+        create: &SandboxCreate,
+        task: &SandboxTask,
+        deadline: OffsetDateTime,
+    ) -> AdapterResult<Option<WorkerTaskHandle>> {
+        assert_eq!(
+            self.creates.lock().unwrap().get(&task.task_id),
+            Some(&(create.clone(), deadline))
+        );
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.fail_lookup.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("temporary API failure"));
+        }
+        if self.foreign.load(Ordering::SeqCst) {
+            return Err(AdapterError::conflict(Some(409), "replacement claim"));
+        }
+        Ok(self
+            .live
+            .lock()
+            .unwrap()
+            .contains_key(&task.task_id)
+            .then(|| self.handle(&task.task_id)))
     }
 
     async fn poll_verifier(&self, _: &WorkerTaskHandle) -> AdapterResult<SandboxPoll> {
@@ -94,7 +192,12 @@ impl RemoteExecutionBackend for Worker {
         match self.mode {
             "expired" => std::future::pending().await,
             "lost" => Err(AdapterError::SandboxLost("claim lost")),
+            "evicted" => Err(AdapterError::SandboxLost("verifier pod lost or replaced")),
             "active" => Ok(SandboxPoll::Active(running_placement())),
+            "pending" => Ok(SandboxPoll::Active(SandboxPlacement {
+                waiting_reason: Some("Unschedulable".into()),
+                ..Default::default()
+            })),
             _ => Ok(SandboxPoll::Finished(SandboxResult {
                 worker: Some("verifier-pod".to_owned()),
                 node_name: Some("node-a".to_owned()),
@@ -111,9 +214,14 @@ impl RemoteExecutionBackend for Worker {
     async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()> {
         assert_eq!(handle.claim_uid, Some(format!("uid-{}", handle.task_id)));
         self.deletes.fetch_add(1, Ordering::SeqCst);
+        if self.mode == "pause_cleanup" {
+            self.cleaning_up.notify_one();
+            self.allow_cleanup.notified().await;
+        }
         if self.fail_delete.load(Ordering::SeqCst) {
             return Err(AdapterError::unavailable("DELETE failed"));
         }
+        self.live.lock().unwrap().remove(&handle.task_id);
         self.deleted.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -239,10 +347,15 @@ argv = ["true"]
 }
 
 fn request() -> VerifierRequest {
+    request_for("run")
+}
+
+/// A distinct run is a distinct verification identity and claim name.
+fn request_for(run: &str) -> VerifierRequest {
     serde_json::from_value(json!({
         "repository":"example/demo","head":"a".repeat(40),"base":"b".repeat(40),
         "manifest":".order-up.toml","stage_hash":"c".repeat(64),"profile_hash":"d".repeat(64),
-        "expected_stages":["unit"],"token":"must never be forwarded", "attempt":1, "run_id":"run"
+        "expected_stages":["unit"],"token":"must never be forwarded", "attempt":1, "run_id":run
     }))
     .unwrap()
 }
@@ -262,6 +375,7 @@ async fn remote_sandbox_refuses_mismatched_or_stale_results_and_fails_expired_or
         "stale",
         "expired",
         "lost",
+        "evicted",
         "deferred",
         "stage_failed",
     ] {
@@ -272,7 +386,7 @@ async fn remote_sandbox_refuses_mismatched_or_stale_results_and_fails_expired_or
         let verifier = with_worker(worker.clone(), db.clone());
         let outcome = verifier
             .run(
-                &request(),
+                &request_for(mode),
                 &dir.path().join("log"),
                 VerifierLimits {
                     timeout: if mode == "expired" {
@@ -304,7 +418,26 @@ async fn remote_sandbox_refuses_mismatched_or_stale_results_and_fails_expired_or
             assert_eq!(ev["failed_stage"], "unit");
             assert_eq!(ev["phase_durations_ms"]["unit"], 123);
         } else {
-            assert!(outcome.unwrap_err().is_retryable(), "{mode}");
+            let err = outcome.unwrap_err();
+            assert!(err.is_retryable(), "{mode}");
+            let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            assert!(log
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("Sandbox verification deferred:"));
+            // Infrastructure outcomes never look like a verification failure.
+            let AdapterError::SandboxInfra { message, .. } = &err else {
+                panic!("{mode}: {err:?}");
+            };
+            assert!(
+                message.contains(if mode == "deferred" {
+                    "Waiting for sandbox capacity"
+                } else {
+                    "not a verification failure"
+                }),
+                "{mode}: {message}"
+            );
             assert_eq!(
                 result.outcome,
                 if mode == "deferred" {
@@ -346,6 +479,118 @@ impl SandboxJournal for ObservingJournal {
 
     async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
         self.owner.pending(after).await
+    }
+
+    async fn dispatches(
+        &self,
+        prefix: &str,
+    ) -> AdapterResult<Vec<(SandboxAttempt, Option<SandboxCompletion>)>> {
+        self.owner.dispatches(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn remote_sandbox_owner_cancel_releases_the_quick_gate_and_prevents_the_next_claim() {
+    let manifest = r#"version = 2
+[stages.quick]
+name = "Quick"
+trigger = ["quick"]
+argv = ["true"]
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["true"]
+"#;
+    // Stop both during an active worker and after its quick pass is durable,
+    // while the controller is still waiting for Kubernetes to release the UID.
+    for mode in ["active", "pause_cleanup"] {
+        let h = setup_harness_custom(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            Some(manifest),
+        )
+        .await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let (stage, summary) = run_until_stage(&h, id, "verification_queued", 10).await;
+        assert_eq!(stage, "verification_queued", "{summary}");
+        let read = h.db.read_handle();
+        let run = read.run_by_id(id).await.unwrap().unwrap();
+        let mut context = h.controller.pipeline_context();
+        context.config.runtime = RuntimeMode::Remote;
+        context.config.remote_verifier = RemoteVerifier::Sandbox;
+        context.config.github_write_enabled = true;
+        let worker = Worker::with(mode);
+        let journal = Arc::new(ObservingJournal {
+            owner: OwnerJournal(h.db.clone()),
+            observed: tokio::sync::Notify::new(),
+        });
+        context.verifier = Arc::new(
+            RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier", journal.clone())
+                .unwrap(),
+        );
+
+        let shutdown = CancellationToken::new();
+        let sibling = shutdown.child_token();
+        let step = context.step_run(&run, shutdown.clone());
+        tokio::pin!(step);
+        let ready = if mode == "active" {
+            journal.observed.notified()
+        } else {
+            worker.cleaning_up.notified()
+        };
+        tokio::select! {
+            early = &mut step => panic!("verification finished before owner stop: {early:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), ready) => result.unwrap(),
+        }
+        assert_eq!(worker.live(), 1);
+        h.controller
+            .handle_rpc(json!({"action":"cancel", "run_id":id}))
+            .await
+            .unwrap();
+        worker.allow_cleanup.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), step)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let stopped = read.run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(stopped.stage, "cancelled", "{}", stopped.summary);
+        assert_eq!(stopped.attempt, run.attempt);
+        assert!(!sibling.is_cancelled());
+        assert_eq!(worker.live(), 0);
+        assert_eq!(worker.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(worker.deletes.load(Ordering::SeqCst), 1);
+        let task_id = worker.task.lock().unwrap().clone();
+        let (attempt, completion, released) =
+            read.sandbox_receipt(&task_id).await.unwrap().unwrap();
+        assert_eq!(attempt.request["phase"], "quick");
+        assert_eq!(
+            completion.unwrap().outcome,
+            if mode == "active" {
+                SandboxDisposition::Cancelled
+            } else {
+                SandboxDisposition::Passed
+            }
+        );
+        assert!(released.is_some());
+        assert!(read
+            .list_verification_receipts(Some("example/demo"), None, None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h
+            .github
+            .statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, state)| state == "pending"));
+        close_writer(h.writer).await;
     }
 }
 
@@ -446,6 +691,13 @@ impl SandboxJournal for CrashJournal {
 
     async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
         self.owner.pending(after).await
+    }
+
+    async fn dispatches(
+        &self,
+        prefix: &str,
+    ) -> AdapterResult<Vec<(SandboxAttempt, Option<SandboxCompletion>)>> {
+        self.owner.dispatches(prefix).await
     }
 }
 
@@ -663,6 +915,8 @@ async fn remote_sandbox_replay_rejects_late_evidence_without_polling_expired_wor
         started_at_ns: 1,
         claimed_at_ns: Some(2),
         lease_expires_at_ns: 3,
+        create: None,
+        cancel_requested: false,
         claim: Some(WorkerTaskHandle {
             namespace: "test".into(),
             claim_name: format!("worker-{}", task.task_id),
@@ -703,5 +957,250 @@ async fn remote_sandbox_replay_rejects_late_evidence_without_polling_expired_wor
     assert_eq!(result.unwrap().outcome, SandboxDisposition::InfraLoss);
     assert!(released.is_some());
     assert_eq!(worker.reads.load(Ordering::SeqCst), 0);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn remote_sandbox_restart_between_post_and_uid_recovers_late_claim_once() {
+    for cancelled in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("owner.sqlite3");
+        let worker = Worker::with("hang");
+        let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+        let db = Arc::new(db);
+        let log = dir.path().join("log");
+        let request = request();
+        let cancel = CancellationToken::new();
+        {
+            let verifier = with_worker(worker.clone(), db.clone());
+            let run = verifier.run(&request, &log, VerifierLimits::default(), cancel.clone());
+            tokio::pin!(run);
+            tokio::select! {
+                early = &mut run => panic!("unexpected POST response: {early:?}"),
+                created = tokio::time::timeout(Duration::from_secs(5), worker.created.notified()) => created.unwrap(),
+            }
+            if cancelled {
+                worker.fail_lookup.store(true, Ordering::SeqCst);
+                cancel.cancel();
+                assert!(matches!(run.await, Err(AdapterError::Cancelled { .. })));
+                assert!(std::fs::read_to_string(&log)
+                    .unwrap()
+                    .starts_with("Sandbox verification cancelled:"));
+            }
+            // Otherwise drop the future before the API server answers.
+        }
+        let id = worker.task.lock().unwrap().clone();
+        let (intent, result, released) = db
+            .read_handle()
+            .sandbox_receipt(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(intent.claim.is_none() && result.is_none() && released.is_none());
+        assert_eq!(intent.cancel_requested, cancelled);
+        let create = intent.create.unwrap();
+        assert!(!create.marker.is_nil());
+        assert_eq!(create, worker.creates.lock().unwrap()[&id].0);
+        close_writer(writer).await;
+        drop(db);
+        let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+        let db = Arc::new(db);
+        let verifier = with_worker(worker.clone(), db.clone());
+        worker.fail_lookup.store(false, Ordering::SeqCst);
+        // The first name lookup races the POST. A transient 404 is not proof
+        // that the old request will never produce a live claim.
+        let uid = worker.live.lock().unwrap().remove(&id).unwrap();
+        verifier.reconcile().await.unwrap();
+        assert!(db
+            .read_handle()
+            .sandbox_receipt(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .is_none());
+        worker.live.lock().unwrap().insert(id.clone(), uid.clone());
+        // The cursor may need to wrap before it revisits this intent.
+        for _ in 0..3 {
+            verifier.reconcile().await.unwrap();
+        }
+        let (bound, result, released) = db
+            .read_handle()
+            .sandbox_receipt(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.claim.unwrap().claim_uid, Some(uid));
+        let expected = if cancelled {
+            SandboxDisposition::Cancelled
+        } else {
+            SandboxDisposition::Passed
+        };
+        assert_eq!(result.unwrap().outcome, expected);
+        assert!(released.is_some());
+        assert_eq!(worker.live(), 0);
+        assert_eq!(worker.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(worker.reads.load(Ordering::SeqCst), usize::from(!cancelled));
+        if !cancelled {
+            let replay = verifier
+                .run(&request, &log, VerifierLimits::default(), cancel)
+                .await;
+            assert!(matches!(replay, Ok(VerificationOutcome::Passed(_))));
+        }
+        assert_eq!(worker.spawns.load(Ordering::SeqCst), 1);
+        close_writer(writer).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_sandbox_capacity_waits_and_recovers_after_cancelling_a_live_gate() {
+    for (limit, mode) in [(4, "active"), (2, "pending")] {
+        let dir = TempDir::new().unwrap();
+        let (db, writer) = OrderUpWriteDb::open(&dir.path().join("owner.sqlite3"), 16, None)
+            .await
+            .unwrap();
+        let db = Arc::new(db);
+        let worker = Arc::new(Worker {
+            mode,
+            capacity: Some(limit),
+            ..Default::default()
+        });
+        let journal = Arc::new(ObservingJournal {
+            owner: OwnerJournal(db.clone()),
+            observed: tokio::sync::Notify::new(),
+        });
+        let verifier =
+            RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier", journal.clone())
+                .unwrap();
+        let log = dir.path().join("log");
+        let requests: Vec<_> = (0..=limit)
+            .map(|i| request_for(&format!("gate-{i}")))
+            .collect();
+        let mut held = Vec::new();
+        for (index, req) in requests.iter().enumerate() {
+            if index == limit {
+                let deferred = verifier
+                    .run(
+                        req,
+                        &log,
+                        VerifierLimits::default(),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(matches!(deferred, Err(AdapterError::SandboxInfra { .. })));
+                assert_eq!(worker.live(), limit);
+                let (token, running): (CancellationToken, _) = held.pop().unwrap();
+                token.cancel();
+                assert!(matches!(running.await, Err(AdapterError::Cancelled { .. })));
+                assert_eq!(worker.live(), limit - 1);
+            }
+            let token = CancellationToken::new();
+            let mut running = verifier.run(req, &log, VerifierLimits::default(), token.clone());
+            tokio::select! {
+                early = &mut running => panic!("expected a live gate: {early:?}"),
+                seen = tokio::time::timeout(Duration::from_secs(5), journal.observed.notified()) => seen.unwrap(),
+            }
+            held.push((token, running));
+        }
+        assert_eq!(worker.live(), limit);
+        for (token, running) in held {
+            token.cancel();
+            assert!(matches!(running.await, Err(AdapterError::Cancelled { .. })));
+        }
+        assert_eq!(worker.live(), 0);
+        assert_eq!(worker.deletes.load(Ordering::SeqCst), limit + 1);
+        assert!(db
+            .read_handle()
+            .pending_sandbox_claims("")
+            .await
+            .unwrap()
+            .is_empty());
+        let records = db
+            .read_handle()
+            .sandbox_dispatches("verify-")
+            .await
+            .unwrap();
+        // A refused create is journaled but never ran a verifier.
+        let now = OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+        let page = order_up_db::controller_events::query_intervals(
+            db.readers(),
+            &order_up_db::controller_events::IntervalQuery {
+                from_ns: now - 3_600_000_000_000,
+                to_ns: now,
+                repo: None,
+                run_id: None,
+                limit: None,
+                now_ns: now,
+                stale_after_ns: 60_000_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.intervals
+                .iter()
+                .filter(|row| row.kind == "verify")
+                .count(),
+            limit + 1
+        );
+        let outcomes: Vec<_> = records
+            .into_iter()
+            .map(|(_, completion)| completion.unwrap().outcome)
+            .collect();
+        assert_eq!(outcomes.len(), limit + 2);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|&&o| o == SandboxDisposition::Deferred)
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|&&o| o == SandboxDisposition::Cancelled)
+                .count(),
+            limit + 1
+        );
+        close_writer(writer).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_sandbox_rejects_prior_dispatch_then_recovers_ambiguous_create() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("owner.sqlite3"), 16, None)
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    for mode in ["evicted", "prior", "ambiguous", "invalid"] {
+        let worker = Worker::with(mode);
+        let req = if mode == "invalid" {
+            request_for(mode)
+        } else {
+            request()
+        };
+        let result = with_worker(worker.clone(), db.clone())
+            .run(
+                &req,
+                &dir.path().join("log"),
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await;
+        match mode {
+            "invalid" => {
+                assert_eq!(result.unwrap_err().status_code(), Some(422));
+                assert_eq!(worker.lookups.load(Ordering::SeqCst), 0);
+            }
+            "ambiguous" => {
+                assert!(matches!(result, Ok(VerificationOutcome::Passed(_))));
+                assert_eq!(worker.lookups.load(Ordering::SeqCst), 1);
+            }
+            _ => assert!(matches!(result, Err(AdapterError::SandboxInfra { .. }))),
+        }
+        assert_eq!(worker.live(), 0);
+        assert_eq!(worker.spawns.load(Ordering::SeqCst), 1);
+    }
     close_writer(writer).await;
 }

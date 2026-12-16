@@ -1154,6 +1154,12 @@ impl ControllerStore {
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
+        // The process may die before a verifier sees its cancellation token.
+        // Keep the stop and all unresolved creates for this run in one commit,
+        // including an ambiguous POST deferred back to verification_queued.
+        crate::sandbox_receipts::cancel_run(conn, run_id)
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -1756,6 +1762,7 @@ impl ControllerStore {
                     feedback_parent, published_head, published_branch, order_id
              FROM runs
              WHERE stage IN ('queued','ready','publish_queued','publication_attention','publication_retry','publishing','coding','verification_queued','review_queued')
+                OR (stage = 'checking' AND cancel = 1)
              ORDER BY created, rowid",
         )
         .fetch_all(&mut *conn)
@@ -2527,22 +2534,85 @@ impl ControllerStore {
         Ok(())
     }
 
-    pub async fn record_verifier_deferral(
+    /// Check ownership in the same writer transaction as the transition.
+    /// A delayed result must never settle a newer attempt or undo a stop.
+    pub(crate) async fn current_verification(
         &self,
         conn: &mut SqliteConnection,
         run_id: &str,
         attempt: i64,
+        identity: &str,
+        stage: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<RunRow>> {
+        let Some(run) = self.read.run_by_id(conn, run_id).await? else {
+            return Ok(None);
+        };
+        if run.stage != stage || run.attempt != attempt || verifier_identity(&run) != identity {
+            return Ok(None);
+        }
+        if !run.is_cancelled() {
+            return Ok(Some(run));
+        }
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: run.id,
+                stage: "cancelled".to_owned(),
+                summary: "Verification stopped before producing a result.".to_owned(),
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            },
+            now,
+        )
+        .await?;
+        Ok(None)
+    }
+
+    pub async fn record_verifier_deferral(
+        &self,
+        conn: &mut SqliteConnection,
+        expected: &RunRow,
         until_unix: f64,
+        summary: String,
+        now: OffsetDateTime,
     ) -> Result<()> {
+        let Some(run) = self
+            .current_verification(
+                conn,
+                &expected.id,
+                expected.attempt,
+                &verifier_identity(expected),
+                "checking",
+                now,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
         sqlx::query(
             "INSERT OR REPLACE INTO verifier_deferrals (run_id, attempt, until) VALUES (?, ?, ?)",
         )
-        .bind(run_id)
-        .bind(attempt)
+        .bind(&run.id)
+        .bind(run.attempt)
         .bind(until_unix)
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: run.id,
+                stage: "verification_queued".to_owned(),
+                summary,
+                stamp: None,
+                notice: None,
+                emit_outbox: false,
+            },
+            now,
+        )
+        .await?;
         Ok(())
     }
 

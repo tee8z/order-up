@@ -32,13 +32,16 @@ impl OrderUpReadDb {
         row.map(receipt).transpose()
     }
 
+    /// Bound claims awaiting release, and unbound intents whose create
+    /// outcome is still unknown.
     pub async fn pending_sandbox_claims(
         &self,
         after: &str,
     ) -> Result<Vec<(SandboxAttempt, bool)>, sqlx::Error> {
         let rows = sqlx::query_as::<_, (String, bool)>(
             "SELECT attempt_json, committed_at_ns IS NOT NULL FROM sandbox_receipts
-             WHERE released_at_ns IS NULL AND claim_uid IS NOT NULL AND task_id > ?
+             WHERE released_at_ns IS NULL AND (claim_uid IS NOT NULL OR committed_at_ns IS NULL)
+               AND task_id > ?
                AND kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
              ORDER BY task_id LIMIT 16",
         )
@@ -49,6 +52,55 @@ impl OrderUpReadDb {
             .map(|(attempt, committed)| Ok((decode(&attempt)?, committed)))
             .collect()
     }
+
+    /// Every dispatch recorded for one verification identity, oldest first.
+    /// `prefix` is the identity part of the task ID, ending at the dispatch
+    /// separator.
+    pub async fn sandbox_dispatches(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(SandboxAttempt, Option<SandboxCompletion>)>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, Stored>(
+            "SELECT attempt_json, completion_json, released_at_ns FROM sandbox_receipts
+             WHERE substr(task_id, 1, length(?1)) = ?1
+               AND kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+             ORDER BY json_extract(attempt_json, '$.started_at_ns'), task_id LIMIT 1024",
+        )
+        .bind(prefix)
+        .fetch_all(self.readers())
+        .await?;
+        rows.into_iter()
+            .map(|row| receipt(row).map(|(attempt, result, _)| (attempt, result)))
+            .collect()
+    }
+}
+
+/// Persist the owner's stop even when the verifier is between retries.
+/// Committed outcomes are immutable. Their ordinary UID cleanup still runs.
+pub(crate) async fn cancel_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<(), sqlx::Error> {
+    // Controllers can still open databases predating the sandbox journal.
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sandbox_receipts')",
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE sandbox_receipts
+         SET attempt_json = json_set(attempt_json, '$.cancel_requested', json('true'))
+         WHERE committed_at_ns IS NULL
+           AND kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id = 1)
+           AND json_extract(attempt_json, '$.request.run_id') = ?",
+    )
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 fn conflict() -> OrderWriteError {
@@ -71,6 +123,10 @@ pub(crate) async fn record(
     if let Some(h) = handle {
         if uid.is_none_or(str::is_empty)
             || h.namespace.is_empty()
+            || attempt
+                .create
+                .as_ref()
+                .is_some_and(|create| create.namespace != h.namespace)
             || h.task_id != *id
             || h.claim_name != format!("worker-{id}")
         {
@@ -82,12 +138,67 @@ pub(crate) async fn record(
     let previous = sqlx::query_as::<_, Stored>(
         "SELECT attempt_json, completion_json, released_at_ns FROM sandbox_receipts WHERE task_id=? AND kitchen_id=?",
     ).bind(id).bind(&kitchen).fetch_optional(&mut *conn).await?.map(receipt).transpose()?;
+    // A stop may commit while the create response or worker result is in
+    // flight. Keep the durable bit when binding the UID or finishing cleanup.
+    // A stale intent must never authorize a POST, nor a stale pass a receipt.
+    let stopped;
+    let attempt = if previous
+        .as_ref()
+        .is_some_and(|(saved, _, _)| saved.cancel_requested)
+        && !attempt.cancel_requested
+        && matches!(
+            update,
+            SandboxUpdate::Claimed | SandboxUpdate::Finished(_) | SandboxUpdate::Released
+        ) {
+        stopped = SandboxAttempt {
+            cancel_requested: true,
+            ..attempt.clone()
+        };
+        &stopped
+    } else {
+        attempt
+    };
     if let Some((original, result, released)) = &previous {
-        if original != attempt {
+        if matches!(update, SandboxUpdate::CancelRequested) {
+            let mut cancelled = original.clone();
+            cancelled.cancel_requested = true;
+            if result.is_some() || &cancelled != attempt {
+                return Err(conflict());
+            }
+            sqlx::query(
+                "UPDATE sandbox_receipts SET attempt_json=? WHERE task_id=? AND kitchen_id=?",
+            )
+            .bind(json!(attempt).to_string())
+            .bind(id)
+            .bind(&kitchen)
+            .execute(&mut *conn)
+            .await?;
+            return Ok(());
+        }
+        // The only identity change allowed is binding the claim found or
+        // created for an unbound intent. Every other field stays fixed.
+        let binds_intent = matches!(update, SandboxUpdate::Claimed)
+            && original.claim.is_none()
+            && result.is_none()
+            && handle.is_some()
+            && SandboxAttempt {
+                claim: None,
+                claimed_at_ns: None,
+                ..attempt.clone()
+            } == *original;
+        if original != attempt && !binds_intent {
             return Err(conflict());
         }
         match update {
-            SandboxUpdate::Claimed => return Ok(()),
+            SandboxUpdate::Intent => return Ok(()),
+            SandboxUpdate::Claimed if !binds_intent => return Ok(()),
+            SandboxUpdate::Claimed => {
+                sqlx::query("UPDATE sandbox_receipts SET attempt_json=? WHERE task_id=?")
+                    .bind(json!(attempt).to_string())
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
             SandboxUpdate::Observed { observed_at_ns, .. }
                 if result.is_some()
                     || handle.is_none()
@@ -112,9 +223,27 @@ pub(crate) async fn record(
         }
     } else {
         if !(matches!(update, SandboxUpdate::Claimed)
-            || handle.is_none() && matches!(update, SandboxUpdate::Finished(_)))
+            || handle.is_none()
+                && matches!(update, SandboxUpdate::Intent | SandboxUpdate::Finished(_)))
         {
             return Err(conflict());
+        }
+        // Serialize the pre-POST intent with request_cancel in either order.
+        // Standalone PR checks have their own verification UUID and no run row.
+        if matches!(update, SandboxUpdate::Intent) {
+            if let Some(run_id) = attempt.request["run_id"].as_str() {
+                let stale: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?
+                       AND (cancel = 1 OR stage <> 'checking' OR attempt IS NOT ?))",
+                )
+                .bind(run_id)
+                .bind(attempt.request["attempt"].as_i64())
+                .fetch_one(&mut *conn)
+                .await?;
+                if stale {
+                    return Err(conflict());
+                }
+            }
         }
         sqlx::query("INSERT INTO sandbox_receipts(task_id,kitchen_id,attempt_json) VALUES (?,?,?)")
             .bind(id)
@@ -122,6 +251,11 @@ pub(crate) async fn record(
             .bind(json!(attempt).to_string())
             .execute(&mut *conn)
             .await?;
+    }
+    if matches!(update, SandboxUpdate::Intent) {
+        // Nothing has been requested from the cluster yet. Observers see the
+        // claim only once it is bound.
+        return Ok(());
     }
 
     let request = &attempt.request;
@@ -148,6 +282,7 @@ pub(crate) async fn record(
         })
     };
     let events = match update {
+        SandboxUpdate::Intent | SandboxUpdate::CancelRequested => return Ok(()),
         SandboxUpdate::Claimed => {
             let mut start = event(
                 "start",
@@ -198,7 +333,8 @@ pub(crate) async fn record(
                 result.outcome,
                 SandboxDisposition::Passed | SandboxDisposition::StageFailed
             );
-            if conclusive != result.evidence.is_some()
+            if (attempt.cancel_requested && result.outcome != SandboxDisposition::Cancelled)
+                || conclusive != result.evidence.is_some()
                 || (conclusive
                     && (handle.is_none()
                         || now >= attempt.lease_expires_at_ns
@@ -214,6 +350,11 @@ pub(crate) async fn record(
             .bind(id)
             .execute(&mut *conn)
             .await?;
+            // A quota refusal never started a worker. Keep the durable dispatch
+            // record without inventing an end for a nonexistent verify interval.
+            if handle.is_none() && result.outcome == SandboxDisposition::Deferred {
+                return Ok(());
+            }
             let mut events = vec![event("end", "verify", result.observed_at_ns, Some(result))];
             if handle.is_some() {
                 events.push(event("start", "cleanup", now, Some(result)));
