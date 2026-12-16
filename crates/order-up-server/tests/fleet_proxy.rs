@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -393,6 +394,91 @@ async fn fleet_proxy_forwards_token_file_queries_and_sse_stream() {
     assert!(sse_text.contains("\"schema_version\":1"));
 
     upstream_handle.abort();
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+async fn call(app: &Router, path: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store",
+        "{path}"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn unreachable_fleet_fails_closed_without_stalling_local_routes() {
+    // Bind then drop, so the port refuses connections like a stopped Fleet.
+    let dead = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let config =
+        FleetProxyConfig::new(format!("http://{dead}"), Some("viewer".into()), None).unwrap();
+    let (_tmp, state, shutdown, handle) = build_state(Some(config)).await;
+    let app = router(state);
+
+    let started = std::time::Instant::now();
+    for path in [
+        "/api/v1/fleet/digest",
+        "/api/v1/fleet/timeline?from_ms=0&to_ms=1",
+        "/api/v1/fleet/delivery?from=2026-12-01T00%3A00%3A00Z&until=2026-12-02T00%3A00%3A00Z",
+        "/api/v1/fleet/analytics",
+        "/api/v1/fleet/evals",
+        "/api/v1/fleet/stream",
+    ] {
+        let (status, body) = call(&app, path).await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+            ),
+            "{path}: {status}"
+        );
+        // An outage is an error, never an empty or cached result.
+        assert!(body["error"].is_string(), "{path}: {body}");
+        for field in ["replicas", "spans", "items", "digest", "total"] {
+            assert!(body.get(field).is_none(), "{path} fabricated {field}");
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "connection refusal must not wait for the connect timeout"
+    );
+
+    // Local execution state is served throughout the outage.
+    let (status, summary) = call(&app, "/api/v1/summary").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["fleetEnabled"], json!(true));
+    let ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ready")
+                .header(header::HOST, "127.0.0.1:8741")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
     shutdown.cancel();
     let _ = handle.await;
 }
