@@ -165,6 +165,7 @@ pub async fn page(_actor: Actor, State(state): State<AppState>, headers: HeaderM
         div class="builder-embed" {
             (order_up_board::render::fragment_embedded(&board))
         }
+        (crate::timeline::panel(state.fleet.is_some()))
         (render_builder_ops_footer(&land_entries, runs.as_ref(), now))
     };
     render_view(

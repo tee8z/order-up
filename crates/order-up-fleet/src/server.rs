@@ -106,6 +106,7 @@ pub fn router(state: FleetAppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/api/v1/fleet/digest", get(fleet_digest))
         .route("/api/v1/fleet/delivery", get(fleet_delivery))
+        .route("/api/v1/fleet/timeline", get(fleet_timeline))
         .route("/api/v1/fleet/analytics", get(fleet_analytics))
         .route("/api/v1/fleet/evals", get(fleet_analytics))
         .route("/api/v1/fleet/stream", get(fleet_stream))
@@ -169,6 +170,46 @@ async fn fleet_digest(
         Json(snapshot),
     )
         .into_response()
+}
+
+async fn fleet_timeline(
+    State(state): State<FleetAppState>,
+    headers: HeaderMap,
+    params: Result<Query<crate::timeline::Query>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let caller = match state.authenticate(&headers).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let headers = [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    let query = match params {
+        Ok(Query(query)) if query.valid() => query,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                headers,
+                Json(json!({"error": "invalid timeline query"})),
+            )
+                .into_response()
+        }
+    };
+    if query
+        .repo
+        .as_deref()
+        .is_some_and(|repo| !caller.allows_repo(repo))
+    {
+        return (StatusCode::FORBIDDEN, headers).into_response();
+    }
+    let now = state.engine.now();
+    let data = state.engine.timeline_sources(&caller, &query, now).await;
+    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    match tokio::task::spawn_blocking(move || query.report(caller, data, now_ms)).await {
+        Ok(report) => (headers, Json(report)).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, headers).into_response(),
+    }
 }
 
 async fn fleet_delivery(

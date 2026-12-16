@@ -93,6 +93,7 @@ async fn summary_hides_fleet_and_routes_404_when_unconfigured() {
 
     for path in [
         "/api/v1/fleet/digest",
+        "/api/v1/fleet/timeline",
         "/api/v1/fleet/delivery",
         "/api/v1/fleet/analytics",
         "/api/v1/fleet/evals",
@@ -172,8 +173,17 @@ async fn delivery_preserves_filters_and_uses_only_the_configured_fleet_identity(
 
 #[tokio::test]
 async fn fleet_proxy_forwards_token_file_queries_and_sse_stream() {
+    const WINDOW: &str = "from_ms=1000&to_ms=5000&repo=org%2Falpha&offset=100";
     // Spawn a tiny mock upstream order-up-fleet server.
     let upstream = Router::new()
+        .route(
+            "/api/v1/fleet/timeline",
+            get(|req: Request<Body>| async move {
+                assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer rotated-sa-jwt");
+                assert_eq!(req.uri().query(), Some(WINDOW));
+                axum::Json(json!({"spans": [], "fleet": true, "next_offset": null}))
+            }),
+        )
         .route(
             "/api/v1/fleet/digest",
             get(
@@ -270,6 +280,26 @@ async fn fleet_proxy_forwards_token_file_queries_and_sse_stream() {
         serde_json::from_slice(&summary_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     assert_eq!(summary["fleetEnabled"], json!(true));
+
+    let page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/fleet/timeline?{WINDOW}"))
+                .header(header::HOST, "127.0.0.1:8741")
+                .header(header::AUTHORIZATION, "Bearer caller")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    let body = page.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["fleet"],
+        true
+    );
 
     // 2. /api/v1/fleet/digest proxies query + token from token file.
     let digest_resp = app

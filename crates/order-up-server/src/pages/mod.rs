@@ -183,6 +183,17 @@ pub async fn htmx_js() -> Response {
     asset("text/javascript; charset=utf-8", HTMX_JS)
 }
 
+pub async fn timeline_js() -> Response {
+    asset(
+        "text/javascript; charset=utf-8",
+        order_up_webkit::TIMELINE_JS,
+    )
+}
+
+pub async fn timeline_css() -> Response {
+    asset("text/css; charset=utf-8", order_up_webkit::TIMELINE_CSS)
+}
+
 pub async fn live_sse_js() -> Response {
     asset("text/javascript; charset=utf-8", LIVE_SSE_JS)
 }

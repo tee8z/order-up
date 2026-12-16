@@ -28,6 +28,7 @@ use crate::config::{EngineConfig, SourceBinding};
 use crate::ltx::{apply_ltx_to_warm_cache, decode_ltx, plan_ltx_catchup};
 use crate::replica::{extract_replica, ReplicaExtract};
 use crate::storage::LtxObjectStore;
+use crate::timeline;
 use crate::warehouse::{AnalyticsError, FleetWarehouse, SourceAccess};
 
 /// Lock-free Prometheus telemetry for `GET /metrics`.
@@ -400,6 +401,54 @@ impl FleetEngine {
             sources.push((state.extract.clone(), team));
         }
         (sources, partial)
+    }
+
+    /// Only the fully authorized viewer can see the source-wide sync clock.
+    pub(crate) async fn timeline_sources(
+        &self,
+        caller: &CallerIdentity,
+        query: &timeline::Query,
+        now: OffsetDateTime,
+    ) -> timeline::Snapshots {
+        let guard = self.replicas.read().await;
+        let mut data = timeline::Snapshots::default();
+        for binding in self.config.sources.bindings() {
+            let repos = &binding.target_repositories;
+            if !caller.allowed_developers.contains(&binding.dev_id)
+                || !repos.values().any(|repo| query.accepts(caller, repo))
+            {
+                continue;
+            }
+            let Some(state) = guard.get(&binding.dev_id) else {
+                if repos.values().all(|repo| caller.allows_repo(repo)) {
+                    data.sources.push(timeline::Source {
+                        name: binding.dev_id.clone(),
+                        status: timeline::Status::Missing,
+                        lag_ms: None,
+                    });
+                }
+                continue;
+            };
+            let Some(access) = state.access(caller) else {
+                continue;
+            };
+            if access == SourceAccess::Full {
+                let status = state.status(
+                    now,
+                    self.config.replica_lag_warn_secs,
+                    self.config.replica_stale_secs,
+                );
+                data.sources.push(timeline::Source {
+                    name: state.dev_id.clone(),
+                    status: query.status(caller, &state.extract.timeline, status.health),
+                    lag_ms: state.last_synced_at.map(|at| {
+                        (now - at).whole_milliseconds().clamp(0, i64::MAX as i128) as i64
+                    }),
+                });
+            }
+            data.extracts.push(state.extract.clone());
+        }
+        data
     }
 
     /// Runs DuckDB company-wide analytics filtered fail-closed by `allowed_repos`.

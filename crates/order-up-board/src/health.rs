@@ -375,9 +375,35 @@ fn admission_title(admission: &Admission<'_>) -> String {
     )
 }
 
-fn build_timeline(admissions: &[Admission<'_>], ledger: &Ledger, now: f64) -> Vec<TimelineSpan> {
-    let window_secs = f64::from(TIMELINE_HOURS) * 3600.0;
-    let start = now - window_secs;
+/// A gate observation retains absolute times. Only the compact Health chart
+/// converts to rounded offsets. Slot assignment happens before repo filtering.
+pub struct GateObservation<'a> {
+    pub queued: &'a Event,
+    pub end: Option<&'a Event>,
+    pub admitted_at: Option<f64>,
+    pub end_at: f64,
+    pub outcome: &'static str,
+    pub lane: &'static str,
+    pub slot: usize,
+    pub wait_reason: Option<&'a str>,
+}
+
+pub fn gate_history<'a>(
+    events: &'a [Event],
+    ledger: &Ledger,
+    start: f64,
+    now: f64,
+) -> Vec<GateObservation<'a>> {
+    gate_observations(&parse_admissions(events), ledger, start, now, usize::MAX)
+}
+
+fn gate_observations<'a>(
+    admissions: &[Admission<'a>],
+    ledger: &Ledger,
+    start: f64,
+    now: f64,
+    limit: usize,
+) -> Vec<GateObservation<'a>> {
     let live_running: HashSet<&str> = ledger
         .claims
         .iter()
@@ -389,18 +415,7 @@ fn build_timeline(admissions: &[Admission<'_>], ledger: &Ledger, now: f64) -> Ve
         .filter_map(|e| e.record.owner.as_deref())
         .collect();
 
-    struct RawSpan {
-        project: String,
-        title: String,
-        lane: &'static str,
-        queued_at: f64,
-        admitted_at: Option<f64>,
-        end_at: f64,
-        outcome: &'static str,
-        agent_id: Option<String>,
-    }
-
-    let mut raw: Vec<RawSpan> = Vec::new();
+    let mut raw = Vec::new();
     for adm in admissions {
         let (end_at, outcome) = match adm.end {
             Some(end) => (end.at, classify_outcome(end).as_str()),
@@ -411,40 +426,18 @@ fn build_timeline(admissions: &[Admission<'_>], ledger: &Ledger, now: f64) -> Ve
         if end_at < start || adm.queued.at > now + 60.0 {
             continue;
         }
-        raw.push(RawSpan {
-            project: adm
-                .queued
-                .project
-                .clone()
-                .unwrap_or_else(|| "unknown project".to_string()),
-            title: admission_title(adm),
-            lane: normalize_lane(adm.queued.lane.as_deref()),
-            queued_at: adm.queued.at,
-            admitted_at: adm.admitted_at,
-            end_at,
-            outcome,
-            agent_id: adm.queued.paseo_agent.clone(),
-        });
+        raw.push((adm, end_at, outcome));
     }
-
-    // Keep the most recent MAX_TIMELINE_SPANS, sorted chronologically for slot packing.
-    raw.sort_by(|a, b| a.queued_at.total_cmp(&b.queued_at));
-    if raw.len() > MAX_TIMELINE_SPANS {
-        let drop_n = raw.len() - MAX_TIMELINE_SPANS;
-        raw.drain(0..drop_n);
-    }
-
-    // Greedy interval packing for non-exclusive lanes across MAX_GATES visual rows.
+    raw.sort_by(|a, b| a.0.queued.at.total_cmp(&b.0.queued.at));
+    let skip = raw.len().saturating_sub(limit);
     let mut slot_free_at = [f64::NEG_INFINITY; MAX_GATES];
-    let mut spans = Vec::with_capacity(raw.len());
-    let to_offset =
-        |ts: f64| round1(((ts - start) / 60.0).clamp(0.0, f64::from(TIMELINE_HOURS) * 60.0));
-
-    for item in raw {
-        let slot = if item.lane == "exclusive" {
+    let mut spans = Vec::with_capacity(raw.len() - skip);
+    for (admission, end_at, outcome) in raw.into_iter().skip(skip) {
+        let lane = normalize_lane(admission.queued.lane.as_deref());
+        let slot = if lane == "exclusive" {
             0
         } else {
-            let run_start = item.admitted_at.unwrap_or(item.queued_at);
+            let run_start = admission.admitted_at.unwrap_or(admission.queued.at);
             let mut chosen = 0;
             let mut best_free = slot_free_at[0];
             for (i, &free_at) in slot_free_at.iter().enumerate() {
@@ -457,24 +450,56 @@ fn build_timeline(admissions: &[Admission<'_>], ledger: &Ledger, now: f64) -> Ve
                     chosen = i;
                 }
             }
-            if item.admitted_at.is_some() {
-                slot_free_at[chosen] = item.end_at;
+            if admission.admitted_at.is_some() {
+                slot_free_at[chosen] = end_at;
             }
             chosen
         };
-        let queued_offset = to_offset(item.queued_at);
+        spans.push(GateObservation {
+            queued: admission.queued,
+            end: admission.end,
+            admitted_at: admission.admitted_at,
+            end_at,
+            outcome,
+            lane,
+            slot,
+            wait_reason: primary_wait_reason(&admission.wait_reasons),
+        });
+    }
+    spans
+}
+
+fn build_timeline(admissions: &[Admission<'_>], ledger: &Ledger, now: f64) -> Vec<TimelineSpan> {
+    let window_secs = f64::from(TIMELINE_HOURS) * 3600.0;
+    let start = now - window_secs;
+    let raw = gate_observations(admissions, ledger, start, now, MAX_TIMELINE_SPANS);
+    let mut spans = Vec::with_capacity(raw.len());
+    let to_offset =
+        |ts: f64| round1(((ts - start) / 60.0).clamp(0.0, f64::from(TIMELINE_HOURS) * 60.0));
+
+    for item in raw {
+        let queued_offset = to_offset(item.queued.at);
         let admitted_offset = item.admitted_at.map(to_offset);
         let end_offset = to_offset(item.end_at).max(queued_offset);
         spans.push(TimelineSpan {
-            project: item.project,
-            title: item.title,
+            project: item
+                .queued
+                .project
+                .clone()
+                .unwrap_or_else(|| "unknown project".to_owned()),
+            title: gate_title(
+                item.queued.label.as_deref(),
+                item.queued.command.as_deref(),
+                item.queued.caller.as_deref(),
+                None,
+            ),
             lane: item.lane.to_string(),
-            slot,
+            slot: item.slot,
             queued_offset_min: queued_offset,
             admitted_offset_min: admitted_offset,
             end_offset_min: end_offset,
             outcome: item.outcome.to_string(),
-            agent_id: item.agent_id,
+            agent_id: item.queued.paseo_agent.clone(),
         });
     }
     spans
