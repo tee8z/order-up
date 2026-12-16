@@ -37,7 +37,11 @@ pub async fn builder_events(_actor: Actor, State(state): State<AppState>) -> Res
 }
 
 /// `GET /builder/api/events` — real-time structured JSON SSE stream for API/plugin consumers.
-pub async fn builder_api_events(_actor: Actor, State(state): State<AppState>) -> Response {
+pub async fn builder_api_events(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let Some(permit) = state.try_acquire_sse_permit() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -45,45 +49,56 @@ pub async fn builder_api_events(_actor: Actor, State(state): State<AppState>) ->
         )
             .into_response();
     };
-    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
+    // Each event replaces the whole page. Only the current snapshot cursor
+    // can resume without a refresh. Subscribe before reading to cover writes
+    // racing the initial snapshot.
     let mut live_rx = state.subscribe_live();
+    let (cursor, body) = crate::pages::builder::encode(state.order_up_board().await);
+    let resumed = if let Some(header) = headers.get("last-event-id") {
+        if header.as_bytes() != cursor.to_string().as_bytes() {
+            return (
+                StatusCode::GONE,
+                "Builder cursor expired. Reload board.json.\n",
+            )
+                .into_response();
+        }
+        true
+    } else {
+        false
+    };
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(2);
     tokio::spawn(async move {
         let _permit = permit;
-        let mut last_fp: Option<String> = None;
+        let mut last = cursor;
+        let event = |id: uuid::Uuid, data: String| {
+            Ok(SseEvent::default()
+                .event("board")
+                .id(id.to_string())
+                .data(data))
+        };
+        if !resumed && tx.send(event(cursor, body)).await.is_err() {
+            return;
+        }
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut first = true;
+        interval.tick().await;
         loop {
-            if first {
-                first = false;
-                interval.tick().await;
-            } else {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    msg = live_rx.recv() => {
-                        if !matches!(msg, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
-                            break;
-                        }
+            tokio::select! {
+                _ = interval.tick() => {}
+                msg = live_rx.recv() => {
+                    if !matches!(msg, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                        break;
                     }
-                    _ = tx.closed() => break,
                 }
+                _ = tx.closed() => break,
             }
-            if tx.is_closed() {
-                break;
+            let (next, payload) = crate::pages::builder::encode(state.order_up_board().await);
+            if next != last {
+                if tx.send(event(next, payload)).await.is_err() {
+                    break;
+                }
+                last = next;
             }
-            let board = state.order_up_board().await;
-            let fp = order_up_board::web::board_fingerprint(&board);
-            if last_fp.as_deref() == Some(fp.as_str()) {
-                continue;
-            }
-            let Ok(payload) = serde_json::to_string(&board) else {
-                continue;
-            };
-            let event = SseEvent::default().event("board").data(payload);
-            if tx.send(Ok(event)).await.is_err() {
-                break;
-            }
-            last_fp = Some(fp);
         }
     });
     let mut response = Sse::new(ReceiverStream::new(rx))

@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use order_up_board::board::Board;
+use order_up_board::board::{self, Board, Finished, Layout, SignalState};
+use order_up_board::source::Host;
+use order_up_board::units::Units;
 use order_up_board::web::{snapshot as builder_snapshot, Config as BuilderConfig};
 use order_up_controller::Controller;
+use order_up_core::builder::{BuilderCapacity, Coverage, RemoteBuilder};
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_db::{ForecastReadDb, OrderUpReadDb, OrderUpWriteDb};
 use order_up_webkit::NavCounts;
@@ -196,7 +199,77 @@ impl AppState {
 
     /// Reads a live snapshot of `builder-board`.
     pub async fn order_up_board(&self) -> Board {
-        builder_snapshot(&self.builder).await
+        self.builder_page(0).await
+    }
+
+    pub(crate) async fn builder_page(&self, offset: u32) -> Board {
+        if !matches!(self.builder.units, Units::Remote) {
+            return builder_snapshot(&self.builder).await;
+        }
+        let now = self.now().unix_timestamp_nanos() as i64;
+        let (remote, completed) = order_up_db::builder::snapshot(self.db.readers(), now, offset)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "remote Builder projections unavailable");
+                (
+                    RemoteBuilder {
+                        coverage: Coverage::Unavailable,
+                        capacity: BuilderCapacity {
+                            coverage: Coverage::Unavailable,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            });
+        let mut board = board::build(
+            &Default::default(),
+            &[],
+            &Default::default(),
+            Host {
+                cores: 0,
+                mem_total_gb: 0,
+            },
+            0,
+            now as f64 / 1e9,
+        );
+        board.pool_gb = 0;
+        board.pool_jobs = 0;
+        if let Layout::Shared { slots, .. } = &mut board.layout {
+            slots.clear();
+        }
+        board.running_count = remote.running - remote.coding;
+        board.coding_count = remote.coding;
+        board.waiting_count = remote.queued;
+        board.attention_count = remote.degraded;
+        if board.coding_count > 0 {
+            board.coding_signal = SignalState::Moving;
+        }
+        if board.running_count > 0 {
+            board.gate_signal = SignalState::Moving;
+        } else if board.waiting_count + remote.provisioning > 0 {
+            board.gate_signal = SignalState::Waiting;
+        }
+        board.remote = Some(remote);
+        board.recent = completed
+            .into_iter()
+            .map(|row| Finished {
+                project: row.repo,
+                title: row.title,
+                ok: matches!(row.outcome.as_str(), "passed" | "success" | "succeeded"),
+                outcome: row.outcome,
+                queued_minutes: None,
+                ran_minutes: Some(row.duration_ns.max(0) as f64 / 60e9),
+                ago_minutes: now.saturating_sub(row.finished_at_ns).max(0) as f64 / 60e9,
+                lane: None,
+                run: row.run_id,
+                paseo_agent: None,
+                paseo_url: None,
+                paseo_app_url: None,
+            })
+            .collect();
+        board
     }
 
     /// Reads aggregated kitchen throughput, bottleneck, and stuck-agent health diagnostics.

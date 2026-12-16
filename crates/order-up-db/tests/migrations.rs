@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (0003..=0019) and confirm status + tables.
+    // Now apply remaining migrations (0003..=0020) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 19);
+    assert_eq!(applied.len(), 20);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -245,6 +245,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[16]["version"], 17);
     assert_eq!(applied[17]["version"], 18);
     assert_eq!(applied[18]["version"], 19);
+    assert_eq!(applied[19]["version"], 20);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -258,7 +259,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 19);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 20);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -475,7 +476,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 19);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 20);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -607,7 +608,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 19);
+    assert_eq!(applied.len(), 20);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -627,6 +628,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[16]["version"], 17);
     assert_eq!(applied[17]["version"], 18);
     assert_eq!(applied[18]["version"], 19);
+    assert_eq!(applied[19]["version"], 20);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -862,7 +864,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 19);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 20);
 }
 
 #[tokio::test]
@@ -1176,7 +1178,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 19);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 20);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1522,5 +1524,52 @@ async fn migration_0019_sandbox_receipts_is_additive_and_reversible() {
             .fetch_one(&mut conn)
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn migration_0020_preserves_previous_verifier_data_and_rolls_back() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("builder.sqlite3");
+    for (action, target, create) in [
+        (Action::Up, 19, true),
+        (Action::Up, 20, false),
+        (Action::Down, 19, false),
+    ] {
+        execute(Command {
+            action,
+            path: path.clone(),
+            target: Some(target),
+            create,
+            allow_data_loss: false,
+            backup: None,
+        })
+        .await
+        .unwrap();
+        let mut conn = connect_rw(&path).await;
+        if create {
+            sqlx::query("INSERT INTO worker_claims(claim_uid,kitchen_id,repo,first_observed_at_ns,last_observed_at_ns)
+                         SELECT 'uid',kitchen_id,'example/demo',1,1 FROM kitchen_identity")
+                .execute(&mut conn).await.unwrap();
+        }
+        let cols: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('worker_claims') WHERE name='node_name')
+                  + (SELECT COUNT(*) FROM pragma_table_info('execution_intervals') WHERE name='node_name')
+                  + (SELECT COUNT(*) FROM pragma_table_info('sandbox_receipts') WHERE name IN ('placement_at_ns','placement_json'))"
+        ).fetch_one(&mut conn).await.unwrap();
+        assert_eq!(cols, if target == 20 { 4 } else { 0 });
+        let uid: String = sqlx::query_scalar("SELECT claim_uid FROM worker_claims")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(uid, "uid");
+        if target == 20 {
+            let node: Option<String> = sqlx::query_scalar("SELECT node_name FROM worker_claims")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(node, None);
+        }
+        conn.close().await.unwrap();
     }
 }

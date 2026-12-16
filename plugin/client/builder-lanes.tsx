@@ -5,6 +5,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { kitchenRpc } from "../shared/contracts";
 import {
   builderPulse,
+  groupWorkers,
+  orderUpBuilderBoard,
+  type RemoteBuilder,
   type BuilderCodingUnit,
   type BuilderGateItem,
   type BuilderPhase,
@@ -1964,6 +1967,77 @@ function LandQueuePanel({
   );
 }
 
+function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilder; c: Colors }) {
+  const read = useRpc(orderUpBuilderBoard);
+  const [offset, setOffset] = useState(0);
+  const query = useQuery({
+    queryKey: ["order-up.builder.page", hostId, offset],
+    queryFn: () => read({ offset }),
+    enabled: offset > 0,
+    refetchInterval: offset > 0 ? 10000 : false,
+    retry: false,
+  });
+  const page = offset === 0 ? first : query.data?.remote;
+  const capacity = first.capacity;
+  const time = (ms: number | null) => ms === null ? "" : ` · ${new Date(ms).toLocaleString()}`;
+  const value = (n: number | null) => n ?? "—";
+  const next = page && offset + page.workers.length;
+  return (
+    <View style={{ borderRadius: 10, padding: 12, marginBottom: 12, backgroundColor: c.surface0 }}>
+      <Text accessibilityRole="header" style={{ color: c.foreground, fontWeight: "700", fontSize: 13 }}>
+        Cloud workers · {first.coverage}{time(first.observed_ms)}
+      </Text>
+      <Text style={{ color: capacity.coverage === "fresh" ? c.foregroundMuted : c.statusWarning, fontSize: 12, marginVertical: 4 }}>
+        Capacity · {capacity.coverage}{time(capacity.observed_ms)}
+        {capacity.observed_ms !== null &&
+          ` · ${capacity.scope ?? "quota"} · ${value(capacity.slots_used)}/${value(capacity.slots_total)} slots · ` +
+          `${value(capacity.used_cpu_millis)}/${value(capacity.quota_cpu_millis)} mCPU · ` +
+          `${value(capacity.used_mem_mib)}/${value(capacity.quota_mem_mib)} MiB`}
+      </Text>
+      {first.observed_ms !== null && (
+        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+          {first.running} running · {first.provisioning} provisioning · {first.queued} queued
+        </Text>
+      )}
+      {!page && <Text style={{ color: c.foregroundMuted }}>{query.isLoading ? "Loading workers…" : "Worker page unavailable"}</Text>}
+      {page && groupWorkers(page).map(([name, workers]) => {
+        const { node_total, node_degraded } = workers[0];
+        const badge = name === "Ticket Rail" ? "queued" : node_degraded ? `${node_degraded} degraded` : "healthy";
+        return (
+          <View key={name} style={{ paddingTop: 8 }}>
+            <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
+              {name} · {node_total} · <Text style={{ color: node_degraded ? c.statusWarning : c.statusSuccess }}>{badge}</Text>
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {workers.map((worker) => (
+                <View key={worker.id} style={{ maxWidth: "100%", marginTop: 4, marginRight: 6, padding: 6, borderRadius: 6, backgroundColor: c.surface1 }}>
+                  <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 11 }}>{worker.pod ?? worker.repo} · {worker.role}</Text>
+                  <Text numberOfLines={2} style={{ color: worker.stale || worker.reason ? c.statusWarning : c.foregroundMuted, fontSize: 11 }}>
+                    {worker.state}{worker.stale ? " · stale" : ""}{worker.reason ? ` · ${worker.reason}` : ""}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        );
+      })}
+      <View style={{ flexDirection: "row", alignItems: "center", marginTop: 6 }}>
+        {offset > 0 && <Pressable accessibilityRole="button" onPress={() => setOffset(0)} hitSlop={8}>
+          <Text style={{ color: c.accent, marginRight: 12 }}>First page</Text>
+        </Pressable>}
+        {page && page.omitted > 0 && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+          {page.total} total · {page.omitted} omitted
+        </Text>}
+        {page && next !== undefined && next > offset && next < page.total && (
+          <Pressable accessibilityRole="button" onPress={() => setOffset(next)} hitSlop={8}>
+            <Text style={{ color: c.accent, marginLeft: 12 }}>Next →</Text>
+          </Pressable>
+        )}
+      </View>
+    </View>
+  );
+}
+
 export function BuilderLanes({
   hostId,
   builder,
@@ -2073,6 +2147,7 @@ export function BuilderLanes({
     (r) => r.refiredFromGate && (Boolean(r.gateLabel) || r.queuePosition !== null),
   ).length;
   const refireHot = failedCount > 0 || refiredInCodingCount > 0 || refiredRetryingCount > 0;
+  const unknown = builder.remote && builder.remote.observed_ms === null;
   const shared = builder.layout?.mode === "shared" ? builder.layout : null;
   const exclusive = builder.layout?.mode === "exclusive" ? builder.layout : null;
   const remGb = shared ? Math.max(0, shared.limitGb - shared.usedGb) : 0;
@@ -2157,10 +2232,10 @@ export function BuilderLanes({
               01 · <Text style={{ color: PASS_BRASS }}>PREP</Text> · CODING
             </Text>
             <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
-              {activeCoding === 0 ? "Idle" : `${activeCoding} coding`}
+              {unknown ? "—" : activeCoding === 0 ? "Idle" : `${activeCoding} coding`}
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-              {builder.errors > 0
+              {unknown ? "No observation" : builder.errors > 0
                 ? `■ ${builder.errors} stopped`
                 : builder.attention > 0
                   ? `! ${builder.attention} at the pass`
@@ -2203,10 +2278,10 @@ export function BuilderLanes({
               02 · <Text style={{ color: PASS_BRASS }}>TICKET RAIL</Text> · QUEUE
             </Text>
             <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
-              {builder.waiting === 0 ? "Clear" : `${builder.waiting} queued`}
+              {unknown ? "—" : builder.waiting === 0 ? "Clear" : `${builder.waiting} queued`}
             </Text>
             <Text style={{ color: builder.gateBlocked ? c.statusWarning : c.foregroundMuted, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-              {builder.waiting === 0
+              {unknown ? "No observation" : builder.waiting === 0
                 ? "ready to admit"
                 : [
                     builder.queueOldestMinutes !== null
@@ -2256,7 +2331,7 @@ export function BuilderLanes({
               03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · EXPEDITOR LANES
             </Text>
             <Text style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
-              {exclusive
+              {unknown ? "—" : exclusive
                 ? "Whole builder"
                 : shared
                   ? builder.running === 0
@@ -2294,7 +2369,7 @@ export function BuilderLanes({
               </View>
             )}
             <Text style={{ color: builder.gateBlocked ? c.statusWarning : c.foregroundMuted, fontSize: 12, marginTop: 3 }} numberOfLines={1}>
-              {shared
+              {builder.remote ? (unknown ? "No observation" : `${builder.remote.provisioning} provisioning`) : shared
                 ? `${gb(shared.usedGb)}/${shared.limitGb} GiB · ${shared.usedJobs}/${shared.limitJobs} jobs`
                 : `${gb(builder.poolGb)} GiB · ${builder.poolJobs} jobs`}
             </Text>
@@ -2434,6 +2509,12 @@ export function BuilderLanes({
         </View>
       </View>
 
+      {builder.detailsOmitted && (
+        <Text style={{ color: c.statusWarning, marginBottom: 8 }}>
+          Only totals are available. Worker details exceeded the snapshot size limit.
+        </Text>
+      )}
+
       <WitnessStrip
         alerts={builder.witnessAlerts}
         liveAgentIds={liveAgentIds}
@@ -2450,7 +2531,9 @@ export function BuilderLanes({
         c={c}
       />
 
-      {/* Builder Floor ordered in work-movement direction: 01 Coding -> 02 Waiting -> 03 Verification */}
+      {builder.detailsOmitted && !builder.remote ? null : builder.remote ? (
+        <RemoteFloor key={hostId} first={builder.remote} hostId={hostId} c={c} />
+      ) : (
       <View
         style={{
           backgroundColor: c.surface0,
@@ -2624,6 +2707,8 @@ export function BuilderLanes({
           )}
         </View>
       </View>
+
+      )}
 
       {/* The Pass (shown when active or recently dequeued PRs exist) */}
       <LandQueuePanel snapshot={landQueueQuery.data} openUrl={openUrl} c={c} />

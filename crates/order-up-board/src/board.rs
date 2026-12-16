@@ -215,6 +215,12 @@ pub enum Layout {
     },
 }
 
+impl Layout {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Shared { slots, .. } if slots.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Board {
     pub now: f64,
@@ -243,7 +249,10 @@ pub struct Board {
     pub agents_memory_max_gb: Option<f64>,
     pub coding: Vec<WorkUnit>,
     pub work_units: Vec<WorkUnit>,
+    #[serde(skip_serializing_if = "Layout::is_empty")]
     pub layout: Layout,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<order_up_core::builder::RemoteBuilder>,
     pub waiting: Vec<Item>,
     /// Records whose owner unit has stopped. `slots.py` treats them as gone and removes them
     /// at the next admission, so they neither run nor wait.
@@ -640,6 +649,7 @@ pub fn build(
         repeat_failures,
         witness_alerts,
         unreadable: ledger.unreadable.len(),
+        remote: None,
         capacity,
     }
 }

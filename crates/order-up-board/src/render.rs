@@ -52,6 +52,33 @@ pub fn fragment_embedded(board: &Board) -> Markup {
 }
 
 fn fragment_with_options(board: &Board, link_runs: bool) -> Markup {
+    if let Some(remote) = &board.remote {
+        return html! {
+            section id="board" hx-get=(BOARD_URL) hx-trigger=(REFRESH) hx-swap="outerHTML" data-sse-url=(EVENTS_URL) {
+                h1 { "Builder" }
+                p { "Workers · " (format!("{:?}", remote.coverage)) " · Capacity · " (format!("{:?}", remote.capacity.coverage)) }
+                @if remote.observed_ms.is_some() {
+                    p { (remote.running) " running · " (remote.provisioning) " provisioning · " (remote.queued) " queued" }
+                    @for group in remote.workers.chunk_by(|a,b| a.node_name == b.node_name && (a.state=="queued") == (b.state=="queued")) {
+                        @let first = &group[0];
+                        h3 { (if first.state == "queued" { "Ticket Rail" } else { first.node_name.as_deref().unwrap_or("Unscheduled / Pending") })
+                            " · " (first.node_total) " total · " (first.node_degraded) " degraded" }
+                        @for row in group {
+                            div { (row.pod.as_deref().unwrap_or(&row.repo)) " · " (row.role) " · " (row.state)
+                                @if row.stale { " · stale" }
+                                @if let Some(reason) = &row.reason { " · " (reason) }
+                            }
+                        }
+                    }
+                    @if remote.omitted > 0 { p { (remote.omitted) " omitted" } }
+                }
+                @if !board.recent.is_empty() {
+                    h3 { "Plated" }
+                    @for row in &board.recent { div { (row.project) " · " (row.title) " · " (row.outcome) } }
+                }
+            }
+        };
+    }
     let recent_passed = board.recent.iter().filter(|f| f.ok).count();
     let recent_failed = board.recent.len().saturating_sub(recent_passed);
     let repeat_failures = &board.repeat_failures;
@@ -2206,6 +2233,7 @@ mod tests {
             witness_alerts: vec![],
             unreadable: 0,
             capacity: None,
+            remote: None,
         }
     }
 

@@ -34,6 +34,8 @@ export function useBuilderLive(
   const queryKey = ["order-up.builder", hostId] as const;
 
   const stream = useSubscription(orderUpBuilderStream, EMPTY_SUB_INPUT, (next: BuilderSummary) => {
+    // A fallback read started before reconnect must not replace a newer frame.
+    void cache.cancelQueries({ queryKey, exact: true });
     cache.setQueryData(queryKey, next);
     onUpdate?.(next);
   });

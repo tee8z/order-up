@@ -498,6 +498,8 @@ export function parseBoardPayload(payload: unknown, url: string | null): Builder
     agentsMemoryGb: nonNegNumber(payload.agents_memory_gb),
     agentsMemoryMaxGb: nonNegNumber(payload.agents_memory_max_gb),
     layout: parseLayout(payload.layout),
+    ...(payload.remote ? { remote: payload.remote } : {}),
+    ...(payload.details_omitted === true ? { detailsOmitted: true } : {}),
     waitingGates: parseWaitingGates(payload.waiting),
     codingUnits: parseCodingUnits(payload.coding),
     recentGates,
@@ -510,6 +512,7 @@ export function parseBoardPayload(payload: unknown, url: string | null): Builder
 
 export async function readBuilderBoard(
   env: NodeJS.ProcessEnv = process.env,
+  offset = 0,
 ): Promise<BuilderSummary> {
   const url = resolveBoardUrl(env);
   const api = resolveBoardApi(env);
@@ -519,7 +522,9 @@ export async function readBuilderBoard(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(api, {
+    const page = new URL(api);
+    if (offset > 0) page.searchParams.set("offset", String(offset));
+    const response = await fetch(page, {
       method: "GET",
       headers: { accept: "application/json" },
       redirect: "error",
@@ -601,7 +606,8 @@ export function resolveBoardJsonEventsUrl(apiUrl: string | null): string | null 
   }
 }
 
-function parseSseFrame(frame: string): { event: string; data: string } | null {
+function parseSseFrame(frame: string): { event: string; data: string; id: string | null } | null {
+  let id: string | null = null;
   let eventName = "message";
   const dataLines: string[] = [];
   for (const rawLine of frame.split("\n")) {
@@ -610,14 +616,16 @@ function parseSseFrame(frame: string): { event: string; data: string } | null {
     const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
     let value = colon === -1 ? "" : rawLine.slice(colon + 1);
     if (value.startsWith(" ")) value = value.slice(1);
-    if (field === "event") {
+    if (field === "id" && /^[a-z0-9._:-]{1,128}$/i.test(value)) {
+      id = value;
+    } else if (field === "event") {
       eventName = value;
     } else if (field === "data") {
       dataLines.push(value);
     }
   }
   if (dataLines.length === 0) return null;
-  return { event: eventName, data: dataLines.join("\n") };
+  return { event: eventName, data: dataLines.join("\n"), id };
 }
 
 function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -635,9 +643,9 @@ function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-// RPC handler: ignores the empty RPC input object and reads the daemon's environment.
-export async function builderBoardSummary(): Promise<BuilderSummary> {
-  return readBuilderBoard(process.env);
+// The caller can select a page. Only the daemon selects the endpoint.
+export async function builderBoardSummary(input: { offset?: number } = {}): Promise<BuilderSummary> {
+  return readBuilderBoard(process.env, input.offset);
 }
 
 /**
@@ -654,6 +662,7 @@ export function startBuilderBoardStream(
   const signal = ctx.signal;
   const boardUrl = resolveBoardUrl(env);
   let lastSerialized = "";
+  let cursor: string | null = null;
 
   async function emitIfChanged(next: BuilderSummary): Promise<void> {
     if (signal.aborted) return;
@@ -665,6 +674,7 @@ export function startBuilderBoardStream(
 
   async function pushLatestFromHttp(): Promise<void> {
     if (signal.aborted) return;
+    cursor = null;
     const next = await readBuilderBoard(env);
     await emitIfChanged(next);
   }
@@ -677,11 +687,16 @@ export function startBuilderBoardStream(
     try {
       const response = await fetch(eventsUrl, {
         method: "GET",
-        headers: { accept: "text/event-stream", "cache-control": "no-cache" },
+        headers: { accept: "text/event-stream", "cache-control": "no-cache", ...(cursor ? { "last-event-id": cursor } : {}) },
         redirect: "error",
         signal: reqController.signal,
       });
       clearTimeout(connectTimer);
+      if (response.status === 410 && cursor) {
+        await response.body?.cancel().catch(() => {});
+        await pushLatestFromHttp();
+        return "connected";
+      }
       if (response.status === 404 || response.status === 405) {
         await response.body?.cancel().catch(() => {});
         return "not_found";
@@ -691,42 +706,37 @@ export function startBuilderBoardStream(
         return "error";
       }
       const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      let overflowed = false;
+      // Count wire bytes per frame, including CRLF and the terminating blank
+      // line. Chunks may contain multiple frames or split a UTF-8 codepoint.
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const frame = new Uint8Array(MAX_RESPONSE_BYTES);
+      let size = 0;
+      let idle = setTimeout(() => reqController.abort(), 45000);
       try {
         while (!signal.aborted) {
           const { done, value } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-            overflowed = true;
-            buffer = buffer.slice(buffer.length - MAX_SSE_BUFFER_CHARS);
-          }
-          let sepIdx = buffer.indexOf("\n\n");
-          while (sepIdx !== -1) {
-            const rawFrame = buffer.slice(0, sepIdx);
-            buffer = buffer.slice(sepIdx + 2);
-            if (overflowed) {
-              overflowed = false;
-              await pushLatestFromHttp();
-            } else {
-              const parsedFrame = parseSseFrame(rawFrame);
-              if (parsedFrame && (parsedFrame.event === "board" || parsedFrame.event === "message")) {
-                try {
-                  const payload: unknown = JSON.parse(parsedFrame.data);
-                  const summary = parseBoardPayload(payload, boardUrl);
-                  await emitIfChanged(summary);
-                } catch {
-                  // Ignore malformed frame and fall back to a clean snapshot read.
-                  await pushLatestFromHttp();
-                }
-              }
-            }
-            sepIdx = buffer.indexOf("\n\n");
+          clearTimeout(idle);
+          idle = setTimeout(() => reqController.abort(), 45000);
+          for (const byte of value) {
+            if (size === frame.length) return "error";
+            frame[size++] = byte;
+            if (byte !== 10) continue;
+            const previous = size - (frame[size - 2] === 13 ? 3 : 2);
+            if (frame[previous] !== 10) continue;
+            const raw = decoder.decode(frame.subarray(0, size)).replace(/\r\n/g, "\n");
+            size = 0;
+            const parsedFrame = parseSseFrame(raw);
+            if (!parsedFrame || (parsedFrame.event !== "board" && parsedFrame.event !== "message")) continue;
+            const summary = parseBoardPayload(JSON.parse(parsedFrame.data), boardUrl);
+            if (!summary.reachable) return "error";
+            await emitIfChanged(summary);
+            cursor = parsedFrame.id;
           }
         }
+        if (size) return "error";
       } finally {
+        clearTimeout(idle);
         reqController.abort();
         await reader.cancel().catch(() => {});
         reader.releaseLock();

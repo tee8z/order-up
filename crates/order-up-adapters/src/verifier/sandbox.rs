@@ -7,7 +7,8 @@ use crate::cluster::{validate_k8s_dns_label, RemoteExecutionBackend};
 use crate::{AdapterError, AdapterResult};
 use async_trait::async_trait;
 use order_up_core::sandbox::{
-    SandboxAttempt, SandboxCompletion, SandboxDisposition, SandboxUpdate,
+    SandboxAttempt, SandboxCompletion, SandboxDisposition, SandboxPlacement, SandboxUpdate,
+    PLACEMENT_REFRESH_NS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +155,11 @@ impl SandboxTask {
             Ok(VerificationOutcome::StageFailed(evidence))
         }
     }
+}
+
+pub enum SandboxPoll {
+    Active(SandboxPlacement),
+    Finished(SandboxResult),
 }
 
 /// Kubernetes supplies the process exit code independently of the result bytes.
@@ -330,9 +336,21 @@ impl Verifier for RemoteSandboxVerifier {
             let result = if now_ns() >= attempt.lease_expires_at_ns {
                 Err(expired())
             } else {
-                match self.backend.verifier_result(handle).await {
-                    Ok(None) => continue,
-                    Ok(Some(result)) => Ok(result),
+                match self.backend.poll_verifier(handle).await {
+                    Ok(SandboxPoll::Active(placement)) => {
+                        let _ = self
+                            .journal
+                            .record(
+                                &attempt,
+                                SandboxUpdate::Observed {
+                                    placement,
+                                    observed_at_ns: now_ns(),
+                                },
+                            )
+                            .await;
+                        continue;
+                    }
+                    Ok(SandboxPoll::Finished(result)) => Ok(result),
                     Err(err @ AdapterError::SandboxLost(_)) => Err(err),
                     Err(_) => continue,
                 }
@@ -403,11 +421,35 @@ impl Verifier for RemoteSandboxVerifier {
             .record(&attempt, SandboxUpdate::Claimed)
             .await?;
         let poll = async {
+            let mut previous: Option<(SandboxPlacement, i64)> = None;
             loop {
-                match self.backend.verifier_result(&handle).await {
-                    Ok(Some(result)) => return Ok(result),
+                match self.backend.poll_verifier(&handle).await {
+                    Ok(SandboxPoll::Finished(result)) => return Ok(result),
                     Err(err @ AdapterError::SandboxLost(_)) => return Err(err),
-                    Ok(None) | Err(_) => {}
+                    Ok(SandboxPoll::Active(placement)) => {
+                        let observed_at_ns = now_ns();
+                        let changed = previous.as_ref().is_none_or(|(last, at)| {
+                            last != &placement
+                                || observed_at_ns.saturating_sub(*at) >= PLACEMENT_REFRESH_NS
+                        });
+                        // Observation failures must not turn into terminal verification evidence.
+                        if changed
+                            && self
+                                .journal
+                                .record(
+                                    &attempt,
+                                    SandboxUpdate::Observed {
+                                        placement: placement.clone(),
+                                        observed_at_ns,
+                                    },
+                                )
+                                .await
+                                .is_ok()
+                        {
+                            previous = Some((placement, observed_at_ns));
+                        }
+                    }
+                    Err(_) => {}
                 }
                 tokio::time::sleep(limits.poll_interval.max(Duration::from_secs(1))).await;
             }
