@@ -782,6 +782,18 @@ async fn remote_builder_replays_nodes_and_bounds_pages_and_wire_frames() {
          WHERE i.interval_id='interval-0' AND c.released_at_ns IS NOT NULL",
     ).fetch_one(db.readers()).await.unwrap();
     assert_eq!(preserved, ("node-zero".to_owned(), "node-zero".to_owned()));
+    let timeline_url = format!(
+        "/api/v1/timeline?from_ms={}&to_ms={}",
+        now / 1_000_000 - 300_000,
+        now / 1_000_000
+    );
+    let (status, history) = send(&app, get_loopback(&timeline_url)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["spans"][0]["node_name"], "node-zero");
+    assert_eq!(history["spans"][0]["start_ms"], now / 1_000_000 - 600_000);
+    assert_eq!(history["spans"][0]["end_ms"], now / 1_000_000);
+    assert_eq!(history["sources"].as_array().unwrap().len(), 1);
+    assert!(history["next_offset"].is_null());
 
     for batch in 0..40 {
         let events: Vec<_> = (1 + batch * 50..=50 + batch * 50)
@@ -888,5 +900,69 @@ async fn remote_builder_replays_nodes_and_bounds_pages_and_wire_frames() {
         StatusCode::GONE
     );
     assert!(!home.exists());
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn timeline_keeps_gate_times_and_slot_assignment_across_repository_filters() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let (app, _db, writer) = open_app(&home.join("gates.sqlite3"), home).await;
+    let history = home.join(order_up_board::source::HISTORY_DIR);
+    std::fs::create_dir_all(&history).unwrap();
+    let now = datetime!(2026-12-15 18:00:00 UTC).unix_timestamp();
+    let mut lines = Vec::new();
+    for (i, repo) in ["org/alpha", "org/beta"].iter().enumerate() {
+        let owner = format!("private-owner-{i}");
+        let start = now - 100 + i as i64;
+        lines.push(json!({"event":"queued","at":start,"owner":owner,"project":repo,"lane":"ordinary","order_up_run":"run-123","command":"private-command","cwd":"/private/tmp"}));
+        lines.push(json!({"event":"admitted","at":start+5,"owner":owner}));
+        lines.push(json!({"event":"finished","at":start+65,"owner":owner,"exit":1,"failed_tests":["failing_case"]}));
+    }
+    std::fs::write(
+        history.join("2026-12-15.jsonl"),
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let url = format!(
+        "/api/v1/timeline?from_ms={}&to_ms={}&repo=org%2Fbeta",
+        (now - 97) * 1000,
+        (now - 40) * 1000
+    );
+    let (status, body) = send(&app, get_loopback(&url)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["spans"].as_array().unwrap().len(), 2);
+    let queue = &body["spans"][0];
+    assert_eq!(queue["kind"], "queue");
+    assert_eq!(queue["start_ms"], (now - 99) * 1000);
+    let gate = &body["spans"][1];
+    assert_eq!(gate["start_ms"], (now - 94) * 1000);
+    assert_eq!(gate["end_ms"], (now - 34) * 1000);
+    assert_eq!(gate["slot"], "Shared 2");
+    assert_eq!(gate["failed_tests"][0], "failing_case");
+    assert_eq!(gate["run_url"], "/runs/run%2D123");
+    assert!(!body.to_string().contains("private"));
+    for url in [
+        "/api/v1/timeline?from_ms=0&to_ms=2764800000",
+        "/api/v1/timeline?from_ms=7&to_ms=6",
+        "/api/v1/timeline?from_ms=-1&to_ms=1",
+    ] {
+        assert_eq!(
+            send(&app, get_loopback(url)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for route in ["/builder/", "/health"] {
+        let (status, view) = send(&app, get_loopback(route)).await;
+        assert_eq!(status, StatusCode::OK);
+        let html = view.as_str().unwrap();
+        assert!(html.contains("data-repository-timeline=\"/api/v1/timeline\""));
+        assert!(html.contains("/assets/repository-timeline.js"));
+        assert!(!html.contains("/api/v1/fleet/timeline"));
+    }
     close_writer(writer).await;
 }

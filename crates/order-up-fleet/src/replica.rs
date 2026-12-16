@@ -219,6 +219,7 @@ pub struct ReplicaExtract {
     pub dev_id: String,
     pub(crate) target_repositories: BTreeMap<String, String>,
     pub(crate) imported_merges: Vec<ImportedMerge>,
+    pub(crate) timeline: BTreeMap<String, crate::timeline::History>,
     pub runs: Vec<SanitizedRun>,
     pub transitions: Vec<SanitizedTransition>,
     pub coding_sessions: Vec<SanitizedCodingSession>,
@@ -354,7 +355,10 @@ pub async fn extract_replica(
     res
 }
 
-async fn table_columns(conn: &mut SqliteConnection, table: &str) -> Result<BTreeSet<String>> {
+pub(crate) async fn table_columns(
+    conn: &mut SqliteConnection,
+    table: &str,
+) -> Result<BTreeSet<String>> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
     )
@@ -385,7 +389,7 @@ fn matches_pr_url(repo: &str, url: Option<&str>) -> bool {
     })
 }
 
-fn col_expr(cols: &BTreeSet<String>, name: &str, fallback_sql: &str) -> String {
+pub(crate) fn col_expr(cols: &BTreeSet<String>, name: &str, fallback_sql: &str) -> String {
     if cols.contains(name) {
         name.to_owned()
     } else {
@@ -1064,7 +1068,9 @@ async fn extract_from_conn(
         }
     }
 
+    let timeline = crate::timeline::extract(conn, source, &run_repo_map).await?;
     Ok(ReplicaExtract {
+        timeline,
         imported_merges,
         dev_id: source.dev_id.clone(),
         target_repositories: source.target_repositories.clone(),

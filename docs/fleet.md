@@ -32,6 +32,36 @@ The live view streams updates through server-sent events. Historical reports ref
 | Which models fix failed checks? | Compare [retries and recovery times](fleet-recovery.md) in Fleet analytics. |
 | Is the data current? | Check each replica's health and lag before interpreting an empty queue. |
 
+## Trace a feature across kitchens
+
+In Builder or Health, open **Fleet timeline** when the Fleet proxy is configured.
+The local timeline above it works without Fleet. Choose a repository and group by
+agent, feature, worker or developer to compare work on the same time axis.
+Pause live updates to inspect an earlier window. Focus a bar and press Enter
+for its original timestamps, including time outside the selected range.
+
+Elapsed time spans the first through last visible activity. Task time adds
+concurrent work and excludes time already covered by child intervals. Two
+simultaneous ten-minute tasks therefore show ten minutes elapsed and twenty
+task-minutes. Queue time appears separately. Missing observations leave
+coverage uncertain. A stale open interval ends visually at its last observation.
+
+The read-only endpoints are `/api/v1/timeline` and `/api/v1/fleet/timeline`.
+Supply `from_ms` and `to_ms` in Unix milliseconds, up to 31 days apart, and
+optionally `repo`. Pass each returned `next_offset` as `offset` without changing
+the filters until it is null. A page holds up to 100 intervals. The browser
+marks totals as partial after 20 pages. Narrow the time range or filter by
+repository to see more detail. Local gate history uses up to eight UTC day files.
+
+Fleet retains the latest 50,000 eligible intervals per developer and repository
+in its projection. A named run must match the configured repository binding.
+Fleet scopes grouping identifiers to their source and omits local run links.
+Only viewers with full source access see that source's status and replication lag.
+Each request checks current grants before combining results. A missing replica,
+unsupported schema or limited history can leave gaps. Check the source labels
+for **missing**, **unavailable** or **partial** before treating an empty range
+as idle time.
+
 ## Connect a Fleet service
 
 This example assumes Litestream already replicates each host's `runs.sqlite3` and both services run on the same machine.

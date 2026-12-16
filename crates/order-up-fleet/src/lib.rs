@@ -16,4 +16,5 @@ pub mod mcp;
 pub mod replica;
 pub mod server;
 pub mod storage;
+mod timeline;
 pub mod warehouse;

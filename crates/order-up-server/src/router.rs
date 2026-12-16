@@ -158,6 +158,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/signals", get(api::signals))
         .route("/api/v1/builder", get(api::builder))
+        .route("/assets/repository-timeline.js", get(pages::timeline_js))
+        .route("/assets/repository-timeline.css", get(pages::timeline_css))
+        .route("/api/v1/timeline", get(crate::timeline::page))
+        .route("/api/v1/fleet/timeline", get(fleet::timeline))
         .route("/api/v1/health", get(api::health_json))
         .route("/api/v1/kitchen", get(api::kitchen_identity))
         .route(

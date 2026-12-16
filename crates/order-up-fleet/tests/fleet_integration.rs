@@ -25,6 +25,8 @@ use tower::ServiceExt;
 
 #[path = "fleet_integration/delivery.rs"]
 mod delivery;
+#[path = "fleet_integration/timeline.rs"]
+mod timeline;
 
 fn source(dev: &str) -> SourceBinding {
     let id = match dev {

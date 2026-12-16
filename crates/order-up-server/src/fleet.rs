@@ -205,6 +205,15 @@ pub async fn digest(
     proxy_json_get(&state, "/api/v1/fleet/digest", query).await
 }
 
+/// The upstream enforces developer and repository grants on each page.
+pub async fn timeline(
+    _actor: Actor,
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    proxy_json_get(&state, "/api/v1/fleet/timeline", query).await
+}
+
 /// `GET /api/v1/fleet/delivery` — proxies a filtered page of delivery evidence.
 pub async fn delivery(
     _actor: Actor,

@@ -11,6 +11,8 @@ use maud::{html, Markup, DOCTYPE};
 /// Pinned htmx 4.0.0 release (identical SHA-256 to `order-up-board` and Demo).
 pub const HTMX_JS: &[u8] = include_bytes!("../assets/htmx/htmx-4.0.0.min.js");
 /// Strict-CSP real-time SSE updater script (enhances htmx polling with instant EventSource pushes).
+pub const TIMELINE_JS: &[u8] = include_bytes!("../assets/repository-timeline.js");
+pub const TIMELINE_CSS: &[u8] = include_bytes!("../assets/repository-timeline.css");
 pub const LIVE_SSE_JS: &[u8] = include_bytes!("../assets/live-sse.js");
 /// Unified order up light/dark stylesheet.
 pub const ORDER_UP_CSS: &[u8] = include_bytes!("../assets/order-up.css");
@@ -293,6 +295,8 @@ pub fn page_shell(opts: &ShellOptions<'_>, content: Markup) -> Markup {
                 }
                 script src=(HTMX_URL) defer {}
                 script src=(LIVE_SSE_URL) defer {}
+                link rel="stylesheet" href="/assets/repository-timeline.css";
+                script src="/assets/repository-timeline.js" defer {}
             }
             body {
                 header class="topbar" {

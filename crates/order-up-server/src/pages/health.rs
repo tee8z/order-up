@@ -1160,6 +1160,7 @@ pub async fn page(
             (render_health(&view.report))
             (render_persisted(&view))
         }
+        (crate::timeline::panel(state.fleet.is_some()))
         (render_self_correction_and_schedule(
             promotion_res.as_deref().unwrap_or_default(),
             lessons_report.as_ref(),
