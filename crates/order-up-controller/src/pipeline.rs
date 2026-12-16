@@ -3397,11 +3397,16 @@ impl PipelineContext {
             // own, and replaying on that alone would skip the witness guard below and let
             // review proceed with NO_EVIDENCE. A read error must fail the same way, not
             // read as "no witnesses were required".
+            //
+            // The read is scoped to this generation, not the newest for the head, so a
+            // later execution's evidence cannot authorize this replay. Tasks that request
+            // no witnesses skip the read entirely and keep their prior replay behaviour,
+            // including when the database is unavailable.
             let mut replayed_ev: Option<String> = None;
-            if verif_replayed {
+            if verif_replayed && !acceptance_tests.is_empty() {
                 match self
                     .db
-                    .pr_evidence_records(&run.id, run.attempt, head)
+                    .pr_evidence_records_at_generation(&run.id, run.attempt, head, generation)
                     .await
                 {
                     Ok(rec) => replayed_ev = rec.verifier_result,
@@ -6391,9 +6396,12 @@ async fn diff_numstat_totals(
 /// absent evidence, unparseable evidence, a missing name and a non-`pass` row all
 /// return `false`.
 ///
-/// The stored record is read exactly as [`crate::pr_evidence`] reads it for display — an
+/// Individual rows are read exactly as [`crate::pr_evidence`] reads them for display — an
 /// untyped object whose `acceptance_tests` map holds a literal `"pass"` — so replay can
 /// only proceed when the rendered table would show `PASS` for every requested witness.
+/// Rows alone are not enough, though: the verifier can report `passed: false` with
+/// `failed_stage` set while individual rows still read `pass`, so a successful overall
+/// verdict is required as well.
 pub(crate) fn replayed_evidence_confirms_witnesses(
     replayed_evidence: Option<&str>,
     acceptance_tests: &[String],
@@ -6405,6 +6413,19 @@ pub(crate) fn replayed_evidence_confirms_witnesses(
     else {
         return false;
     };
+    // Passing rows alone are not a passing verification. The verifier may report
+    // `passed: false` with `failed_stage: "acceptance-tests"` while individual rows
+    // still read `pass`, so replaying on the rows would stand in a failed run for a
+    // successful one. Require the overall verdict too.
+    if parsed.get("passed").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if parsed
+        .get("failed_stage")
+        .is_some_and(|stage| !stage.is_null())
+    {
+        return false;
+    }
     let Some(recorded) = parsed.get("acceptance_tests").and_then(Value::as_object) else {
         return false;
     };
@@ -6483,6 +6504,50 @@ mod tests {
             Some(&persisted),
             &requested
         ));
+
+        // A failed verification whose witness rows all read `pass` is still a failed
+        // verification: the verifier reports `passed: false` with `failed_stage` set
+        // while individual rows stand, so the rows must not authorize a replay.
+        let all_pass = json!({ "math::mul_works": "pass", "save_persists": "pass" });
+        for failed in [
+            json!({
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "phase": "verification",
+                "passed": false,
+                "failed_stage": "acceptance-tests",
+                "tail": "",
+                "acceptance_tests": all_pass.clone(),
+            }),
+            json!({
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "phase": "verification",
+                "passed": true,
+                "failed_stage": "acceptance-tests",
+                "tail": "",
+                "acceptance_tests": all_pass.clone(),
+            }),
+            json!({
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "phase": "verification",
+                "passed": false,
+                "failed_stage": Value::Null,
+                "tail": "",
+                "acceptance_tests": all_pass.clone(),
+            }),
+            json!({
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "phase": "verification",
+                "failed_stage": Value::Null,
+                "tail": "",
+                "acceptance_tests": all_pass.clone(),
+            }),
+        ] {
+            let raw = failed.to_string();
+            assert!(
+                !replayed_evidence_confirms_witnesses(Some(&raw), &requested),
+                "a failed or unstated verdict must not replay: {raw}"
+            );
+        }
 
         // The attempt holds no evidence at all (matching receipts from an earlier
         // attempt, or a database read error): rerun, never replay.

@@ -3678,14 +3678,20 @@ impl ControllerStore {
         Ok(detail)
     }
 
-    /// Reads persisted round records and latest verifier execution inputs/results
-    /// for `(run_id, attempt, head)` so PR publication can render structured evidence.
+    /// Reads persisted round records and verifier execution inputs/results for
+    /// `(run_id, attempt, head)` so PR publication can render structured evidence.
+    ///
+    /// `generation` selects one execution generation; `None` keeps the latest, which is
+    /// what rendering wants. A caller that will *act* on the result — replaying a
+    /// receipt, say — must name its own generation, because the latest execution for a
+    /// head need not be the one that caller is standing in for.
     pub async fn pr_evidence_records(
         &self,
         pool: &sqlx::SqlitePool,
         run_id: &str,
         attempt: i64,
         head: &str,
+        generation: Option<i64>,
     ) -> Result<PrEvidenceRecords> {
         let round_rows = sqlx::query(
             "SELECT kind, outcome, started, finished, reviewer_provider, detail
@@ -3718,11 +3724,13 @@ impl ControllerStore {
                ON r.run_id = e.run_id
               AND r.attempt = e.attempt
               AND r.generation = e.generation
-             WHERE e.run_id = ? AND e.attempt = ?
+             WHERE e.run_id = ?1 AND e.attempt = ?2
+               AND (?3 IS NULL OR e.generation = ?3)
              ORDER BY e.generation DESC",
         )
         .bind(run_id)
         .bind(attempt)
+        .bind(generation)
         .fetch_all(pool)
         .await
         .map_err(db_err)?;

@@ -77,12 +77,17 @@ candidate head, the name resolved to exactly one non-ignored test under the stan
 libtest harness, and that libtest reported it as the single passing test of that run.
 That is evidence against an absent, renamed, ignored, duplicated or failing test.
 
-It is not evidence against a candidate built to defeat it. All of a run's witnesses share
-one writable checkout and build directory, so a passing earlier test can write the source
-of a later requested name. The verdict is also read from the test process's own standard
-output, which a test can write to directly before exiting successfully. Treat a witness
-as a coverage check on an honest candidate, not as a sandbox: a reviewer still reads the
-test.
+All of a run's witnesses share one writable checkout and build directory. After each
+witness, Order Up re-checks that the checkout still matches the signed commit: a moved
+`HEAD`, a modified tracked file, or a new untracked path Cargo could compile — a
+`tests/<name>.rs`, a manifest, a `build.rs` — fails the stage and names the test that
+left it. Ignored files count, because `.gitignore` is itself tracked. One witness
+therefore cannot supply a later witness's missing test.
+
+What remains is the verdict itself: it is read from the test process's own standard
+output, which a registered test can write directly before exiting successfully, without
+the assertion that follows ever running. Treat a witness as a coverage check on an
+honest candidate, not as a sandbox: a reviewer still reads the test.
 
 ## Recover a sandbox verification
 

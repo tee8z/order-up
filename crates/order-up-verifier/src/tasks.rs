@@ -902,13 +902,19 @@ fn run_exact_libtest(
 /// standard libtest harness and that libtest reported it as the single passing test of
 /// its run. That holds against an absent, renamed, ignored, duplicated or failing test.
 ///
-/// It does not hold against a candidate written to defeat it, and the row must not be
-/// read as if it did. All witnesses of one run share this checkout and build directory,
-/// so a passing earlier test can write the source of a later requested name; and the
-/// verdict is parsed from the test process's own stdout, which a test can write to
-/// directly before exiting successfully. Isolating each witness's source and build
-/// state, and taking the verdict from a trusted execution boundary instead of the
-/// candidate's stdout, are the changes that would close those two paths.
+/// All witnesses of one run share this checkout and build directory, so after each
+/// witness the checkout is re-checked against the signed commit: a moved `HEAD`, a
+/// modified tracked file, or a new untracked path Cargo could compile fails the stage
+/// and names the test that left it. Ignored files are included deliberately, since
+/// `.gitignore` is tracked and excluding them would let a candidate ignore `tests/` and
+/// plant freely. One witness therefore cannot supply a later witness's missing test.
+///
+/// What is still not covered is the verdict itself: it is parsed from the test process's
+/// own stdout, which a registered test can write directly before exiting successfully,
+/// never reaching the assertion that follows. Taking the verdict from a trusted
+/// execution boundary instead of the candidate's stdout is the change that would close
+/// that path, so the row must not be read as proof against a candidate written to
+/// defeat it.
 pub fn run_acceptance_tests_in_repo(
     repo: &Path,
     base: &str,
@@ -1099,6 +1105,59 @@ pub fn run_acceptance_tests_in_repo(
             return Err((outcomes, StageRunError::Internal(anyhow!(e))));
         }
     };
+
+    // Witnesses share one writable checkout, so a passing earlier test can leave behind
+    // the source of a later requested name and the next Cargo invocation will discover
+    // and run it. Compare the set of untracked compilable paths against this baseline
+    // after every witness and fail the stage the moment one appears. Ignored files are
+    // deliberately included: `.gitignore` is tracked, so excluding them would let a
+    // candidate ignore `tests/` and plant freely. Pre-existing untracked sources are
+    // whitelisted by the baseline rather than rejected outright.
+    let untracked_sources = |dir: &Path| -> Result<BTreeSet<String>> {
+        let out = git_out_in(dir, &["ls-files", "--others", "-z"])?;
+        Ok(String::from_utf8_lossy(&out)
+            .split('\0')
+            .filter(|path| !path.is_empty() && is_compilable_source_path(path))
+            .map(ToOwned::to_owned)
+            .collect())
+    };
+    let baseline_sources = match untracked_sources(&candidate) {
+        Ok(paths) => paths,
+        Err(err) => {
+            cleanup();
+            return Err((outcomes, StageRunError::Internal(err)));
+        }
+    };
+    // The signed source must look identical before each witness runs, so contamination
+    // is caught at the witness that caused it rather than after the whole set has run.
+    let checkout_unchanged = |dir: &Path| -> Result<()> {
+        let rev = String::from_utf8_lossy(&git_out_in(dir, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        ensure!(
+            rev == head,
+            "Acceptance test moved the signed source commit."
+        );
+        let tracked = git_out_in(dir, &["status", "--porcelain", "--untracked-files=no"])?;
+        ensure!(
+            tracked.is_empty(),
+            "Acceptance test modified tracked source in the candidate checkout."
+        );
+        let after = untracked_sources(dir)?;
+        let planted: Vec<&str> = after
+            .difference(&baseline_sources)
+            .map(String::as_str)
+            .collect();
+        ensure!(
+            planted.is_empty(),
+            "Acceptance test left untracked source in the candidate checkout ({}), which a \
+             later witness could compile as its own test. Acceptance test witnesses must not \
+             write compilable source.",
+            planted.join(", ")
+        );
+        Ok(())
+    };
+
     for test_name in tests {
         let argv = vec![
             exe.to_string_lossy().into_owned(),
@@ -1124,6 +1183,15 @@ pub fn run_acceptance_tests_in_repo(
         match run_shards(&node, &candidate, &cand_env, 1, jobs, None) {
             Ok(()) => {
                 outcomes.insert(test_name.clone(), "pass".to_owned());
+                if let Err(err) = checkout_unchanged(&candidate) {
+                    cleanup();
+                    return Err((
+                        outcomes,
+                        StageRunError::CommandFailed(format!(
+                            "Exact test `{test_name}` contaminated the candidate checkout: {err}"
+                        )),
+                    ));
+                }
             }
             Err(StageRunError::CommandFailed(msg)) => {
                 outcomes.insert(test_name.clone(), "fail".to_owned());
@@ -1157,6 +1225,25 @@ pub fn run_acceptance_tests_in_repo(
     }
 
     Ok(outcomes)
+}
+
+/// Whether an untracked path left in the candidate checkout is source a later Cargo
+/// invocation could compile.
+///
+/// This is the vector by which one acceptance test witness supplies a later witness's
+/// missing test: automatic target discovery picks up a new `tests/<name>.rs`, and a new
+/// or rewritten manifest can declare targets outright. Artifacts that Cargo never
+/// compiles — logs, fixtures, coverage output — are not source and do not qualify.
+pub fn is_compilable_source_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+    path.ends_with(".rs")
+        || path == "Cargo.toml"
+        || path.ends_with("/Cargo.toml")
+        || path == "build.rs"
+        || path.ends_with("/build.rs")
 }
 
 /// Returns true iff `path` is a safe dedicated test/fixture path relative to
@@ -2384,6 +2471,43 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn only_compilable_untracked_paths_count_as_planted_witness_source() {
+        for path in [
+            "tests/generated.rs",
+            "tests/helpers/mod.rs",
+            "src/lib.rs",
+            "benches/bench.rs",
+            "examples/demo.rs",
+            "Cargo.toml",
+            "crates/inner/Cargo.toml",
+            "build.rs",
+            "crates/inner/build.rs",
+        ] {
+            assert!(
+                is_compilable_source_path(path),
+                "`{path}` is source a later witness could compile"
+            );
+        }
+        for path in [
+            "",
+            "/",
+            "target/debug/deps/x.rlib",
+            "notes.txt",
+            "fixtures/case.json",
+            "Cargo.lock",
+            "docs/rs",
+            "tests/fixture.rs.bak",
+            "coverage/lcov.info",
+            "CargoXtoml",
+        ] {
+            assert!(
+                !is_compilable_source_path(path),
+                "`{path}` is not compilable source"
+            );
+        }
+    }
+
     #[test]
     fn bounded_reads_reject_oversized_witness_output_instead_of_buffering_it() {
         use std::io::Cursor;
