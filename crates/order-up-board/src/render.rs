@@ -51,18 +51,30 @@ pub fn fragment_embedded(board: &Board) -> Markup {
     fragment_with_options(board, true)
 }
 
+fn activity_label(activity: order_up_core::builder::Activity) -> &'static str {
+    use order_up_core::builder::Activity;
+    match activity {
+        Activity::Idle => "idle",
+        Activity::Observed => "observing",
+        Activity::Managed => "managed",
+    }
+}
+
 fn fragment_with_options(board: &Board, link_runs: bool) -> Markup {
     if let Some(remote) = &board.remote {
         return html! {
             section id="board" hx-get=(BOARD_URL) hx-trigger=(REFRESH) hx-swap="outerHTML" data-sse-url=(EVENTS_URL) {
                 h1 { "Builder" }
                 p { "Workers · " (format!("{:?}", remote.coverage)) " · Capacity · " (format!("{:?}", remote.capacity.coverage)) }
-                @if remote.observed_ms.is_some() {
-                    p { (remote.running) " running · " (remote.provisioning) " provisioning · " (remote.queued) " queued" }
-                    @for group in remote.workers.chunk_by(|a,b| a.node_name == b.node_name && (a.state=="queued") == (b.state=="queued")) {
+                @if remote.observed_ms.is_some() || remote.observed > 0 {
+                    p { (remote.running) " running · " (remote.provisioning) " provisioning · " (remote.queued) " queued"
+                        " · " (remote.observed) " observed · " (activity_label(remote.activity)) }
+                    @for group in remote.workers.chunk_by(|a,b| a.origin == b.origin && a.node_name == b.node_name && (a.state=="queued") == (b.state=="queued")) {
                         @let first = &group[0];
-                        h3 { (if first.state == "queued" { "Ticket Rail" } else { first.node_name.as_deref().unwrap_or("Unscheduled / Pending") })
-                            " · " (first.node_total) " total · " (first.node_degraded) " degraded" }
+                        @let observed = first.origin == order_up_core::builder::Origin::Observed;
+                        h3 { (if observed { "Observed CI" } else if first.state == "queued" { "Ticket Rail" } else { first.node_name.as_deref().unwrap_or("Unscheduled / Pending") })
+                            " · " (first.node_total) " total"
+                            @if !observed { " · " (first.node_degraded) " degraded" } }
                         @for row in group {
                             div { (row.pod.as_deref().unwrap_or(&row.repo)) " · " (row.role) " · " (row.state)
                                 @if row.stale { " · stale" }

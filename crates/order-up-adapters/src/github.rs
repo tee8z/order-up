@@ -297,6 +297,28 @@ pub struct ActionsCheckRun {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
+    /// GitHub check run id; for Actions this is the job id, unique per attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run_id: Option<u64>,
+    /// Workflow run parsed from `details_url` (`.../actions/runs/{id}/job/{id}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<u64>,
+    /// Run attempt when `details_url` names one (`.../attempts/{n}/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u64>,
+    /// RFC 3339 `started_at` as GitHub reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// RFC 3339 `completed_at` as GitHub reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+/// Number following `marker` in `url` (`/actions/runs/` -> `123`).
+fn url_number_after(url: &str, marker: &str) -> Option<u64> {
+    let rest = &url[url.find(marker)? + marker.len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// Aggregated GitHub check runs and legacy commit statuses for a commit SHA.
@@ -892,6 +914,14 @@ pub(crate) fn test_step_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\btests?\b").expect("valid test step regex"))
 }
 
+fn iso_field(run: &Value, key: &str) -> Option<String> {
+    run.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Parse GitHub REST `/commits/{head}/check-runs` and `/commits/{head}/status`
 /// payloads into a deduplicated [`CommitChecksReport`].
 ///
@@ -945,6 +975,7 @@ pub fn parse_commit_checks(
             .get("conclusion")
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
+        let details_url = run.get("details_url").and_then(Value::as_str);
         if app_id == Some(ACTIONS_APP_ID) && run["name"] == name {
             report.actions_runs.insert(
                 name.clone(),
@@ -952,6 +983,12 @@ pub fn parse_commit_checks(
                     head_sha: run["head_sha"].as_str().unwrap_or_default().to_owned(),
                     status: status.clone(),
                     conclusion: conclusion.clone(),
+                    check_run_id: run.get("id").and_then(Value::as_u64),
+                    workflow_run_id: details_url
+                        .and_then(|u| url_number_after(u, "/actions/runs/")),
+                    run_attempt: details_url.and_then(|u| url_number_after(u, "/attempts/")),
+                    started_at: iso_field(run, "started_at"),
+                    completed_at: iso_field(run, "completed_at"),
                 },
             );
         }

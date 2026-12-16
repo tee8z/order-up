@@ -23,6 +23,7 @@ pub mod loop_guard;
 pub mod metrics_export;
 pub mod monitoring;
 pub mod nightly;
+mod observed_ci;
 pub mod outbox;
 mod pairing;
 pub mod paseo_watch;

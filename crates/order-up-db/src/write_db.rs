@@ -2175,6 +2175,18 @@ impl OrderUpWriteDb {
         Ok(crate::controller_events::ingest(conn, &kitchen_id, &events, received_at_ns).await?)
     }
 
+    /// Records the GitHub Actions jobs the controller observed on one poll as
+    /// `observer = 'gate'` events. Idempotent per job and phase; callers treat
+    /// failure as non-fatal telemetry loss.
+    #[sole_writer::write(conn, now)]
+    pub async fn record_observed_gate_jobs(
+        &self,
+        batch: crate::controller_events::ObservedGateBatch,
+    ) -> std::result::Result<crate::controller_events::ObservedAck, OrderWriteError> {
+        let now_ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
+        Ok(crate::controller_events::observed_record(conn, &batch, now_ns).await?)
+    }
+
     /// Mints a scoped observer bearer token for `POST /api/v1/events`.
     #[sole_writer::write(conn, now)]
     pub async fn mint_observer_token(

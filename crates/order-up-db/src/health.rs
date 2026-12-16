@@ -126,6 +126,95 @@ pub struct PersistedHealth {
     pub utilization_unavailable: Option<&'static str>,
     pub models: Vec<ModelQuality>,
     pub models_total: usize,
+    /// GitHub Actions jobs the controller only watches. They never enter the
+    /// attempt, quality or utilization numbers above.
+    pub observed_ci: ObservedCi,
+}
+
+/// Observed (not dispatched) Actions jobs in the window, bounded to
+/// [`MAX_OBSERVED`] rows with `truncated` set beyond that.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ObservedCi {
+    pub jobs: usize,
+    pub queued: usize,
+    pub running: usize,
+    /// Open with no recent poll: the job never reported completion.
+    pub stale: usize,
+    pub passed: usize,
+    pub failed: usize,
+    /// Cancelled, timed out or concluded without a recognised verdict.
+    pub other: usize,
+    pub queue_p50_ms: Option<i64>,
+    pub queue_p90_ms: Option<i64>,
+    pub run_p50_ms: Option<i64>,
+    pub run_p90_ms: Option<i64>,
+    pub truncated: bool,
+}
+
+const MAX_OBSERVED: i64 = 5_000;
+
+async fn read_observed_ci(
+    conn: &mut SqliteConnection,
+    from: i64,
+    now_ns: i64,
+) -> sqlx::Result<ObservedCi> {
+    let rows = sqlx::query(
+        "SELECT kind, started_at_ns, finished_at_ns, last_observed_at_ns, end_reason, failure_category
+         FROM execution_intervals
+         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+           AND provider = 'github-actions' AND started_at_ns <= ?2
+           AND COALESCE(finished_at_ns, last_observed_at_ns) >= ?1
+         ORDER BY started_at_ns DESC, interval_id LIMIT ?3",
+    )
+    .bind(from)
+    .bind(now_ns)
+    .bind(MAX_OBSERVED + 1)
+    .fetch_all(conn)
+    .await?;
+    let mut out = ObservedCi {
+        truncated: rows.len() as i64 > MAX_OBSERVED,
+        ..Default::default()
+    };
+    let (mut queue, mut run) = (Vec::new(), Vec::new());
+    for row in rows.into_iter().take(MAX_OBSERVED as usize) {
+        let kind: String = row.try_get("kind")?;
+        let started: i64 = row.try_get("started_at_ns")?;
+        let finished: Option<i64> = row.try_get("finished_at_ns")?;
+        let seen: i64 = row.try_get("last_observed_at_ns")?;
+        let fresh = now_ns.saturating_sub(seen) <= STALE_NS;
+        let is_queue = kind == "queue";
+        if !is_queue {
+            out.jobs += 1;
+        }
+        let Some(finished) = finished else {
+            match (is_queue, fresh) {
+                (_, false) => out.stale += usize::from(!is_queue),
+                (true, true) => out.queued += 1,
+                (false, true) => out.running += 1,
+            }
+            continue;
+        };
+        let duration = finished.saturating_sub(started).max(0);
+        if is_queue {
+            queue.push(duration);
+            continue;
+        }
+        run.push(duration);
+        let reason: Option<String> = row.try_get("end_reason")?;
+        let category: Option<String> = row.try_get("failure_category")?;
+        match (reason.as_deref(), category.as_deref()) {
+            (Some("success" | "neutral" | "skipped"), None) => out.passed += 1,
+            (_, Some("ci_failed")) => out.failed += 1,
+            _ => out.other += 1,
+        }
+    }
+    queue.sort_unstable();
+    run.sort_unstable();
+    out.queue_p50_ms = percentile_ms(&queue, 0.50);
+    out.queue_p90_ms = percentile_ms(&queue, 0.90);
+    out.run_p50_ms = percentile_ms(&run, 0.50);
+    out.run_p90_ms = percentile_ms(&run, 0.90);
+    Ok(out)
 }
 
 struct Interval {
@@ -374,7 +463,7 @@ async fn read_intervals(
              SELECT DISTINCT repo, COALESCE(run_id, contribution_id, interval_id) AS delivery
              FROM execution_intervals
              WHERE kitchen_id = (SELECT kitchen_id FROM k) AND started_at_ns <= ?2
-               AND kind <> 'cleanup'
+               AND kind <> 'cleanup' AND COALESCE(provider, '') <> 'github-actions'
                AND COALESCE(finished_at_ns, last_observed_at_ns) >= ?1
          )
          SELECT i.repo, COALESCE(i.run_id, i.contribution_id, i.interval_id) AS delivery,
@@ -396,6 +485,7 @@ async fn read_intervals(
          LEFT JOIN touched t ON t.repo = i.repo
                             AND t.delivery = COALESCE(i.run_id, i.contribution_id, i.interval_id)
          WHERE i.kitchen_id = (SELECT kitchen_id FROM k) AND i.started_at_ns <= ?2
+           AND COALESCE(i.provider, '') <> 'github-actions'
            AND (t.delivery IS NOT NULL OR
                 (i.kind = 'cleanup' AND COALESCE(i.finished_at_ns, i.last_observed_at_ns) >= ?1))
          ORDER BY i.started_at_ns DESC, i.interval_id
@@ -539,10 +629,12 @@ pub async fn report(
 
     let observed: Option<i64> = sqlx::query_scalar(
         "SELECT MAX(last_observed_at_ns) FROM execution_intervals
-         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)",
+         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+           AND COALESCE(provider, '') <> 'github-actions'",
     )
     .fetch_one(&mut *tx)
     .await?;
+    let observed_ci = read_observed_ci(&mut tx, from, now_ns).await?;
 
     let (intervals, truncated) = read_intervals(&mut tx, from, now_ns).await?;
 
@@ -889,6 +981,7 @@ pub async fn report(
         utilization_unavailable,
         models,
         models_total,
+        observed_ci,
     })
 }
 

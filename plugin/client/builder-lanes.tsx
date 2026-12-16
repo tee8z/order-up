@@ -1967,6 +1967,14 @@ function LandQueuePanel({
   );
 }
 
+// The counters above already describe managed work, so only say something when
+// the board is not doing any: the raw enum word is not a label for a reader.
+function activityLabel(activity: "idle" | "observed" | "managed"): string {
+  if (activity === "observed") return " · watching CI only";
+  if (activity === "idle") return " · idle";
+  return "";
+}
+
 function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilder; c: Colors }) {
   const read = useRpc(orderUpBuilderBoard);
   const [offset, setOffset] = useState(0);
@@ -1994,19 +2002,19 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
           `${value(capacity.used_cpu_millis)}/${value(capacity.quota_cpu_millis)} mCPU · ` +
           `${value(capacity.used_mem_mib)}/${value(capacity.quota_mem_mib)} MiB`}
       </Text>
-      {first.observed_ms !== null && (
+      {(first.observed_ms !== null || first.observed > 0) && (
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-          {first.running} running · {first.provisioning} provisioning · {first.queued} queued
+          {first.running} running · {first.provisioning} provisioning · {first.queued} queued · {first.observed} observed{activityLabel(first.activity)}
         </Text>
       )}
       {!page && <Text style={{ color: c.foregroundMuted }}>{query.isLoading ? "Loading workers…" : "Worker page unavailable"}</Text>}
       {page && groupWorkers(page).map(([name, workers]) => {
         const { node_total, node_degraded } = workers[0];
-        const badge = name === "Ticket Rail" ? "queued" : node_degraded ? `${node_degraded} degraded` : "healthy";
+        const badge = name === "Observed CI" ? "observed" : name === "Ticket Rail" ? "queued" : node_degraded ? `${node_degraded} degraded` : "healthy";
         return (
           <View key={name} style={{ paddingTop: 8 }}>
             <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
-              {name} · {node_total} · <Text style={{ color: node_degraded ? c.statusWarning : c.statusSuccess }}>{badge}</Text>
+              {name} · {node_total} · <Text style={{ color: name === "Observed CI" ? c.foregroundMuted : node_degraded ? c.statusWarning : c.statusSuccess }}>{badge}</Text>
             </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
               {workers.map((worker) => (
@@ -2026,9 +2034,9 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
           <Text style={{ color: c.accent, marginRight: 12 }}>First page</Text>
         </Pressable>}
         {page && page.omitted > 0 && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-          {page.total} total · {page.omitted} omitted
+          {page.total + page.observed} total · {page.omitted} omitted
         </Text>}
-        {page && next !== undefined && next > offset && next < page.total && (
+        {page && next !== undefined && next > offset && next < page.total + page.observed && (
           <Pressable accessibilityRole="button" onPress={() => setOffset(next)} hitSlop={8}>
             <Text style={{ color: c.accent, marginLeft: 12 }}>Next →</Text>
           </Pressable>

@@ -230,6 +230,17 @@ fn render_persisted(view: &HealthView) -> Markup {
                             None => { "Utilization unknown: " (ph.utilization_unavailable.unwrap_or("no capacity")) }
                         }
                     }
+                    @let ci = &ph.observed_ci;
+                    @if ci.jobs > 0 {
+                        p {
+                            "Observed CI (watched, not dispatched): "
+                            (ci.jobs) " jobs · " (ci.passed) " passed · " (ci.failed) " failed · "
+                            (ci.other) " other · " (ci.queued) " queued · " (ci.running) " running · "
+                            (ci.stale) " not completing · queue p50 " (fmt_ms(ci.queue_p50_ms))
+                            " · run p50 " (fmt_ms(ci.run_p50_ms))
+                            @if ci.truncated { " · truncated" }
+                        }
+                    }
                     @if !ph.failure_categories.is_empty() {
                         h3 { "Failed intervals by category" }
                         ul {

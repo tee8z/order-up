@@ -11,6 +11,12 @@
 //! These rows are untrusted telemetry. Nothing here reads or writes
 //! `verification_receipts` or `land_queue`.
 
+mod observed;
+pub(crate) use observed::record as observed_record;
+pub use observed::{
+    observed_interval_id, ObservedAck, ObservedGateBatch, ObservedGateJob, OBSERVED_PROVIDER,
+};
+
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};

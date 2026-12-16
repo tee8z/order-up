@@ -94,6 +94,10 @@ pub struct LandQueueTickReport {
     pub advanced: usize,
 }
 
+/// How long the observed-CI fetch's report may still answer the named gate.
+/// Short enough that a required job cannot plausibly change state inside it,
+/// long enough that a poll which does not stall shares the one request.
+const MAX_SHARED_REPORT_AGE: Duration = Duration::from_secs(3);
 const DEQUEUED_RECONCILE_LIMIT: i64 = 20;
 const DEQUEUED_RECONCILE_MIN_AGE_SECS: i64 = 60;
 const DEQUEUED_RECONCILE_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
@@ -1797,6 +1801,45 @@ async fn advance_waiting_checks(
         .github
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
         .await?;
+    // Side effect only: durable observed-CI timing. It cannot change the
+    // decisions below and swallows every failure. The report is fetched once
+    // here and handed to the named-gate check below, so recording adds no
+    // second `commit_checks` request to a poll that already makes one.
+    let mut checks_report = None;
+    if info.state == PullRequestState::Open && info.head_ref_oid == expected_head {
+        let fetched_at = std::time::Instant::now();
+        match deps
+            .github
+            .commit_checks(&entry.repository, expected_head)
+            .await
+        {
+            Ok(report) => {
+                let required = deps
+                    .config
+                    .required_actions_checks(profile)
+                    .map(|r| r.checks)
+                    .unwrap_or_default();
+                crate::observed_ci::record_waiting_pr(
+                    &deps.db,
+                    &entry.repository,
+                    entry.pr_number,
+                    expected_head,
+                    &report,
+                    &required,
+                )
+                .await;
+                checks_report = Some((report, fetched_at));
+            }
+            // The gate below re-fetches and propagates; only the recording is
+            // lost, which is what best-effort means.
+            Err(error) => tracing::warn!(
+                repo = entry.repository,
+                pr = entry.pr_number,
+                error = %error,
+                "order-up observed CI: checks fetch failed, timing history has a gap"
+            ),
+        }
+    }
     let status = validate_waiting_pr_info(deps, profile, entry, expected_head, info).await?;
     match status {
         WaitingPrStatus::Settled(outcome) => return Ok(outcome),
@@ -1857,10 +1900,22 @@ async fn advance_waiting_checks(
 
     // A waiting entry may predate the named gate or a newer Actions rerun.
     if let Some(required) = deps.config.required_actions_checks(profile) {
-        let report = deps
-            .github
-            .commit_checks(&entry.repository, expected_head)
-            .await?;
+        // Reuse the report the recorder fetched for this exact head, but only
+        // while it is still fresh. Everything between that fetch and here --
+        // receipt revalidation with its git fetch, policy evaluation, a second
+        // PR inspection -- can take long enough for a required job to fail, to
+        // be re-run, or to appear where the report says it is missing. Acting
+        // on the stale answer could dequeue a PR with CHECKS_FAILED that would
+        // have passed, which branch protection does not catch. A slow poll pays
+        // for a second request; a fast one, the common case, still makes one.
+        let report = match checks_report {
+            Some((report, fetched_at)) if fetched_at.elapsed() <= MAX_SHARED_REPORT_AGE => report,
+            _ => {
+                deps.github
+                    .commit_checks(&entry.repository, expected_head)
+                    .await?
+            }
+        };
         let gate = report.required_actions_gate(expected_head, &required);
         if (!report.pending.is_empty() || !gate.pending.is_empty())
             && report.failed.is_empty()

@@ -19,9 +19,10 @@ use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec, Toki
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{
-    BranchPrMatch, CheckRunSummary, CiFailureReason, CreateDraftPrRequest, FlakyTestMatch, GitHub,
-    LandingChecksSummary, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt,
-    PrMergeMethod, PullRequestState, PullRequestView, RequiredCiReport,
+    ActionsCheckRun, BranchPrMatch, CheckRunSummary, CiFailureReason, CommitChecksReport,
+    CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingChecksSummary, LandingPrInfo,
+    OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod, PullRequestState,
+    PullRequestView, RequiredCiReport,
 };
 use order_up_adapters::notify::{Capability, Notification, NotifyChannel};
 use order_up_adapters::paseo::{
@@ -1218,6 +1219,8 @@ struct MockGitHub {
     statuses: Mutex<Vec<(String, String)>>,
     head_sha: Mutex<String>,
     ci_report: Mutex<RequiredCiReport>,
+    commit_checks_report: Mutex<CommitChecksReport>,
+    commit_checks_fail: AtomicBool,
     owner_review_summary: Mutex<OwnerReviewSummary>,
     flaky_matches: Mutex<Vec<FlakyTestMatch>>,
     bare_repo: Mutex<Option<PathBuf>>,
@@ -1247,6 +1250,8 @@ impl MockGitHub {
             statuses: Mutex::new(Vec::new()),
             head_sha: Mutex::new(String::new()),
             ci_report: Mutex::new(RequiredCiReport::default()),
+            commit_checks_report: Mutex::new(CommitChecksReport::default()),
+            commit_checks_fail: AtomicBool::new(false),
             owner_review_summary: Mutex::new(OwnerReviewSummary::default()),
             flaky_matches: Mutex::new(Vec::new()),
             bare_repo: Mutex::new(None),
@@ -1280,6 +1285,21 @@ impl MockGitHub {
 
 #[async_trait]
 impl GitHub for MockGitHub {
+    async fn commit_checks(
+        &self,
+        _repository: &str,
+        head: &str,
+    ) -> AdapterResult<CommitChecksReport> {
+        if self.commit_checks_fail.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("commit checks unavailable"));
+        }
+        let mut report = self.commit_checks_report.lock().unwrap().clone();
+        for run in report.actions_runs.values_mut() {
+            run.head_sha = head.to_owned();
+        }
+        Ok(report)
+    }
+
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
         let state = *self.pr_state.lock().unwrap();
         let now = OffsetDateTime::now_utc();
@@ -3850,6 +3870,121 @@ async fn queue_pr(h: &TestHarness, pr: u64) -> Value {
         }))
         .await
         .unwrap()
+}
+
+fn minutes_ago(minutes: i64) -> String {
+    (OffsetDateTime::now_utc() - time::Duration::minutes(minutes))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+fn observed_actions_run(id: u64, status: &str, conclusion: Option<&str>) -> ActionsCheckRun {
+    ActionsCheckRun {
+        head_sha: String::new(),
+        status: status.to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        check_run_id: Some(id),
+        workflow_run_id: Some(777),
+        run_attempt: None,
+        started_at: Some(minutes_ago(10)),
+        completed_at: conclusion.map(|_| minutes_ago(6)),
+    }
+}
+
+async fn observed_intervals(h: &TestHarness) -> Vec<order_up_db::controller_events::IntervalRow> {
+    let now = OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    order_up_db::controller_events::query_intervals(
+        h.db.read_handle().readers(),
+        &order_up_db::controller_events::IntervalQuery {
+            from_ns: now - 3_600_000_000_000,
+            to_ns: now,
+            repo: None,
+            run_id: None,
+            limit: None,
+            now_ns: now,
+            stale_after_ns: 60_000_000_000,
+        },
+    )
+    .await
+    .unwrap()
+    .intervals
+}
+
+async fn land_one_pr_with_observed_ci(failing_checks_read: bool) -> (TestHarness, i64) {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.github
+        .commit_checks_fail
+        .store(failing_checks_read, Ordering::SeqCst);
+    h.github
+        .commit_checks_report
+        .lock()
+        .unwrap()
+        .actions_runs
+        .extend([
+            (
+                "ci / test".to_owned(),
+                observed_actions_run(9001, "completed", Some("success")),
+            ),
+            (
+                "ci / lint".to_owned(),
+                observed_actions_run(9002, "in_progress", None),
+            ),
+        ]);
+    let main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/observed-ci",
+        Some(&main),
+        "src/observed.rs",
+        "pub fn observed() {}\n",
+        "feat: observed",
+    );
+    register_open_pr(&h.github, 303, "feat/observed-ci", &head);
+    queue_pr(&h, 303).await;
+    let report = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    (h, report.land_merged as i64)
+}
+
+#[tokio::test]
+async fn land_queue_records_observed_actions_jobs_without_changing_the_landing() {
+    let (h, merged) = land_one_pr_with_observed_ci(false).await;
+    assert_eq!(merged, 1, "landing is unchanged by recording");
+    let entry = land_entry(&h, 303).await;
+    assert_eq!(entry.state, LandQueueState::Merged, "{entry:?}");
+
+    let page = observed_intervals(&h).await;
+    assert!(
+        page.iter()
+            .all(|i| i.provider.as_deref() == Some("github-actions")),
+        "only observed CI is recorded: {page:?}"
+    );
+    let test = page
+        .iter()
+        .find(|i| i.stage.as_deref() == Some("ci / test"))
+        .unwrap();
+    assert!(test.finished_at_ns.is_some() && test.finished_at_ns > Some(test.started_at_ns));
+    assert_eq!(test.run_id.as_deref(), Some("777"));
+    let lint = page
+        .iter()
+        .find(|i| i.stage.as_deref() == Some("ci / lint"))
+        .unwrap();
+    assert_eq!(lint.finished_at_ns, None, "a running job stays open");
+    // Several polls (queue tick plus initial poll) never duplicated a job.
+    assert_eq!(page.len(), 2, "{page:?}");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_still_lands_when_the_observed_ci_read_fails() {
+    let (h, merged) = land_one_pr_with_observed_ci(true).await;
+    assert_eq!(merged, 1, "a recording failure must not stall the landing");
+    assert_eq!(land_entry(&h, 303).await.state, LandQueueState::Merged);
+    assert!(observed_intervals(&h).await.is_empty());
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]
