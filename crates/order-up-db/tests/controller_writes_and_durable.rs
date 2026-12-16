@@ -2097,3 +2097,116 @@ async fn history_cites_scoped_pr_evidence_without_agent_attempts() {
         assert_eq!(record["revision"], revision);
     }
 }
+
+#[tokio::test]
+async fn verifier_results_and_executions_refuse_terminal_state_regression() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("verifier-guard.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+
+    let kid1 = order_up_db::controller_events::kitchen_id(db.readers())
+        .await
+        .unwrap()
+        .expect("kitchen_id must be seeded on open");
+
+    let run = db
+        .insert_run(InsertRunRequest {
+            run_id: Some("run-verif-guard".to_owned()),
+            issue_id: 220,
+            identifier: "LAB-220".to_owned(),
+            title: "Guard terminal verifier rows".to_owned(),
+            instructions: "Verify terminal verifier results cannot regress".to_owned(),
+            fingerprint: "fp-220".to_owned(),
+            target_id: "order-up".to_owned(),
+            profile_hash: "ph-220".to_owned(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "checking".to_owned(),
+            initial_summary: "checking".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Record initial execution + non-terminal quick result.
+    db.record_verifier_execution(RecordVerifierExecutionRequest {
+        run_id: run.run_id.clone(),
+        attempt: 1,
+        generation: 1,
+        identity: "id-initial".to_owned(),
+        inputs_json: r#"{"phase":"verification"}"#.to_owned(),
+    })
+    .await
+    .unwrap();
+    db.record_verifier_result(
+        run.run_id.clone(),
+        1,
+        1,
+        r#"{"phase":"quick","passed":true}"#.to_owned(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Advance to terminal verification verdict.
+    let terminal_json = r#"{"phase":"verification","passed":true,"failed_stage":null}"#;
+    db.record_verifier_result(run.run_id.clone(), 1, 1, terminal_json.to_owned())
+        .await
+        .unwrap();
+
+    // 3. Late non-terminal `quick` or malformed result MUST NOT overwrite terminal verdict.
+    db.record_verifier_result(
+        run.run_id.clone(),
+        1,
+        1,
+        r#"{"phase":"quick","passed":false}"#.to_owned(),
+    )
+    .await
+    .unwrap();
+    db.record_verifier_result(run.run_id.clone(), 1, 1, "not-json".to_owned())
+        .await
+        .unwrap();
+
+    // 4. Late verifier_executions update for a terminal generation MUST NOT overwrite identity/inputs.
+    db.record_verifier_execution(RecordVerifierExecutionRequest {
+        run_id: run.run_id.clone(),
+        attempt: 1,
+        generation: 1,
+        identity: "id-regressed".to_owned(),
+        inputs_json: r#"{"phase":"quick"}"#.to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let stored_result: String = sqlx::query_scalar(
+        "SELECT result FROM verifier_results WHERE run_id = ? AND attempt = 1 AND generation = 1",
+    )
+    .bind(&run.run_id)
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(stored_result, terminal_json);
+
+    let (stored_id, stored_inputs): (String, String) = sqlx::query_as(
+        "SELECT identity, inputs FROM verifier_executions WHERE run_id = ? AND attempt = 1 AND generation = 1",
+    )
+    .bind(&run.run_id)
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(stored_id, "id-initial");
+    assert_eq!(stored_inputs, r#"{"phase":"verification"}"#);
+
+    close_writer(writer).await;
+
+    // 5. Reopen DB (simulated restart) -> kitchen_id persists unchanged.
+    let (db2, writer2) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let kid2 = order_up_db::controller_events::kitchen_id(db2.readers())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kid1, kid2, "kitchen_id must survive restart");
+    close_writer(writer2).await;
+}

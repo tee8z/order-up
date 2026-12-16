@@ -9,11 +9,40 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use order_up_db::controller_events::ObserverScope;
 
 /// Marker inserted into request extensions by the `Host` allow-list middleware once the
 /// request's `Host` header has been verified as loopback or an allowed tunnel host.
 #[derive(Debug, Clone)]
 pub struct VerifiedHost(pub String);
+
+/// Marker inserted into request extensions when `POST /api/v1/events` presents a
+/// verified scoped observer bearer token.
+#[derive(Debug, Clone)]
+pub struct VerifiedObserverScope(pub ObserverScope);
+
+/// Caller identity for `POST /api/v1/events`: either a scoped observer token or the
+/// loopback owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventCaller {
+    Owner { host: String },
+    Observer(ObserverScope),
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for EventCaller {
+    type Rejection = ActorRejection;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(VerifiedObserverScope(scope)) = parts.extensions.get::<VerifiedObserverScope>()
+        {
+            return Ok(Self::Observer(scope.clone()));
+        }
+        let Some(VerifiedHost(host)) = parts.extensions.get::<VerifiedHost>() else {
+            return Err(ActorRejection);
+        };
+        Ok(Self::Owner { host: host.clone() })
+    }
+}
 
 /// Authenticated actor for an order up HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]

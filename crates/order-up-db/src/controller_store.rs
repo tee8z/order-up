@@ -2434,9 +2434,22 @@ impl ControllerStore {
         conn: &mut SqliteConnection,
         req: &RecordVerifierExecutionRequest,
     ) -> Result<()> {
+        // A generation that already has a terminal verifier result keeps the
+        // identity and inputs it was verified with.
         sqlx::query(
-            "INSERT OR REPLACE INTO verifier_executions (run_id, attempt, generation, identity, inputs)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO verifier_executions (run_id, attempt, generation, identity, inputs)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(run_id, attempt, generation) DO UPDATE SET
+                 identity = excluded.identity,
+                 inputs = excluded.inputs
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM verifier_results r
+                 WHERE r.run_id = verifier_executions.run_id
+                   AND r.attempt = verifier_executions.attempt
+                   AND r.generation = verifier_executions.generation
+                   AND json_valid(r.result)
+                   AND COALESCE(json_extract(r.result, '$.phase'), '') NOT IN ('', 'quick')
+             )",
         )
         .bind(&req.run_id)
         .bind(req.attempt)
@@ -2457,9 +2470,18 @@ impl ControllerStore {
         generation: i64,
         result_json: &str,
     ) -> Result<()> {
+        // Every phase after `quick` is terminal for its generation: a later
+        // `quick` (or unparseable) update never replaces a terminal verdict.
         sqlx::query(
-            "INSERT OR REPLACE INTO verifier_results (run_id, attempt, generation, result)
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO verifier_results (run_id, attempt, generation, result)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(run_id, attempt, generation) DO UPDATE SET result = excluded.result
+             WHERE NOT (
+                 json_valid(verifier_results.result)
+                 AND COALESCE(json_extract(verifier_results.result, '$.phase'), '') NOT IN ('', 'quick')
+                 AND (NOT json_valid(excluded.result)
+                      OR COALESCE(json_extract(excluded.result, '$.phase'), '') IN ('', 'quick'))
+             )",
         )
         .bind(run_id)
         .bind(attempt)
