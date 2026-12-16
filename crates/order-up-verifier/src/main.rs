@@ -1,6 +1,8 @@
 //! order up isolated verifier, browser review target, sandboxed coder launcher,
 //! SQLite snapshot backup, and Linode monitoring snapshot CLI.
 
+mod cache_gc;
+
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -30,6 +32,7 @@ use order_up_verifier::tasks;
 
 const USAGE: &str = "usage:
   order-up-verifier sandbox [RESULT_PATH]
+  order-up-verifier cache-gc HOURS [--apply]
   order-up-verifier check [--data-dir DIR] [--inputs DIR] [--workspace DIR]
   order-up-verifier browser-target [--data-dir DIR] [--workspace DIR]
   order-up-verifier plan [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--target ID] [--rev REV] [--base REF] [--tier TIER] [--json]
@@ -69,7 +72,14 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        "check" => {
+        "cache-gc" => match cache_gc::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("order-up-verifier cache-gc: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        "check" | "browser-target" => {
             let (data_dir, inputs, workspace) = match parse_verifier_flags(args) {
                 Ok(v) => v,
                 Err(e) => {
@@ -77,19 +87,19 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let code = check::run_check_cli(&inputs, &workspace, &data_dir).await;
-            ExitCode::from(code as u8)
-        }
-        "browser-target" => {
-            let (data_dir, _inputs, workspace) = match parse_verifier_flags(args) {
-                Ok(v) => v,
+            let _session = match cache_gc::protect_session(&workspace) {
+                Ok(guard) => guard,
                 Err(e) => {
-                    eprintln!("order-up-verifier: {e:#}");
-                    return ExitCode::from(2);
+                    eprintln!("order-up-verifier: cannot lock workspace: {e:#}");
+                    return ExitCode::FAILURE;
                 }
             };
+            if cmd == "check" {
+                let code = check::run_check_cli(&inputs, &workspace, &data_dir).await;
+                return ExitCode::from(code as u8);
+            }
             match browser::run_browser_target(&workspace, &data_dir).await {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
                 Err(e) => {
                     eprintln!("{e:#}");
                     ExitCode::from(1)
