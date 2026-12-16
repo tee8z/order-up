@@ -182,6 +182,7 @@ pub fn router(state: AppState) -> Router {
             get(api::consolidation_brief),
         )
         .route("/api/v1/fleet/digest", get(fleet::digest))
+        .route("/api/v1/fleet/delivery", get(fleet::delivery))
         .route("/api/v1/fleet/analytics", get(fleet::analytics))
         .route("/api/v1/fleet/evals", get(fleet::evals))
         .route("/api/v1/fleet/stream", get(fleet::stream))

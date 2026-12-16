@@ -21,7 +21,8 @@ import {
   type FleetSnapshot,
 } from "../shared/fleet";
 import { runStageLabel } from "./board-view";
-import { fleetCoverage, fleetDay } from "./fleet-today";
+import { FleetDeliveryView } from "./fleet-delivery-view";
+import { fleetCoverage, fleetDay, type FleetDay } from "./fleet-today";
 import { FleetToday } from "./fleet-today-view";
 import { PASS_BRASS } from "./pass-ui";
 import { formatObservedTime } from "./plugin-views";
@@ -126,8 +127,9 @@ export function FleetView(props: FleetProps) {
   return <FleetHost key={props.hostId} {...props} />;
 }
 
-function FleetHost({ hostId, compact, openUrl, c }: FleetProps) {
-  const live = useFleetLive(hostId);
+function FleetHost(props: FleetProps) {
+  const { c } = props;
+  const [tab, setTab] = useState<"Today" | "Delivery">("Today");
   const [day, setDay] = useState(() => fleetDay());
   useEffect(() => {
     // A quiet fleet may send no new snapshot overnight.
@@ -135,6 +137,29 @@ function FleetHost({ hostId, compact, openUrl, c }: FleetProps) {
     return () => clearTimeout(timer);
   }, [day]);
 
+  return (
+    <View>
+      <View style={{ flexDirection: "row", gap: 6, marginBottom: 12 }}>
+        {(["Today", "Delivery"] as const).map(name => (
+          <Pressable key={name} accessibilityRole="tab" accessibilityState={{ selected: tab === name }}
+            onPress={() => setTab(name)} style={{
+              minHeight: 42, justifyContent: "center", paddingHorizontal: 16, borderRadius: 8,
+              backgroundColor: tab === name ? c.surface2 : "transparent",
+              borderWidth: 1, borderColor: tab === name ? c.accent : c.border,
+            }}>
+            <Text style={{ color: tab === name ? c.foreground : c.foregroundMuted, fontSize: 14, fontWeight: "700" }}>
+              {name}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+      {tab === "Today" ? <TodayView {...props} day={day} /> : <FleetDeliveryView {...props} day={day} />}
+    </View>
+  );
+}
+
+function TodayView({ hostId, compact, openUrl, c, day }: FleetProps & { day: FleetDay }) {
+  const live = useFleetLive(hostId);
   const snap = live.data;
   const coverage = snap ? fleetCoverage(snap, day) : "offline";
   const available = coverage !== "offline";
@@ -391,7 +416,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                 c={c}
               />
               <KpiCard
-                eyebrow="MERGED"
+                eyebrow="MERGED OR DONE"
                 value={String(analytics.data.throughput.merged)}
                 sub={`across ${analytics.data.by_developer.length} developers`}
                 tone={c.statusSuccess}
@@ -432,7 +457,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                       {row.repository}
                     </Text>
                     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                      {row.merged} merged · {row.pr_opened} PRs · {row.active} active · {row.developers} devs
+                      {row.merged} merged or done · {row.pr_opened} PRs · {row.active} active · {row.developers} devs
                     </Text>
                   </Pressable>
                 ))}
@@ -472,7 +497,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                       {dev.role ? ` (${dev.role})` : ""}
                     </Text>
                     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                      {dev.merged} merged · {dev.pr_opened} PRs · {dev.started} started · {dev.active} active
+                      {dev.merged} merged or done · {dev.pr_opened} PRs · {dev.started} started · {dev.active} active
                     </Text>
                   </View>
                 ))}

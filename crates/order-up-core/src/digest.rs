@@ -536,7 +536,8 @@ pub fn clamp_window_hours(hours: Option<u32>) -> u32 {
         .clamp(1, MAX_DIGEST_WINDOW_HOURS)
 }
 
-fn is_active_stage(stage: &str) -> bool {
+/// Whether this stage represents ongoing work in Fleet.
+pub fn is_active_stage(stage: &str) -> bool {
     matches!(
         stage,
         "claiming"
@@ -554,7 +555,8 @@ fn is_active_stage(stage: &str) -> bool {
     )
 }
 
-fn is_needs_you_stage(stage: &str) -> bool {
+/// Whether this stage needs operator attention in Fleet.
+pub fn is_needs_you_stage(stage: &str) -> bool {
     matches!(
         stage,
         "ready" | "needs_you" | "publication_attention" | "interrupted"

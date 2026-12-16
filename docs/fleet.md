@@ -25,6 +25,7 @@ The live view streams updates through server-sent events. Historical reports ref
 
 | Question | Where to look |
 | --- | --- |
+| What shipped last month? | Open [Delivery](#review-delivery-history) and select the dates. Review merged pull requests and deployments separately. |
 | Is work moving? | Check active runs, queued pull requests and recent merges in the Fleet view. |
 | Is a test unreliable? | Check test health for failures and flaky results across hosts. |
 | Which model should I investigate? | Compare evaluation scores over the same time window and repository filter. |
@@ -119,6 +120,25 @@ Search by developer, repository, issue, title or stage. Search covers every row,
 The analytics window below the dashboard is independent of the day filter.
 
 **Partial data** means some activity may be missing or out of date. If Fleet is offline, check the connection and your access before treating a quiet dashboard as a quiet day.
+
+### Review delivery history
+
+Open **Fleet → Delivery** for the past 30 calendar days, including today. Choose 7 or 90 days, or enter both dates for a custom range of up to 366 days. The dates include both endpoints in your local time zone. For a previous quarter, use the first and last dates of that quarter.
+
+Filter by repository, project (the configured target ID) or team. Team membership comes from the current [developer directory](../crates/order-up-fleet/src/config.rs). Select a count to see its evidence, newest first. Use the page controls to reach older records.
+
+| Count | Evidence |
+| --- | --- |
+| Merged | One per GitHub pull request with a recorded merge in PR history, a run transition or the land queue. Queue entries use the time the queue recorded the merge. |
+| Completed | One per kitchen and run ID with a dated `done` transition. |
+| Deployed | One per repository, target, environment and full revision with a recorded rollout start and finish. Check the environment before reporting a production release. |
+| Needs attention now | Current failures, requests for a decision and active runs at least 24 hours old. This list is independent of the dates. |
+
+One task can appear under several counts. A merged PR alone provides no deployment evidence. When kitchens report the same outcome, Fleet uses the earliest matching record across the selected sources. A team filter limits those sources, so team counts can overlap.
+
+Fleet can only report evidence retained in the authorized kitchen replicas. The history can extend beyond the live activity window. A missing timestamp, an unlinked merge or a rollout without a finish time leaves a gap. **Partial data** also appears when a source is missing, delayed, or has restricted health information.
+
+The read-only `GET /api/v1/fleet/delivery` endpoint accepts RFC 3339 `from` (inclusive) and `until` (exclusive) timestamps. Optional filters are `repo`, `project`, `team` and `kind` (`all`, `merged`, `completed`, `deployed` or `attention`). The default `all` includes historical events only. Counts cover the filtered scope before paging. The selected list uses zero-based `offset` and `limit` from 1 to 100, defaulting to 50.
 
 ## Access and privacy
 

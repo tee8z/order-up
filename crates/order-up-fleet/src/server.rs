@@ -105,6 +105,7 @@ pub fn router(state: FleetAppState) -> Router {
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/api/v1/fleet/digest", get(fleet_digest))
+        .route("/api/v1/fleet/delivery", get(fleet_delivery))
         .route("/api/v1/fleet/analytics", get(fleet_analytics))
         .route("/api/v1/fleet/evals", get(fleet_analytics))
         .route("/api/v1/fleet/stream", get(fleet_stream))
@@ -168,6 +169,49 @@ async fn fleet_digest(
         Json(snapshot),
     )
         .into_response()
+}
+
+async fn fleet_delivery(
+    State(state): State<FleetAppState>,
+    headers: HeaderMap,
+    params: Result<Query<crate::delivery::Query>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let caller = match state.authenticate(&headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let headers = [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            headers.clone(),
+            Json(json!({"error": "invalid delivery query"})),
+        )
+            .into_response()
+    };
+    let Ok(Query(query)) = params else {
+        return invalid();
+    };
+    if query
+        .repo
+        .as_deref()
+        .is_some_and(|repo| !caller.allows_repo(repo))
+    {
+        return (StatusCode::FORBIDDEN, headers).into_response();
+    }
+    let Some(selection) = query.selection() else {
+        return invalid();
+    };
+    let now = state.engine.now();
+    let (sources, partial) = state.engine.delivery_sources(&caller, now).await;
+    match tokio::task::spawn_blocking(move || selection.report(caller, sources, now, partial)).await
+    {
+        Ok(report) => (headers, Json(report)).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, headers).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]

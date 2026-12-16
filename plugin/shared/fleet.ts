@@ -10,6 +10,62 @@ export const FLEET_ANALYTICS_WINDOWS = ["24h", "7d", "30d", "90d"] as const;
 export const fleetAnalyticsWindowSchema = z.enum(FLEET_ANALYTICS_WINDOWS);
 export type FleetAnalyticsWindow = z.infer<typeof fleetAnalyticsWindowSchema>;
 
+const fleetDeliveryKindSchema = z.enum(["merged", "deployed", "completed", "attention"]);
+const deliveryFilter = z.string().trim().min(1).optional();
+// Allow a 366-day viewer-local range crossing a fall-back transition.
+const MAX_DELIVERY_WINDOW_MS = (366 * 24 + 1) * 60 * 60 * 1000;
+
+export const fleetDeliveryQuerySchema = z.strictObject({
+  from: z.iso.datetime(),
+  until: z.iso.datetime(),
+  kind: z.enum(["all", ...fleetDeliveryKindSchema.options]).optional(),
+  repo: deliveryFilter,
+  project: deliveryFilter,
+  team: deliveryFilter,
+  offset: z.number().int().min(0).max(0xffff_ffff).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+}).refine(({ from, until }) => {
+  const duration = Date.parse(until) - Date.parse(from);
+  return duration > 0 && duration <= MAX_DELIVERY_WINDOW_MS;
+}, "Select a delivery range of up to 366 days.");
+
+const deliveryTimestamp = z.iso.datetime({ offset: true });
+export const fleetDeliveryItemSchema = z.object({
+  kind: fleetDeliveryKindSchema,
+  at: deliveryTimestamp,
+  repository: z.string(),
+  source: z.string(),
+  team: z.string().nullable(),
+  target_id: z.string().nullable(),
+  run_id: z.string().nullable(),
+  identifier: z.string().nullable(),
+  title: z.string().nullable(),
+  pr_url: z.string().nullable(),
+  environment: z.string().nullable(),
+  revision: z.string().nullable(),
+  stage: z.string().nullable(),
+  reason: z.enum(["failed", "decision", "aging"]).nullable(),
+});
+
+const deliveryCount = z.number().int().nonnegative();
+export const fleetDeliverySchema = z.object({
+  from: deliveryTimestamp,
+  until: deliveryTimestamp,
+  observed_at: deliveryTimestamp,
+  partial: z.boolean(),
+  counts: z.record(fleetDeliveryKindSchema, deliveryCount),
+  total: deliveryCount,
+  items: z.array(fleetDeliveryItemSchema).max(100),
+  repositories: z.array(z.string()),
+  teams: z.array(z.string()),
+  projects: z.array(z.string()),
+});
+
+export type FleetDeliveryKind = z.infer<typeof fleetDeliveryKindSchema>;
+export type FleetDeliveryQuery = z.infer<typeof fleetDeliveryQuerySchema>;
+export type FleetDeliveryItem = z.infer<typeof fleetDeliveryItemSchema>;
+export type FleetDelivery = z.infer<typeof fleetDeliverySchema>;
+
 export const fleetTestHealthEntrySchema = z.object({
   repository: z.string(),
   test_name: z.string(),
@@ -320,6 +376,12 @@ export const orderUpFleetDigest = defineRpc({
     hours: z.number().int().min(1).max(168).optional(),
   }),
   output: fleetSnapshotSchema,
+});
+
+export const orderUpFleetDelivery = defineRpc({
+  name: "order-up.fleet.delivery",
+  input: fleetDeliveryQuerySchema,
+  output: fleetDeliverySchema,
 });
 
 export const orderUpFleetAnalytics = defineRpc({

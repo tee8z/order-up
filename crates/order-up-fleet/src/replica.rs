@@ -205,11 +205,20 @@ pub struct VerifierEvent {
     pub outcome: String,
 }
 
+/// Imported PR evidence omits the private issue reference.
+#[derive(Debug, Clone)]
+pub(crate) struct ImportedMerge {
+    pub repository: String,
+    pub url: String,
+    pub merged_at: String,
+}
+
 /// Complete sanitized extraction of one developer's replicated `runs.sqlite3`.
 #[derive(Debug, Clone)]
 pub struct ReplicaExtract {
     pub dev_id: String,
-    target_repositories: BTreeMap<String, String>,
+    pub(crate) target_repositories: BTreeMap<String, String>,
+    pub(crate) imported_merges: Vec<ImportedMerge>,
     pub runs: Vec<SanitizedRun>,
     pub transitions: Vec<SanitizedTransition>,
     pub coding_sessions: Vec<SanitizedCodingSession>,
@@ -477,20 +486,20 @@ async fn extract_from_conn(
             let Some(repo) = run_repo_map.get(&run_id) else {
                 continue;
             };
-            if !matches_pr_url(repo, pr_url.as_deref()) {
+            // The same update writes a second row without a URL. Record the
+            // identity even on rejection so that fallback cannot hide a conflict.
+            let key = (run_id.clone(), attempt, stage.clone(), stamp.clone());
+            if !seen_transitions.insert(key) || !matches_pr_url(repo, pr_url.as_deref()) {
                 continue;
             }
-            let repository = Some(repo.clone());
-            if seen_transitions.insert((run_id.clone(), attempt, stage.clone(), stamp.clone())) {
-                transitions.push(SanitizedTransition {
-                    run_id,
-                    attempt,
-                    stage,
-                    stamp,
-                    pr_url,
-                    repository,
-                });
-            }
+            transitions.push(SanitizedTransition {
+                run_id,
+                attempt,
+                stage,
+                stamp,
+                pr_url,
+                repository: Some(repo.clone()),
+            });
         }
     }
     let rt_cols = table_columns(conn, "run_transitions").await?;
@@ -1027,7 +1036,36 @@ async fn extract_from_conn(
         }
     }
 
+    let mut imported_merges = Vec::new();
+    let columns = table_columns(conn, "order_up_delivery_prs").await?;
+    if ["repository", "number", "url", "merged_at"]
+        .iter()
+        .all(|c| columns.contains(*c))
+    {
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT DISTINCT repository, number, url, merged_at FROM order_up_delivery_prs
+             WHERE merged_at IS NOT NULL AND number > 0",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for (repo, number, raw, merged_at) in rows {
+            if !source.allows(&repo) {
+                continue;
+            }
+            let repository = repo.to_ascii_lowercase();
+            let url = format!("https://github.com/{repository}/pull/{number}");
+            if order_up_core::delivery::canonical_pr_url(&raw).as_ref() == Some(&url) {
+                imported_merges.push(ImportedMerge {
+                    repository,
+                    url,
+                    merged_at,
+                });
+            }
+        }
+    }
+
     Ok(ReplicaExtract {
+        imported_merges,
         dev_id: source.dev_id.clone(),
         target_repositories: source.target_repositories.clone(),
         runs,

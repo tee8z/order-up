@@ -360,6 +360,48 @@ impl FleetEngine {
         )
     }
 
+    /// Copy immutable, authorized snapshots under the lock. A restricted viewer
+    /// must not be able to infer a source's health, even from a single boolean.
+    pub(crate) async fn delivery_sources(
+        &self,
+        caller: &CallerIdentity,
+        now: OffsetDateTime,
+    ) -> (Vec<(Arc<ReplicaExtract>, Option<String>)>, bool) {
+        let guard = self.replicas.read().await;
+        let mut sources = Vec::new();
+        let mut partial = false;
+        for binding in self.config.sources.bindings() {
+            if !caller.allowed_developers.contains(&binding.dev_id)
+                || !binding
+                    .target_repositories
+                    .values()
+                    .any(|repo| caller.allows_repo(repo))
+            {
+                continue;
+            }
+            let Some(state) = guard.get(&binding.dev_id) else {
+                partial = true;
+                continue;
+            };
+            partial |= state.access(caller) != Some(SourceAccess::Full)
+                || state
+                    .status(
+                        now,
+                        self.config.replica_lag_warn_secs,
+                        self.config.replica_stale_secs,
+                    )
+                    .health
+                    != FleetReplicaHealth::Healthy;
+            let team = self
+                .config
+                .developers
+                .lookup(&binding.dev_id)
+                .and_then(|d| d.team.clone());
+            sources.push((state.extract.clone(), team));
+        }
+        (sources, partial)
+    }
+
     /// Runs DuckDB company-wide analytics filtered fail-closed by `allowed_repos`.
     pub async fn analytics_for(
         &self,
