@@ -649,6 +649,87 @@ pub fn read_diagnostic_tail(
     }
 }
 
+/// A `serde_json::Value` that fails to deserialize when any JSON object repeats a key.
+///
+/// Privileged verifier records are evidence, so a duplicate field is never a harmless
+/// last-write-wins: it is two conflicting claims, and silently keeping one of them
+/// would let a failing witness be masked by a second passing entry for the same name.
+struct UniqueKeyValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeyValue {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(UniqueKeyValueVisitor)
+    }
+}
+
+struct UniqueKeyValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeyValueVisitor {
+    type Value = UniqueKeyValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON whose objects have unique keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Bool(v)))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Number(v.into())))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Number(v.into())))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(|n| UniqueKeyValue(Value::Number(n)))
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::String(v.to_owned())))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::String(v)))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        Deserialize::deserialize(de)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut acc: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(UniqueKeyValue(item)) = acc.next_element::<UniqueKeyValue>()? {
+            items.push(item);
+        }
+        Ok(UniqueKeyValue(Value::Array(items)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut acc: A) -> Result<Self::Value, A::Error> {
+        let mut map = serde_json::Map::new();
+        while let Some((key, UniqueKeyValue(value))) = acc.next_entry::<String, UniqueKeyValue>()? {
+            if map.insert(key.clone(), value).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate object key `{key}`"
+                )));
+            }
+        }
+        Ok(UniqueKeyValue(Value::Object(map)))
+    }
+}
+
 /// Validate a bounded verifier control record against the request and exit code
 /// (`verification_result.py::read`).
 pub fn parse_control_record(
@@ -664,8 +745,12 @@ pub fn parse_control_record(
             "Missing or oversized verifier result",
         ));
     }
-    let parsed: Value = serde_json::from_slice(raw)
-        .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?;
+    // `serde_json::Value` keeps only the last of duplicate object keys, so a record
+    // could carry `{"a":"fail","a":"pass"}` and present only the passing row to every
+    // check below. Parse with a visitor that rejects a repeated key at any depth.
+    let parsed: Value = serde_json::from_slice::<UniqueKeyValue>(raw)
+        .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?
+        .0;
     let obj = parsed.as_object().ok_or_else(|| {
         AdapterError::malformed("Verifier result does not match the request or exit status")
     })?;
@@ -4098,6 +4183,37 @@ esac
                     Err(AdapterError::Malformed { .. })
                 ),
                 "expected rejection for {raw}"
+            );
+        }
+
+        // Conflicting duplicate evidence must be rejected outright, not collapsed to the
+        // last value. Built from raw bytes because `json!` and `serde_json::Value` both
+        // drop the earlier entry before `parse_control_record` could ever see it.
+        let prefix = r#"{"head":""#.to_owned() + &head + r#"","phase":"verification","#;
+        for raw in [
+            // A duplicate witness name: "fail" then "pass" for the same test.
+            prefix.clone()
+                + r#""passed":true,"failed_stage":null,"acceptance_tests":{"math::mul_works":"fail","math::mul_works":"pass","save_persists":"pass"}}"#,
+            // A duplicate evidence field.
+            prefix.clone()
+                + r#""passed":true,"failed_stage":null,"acceptance_tests":{"math::mul_works":"pass","save_persists":"pass"},"acceptance_tests":{"math::mul_works":"pass","save_persists":"pass"}}"#,
+            // A duplicate top-level verdict.
+            prefix.clone()
+                + r#""passed":false,"passed":true,"failed_stage":null,"acceptance_tests":{"math::mul_works":"pass","save_persists":"pass"}}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_control_record(
+                        raw.as_bytes(),
+                        &mut log_file,
+                        0,
+                        log_body.len() as u64,
+                        &req,
+                        0,
+                    ),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected duplicate-key rejection for {raw}"
             );
         }
 

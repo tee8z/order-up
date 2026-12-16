@@ -70,6 +70,20 @@ Missing records show `NO_EVIDENCE`. Missing links show `UNMAPPED`.
 The controller omits private task prose. Reviewers still assess whether each check exercises its criterion.
 Existing tasks without links get a manual coverage reminder. Publication rules stay unchanged.
 
+### What a named test witness proves
+
+A `PASS` row for `test/<exact_test_name>` states that, in a detached worktree at the
+candidate head, the name resolved to exactly one non-ignored test under the standard
+libtest harness, and that libtest reported it as the single passing test of that run.
+That is evidence against an absent, renamed, ignored, duplicated or failing test.
+
+It is not evidence against a candidate built to defeat it. All of a run's witnesses share
+one writable checkout and build directory, so a passing earlier test can write the source
+of a later requested name. The verdict is also read from the test process's own standard
+output, which a test can write to directly before exiting successfully. Treat a witness
+as a coverage check on an honest candidate, not as a sandbox: a reviewer still reads the
+test.
+
 ## Recover a sandbox verification
 
 For the sandbox backend, the controller records the claim UID, namespace, task,

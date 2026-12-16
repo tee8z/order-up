@@ -1,7 +1,7 @@
 //! Task definitions, Rust maintenance task validation, and deterministic cargo-task runner.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,6 +31,15 @@ pub const REQUIRED_VERIFICATION_PILLARS: &[&str] =
     &["launch", "doctor", "drive", "evidence", "cleanup"];
 pub const REPETITIONS: usize = 20;
 pub const MAX_LOCK: usize = 4 * 1024 * 1024;
+/// Largest single line accepted from an exact-libtest run. libtest's own status and
+/// summary lines are far below this; a captured failure block can be arbitrarily long,
+/// so an unterminated line past this bound terminates the child instead of growing the
+/// verifier's heap until the OOM killer decides the outcome.
+pub const MAX_WITNESS_LINE_BYTES: usize = 64 * 1024;
+/// Total bytes accepted from one exact-libtest run, for the same reason.
+pub const MAX_WITNESS_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Total bytes accepted from `--list --format terse`.
+pub const MAX_WITNESS_LIST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CODING_MINUTES: i64 = 45;
 
 fn crate_re() -> &'static Regex {
@@ -677,6 +686,37 @@ pub fn acceptance_test(test_name: &str) -> Result<()> {
     )
 }
 
+/// Reads one newline-terminated line into `line`, failing instead of growing past
+/// `limit` bytes. Returns `Ok(None)` at end of stream.
+///
+/// A read that fills the bound without reaching a newline is an overflow: the caller
+/// must terminate the producer rather than keep reading or judge truncated output.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> Result<Option<usize>> {
+    line.clear();
+    let n = (&mut *reader).take(limit as u64).read_until(b'\n', line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        n < limit || line.ends_with(b"\n"),
+        "a single output line exceeded the {limit} byte bound"
+    );
+    Ok(Some(n))
+}
+
+/// Reads at most `limit` bytes from `src`, failing instead of growing without bound.
+fn read_bounded<R: std::io::Read>(src: R, limit: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut limited = src.take(limit as u64 + 1);
+    limited.read_to_end(&mut buf)?;
+    ensure!(buf.len() <= limit, "output exceeded the {limit} byte bound");
+    Ok(buf)
+}
+
 fn run_exact_libtest(
     test_name: &str,
     expect: RegressionExpect,
@@ -695,8 +735,27 @@ fn run_exact_libtest(
         "--format".to_owned(),
         "terse".to_owned(),
     ]);
-    let list_out = Command::new(&list_argv[0]).args(&list_argv[1..]).output()?;
-    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    let mut list_child = Command::new(&list_argv[0])
+        .args(&list_argv[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let list_pipe = list_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing stdout pipe"))?;
+    let list_stdout = match read_bounded(list_pipe, MAX_WITNESS_LIST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = list_child.kill();
+            let _ = list_child.wait();
+            return Err(err.context(format!(
+                "{subject} produced oversized `--list` output for exact libtest `{test_name}`"
+            )));
+        }
+    };
+    let list_status = list_child.wait()?;
+    let list_stdout = String::from_utf8_lossy(&list_stdout);
     let expected_list_entry = format!("{test_name}: test");
     let listed_matches = list_stdout
         .lines()
@@ -704,10 +763,9 @@ fn run_exact_libtest(
         .filter(|&l| l == expected_list_entry)
         .count();
     ensure!(
-        list_out.status.success() && listed_matches == 1,
+        list_status.success() && listed_matches == 1,
         "{subject} did not compile and register exact libtest `{test_name}` \
-         (listed={listed_matches}, exit={}). {missing_hint}",
-        list_out.status
+         (listed={listed_matches}, exit={list_status}). {missing_hint}"
     );
 
     // 2. Execute the exact test once (captured stdout, no `--nocapture`) and
@@ -745,11 +803,32 @@ fn run_exact_libtest(
     let mut fail_summary_count = 0usize;
     let mut in_failures_block = false;
     let mut in_stdout_block = false;
+    let mut total_bytes = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
+        // Bound the output so one very long captured line, or an endless stream of
+        // them, cannot exhaust the verifier before the outcome is recorded. On
+        // overflow the child is terminated and reaped and the stage errors; it never
+        // reports a verdict from truncated output.
+        let n = match read_bounded_line(&mut reader, &mut line, MAX_WITNESS_LINE_BYTES) {
+            Ok(Some(n)) => n,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.context(format!(
+                    "Exact test `{test_name}` produced oversized output; terminated before \
+                     recording an outcome."
+                )));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > MAX_WITNESS_OUTPUT_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "Exact test `{test_name}` produced more than {MAX_WITNESS_OUTPUT_BYTES} bytes \
+                 of output; terminated before recording an outcome."
+            );
         }
         let _ = std::io::stdout().write_all(&line);
         let stripped = std::str::from_utf8(&line)
@@ -816,6 +895,20 @@ fn run_exact_libtest(
 /// fresh detached worktree at `head` (so untracked files or dirty state from
 /// earlier verification stages cannot spoof tests) with any Nix devShell
 /// resolved strictly from a clean detached `base` worktree.
+///
+/// # Trust boundary
+///
+/// A `pass` row means the name resolved to exactly one non-ignored test under the
+/// standard libtest harness and that libtest reported it as the single passing test of
+/// its run. That holds against an absent, renamed, ignored, duplicated or failing test.
+///
+/// It does not hold against a candidate written to defeat it, and the row must not be
+/// read as if it did. All witnesses of one run share this checkout and build directory,
+/// so a passing earlier test can write the source of a later requested name; and the
+/// verdict is parsed from the test process's own stdout, which a test can write to
+/// directly before exiting successfully. Isolating each witness's source and build
+/// state, and taking the verdict from a trusted execution boundary instead of the
+/// candidate's stdout, are the changes that would close those two paths.
 pub fn run_acceptance_tests_in_repo(
     repo: &Path,
     base: &str,
@@ -2290,5 +2383,61 @@ mod tests {
                 assert_eq!(task.max_minutes, 30);
             }
         }
+    }
+    #[test]
+    fn bounded_reads_reject_oversized_witness_output_instead_of_buffering_it() {
+        use std::io::Cursor;
+
+        // A terminated line at the bound is accepted whole.
+        let mut line = Vec::new();
+        let mut exact = Cursor::new({
+            let mut v = vec![b'x'; 15];
+            v.push(b'\n');
+            v
+        });
+        assert_eq!(
+            read_bounded_line(&mut exact, &mut line, 16).expect("at the bound"),
+            Some(16)
+        );
+        assert_eq!(line.len(), 16);
+
+        // An unterminated line that fills the bound is an overflow, not a short line.
+        let mut over = Cursor::new(vec![b'x'; 64]);
+        let err = read_bounded_line(&mut over, &mut line, 16).expect_err("over the bound");
+        assert!(
+            err.to_string().contains("exceeded the 16 byte bound"),
+            "unexpected error: {err}"
+        );
+
+        // End of stream is distinguishable from an empty line.
+        let mut empty = Cursor::new(Vec::new());
+        assert_eq!(
+            read_bounded_line(&mut empty, &mut line, 16).expect("eof"),
+            None
+        );
+
+        // Successive reads keep the bound per line.
+        let mut lines = Cursor::new(b"a\nb\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut lines, &mut line, 16).expect("first"),
+            Some(2)
+        );
+        assert_eq!(line, b"a\n");
+        assert_eq!(
+            read_bounded_line(&mut lines, &mut line, 16).expect("second"),
+            Some(2)
+        );
+        assert_eq!(line, b"b\n");
+
+        // The whole-stream reader refuses one byte past its bound rather than truncating.
+        assert_eq!(
+            read_bounded(Cursor::new(vec![b'y'; 16]), 16).expect("at the bound"),
+            vec![b'y'; 16]
+        );
+        let err = read_bounded(Cursor::new(vec![b'y'; 17]), 16).expect_err("over the bound");
+        assert!(
+            err.to_string().contains("exceeded the 16 byte bound"),
+            "unexpected error: {err}"
+        );
     }
 }

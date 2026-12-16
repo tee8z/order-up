@@ -630,7 +630,13 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
     out
 }
 
+/// How many acceptance criteria the rendered PR table shows. Display only.
 const MAX_ACCEPTANCE_CRITERIA: usize = 64;
+/// How many acceptance criteria are scanned for `[check:test/<name>]` witnesses.
+/// Deliberately independent of the display bound: a named test that falls past the
+/// table's cut must still be requested, or the display limit would silently suppress
+/// execution of the very check it fails to show.
+const MAX_ACCEPTANCE_SCAN: usize = 1024;
 
 fn valid_public_id(s: &str) -> bool {
     (1..=80).contains(&s.len())
@@ -654,7 +660,7 @@ enum ParsedCriterion<'a> {
     },
 }
 
-fn parse_acceptance_criteria(instructions: &str) -> (Vec<ParsedCriterion<'_>>, bool) {
+fn parse_acceptance_criteria(instructions: &str, limit: usize) -> (Vec<ParsedCriterion<'_>>, bool) {
     let mut items = Vec::new();
     let mut truncated = false;
     for line in instructions.lines() {
@@ -667,7 +673,7 @@ fn parse_acceptance_criteria(instructions: &str) -> (Vec<ParsedCriterion<'_>>, b
         let Some(rest) = line.strip_prefix("[AC-") else {
             continue;
         };
-        if items.len() == MAX_ACCEPTANCE_CRITERIA {
+        if items.len() == limit {
             truncated = true;
             break;
         }
@@ -684,10 +690,15 @@ fn parse_acceptance_criteria(instructions: &str) -> (Vec<ParsedCriterion<'_>>, b
     (items, truncated)
 }
 
-/// Extracts up to `MAX_ACCEPTANCE_TESTS` unique exact Rust libtest names referenced
-/// via `[AC-<id>] ... [check:test/<name>]` within the first 64 acceptance criteria.
-pub fn extract_acceptance_tests(instructions: &str) -> Vec<String> {
-    let (items, _) = parse_acceptance_criteria(instructions);
+/// Extracts the unique exact Rust libtest names referenced via
+/// `[AC-<id>] ... [check:test/<name>]`, scanning up to `MAX_ACCEPTANCE_SCAN` acceptance
+/// criteria regardless of the PR table's display limit.
+///
+/// Fails rather than truncating. A dropped name is a check that silently never runs, so
+/// a task asking for more witnesses than `MAX_ACCEPTANCE_TESTS`, or carrying more
+/// criteria than the scan window, is rejected instead of being partially honored.
+pub fn extract_acceptance_tests(instructions: &str) -> anyhow::Result<Vec<String>> {
+    let (items, truncated) = parse_acceptance_criteria(instructions, MAX_ACCEPTANCE_SCAN);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for item in items {
@@ -703,12 +714,21 @@ pub fn extract_acceptance_tests(instructions: &str) -> Vec<String> {
         };
         if seen.insert(test_name) {
             out.push(test_name.to_owned());
-            if out.len() == MAX_ACCEPTANCE_TESTS {
-                break;
-            }
         }
     }
-    out
+    anyhow::ensure!(
+        out.len() <= MAX_ACCEPTANCE_TESTS,
+        "Task names {} exact acceptance tests via `[check:test/<name>]`, over the limit of \
+         {MAX_ACCEPTANCE_TESTS}. Reduce the named tests so every one of them is verified; \
+         the extras would otherwise never run.",
+        out.len()
+    );
+    anyhow::ensure!(
+        !truncated,
+        "Task carries more than {MAX_ACCEPTANCE_SCAN} acceptance criteria, so any \
+         `[check:test/<name>]` past that point cannot be collected or verified."
+    );
+    Ok(out)
 }
 
 /// Only export short public identifiers. Task prose may contain private tracker data.
@@ -719,7 +739,7 @@ fn render_acceptance(
     checks: &BTreeMap<String, &'static str>,
     unavailable: bool,
 ) {
-    let (items, truncated) = parse_acceptance_criteria(instructions);
+    let (items, truncated) = parse_acceptance_criteria(instructions, MAX_ACCEPTANCE_CRITERIA);
     out.push_str("\n## Acceptance evidence\n\n");
     if items.is_empty() {
         out.push_str("No explicit criterion links. Check task coverage manually.\n");
@@ -1044,7 +1064,7 @@ mod tests {
         ];
         let instructions = lines.join("\n");
         assert_eq!(
-            extract_acceptance_tests(&instructions),
+            extract_acceptance_tests(&instructions).expect("witness extraction"),
             vec![
                 "math::mul_works".to_owned(),
                 "save_persists".to_owned(),
@@ -1100,17 +1120,50 @@ mod tests {
         assert!(body.contains("| `AC-bad` | — | UNMAPPED |"));
         assert!(!body.contains("private prose"));
 
-        // Enforces MAX_ACCEPTANCE_TESTS cap.
+        // Exactly MAX_ACCEPTANCE_TESTS named witnesses is accepted in full.
         lines.clear();
-        for i in 0..(MAX_ACCEPTANCE_TESTS + 5) {
+        for i in 0..MAX_ACCEPTANCE_TESTS {
             lines.push(format!("[AC-t{i}] criterion {i} [check:test/witness_{i}]"));
         }
-        let capped = extract_acceptance_tests(&lines.join("\n"));
-        assert_eq!(capped.len(), MAX_ACCEPTANCE_TESTS);
-        assert_eq!(capped[0], "witness_0");
+        let full = extract_acceptance_tests(&lines.join("\n")).expect("at the cap");
+        assert_eq!(full.len(), MAX_ACCEPTANCE_TESTS);
+        assert_eq!(full[0], "witness_0");
         assert_eq!(
-            capped[MAX_ACCEPTANCE_TESTS - 1],
+            full[MAX_ACCEPTANCE_TESTS - 1],
             format!("witness_{}", MAX_ACCEPTANCE_TESTS - 1)
+        );
+
+        // One past the cap fails closed instead of silently dropping a named test.
+        lines.push(format!(
+            "[AC-over] one too many [check:test/witness_{MAX_ACCEPTANCE_TESTS}]"
+        ));
+        let over = extract_acceptance_tests(&lines.join("\n")).expect_err("over the cap");
+        assert!(
+            over.to_string().contains("over the limit"),
+            "unexpected error: {over}"
+        );
+
+        // A named test past the PR table's display limit is still collected: the display
+        // bound must not suppress execution of a check it declines to show.
+        lines.clear();
+        for i in 0..MAX_ACCEPTANCE_CRITERIA {
+            lines.push(format!("[AC-plain{i}] criterion {i}"));
+        }
+        lines.push("[AC-last] the only named test [check:test/past_display_limit]".to_owned());
+        assert_eq!(
+            extract_acceptance_tests(&lines.join("\n")).expect("past the display limit"),
+            vec!["past_display_limit".to_owned()]
+        );
+
+        // Past the scan window, the parser can no longer promise coverage, so it refuses.
+        lines.clear();
+        for i in 0..(MAX_ACCEPTANCE_SCAN + 1) {
+            lines.push(format!("[AC-plain{i}] criterion {i}"));
+        }
+        let scanned = extract_acceptance_tests(&lines.join("\n")).expect_err("over the scan");
+        assert!(
+            scanned.to_string().contains("acceptance criteria"),
+            "unexpected error: {scanned}"
         );
     }
 }

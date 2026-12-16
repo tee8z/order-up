@@ -3322,7 +3322,7 @@ impl PipelineContext {
             && run.stage_id.is_empty()
             && self.config.runtime != order_up_core::config::RuntimeMode::Remote
         {
-            extract_acceptance_tests(&run.instructions)
+            extract_acceptance_tests(&run.instructions)?
         } else {
             Vec::new()
         };
@@ -3383,13 +3383,46 @@ impl PipelineContext {
                 .await
                 .unwrap_or_default();
             // A local stage receipt cannot prove the named GitHub job still passes.
-            let verif_replayed = self.config.can_reuse_verification()
+            let mut verif_replayed = self.config.can_reuse_verification()
                 && !verif_digests.is_empty()
                 && verif_digests.iter().all(|(k, digest)| {
                     existing_verif.iter().any(|r| {
                         r.stage_name == *k && r.outcome == "pass" && r.inputs_digest == *digest
                     })
                 });
+            // Stage receipts are keyed by run/head/tree/policy, not by attempt, but the
+            // validated witness evidence they would stand in for is attempt-scoped. Load
+            // it before replaying and require it to confirm every requested name: a later
+            // attempt that matches an earlier attempt's receipts has no evidence of its
+            // own, and replaying on that alone would skip the witness guard below and let
+            // review proceed with NO_EVIDENCE. A read error must fail the same way, not
+            // read as "no witnesses were required".
+            let mut replayed_ev: Option<String> = None;
+            if verif_replayed {
+                match self
+                    .db
+                    .pr_evidence_records(&run.id, run.attempt, head)
+                    .await
+                {
+                    Ok(rec) => replayed_ev = rec.verifier_result,
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            attempt = run.attempt,
+                            error = %err,
+                            "Could not read stored verifier evidence; rerunning verification \
+                             instead of replaying receipts."
+                        );
+                        verif_replayed = false;
+                    }
+                }
+            }
+            if verif_replayed
+                && !replayed_evidence_confirms_witnesses(replayed_ev.as_deref(), &acceptance_tests)
+            {
+                verif_replayed = false;
+                replayed_ev = None;
+            }
             if verif_replayed {
                 let stage_list: Vec<&str> = verif_digests.iter().map(|(k, _)| k.as_str()).collect();
                 let _ = self
@@ -3418,13 +3451,7 @@ impl PipelineContext {
                         }],
                     )
                     .await;
-                let stored_ev = self
-                    .db
-                    .pr_evidence_records(&run.id, run.attempt, head)
-                    .await
-                    .ok()
-                    .and_then(|rec| rec.verifier_result);
-                stored_ev.map(|raw| (generation, raw))
+                replayed_ev.map(|raw| (generation, raw))
             } else {
                 let verif_timer = Instant::now();
                 let mut verif_payload = base_payload.clone();
@@ -6353,6 +6380,39 @@ async fn diff_numstat_totals(
     (files, insertions, deletions)
 }
 
+/// Whether replayed verification evidence proves every requested acceptance witness.
+///
+/// Verifier stage receipts are keyed by run, head, tree and policy — not by attempt —
+/// but the validated witness evidence they stand in for is attempt-scoped. A later
+/// attempt therefore matches an earlier attempt's receipts while holding no evidence of
+/// its own. Replaying on the receipts alone would skip the witness guard entirely and
+/// let review proceed with `NO_EVIDENCE` for a named test that never ran, so anything
+/// short of a confirmed `pass` row for every requested name means rerun, not replay:
+/// absent evidence, unparseable evidence, a missing name and a non-`pass` row all
+/// return `false`.
+///
+/// The stored record is read exactly as [`crate::pr_evidence`] reads it for display — an
+/// untyped object whose `acceptance_tests` map holds a literal `"pass"` — so replay can
+/// only proceed when the rendered table would show `PASS` for every requested witness.
+pub(crate) fn replayed_evidence_confirms_witnesses(
+    replayed_evidence: Option<&str>,
+    acceptance_tests: &[String],
+) -> bool {
+    if acceptance_tests.is_empty() {
+        return true;
+    }
+    let Some(parsed) = replayed_evidence.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    else {
+        return false;
+    };
+    let Some(recorded) = parsed.get("acceptance_tests").and_then(Value::as_object) else {
+        return false;
+    };
+    acceptance_tests
+        .iter()
+        .all(|name| recorded.get(name.as_str()).and_then(Value::as_str) == Some("pass"))
+}
+
 fn is_github_read_only_err(err: &order_up_adapters::AdapterError) -> bool {
     if err.status_code() == Some(403) {
         return true;
@@ -6368,6 +6428,106 @@ fn is_github_read_only_err(err: &order_up_adapters::AdapterError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replayed_receipts_never_stand_in_for_missing_witness_evidence() {
+        let requested = vec!["math::mul_works".to_owned(), "save_persists".to_owned()];
+        let base = |acceptance: serde_json::Value| {
+            json!({
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "phase": "verification",
+                "passed": true,
+                "failed_stage": Value::Null,
+                "tail": "",
+                "acceptance_tests": acceptance,
+            })
+            .to_string()
+        };
+
+        // No requested witnesses: replay stays available as before.
+        assert!(replayed_evidence_confirms_witnesses(None, &[]));
+
+        // Every requested name confirmed `pass`: replay is sound.
+        let confirmed = base(json!({ "math::mul_works": "pass", "save_persists": "pass" }));
+        assert!(replayed_evidence_confirms_witnesses(
+            Some(&confirmed),
+            &requested
+        ));
+
+        // The shape the controller actually persists is accepted, so a task with
+        // witnesses does not silently rerun verification on every replay.
+        let persisted = serde_json::to_string(&order_up_adapters::verifier::VerificationEvidence {
+            head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            phase: "verification".to_owned(),
+            passed: true,
+            failed_stage: None,
+            tail: String::new(),
+            part: None,
+            peak_bytes: None,
+            staging_observed_at: None,
+            browser_error: None,
+            browser: None,
+            browser_checkout: None,
+            skipped_stages: Vec::new(),
+            phase_durations_ms: BTreeMap::new(),
+            skipped_phases: Vec::new(),
+            regression_proof: None,
+            bootstrap_verify: None,
+            acceptance_tests: requested
+                .iter()
+                .map(|name| (name.clone(), "pass".to_owned()))
+                .collect(),
+        })
+        .expect("serialize evidence");
+        assert!(replayed_evidence_confirms_witnesses(
+            Some(&persisted),
+            &requested
+        ));
+
+        // The attempt holds no evidence at all (matching receipts from an earlier
+        // attempt, or a database read error): rerun, never replay.
+        assert!(!replayed_evidence_confirms_witnesses(None, &requested));
+
+        // Evidence that omits a requested name cannot vouch for it.
+        let partial = base(json!({ "math::mul_works": "pass" }));
+        assert!(!replayed_evidence_confirms_witnesses(
+            Some(&partial),
+            &requested
+        ));
+
+        // A recorded non-`pass` row is not a pass.
+        for row in ["fail", "missing", "ignored", "PASS", ""] {
+            let not_pass = base(json!({ "math::mul_works": "pass", "save_persists": row }));
+            assert!(
+                !replayed_evidence_confirms_witnesses(Some(&not_pass), &requested),
+                "row `{row}` must not count as a pass"
+            );
+        }
+
+        // A non-string row cannot be read as a verdict either.
+        for row in [json!(true), json!(1), Value::Null, json!(["pass"])] {
+            let not_text = base(json!({ "math::mul_works": "pass", "save_persists": row }));
+            assert!(
+                !replayed_evidence_confirms_witnesses(Some(&not_text), &requested),
+                "non-string row must not count as a pass"
+            );
+        }
+
+        // Unparseable evidence, and evidence with no witness map, are absent evidence.
+        for raw in [
+            "",
+            "{",
+            "null",
+            "[]",
+            r#"{"acceptance_tests":"pass"}"#,
+            r#"{"passed":true}"#,
+        ] {
+            assert!(
+                !replayed_evidence_confirms_witnesses(Some(raw), &requested),
+                "unparseable evidence `{raw}` must not confirm witnesses"
+            );
+        }
+    }
 
     #[test]
     fn mirrored_replies_are_deduplicated_before_the_decision_limit() {
