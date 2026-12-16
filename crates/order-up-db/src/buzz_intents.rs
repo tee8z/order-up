@@ -31,7 +31,7 @@ impl BuzzIntent {
     pub(crate) async fn lookup(&self, conn: &mut SqliteConnection) -> Result<Option<String>> {
         let found: Option<(String, bool)> = sqlx::query_as(
             "SELECT b.run_id, (b.channel=? AND b.root=? AND b.author=? AND b.owner=?
-             AND b.repository=? AND b.target_id=? AND b.request_hash=?
+             AND b.repository=? AND b.target_id=? AND b.request_hash IN (?, 'review-v1:' || ?)
              AND EXISTS (SELECT 1 FROM runs r WHERE r.id=b.run_id AND r.target_id=b.target_id))
              FROM buzz_intents b WHERE b.handoff_id=?",
         )
@@ -41,6 +41,7 @@ impl BuzzIntent {
         .bind(&self.owner)
         .bind(&self.repository)
         .bind(&self.target_id)
+        .bind(&self.request_hash)
         .bind(&self.request_hash)
         .bind(&self.handoff_id)
         .fetch_optional(conn)
@@ -75,6 +76,20 @@ impl BuzzIntent {
         if let Some(id) = self.lookup(conn).await? {
             return Ok(id);
         }
+        // Older schedulers require a byte-for-byte match with the ordinary
+        // signed payload digest at launch. They cannot execute a named run.
+        let named: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM buzz_build_offers WHERE handoff_id=? AND reviewer IS NOT NULL)",
+        )
+        .bind(&self.handoff_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        let request_hash = if named {
+            format!("review-v1:{}", self.request_hash)
+        } else {
+            self.request_hash.clone()
+        };
         let run = store.insert_run(conn, req, now).await?;
         sqlx::query(
             "INSERT INTO buzz_intents
@@ -88,7 +103,7 @@ impl BuzzIntent {
         .bind(&self.owner)
         .bind(&self.repository)
         .bind(&self.target_id)
-        .bind(&self.request_hash)
+        .bind(request_hash)
         .bind(&run.run_id)
         .bind(&self.planning_scope)
         .execute(conn)

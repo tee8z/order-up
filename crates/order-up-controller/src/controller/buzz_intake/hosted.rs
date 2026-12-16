@@ -307,7 +307,10 @@ impl BuzzIntake<'_> {
         }
         let authority = Authority(host, original.delivery_id);
         match delivery {
-            Delivery::Original => self.admit(&authority, handoff_id).await.ok(),
+            Delivery::Original => {
+                self.claim_reviewer(host.scope, handoff_id).await.ok()?;
+                self.admit(&authority, handoff_id).await.ok()
+            }
             Delivery::ReplyLost | Delivery::Reconnect => {
                 self.lookup(&authority, handoff_id).await.ok().flatten()
             }
@@ -318,4 +321,5 @@ impl BuzzIntake<'_> {
 
 pub mod planning;
 mod relay;
+pub mod review;
 pub use relay::reconcile;

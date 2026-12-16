@@ -74,6 +74,7 @@ async fn admission_rollback_lost_reply_and_restart() {
     assert_eq!(intake.lookup(&auth, id).await.unwrap(), None);
     let uncertain = "9".repeat(64);
     let scope = || order_up_db::buzz_builds::BuildScope {
+        claim_reviewer: None,
         channel: auth.task.channel,
         root: auth.task.root.clone(),
         scope_hash: "d".repeat(64),

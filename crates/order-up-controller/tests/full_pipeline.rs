@@ -1203,9 +1203,16 @@ impl Verifier for MockVerifier {
 
 type AfterMergeHook = Arc<dyn Fn(u64) + Send + Sync>;
 
+enum DraftRace {
+    AfterStatus(String),
+    DuringCreate,
+    Restored,
+}
+
 struct MockGitHub {
     pr_state: Mutex<PullRequestState>,
     lose_pr_reply: AtomicBool,
+    draft_race: Mutex<Option<DraftRace>>,
     created_prs: Mutex<Vec<String>>,
     created_pr_bodies: Mutex<Vec<String>>,
     statuses: Mutex<Vec<(String, String)>>,
@@ -1234,6 +1241,7 @@ impl MockGitHub {
         Self {
             pr_state: Mutex::new(PullRequestState::Open),
             lose_pr_reply: AtomicBool::new(false),
+            draft_race: Mutex::new(None),
             created_prs: Mutex::new(Vec::new()),
             created_pr_bodies: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
@@ -1310,15 +1318,14 @@ impl GitHub for MockGitHub {
         branch: &str,
         head: &str,
     ) -> AdapterResult<Option<BranchPrMatch>> {
-        if self.lose_pr_reply.load(Ordering::SeqCst) {
+        if self.lose_pr_reply.load(Ordering::SeqCst) || self.draft_race.lock().unwrap().is_some() {
             if let Some(url) = self.created_prs.lock().unwrap().first() {
                 assert_eq!(repository, "example/demo");
                 assert_eq!(base_ref, "main");
                 let bare = self.bare_repo_for(repository).unwrap();
-                assert_eq!(
-                    git_stdout(&bare, &["rev-parse", &format!("refs/heads/{branch}")]),
-                    head
-                );
+                if git_stdout(&bare, &["rev-parse", &format!("refs/heads/{branch}")]) != head {
+                    return Err(AdapterError::conflict(None, "draft head changed"));
+                }
                 return Ok(Some(BranchPrMatch {
                     url: url.clone(),
                     number: 42,
@@ -1334,6 +1341,20 @@ impl GitHub for MockGitHub {
     }
 
     async fn create_draft_pr(&self, req: &CreateDraftPrRequest) -> AdapterResult<String> {
+        if matches!(
+            *self.draft_race.lock().unwrap(),
+            Some(DraftRace::DuringCreate)
+        ) {
+            let bare = self.bare_repo_for(&req.repository).unwrap();
+            git_cmd(
+                &bare,
+                &[
+                    "update-ref",
+                    &format!("refs/heads/{}", req.head_branch),
+                    "main",
+                ],
+            );
+        }
         let url = format!("https://github.com/{}/pull/42", req.repository);
         self.created_prs.lock().unwrap().push(url.clone());
         let body = std::fs::read_to_string(&req.body_file).unwrap_or_default();
@@ -1348,7 +1369,7 @@ impl GitHub for MockGitHub {
 
     async fn set_commit_status(
         &self,
-        _repository: &str,
+        repository: &str,
         head: &str,
         state: &str,
         _context: &str,
@@ -1366,6 +1387,13 @@ impl GitHub for MockGitHub {
             ));
         }
         *self.head_sha.lock().unwrap() = head.to_owned();
+        if let Some(DraftRace::AfterStatus(branch)) = &*self.draft_race.lock().unwrap() {
+            let bare = self.bare_repo_for(repository).unwrap();
+            git_cmd(
+                &bare,
+                &["update-ref", &format!("refs/heads/{branch}"), "main", head],
+            );
+        }
         self.statuses
             .lock()
             .unwrap()

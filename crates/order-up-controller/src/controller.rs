@@ -429,6 +429,7 @@ struct CachedModelCatalog {
 /// with `order-up-server`.
 #[derive(Clone)]
 pub struct Controller {
+    review_authority: Option<Arc<dyn buzz_intake::hosted::review::ReviewAuthority>>,
     deps: Arc<ControllerDeps>,
     tick_state: Arc<Mutex<TickState>>,
     live_providers_cache: Arc<Mutex<Option<CachedProviders>>>,
@@ -504,6 +505,7 @@ pub struct LaunchEvalRequest {
 impl Controller {
     pub fn new(deps: ControllerDeps) -> Self {
         Self {
+            review_authority: None,
             deps: Arc::new(deps),
             tick_state: Arc::new(Mutex::new(TickState {
                 supervisor: StepSupervisor::new(2),
@@ -737,8 +739,18 @@ impl Controller {
         reconcile_dequeued_entries_now(&land_deps, &reg, cancel).await
     }
 
+    /// Install a trusted, in-process review verifier before starting the scheduler.
+    pub fn with_review_authority(
+        mut self,
+        authority: Arc<dyn buzz_intake::hosted::review::ReviewAuthority>,
+    ) -> Self {
+        self.review_authority = Some(authority);
+        self
+    }
+
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
+            review_authority: self.review_authority.clone(),
             config: self.deps.config.clone(),
             db: self.deps.db.clone(),
             tracker: self.deps.tracker.clone(),
@@ -2813,6 +2825,7 @@ impl Controller {
                         );
                     }
                 }
+                self.buzz_intake().require_review(run_id, head).await?;
                 let msg = self
                     .deps
                     .db

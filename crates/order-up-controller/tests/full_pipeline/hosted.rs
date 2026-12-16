@@ -146,7 +146,6 @@ impl CommandRunner for Fixture {
         assert_eq!(spec.args[..3], ["--format", "json", "paseo"]);
         let stdout = match spec.args[3].as_str() {
             "order-up" => {
-                let index = self.channel_checks.fetch_add(1, Ordering::SeqCst);
                 let mut req: Value = serde_json::from_str(
                     spec.args
                         .last()
@@ -155,8 +154,26 @@ impl CommandRunner for Fixture {
                         .unwrap(),
                 )
                 .unwrap();
-                assert_eq!(req["action"], "channel");
                 assert_eq!(req["scope"]["channel"], json!(self.scope.channel));
+                if matches!(req["action"].as_str(), Some("original" | "dispatch")) {
+                    assert!(self.fault == Fault::None);
+                    assert_eq!(req["handoff_id"], self.id(0));
+                    let original = self.records.find(&self.scope, self.id(0)).await.unwrap();
+                    let result = json!({
+                        "delivery_id":original.delivery_id,
+                        "expires":OffsetDateTime::now_utc().unix_timestamp() + 30
+                    });
+                    return Ok(CommandOutput {
+                        status_code: Some(0),
+                        stdout: serde_json::to_vec(&json!({
+                            "request": req, "caller": self.scope.gateway, "result": result,
+                        }))
+                        .unwrap(),
+                        stderr: vec![],
+                    });
+                }
+                assert_eq!(req["action"], "channel");
+                let index = self.channel_checks.fetch_add(1, Ordering::SeqCst);
                 if self.fault == Fault::Nonce {
                     req["nonce"] = json!(Uuid::nil());
                 }

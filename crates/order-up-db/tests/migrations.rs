@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (0003..=0021) and confirm status + tables.
+    // Now apply remaining migrations (through 0024) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 21);
+    assert_eq!(applied.len(), 22);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -247,6 +247,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[18]["version"], 19);
     assert_eq!(applied[19]["version"], 20);
     assert_eq!(applied[20]["version"], 21);
+    assert_eq!(applied[21]["version"], 24);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -260,7 +261,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 21);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 22);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -477,7 +478,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 21);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 22);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -609,7 +610,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 21);
+    assert_eq!(applied.len(), 22);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -631,6 +632,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[18]["version"], 19);
     assert_eq!(applied[19]["version"], 20);
     assert_eq!(applied[20]["version"], 21);
+    assert_eq!(applied[21]["version"], 24);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -866,7 +868,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 21);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 22);
 }
 
 #[tokio::test]
@@ -1180,7 +1182,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 21);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 22);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1653,4 +1655,217 @@ async fn migration_0021_preserves_ordinary_admission_and_fences_older_writers() 
         .unwrap();
     conn.close().await.unwrap();
     assert!(migrate(Action::Down, 20, false).await.is_err());
+}
+
+#[tokio::test]
+async fn migration_0024_preserves_solo_offers_and_refuses_to_drop_named_review() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("reviews.sqlite3");
+    let migrate = |action, target, create| {
+        execute(Command {
+            action,
+            path: path.clone(),
+            target: Some(target),
+            create,
+            allow_data_loss: false,
+            backup: None,
+        })
+    };
+    migrate(Action::Up, 21, true).await.unwrap();
+    let mut conn = connect_rw(&path).await;
+    sqlx::query(
+        "INSERT INTO buzz_build_offers(channel,root,revision,scope_hash,brief_hash,offer_id)
+                 VALUES ('channel','solo',1,?,?,'original')",
+    )
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    migrate(Action::Up, 24, false).await.unwrap();
+    migrate(Action::Down, 21, false).await.unwrap();
+    migrate(Action::Up, 24, false).await.unwrap();
+    let mut conn = connect_rw(&path).await;
+    let original: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT offer_id,reviewer,reviewer_kitchen FROM buzz_build_offers WHERE root='solo'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(original, ("original".to_owned(), None, None));
+    let insert="INSERT INTO buzz_build_offers(channel,root,revision,scope_hash,brief_hash,offer_id,reviewer,reviewer_kitchen)
+                 SELECT channel,'named',1,scope_hash,brief_hash,'second',?,? FROM buzz_build_offers WHERE root='solo'";
+    assert!(sqlx::query(insert)
+        .bind("d".repeat(64))
+        .bind(None::<String>)
+        .execute(&mut conn)
+        .await
+        .is_err());
+    let kitchen = uuid::Uuid::new_v4().to_string();
+    sqlx::query(insert)
+        .bind("d".repeat(64))
+        .bind(&kitchen)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(migrate(Action::Down, 21, false).await.is_err());
+    let mut conn = connect_rw(&path).await;
+    let retained: String =
+        sqlx::query_scalar("SELECT reviewer_kitchen FROM buzz_build_offers WHERE root='named'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(retained, kitchen);
+    assert_0024_admission_compatibility(&mut conn, &kitchen).await;
+    assert_0024_land_queue_fence(&mut conn).await;
+}
+
+async fn assert_0024_admission_compatibility(conn: &mut SqliteConnection, kitchen: &str) {
+    let description: String =
+        sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version=24")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert!(description.starts_with("compatible "));
+    let scope = "a".repeat(64);
+    let named = "e".repeat(64);
+    let solo = "f".repeat(64);
+    let plain = "1".repeat(64);
+    for (root, id) in [("named", &named), ("solo", &solo)] {
+        sqlx::query("UPDATE buzz_build_offers SET decision_id=root, handoff_id=? WHERE root=?")
+            .bind(id)
+            .bind(root)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    let claim = "INSERT INTO buzz_claim_attempts(handoff_id,planning_scope) VALUES (?,?)";
+    let intent = "INSERT INTO buzz_intents
+        (handoff_id,channel,root,author,owner,repository,target_id,request_hash,run_id,planning_scope)
+        VALUES (?,'channel',?,'builder','owner','org/repo','demo',?,?,?)";
+    // Older writers can still claim and admit both ordinary and planned solo builds.
+    let ordinary = "2".repeat(64);
+    for (root, id, planning) in [("ordinary", &ordinary, None), ("solo", &solo, Some(&scope))] {
+        sqlx::query(claim)
+            .bind(id)
+            .bind(planning)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(intent)
+            .bind(id)
+            .bind(root)
+            .bind(&plain)
+            .bind(root)
+            .bind(planning)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    // Even with the correct planning scope, the old writer lacks the reviewer pin.
+    assert!(sqlx::query(claim)
+        .bind(&named)
+        .bind(&scope)
+        .execute(&mut *conn)
+        .await
+        .is_err());
+    let reviewed_claim = "INSERT INTO buzz_claim_attempts
+        (handoff_id,planning_scope,reviewer_kitchen) VALUES (?,?,?)";
+    assert!(sqlx::query(reviewed_claim)
+        .bind(&named)
+        .bind(&scope)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&mut *conn)
+        .await
+        .is_err());
+    sqlx::query(reviewed_claim)
+        .bind(&named)
+        .bind(&scope)
+        .bind(kitchen)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let admit_named = |hash: String| {
+        sqlx::query(intent)
+            .bind(&named)
+            .bind("named")
+            .bind(hash)
+            .bind("named")
+            .bind(&scope)
+    };
+    assert!(admit_named(plain.clone())
+        .execute(&mut *conn)
+        .await
+        .is_err());
+    let reviewed = format!("review-v1:{plain}");
+    admit_named(reviewed.clone())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let lookup = "SELECT run_id FROM buzz_intents WHERE handoff_id=? AND request_hash=?";
+    for (id, hash, expected) in [
+        (&named, &plain, None),
+        (&named, &reviewed, Some("named")),
+        (&solo, &plain, Some("solo")),
+    ] {
+        let run: Option<String> = sqlx::query_scalar(lookup)
+            .bind(id)
+            .bind(hash)
+            .fetch_optional(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(run.as_deref(), expected);
+    }
+}
+
+async fn assert_0024_land_queue_fence(conn: &mut SqliteConnection) {
+    let named = "https://github.com/org/repo/pull/1";
+    let other = "https://github.com/org/repo/pull/2";
+    sqlx::query(
+        "INSERT INTO runs(id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated,pr_url)
+         VALUES ('named',-1,'T','','','','pr_open','','',?)",
+    )
+    .bind(named)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let enqueue = "INSERT INTO land_queue
+        (repository,target_id,pr_number,pr_url,branch,base_branch,queued_head,run_id,state,queued_at,updated_at)
+        VALUES ('org/repo','demo',?,?,'feature','main','head',?,'queued','','')";
+    // Isolate each identity. Neither a different URL nor a missing run ID bypasses the fence.
+    for (number, url, run) in [(2, other, Some("named")), (1, named, None)] {
+        assert!(sqlx::query(enqueue)
+            .bind(number)
+            .bind(url)
+            .bind(run)
+            .execute(&mut *conn)
+            .await
+            .is_err());
+    }
+    sqlx::query(enqueue)
+        .bind(2)
+        .bind(other)
+        .bind(None::<&str>)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let claim = "INSERT INTO publication_claims(run_id,repository,base_ref,branch,head)
+                 VALUES ('named','org/repo','main',?,'head')";
+    assert!(sqlx::query(claim)
+        .bind("feature")
+        .execute(&mut *conn)
+        .await
+        .is_err());
+    sqlx::query(claim)
+        .bind("other")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let by_branch = "INSERT INTO land_queue
+        (repository,target_id,pr_number,pr_url,branch,base_branch,queued_head,state,queued_at,updated_at)
+        VALUES ('org/repo','demo',3,'https://github.com/org/repo/pull/3','other','main','head','queued','','')";
+    assert!(sqlx::query(by_branch).execute(&mut *conn).await.is_err());
 }

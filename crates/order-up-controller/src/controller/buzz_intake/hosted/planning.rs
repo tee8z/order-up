@@ -33,6 +33,7 @@ pub struct VerifiedControl {
 /// The host must verify an explicit human action, the initiating developer,
 /// current membership of all participants, and the actor's current scoped
 /// grant for this exact revision and action (including any handoff ID).
+/// A decline only closes the offer, so the reviewer may have left.
 /// Never mint a control from message history, agent output or a viewer identity.
 #[async_trait::async_trait]
 pub trait PlanningControls: Sync {
@@ -46,6 +47,7 @@ fn digest(value: impl serde::Serialize) -> Result<String> {
 impl Scope {
     pub(super) fn build_scope(&self) -> Result<BuildScope> {
         Ok(BuildScope {
+            claim_reviewer: None,
             channel: self.channel,
             root: self.root.clone(),
             scope_hash: digest(("buzz-build-scope-v1", self))?,
@@ -92,6 +94,17 @@ impl BuildBrief {
         ensure!(text.len() <= 65536, "build instructions too long");
         Ok(text)
     }
+
+    /// Pin the reviewer's enrolled kitchen in the signed task as well as the offer.
+    pub fn reviewed_task_instructions(&self, kitchen: Uuid) -> Result<String> {
+        ensure!(
+            self.reviewer.is_some() && !kitchen.is_nil(),
+            "missing reviewer"
+        );
+        let text = format!("{}\nReviewer kitchen {kitchen}", self.task_instructions()?);
+        ensure!(text.len() <= 65536, "build instructions too long");
+        Ok(text)
+    }
 }
 
 impl BuzzIntake<'_> {
@@ -111,7 +124,7 @@ impl BuzzIntake<'_> {
             .ok_or_else(|| anyhow::anyhow!("build action unavailable"))?;
         let s = host.scope;
         let brief = &control.brief;
-        let instructions = brief.task_instructions()?;
+        let mut instructions = brief.task_instructions()?;
         ensure!(
             control.action_id == action_id
                 && control.scope == *s
@@ -139,9 +152,15 @@ impl BuzzIntake<'_> {
             BuildAction::Decline | BuildAction::Accept { .. } => &s.owner_key,
         };
         ensure!(control.actor == *actor, "unauthorized build action");
-        // A named reviewer must never silently become a solo task. Reject the
-        // offer itself until the host can enforce review on the current head.
-        ensure!(brief.reviewer.is_none(), "named review unavailable");
+        let reviewer = if matches!(control.action, BuildAction::Decline) {
+            None
+        } else if let Some(key) = &brief.reviewer {
+            let reviewer = self.resolve_reviewer(s, key).await?;
+            instructions = brief.reviewed_task_instructions(reviewer.kitchen)?;
+            Some(reviewer)
+        } else {
+            None
+        };
         if let BuildAction::Accept { handoff_id } = &control.action {
             ensure!(canonical(handoff_id), "invalid build handoff");
             let task = host.task(handoff_id).await?;
@@ -154,6 +173,7 @@ impl BuzzIntake<'_> {
         self.db
             .record_buzz_build(BuildDecision {
                 scope: s.build_scope()?,
+                reviewer,
                 revision: brief.revision,
                 brief_hash: brief.fingerprint()?,
                 action_id,

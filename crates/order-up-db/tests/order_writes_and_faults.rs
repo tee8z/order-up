@@ -1541,11 +1541,13 @@ async fn buzz_build_claim_requires_the_accepted_scope_and_event_before_take() {
     let path = dir.path().join("planning.sqlite3");
     let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
     let scope = || BuildScope {
+        claim_reviewer: None,
         channel: Uuid::from_u128(1),
         root: "b".repeat(64),
         scope_hash: "c".repeat(64),
     };
     let action = |action_id, action| BuildDecision {
+        reviewer: None,
         scope: scope(),
         revision: 1,
         brief_hash: "d".repeat(64),

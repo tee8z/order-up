@@ -50,7 +50,7 @@ The controller ships without a host implementation, chat command or public endpo
 Ordinary signed dispatch stays available on threads without a recorded offer.
 
 1. **Ready to build** opens a brief with the thread, repository, title, instructions,
-   acceptance checks and one builder. Default to the initiating developer's kitchen.
+   acceptance checks, one builder and an optional reviewer. Default to the initiating developer's kitchen.
    The host must authenticate the initiator, verify current membership and grants,
    and route the offer to the selected kitchen's enrolled scope. Give the action
    a stable UUID. Call `record_build_control` with a `PlanningControls` provider.
@@ -60,7 +60,9 @@ Ordinary signed dispatch stays available on threads without a recorded offer.
    A new offer needs the next revision and a fresh action ID. Start at revision 1.
    Keep the exact brief in the host. The controller records its digest.
 3. **Accept build** requires the selected builder to inspect the exact revision
-   and sign the existing v1 task using the brief title and `BuildBrief::task_instructions`.
+   and sign the existing v1 task using the brief title and `BuildBrief::task_instructions`
+   for solo builds or `BuildBrief::reviewed_task_instructions` with the pinned
+   kitchen UUID for a named review.
    Bind the authenticated click to that signed event ID. Record the acceptance
    before the owner issues the separate private relay reservation. The controller
    checks the signed task against the brief and checks current channel access.
@@ -73,9 +75,41 @@ Ordinary signed dispatch stays available on threads without a recorded offer.
 
 The fence covers one controller database and one channel and thread root. A host
 with multiple independent kitchens needs a shared authority to prevent competing
-offers across databases. Named reviewer selection is unavailable until the host
-can verify independent review of the current commit. Keep that option disabled.
-A brief requesting it is rejected, never silently converted to a solo build.
+offers across databases.
+
+### Require review by a second kitchen
+
+Keep this option disabled unless the host implements
+[`ReviewAuthority`](../crates/order-up-controller/src/controller/buzz_intake/hosted/review.rs)
+and installs it on the controller before starting the scheduler. The v1 dispatch
+grant alone cannot prove a review. Only local draft publication supports this
+contract. Remote coding and Git queue targets reject named offers.
+
+The host must verify a distinct reviewer and kitchen at planning and claim time.
+For each verdict, verify the signed event, current membership and scoped permission
+against the original repository, thread, accepted brief, run, attempt and full
+commit SHA. Use `record_review` with a stable action UUID. Replay the same signed
+event after a lost reply. Wait for the run to reach `ready` before recording a
+verdict. A request for changes returns the run to the owner in `needs_you`.
+Use Retry to prepare a new commit and obtain a fresh verdict. Retrying the
+same rejected commit cannot clear that decision.
+
+The controller checks the recorded approval against fresh host evidence before
+draft publication and on retries. Missing or revoked evidence blocks publication.
+The controller checks the remote commit before opening a draft and confirms the
+pull request URL, repository, base, branch and commit before reporting success.
+GitHub creates drafts by branch name. If the branch moves during creation,
+inspect the resulting draft before retrying from publication attention.
+The land queue can rebase and push a different commit, so it refuses these
+drafts. Automatic conflict replacement is also unavailable. A review grants
+no write, merge or deployment permission. Keep the ordinary checks and
+independent repository review in place.
+
+Migration 0024 keeps ordinary and solo tasks compatible with the previous
+controller. Named tasks require a pinned reviewer kitchen to claim the task
+and a distinct admission fingerprint to execute it. After a binary rollback,
+return to a review-aware controller to resume these tasks. The down migration
+refuses to discard any named offer or review.
 
 Upgrade the scheduler before enabling planning. Migration 0021 protects accepted
 claims and reserved threads from older writers and refuses rollback once an

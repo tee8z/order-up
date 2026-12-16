@@ -49,19 +49,28 @@ fn canonical(value: &str) -> bool {
 /// Native controller admission takes place by inserting a queued run. Returning
 /// its existing ID must never trigger a second dispatch.
 pub struct BuzzIntake<'a> {
+    review_authority: Option<&'a dyn hosted::review::ReviewAuthority>,
     config: &'a ControllerConfig,
     db: &'a OrderUpWriteDb,
 }
 
 impl Controller {
     pub fn buzz_intake(&self) -> BuzzIntake<'_> {
-        BuzzIntake::new(&self.deps.config, &self.deps.db)
+        BuzzIntake {
+            config: &self.deps.config,
+            db: &self.deps.db,
+            review_authority: self.review_authority.as_deref(),
+        }
     }
 }
 
 impl<'a> BuzzIntake<'a> {
     pub fn new(config: &'a ControllerConfig, db: &'a OrderUpWriteDb) -> Self {
-        Self { config, db }
+        Self {
+            config,
+            db,
+            review_authority: None,
+        }
     }
 
     async fn resolve(

@@ -1001,6 +1001,20 @@ impl ControllerStore {
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
 
+        // A retry can reproduce the rejected commit. Preserve the owner's retry
+        // path instead of advertising a candidate that can never be published.
+        let rejection;
+        let req = if req.stage == "ready"
+            && crate::buzz_builds::rejected_head(conn, &run.id, run.head.as_deref())
+                .await
+                .map_err(db_err)?
+        {
+            rejection = crate::buzz_builds::changes_requested(&run.id);
+            &rejection
+        } else {
+            req
+        };
+
         if run.stage == "coding" && TERMINAL_STAGES.contains(&req.stage.as_str()) {
             sqlx::query(
                 "INSERT OR IGNORE INTO pending_coder_cleanup (session, run_id, attempt, provider, model, agent_id)
