@@ -414,9 +414,10 @@ async fn health_says_so_when_it_cannot_show_every_observed_job() {
         health.observed_ci.truncated,
         "past the cap Health must admit the list is cut short"
     );
-    assert!(
-        health.observed_ci.jobs <= over_the_cap,
-        "and must never report more jobs than exist"
+    assert_eq!(
+        health.observed_ci.jobs, 5_000,
+        "exactly the cap is kept: a wrong cap or an off-by-one must fail here, \
+         which `jobs <= inserted` would not catch"
     );
 
     stop(writer).await;
