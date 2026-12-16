@@ -170,6 +170,14 @@ Fleet can only report evidence retained in the authorized kitchen replicas. The 
 
 The read-only `GET /api/v1/fleet/delivery` endpoint accepts RFC 3339 `from` (inclusive) and `until` (exclusive) timestamps. Optional filters are `repo`, `project`, `team` and `kind` (`all`, `merged`, `completed`, `deployed` or `attention`). The default `all` includes historical events only. Counts cover the filtered scope before paging. The selected list uses zero-based `offset` and `limit` from 1 to 100, defaulting to 50.
 
+## Check for gaps in replica history
+
+When Fleet loses access to the store, it marks previously loaded replicas as `error` and keeps their last verified history visible to authorized viewers. A missing or empty prefix, a gap in the transaction sequence or a corrupt LTX file affects only that kitchen. Other kitchens can keep syncing. A kitchen that has never loaded appears as missing in the timeline. If Fleet cannot verify a replacement database's kitchen identity, it drops that source from the view.
+
+Check the prefix and restore any missing or damaged files. Fleet retries on the next sync and publishes the batch only when it can reach the highest transaction it has seen for that kitchen. Fleet remembers that number until the process restarts.
+
+On each poll, Fleet checks the files that produced the current database, including the snapshot. It uses S3 ETags or local file metadata when available and reads the contents when the store supplies no version. If a file changed or disappeared, or the last sync failed, Fleet needs a complete replay starting at a snapshot to verify the kitchen identity. If the replay reaches the same transaction and reproduces the published database, the error clears and the original sync time still determines lag.
+
 ## Access and privacy
 
 The local server authenticates to Fleet on behalf of its clients. Scope its token to developers and repositories every user of that server may see. Omitting either list or leaving it empty grants no data access.

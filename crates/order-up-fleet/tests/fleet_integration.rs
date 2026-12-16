@@ -25,6 +25,8 @@ use tower::ServiceExt;
 
 #[path = "fleet_integration/delivery.rs"]
 mod delivery;
+#[path = "fleet_integration/replica_gaps.rs"]
+mod replica_gaps;
 #[path = "fleet_integration/timeline.rs"]
 mod timeline;
 
