@@ -418,6 +418,7 @@ For rotating read-only GitHub API access, set `GITHUB_READ_TOKEN_FILE` to the ab
 Keep `github_write_enabled` off. An external issuer must replace the file atomically before expiry.
 The remote client reopens the file on every request. A missing or invalid file stops the request without falling back to environment credentials.
 Git checkouts still use their own credential helper. Keep the app's private key outside the controller.
+To rehearse landing on a hosted controller without merging, see [hosted Land Queue dry-run](hosted-land-dry-run.md).
 
 ```json
 {
