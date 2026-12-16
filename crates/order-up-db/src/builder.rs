@@ -1,9 +1,13 @@
 //! Single read transaction per remote Builder page. Never contacts the cluster.
-use order_up_core::builder::{BuilderCapacity, BuilderWorker, Coverage, RemoteBuilder};
+use order_up_core::builder::{
+    Activity, BuilderCapacity, BuilderWorker, Coverage, Origin, RemoteBuilder,
+};
 use sqlx::{Row, SqlitePool};
 
 const STALE_NS: i64 = 300_000_000_000;
 const PAGE_SIZE: i64 = 24;
+/// Observed CI that has not been seen for this long is no longer shown.
+const OBSERVED_HORIZON_NS: i64 = 6 * 3_600_000_000_000;
 
 fn coverage(observed: Option<i64>, now: i64) -> Coverage {
     match observed {
@@ -55,7 +59,8 @@ pub async fn snapshot(
     }
     let latest: Option<i64> = sqlx::query_scalar(
         "SELECT MAX(last_observed_at_ns) FROM execution_intervals
-         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1) AND runtime='remote'",
+         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1) AND runtime='remote'
+           AND COALESCE(provider,'') != 'github-actions'",
     ).fetch_one(&mut *tx).await?;
     board.coverage = coverage(latest, now);
     board.observed_ms = latest.map(|ns| ns / 1_000_000);
@@ -66,7 +71,9 @@ pub async fn snapshot(
         "WITH phases AS (
             SELECT CASE WHEN i.claim_uid IS NULL THEN 'interval:' || i.interval_id
                         ELSE 'claim:' || i.claim_uid END AS id, i.repo,
-                   COALESCE(i.worker,c.worker) AS pod,
+                   CASE WHEN i.provider='github-actions' THEN 'observed' ELSE 'managed' END AS origin,
+                   CASE WHEN i.provider='github-actions' THEN COALESCE(i.stage,i.kind)
+                        ELSE COALESCE(i.worker,c.worker) END AS pod,
                    NULLIF(TRIM(COALESCE(i.node_name,c.node_name)), '') AS node_name,
                    COALESCE(i.role,CASE WHEN i.kind='coding' THEN 'agent' ELSE i.kind END) AS role,
                    CASE WHEN i.kind='queue' THEN 'queued'
@@ -82,27 +89,32 @@ pub async fn snapshot(
             LEFT JOIN worker_claims c ON i.claim_uid=c.claim_uid AND i.repo=c.repo AND i.kitchen_id=c.kitchen_id
             WHERE i.kitchen_id=(SELECT kitchen_id FROM kitchen_identity WHERE id=1)
               AND i.kind != 'cleanup' AND i.runtime='remote' AND i.finished_at_ns IS NULL AND c.released_at_ns IS NULL
+              AND (COALESCE(i.provider,'') != 'github-actions' OR i.last_observed_at_ns >= ?5)
         ), active AS (
             SELECT *, (observed < ?1 OR observed > ?2) AS stale,
                 (observed < ?1 OR observed > ?2 OR reason IS NOT NULL OR state!='running') AS degraded
             FROM phases WHERE phase=1
         ), totals AS (
-            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE state='running') AS running,
-                   COUNT(*) FILTER (WHERE state='running' AND role IN ('agent','coding')) AS coding,
-                   COUNT(*) FILTER (WHERE state='provisioning') AS provisioning,
-                   COUNT(*) FILTER (WHERE state='queued') AS queued,
-                   COUNT(*) FILTER (WHERE degraded) AS degraded_count FROM active
+            SELECT COUNT(*) FILTER (WHERE origin='managed') AS total,
+                   COUNT(*) FILTER (WHERE origin='observed') AS observed_count,
+                   COUNT(*) FILTER (WHERE origin='managed' AND state='running') AS running,
+                   COUNT(*) FILTER (WHERE origin='managed' AND state='running' AND role IN ('agent','coding')) AS coding,
+                   COUNT(*) FILTER (WHERE origin='managed' AND state='provisioning') AS provisioning,
+                   COUNT(*) FILTER (WHERE origin='managed' AND state='queued') AS queued,
+                   COUNT(*) FILTER (WHERE origin='managed' AND degraded) AS degraded_count FROM active
         ), page AS (
             SELECT *, COUNT(*) OVER node AS node_total, SUM(degraded) OVER node AS node_degraded
-            FROM active WINDOW node AS (PARTITION BY node_name,state='queued')
-            ORDER BY state='queued',node_name,id LIMIT ?3 OFFSET ?4
+            FROM active WINDOW node AS (PARTITION BY origin,node_name,state='queued')
+            ORDER BY origin='observed',state='queued',node_name,id LIMIT ?3 OFFSET ?4
         )
-        SELECT * FROM totals LEFT JOIN page ON 1 ORDER BY state='queued',node_name,id",
+        SELECT * FROM totals LEFT JOIN page ON 1 ORDER BY origin='observed',state='queued',node_name,id",
     )
     .bind(now.saturating_sub(STALE_NS)).bind(now).bind(PAGE_SIZE).bind(offset)
+    .bind(now.saturating_sub(OBSERVED_HORIZON_NS))
     .fetch_all(&mut *tx).await?;
     for row in rows {
         board.total = row.try_get::<i64, _>("total")? as usize;
+        board.observed = row.try_get::<i64, _>("observed_count")? as usize;
         board.running = row.try_get::<i64, _>("running")? as usize;
         board.coding = row.try_get::<i64, _>("coding")? as usize;
         board.provisioning = row.try_get::<i64, _>("provisioning")? as usize;
@@ -111,6 +123,11 @@ pub async fn snapshot(
         let Some(id) = row.try_get("id")? else { break };
         board.workers.push(BuilderWorker {
             id,
+            origin: if row.try_get::<String, _>("origin")? == "observed" {
+                Origin::Observed
+            } else {
+                Origin::Managed
+            },
             repo: row.try_get("repo")?,
             pod: row.try_get("pod")?,
             node_name: row.try_get("node_name")?,
@@ -123,13 +140,21 @@ pub async fn snapshot(
             observed_ms: row.try_get::<i64, _>("observed")? / 1_000_000,
         });
     }
-    board.omitted = board.total - board.workers.len();
+    board.omitted = (board.total + board.observed).saturating_sub(board.workers.len());
+    board.activity = if board.total > 0 {
+        Activity::Managed
+    } else if board.observed > 0 {
+        Activity::Observed
+    } else {
+        Activity::Idle
+    };
     let completed = sqlx::query_as(
         "SELECT repo,run_id,COALESCE(stage,worker,kind) AS title,
             COALESCE(failure_category,end_reason,'unknown') AS outcome,
             finished_at_ns-started_at_ns AS duration_ns,finished_at_ns
          FROM execution_intervals WHERE runtime='remote' AND finished_at_ns IS NOT NULL
          AND kitchen_id=(SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+         AND COALESCE(provider,'') != 'github-actions'
          AND kind IN ('verify','run','land') ORDER BY finished_at_ns DESC,interval_id LIMIT 8",
     )
     .fetch_all(&mut *tx)

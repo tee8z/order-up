@@ -1797,6 +1797,24 @@ async fn advance_waiting_checks(
         .github
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
         .await?;
+    // Side effect only: durable observed-CI timing. It cannot change the
+    // decisions below and swallows every failure.
+    if info.state == PullRequestState::Open && info.head_ref_oid == expected_head {
+        let required = deps
+            .config
+            .required_actions_checks(profile)
+            .map(|r| r.checks)
+            .unwrap_or_default();
+        crate::observed_ci::record_waiting_pr(
+            &deps.db,
+            deps.github.as_ref(),
+            &entry.repository,
+            entry.pr_number,
+            expected_head,
+            &required,
+        )
+        .await;
+    }
     let status = validate_waiting_pr_info(deps, profile, entry, expected_head, info).await?;
     match status {
         WaitingPrStatus::Settled(outcome) => return Ok(outcome),

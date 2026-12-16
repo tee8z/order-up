@@ -139,6 +139,10 @@ const coverage = z.enum(["fresh", "stale", "missing", "unavailable"]);
 const count = z.number().int().nonnegative();
 
 const remoteBuilder = z.object({
+  // Managed work was dispatched by this kitchen; observed CI is only watched.
+  // `total` and the state counters below describe managed work only.
+  activity: z.enum(["idle", "observed", "managed"]).default("idle"),
+  observed: count.default(0),
   coverage,
   observed_ms: count.nullable(),
   total: count,
@@ -162,6 +166,7 @@ const remoteBuilder = z.object({
   }),
   workers: z.array(z.object({
     id: z.string(),
+    origin: z.enum(["managed", "observed"]).default("managed"),
     repo: z.string(),
     pod: z.string().nullable(),
     node_name: z.string().nullable(),
@@ -181,7 +186,9 @@ export type RemoteBuilder = z.infer<typeof remoteBuilder>;
 export function groupWorkers(page: RemoteBuilder) {
   const groups = new Map<string, RemoteBuilder["workers"]>();
   for (const worker of page.workers) {
-    const key = worker.state === "queued" ? "Ticket Rail" : worker.node_name || "Unscheduled / Pending";
+    const key = worker.origin === "observed"
+      ? "Observed CI"
+      : worker.state === "queued" ? "Ticket Rail" : worker.node_name || "Unscheduled / Pending";
     const group = groups.get(key);
     if (group) group.push(worker);
     else groups.set(key, [worker]);
@@ -337,10 +344,12 @@ export function builderRowLabel(
   if (failed) return `${builderPrefix}: unreachable`;
   if (!summary) return builderPrefix;
   if (summary.remote && summary.remote.coverage !== "fresh") {
-    return `${builderPrefix}: ${summary.remote.coverage}`;
+    const watched = summary.remote.observed > 0 ? ` · ${summary.remote.observed} observed` : "";
+    return `${builderPrefix}: ${summary.remote.coverage}${watched}`;
   }
   if (summary.remote?.provisioning) {
-    return `${summary.remote.running} running · ${summary.remote.provisioning} provisioning · ${summary.remote.queued} queued`;
+    const watched = summary.remote.observed > 0 ? ` · ${summary.remote.observed} observed` : "";
+    return `${summary.remote.running} running · ${summary.remote.provisioning} provisioning · ${summary.remote.queued} queued${watched}`;
   }
   const pulse = builderPulse(summary);
   if (!pulse) return `${builderPrefix}: unreachable`;

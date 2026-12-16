@@ -2245,3 +2245,40 @@ async fn paseo_host_replaces_the_home_selector() {
         assert!(!args.iter().any(|arg| arg == other));
     }
 }
+
+#[test]
+fn commit_checks_keep_actions_job_identity_and_timing_for_observation() {
+    let report = order_up_adapters::github::parse_commit_checks(
+        &serde_json::json!({"check_runs": [
+            {"id": 9001, "name": "ci / test", "head_sha": "abc", "status": "completed",
+             "conclusion": "success", "app": {"id": 15368},
+             "started_at": "2026-12-15T17:55:00Z", "completed_at": "2026-12-15T17:59:00Z",
+             "details_url": "https://github.com/acme/widgets/actions/runs/555/job/9001"},
+            {"id": 9002, "name": "ci / lint", "head_sha": "abc", "status": "queued",
+             "app": {"id": 15368},
+             "details_url": "https://github.com/acme/widgets/actions/runs/555/attempts/2/job/9002"},
+            {"id": 9003, "name": "other-app", "head_sha": "abc", "status": "completed",
+             "conclusion": "success", "app": {"id": 1}}
+        ]}),
+        None,
+    );
+    assert_eq!(
+        report.actions_runs.len(),
+        2,
+        "other apps are never observed jobs"
+    );
+    let test = &report.actions_runs["ci / test"];
+    assert_eq!(test.check_run_id, Some(9001));
+    assert_eq!((test.workflow_run_id, test.run_attempt), (Some(555), None));
+    assert_eq!(test.started_at.as_deref(), Some("2026-12-15T17:55:00Z"));
+    assert_eq!(test.completed_at.as_deref(), Some("2026-12-15T17:59:00Z"));
+    let lint = &report.actions_runs["ci / lint"];
+    assert_eq!(
+        (lint.workflow_run_id, lint.run_attempt),
+        (Some(555), Some(2))
+    );
+    assert_eq!(
+        (lint.started_at.as_deref(), lint.completed_at.as_deref()),
+        (None, None)
+    );
+}
