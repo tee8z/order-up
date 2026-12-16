@@ -64,3 +64,22 @@ Local stages inherit their round result. Skipped stages show `NOT_RUN`.
 Missing records show `NO_EVIDENCE`. Missing links show `UNMAPPED`.
 The controller omits private task prose. Reviewers still assess whether each check exercises its criterion.
 Existing tasks without links get a manual coverage reminder. Publication rules stay unchanged.
+
+## Recover a sandbox verification
+
+For the sandbox backend, the controller records the claim UID, namespace, task,
+candidate, base, policy hashes and deadline in the owning kitchen's
+`sandbox_receipts` table before polling. It commits the validated evidence and
+verification interval before requesting deletion with a UID precondition.
+A missing or expired worker yields `infra_loss`. Failure to obtain a claim
+yields `deferred`. Only a matching exit code and a validated failing control
+record yield `stage_failed`.
+
+Startup and periodic sweeps retry pending cleanup. For a claim with no
+committed result, they read the verifier container again while the lease
+remains valid. A temporary lookup failure leaves the claim pending.
+Recovery preserves evidence for inspection without posting another status,
+authorizing a landing or launching another worker. Normal pull request and
+landing receipts still require the enclosing controller operation to finish.
+If the controller stops before recording the claim returned by Kubernetes,
+the claim's shutdown deadline bounds its lifetime.

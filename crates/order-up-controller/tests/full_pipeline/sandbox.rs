@@ -2,16 +2,26 @@ use super::*;
 use order_up_adapters::cluster::{
     RemoteExecutionBackend, WorkerClaimSummary, WorkerTaskHandle, WorkerTaskRequest,
 };
-use order_up_adapters::verifier::{RemoteSandboxVerifier, SandboxResult, SandboxTask};
+use order_up_adapters::verifier::{
+    RemoteSandboxVerifier, SandboxJournal, SandboxResult, SandboxTask,
+};
 use order_up_controller::config::RemoteVerifier;
+use order_up_controller::sandbox::OwnerJournal;
 use order_up_core::config::RuntimeMode;
 use order_up_core::land_queue::{VerificationReceiptSource, VerificationTier};
+use order_up_core::sandbox::{SandboxAttempt, SandboxDisposition, SandboxUpdate};
 
 #[derive(Default)]
 struct Worker {
     mode: &'static str,
     receipt: Mutex<Option<Value>>,
     deleted: AtomicBool,
+    fail_delete: AtomicBool,
+    fail_lookup: AtomicBool,
+    task: Mutex<String>,
+    spawns: std::sync::atomic::AtomicUsize,
+    reads: std::sync::atomic::AtomicUsize,
+    deletes: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -31,6 +41,11 @@ impl RemoteExecutionBackend for Worker {
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle> {
         assert_eq!(template, "isolated-verifier");
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        *self.task.lock().unwrap() = task.task_id.clone();
+        if self.mode == "deferred" {
+            return Err(AdapterError::unavailable("admission unavailable"));
+        }
         if self.mode == "git" {
             assert!(task.repository_url.is_none());
             assert_eq!(task.request.payload["enrolled_git_source"], true);
@@ -49,6 +64,12 @@ impl RemoteExecutionBackend for Worker {
         let mut receipt = task
             .receipt(json!({"head": task.request.head,"phase": task.request.phase,"passed":true}));
         match self.mode {
+            "stage_failed" => {
+                receipt["control"]["passed"] = json!(false);
+                receipt["control"]["failed_stage"] = json!("unit");
+                receipt["control"]["phase_durations_ms"] = json!({"unit":123});
+            }
+            "profile" => receipt["profile_hash"] = json!("e".repeat(64)),
             "sha" => receipt["control"]["head"] = json!("b".repeat(40)),
             "base" => receipt["base"] = json!("c".repeat(40)),
             "policy" => receipt["stage_hash"] = json!("d".repeat(64)),
@@ -58,6 +79,7 @@ impl RemoteExecutionBackend for Worker {
         *self.receipt.lock().unwrap() = Some(receipt);
         Ok(WorkerTaskHandle {
             claim_name: format!("worker-{}", task.task_id),
+            claim_uid: Some(format!("uid-{}", task.task_id)),
             task_id: task.task_id.clone(),
             namespace: "test".to_owned(),
             sandbox_name: None,
@@ -65,24 +87,43 @@ impl RemoteExecutionBackend for Worker {
     }
 
     async fn verifier_result(&self, _: &WorkerTaskHandle) -> AdapterResult<Option<SandboxResult>> {
+        if self.fail_lookup.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("temporary API failure"));
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
         match self.mode {
             "expired" => std::future::pending().await,
-            "lost" => Err(AdapterError::unavailable("claim lost")),
+            "lost" => Err(AdapterError::SandboxLost("claim lost")),
             _ => Ok(Some(SandboxResult {
-                exit_code: 0,
-                message: self.receipt.lock().unwrap().take().unwrap().to_string(),
+                worker: Some("verifier-pod".to_owned()),
+                node_name: Some("node-a".to_owned()),
+                exit_code: if self.mode == "stage_failed" { 20 } else { 0 },
+                message: self.receipt.lock().unwrap().as_ref().unwrap().to_string(),
             })),
         }
     }
 
     async fn cancel_worker(&self, _: &str) -> AdapterResult<()> {
+        panic!("must require UID for verifier cleanup")
+    }
+
+    async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()> {
+        assert_eq!(handle.claim_uid, Some(format!("uid-{}", handle.task_id)));
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("DELETE failed"));
+        }
         self.deleted.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
 
-pub(super) fn verifier() -> Arc<dyn Verifier> {
-    Arc::new(RemoteSandboxVerifier::new(Arc::new(Worker::default()), "isolated-verifier").unwrap())
+fn with_worker(worker: Arc<Worker>, db: Arc<OrderUpWriteDb>) -> RemoteSandboxVerifier {
+    RemoteSandboxVerifier::new(worker, "isolated-verifier", Arc::new(OwnerJournal(db))).unwrap()
+}
+
+pub(super) fn verifier(db: Arc<OrderUpWriteDb>) -> Arc<dyn Verifier> {
+    Arc::new(with_worker(Arc::new(Worker::default()), db))
 }
 
 #[tokio::test]
@@ -107,8 +148,7 @@ async fn remote_sandbox_git_source_skips_forge_status_and_refuses_forge_ci() {
             ..Default::default()
         });
         if backend == RemoteVerifier::Sandbox {
-            context.verifier =
-                Arc::new(RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier").unwrap());
+            context.verifier = Arc::new(with_worker(worker.clone(), h.db.clone()));
         }
         context
             .step_run(&run, CancellationToken::new())
@@ -157,9 +197,7 @@ argv = ["true"]
     let mut deps = NightlyRunnerDeps {
         config: ctx.config,
         db: ctx.db,
-        verifier: Arc::new(
-            RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier").unwrap(),
-        ),
+        verifier: Arc::new(with_worker(worker.clone(), h.db.clone())),
         git: ctx.git,
         runner: ctx.runner,
         inputs_dir: ctx.inputs_dir,
@@ -199,42 +237,234 @@ argv = ["true"]
     close_writer(h.writer).await;
 }
 
+fn request() -> VerifierRequest {
+    serde_json::from_value(json!({
+        "repository":"example/demo","head":"a".repeat(40),"base":"b".repeat(40),
+        "manifest":".order-up.toml","stage_hash":"c".repeat(64),"profile_hash":"d".repeat(64),
+        "expected_stages":["unit"],"token":"must never be forwarded", "attempt":1, "run_id":"run"
+    }))
+    .unwrap()
+}
+
 #[tokio::test]
 async fn remote_sandbox_refuses_mismatched_or_stale_results_and_fails_expired_or_lost_claims() {
     let dir = TempDir::new().unwrap();
-    let req: VerifierRequest = serde_json::from_value(json!({
-        "repository":"example/demo","head":"a".repeat(40),"base":"b".repeat(40),
-        "manifest":".order-up.toml","stage_hash":"c".repeat(64),"profile_hash":"d".repeat(64),
-        "expected_stages":["unit"],"token":"must never be forwarded"
-    }))
-    .unwrap();
-    for mode in ["sha", "policy", "base", "stale", "expired", "lost"] {
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("owner.sqlite3"), 16, None)
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    for mode in [
+        "sha",
+        "policy",
+        "profile",
+        "base",
+        "stale",
+        "expired",
+        "lost",
+        "deferred",
+        "stage_failed",
+    ] {
         let worker = Arc::new(Worker {
             mode,
             ..Default::default()
         });
-        let verifier = RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier").unwrap();
+        let verifier = with_worker(worker.clone(), db.clone());
         let outcome = verifier
             .run(
-                &req,
+                &request(),
                 &dir.path().join("log"),
                 VerifierLimits {
-                    timeout: Duration::from_millis(50),
+                    timeout: if mode == "expired" {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_secs(30)
+                    },
                     ..Default::default()
                 },
                 CancellationToken::new(),
             )
+            .await;
+        let task = worker.task.lock().unwrap().clone();
+        let (attempt, result, released) = db
+            .read_handle()
+            .sandbox_receipt(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = result.unwrap();
+        assert_eq!(attempt.request["head"], "a".repeat(40));
+        assert!(attempt.request.get("token").is_none());
+        assert_eq!(released.is_some(), mode != "deferred");
+        assert_eq!(worker.deleted.load(Ordering::SeqCst), mode != "deferred");
+        if mode == "stage_failed" {
+            assert!(matches!(outcome, Ok(VerificationOutcome::StageFailed(_))));
+            assert_eq!(result.outcome, SandboxDisposition::StageFailed);
+            let ev = result.evidence.unwrap();
+            assert_eq!(ev["failed_stage"], "unit");
+            assert_eq!(ev["phase_durations_ms"]["unit"], 123);
+        } else {
+            assert!(outcome.unwrap_err().is_retryable(), "{mode}");
+            assert_eq!(
+                result.outcome,
+                if mode == "deferred" {
+                    SandboxDisposition::Deferred
+                } else {
+                    SandboxDisposition::InfraLoss
+                }
+            );
+            assert!(result.evidence.is_none());
+        }
+    }
+    close_writer(writer).await;
+}
+
+struct CrashJournal {
+    owner: OwnerJournal,
+    after_commit: bool,
+}
+
+#[async_trait]
+impl SandboxJournal for CrashJournal {
+    async fn record(&self, attempt: &SandboxAttempt, update: SandboxUpdate) -> AdapterResult<()> {
+        if matches!(update, SandboxUpdate::Finished(_)) {
+            if self.after_commit {
+                self.owner.record(attempt, update).await?;
+            }
+            return Err(AdapterError::unavailable("interrupted at commit"));
+        }
+        self.owner.record(attempt, update).await
+    }
+
+    async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+        self.owner.pending(after).await
+    }
+}
+
+#[tokio::test]
+async fn remote_sandbox_reopens_across_commit_crashes_and_delete_failure() {
+    for fault in ["before", "after", "delete"] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("owner.sqlite3");
+        let worker = Arc::new(Worker {
+            mode: "pass",
+            ..Default::default()
+        });
+        let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+        let db = Arc::new(db);
+        let verifier = if fault == "delete" {
+            worker.fail_delete.store(true, Ordering::SeqCst);
+            with_worker(worker.clone(), db.clone())
+        } else {
+            RemoteSandboxVerifier::new(
+                worker.clone(),
+                "isolated-verifier",
+                Arc::new(CrashJournal {
+                    owner: OwnerJournal(db.clone()),
+                    after_commit: fault == "after",
+                }),
+            )
+            .unwrap()
+        };
+        let result = verifier
+            .run(
+                &request(),
+                &dir.path().join("log"),
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            matches!(result, Ok(VerificationOutcome::Passed(_))),
+            fault == "delete"
+        );
+        let task = worker.task.lock().unwrap().clone();
+        assert_eq!(
+            worker.deletes.load(Ordering::SeqCst),
+            usize::from(fault == "delete")
+        );
+        let (attempt, prior, released) = db
+            .read_handle()
+            .sandbox_receipt(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(released.is_none());
+        assert_eq!(prior.is_some(), fault != "before");
+        assert_eq!(
+            attempt.claim.as_ref().unwrap().claim_uid,
+            Some(format!("uid-{task}"))
+        );
+        assert_eq!(attempt.request["base"], "b".repeat(40));
+        assert_eq!(attempt.request["stage_hash"], "c".repeat(64));
+        assert_eq!(attempt.request["profile_hash"], "d".repeat(64));
+        drop(verifier);
+        close_writer(writer).await;
+        drop(db);
+        let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+        let db = Arc::new(db);
+        worker.fail_delete.store(false, Ordering::SeqCst);
+        let verifier = with_worker(worker.clone(), db.clone());
+        if fault == "before" {
+            worker.fail_lookup.store(true, Ordering::SeqCst);
+            verifier.reconcile().await.unwrap();
+            assert!(!worker.deleted.load(Ordering::SeqCst));
+            assert!(db
+                .read_handle()
+                .sandbox_receipt(&task)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .is_none());
+            worker.fail_lookup.store(false, Ordering::SeqCst);
+        }
+        verifier.reconcile().await.unwrap();
+        verifier.reconcile().await.unwrap();
+        let (reopened, completion, released) = db
+            .read_handle()
+            .sandbox_receipt(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened, attempt);
+        let completion = completion.unwrap();
+        if let Some(prior) = prior {
+            assert_eq!(prior, completion);
+        }
+        assert_eq!(completion.outcome, SandboxDisposition::Passed);
+        assert_eq!(completion.node_name.as_deref(), Some("node-a"));
+        assert_eq!(
+            completion.evidence.as_ref().unwrap()["head"],
+            request().head
+        );
+        assert!(completion.observed_at_ns >= attempt.claimed_at_ns.unwrap());
+        assert!(released.unwrap() >= completion.observed_at_ns);
+        assert_eq!(worker.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker.reads.load(Ordering::SeqCst),
+            if fault == "before" { 2 } else { 1 }
+        );
+        assert_eq!(
+            worker.deletes.load(Ordering::SeqCst),
+            if fault == "delete" { 2 } else { 1 }
+        );
+        db.record_sandbox_update(attempt.clone(), SandboxUpdate::Finished(completion.clone()))
             .await
             .unwrap();
-        let VerificationOutcome::StageFailed(ev) = outcome else {
-            panic!("{mode} returned a pass")
-        };
-        assert!(!ev.passed);
-        assert_eq!(ev.head, req.head);
-        assert!(worker.deleted.load(Ordering::SeqCst));
-        if matches!(mode, "expired" | "lost") {
-            assert!(ev.tail.contains(mode), "{}", ev.tail);
-        }
+        let mut other = attempt.clone();
+        other.request["base"] = json!("f".repeat(40));
+        assert!(db
+            .record_sandbox_update(other, SandboxUpdate::Finished(completion.clone()))
+            .await
+            .is_err());
+        let mut stale = completion;
+        stale.outcome = SandboxDisposition::InfraLoss;
+        stale.evidence = None;
+        assert!(db
+            .record_sandbox_update(attempt, SandboxUpdate::Finished(stale))
+            .await
+            .is_err());
+        close_writer(writer).await;
     }
 }
 
@@ -306,4 +536,63 @@ hours = 2
         .unwrap()
         .contains(&(head, "success".to_owned())));
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn remote_sandbox_replay_rejects_late_evidence_without_polling_expired_worker() {
+    use order_up_core::sandbox::SandboxCompletion;
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("owner.sqlite3"), 16, None)
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    let worker = Arc::new(Worker::default());
+    let task = SandboxTask::new(&request()).unwrap();
+    let attempt = SandboxAttempt {
+        task_id: task.task_id.clone(),
+        request: json!(task.request),
+        started_at_ns: 1,
+        claimed_at_ns: Some(2),
+        lease_expires_at_ns: 3,
+        claim: Some(WorkerTaskHandle {
+            namespace: "test".into(),
+            claim_name: format!("worker-{}", task.task_id),
+            claim_uid: Some(format!("uid-{}", task.task_id)),
+            task_id: task.task_id.clone(),
+            sandbox_name: None,
+        }),
+    };
+    db.record_sandbox_update(attempt.clone(), SandboxUpdate::Claimed)
+        .await
+        .unwrap();
+    let late = SandboxCompletion {
+        outcome: SandboxDisposition::Passed,
+        observed_at_ns: 4,
+        worker: None,
+        node_name: None,
+        exit_code: Some(0),
+        evidence: Some(json!({"head":request().head,"passed":true})),
+    };
+    assert!(db
+        .record_sandbox_update(attempt.clone(), SandboxUpdate::Finished(late))
+        .await
+        .is_err());
+    assert!(db
+        .record_sandbox_update(attempt, SandboxUpdate::Released)
+        .await
+        .is_err());
+    with_worker(worker.clone(), db.clone())
+        .reconcile()
+        .await
+        .unwrap();
+    let (_, result, released) = db
+        .read_handle()
+        .sandbox_receipt(&task.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap().outcome, SandboxDisposition::InfraLoss);
+    assert!(released.is_some());
+    assert_eq!(worker.reads.load(Ordering::SeqCst), 0);
+    close_writer(writer).await;
 }

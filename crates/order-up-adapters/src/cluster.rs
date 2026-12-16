@@ -170,6 +170,8 @@ impl SandboxSummary {
 /// Observed state of one headless worker `SandboxClaim` (`extensions.agents.x-k8s.io/v1beta1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerClaimSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
@@ -267,15 +269,7 @@ pub struct WorkerTaskRequest {
     pub session_id: Option<String>,
 }
 
-/// Handle returned after creating a worker SandboxClaim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerTaskHandle {
-    pub claim_name: String,
-    pub task_id: String,
-    pub namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_name: Option<String>,
-}
+pub use order_up_core::sandbox::WorkerTaskHandle;
 
 /// Pluggable read-only cluster capacity and telemetry source (feeds Builder Board
 /// and controller dispatch backpressure).
@@ -304,6 +298,9 @@ pub trait RemoteExecutionBackend: Send + Sync {
     async fn worker_status(&self, claim_name: &str) -> AdapterResult<Option<WorkerClaimSummary>>;
 
     async fn cancel_worker(&self, claim_name: &str) -> AdapterResult<()>;
+
+    /// Delete only the verifier claim this task created.
+    async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()>;
 
     /// Separate from coding-worker inputs so the public spawn endpoint cannot
     /// override admission, template, or command for a verification claim.
@@ -573,6 +570,7 @@ impl KubernetesClusterClient {
         let summary = parse_worker_claim(&created);
         Ok(WorkerTaskHandle {
             claim_name: summary.name,
+            claim_uid: summary.uid,
             task_id: task_id.to_owned(),
             namespace: self.namespace.clone(),
             sandbox_name: summary.sandbox_name,
@@ -798,14 +796,17 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         handle: &WorkerTaskHandle,
     ) -> AdapterResult<Option<SandboxResult>> {
         let Some(claim) = self.worker_status(&handle.claim_name).await? else {
-            return Err(AdapterError::unavailable("verifier claim lost"));
+            return Err(AdapterError::SandboxLost("verifier claim lost"));
         };
         let expired = claim
             .shutdown_time
             .as_deref()
             .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
             .is_none_or(|t| t <= OffsetDateTime::now_utc());
-        if expired
+        if handle.namespace != self.namespace
+            || handle.claim_uid.is_none()
+            || claim.uid != handle.claim_uid
+            || expired
             || claim.deleting
             || claim.task.as_ref() != Some(&handle.task_id)
             || claim.name != handle.claim_name
@@ -814,7 +815,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
                 Some("Failed" | "Expired" | "ClaimExpired" | "Lost" | "Shutdown")
             )
         {
-            return Err(AdapterError::unavailable("verifier claim lost or expired"));
+            return Err(AdapterError::SandboxLost("verifier claim lost or expired"));
         }
         let Some(name) = claim.sandbox_name else {
             return Ok(None);
@@ -830,7 +831,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
             return Ok(None);
         }
         let [pod] = pods.as_slice() else {
-            return Err(AdapterError::unavailable("verifier pod lost or ambiguous"));
+            return Err(AdapterError::SandboxLost("verifier pod lost or ambiguous"));
         };
         let owned = pod["metadata"]["ownerReferences"]
             .as_array()
@@ -840,7 +841,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
                     .any(|owner| owner["kind"] == "Sandbox" && owner["name"] == name)
             });
         if !owned || pod.pointer("/metadata/deletionTimestamp").is_some() {
-            return Err(AdapterError::unavailable("verifier pod lost or replaced"));
+            return Err(AdapterError::SandboxLost("verifier pod lost or replaced"));
         }
         let status = pod["status"]["containerStatuses"]
             .as_array()
@@ -852,16 +853,18 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
                 .ok_or_else(|| AdapterError::malformed("missing verifier exit code"))?;
             match pod["status"]["phase"].as_str() {
                 Some("Unknown") => {
-                    return Err(AdapterError::unavailable("verifier pod state unknown"))
+                    return Err(AdapterError::SandboxLost("verifier pod state unknown"))
                 }
                 Some("Failed") if exit_code == 0 => {
-                    return Err(AdapterError::unavailable("verifier pod failed"))
+                    return Err(AdapterError::SandboxLost("verifier pod failed"))
                 }
                 Some("Succeeded" | "Failed") => {}
                 _ => return Ok(None),
             }
             let message = terminated["message"].as_str().unwrap_or_default();
             return Ok(Some(SandboxResult {
+                worker: pod["metadata"]["name"].as_str().map(str::to_owned),
+                node_name: pod["spec"]["nodeName"].as_str().map(str::to_owned),
                 exit_code,
                 message: message.to_owned(),
             }));
@@ -870,7 +873,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
             pod["status"]["phase"].as_str(),
             Some("Failed" | "Succeeded" | "Unknown")
         ) {
-            return Err(AdapterError::unavailable(
+            return Err(AdapterError::SandboxLost(
                 "verifier pod stopped without a result",
             ));
         }
@@ -891,6 +894,32 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
                 Ok(Some(parse_worker_claim(&raw)))
             }
             Err(err) if err.status_code() == Some(404) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()> {
+        validate_k8s_dns_label(&handle.claim_name, "claim_name")?;
+        let uid = handle
+            .claim_uid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AdapterError::malformed("missing verifier claim UID"))?;
+        if handle.namespace != self.namespace
+            || handle.claim_name != format!("worker-{}", handle.task_id)
+        {
+            return Err(AdapterError::malformed(
+                "unexpected verifier claim identity",
+            ));
+        }
+        let path = format!(
+            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims/{}",
+            self.namespace, handle.claim_name
+        );
+        let options = json!({"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":uid}});
+        match self.k8s_request(Method::DELETE, &path, Some(options)).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.status_code() == Some(404) => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -1303,6 +1332,7 @@ fn parse_worker_claim(claim: &Value) -> WorkerClaimSummary {
                 .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
         });
     WorkerClaimSummary {
+        uid: claim["metadata"]["uid"].as_str().map(str::to_owned),
         name: claim
             .pointer("/metadata/name")
             .and_then(Value::as_str)
@@ -1978,12 +2008,12 @@ mod tests {
         let claim = format!("/{}/namespaces/test/sandboxclaims", WORKER_CLAIM_API_GROUP);
         let deadline = OffsetDateTime::now_utc() + time::Duration::hours(2);
         let current = json!({
-            "metadata":{"name":format!("worker-{}",task.task_id),"labels":{WORKER_TASK_LABEL:task.task_id}},
+            "metadata":{"uid":"claim-a","name":format!("worker-{}",task.task_id),"labels":{WORKER_TASK_LABEL:task.task_id}},
             "spec":{"lifecycle":{"shutdownTime":deadline.format(&Rfc3339).unwrap()}},
             "status":{"sandbox":{"name":"isolated"}}
         });
         let app = Router::new()
-            .route(&claim, axum::routing::post(|Json(body):Json<Value>| async move {
+            .route(&claim, axum::routing::post(|Json(mut body):Json<Value>| async move {
                 assert_eq!(body["spec"]["warmPoolRef"]["name"], "check-only");
                 assert!(body["spec"]["sandboxTemplateRef"].is_null());
                 assert_eq!(body["spec"]["env"][0]["containerName"],"verifier");
@@ -1992,9 +2022,13 @@ mod tests {
                 assert_eq!(body["spec"]["env"].as_array().unwrap().len(), 1);
                 assert_eq!(body["spec"]["env"][0]["name"],"ORDER_UP_VERIFY");
                 assert!(!body.to_string().contains("secret"));
+                body["metadata"]["uid"] = json!("claim-a");
                 Json(body)
             }))
-            .route(&format!("{claim}/worker-{}",task.task_id),get(move || async move {Json(current)}))
+            .route(&format!("{claim}/worker-{}",task.task_id),get(move || async move {Json(current)}).delete(|Json(options):Json<Value>| async move {
+                assert_eq!(options["preconditions"]["uid"], "claim-a");
+                StatusCode::OK
+            }))
             .route("/api/v1/namespaces/test/pods",get(||async {
                 Json(json!({"items":[{
                     "metadata":{"ownerReferences":[{"kind":"Sandbox","name":"isolated"}]},
@@ -2023,6 +2057,12 @@ mod tests {
         let result = client.verifier_result(&handle).await.unwrap().unwrap();
         assert_eq!(result.exit_code, 20);
         assert_eq!(result.message, "failed");
+        client.cancel_verifier(&handle).await.unwrap();
+        let mut replaced = handle;
+        replaced.claim_uid = Some("claim-b".to_owned());
+        assert!(client.verifier_result(&replaced).await.is_err());
+        replaced.namespace = "other".into();
+        assert!(client.cancel_verifier(&replaced).await.is_err());
     }
 
     #[test]

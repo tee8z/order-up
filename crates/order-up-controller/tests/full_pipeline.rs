@@ -1859,7 +1859,7 @@ apps = ["demo"]
         github: github.clone(),
         paseo: paseo.clone(),
         verifier: if use_sandbox {
-            sandbox::verifier()
+            sandbox::verifier(db.clone())
         } else {
             verifier.clone()
         },

@@ -2076,6 +2076,17 @@ impl OrderUpWriteDb {
         Ok(receipt)
     }
 
+    /// Commit the owner record and derived verifier/cleanup events atomically.
+    #[sole_writer::write(conn, now)]
+    pub async fn record_sandbox_update(
+        &self,
+        attempt: order_up_core::sandbox::SandboxAttempt,
+        update: order_up_core::sandbox::SandboxUpdate,
+    ) -> std::result::Result<(), OrderWriteError> {
+        let ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
+        crate::sandbox_receipts::record(conn, &attempt, &update, ns).await
+    }
+
     /// Appends a validated, authorized batch of controller events and applies
     /// their interval, claim, capacity and test-case projections atomically.
     #[sole_writer::write(conn, now)]

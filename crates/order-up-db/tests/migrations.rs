@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (0003..=0018) and confirm status + tables.
+    // Now apply remaining migrations (0003..=0019) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 18);
+    assert_eq!(applied.len(), 19);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -244,6 +244,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[15]["version"], 16);
     assert_eq!(applied[16]["version"], 17);
     assert_eq!(applied[17]["version"], 18);
+    assert_eq!(applied[18]["version"], 19);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -257,7 +258,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 18);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 19);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -474,7 +475,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 18);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 19);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -606,7 +607,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 18);
+    assert_eq!(applied.len(), 19);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -625,6 +626,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[15]["version"], 16);
     assert_eq!(applied[16]["version"], 17);
     assert_eq!(applied[17]["version"], 18);
+    assert_eq!(applied[18]["version"], 19);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -860,7 +862,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 18);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 19);
 }
 
 #[tokio::test]
@@ -1174,7 +1176,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 18);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 19);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1366,7 +1368,7 @@ async fn migration_0018_controller_events_up_down_and_n_minus_1_compatible() {
     let up = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
-        target: None,
+        target: Some(18),
         create: false,
         allow_data_loss: false,
         backup: None,
@@ -1486,5 +1488,39 @@ async fn migration_0018_controller_events_up_down_and_n_minus_1_compatible() {
         .await
         .unwrap();
         assert!(!exists, "0018 down must drop {table}");
+    }
+}
+
+#[tokio::test]
+async fn migration_0019_sandbox_receipts_is_additive_and_reversible() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sandbox.sqlite3");
+    for (action, target, create) in [
+        (Action::Up, 18, true),
+        (Action::Up, 19, false),
+        (Action::Down, 18, false),
+    ] {
+        execute(Command {
+            action,
+            path: path.clone(),
+            target: Some(target),
+            create,
+            allow_data_loss: false,
+            backup: None,
+        })
+        .await
+        .unwrap();
+        let mut conn = connect_rw(&path).await;
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sandbox_receipts')",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(present, target == 19);
+        let _: String = sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id=1")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
     }
 }
