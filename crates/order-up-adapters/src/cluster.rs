@@ -11,7 +11,7 @@
 //! - Pods & ResourceQuotas: `api/v1/namespaces/{ns}/{pods,resourcequotas}`
 //! - Optional node-local `buzz-agent-gate` HTTP status endpoint.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -61,6 +61,10 @@ pub struct ClusterQuotaSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_claims_hard: Option<u64>,
     pub pods_used: u64,
+    /// Nonterminal namespace pods plus sessions and claims awaiting a pod.
+    /// Kept separate from quota status so the live classifier is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_demand: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pods_hard: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1093,6 +1097,13 @@ fn validate_worker_task_id(task_id: &str) -> AdapterResult<()> {
     Ok(())
 }
 
+fn live_pod(pod: &Value) -> bool {
+    !matches!(
+        pod.pointer("/status/phase").and_then(Value::as_str),
+        Some("Succeeded" | "Failed")
+    )
+}
+
 /// Pure decoder correlating Kubernetes Sandboxes, SandboxClaims, Pods, and ResourceQuotas
 /// into a [`ClusterSnapshot`].
 pub fn build_cluster_snapshot(
@@ -1106,6 +1117,8 @@ pub fn build_cluster_snapshot(
 ) -> ClusterSnapshot {
     let mut pods_by_owner: BTreeMap<String, &Value> = BTreeMap::new();
     let mut pods_by_uid: BTreeMap<String, &Value> = BTreeMap::new();
+    let mut placed = BTreeSet::new();
+    let mut claim_sandboxes = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut pending_pods = Vec::new();
 
@@ -1158,6 +1171,9 @@ pub fn build_cluster_snapshot(
             for owner in owners {
                 if owner.get("kind").and_then(Value::as_str) == Some("Sandbox") {
                     if let Some(name) = owner.get("name").and_then(Value::as_str) {
+                        if live_pod(pod) {
+                            placed.insert(name.to_owned());
+                        }
                         let replace = match pods_by_owner.get(name) {
                             None => true,
                             Some(existing) => {
@@ -1223,6 +1239,26 @@ pub fn build_cluster_snapshot(
                 .map(ToOwned::to_owned)
         };
         let initial_uid = ann("buzz.block.xyz/initial-pod-uid");
+        if initial_uid
+            .as_ref()
+            .and_then(|uid| pods_by_uid.get(uid))
+            .is_some_and(|pod| live_pod(pod))
+        {
+            placed.insert(name.clone());
+        }
+        // A Sandbox can become visible before the claim's status is updated.
+        if let Some(owners) = sb
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+        {
+            for owner in owners {
+                if owner.get("kind").and_then(Value::as_str) == Some("SandboxClaim") {
+                    if let Some(claim) = owner.get("name").and_then(Value::as_str) {
+                        claim_sandboxes.insert(claim, name.clone());
+                    }
+                }
+            }
+        }
         let pod = pods_by_owner.get(&name).copied().or_else(|| {
             initial_uid
                 .as_deref()
@@ -1315,16 +1351,33 @@ pub fn build_cluster_snapshot(
     if quotas.worker_claims_used == 0 {
         quotas.worker_claims_used = worker_claims.iter().filter(|w| !w.deleting).count() as u64;
     }
+    let observed_pods = raw_pods.iter().filter(|p| live_pod(p)).count() as u64;
+    // A session retires its reservation as soon as it is observed. Retain its
+    // demand here until a pod takes over, including across claim status lag.
+    let mut expected: BTreeSet<&str> = sandboxes
+        .iter()
+        .filter(|s| s.is_active() && !s.deleting)
+        .map(|s| s.name.as_str())
+        .collect();
+    let mut unbound = 0u64;
+    for claim in worker_claims
+        .iter()
+        .filter(|w| !w.deleting && w.ready.as_deref() != Some("True"))
+    {
+        if let Some(name) = claim
+            .sandbox_name
+            .as_ref()
+            .or_else(|| claim_sandboxes.get(claim.name.as_str()))
+        {
+            expected.insert(name.as_str());
+        } else {
+            unbound += 1;
+        }
+    }
+    expected.retain(|name| !placed.contains(*name));
+    quotas.pod_demand = Some(observed_pods + expected.len() as u64 + unbound);
     if !has_pods_quota {
-        quotas.pods_used = raw_pods
-            .iter()
-            .filter(|p| {
-                !matches!(
-                    p.pointer("/status/phase").and_then(Value::as_str),
-                    Some("Succeeded" | "Failed")
-                )
-            })
-            .count() as u64;
+        quotas.pods_used = observed_pods;
     }
 
     ClusterSnapshot {
@@ -1484,6 +1537,7 @@ fn parse_resource_quotas(raw_quotas: &[Value]) -> (ClusterQuotaSummary, bool) {
         worker_claims_used: worker_claims_used.unwrap_or(0),
         worker_claims_hard,
         pods_used: pods_used.unwrap_or(0),
+        pod_demand: None,
         pods_hard,
         memory_used_bytes,
         memory_hard_bytes,
@@ -1557,6 +1611,40 @@ fn quota_entries_from_summary(q: &ClusterQuotaSummary) -> Vec<ResourceQuotaEntry
     }
 }
 
+/// Apply pending demand only to namespace-wide quotas before selecting the
+/// tightest quota. The ledger accounts for the candidate's own scope separately.
+pub fn classify_shadow_capacity(
+    snapshot: &ClusterSnapshot,
+    scope: CapacityScope,
+    other: CapacityUsage,
+    now: i64,
+) -> CapacityView {
+    let mut entries = quota_entries_from_summary(&snapshot.quotas);
+    for quota in entries.iter_mut().filter(|q| !q.scoped) {
+        for (dim, observed, reserved) in [
+            (
+                DIM_PODS,
+                snapshot.quotas.pod_demand.unwrap_or_default(),
+                u64::from(other.pods),
+            ),
+            (DIM_CPU, 0, other.cpu_millis),
+            (DIM_MEMORY, 0, other.mem_mib.saturating_mul(1024 * 1024)),
+        ] {
+            if quota.hard.contains_key(dim) {
+                let used = quota.used.entry(dim.to_owned()).or_default();
+                *used = (*used).max(observed).saturating_add(reserved);
+            }
+        }
+    }
+    classify_observation(
+        snapshot,
+        &ClusterCapacityPolicy::default(),
+        scope,
+        now,
+        &entries,
+    )
+}
+
 /// Classify a cluster observation into the shared [`CapacityView`] for `scope`.
 ///
 /// Fails closed: a snapshot error is `Unknown`, an old snapshot is `Stale`, and a
@@ -1574,6 +1662,23 @@ pub fn classify_cluster_capacity(
         Ok(snap) => snap,
         Err(reason) => return CapacityView::unknown(backend, "kubernetes", scope, now, reason),
     };
+    classify_observation(
+        snap,
+        policy,
+        scope,
+        now,
+        &quota_entries_from_summary(&snap.quotas),
+    )
+}
+
+fn classify_observation(
+    snap: &ClusterSnapshot,
+    policy: &ClusterCapacityPolicy,
+    scope: CapacityScope,
+    now: i64,
+    entries: &[ResourceQuotaEntry],
+) -> CapacityView {
+    let backend = CapacityBackend::KubernetesClaims;
     let source = snap.namespace.clone();
     let count_dim = match scope {
         CapacityScope::Coding => DIM_SANDBOXES,
@@ -1659,10 +1764,7 @@ pub fn classify_cluster_capacity(
     let mut zero = false;
     let mut exhausted: Option<CapacityVerdict> = None;
     let mut binding: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for entry in quota_entries_from_summary(&snap.quotas)
-        .iter()
-        .filter(|e| e.applies_to(count_dim))
-    {
+    for entry in entries.iter().filter(|e| e.applies_to(count_dim)) {
         for dim in [count_dim, DIM_PODS, DIM_CPU, DIM_MEMORY] {
             let Some(&hard) = entry.hard.get(dim) else {
                 continue;

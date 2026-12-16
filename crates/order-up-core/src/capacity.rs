@@ -267,7 +267,7 @@ pub struct ReconcileReport {
 
 /// Pure in-memory reservation ledger: every operation is atomic under `&mut self`,
 /// so the caller's lock is the only synchronization needed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationLedger {
     held: BTreeMap<String, Reservation>,
 }
@@ -294,6 +294,18 @@ impl ReservationLedger {
             mem_mib: acc.mem_mib.saturating_add(r.shape.mem_mib),
             pods: acc.pods.saturating_add(r.shape.pods),
         })
+    }
+
+    /// Pending demand on namespace-wide resources, excluding expired reservations.
+    pub fn reserved_usage(&self, scope: CapacityScope, now: i64) -> CapacityUsage {
+        let held = self.held(scope, now);
+        CapacityUsage {
+            reserved: held.count,
+            cpu_millis: held.cpu_millis,
+            mem_mib: held.mem_mib,
+            pods: held.pods,
+            ..Default::default()
+        }
     }
 
     /// Number of live reservations in `scope`.

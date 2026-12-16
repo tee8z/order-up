@@ -75,6 +75,7 @@ use crate::paseo_watch::{
 };
 use crate::pipeline::{clip_lesson_summary, sandbox_status, PipelineContext, StepSupervisor};
 use crate::pr_watch::{watch_abandoned_publication, watch_open_prs};
+use crate::quota_shadow::{self, Candidate, ShadowBackend};
 use crate::rollout_receipts::{collect_rollouts, load_sources, resolve_rollout_commits};
 use crate::worktree_hygiene::{
     is_disk_pressure, load_worktree_hygiene_state, run_hygiene_sweep, WorktreeHygieneRuntime,
@@ -211,7 +212,7 @@ impl ControllerDeps {
         };
         let mut cluster_capacity: Option<Arc<dyn ClusterCapacitySource>> = None;
         let mut sandbox_control: Option<Arc<dyn SandboxControl>> = None;
-        let mut remote_execution: Option<Arc<dyn RemoteExecutionBackend>> = None;
+        let mut kubernetes = None;
         if is_local {
             if config.cluster.is_some() {
                 bail!("cluster backend is not supported in runtime = \"local\" mode");
@@ -233,7 +234,7 @@ impl ControllerDeps {
                         let k8s = Arc::new(KubernetesClusterClient::new(k8s_cfg)?);
                         cluster_capacity = Some(k8s.clone());
                         sandbox_control = Some(k8s.clone());
-                        remote_execution = Some(k8s);
+                        kubernetes = Some(k8s);
                     }
                 }
                 other => {
@@ -244,8 +245,11 @@ impl ControllerDeps {
             let k8s = Arc::new(KubernetesClusterClient::new(k8s_cfg)?);
             cluster_capacity = Some(k8s.clone());
             sandbox_control = Some(k8s.clone());
-            remote_execution = Some(k8s);
+            kubernetes = Some(k8s);
         }
+        let remote_execution = kubernetes
+            .as_ref()
+            .map(|client| client.clone() as Arc<dyn RemoteExecutionBackend>);
         let (verifier, inputs_dir, rollout_owner_uid): (Arc<dyn Verifier>, PathBuf, Option<u32>) =
             match config.runtime {
                 order_up_core::config::RuntimeMode::Local => (
@@ -256,7 +260,7 @@ impl ControllerDeps {
                 order_up_core::config::RuntimeMode::Remote
                     if config.remote_verifier == RemoteVerifier::Sandbox =>
                 {
-                    let backend = remote_execution.clone().ok_or_else(|| {
+                    let client = kubernetes.ok_or_else(|| {
                         anyhow!("remote_verifier sandbox requires Kubernetes worker claims")
                     })?;
                     let template = config.remote_verifier_template.as_deref().ok_or_else(|| {
@@ -264,7 +268,11 @@ impl ControllerDeps {
                     })?;
                     (
                         Arc::new(order_up_adapters::verifier::RemoteSandboxVerifier::new(
-                            backend,
+                            Arc::new(ShadowBackend {
+                                namespace: client.namespace().to_owned(),
+                                client,
+                                db: db.clone(),
+                            }),
                             template,
                             Arc::new(crate::sandbox::OwnerJournal(db.clone())),
                         )?),
@@ -2448,6 +2456,7 @@ impl Controller {
             .supervisor
             .next_publication(&remaining);
 
+        let mut shadow_queue = Vec::new();
         let mut cached_cluster_snap: Option<std::result::Result<ClusterSnapshot, String>> = None;
         let now_unix_i64 = now.unix_timestamp();
         let cluster_policy = ClusterCapacityPolicy::default();
@@ -2504,16 +2513,26 @@ impl Controller {
                         CapacityScope::Coding,
                         now_unix_i64,
                     );
-                    let outcome = self.tick_state.lock().await.capacity_ledger.reserve(
-                        &view,
-                        ReserveRequest {
-                            idem_key: run.id.clone(),
-                            scope: CapacityScope::Coding,
-                            shape: cluster_policy.unit_shape,
-                            now: now_unix_i64,
-                            ttl_secs: 120,
-                        },
-                    );
+                    let request = ReserveRequest {
+                        idem_key: run.id.clone(),
+                        scope: CapacityScope::Coding,
+                        shape: cluster_policy.unit_shape,
+                        now: now_unix_i64,
+                        ttl_secs: 120,
+                    };
+                    let outcome = self
+                        .tick_state
+                        .lock()
+                        .await
+                        .capacity_ledger
+                        .reserve(&view, request.clone());
+                    if shadow_queue.len() < quota_shadow::MAX_BATCH {
+                        shadow_queue.push(Candidate {
+                            request,
+                            live_admitted: outcome.is_admitted(),
+                            released: false,
+                        });
+                    }
                     if let ReserveOutcome::Denied(verdict) = outcome {
                         let msg = format_cluster_wait_summary(&view, &verdict);
                         let _ = self
@@ -2531,6 +2550,12 @@ impl Controller {
                 let starts_today = self.deps.db.daily_starts_count(&utc_day).await?;
                 if (starts_today as u64) >= self.deps.config.limits.max_daily_starts {
                     if cluster_reserved {
+                        if let Some(ticket) = shadow_queue
+                            .last_mut()
+                            .filter(|t| t.request.idem_key == run.id)
+                        {
+                            ticket.released = true;
+                        }
                         self.tick_state
                             .lock()
                             .await
@@ -2588,6 +2613,10 @@ impl Controller {
                     dispatched.push(run.id);
                 }
             }
+        }
+        if let Some(Ok(snapshot)) = cached_cluster_snap {
+            quota_shadow::compare(&self.deps.db, snapshot, CapacityScope::Coding, shadow_queue)
+                .await;
         }
         Ok(dispatched)
     }
