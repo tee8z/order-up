@@ -54,6 +54,7 @@ async fn build_state(
         forecasts: None,
         builder,
         logs_dir: None,
+        bundled_benchmarks: None,
         projects_file: None,
         fallback_registry: ProjectRegistry::default(),
         limits: Limits::default(),

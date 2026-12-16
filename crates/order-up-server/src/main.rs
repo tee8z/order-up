@@ -75,6 +75,29 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Include the pinned suite in single-binary installs. Use the same on-disk
+/// loader, validation and task lookup as operator-provided suites.
+fn bundled_benchmarks() -> std::io::Result<tempfile::TempDir> {
+    let root = tempfile::Builder::new()
+        .prefix("order-up-benchmarks-")
+        .tempdir()?;
+    let suite = root.path().join("order-up-core");
+    std::fs::create_dir_all(suite.join("tasks"))?;
+    macro_rules! install {
+        ($file:literal) => {
+            std::fs::write(
+                suite.join($file),
+                include_bytes!(concat!("../../../benchmarks/order-up-core/", $file)),
+            )?
+        };
+    }
+    install!("suite.yaml");
+    install!("tasks/autodeploy-test-git-isolation.yaml");
+    install!("tasks/gate-nix-wrapper-detection.yaml");
+    install!("tasks/gate-zram-swap-cushion.yaml");
+    Ok(root)
+}
+
 async fn run() -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut db_path: Option<PathBuf> = None;
@@ -502,7 +525,22 @@ async fn run() -> Result<(), String> {
     };
 
     let logs_dir = db_path.parent().map(|dir| dir.join("logs"));
+    // An explicit mount can intentionally leave the catalog empty. A read-only
+    // host without scratch space can still serve the independent reviewer API.
+    let bundled_benchmarks =
+        if std::env::var_os("ORDER_UP_BENCHMARKS_DIR").is_some_and(|v| !v.is_empty()) {
+            None
+        } else {
+            match bundled_benchmarks() {
+                Ok(dir) => Some(Arc::new(dir)),
+                Err(err) => {
+                    eprintln!("order-up-server: bundled benchmark suite unavailable: {err}");
+                    None
+                }
+            }
+        };
     let state = AppState {
+        bundled_benchmarks,
         db: db.clone(),
         writer: writer_db.clone(),
         controller: controller.clone(),
@@ -540,6 +578,8 @@ async fn run() -> Result<(), String> {
     } else {
         "read-only"
     };
+    // Report the actual bound port when launched with --listen 127.0.0.1:0.
+    let listen = listener.local_addr().unwrap_or(listen);
     eprintln!(
         "order-up-server: serving {mode} http://{listen}/ (db={})",
         db_path.display()

@@ -63,6 +63,7 @@ async fn open_app_with_units(
         forecasts: None,
         builder,
         logs_dir: None,
+        bundled_benchmarks: None,
         projects_file: None,
         fallback_registry: ProjectRegistry::default(),
         limits: Limits::default(),

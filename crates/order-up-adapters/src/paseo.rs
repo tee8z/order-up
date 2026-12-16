@@ -2600,7 +2600,7 @@ impl Paseo for PaseoCliClient {
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
         let review_label = match req.role.as_str() {
             "review" | "second-review" => "structured",
-            "review-eval" if !self.config.remote_mode => "eval",
+            "review-eval" => "eval",
             _ => {
                 return Err(AdapterError::refused(
                     None,
@@ -2634,9 +2634,13 @@ impl Paseo for PaseoCliClient {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
         }
+        // Hosted evaluations carry a complete inline fixture. Never send a
+        // temporary path from the controller to a different filesystem.
+        if !self.config.remote_mode || req.role != "review-eval" || self.config.remote_cwd.is_some()
+        {
+            args.extend(["--cwd".into(), effective_cwd.to_string_lossy().into_owned()]);
+        }
         args.extend([
-            "--cwd".into(),
-            effective_cwd.to_string_lossy().into_owned(),
             "--title".into(),
             req.title.clone(),
             "--label".into(),

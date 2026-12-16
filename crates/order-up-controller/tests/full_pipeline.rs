@@ -11052,6 +11052,8 @@ async fn enqueue_land_pr_rejects_stack_cycle_atomically() {
 async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_model() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
 
+    // The first provider snapshot caches the verifier probe.
+    h.verifier.probe_ready.store(false, Ordering::SeqCst);
     let snap = h.controller.providers_snapshot(false).await;
     assert_eq!(snap["read_only"], false);
     assert!(snap["agents"]["effective_coder"].is_object());
@@ -11134,6 +11136,13 @@ async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_mode
         bad.to_string().contains("unknown review_eval case_id"),
         "{bad}"
     );
+
+    // An unavailable verifier prevents benchmark replay but not reviewer comparisons.
+    assert_eq!(
+        h.controller.benchmark_verifier_blocker().await,
+        Some(order_up_controller::controller::EvalBlocker::VerifierUnavailable)
+    );
+    assert_eq!(h.controller.eval_blocker().await.unwrap(), None);
 
     // Valid review_eval launches asynchronously, persists trials, and releases its single-flight permit.
     let launched = h

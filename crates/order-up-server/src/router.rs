@@ -185,6 +185,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/fleet/analytics", get(fleet::analytics))
         .route("/api/v1/fleet/evals", get(fleet::evals))
         .route("/api/v1/fleet/stream", get(fleet::stream))
+        .route("/api/v1/evals/preflight", get(api::evals_preflight))
         .route("/api/v1/evals/catalog", get(api::evals_catalog))
         .route("/api/v1/evals/runs", get(api::evals_runs))
         .route("/api/v1/evals/runs/{id}", get(api::eval_run_detail))
@@ -328,7 +329,7 @@ async fn write_security_guard(
 }
 
 /// Loopback-only + non-simple header (+ optional runtime token) guard for `/api/v1/*` writes.
-fn verify_local_api_write(
+pub(crate) fn verify_local_api_write(
     verified_host: &str,
     headers: &HeaderMap,
     expected_token: Option<&str>,

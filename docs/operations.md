@@ -355,6 +355,16 @@ Git checkouts still use their own credential helper. Keep the app's private key 
 }
 ```
 
+## Check evaluation access
+
+Before calling `POST /api/v1/evals/run`, call `GET /api/v1/evals/preflight` with the same local API headers.
+Check `review_eval_blocker` and `benchmark_blocker` separately. A null value means that the shared admission checks passed for that kind of run.
+Preflight leaves the slot available and never contacts a reviewer. The launch checks permissions and capacity again.
+
+Hosted reviewer sessions receive the synthetic task and both file versions inline.
+The API stores the scores in the controller database. Reopen them with `GET /api/v1/evals/runs/{id}`.
+For a local test with fake providers, see [Check eval readiness](buzz-paseo.md#check-eval-readiness).
+
 ## Measure reviewer fault containment
 
 List the cases offline before selecting a suite. Each fault suite contains five clean and faulty pairs.

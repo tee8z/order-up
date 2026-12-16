@@ -1820,6 +1820,91 @@ pub async fn consolidation_brief(
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EvalLaunchBlocker {
+    ReadOnly,
+    WriteAccessRequired,
+    ControllerDisabled,
+    NoValidSuites,
+    NoConfiguredTarget,
+    #[serde(untagged)]
+    Controller(order_up_controller::controller::EvalBlocker),
+}
+
+#[derive(Serialize)]
+struct EvalPreflight {
+    actor: &'static str,
+    reviewer_suite: String,
+    reviewer_cases: usize,
+    review_eval_blocker: Option<EvalLaunchBlocker>,
+    benchmark_suites: usize,
+    benchmark_verifier: Option<&'static str>,
+    benchmark_blocker: Option<EvalLaunchBlocker>,
+}
+
+/// `GET /api/v1/evals/preflight` checks admission with the caller's current headers.
+/// It never reserves a slot, launches a provider, or creates an eval row.
+pub async fn evals_preflight(
+    actor: Actor,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    use order_up_controller::config::RemoteVerifier;
+    use order_up_core::config::RuntimeMode;
+    use EvalLaunchBlocker as Blocker;
+
+    let Actor::Owner { ref host } = actor;
+    let controller = state.controller.as_deref();
+    let common = if state.is_read_only() {
+        Some(Blocker::ReadOnly)
+    } else if crate::router::verify_local_api_write(
+        host,
+        &headers,
+        state.api_write_token.as_deref(),
+    )
+    .is_err()
+    {
+        Some(Blocker::WriteAccessRequired)
+    } else if let Some(controller) = controller {
+        match controller.eval_blocker().await {
+            Ok(blocker) => blocker.map(Blocker::Controller),
+            Err(err) => return api_error(&state, err),
+        }
+    } else {
+        Some(Blocker::ControllerDisabled)
+    };
+    let reviewer = order_up_controller::reviewer_eval::catalog();
+    let policy = controller.map(|c| c.config().load_agent_policy());
+    let suites = order_up_controller::benchmark::discover_catalog(
+        &state.benchmark_search_dirs(),
+        policy.as_ref(),
+    );
+    let verifier = controller.map(|c| match (c.config().runtime, c.config().remote_verifier) {
+        (RuntimeMode::Local, _) => "local",
+        (_, RemoteVerifier::ForgeCi) => "forge-ci",
+        (_, RemoteVerifier::Sandbox) => "sandbox",
+    });
+    let benchmark_blocker = match (&common, controller) {
+        (None, Some(_)) if suites.is_empty() => Some(Blocker::NoValidSuites),
+        (None, Some(c)) if c.config().repositories.is_empty() => Some(Blocker::NoConfiguredTarget),
+        (None, Some(c)) => c
+            .benchmark_verifier_blocker()
+            .await
+            .map(Blocker::Controller),
+        _ => common.clone(),
+    };
+    json_ok(EvalPreflight {
+        actor: actor.label(),
+        reviewer_suite: reviewer.suite_slug,
+        reviewer_cases: reviewer.cases.len(),
+        review_eval_blocker: common,
+        benchmark_suites: suites.len(),
+        benchmark_verifier: verifier,
+        benchmark_blocker,
+    })
+}
+
 /// `GET /api/v1/evals/catalog` — self-explaining catalog of all embedded
 /// `review-eval` synthetic diff cases and discovered pinned-SHA `benchmark` suites.
 pub async fn evals_catalog(_actor: Actor, State(state): State<AppState>) -> Response {
