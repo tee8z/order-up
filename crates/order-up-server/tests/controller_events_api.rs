@@ -1,0 +1,713 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use order_up_board::units::Units;
+use order_up_board::web::Config as BuilderConfig;
+use order_up_core::config::{Limits, ProjectRegistry};
+use order_up_db::OrderUpWriteDb;
+use order_up_server::router::{router, LOCAL_API_HEADER};
+use order_up_server::state::{AppState, ServerMetrics};
+use serde_json::{json, Value};
+use sole_writer::Writer;
+use tempfile::TempDir;
+use time::macros::datetime;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+async fn open_app(db_path: &Path, tmp_dir: &Path) -> (axum::Router, OrderUpWriteDb, Writer) {
+    let metrics = Arc::new(ServerMetrics::default());
+    let (write_db, writer) = OrderUpWriteDb::open(db_path, 32, Some(metrics.clone()))
+        .await
+        .unwrap();
+    write_db
+        .mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-15 18:00:00 UTC)));
+
+    let builder = Arc::new(BuilderConfig {
+        home: tmp_dir.to_path_buf(),
+        policy: tmp_dir.join("missing-policy.toml"),
+        units: Units::Fixed {
+            states: HashMap::new(),
+            memory: HashMap::new(),
+        },
+        host: None,
+        now: Some(1_797_357_600.0),
+        allowed_hosts: vec!["order-up.lab.example".to_owned()],
+        paseo_url: None,
+        paseo_cgroup: None,
+    });
+
+    let state = AppState {
+        db: write_db.read_handle(),
+        writer: Some(write_db.clone()),
+        controller: None,
+        api_write_token: None,
+        forecasts: None,
+        builder,
+        logs_dir: None,
+        projects_file: None,
+        fallback_registry: ProjectRegistry::default(),
+        limits: Limits::default(),
+        live_environments: vec!["staging".to_owned()],
+        allowed_hosts: vec!["order-up.lab.example".to_owned()],
+        paseo_url: None,
+        host_alias: None,
+        public_url: None,
+        fleet: None,
+        fixed_now: Some(datetime!(2026-12-15 18:00:00 UTC)),
+        metrics,
+    };
+
+    (router(state), write_db, writer)
+}
+
+async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, body)
+}
+
+async fn close_writer(writer: Writer) {
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    writer.run(shutdown).await.unwrap();
+}
+
+fn post_owner_json(uri: &str, payload: &Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8741")
+        .header(LOCAL_API_HEADER, "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+fn post_bearer_json(host: &str, uri: &str, token: &str, payload: &Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::HOST, host)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+fn get_loopback(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8741")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn fetch_kitchen_id(app: &axum::Router) -> String {
+    let (status, body) = send(app, get_loopback("/api/v1/kitchen")).await;
+    assert_eq!(status, StatusCode::OK, "kitchen body={body}");
+    assert_eq!(body["schema_version"], 1);
+    body["kitchen_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn kitchen_identity_and_health_expose_stable_uuid_across_restart() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+
+    let (app1, _db1, writer1) = open_app(&db_path, tmp.path()).await;
+    let kid1 = fetch_kitchen_id(&app1).await;
+    let parsed = uuid::Uuid::parse_str(&kid1).expect("kitchen_id must be a UUID");
+    assert_eq!(parsed.get_version_num(), 4);
+
+    // `/api/v1/health` includes additive `kitchen_id` without breaking existing fields.
+    let (status, health) = send(&app1, get_loopback("/api/v1/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["kitchen_id"].as_str(), Some(kid1.as_str()));
+    assert!(health.get("scheduling").is_some());
+    close_writer(writer1).await;
+
+    // Reopen DB (restart) -> exact same kitchen_id.
+    let (app2, _db2, writer2) = open_app(&db_path, tmp.path()).await;
+    let kid2 = fetch_kitchen_id(&app2).await;
+    assert_eq!(kid1, kid2);
+    close_writer(writer2).await;
+}
+
+#[tokio::test]
+async fn scoped_auth_rejects_wrong_kitchen_repo_observer_run_and_bad_schema_with_zero_writes() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&db_path, tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+
+    // Mint a `gate`-scoped token for `tee8z/order-up` and `run-1`.
+    let (status, minted) = send(
+        &app,
+        post_owner_json(
+            "/api/v1/events/tokens",
+            &json!({
+                "observer": "gate",
+                "repo": "tee8z/order-up",
+                "run_id": "run-1",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "minted={minted}");
+    let token = minted["token"].as_str().unwrap().to_owned();
+
+    // Observer bearer token cannot call owner-only token minting endpoint.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events/tokens",
+            &token,
+            &json!({ "observer": "verifier", "repo": "tee8z/order-up" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Wrong kitchen_id -> 403.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "gate",
+                    "kind": "start",
+                    "source_event_id": "bad-kitchen",
+                    "interval_id": "i-bad-k",
+                    "kitchen_id": "00000000-0000-4000-8000-000000000000",
+                    "repo": "tee8z/order-up",
+                    "run_id": "run-1",
+                    "source_time_ns": 1_000,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Wrong repo -> 403.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "gate",
+                    "kind": "start",
+                    "source_event_id": "bad-repo",
+                    "interval_id": "i-bad-r",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/other-repo",
+                    "run_id": "run-1",
+                    "source_time_ns": 1_000,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Wrong observer role (`verifier` event sent with `gate` token) -> 403.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "verifier",
+                    "kind": "start",
+                    "source_event_id": "bad-role",
+                    "interval_id": "i-bad-o",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/order-up",
+                    "run_id": "run-1",
+                    "source_time_ns": 1_000,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Wrong run_id -> 403.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "gate",
+                    "kind": "start",
+                    "source_event_id": "bad-run",
+                    "interval_id": "i-bad-run",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/order-up",
+                    "run_id": "run-2",
+                    "source_time_ns": 1_000,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unsupported schema_version: 99 -> 422.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!({
+                "events": [{
+                    "schema_version": 99,
+                    "observer": "gate",
+                    "kind": "start",
+                    "source_event_id": "bad-schema",
+                    "interval_id": "i-bad-s",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/order-up",
+                    "run_id": "run-1",
+                    "source_time_ns": 1_000,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Unknown bearer token -> 403 (even on loopback).
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "127.0.0.1:8741",
+            "/api/v1/events",
+            "oue_not_a_real_token",
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "gate",
+                    "kind": "start",
+                    "source_event_id": "bad-tok",
+                    "interval_id": "i-bad-tok",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/order-up",
+                    "run_id": "run-1",
+                    "source_time_ns": 1_000,
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Confirm ZERO DB writes occurred across all rejected requests.
+    let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM controller_events")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    let interval_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM execution_intervals")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(event_count, 0);
+    assert_eq!(interval_count, 0);
+
+    // Valid remote scoped event succeeds and never touches verification_receipts or land_queue.
+    let (status, ack) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "gate",
+                    "kind": "start",
+                    "source_event_id": "ok-1",
+                    "interval_id": "i-ok-1",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/order-up",
+                    "run_id": "run-1",
+                    "source_time_ns": 1_000,
+                    "payload": { "runtime": "remote", "worker": "pod-1" }
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ack={ack}");
+    assert_eq!(ack["accepted"], 1);
+
+    let receipt_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verification_receipts")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    let land_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM land_queue")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(receipt_count, 0);
+    assert_eq!(land_count, 0);
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn replay_handles_duplicates_conflicts_out_of_order_late_events_and_restart() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&db_path, tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+
+    // Out-of-order delivery: `end` arrives BEFORE `start`, plus claim, capacity, test_cases.
+    let batch1 = json!({
+        "events": [
+            {
+                "schema_version": 1,
+                "observer": "test_runner",
+                "kind": "end",
+                "source_event_id": "ev-end",
+                "interval_id": "int-1",
+                "kitchen_id": kid,
+                "repo": "tee8z/order-up",
+                "run_id": "run-replay",
+                "attempt": 1,
+                "source_time_ns": 20_000,
+                "payload": {
+                    "interval_kind": "verify",
+                    "runtime": "remote",
+                    "claim_uid": "claim-uid-1",
+                    "claim_name": "sandbox-1",
+                    "end_reason": "passed",
+                    "measured_cpu_millis": 1500,
+                    "test_cases": [
+                        { "suite": "unit", "case_name": "test_a", "outcome": "passed", "duration_ms": 42 }
+                    ],
+                    "capacity": { "scope": "kitchen", "slots_total": 4, "slots_used": 1 }
+                }
+            },
+            {
+                "schema_version": 1,
+                "observer": "test_runner",
+                "kind": "start",
+                "source_event_id": "ev-start",
+                "interval_id": "int-1",
+                "kitchen_id": kid,
+                "repo": "tee8z/order-up",
+                "run_id": "run-replay",
+                "attempt": 1,
+                "source_time_ns": 10_000,
+                "payload": {
+                    "interval_kind": "verify",
+                    "runtime": "remote",
+                    "status": "queued",
+                    "claim_uid": "claim-uid-1",
+                    "worker": "node-a",
+                    "requested_cpu_millis": 2000
+                }
+            },
+            {
+                "schema_version": 1,
+                "observer": "test_runner",
+                "kind": "heartbeat",
+                "source_event_id": "ev-late-hb",
+                "interval_id": "int-1",
+                "kitchen_id": kid,
+                "repo": "tee8z/order-up",
+                "run_id": "run-replay",
+                "attempt": 1,
+                "source_time_ns": 25_000,
+                "payload": {
+                    "status": "active",
+                    "end_reason": "must_not_overwrite"
+                }
+            }
+        ]
+    });
+    let (status, ack1) = send(&app, post_owner_json("/api/v1/events", &batch1)).await;
+    assert_eq!(status, StatusCode::OK, "ack1={ack1}");
+    assert_eq!(ack1["accepted"], 3);
+    assert_eq!(ack1["duplicates"], 0);
+    assert_eq!(ack1["conflicts"], 0);
+
+    // Duplicate + conflicting duplicate in one batch.
+    let batch2 = json!({
+        "events": [
+            batch1["events"][0].clone(),
+            {
+                "schema_version": 1,
+                "observer": "test_runner",
+                "kind": "start",
+                "source_event_id": "ev-start",
+                "interval_id": "int-1",
+                "kitchen_id": kid,
+                "repo": "tee8z/order-up",
+                "run_id": "run-replay",
+                "attempt": 1,
+                "source_time_ns": 10_000,
+                "payload": { "worker": "node-CONFLICT" }
+            }
+        ]
+    });
+    let (status, ack2) = send(&app, post_owner_json("/api/v1/events", &batch2)).await;
+    assert_eq!(status, StatusCode::OK, "ack2={ack2}");
+    assert_eq!(ack2["accepted"], 0);
+    assert_eq!(ack2["duplicates"], 1);
+    assert_eq!(ack2["conflicts"], 1);
+
+    // Verify conflict row recorded and original interval preserved without terminal regression.
+    let conflict_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM controller_event_conflicts")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(conflict_count, 1);
+
+    let (started, finished, last_obs, end_reason, rank, worker): (
+        i64,
+        Option<i64>,
+        i64,
+        Option<String>,
+        i64,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT started_at_ns, finished_at_ns, last_observed_at_ns, end_reason, status_rank, worker
+         FROM execution_intervals WHERE interval_id = 'int-1'",
+    )
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(started, 10_000);
+    assert_eq!(finished, Some(20_000));
+    assert_eq!(last_obs, 25_000);
+    assert_eq!(end_reason.as_deref(), Some("passed"));
+    assert_eq!(rank, 20);
+    assert_eq!(worker.as_deref(), Some("node-a"));
+
+    close_writer(writer).await;
+
+    // Simulated disconnect & restart: replay batch1 -> all 3 duplicates, zero inflation.
+    let (app2, db2, writer2) = open_app(&db_path, tmp.path()).await;
+    let (status, ack_replay) = send(&app2, post_owner_json("/api/v1/events", &batch1)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack_replay["accepted"], 0);
+    assert_eq!(ack_replay["duplicates"], 3);
+    assert_eq!(ack_replay["conflicts"], 0);
+
+    let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM controller_events")
+        .fetch_one(db2.readers())
+        .await
+        .unwrap();
+    let claim_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM worker_claims")
+        .fetch_one(db2.readers())
+        .await
+        .unwrap();
+    let cap_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capacity_samples")
+        .fetch_one(db2.readers())
+        .await
+        .unwrap();
+    let test_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_case_results")
+        .fetch_one(db2.readers())
+        .await
+        .unwrap();
+    assert_eq!(event_count, 3);
+    assert_eq!(claim_count, 1);
+    assert_eq!(cap_count, 1);
+    assert_eq!(test_count, 1);
+
+    close_writer(writer2).await;
+}
+
+#[tokio::test]
+async fn redaction_strips_secrets_prompts_env_and_tokens() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&db_path, tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+
+    let (status, _) = send(
+        &app,
+        post_owner_json(
+            "/api/v1/events",
+            &json!({
+                "events": [{
+                    "schema_version": 1,
+                    "observer": "agent",
+                    "kind": "start",
+                    "source_event_id": "redact-1",
+                    "interval_id": "int-redact",
+                    "kitchen_id": kid,
+                    "repo": "tee8z/order-up",
+                    "source_time_ns": 1_000,
+                    "payload": {
+                        "env": { "SECRET_KEY": "supersecret" },
+                        "prompt": "raw system prompt contents",
+                        "logs": "unrestricted log dump",
+                        "message": "GITHUB_TOKEN=ghp_1234567890abcdef1234 Authorization: Bearer tok.secret https://bob:pw@git.example/r"
+                    }
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored: String = sqlx::query_scalar(
+        "SELECT payload_json FROM controller_events WHERE source_event_id = 'redact-1'",
+    )
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    for forbidden in [
+        "supersecret",
+        "raw system prompt",
+        "unrestricted log",
+        "ghp_1234567890abcdef1234",
+        "tok.secret",
+        "bob:pw",
+    ] {
+        assert!(
+            !stored.contains(forbidden),
+            "{forbidden} leaked in {stored}"
+        );
+    }
+    assert!(stored.contains("[REDACTED]"));
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn interval_range_query_unclamped_edges_states_and_parallel_durations() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (app, _db, writer) = open_app(&db_path, tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+
+    let ten_min: i64 = 10 * 60 * 1_000_000_000;
+    let base: i64 = 1_797_350_000_000_000_000;
+
+    // 1. Parent [base, base + 10m] + two parallel children [base, base + 10m].
+    // 2. Left-crossing interval [base - 5m, base + 2m] and right-crossing [base + 8m, base + 15m].
+    // 3. Open vs stale intervals (server fixed_now is 2026-12-15 18:00:00Z = 1_797_357_600s).
+    let now_ns: i64 = 1_797_357_600_000_000_000;
+    let events = json!({
+        "events": [
+            { "schema_version": 1, "observer": "controller", "kind": "start", "source_event_id": "p-s", "interval_id": "parent", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-par", "source_time_ns": base },
+            { "schema_version": 1, "observer": "controller", "kind": "end",   "source_event_id": "p-e", "interval_id": "parent", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-par", "source_time_ns": base + ten_min },
+            { "schema_version": 1, "observer": "agent",      "kind": "start", "source_event_id": "c1-s", "interval_id": "child-1", "parent_interval_id": "parent", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-par", "source_time_ns": base },
+            { "schema_version": 1, "observer": "agent",      "kind": "end",   "source_event_id": "c1-e", "interval_id": "child-1", "parent_interval_id": "parent", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-par", "source_time_ns": base + ten_min },
+            { "schema_version": 1, "observer": "agent",      "kind": "start", "source_event_id": "c2-s", "interval_id": "child-2", "parent_interval_id": "parent", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-par", "source_time_ns": base },
+            { "schema_version": 1, "observer": "agent",      "kind": "end",   "source_event_id": "c2-e", "interval_id": "child-2", "parent_interval_id": "parent", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-par", "source_time_ns": base + ten_min },
+
+            { "schema_version": 1, "observer": "gate", "kind": "start", "source_event_id": "l-s", "interval_id": "left-cross",  "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-edge", "source_time_ns": base - 5_000 },
+            { "schema_version": 1, "observer": "gate", "kind": "end",   "source_event_id": "l-e", "interval_id": "left-cross",  "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-edge", "source_time_ns": base + 2_000 },
+            { "schema_version": 1, "observer": "gate", "kind": "start", "source_event_id": "r-s", "interval_id": "right-cross", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-edge", "source_time_ns": base + 8_000 },
+            { "schema_version": 1, "observer": "gate", "kind": "end",   "source_event_id": "r-e", "interval_id": "right-cross", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-edge", "source_time_ns": base + 20_000 },
+
+            { "schema_version": 1, "observer": "gate", "kind": "start", "source_event_id": "open-s",  "interval_id": "open-int",  "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-state", "source_time_ns": now_ns - 1_000_000_000 },
+            { "schema_version": 1, "observer": "gate", "kind": "start", "source_event_id": "stale-s", "interval_id": "stale-int", "kitchen_id": kid, "repo": "tee8z/order-up", "run_id": "r-state", "source_time_ns": now_ns - 1_000_000_000_000 }
+        ]
+    });
+    let (status, ack) = send(&app, post_owner_json("/api/v1/events", &events)).await;
+    assert_eq!(status, StatusCode::OK, "ack={ack}");
+
+    // Parallel durations: two 10m tasks under a 10m parent = 10m wall-clock, 20m leaf cumulative.
+    let (status, par) = send(
+        &app,
+        get_loopback(&format!(
+            "/api/v1/intervals?from_ns={base}&to_ns={}&run_id=r-par",
+            base + ten_min
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "par={par}");
+    assert_eq!(par["total"], 3);
+    assert_eq!(par["omitted"], 0);
+    assert_eq!(par["wall_clock_ns"], ten_min);
+    assert_eq!(par["leaf_cumulative_ns"], 2 * ten_min);
+
+    // Crossing edges returned unclamped; limit=1 reports total=2, omitted=1.
+    let (status, edges) = send(
+        &app,
+        get_loopback(&format!(
+            "/api/v1/intervals?from_ns={base}&to_ns={}&run_id=r-edge",
+            base + 10_000
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "edges={edges}");
+    assert_eq!(edges["total"], 2);
+    let list = edges["intervals"].as_array().unwrap();
+    assert_eq!(list[0]["interval_id"], "left-cross");
+    assert_eq!(list[0]["started_at_ns"], base - 5_000);
+    assert_eq!(list[1]["interval_id"], "right-cross");
+    assert_eq!(list[1]["finished_at_ns"], base + 20_000);
+
+    let (status, limited) = send(
+        &app,
+        get_loopback(&format!(
+            "/api/v1/intervals?from_ns={base}&to_ns={}&run_id=r-edge&limit=1",
+            base + 10_000
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limited["total"], 2);
+    assert_eq!(limited["omitted"], 1);
+    assert_eq!(limited["intervals"].as_array().unwrap().len(), 1);
+
+    // Open vs stale distinction.
+    let (status, states) = send(
+        &app,
+        get_loopback(&format!(
+            "/api/v1/intervals?from_ns={}&to_ns={now_ns}&run_id=r-state",
+            now_ns - 2_000_000_000_000
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "states={states}");
+    let by_id: HashMap<&str, &str> = states["intervals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["interval_id"].as_str().unwrap(),
+                r["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(by_id.get("open-int"), Some(&"open"));
+    assert_eq!(by_id.get("stale-int"), Some(&"stale"));
+
+    close_writer(writer).await;
+}

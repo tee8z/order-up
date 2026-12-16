@@ -1,0 +1,1831 @@
+//! Scoped, allowlisted and redacted controller attempt events (LAB-220).
+//!
+//! Observers (agents, gates, test runners, verifiers and the controller) report
+//! versioned [`ControllerEventEnvelope`]s. [`decode_batch`] validates them,
+//! drops every payload field outside a fixed allowlist, redacts secrets and
+//! hashes the normalized event. The sole writer then appends each new event to
+//! `controller_events` exactly once per `(observer, source_event_id)` and
+//! projects it into `execution_intervals`, `worker_claims`,
+//! `capacity_samples` and `test_case_results`.
+//!
+//! These rows are untrusted telemetry. Nothing here reads or writes
+//! `verification_receipts` or `land_queue`.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sqlx::{Row, SqliteConnection, SqlitePool};
+use uuid::Uuid;
+
+/// The only envelope version this release accepts.
+pub const SCHEMA_VERSION: i64 = 1;
+const MAX_BATCH: usize = 256;
+const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_FIELD_CHARS: usize = 256;
+const MAX_MESSAGE_CHARS: usize = 1024;
+const MAX_WINDOW_NS: i64 = 31 * 24 * 3_600 * 1_000_000_000;
+const MAX_INTERVAL_LIMIT: i64 = 1_000;
+const REDACTED: &str = "[REDACTED]";
+const EVENT_NAMESPACE: Uuid = Uuid::from_u128(0x6f72_6465_7275_7000_8000_0000_0000_0220);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Observer {
+    Agent,
+    Gate,
+    TestRunner,
+    Verifier,
+    Controller,
+}
+
+impl Observer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Gate => "gate",
+            Self::TestRunner => "test_runner",
+            Self::Verifier => "verifier",
+            Self::Controller => "controller",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "agent" => Self::Agent,
+            "gate" => Self::Gate,
+            "test_runner" => Self::TestRunner,
+            "verifier" => Self::Verifier,
+            "controller" => Self::Controller,
+            _ => return None,
+        })
+    }
+
+    fn default_interval_kind(self) -> &'static str {
+        match self {
+            Self::Agent => "coding",
+            Self::Gate | Self::Verifier => "verify",
+            Self::TestRunner | Self::Controller => "run",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EventKind {
+    Start,
+    Heartbeat,
+    End,
+    Point,
+}
+
+impl EventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Heartbeat => "heartbeat",
+            Self::End => "end",
+            Self::Point => "point",
+        }
+    }
+}
+
+/// Versioned wire envelope reported by an observer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControllerEventEnvelope {
+    schema_version: i64,
+    observer: Observer,
+    kind: EventKind,
+    source_event_id: String,
+    #[serde(default)]
+    interval_id: Option<String>,
+    #[serde(default)]
+    parent_interval_id: Option<String>,
+    kitchen_id: String,
+    repo: String,
+    #[serde(default)]
+    feature: Option<String>,
+    #[serde(default)]
+    workstream_id: Option<String>,
+    #[serde(default)]
+    contribution_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    attempt: Option<i64>,
+    #[serde(default)]
+    candidate_sha: Option<String>,
+    #[serde(default)]
+    target_sha: Option<String>,
+    #[serde(default)]
+    pr_number: Option<i64>,
+    #[serde(default)]
+    gate: Option<String>,
+    source_time_ns: i64,
+    #[serde(default)]
+    payload: Map<String, Value>,
+}
+
+/// Why a batch was refused. A refused batch writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventError {
+    /// The body is not a JSON event batch (`400`).
+    Malformed(String),
+    /// An event declares a schema version this release does not read (`422`).
+    UnsupportedSchema(i64),
+    /// An event breaks a field rule (`422`).
+    Invalid(String),
+    /// The batch or an event payload exceeds its cap (`413`).
+    TooLarge(String),
+    /// The caller may not report this event (`403`).
+    Forbidden(String),
+}
+
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(m) => write!(f, "malformed event batch: {m}"),
+            Self::UnsupportedSchema(v) => write!(
+                f,
+                "unsupported schema_version {v}; this release reads {SCHEMA_VERSION}"
+            ),
+            Self::Invalid(m) => write!(f, "invalid event: {m}"),
+            Self::TooLarge(m) => write!(f, "event batch too large: {m}"),
+            Self::Forbidden(m) => write!(f, "event outside caller scope: {m}"),
+        }
+    }
+}
+
+/// What a caller may report: one kitchen, and optionally one repository,
+/// observer role and run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObserverScope {
+    pub kitchen_id: String,
+    pub repo: Option<String>,
+    pub observer: Option<Observer>,
+    pub run_id: Option<String>,
+}
+
+impl ObserverScope {
+    /// The owner's scope: every repository and observer in this kitchen.
+    pub fn owner(kitchen_id: String) -> Self {
+        Self {
+            kitchen_id,
+            repo: None,
+            observer: None,
+            run_id: None,
+        }
+    }
+}
+
+/// A validated, allowlisted, redacted and hashed event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControllerEvent {
+    event_id: String,
+    observer: Observer,
+    kind: EventKind,
+    source_event_id: String,
+    interval_id: Option<String>,
+    parent_interval_id: Option<String>,
+    kitchen_id: String,
+    repo: String,
+    feature: Option<String>,
+    workstream_id: Option<String>,
+    contribution_id: Option<String>,
+    run_id: Option<String>,
+    attempt: Option<i64>,
+    candidate_sha: Option<String>,
+    target_sha: Option<String>,
+    pr_number: Option<i64>,
+    gate: Option<String>,
+    source_time_ns: i64,
+    payload: Map<String, Value>,
+    payload_json: String,
+    payload_hash: String,
+}
+
+impl ControllerEvent {
+    /// Refuse an event outside `scope` (wrong kitchen, repository, observer or run).
+    pub fn authorize(&self, scope: &ObserverScope) -> Result<(), EventError> {
+        if self.kitchen_id != scope.kitchen_id {
+            return Err(EventError::Forbidden(format!(
+                "event {} names another kitchen",
+                self.source_event_id
+            )));
+        }
+        if scope.repo.as_deref().is_some_and(|repo| repo != self.repo) {
+            return Err(EventError::Forbidden(format!(
+                "event {} names another repository",
+                self.source_event_id
+            )));
+        }
+        if scope.observer.is_some_and(|o| o != self.observer) {
+            return Err(EventError::Forbidden(format!(
+                "event {} comes from observer {}, outside the token's role",
+                self.source_event_id,
+                self.observer.as_str()
+            )));
+        }
+        if scope
+            .run_id
+            .as_deref()
+            .is_some_and(|run| self.run_id.as_deref() != Some(run))
+        {
+            return Err(EventError::Forbidden(format!(
+                "event {} names another run",
+                self.source_event_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a request body (`{"events": [...]}` or a bare array) into validated
+/// events. Any bad event refuses the whole batch.
+pub fn decode_batch(body: &[u8]) -> Result<Vec<ControllerEvent>, EventError> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|e| EventError::Malformed(e.to_string()))?;
+    let raw = match value {
+        Value::Array(items) => items,
+        Value::Object(mut map) => match map.remove("events") {
+            Some(Value::Array(items)) if map.is_empty() => items,
+            _ => {
+                return Err(EventError::Malformed(
+                    "expected {\"events\": [...]} and no other fields".to_owned(),
+                ))
+            }
+        },
+        _ => return Err(EventError::Malformed("expected an event array".to_owned())),
+    };
+    if raw.is_empty() {
+        return Err(EventError::Invalid("the batch has no events".to_owned()));
+    }
+    if raw.len() > MAX_BATCH {
+        return Err(EventError::TooLarge(format!(
+            "{} events exceed the {MAX_BATCH}-event cap",
+            raw.len()
+        )));
+    }
+    raw.into_iter().map(decode_event).collect()
+}
+
+fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
+    match raw.get("schema_version") {
+        Some(Value::Number(n)) if n.as_i64() == Some(SCHEMA_VERSION) => {}
+        Some(Value::Number(n)) => {
+            return Err(EventError::UnsupportedSchema(n.as_i64().unwrap_or(-1)))
+        }
+        _ => {
+            return Err(EventError::Invalid(
+                "schema_version must be an integer".to_owned(),
+            ))
+        }
+    }
+    let env: ControllerEventEnvelope =
+        serde_json::from_value(raw).map_err(|e| EventError::Invalid(e.to_string()))?;
+    debug_assert_eq!(env.schema_version, SCHEMA_VERSION);
+    let source_event_id = required(&env.source_event_id, "source_event_id")?;
+    let kitchen_id = required(&env.kitchen_id, "kitchen_id")?;
+    let repo = required(&env.repo, "repo")?;
+    let interval_id = optional(env.interval_id.as_deref(), "interval_id")?;
+    if env.kind != EventKind::Point && interval_id.is_none() {
+        return Err(EventError::Invalid(format!(
+            "{} events need an interval_id",
+            env.kind.as_str()
+        )));
+    }
+    if env.source_time_ns <= 0 {
+        return Err(EventError::Invalid(
+            "source_time_ns must be positive".to_owned(),
+        ));
+    }
+    if env.attempt.is_some_and(|a| a < 0) || env.pr_number.is_some_and(|n| n <= 0) {
+        return Err(EventError::Invalid(
+            "attempt must be >= 0 and pr_number > 0".to_owned(),
+        ));
+    }
+    let payload = allowlist_payload(&env.payload, env.observer)?;
+    let run_id = optional(env.run_id.as_deref(), "run_id")?;
+    if payload.contains_key("test_cases") && run_id.is_none() {
+        return Err(EventError::Invalid("test_cases need a run_id".to_owned()));
+    }
+    let mut event = ControllerEvent {
+        event_id: Uuid::new_v5(
+            &EVENT_NAMESPACE,
+            format!("{}\n{source_event_id}", env.observer.as_str()).as_bytes(),
+        )
+        .to_string(),
+        observer: env.observer,
+        kind: env.kind,
+        source_event_id,
+        interval_id,
+        parent_interval_id: optional(env.parent_interval_id.as_deref(), "parent_interval_id")?,
+        kitchen_id,
+        repo,
+        feature: optional(env.feature.as_deref(), "feature")?,
+        workstream_id: optional(env.workstream_id.as_deref(), "workstream_id")?,
+        contribution_id: optional(env.contribution_id.as_deref(), "contribution_id")?,
+        run_id,
+        attempt: env.attempt,
+        candidate_sha: sha(env.candidate_sha.as_deref(), "candidate_sha")?,
+        target_sha: sha(env.target_sha.as_deref(), "target_sha")?,
+        pr_number: env.pr_number,
+        gate: optional(env.gate.as_deref(), "gate")?,
+        source_time_ns: env.source_time_ns,
+        payload_json: String::new(),
+        payload_hash: String::new(),
+        payload,
+    };
+    event.payload_json = Value::Object(event.payload.clone()).to_string();
+    if event.payload_json.len() > MAX_PAYLOAD_BYTES {
+        return Err(EventError::TooLarge(format!(
+            "event {} payload exceeds {MAX_PAYLOAD_BYTES} bytes",
+            event.source_event_id
+        )));
+    }
+    event.payload_hash = hash_event(&event);
+    Ok(event)
+}
+
+fn required(raw: &str, name: &str) -> Result<String, EventError> {
+    optional(Some(raw), name)?.ok_or_else(|| EventError::Invalid(format!("{name} is required")))
+}
+
+fn optional(raw: Option<&str>, name: &str) -> Result<Option<String>, EventError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().count() > MAX_FIELD_CHARS || value.chars().any(char::is_control) {
+        return Err(EventError::Invalid(format!(
+            "{name} must be at most {MAX_FIELD_CHARS} printable characters"
+        )));
+    }
+    Ok(Some(redact_text(value)))
+}
+
+fn sha(raw: Option<&str>, name: &str) -> Result<Option<String>, EventError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value.len() > 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EventError::Invalid(format!(
+            "{name} must be a hex object id"
+        )));
+    }
+    Ok(Some(value.to_ascii_lowercase()))
+}
+
+const TEXT_FIELDS: &[&str] = &[
+    "worker",
+    "claim_name",
+    "claim_uid",
+    "slot",
+    "agent",
+    "provider",
+    "model",
+    "role",
+    "stage",
+    "queue_reason",
+    "end_reason",
+    "failure_category",
+];
+const INTEGER_FIELDS: &[&str] = &[
+    "requested_cpu_millis",
+    "requested_mem_mib",
+    "measured_cpu_millis",
+    "measured_mem_mib",
+    "lease_expires_at_ns",
+    "exit_code",
+];
+const INTERVAL_KINDS: &[&str] = &[
+    "queue",
+    "admit",
+    "provision",
+    "setup",
+    "run",
+    "cleanup",
+    "review",
+    "verify",
+    "land",
+    "coding",
+];
+const CAPACITY_FIELDS: &[&str] = &[
+    "quota_cpu_millis",
+    "quota_mem_mib",
+    "used_cpu_millis",
+    "used_mem_mib",
+    "slots_total",
+    "slots_used",
+];
+const TEST_OUTCOMES: &[&str] = &["passed", "failed", "skipped", "flaky", "error"];
+
+/// Keep only allowlisted payload fields, type-check them and redact text.
+/// Everything else (credentials, prompts, environment dumps, raw logs) is dropped.
+fn allowlist_payload(
+    raw: &Map<String, Value>,
+    observer: Observer,
+) -> Result<Map<String, Value>, EventError> {
+    let mut out = Map::new();
+    for (key, value) in raw {
+        let key = key.as_str();
+        if value.is_null() {
+            continue;
+        }
+        if TEXT_FIELDS.contains(&key) {
+            out.insert(
+                key.to_owned(),
+                Value::String(text(value, key, MAX_FIELD_CHARS)?),
+            );
+        } else if key == "message" {
+            out.insert(
+                key.to_owned(),
+                Value::String(text(value, key, MAX_MESSAGE_CHARS)?),
+            );
+        } else if INTEGER_FIELDS.contains(&key) {
+            out.insert(key.to_owned(), Value::from(integer(value, key)?));
+        } else if key == "interval_kind" {
+            out.insert(
+                key.to_owned(),
+                Value::String(one_of(value, key, INTERVAL_KINDS)?),
+            );
+        } else if key == "runtime" {
+            out.insert(
+                key.to_owned(),
+                Value::String(one_of(value, key, &["local", "remote"])?),
+            );
+        } else if key == "status" {
+            out.insert(
+                key.to_owned(),
+                Value::String(one_of(value, key, &["queued", "active"])?),
+            );
+        } else if key == "capacity" {
+            out.insert(key.to_owned(), capacity(value)?);
+        } else if key == "test_cases" {
+            if !matches!(
+                observer,
+                Observer::TestRunner | Observer::Gate | Observer::Verifier
+            ) {
+                return Err(EventError::Invalid(format!(
+                    "observer {} may not report test_cases",
+                    observer.as_str()
+                )));
+            }
+            out.insert(key.to_owned(), test_cases(value)?);
+        }
+    }
+    Ok(out)
+}
+
+fn text(value: &Value, key: &str, cap: usize) -> Result<String, EventError> {
+    let Value::String(s) = value else {
+        return Err(EventError::Invalid(format!(
+            "payload.{key} must be a string"
+        )));
+    };
+    let capped: String = s
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(cap)
+        .collect();
+    Ok(redact_text(capped.trim()))
+}
+
+fn integer(value: &Value, key: &str) -> Result<i64, EventError> {
+    value
+        .as_i64()
+        .filter(|v| *v >= 0 || key == "exit_code")
+        .ok_or_else(|| EventError::Invalid(format!("payload.{key} must be a non-negative integer")))
+}
+
+fn one_of(value: &Value, key: &str, allowed: &[&str]) -> Result<String, EventError> {
+    value
+        .as_str()
+        .filter(|v| allowed.contains(v))
+        .map(str::to_owned)
+        .ok_or_else(|| EventError::Invalid(format!("payload.{key} must be one of {allowed:?}")))
+}
+
+fn capacity(value: &Value) -> Result<Value, EventError> {
+    let Value::Object(map) = value else {
+        return Err(EventError::Invalid(
+            "payload.capacity must be an object".to_owned(),
+        ));
+    };
+    let mut out = Map::new();
+    let scope = map
+        .get("scope")
+        .map(|v| text(v, "capacity.scope", MAX_FIELD_CHARS))
+        .transpose()?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "kitchen".to_owned());
+    out.insert("scope".to_owned(), Value::String(scope));
+    for field in CAPACITY_FIELDS {
+        if let Some(v) = map.get(*field).filter(|v| !v.is_null()) {
+            out.insert((*field).to_owned(), Value::from(integer(v, field)?));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn test_cases(value: &Value) -> Result<Value, EventError> {
+    let Value::Array(items) = value else {
+        return Err(EventError::Invalid(
+            "payload.test_cases must be an array".to_owned(),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(map) = item else {
+            return Err(EventError::Invalid(
+                "each test case must be an object".to_owned(),
+            ));
+        };
+        let field = |name: &str| {
+            map.get(name)
+                .map(|v| text(v, name, MAX_FIELD_CHARS))
+                .transpose()?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EventError::Invalid(format!("test case {name} is required")))
+        };
+        let mut case = Map::new();
+        case.insert("suite".to_owned(), Value::String(field("suite")?));
+        case.insert("case_name".to_owned(), Value::String(field("case_name")?));
+        let outcome = map
+            .get("outcome")
+            .ok_or_else(|| EventError::Invalid("test case outcome is required".to_owned()))?;
+        case.insert(
+            "outcome".to_owned(),
+            Value::String(one_of(outcome, "test_cases.outcome", TEST_OUTCOMES)?),
+        );
+        if let Some(d) = map.get("duration_ms").filter(|v| !v.is_null()) {
+            case.insert(
+                "duration_ms".to_owned(),
+                Value::from(integer(d, "duration_ms")?),
+            );
+        }
+        out.push(Value::Object(case));
+    }
+    Ok(Value::Array(out))
+}
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "ACCESS_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "SESSION",
+];
+const TOKEN_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "AKIA",
+    "ASIA",
+    "eyJ",
+    "oue_",
+];
+
+/// Redact credentials from free text: `KEY=value` / `key: value` pairs with a
+/// sensitive key, `Bearer`/`Authorization` values, URL user-info, well-known
+/// token prefixes and long high-entropy words.
+pub(crate) fn redact_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut redact_next = false;
+    for (i, piece) in input.split_inclusive(char::is_whitespace).enumerate() {
+        let word = piece.trim_end_matches(char::is_whitespace);
+        let space = &piece[word.len()..];
+        let _ = i;
+        if word.is_empty() {
+            out.push_str(piece);
+            continue;
+        }
+        let bare = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')'));
+        let lower = bare.trim_end_matches(':').to_ascii_lowercase();
+        if redact_next {
+            if matches!(lower.as_str(), "bearer" | "basic") {
+                out.push_str(word);
+                out.push_str(space);
+                continue;
+            }
+            out.push_str(REDACTED);
+            out.push_str(space);
+            redact_next = false;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "bearer" | "basic" | "authorization" | "token"
+        ) || (bare.ends_with([':', '='])
+            && SENSITIVE_KEYS
+                .iter()
+                .any(|s| bare[..bare.len() - 1].to_ascii_uppercase().contains(s)))
+        {
+            out.push_str(word);
+            out.push_str(space);
+            redact_next = true;
+            continue;
+        }
+        out.push_str(&redact_word(bare, word));
+        out.push_str(space);
+    }
+    out
+}
+
+fn redact_word(bare: &str, word: &str) -> String {
+    if let Some(at) = bare.find("://") {
+        let rest = &bare[at + 3..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if let Some(userinfo_end) = authority.rfind('@') {
+            return format!("{}://{REDACTED}@{}", &bare[..at], &rest[userinfo_end + 1..]);
+        }
+        return word.to_owned();
+    }
+    if let Some(sep) = bare.find(['=', ':']) {
+        let key = bare[..sep].to_ascii_uppercase();
+        if !key.is_empty() && SENSITIVE_KEYS.iter().any(|s| key.contains(s)) {
+            return format!("{}{REDACTED}", &bare[..=sep]);
+        }
+        let value = &bare[sep + 1..];
+        if is_secret_like(value) {
+            return format!("{}{REDACTED}", &bare[..=sep]);
+        }
+        return word.to_owned();
+    }
+    if is_secret_like(bare) {
+        return REDACTED.to_owned();
+    }
+    word.to_owned()
+}
+
+fn is_secret_like(word: &str) -> bool {
+    if TOKEN_PREFIXES
+        .iter()
+        .any(|p| word.starts_with(p) && word.len() >= p.len() + 8)
+    {
+        return true;
+    }
+    if word.len() < 32 || word.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let token_chars = word
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'));
+    let digits = word.bytes().any(|b| b.is_ascii_digit());
+    let upper = word.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = word.bytes().any(|b| b.is_ascii_lowercase());
+    token_chars && digits && upper && lower
+}
+
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let keys: BTreeSet<&String> = map.keys().collect();
+            let mut out = Map::new();
+            for key in keys {
+                out.insert(key.clone(), canonical(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
+fn sorted_json(value: &Value) -> String {
+    // `canonical` rebuilds maps in key order, which serializes identically
+    // whether or not `serde_json` preserves insertion order.
+    match canonical(value) {
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), sorted_json(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(sorted_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn hash_event(event: &ControllerEvent) -> String {
+    let identity = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "observer": event.observer.as_str(),
+        "kind": event.kind.as_str(),
+        "source_event_id": event.source_event_id,
+        "interval_id": event.interval_id,
+        "parent_interval_id": event.parent_interval_id,
+        "kitchen_id": event.kitchen_id,
+        "repo": event.repo,
+        "feature": event.feature,
+        "workstream_id": event.workstream_id,
+        "contribution_id": event.contribution_id,
+        "run_id": event.run_id,
+        "attempt": event.attempt,
+        "candidate_sha": event.candidate_sha,
+        "target_sha": event.target_sha,
+        "pr_number": event.pr_number,
+        "gate": event.gate,
+        "source_time_ns": event.source_time_ns,
+        "payload": Value::Object(event.payload.clone()),
+    });
+    sha256_hex(sorted_json(&identity).as_bytes())
+}
+
+fn token_hash(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (avoids adding `sha2` to `order-up-db/Cargo.toml`).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    hex::encode(out)
+}
+
+// ---------------------------------------------------------------------------
+// Writes (sole writer only)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckStatus {
+    /// First delivery: stored and projected.
+    Accepted,
+    /// Same `(observer, source_event_id)` and payload hash: nothing changed.
+    Duplicate,
+    /// Same `(observer, source_event_id)`, different payload: the original
+    /// stays and the delivery is recorded in `controller_event_conflicts`.
+    Conflict,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventAck {
+    pub event_id: String,
+    pub observer: Observer,
+    pub source_event_id: String,
+    pub status: AckStatus,
+    /// `false` when the interval belongs to another repository and was left alone.
+    pub projected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchAck {
+    pub kitchen_id: String,
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub conflicts: usize,
+    pub events: Vec<EventAck>,
+}
+
+pub(crate) async fn ensure_kitchen_identity(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    if !has_table(conn, "kitchen_identity").await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO kitchen_identity (id, kitchen_id, created_at)
+         VALUES (1, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn has_table(conn: &mut SqliteConnection, name: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?)",
+    )
+    .bind(name)
+    .fetch_one(conn)
+    .await
+}
+
+/// Append each new event and apply its projections inside the caller's
+/// transaction. Every event must already be authorized for `kitchen_id`.
+pub(crate) async fn ingest(
+    conn: &mut SqliteConnection,
+    kitchen_id: &str,
+    events: &[ControllerEvent],
+    received_at_ns: i64,
+) -> Result<BatchAck, order_up_core::OrderUpError> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    if stored.as_deref() != Some(kitchen_id) || events.iter().any(|e| e.kitchen_id != kitchen_id) {
+        return Err(order_up_core::OrderUpError::Forbidden(
+            "events must name this kitchen".to_owned(),
+        ));
+    }
+    let mut ack = BatchAck {
+        kitchen_id: kitchen_id.to_owned(),
+        accepted: 0,
+        duplicates: 0,
+        conflicts: 0,
+        events: Vec::with_capacity(events.len()),
+    };
+    for event in events {
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT event_id, payload_hash FROM controller_events
+             WHERE observer = ? AND source_event_id = ?",
+        )
+        .bind(event.observer.as_str())
+        .bind(&event.source_event_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let (status, projected) = match existing {
+            Some((_, hash)) if hash == event.payload_hash => {
+                ack.duplicates += 1;
+                (AckStatus::Duplicate, false)
+            }
+            Some((original, hash)) => {
+                record_conflict(conn, event, &original, &hash, received_at_ns).await?;
+                ack.conflicts += 1;
+                (AckStatus::Conflict, false)
+            }
+            None => {
+                insert_event(conn, event, received_at_ns).await?;
+                let projected = project(conn, event).await?;
+                ack.accepted += 1;
+                (AckStatus::Accepted, projected)
+            }
+        };
+        ack.events.push(EventAck {
+            event_id: event.event_id.clone(),
+            observer: event.observer,
+            source_event_id: event.source_event_id.clone(),
+            status,
+            projected,
+        });
+    }
+    Ok(ack)
+}
+
+fn db_err(e: sqlx::Error) -> order_up_core::OrderUpError {
+    order_up_core::OrderUpError::Database(e.to_string())
+}
+
+async fn insert_event(
+    conn: &mut SqliteConnection,
+    e: &ControllerEvent,
+    received_at_ns: i64,
+) -> Result<(), order_up_core::OrderUpError> {
+    sqlx::query(
+        "INSERT INTO controller_events
+         (event_id, schema_version, observer, kind, source_event_id, interval_id,
+          parent_interval_id, kitchen_id, repo, feature, workstream_id, contribution_id,
+          run_id, attempt, candidate_sha, target_sha, pr_number, gate, source_time_ns,
+          received_at_ns, payload_json, payload_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&e.event_id)
+    .bind(SCHEMA_VERSION)
+    .bind(e.observer.as_str())
+    .bind(e.kind.as_str())
+    .bind(&e.source_event_id)
+    .bind(&e.interval_id)
+    .bind(&e.parent_interval_id)
+    .bind(&e.kitchen_id)
+    .bind(&e.repo)
+    .bind(&e.feature)
+    .bind(&e.workstream_id)
+    .bind(&e.contribution_id)
+    .bind(&e.run_id)
+    .bind(e.attempt)
+    .bind(&e.candidate_sha)
+    .bind(&e.target_sha)
+    .bind(e.pr_number)
+    .bind(&e.gate)
+    .bind(e.source_time_ns)
+    .bind(received_at_ns)
+    .bind(&e.payload_json)
+    .bind(&e.payload_hash)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+async fn record_conflict(
+    conn: &mut SqliteConnection,
+    e: &ControllerEvent,
+    original_event_id: &str,
+    original_hash: &str,
+    received_at_ns: i64,
+) -> Result<(), order_up_core::OrderUpError> {
+    sqlx::query(
+        "INSERT INTO controller_event_conflicts
+         (observer, source_event_id, original_event_id, original_payload_hash,
+          conflicting_payload_hash, conflicting_payload_json, kitchen_id, repo, received_at_ns)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(observer, source_event_id, conflicting_payload_hash) DO NOTHING",
+    )
+    .bind(e.observer.as_str())
+    .bind(&e.source_event_id)
+    .bind(original_event_id)
+    .bind(original_hash)
+    .bind(&e.payload_hash)
+    .bind(&e.payload_json)
+    .bind(&e.kitchen_id)
+    .bind(&e.repo)
+    .bind(received_at_ns)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn payload_str<'a>(e: &'a ControllerEvent, key: &str) -> Option<&'a str> {
+    e.payload
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn payload_i64(e: &ControllerEvent, key: &str) -> Option<i64> {
+    e.payload.get(key).and_then(Value::as_i64)
+}
+
+/// Apply interval, claim, capacity and test-case projections. Returns `false`
+/// when an existing interval or claim belongs to another kitchen/repository.
+async fn project(
+    conn: &mut SqliteConnection,
+    e: &ControllerEvent,
+) -> Result<bool, order_up_core::OrderUpError> {
+    let mut projected = true;
+    if let (Some(interval_id), false) = (&e.interval_id, e.kind == EventKind::Point) {
+        projected &= project_interval(conn, e, interval_id).await?;
+    }
+    if let Some(claim_uid) = payload_str(e, "claim_uid") {
+        projected &= project_claim(conn, e, claim_uid).await?;
+    }
+    if let Some(Value::Object(cap)) = e.payload.get("capacity") {
+        let n = |k: &str| cap.get(k).and_then(Value::as_i64);
+        sqlx::query(
+            "INSERT INTO capacity_samples
+             (event_id, kitchen_id, repo, scope, quota_cpu_millis, quota_mem_mib,
+              used_cpu_millis, used_mem_mib, slots_total, slots_used, observed_at_ns)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(event_id) DO NOTHING",
+        )
+        .bind(&e.event_id)
+        .bind(&e.kitchen_id)
+        .bind(&e.repo)
+        .bind(
+            cap.get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("kitchen"),
+        )
+        .bind(n("quota_cpu_millis"))
+        .bind(n("quota_mem_mib"))
+        .bind(n("used_cpu_millis"))
+        .bind(n("used_mem_mib"))
+        .bind(n("slots_total"))
+        .bind(n("slots_used"))
+        .bind(e.source_time_ns)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    }
+    if let (Some(Value::Array(cases)), Some(run_id)) = (e.payload.get("test_cases"), &e.run_id) {
+        for case in cases {
+            let s = |k: &str| case.get(k).and_then(Value::as_str).unwrap_or_default();
+            sqlx::query(
+                "INSERT INTO test_case_results
+                 (kitchen_id, repo, run_id, attempt, interval_id, suite, case_name, outcome,
+                  duration_ms, observed_at_ns)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(repo, run_id, attempt, suite, case_name) DO UPDATE SET
+                     outcome = excluded.outcome,
+                     duration_ms = excluded.duration_ms,
+                     interval_id = COALESCE(excluded.interval_id, test_case_results.interval_id),
+                     observed_at_ns = excluded.observed_at_ns
+                 WHERE excluded.observed_at_ns > test_case_results.observed_at_ns
+                   AND test_case_results.kitchen_id = excluded.kitchen_id",
+            )
+            .bind(&e.kitchen_id)
+            .bind(&e.repo)
+            .bind(run_id)
+            .bind(e.attempt.unwrap_or(0))
+            .bind(&e.interval_id)
+            .bind(s("suite"))
+            .bind(s("case_name"))
+            .bind(s("outcome"))
+            .bind(case.get("duration_ms").and_then(Value::as_i64))
+            .bind(e.source_time_ns)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        }
+    }
+    Ok(projected)
+}
+
+async fn project_interval(
+    conn: &mut SqliteConnection,
+    e: &ControllerEvent,
+    interval_id: &str,
+) -> Result<bool, order_up_core::OrderUpError> {
+    let terminal = e.kind == EventKind::End;
+    let rank: i64 = if terminal {
+        20
+    } else if payload_str(e, "status") == Some("queued") {
+        0
+    } else {
+        10
+    };
+    let explicit_kind = payload_str(e, "interval_kind");
+    let kind = explicit_kind.unwrap_or(e.observer.default_interval_kind());
+    let runtime = payload_str(e, "runtime").unwrap_or("local");
+    let finished = terminal.then_some(e.source_time_ns);
+    let res = sqlx::query(
+        "INSERT INTO execution_intervals
+         (interval_id, parent_interval_id, kitchen_id, repo, feature, workstream_id,
+          contribution_id, run_id, attempt, kind, runtime, worker, claim_name, claim_uid, slot,
+          agent, provider, model, role, stage, queue_reason, requested_cpu_millis,
+          requested_mem_mib, measured_cpu_millis, measured_mem_mib, started_at_ns,
+          finished_at_ns, last_observed_at_ns, end_reason, failure_category, status_rank)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?26, ?28, ?29, ?30)
+         ON CONFLICT(interval_id) DO UPDATE SET
+             parent_interval_id = COALESCE(execution_intervals.parent_interval_id, excluded.parent_interval_id),
+             feature = COALESCE(execution_intervals.feature, excluded.feature),
+             workstream_id = COALESCE(execution_intervals.workstream_id, excluded.workstream_id),
+             contribution_id = COALESCE(execution_intervals.contribution_id, excluded.contribution_id),
+             run_id = COALESCE(execution_intervals.run_id, excluded.run_id),
+             attempt = COALESCE(execution_intervals.attempt, excluded.attempt),
+             kind = CASE WHEN ?31 THEN excluded.kind ELSE execution_intervals.kind END,
+             runtime = CASE WHEN ?32 THEN excluded.runtime ELSE execution_intervals.runtime END,
+             worker = COALESCE(execution_intervals.worker, excluded.worker),
+             claim_name = COALESCE(execution_intervals.claim_name, excluded.claim_name),
+             claim_uid = COALESCE(execution_intervals.claim_uid, excluded.claim_uid),
+             slot = COALESCE(execution_intervals.slot, excluded.slot),
+             agent = COALESCE(execution_intervals.agent, excluded.agent),
+             provider = COALESCE(execution_intervals.provider, excluded.provider),
+             model = COALESCE(execution_intervals.model, excluded.model),
+             role = COALESCE(execution_intervals.role, excluded.role),
+             stage = COALESCE(execution_intervals.stage, excluded.stage),
+             queue_reason = COALESCE(execution_intervals.queue_reason, excluded.queue_reason),
+             requested_cpu_millis = COALESCE(execution_intervals.requested_cpu_millis, excluded.requested_cpu_millis),
+             requested_mem_mib = COALESCE(execution_intervals.requested_mem_mib, excluded.requested_mem_mib),
+             measured_cpu_millis = CASE
+                 WHEN execution_intervals.measured_cpu_millis IS NULL THEN excluded.measured_cpu_millis
+                 WHEN excluded.measured_cpu_millis IS NULL THEN execution_intervals.measured_cpu_millis
+                 ELSE MAX(execution_intervals.measured_cpu_millis, excluded.measured_cpu_millis) END,
+             measured_mem_mib = CASE
+                 WHEN execution_intervals.measured_mem_mib IS NULL THEN excluded.measured_mem_mib
+                 WHEN excluded.measured_mem_mib IS NULL THEN execution_intervals.measured_mem_mib
+                 ELSE MAX(execution_intervals.measured_mem_mib, excluded.measured_mem_mib) END,
+             started_at_ns = MIN(execution_intervals.started_at_ns, excluded.started_at_ns),
+             last_observed_at_ns = MAX(execution_intervals.last_observed_at_ns, excluded.last_observed_at_ns),
+             finished_at_ns = CASE WHEN execution_intervals.status_rank >= 20
+                 THEN execution_intervals.finished_at_ns ELSE excluded.finished_at_ns END,
+             end_reason = CASE WHEN execution_intervals.status_rank >= 20
+                 THEN execution_intervals.end_reason ELSE excluded.end_reason END,
+             failure_category = CASE WHEN execution_intervals.status_rank >= 20
+                 THEN execution_intervals.failure_category ELSE excluded.failure_category END,
+             status_rank = MAX(execution_intervals.status_rank, excluded.status_rank)
+         WHERE execution_intervals.kitchen_id = excluded.kitchen_id
+           AND execution_intervals.repo = excluded.repo",
+    )
+    .bind(interval_id)
+    .bind(&e.parent_interval_id)
+    .bind(&e.kitchen_id)
+    .bind(&e.repo)
+    .bind(&e.feature)
+    .bind(&e.workstream_id)
+    .bind(&e.contribution_id)
+    .bind(&e.run_id)
+    .bind(e.attempt)
+    .bind(kind)
+    .bind(runtime)
+    .bind(payload_str(e, "worker"))
+    .bind(payload_str(e, "claim_name"))
+    .bind(payload_str(e, "claim_uid"))
+    .bind(payload_str(e, "slot"))
+    .bind(payload_str(e, "agent"))
+    .bind(payload_str(e, "provider"))
+    .bind(payload_str(e, "model"))
+    .bind(payload_str(e, "role"))
+    .bind(payload_str(e, "stage"))
+    .bind(payload_str(e, "queue_reason"))
+    .bind(payload_i64(e, "requested_cpu_millis"))
+    .bind(payload_i64(e, "requested_mem_mib"))
+    .bind(payload_i64(e, "measured_cpu_millis"))
+    .bind(payload_i64(e, "measured_mem_mib"))
+    .bind(e.source_time_ns)
+    .bind(finished)
+    .bind(terminal.then(|| payload_str(e, "end_reason")).flatten())
+    .bind(terminal.then(|| payload_str(e, "failure_category")).flatten())
+    .bind(rank)
+    .bind(explicit_kind.is_some())
+    .bind(payload_str(e, "runtime").is_some())
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() > 0)
+}
+
+async fn project_claim(
+    conn: &mut SqliteConnection,
+    e: &ControllerEvent,
+    claim_uid: &str,
+) -> Result<bool, order_up_core::OrderUpError> {
+    let res = sqlx::query(
+        "INSERT INTO worker_claims
+         (claim_uid, claim_name, kitchen_id, repo, run_id, attempt, interval_id, worker, slot,
+          lease_expires_at_ns, first_observed_at_ns, last_observed_at_ns, released_at_ns)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(claim_uid) DO UPDATE SET
+             claim_name = COALESCE(worker_claims.claim_name, excluded.claim_name),
+             run_id = COALESCE(worker_claims.run_id, excluded.run_id),
+             attempt = COALESCE(worker_claims.attempt, excluded.attempt),
+             interval_id = COALESCE(worker_claims.interval_id, excluded.interval_id),
+             worker = COALESCE(worker_claims.worker, excluded.worker),
+             slot = COALESCE(worker_claims.slot, excluded.slot),
+             lease_expires_at_ns = CASE
+                 WHEN worker_claims.lease_expires_at_ns IS NULL THEN excluded.lease_expires_at_ns
+                 WHEN excluded.lease_expires_at_ns IS NULL THEN worker_claims.lease_expires_at_ns
+                 ELSE MAX(worker_claims.lease_expires_at_ns, excluded.lease_expires_at_ns) END,
+             first_observed_at_ns = MIN(worker_claims.first_observed_at_ns, excluded.first_observed_at_ns),
+             last_observed_at_ns = MAX(worker_claims.last_observed_at_ns, excluded.last_observed_at_ns),
+             released_at_ns = COALESCE(worker_claims.released_at_ns, excluded.released_at_ns)
+         WHERE worker_claims.kitchen_id = excluded.kitchen_id
+           AND worker_claims.repo = excluded.repo",
+    )
+    .bind(claim_uid)
+    .bind(payload_str(e, "claim_name"))
+    .bind(&e.kitchen_id)
+    .bind(&e.repo)
+    .bind(&e.run_id)
+    .bind(e.attempt)
+    .bind(&e.interval_id)
+    .bind(payload_str(e, "worker"))
+    .bind(payload_str(e, "slot"))
+    .bind(payload_i64(e, "lease_expires_at_ns"))
+    .bind(e.source_time_ns)
+    .bind(e.source_time_ns)
+    .bind((e.kind == EventKind::End).then_some(e.source_time_ns))
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// A freshly minted observer token. The plaintext is returned once; only its
+/// SHA-256 digest is stored.
+#[derive(Debug, Clone, Serialize)]
+pub struct MintedObserverToken {
+    pub token: String,
+    pub scope: ObserverScope,
+}
+
+pub(crate) async fn mint_token(
+    conn: &mut SqliteConnection,
+    observer: Observer,
+    repo: &str,
+    run_id: Option<&str>,
+    created_at: &str,
+) -> Result<MintedObserverToken, order_up_core::OrderUpError> {
+    let repo = repo.trim();
+    let run_id = run_id.map(str::trim).filter(|r| !r.is_empty());
+    if repo.is_empty()
+        || repo.len() > MAX_FIELD_CHARS
+        || run_id.is_some_and(|r| r.len() > MAX_FIELD_CHARS)
+    {
+        return Err(order_up_core::OrderUpError::InvalidInput(
+            "observer tokens need a repository (and at most a short run id)".to_owned(),
+        ));
+    }
+    let kitchen_id: String =
+        sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    let token = format!("oue_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO controller_event_tokens (token_hash, observer, kitchen_id, repo, run_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(token_hash(&token))
+    .bind(observer.as_str())
+    .bind(&kitchen_id)
+    .bind(repo)
+    .bind(run_id)
+    .bind(created_at)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(MintedObserverToken {
+        token,
+        scope: ObserverScope {
+            kitchen_id,
+            repo: Some(repo.to_owned()),
+            observer: Some(observer),
+            run_id: run_id.map(str::to_owned),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Reads (read-only pool)
+// ---------------------------------------------------------------------------
+
+/// This kitchen's immutable identity, or `None` before migration 0018.
+pub async fn kitchen_id(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
+    let mut conn = pool.acquire().await?;
+    if !has_table(&mut conn, "kitchen_identity").await? {
+        return Ok(None);
+    }
+    sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Resolve a bearer token to its scope. Revoked, unknown and other-kitchen
+/// tokens resolve to `None`.
+pub async fn resolve_observer_token(
+    pool: &SqlitePool,
+    token: &str,
+) -> sqlx::Result<Option<ObserverScope>> {
+    let mut conn = pool.acquire().await?;
+    if token.is_empty() || !has_table(&mut conn, "controller_event_tokens").await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT t.observer, t.kitchen_id, t.repo, t.run_id
+         FROM controller_event_tokens t JOIN kitchen_identity k ON k.kitchen_id = t.kitchen_id
+         WHERE t.token_hash = ? AND t.revoked_at IS NULL",
+    )
+    .bind(token_hash(token))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let observer: String = row.try_get("observer")?;
+    Ok(Observer::parse(&observer).map(|observer| ObserverScope {
+        kitchen_id: row.get("kitchen_id"),
+        repo: Some(row.get("repo")),
+        observer: Some(observer),
+        run_id: row.get("run_id"),
+    }))
+}
+
+/// A bounded interval window. Every interval crossing either edge is
+/// returned with its own, unclamped timestamps.
+#[derive(Debug, Clone)]
+pub struct IntervalQuery {
+    pub from_ns: i64,
+    pub to_ns: i64,
+    pub repo: Option<String>,
+    pub run_id: Option<String>,
+    pub limit: Option<i64>,
+    pub now_ns: i64,
+    pub stale_after_ns: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntervalState {
+    /// No end yet and observed within the stale threshold.
+    #[default]
+    Open,
+    /// An end event arrived.
+    Finished,
+    /// No end and no observation within the stale threshold.
+    Stale,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct IntervalRow {
+    pub interval_id: String,
+    pub parent_interval_id: Option<String>,
+    pub kitchen_id: String,
+    pub repo: String,
+    pub feature: Option<String>,
+    pub workstream_id: Option<String>,
+    pub contribution_id: Option<String>,
+    pub run_id: Option<String>,
+    pub attempt: Option<i64>,
+    pub kind: String,
+    pub runtime: String,
+    pub worker: Option<String>,
+    pub claim_name: Option<String>,
+    pub claim_uid: Option<String>,
+    pub slot: Option<String>,
+    pub agent: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub role: Option<String>,
+    pub stage: Option<String>,
+    pub queue_reason: Option<String>,
+    pub requested_cpu_millis: Option<i64>,
+    pub requested_mem_mib: Option<i64>,
+    pub measured_cpu_millis: Option<i64>,
+    pub measured_mem_mib: Option<i64>,
+    pub started_at_ns: i64,
+    pub finished_at_ns: Option<i64>,
+    pub last_observed_at_ns: i64,
+    pub end_reason: Option<String>,
+    pub failure_category: Option<String>,
+    pub status_rank: i64,
+    #[sqlx(skip)]
+    pub state: IntervalState,
+}
+
+impl IntervalRow {
+    /// Finished intervals end at `finished_at_ns`; open and stale ones at their
+    /// last observation, never at "now".
+    fn end_ns(&self) -> i64 {
+        self.finished_at_ns.unwrap_or(self.last_observed_at_ns)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntervalPage {
+    pub from_ns: i64,
+    pub to_ns: i64,
+    /// Matching intervals in the window.
+    pub total: i64,
+    /// Matching intervals left out by `limit`.
+    pub omitted: i64,
+    /// Elapsed time covered by the union of the returned intervals.
+    pub wall_clock_ns: i64,
+    /// Summed duration of returned intervals with no returned children, so a
+    /// parent is never counted on top of its children.
+    pub leaf_cumulative_ns: i64,
+    pub intervals: Vec<IntervalRow>,
+}
+
+pub async fn query_intervals(
+    pool: &SqlitePool,
+    q: &IntervalQuery,
+) -> Result<IntervalPage, order_up_core::OrderUpError> {
+    if q.from_ns < 0 || q.to_ns < q.from_ns || q.to_ns - q.from_ns > MAX_WINDOW_NS {
+        return Err(order_up_core::OrderUpError::InvalidInput(
+            "need 0 <= from_ns <= to_ns and a window of at most 31 days".to_owned(),
+        ));
+    }
+    let limit = q.limit.unwrap_or(200).clamp(1, MAX_INTERVAL_LIMIT);
+    let repo = q.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let run_id = q.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    if !has_table(&mut conn, "execution_intervals")
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(IntervalPage {
+            from_ns: q.from_ns,
+            to_ns: q.to_ns,
+            total: 0,
+            omitted: 0,
+            wall_clock_ns: 0,
+            leaf_cumulative_ns: 0,
+            intervals: Vec::new(),
+        });
+    }
+    const WHERE: &str = "WHERE started_at_ns <= ?1
+           AND (finished_at_ns IS NULL OR finished_at_ns >= ?2)
+           AND (?3 IS NULL OR repo = ?3)
+           AND (?4 IS NULL OR run_id = ?4)";
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM execution_intervals {WHERE}"
+    )))
+    .bind(q.to_ns)
+    .bind(q.from_ns)
+    .bind(repo)
+    .bind(run_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut intervals: Vec<IntervalRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM execution_intervals {WHERE}
+         ORDER BY started_at_ns, interval_id LIMIT ?5"
+    )))
+    .bind(q.to_ns)
+    .bind(q.from_ns)
+    .bind(repo)
+    .bind(run_id)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    for row in &mut intervals {
+        row.state = if row.finished_at_ns.is_some() {
+            IntervalState::Finished
+        } else if q.now_ns.saturating_sub(row.last_observed_at_ns) > q.stale_after_ns {
+            IntervalState::Stale
+        } else {
+            IntervalState::Open
+        };
+    }
+    let (wall_clock_ns, leaf_cumulative_ns) = durations(&intervals);
+    Ok(IntervalPage {
+        from_ns: q.from_ns,
+        to_ns: q.to_ns,
+        omitted: total - intervals.len() as i64,
+        total,
+        wall_clock_ns,
+        leaf_cumulative_ns,
+        intervals,
+    })
+}
+
+/// Wall-clock union and leaf-only cumulative duration of `rows`.
+fn durations(rows: &[IntervalRow]) -> (i64, i64) {
+    let parents: BTreeSet<&str> = rows
+        .iter()
+        .filter_map(|r| r.parent_interval_id.as_deref())
+        .collect();
+    let leaf = rows
+        .iter()
+        .filter(|r| !parents.contains(r.interval_id.as_str()))
+        .map(|r| (r.end_ns() - r.started_at_ns).max(0))
+        .sum();
+    let mut spans: Vec<(i64, i64)> = rows.iter().map(|r| (r.started_at_ns, r.end_ns())).collect();
+    spans.sort_unstable();
+    let mut wall = 0;
+    let mut current: Option<(i64, i64)> = None;
+    for (start, end) in spans {
+        match current {
+            Some((s, e)) if start <= e => current = Some((s, e.max(end))),
+            Some((s, e)) => {
+                wall += (e - s).max(0);
+                current = Some((start, end));
+            }
+            None => current = Some((start, end)),
+        }
+    }
+    if let Some((s, e)) = current {
+        wall += (e - s).max(0);
+    }
+    (wall, leaf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(extra: Value) -> Value {
+        let mut base = serde_json::json!({
+            "schema_version": 1,
+            "observer": "gate",
+            "kind": "start",
+            "source_event_id": "e-1",
+            "interval_id": "i-1",
+            "kitchen_id": "k",
+            "repo": "tee8z/order-up",
+            "source_time_ns": 10,
+        });
+        if let (Value::Object(b), Value::Object(e)) = (&mut base, extra) {
+            b.extend(e);
+        }
+        base
+    }
+
+    fn decode(v: Value) -> Result<Vec<ControllerEvent>, EventError> {
+        decode_batch(serde_json::json!({ "events": [v] }).to_string().as_bytes())
+    }
+
+    #[test]
+    fn redacts_secrets_tokens_urls_and_env_pairs() {
+        let raw = "GITHUB_TOKEN=ghp_abcdefghijklmnop1234 password: hunter2 \
+                   Authorization: Bearer abc.def https://user:pw@example.com/x \
+                   AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE \
+                   sha 0123456789abcdef0123456789abcdef01234567 plain words";
+        let out = redact_text(raw);
+        for secret in [
+            "ghp_abcdefghijklmnop1234",
+            "hunter2",
+            "abc.def",
+            "user:pw",
+            "AKIAABCDEFGHIJKLMNOP",
+            "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert!(out.contains("GITHUB_TOKEN=[REDACTED]"));
+        assert!(out.contains("https://[REDACTED]@example.com/x"));
+        assert!(out.contains("0123456789abcdef0123456789abcdef01234567"));
+        assert!(out.contains("plain words"));
+    }
+
+    #[test]
+    fn payload_allowlist_drops_unknown_fields_and_redacts_text() {
+        let events = decode(event(serde_json::json!({
+            "payload": {
+                "env": {"GITHUB_TOKEN": "ghp_abcdefghijklmnop1234"},
+                "prompt": "write the code",
+                "logs": "x".repeat(100),
+                "worker": "pod-a",
+                "message": "failed with API_KEY=sk-live-abcdefghijk",
+                "interval_kind": "verify",
+            }
+        })))
+        .unwrap();
+        let p = &events[0].payload;
+        assert!(!p.contains_key("env") && !p.contains_key("prompt") && !p.contains_key("logs"));
+        assert_eq!(p["worker"], "pod-a");
+        assert_eq!(p["message"], "failed with API_KEY=[REDACTED]");
+        assert!(!events[0].payload_json.contains("sk-live"));
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_bad_fields_and_oversized_batches() {
+        assert_eq!(
+            decode(event(serde_json::json!({"schema_version": 99}))),
+            Err(EventError::UnsupportedSchema(99))
+        );
+        assert!(matches!(
+            decode(event(serde_json::json!({"repo": "  "}))),
+            Err(EventError::Invalid(_))
+        ));
+        assert!(matches!(
+            decode(event(serde_json::json!({"interval_id": null}))),
+            Err(EventError::Invalid(_))
+        ));
+        assert!(matches!(
+            decode(event(serde_json::json!({"surprise": 1}))),
+            Err(EventError::Invalid(_))
+        ));
+        assert!(matches!(
+            decode(event(
+                serde_json::json!({"payload": {"interval_kind": "nap"}})
+            )),
+            Err(EventError::Invalid(_))
+        ));
+        assert!(matches!(
+            decode(event(
+                serde_json::json!({"observer": "agent", "run_id": "r",
+                "payload": {"test_cases": []}})
+            )),
+            Err(EventError::Invalid(_))
+        ));
+        assert!(matches!(decode_batch(b"{"), Err(EventError::Malformed(_))));
+        let many: Vec<Value> = (0..=MAX_BATCH)
+            .map(|_| event(serde_json::json!({})))
+            .collect();
+        assert!(matches!(
+            decode_batch(Value::Array(many).to_string().as_bytes()),
+            Err(EventError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn hash_ignores_key_order_and_event_id_is_stable_per_observer_source() {
+        let a = decode(event(
+            serde_json::json!({"payload": {"worker": "w", "slot": "s"}}),
+        ))
+        .unwrap();
+        let b = decode(event(
+            serde_json::json!({"payload": {"slot": "s", "worker": "w"}}),
+        ))
+        .unwrap();
+        assert_eq!(a[0].payload_hash, b[0].payload_hash);
+        assert_eq!(a[0].event_id, b[0].event_id);
+        let c = decode(event(serde_json::json!({"payload": {"worker": "other"}}))).unwrap();
+        assert_ne!(a[0].payload_hash, c[0].payload_hash);
+        let d = decode(event(serde_json::json!({"observer": "verifier"}))).unwrap();
+        assert_ne!(a[0].event_id, d[0].event_id);
+    }
+
+    #[test]
+    fn authorize_enforces_kitchen_repo_observer_and_run_scope() {
+        let e = &decode(event(serde_json::json!({"run_id": "run-1"}))).unwrap()[0];
+        let owner = ObserverScope::owner("k".to_owned());
+        assert!(e.authorize(&owner).is_ok());
+        assert!(e
+            .authorize(&ObserverScope::owner("other".to_owned()))
+            .is_err());
+        let scoped = |repo: &str, observer, run: Option<&str>| ObserverScope {
+            kitchen_id: "k".to_owned(),
+            repo: Some(repo.to_owned()),
+            observer: Some(observer),
+            run_id: run.map(str::to_owned),
+        };
+        assert!(e
+            .authorize(&scoped("tee8z/order-up", Observer::Gate, Some("run-1")))
+            .is_ok());
+        assert!(e
+            .authorize(&scoped("tee8z/other", Observer::Gate, None))
+            .is_err());
+        assert!(e
+            .authorize(&scoped("tee8z/order-up", Observer::Verifier, None))
+            .is_err());
+        assert!(e
+            .authorize(&scoped("tee8z/order-up", Observer::Gate, Some("run-2")))
+            .is_err());
+    }
+
+    fn row(id: &str, parent: Option<&str>, start: i64, end: Option<i64>) -> IntervalRow {
+        IntervalRow {
+            interval_id: id.to_owned(),
+            parent_interval_id: parent.map(str::to_owned),
+            kitchen_id: "k".to_owned(),
+            repo: "r".to_owned(),
+            feature: None,
+            workstream_id: None,
+            contribution_id: None,
+            run_id: None,
+            attempt: None,
+            kind: "run".to_owned(),
+            runtime: "local".to_owned(),
+            worker: None,
+            claim_name: None,
+            claim_uid: None,
+            slot: None,
+            agent: None,
+            provider: None,
+            model: None,
+            role: None,
+            stage: None,
+            queue_reason: None,
+            requested_cpu_millis: None,
+            requested_mem_mib: None,
+            measured_cpu_millis: None,
+            measured_mem_mib: None,
+            started_at_ns: start,
+            finished_at_ns: end,
+            last_observed_at_ns: end.unwrap_or(start + 5),
+            end_reason: None,
+            failure_category: None,
+            status_rank: 0,
+            state: IntervalState::Open,
+        }
+    }
+
+    #[test]
+    fn durations_union_wall_clock_and_count_leaves_only() {
+        let rows = vec![
+            row("p", None, 0, Some(600)),
+            row("a", Some("p"), 0, Some(600)),
+            row("b", Some("p"), 0, Some(600)),
+            row("gap", None, 1_000, Some(1_100)),
+            row("open", None, 1_050, None),
+        ];
+        let (wall, leaf) = durations(&rows);
+        assert_eq!(wall, 600 + 100);
+        assert_eq!(leaf, 600 + 600 + 100 + 5);
+        assert_eq!(durations(&[]), (0, 0));
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

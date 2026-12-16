@@ -2075,6 +2075,37 @@ impl OrderUpWriteDb {
         }
         Ok(receipt)
     }
+
+    /// Appends a validated, authorized batch of controller events and applies
+    /// their interval, claim, capacity and test-case projections atomically.
+    #[sole_writer::write(conn, now)]
+    pub async fn ingest_controller_events(
+        &self,
+        kitchen_id: String,
+        events: Vec<crate::controller_events::ControllerEvent>,
+    ) -> std::result::Result<crate::controller_events::BatchAck, OrderWriteError> {
+        let received_at_ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
+        Ok(crate::controller_events::ingest(conn, &kitchen_id, &events, received_at_ns).await?)
+    }
+
+    /// Mints a scoped observer bearer token for `POST /api/v1/events`.
+    #[sole_writer::write(conn, now)]
+    pub async fn mint_observer_token(
+        &self,
+        observer: crate::controller_events::Observer,
+        repo: String,
+        run_id: Option<String>,
+    ) -> std::result::Result<crate::controller_events::MintedObserverToken, OrderWriteError> {
+        let created_at = format_utc_seconds(now);
+        Ok(crate::controller_events::mint_token(
+            conn,
+            observer,
+            &repo,
+            run_id.as_deref(),
+            &created_at,
+        )
+        .await?)
+    }
 }
 
 async fn run_write_migrations(conn: &mut sqlx::SqliteConnection) -> Result<()> {
@@ -2094,11 +2125,12 @@ async fn run_write_migrations(conn: &mut sqlx::SqliteConnection) -> Result<()> {
             "database already contains order up tables without _sqlx_migrations; run `order-up migrate adopt-baseline` first"
         );
     }
-    if let Some(migrator) = later_migrator(conn).await? {
-        migrator.run(conn).await?;
+    if let Some(migrator) = later_migrator(&mut *conn).await? {
+        migrator.run(&mut *conn).await?;
     } else {
-        MIGRATOR.run(conn).await?;
+        MIGRATOR.run(&mut *conn).await?;
     }
+    crate::controller_events::ensure_kitchen_identity(conn).await?;
     Ok(())
 }
 

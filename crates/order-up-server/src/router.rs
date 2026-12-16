@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use order_up_board::web::host_name;
 
-use crate::actor::VerifiedHost;
+use crate::actor::{VerifiedHost, VerifiedObserverScope};
 use crate::state::AppState;
 use crate::{api, fleet, metrics, pages, sse};
 
@@ -158,7 +158,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/signals", get(api::signals))
         .route("/api/v1/builder", get(api::builder))
-        .route("/api/v1/health", get(pages::health::json))
+        .route("/api/v1/health", get(api::health_json))
+        .route("/api/v1/kitchen", get(api::kitchen_identity))
+        .route("/api/v1/events", post(api::ingest_controller_events))
+        .route("/api/v1/events/tokens", post(api::mint_observer_token))
+        .route("/api/v1/intervals", get(api::query_intervals))
         .route("/api/v1/tests", get(api::tests_health))
         .route("/api/v1/land-queue", get(api::land_queue))
         .route(
@@ -234,7 +238,7 @@ async fn known_host(State(state): State<AppState>, mut request: Request, next: N
 /// local-API guards (`403`) on every non-safe method once `--read-write` is active.
 async fn write_security_guard(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -260,6 +264,53 @@ async fn write_security_guard(
 
     let path = request.uri().path();
     let headers = request.headers();
+
+    if path == "/api/v1/events"
+        && *request.method() == Method::POST
+        && headers.contains_key(header::AUTHORIZATION)
+    {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                let (scheme, rest) = raw.split_once(' ')?;
+                scheme
+                    .eq_ignore_ascii_case("bearer")
+                    .then(|| rest.trim())
+                    .filter(|t| !t.is_empty())
+            });
+        let Some(token) = token else {
+            state.metrics.inc_rejected_csrf();
+            return (
+                StatusCode::FORBIDDEN,
+                "invalid Authorization bearer header for controller events\n",
+            )
+                .into_response();
+        };
+        match order_up_db::controller_events::resolve_observer_token(state.db.readers(), token)
+            .await
+        {
+            Ok(Some(scope)) => {
+                request
+                    .extensions_mut()
+                    .insert(VerifiedObserverScope(scope));
+                return next.run(request).await;
+            }
+            Ok(None) => {
+                state.metrics.inc_rejected_csrf();
+                return (StatusCode::FORBIDDEN, "unknown or revoked observer token\n")
+                    .into_response();
+            }
+            Err(_) => {
+                state.metrics.inc_errors();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to verify observer token\n",
+                )
+                    .into_response();
+            }
+        }
+    }
 
     if path.starts_with("/api/v1/") {
         if let Err(reason) =

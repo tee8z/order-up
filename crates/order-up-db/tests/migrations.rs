@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (0003..=0017) and confirm status + tables.
+    // Now apply remaining migrations (0003..=0018) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 17);
+    assert_eq!(applied.len(), 18);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -243,6 +243,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[14]["version"], 15);
     assert_eq!(applied[15]["version"], 16);
     assert_eq!(applied[16]["version"], 17);
+    assert_eq!(applied[17]["version"], 18);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -256,7 +257,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 17);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 18);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -473,7 +474,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 17);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 18);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -605,7 +606,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 17);
+    assert_eq!(applied.len(), 18);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -623,6 +624,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[14]["version"], 15);
     assert_eq!(applied[15]["version"], 16);
     assert_eq!(applied[16]["version"], 17);
+    assert_eq!(applied[17]["version"], 18);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -858,7 +860,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 17);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 18);
 }
 
 #[tokio::test]
@@ -1172,7 +1174,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 17);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 18);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1308,4 +1310,181 @@ async fn phase_telemetry_caps_batch_and_prunes_old_and_excess_rows() {
         .await
         .unwrap();
     assert_eq!(summary_after.recorded_phases, 10);
+}
+
+#[tokio::test]
+async fn migration_0018_controller_events_up_down_and_n_minus_1_compatible() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("controller_events_0018.sqlite3");
+
+    // 1. Migrate to 17 (N-1): pre-0018 reads gracefully return empty/None.
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: Some(17),
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        assert_eq!(
+            order_up_db::controller_events::kitchen_id(&pool)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            order_up_db::controller_events::resolve_observer_token(&pool, "oue_missing")
+                .await
+                .unwrap(),
+            None
+        );
+        let page = order_up_db::controller_events::query_intervals(
+            &pool,
+            &order_up_db::controller_events::IntervalQuery {
+                from_ns: 0,
+                to_ns: 1_000,
+                repo: None,
+                run_id: None,
+                limit: None,
+                now_ns: 1_000,
+                stale_after_ns: 500,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total, 0);
+        pool.close().await;
+    }
+
+    // 2. Migrate up to 18: verify tables, seeded UUIDv4 kitchen_id, and additive columns.
+    let up = execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(up["applied"].as_array().unwrap().len(), 18);
+
+    {
+        let mut conn = connect_rw(&db_path).await;
+        let kid: String =
+            sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        let parsed = uuid::Uuid::parse_str(&kid).expect("seeded kitchen_id must be a UUID");
+        assert_eq!(parsed.get_version_num(), 4);
+
+        for table in [
+            "kitchen_identity",
+            "controller_events",
+            "controller_event_conflicts",
+            "execution_intervals",
+            "worker_claims",
+            "capacity_samples",
+            "test_case_results",
+            "controller_event_tokens",
+        ] {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+            )
+            .bind(table)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert!(exists, "0018 must create table {table}");
+        }
+
+        // Additive columns exist and N-1 NULL claim_id inserts remain allowed while
+        // non-NULL claim_id enforces deduplication.
+        for (table, col) in [
+            ("verification_receipts", "claim_id"),
+            ("eval_runs", "suite_version"),
+            ("eval_runs", "suite_hash"),
+            ("eval_trials", "score"),
+            ("rounds", "reviewer_model"),
+        ] {
+            let has_col: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+            )
+            .bind(table)
+            .bind(col)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert!(has_col, "0018 must add {table}.{col}");
+        }
+
+        // Two legacy rows with NULL claim_id are accepted (N-1 compatible).
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO verification_receipts
+                 (target_id, repository, base_sha, commit_sha, tree_sha, policy_hash, profile_hash,
+                  tier, source, verified_at)
+                 VALUES ('t', 'o/r', 'b', 'c', 'tr', 'p', 'pr', 'pr', 'pipeline', '2026-12-15T00:00:00Z')",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        // Duplicate non-NULL claim_id on same receipt identity is rejected by unique index.
+        sqlx::query(
+            "INSERT INTO verification_receipts
+             (target_id, repository, base_sha, commit_sha, tree_sha, policy_hash, profile_hash,
+              tier, source, verified_at, claim_id)
+             VALUES ('t', 'o/r', 'b', 'c', 'tr', 'p', 'pr', 'pr', 'pipeline', '2026-12-15T00:00:00Z', 'claim-1')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let dup = sqlx::query(
+            "INSERT INTO verification_receipts
+             (target_id, repository, base_sha, commit_sha, tree_sha, policy_hash, profile_hash,
+              tier, source, verified_at, claim_id)
+             VALUES ('t', 'o/r', 'b', 'c', 'tr', 'p', 'pr', 'pr', 'pipeline', '2026-12-15T00:00:01Z', 'claim-2')",
+        )
+        .execute(&mut conn)
+        .await;
+        assert!(
+            dup.is_err(),
+            "partial unique index must deduplicate non-NULL claim_id receipts"
+        );
+    }
+
+    // 3. Roll back 18 -> 17 cleanly.
+    execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(17),
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let mut conn = connect_rw(&db_path).await;
+    for table in [
+        "kitchen_identity",
+        "controller_events",
+        "execution_intervals",
+    ] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+        )
+        .bind(table)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(!exists, "0018 down must drop {table}");
+    }
 }

@@ -15,7 +15,7 @@ use order_up_core::OrderUpError;
 use order_up_db::OrderLookup;
 use serde::{Deserialize, Serialize};
 
-use crate::actor::Actor;
+use crate::actor::{Actor, EventCaller};
 use crate::signals::collect_signals;
 use crate::state::AppState;
 
@@ -2195,6 +2195,180 @@ pub async fn usage(
 
     match state.db.usage_report(target, limit).await {
         Ok((summary, sessions)) => json_ok(UsageResponse { summary, sessions }),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HealthApiQuery {
+    pub hours: Option<u32>,
+}
+
+/// `GET /api/v1/health` — builder/controller health JSON with additive `kitchen_id`.
+pub async fn health_json(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<HealthApiQuery>,
+) -> Response {
+    let report = state.order_up_health(query.hours).await;
+    let kitchen = order_up_db::controller_events::kitchen_id(state.db.readers())
+        .await
+        .ok()
+        .flatten();
+    let mut value = match serde_json::to_value(&report) {
+        Ok(v) => v,
+        Err(err) => return api_error(&state, OrderUpError::InvalidData(err.to_string())),
+    };
+    if let (Some(obj), Some(kid)) = (value.as_object_mut(), kitchen) {
+        obj.insert("kitchen_id".to_owned(), serde_json::Value::String(kid));
+    }
+    json_ok(value)
+}
+
+/// `GET /api/v1/kitchen` — returns this kitchen's immutable UUIDv4 identity.
+pub async fn kitchen_identity(_actor: Actor, State(state): State<AppState>) -> Response {
+    match order_up_db::controller_events::kitchen_id(state.db.readers()).await {
+        Ok(Some(kitchen_id)) => json_ok(serde_json::json!({
+            "kitchen_id": kitchen_id,
+            "schema_version": order_up_db::controller_events::SCHEMA_VERSION,
+        })),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound("kitchen identity not initialized".to_owned()),
+        ),
+        Err(err) => api_error(&state, OrderUpError::Database(err.to_string())),
+    }
+}
+
+fn event_error_response(err: order_up_db::controller_events::EventError) -> Response {
+    use order_up_db::controller_events::EventError;
+    let status = match &err {
+        EventError::Malformed(_) => StatusCode::BAD_REQUEST,
+        EventError::UnsupportedSchema(_) | EventError::Invalid(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        EventError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        EventError::Forbidden(_) => StatusCode::FORBIDDEN,
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/events` — batched, scoped, allowlisted and redacted event ingestion.
+pub async fn ingest_controller_events(
+    caller: EventCaller,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let events = match order_up_db::controller_events::decode_batch(&body) {
+        Ok(events) => events,
+        Err(err) => return event_error_response(err),
+    };
+    let scope = match caller {
+        EventCaller::Observer(scope) => scope,
+        EventCaller::Owner { .. } => {
+            match order_up_db::controller_events::kitchen_id(state.db.readers()).await {
+                Ok(Some(kid)) => order_up_db::controller_events::ObserverScope::owner(kid),
+                Ok(None) => {
+                    return api_error(
+                        &state,
+                        OrderUpError::NotFound("kitchen identity not initialized".to_owned()),
+                    )
+                }
+                Err(err) => return api_error(&state, OrderUpError::Database(err.to_string())),
+            }
+        }
+    };
+    for event in &events {
+        if let Err(err) = event.authorize(&scope) {
+            return event_error_response(err);
+        }
+    }
+    state.metrics.inc_writes();
+    match writer
+        .ingest_controller_events(scope.kitchen_id, events)
+        .await
+    {
+        Ok(ack) => json_ok(ack),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MintObserverTokenRequest {
+    pub observer: order_up_db::controller_events::Observer,
+    pub repo: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// `POST /api/v1/events/tokens` — owner-only minting of scoped observer bearer tokens.
+pub async fn mint_observer_token(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(req): Json<MintObserverTokenRequest>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    match writer
+        .mint_observer_token(req.observer, req.repo, req.run_id)
+        .await
+    {
+        Ok(minted) => json_ok(minted),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IntervalsApiQuery {
+    pub from_ns: i64,
+    pub to_ns: i64,
+    pub repo: Option<String>,
+    pub run_id: Option<String>,
+    pub limit: Option<i64>,
+    pub stale_after_ns: Option<i64>,
+}
+
+const DEFAULT_STALE_AFTER_NS: i64 = 5 * 60 * 1_000_000_000;
+
+/// `GET /api/v1/intervals` — bounded time-range interval query returning unclamped
+/// intervals crossing either window boundary, plus wall-clock union and leaf cumulative
+/// durations.
+pub async fn query_intervals(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<IntervalsApiQuery>,
+) -> Response {
+    let now_ns = state
+        .now()
+        .unix_timestamp_nanos()
+        .clamp(0, i64::MAX as i128) as i64;
+    let q = order_up_db::controller_events::IntervalQuery {
+        from_ns: query.from_ns,
+        to_ns: query.to_ns,
+        repo: query.repo,
+        run_id: query.run_id,
+        limit: query.limit,
+        now_ns,
+        stale_after_ns: query
+            .stale_after_ns
+            .unwrap_or(DEFAULT_STALE_AFTER_NS)
+            .max(1),
+    };
+    match order_up_db::controller_events::query_intervals(state.db.readers(), &q).await {
+        Ok(page) => json_ok(page),
         Err(err) => api_error(&state, err),
     }
 }
