@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: history
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests: {storage: 32Mi}
+---
+# Only the same namespace's mirror can receive traffic from a verifier.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mirror-only
+spec:
+  podSelector:
+    matchLabels: {app: verifier}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: mirror}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+# Protect the destination too. Cold workers can start before their own egress
+# policy has taken effect. A bare podSelector only matches this namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: protect-mirror
+spec:
+  podSelector:
+    matchLabels: {app: mirror}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - {protocol: TCP, port: 8080}
