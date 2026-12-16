@@ -184,6 +184,23 @@ The worker fetches read-only, checks ancestry, reads the base manifest and check
 For branch protection set `status_context` on the target in `projects.toml`. Give only the controller a `GITHUB_TOKEN` with commit status write permission.
 Require that context on the branch. Leave `github_write_enabled` off for a read-only controller that records receipts without publishing statuses.
 
+### Check a verifier image locally
+
+On Linux with Docker and jq, run the following from the repository root with a trusted local image.
+
+```sh
+bash tests/verifier-mirror/run.sh order-up-verifier:local
+```
+
+The script builds a disposable image with a synthetic repository, an anonymous file mirror and three claims.
+Each case runs in a new container without networking or host mounts. It checks the passing and failing stage
+receipts against the requested revisions and policy, then checks that an unrelated repository is refused.
+The script removes the generated image tag on exit. Docker can retain cached layers.
+
+This exercises the verifier binary and its Git mapping. Test the default entrypoint, actual termination message,
+HTTPS trust, namespace isolation and claim cleanup separately in a disposable cluster.
+Never publish this fixture image or use it for real work.
+
 ## Start and verify
 
 For replicated controllers, see [startup recovery and the restore drill](fleet.md#recover-a-controller-on-startup) before enabling `--restore-from`.
