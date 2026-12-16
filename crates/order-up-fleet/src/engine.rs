@@ -13,19 +13,20 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use order_up_core::digest::{
     FleetAnalytics, FleetAnalyticsWindow, FleetReplicaHealth, FleetReplicaStatus, FleetSnapshot,
     FleetSnapshotRows,
 };
 use order_up_core::format_utc_seconds;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::CallerIdentity;
 use crate::config::{EngineConfig, SourceBinding};
-use crate::ltx::{apply_ltx_to_warm_cache, decode_ltx, plan_ltx_catchup};
+use crate::ltx::{apply_ltx_to_work_db, decode_ltx, plan_ltx_catchup, LtxObjectRef};
 use crate::replica::{extract_replica, ReplicaExtract};
 use crate::storage::LtxObjectStore;
 use crate::timeline;
@@ -44,10 +45,42 @@ pub struct FleetMetrics {
     pub auth_rejected_total: AtomicU64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ObjectVersion {
+    Listed(String),
+    Content([u8; 32]),
+}
+
+impl ObjectVersion {
+    fn from_object(obj: &LtxObjectRef, bytes: &[u8]) -> Self {
+        match &obj.version {
+            Some(version) => Self::Listed(version.clone()),
+            None => Self::Content(Sha256::digest(bytes).into()),
+        }
+    }
+}
+
+type VerifiedChain = BTreeMap<String, ObjectVersion>;
+
+fn db_hash(path: &std::path::Path) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            return Ok(hash.finalize().into());
+        }
+        hash.update(&buffer[..len]);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DevReplicaState {
     dev_id: String,
     applied_txid: u64,
+    chain: Arc<VerifiedChain>,
     last_synced_at: Option<OffsetDateTime>,
     last_error: Option<String>,
     repositories: BTreeSet<String>,
@@ -57,6 +90,10 @@ struct DevReplicaState {
 }
 
 impl DevReplicaState {
+    fn mark_sync_failed(&mut self) {
+        self.last_error = Some("replica sync failed".into());
+    }
+
     fn access(&self, caller: &CallerIdentity) -> Option<SourceAccess> {
         if !caller.allowed_developers.contains(&self.dev_id)
             || !self
@@ -117,6 +154,9 @@ pub struct FleetEngine {
     store: Arc<dyn LtxObjectStore>,
     warehouse: FleetWarehouse,
     config: EngineConfig,
+    // Serialize writers to the warm cache. Keep the highest advertised txid
+    // for this process even if identity validation removes the live extract.
+    observed_tips: Mutex<BTreeMap<String, u64>>,
     replicas: RwLock<BTreeMap<String, DevReplicaState>>,
     pub metrics: Arc<FleetMetrics>,
     fixed_now: Option<OffsetDateTime>,
@@ -130,6 +170,7 @@ impl FleetEngine {
             store,
             warehouse,
             config,
+            observed_tips: Mutex::default(),
             replicas: RwLock::new(BTreeMap::new()),
             metrics: Arc::new(FleetMetrics::default()),
             fixed_now: None,
@@ -147,6 +188,7 @@ impl FleetEngine {
             store,
             warehouse,
             config,
+            observed_tips: Mutex::default(),
             replicas: RwLock::new(BTreeMap::new()),
             metrics: Arc::new(FleetMetrics::default()),
             fixed_now: Some(fixed_now),
@@ -179,14 +221,41 @@ impl FleetEngine {
     /// deltas incrementally, refreshes live slices immediately, and flushes
     /// debounced Parquet projections. Returns how many developers updated.
     pub async fn sync_once(&self) -> Result<usize> {
-        let devs = self.store.list_developers().await?;
+        let mut tips = self.observed_tips.lock().await;
+        let prefixes: BTreeSet<_> = match self.store.list_developers().await {
+            Ok(prefixes) => prefixes.into_iter().collect(),
+            Err(error) => {
+                self.metrics
+                    .ltx_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                for state in self.replicas.write().await.values_mut() {
+                    state.mark_sync_failed();
+                }
+                return Err(error);
+            }
+        };
+        // Mark disappearances before waiting on any remaining source's I/O.
+        {
+            let mut replicas = self.replicas.write().await;
+            for source in self.config.sources.bindings() {
+                if !prefixes.contains(&source.prefix) {
+                    if let Some(state) = replicas.get_mut(&source.dev_id) {
+                        self.metrics
+                            .ltx_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        state.mark_sync_failed();
+                    }
+                }
+            }
+        }
         let mut updated_devs = 0usize;
 
-        for prefix in devs {
+        for prefix in prefixes {
             let Some(source) = self.config.sources.get(&prefix) else {
                 continue;
             };
-            match self.sync_developer(source).await {
+            let tip = tips.entry(source.dev_id.clone()).or_default();
+            match self.sync_developer(source, tip).await {
                 Ok(true) => updated_devs += 1,
                 Ok(false) => {}
                 Err(_) => {
@@ -194,7 +263,7 @@ impl FleetEngine {
                         .ltx_errors_total
                         .fetch_add(1, Ordering::Relaxed);
                     if let Some(state) = self.replicas.write().await.get_mut(&source.dev_id) {
-                        state.last_error = Some("replica sync failed".into());
+                        state.mark_sync_failed();
                     }
                 }
             }
@@ -204,39 +273,92 @@ impl FleetEngine {
         Ok(updated_devs)
     }
 
-    async fn sync_developer(&self, source: &SourceBinding) -> Result<bool> {
-        let dev_id = source.dev_id.as_str();
-        let applied_txid = {
-            let guard = self.replicas.read().await;
-            guard.get(dev_id).map_or(0, |s| s.applied_txid)
-        };
-        let available = self.store.list_ltx_files(&source.prefix).await?;
-        let plan = plan_ltx_catchup(applied_txid, &available);
-        if plan.is_empty() {
-            return Ok(false);
+    // A delta may omit the identity page, and unrelated kitchens can emit
+    // identical deltas. Check the entire chain back to the verified snapshot.
+    async fn chain_matches(&self, chain: &VerifiedChain, listing: &[LtxObjectRef]) -> Result<bool> {
+        let mut matched = BTreeSet::new();
+        for obj in listing {
+            let Some(version) = chain.get(&obj.key) else {
+                continue;
+            };
+            ensure!(matched.insert(&obj.key), "duplicate LTX key in listing");
+            let same = match version {
+                ObjectVersion::Listed(id) => obj.version.as_ref() == Some(id),
+                ObjectVersion::Content(_) => {
+                    let raw = self.store.get_listed_object(obj).await?;
+                    ObjectVersion::from_object(obj, &raw) == *version
+                }
+            };
+            if !same {
+                return Ok(false);
+            }
         }
+        Ok(matched.len() == chain.len())
+    }
+
+    async fn sync_developer(&self, source: &SourceBinding, observed_tip: &mut u64) -> Result<bool> {
+        let dev_id = source.dev_id.as_str();
+        let available = self.store.list_ltx_files(&source.prefix).await?;
+        let latest_txid = available
+            .iter()
+            .map(|obj| obj.max_txid)
+            .max()
+            .context("empty replica listing")?;
+        // A shorter listing cannot resolve a previous gap or roll back a
+        // rejected kitchen. Recovery must cover the highest tip we have seen.
+        ensure!(latest_txid >= *observed_tip, "replica listing regressed");
+        *observed_tip = latest_txid;
+        let (applied_txid, prior) = {
+            let guard = self.replicas.read().await;
+            match guard.get(dev_id) {
+                Some(state) if state.last_error.is_some() => (state.applied_txid, None),
+                Some(state) => (state.applied_txid, Some(state.chain.clone())),
+                None => (0, None),
+            }
+        };
+        // Only skip an idle poll after checking for silent source replacement.
+        let (base, mut chain) = match prior {
+            Some(chain) if self.chain_matches(&chain, &available).await? => {
+                if applied_txid == latest_txid {
+                    return Ok(false);
+                }
+                (applied_txid, (*chain).clone())
+            }
+            _ => (0, VerifiedChain::new()),
+        };
+        let plan = plan_ltx_catchup(base, &available);
+        let first = plan.first().context("incomplete LTX chain")?;
 
         let work_path = self.work_db_path(&source.kitchen_id);
         let snap_path = self.snapshot_db_path(&source.kitchen_id);
-        let mut latest_txid = applied_txid;
-
-        for obj in plan {
-            let raw = self.store.get_object(&obj.key).await?;
-            let wp = work_path.clone();
-            let sp = snap_path.clone();
-            let header = tokio::task::spawn_blocking(move || -> Result<_> {
-                let ltx = decode_ltx(&raw)?;
-                apply_ltx_to_warm_cache(&ltx, &wp, &sp)?;
-                Ok(ltx.header)
-            })
-            .await??;
-            latest_txid = header.max_txid;
-            self.metrics
-                .ltx_applied_total
-                .fetch_add(1, Ordering::Relaxed);
+        // A failed attempt may have left arbitrary pages in scratch space.
+        // A snapshot truncates it, a delta starts from the committed image.
+        if first.min_txid == 1 {
+            chain.clear();
+        } else {
+            tokio::fs::copy(&snap_path, &work_path).await?;
         }
 
-        let extract = match extract_replica(source, &snap_path).await {
+        let mut applied_count = 0;
+        for obj in plan {
+            let raw = self.store.get_listed_object(&obj).await?;
+            if obj.max_txid > applied_txid {
+                applied_count += 1;
+            }
+            chain.insert(obj.key.clone(), ObjectVersion::from_object(&obj, &raw));
+            let wp = work_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let ltx = decode_ltx(&raw)?;
+                ensure!(
+                    (ltx.header.min_txid, ltx.header.max_txid) == (obj.min_txid, obj.max_txid),
+                    "LTX header disagrees with listed transaction range"
+                );
+                apply_ltx_to_work_db(&ltx, &wp)
+            })
+            .await??;
+        }
+
+        let extract = match extract_replica(source, &work_path).await {
             Ok(extract) => Arc::new(extract),
             Err(error) => {
                 // A replaced or unidentifiable source invalidates even prior Parquet.
@@ -244,6 +366,25 @@ impl FleetEngine {
                 return Err(error);
             }
         };
+        if applied_txid == latest_txid {
+            // A successful replay confirms identity, but it is not a new write.
+            // Keep the published bytes, sync age, metrics and projections intact.
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                ensure!(
+                    db_hash(&work_path)? == db_hash(&snap_path)?,
+                    "replica changed at the same transaction"
+                );
+                std::fs::remove_file(work_path)?;
+                Ok(())
+            })
+            .await??;
+            if let Some(state) = self.replicas.write().await.get_mut(dev_id) {
+                state.chain = Arc::new(chain);
+                state.last_error = None;
+            }
+            return Ok(false);
+        }
+        tokio::fs::rename(&work_path, &snap_path).await?;
         let mut guard = self.replicas.write().await;
         let previous = guard.get(dev_id);
         let projected = previous.is_some_and(|state| state.projected);
@@ -255,6 +396,7 @@ impl FleetEngine {
             DevReplicaState {
                 dev_id: dev_id.to_owned(),
                 applied_txid: latest_txid,
+                chain: Arc::new(chain),
                 last_synced_at: Some(self.now()),
                 last_error: None,
                 repositories: source.target_repositories.values().cloned().collect(),
@@ -263,6 +405,9 @@ impl FleetEngine {
                 dirty_since,
             },
         );
+        self.metrics
+            .ltx_applied_total
+            .fetch_add(applied_count, Ordering::Relaxed);
         Ok(true)
     }
 

@@ -76,6 +76,8 @@ pub struct LtxFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LtxObjectRef {
     pub key: String,
+    /// Opaque store version from the listing, when available.
+    pub version: Option<String>,
     pub level: u32,
     pub min_txid: u64,
     pub max_txid: u64,
@@ -110,6 +112,7 @@ pub fn parse_ltx_object_key(key: &str) -> Option<LtxObjectRef> {
         .unwrap_or(0);
     Some(LtxObjectRef {
         key: key.to_owned(),
+        version: None,
         level,
         min_txid,
         max_txid,
@@ -120,17 +123,14 @@ pub fn parse_ltx_object_key(key: &str) -> Option<LtxObjectRef> {
 /// replica from `applied_txid` (`0` = empty) to the latest available `max_txid`.
 ///
 /// Prefers compacted higher-level files that jump further ahead when catching up,
-/// then trails level-0 incremental files for low-latency live updates.
+/// then trails level-0 incremental files for low-latency live updates. Returns
+/// an empty plan if already current or if any gap prevents reaching the tip.
 pub fn plan_ltx_catchup(applied_txid: u64, available: &[LtxObjectRef]) -> Vec<LtxObjectRef> {
     let mut plan = Vec::new();
     let mut cursor = applied_txid;
     let max_overall = available.iter().map(|r| r.max_txid).max().unwrap_or(0);
-    if cursor >= max_overall {
-        return plan;
-    }
-
-    // Bound iterations defensively against malformed overlapping sets.
-    for _ in 0..=available.len() {
+    // Each chosen range strictly advances the cursor, at most once per object.
+    while cursor < max_overall {
         let next_needed = cursor + 1;
         // Pick an LTX file covering `next_needed` that reaches the furthest `max_txid`,
         // preferring higher compaction level on ties (fewer files to download).
@@ -144,16 +144,10 @@ pub fn plan_ltx_catchup(applied_txid: u64, available: &[LtxObjectRef]) -> Vec<Lt
                     .then_with(|| b.min_txid.cmp(&a.min_txid))
             });
         let Some(chosen) = best else {
-            break;
+            return Vec::new();
         };
-        if chosen.max_txid <= cursor {
-            break;
-        }
         cursor = chosen.max_txid;
         plan.push(chosen.clone());
-        if cursor >= max_overall {
-            break;
-        }
     }
     plan
 }
@@ -466,10 +460,14 @@ pub fn apply_ltx_to_warm_cache(
     work_path: &Path,
     snapshot_path: &Path,
 ) -> Result<()> {
+    apply_ltx_to_work_db(ltx, work_path)?;
+    publish_snapshot_atomically(work_path, snapshot_path)
+}
+
+/// Apply one file to private scratch space. Fleet publishes only after the
+/// complete batch reaches its listed tip and passes identity validation.
+pub(crate) fn apply_ltx_to_work_db(ltx: &LtxFile, work_path: &Path) -> Result<()> {
     if let Some(parent) = work_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(parent) = snapshot_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
@@ -499,9 +497,7 @@ pub fn apply_ltx_to_warm_cache(
     let target_len = u64::from(ltx.header.commit) * page_size;
     file.set_len(target_len)?;
     file.sync_data()?;
-    drop(file);
-
-    publish_snapshot_atomically(work_path, snapshot_path)
+    Ok(())
 }
 
 /// Copies `source_db` into a sibling staging file, fsyncs it, and atomically
@@ -564,6 +560,20 @@ mod tests {
         // Already at txid 6 only fetches txid 7.
         let tail = plan_ltx_catchup(6, std::slice::from_ref(&l0_7));
         assert_eq!(tail, vec![l0_7]);
+    }
+
+    #[test]
+    fn catchup_requires_a_chain_to_the_tip_even_with_a_valid_prefix() {
+        let first = parse_ltx_object_key("1-3.ltx").unwrap();
+        let tail = parse_ltx_object_key("6.ltx").unwrap();
+        let mut listing = vec![first.clone(), tail.clone()];
+        assert!(plan_ltx_catchup(0, &listing).is_empty());
+        assert!(plan_ltx_catchup(2, &listing).is_empty());
+        assert!(plan_ltx_catchup(3, &listing).is_empty());
+
+        let bridge = parse_ltx_object_key("3-5.ltx").unwrap();
+        listing.push(bridge.clone());
+        assert_eq!(plan_ltx_catchup(0, &listing), vec![first, bridge, tail]);
     }
 
     #[test]
