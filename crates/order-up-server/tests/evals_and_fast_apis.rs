@@ -64,6 +64,7 @@ async fn setup_app(read_write: bool) -> (TempDir, AppState, OrderUpWriteDb, Canc
         forecasts: None,
         builder,
         logs_dir: None,
+        bundled_benchmarks: None,
         projects_file: projects_file.is_file().then_some(projects_file),
         fallback_registry: ProjectRegistry::default(),
         limits: Limits::default(),
@@ -428,6 +429,80 @@ async fn partial_builder_watcher_row_is_completed_with_canonical_defaults() {
     cancel.cancel();
 }
 
+async fn eval_preflight(state: &AppState, local: bool) -> Value {
+    let (status, body) =
+        send_json(state, Method::GET, "/api/v1/evals/preflight", local, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn preflight_matches_write_guard_and_rejects_remote_bundles_without_launching() {
+    let (tmp, mut state, db, cancel) = setup_app(true).await;
+    assert_eq!(
+        eval_preflight(&state, true).await["review_eval_blocker"],
+        "controller_disabled"
+    );
+    assert_eq!(
+        eval_preflight(&state, false).await["review_eval_blocker"],
+        "write_access_required"
+    );
+    state.api_write_token = Some("test-token".into());
+    assert_eq!(
+        eval_preflight(&state, true).await["review_eval_blocker"],
+        "write_access_required"
+    );
+    state.api_write_token = None;
+
+    let config = serde_json::from_value(json!({
+        "state": tmp.path().join("remote"),
+        "runtime": "remote",
+        "owner": "example",
+        "repositories": {"order-up": tmp.path().join("never-open-this")}
+    }))
+    .unwrap();
+    let deps =
+        order_up_controller::ControllerDeps::production(config, Arc::new(db.clone())).unwrap();
+    state.controller = Some(Arc::new(order_up_controller::Controller::new(deps)));
+    let ready = eval_preflight(&state, true).await;
+    assert_eq!(ready["actor"], "owner");
+    assert_eq!(ready["reviewer_suite"], "reviewer-eval-v1");
+    assert!(ready["reviewer_cases"].as_u64().unwrap() > 0);
+    assert_eq!(ready.get("review_eval_blocker"), Some(&Value::Null));
+    assert!(ready["benchmark_suites"].as_u64().unwrap() > 0);
+    assert_eq!(ready["benchmark_verifier"], "forge-ci");
+    assert_eq!(ready["benchmark_blocker"], "remote_bundle_unsupported");
+    let (status, response) = send_json(
+        &state,
+        Method::POST,
+        "/api/v1/evals/run",
+        true,
+        Some(json!({"kind":"benchmark", "suite_slug":"order-up-core", "target_id":"order-up"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(response["error"].as_str().unwrap().contains("bundles"));
+    let (_, history) = send_json(&state, Method::GET, "/api/v1/evals/runs", false, None).await;
+    assert_eq!(history["runs"], json!([]));
+
+    db.set_setting(
+        "execution_hold".to_owned(),
+        json!({"enabled":true, "reason":"private note"}),
+    )
+    .await
+    .unwrap();
+    let held = eval_preflight(&state, true).await;
+    assert_eq!(held["review_eval_blocker"], "execution_hold");
+    assert_eq!(held["benchmark_blocker"], "execution_hold");
+    assert!(!held.to_string().contains("private note"));
+    state.writer = None;
+    assert_eq!(
+        eval_preflight(&state, true).await["review_eval_blocker"],
+        "read_only"
+    );
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn launch_eval_run_enforces_local_csrf_guard_and_controller_availability() {
     let (_tmp, state, _write_db, cancel) = setup_app(true).await;
@@ -458,6 +533,35 @@ async fn launch_eval_run_enforces_local_csrf_guard_and_controller_availability()
     cancel.cancel();
 }
 
+async fn assert_provider_denial(state: &AppState, run_id: &str) {
+    use order_up_controller::controller::EvalBlocker;
+    // The permit is released after the terminal write. Avoid racing the next
+    // POST against the supervisor between committing the row and dropping it.
+    let controller = state.controller.as_ref().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while controller.eval_blocker().await.unwrap() == Some(EvalBlocker::RunInProgress) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("eval supervisor did not release the permit");
+    let (status, detail) = send_json(
+        state,
+        Method::GET,
+        &format!("/api/v1/evals/runs/{run_id}"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["run"]["status"], "failed", "{detail}");
+    assert_eq!(
+        detail["run"]["error_message"],
+        "Paseo provider nonexistent-test-provider is unavailable or disabled"
+    );
+    assert_eq!(detail["trials"], json!([]));
+}
+
 #[tokio::test]
 async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
     let (tmp, mut state, write_db, cancel) = setup_app(true).await;
@@ -469,12 +573,17 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
         .unwrap()
         .to_path_buf();
 
-    // Build a Remote-mode controller (uses NoopTracker + RemoteCiVerifier so tests never
-    // depend on external host services or Nix sandbox accounts).
+    // An empty in-memory Buzz provider list gives deterministic provider denial.
+    // No Paseo discovery subprocess or real relay can run in this test.
     let mut cfg: order_up_controller::ControllerConfig = serde_json::from_value(json!({
         "state": tmp.path().join("controller-state"),
         "runtime": "remote",
         "owner": "example",
+        "buzz": {
+            "cli_path": tmp.path().join("unused-buzz"),
+            "channel_id": "00000000-0000-4000-8000-000000000001",
+            "agents": {}
+        },
         "projects_file": repo_root.join("kitchen").join("projects.toml"),
     }))
     .unwrap();
@@ -593,31 +702,7 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
     let run_id = accepted["id"].as_str().unwrap().to_owned();
     assert_eq!(accepted["status"], "running");
 
-    // Wait for background worker to settle to a terminal persisted state.
-    let mut terminal_status = None;
-    for _ in 0..120 {
-        let (st, det) = send_json(
-            &state,
-            Method::GET,
-            &format!("/api/v1/evals/runs/{run_id}"),
-            false,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let cur = det["run"]["status"].as_str().unwrap_or_default().to_owned();
-        if cur != "running" {
-            terminal_status = Some(cur);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        terminal_status.as_deref(),
-        Some("failed"),
-        "eval run {run_id} should settle cleanly to terminal failed status"
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert_provider_denial(&state, &run_id).await;
 
     // Follow-up launch succeeds (proving single-flight permit recovered after terminal write).
     let (status2, accepted2) = send_json(
@@ -630,27 +715,19 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
     .await;
     assert_eq!(status2, StatusCode::ACCEPTED, "{accepted2}");
     let run_id2 = accepted2["id"].as_str().unwrap().to_owned();
-    for _ in 0..120 {
-        let (_, det) = send_json(
-            &state,
-            Method::GET,
-            &format!("/api/v1/evals/runs/{run_id2}"),
-            false,
-            None,
-        )
-        .await;
-        if det["run"]["status"].as_str() != Some("running") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    assert_provider_denial(&state, &run_id2).await;
 
-    // 7. Reserved builder (`builder_slot_helper` exiting 75) blocks launch with 409 Conflict.
+    // 7. A misplaced local reservation helper blocks hosted launches without running.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let slot_script = tmp.path().join("builder-slot-reserved.sh");
-        std::fs::write(&slot_script, "#!/bin/sh\nexit 75\n").unwrap();
+        let marker = tmp.path().join("helper-ran");
+        std::fs::write(
+            &slot_script,
+            format!("#!/bin/sh\n: > '{}'\nexit 75\n", marker.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&slot_script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut reserved_cfg: order_up_controller::ControllerConfig =
             serde_json::from_value(json!({
@@ -668,6 +745,10 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
         )
         .unwrap();
         state.controller = Some(Arc::new(order_up_controller::Controller::new(rdeps)));
+        assert_eq!(
+            eval_preflight(&state, true).await["review_eval_blocker"],
+            "remote_builder_helper"
+        );
         let (st_res, body_res) = send_json(
             &state,
             Method::POST,
@@ -677,6 +758,7 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
         )
         .await;
         assert_eq!(st_res, StatusCode::CONFLICT, "{body_res}");
+        assert!(!marker.exists());
         assert!(body_res["error"].as_str().unwrap().contains("reserved"));
     }
 

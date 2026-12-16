@@ -432,6 +432,34 @@ pub struct Controller {
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
 }
 
+/// Serialize only the blocker code. Keep the private hold reason for guarded launch errors.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalBlocker {
+    ExecutionHold(#[serde(skip)] String),
+    BuilderReserved,
+    RemoteBuilderHelper,
+    RunInProgress,
+    RemoteBundleUnsupported,
+    VerifierUnavailable,
+}
+
+impl EvalBlocker {
+    fn conflict(self) -> order_up_core::OrderUpError {
+        let message = match self {
+            Self::ExecutionHold(reason) => return order_up_core::OrderUpError::Conflict(format!(
+                "Refusing to launch eval while execution is on hold: {reason}"
+            )),
+            Self::BuilderReserved => "Builder is reserved; refusing to launch eval or benchmark.",
+            Self::RemoteBuilderHelper => "Builder is reserved by a local helper configuration. Remove builder_slot_helper in remote mode.",
+            Self::RunInProgress => "Another on-demand eval or benchmark run is already in progress.",
+            Self::RemoteBundleUnsupported => "Remote verifiers cannot replay local benchmark bundles.",
+            Self::VerifierUnavailable => "Verification account is not ready; refusing to launch benchmark.",
+        };
+        order_up_core::OrderUpError::Conflict(message.to_owned())
+    }
+}
+
 /// Request payload for `POST /api/v1/evals/run` (`LAB-143`).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct LaunchEvalRequest {
@@ -3514,6 +3542,47 @@ impl Controller {
         })
     }
 
+    /// Advisory only. Launch repeats these checks and must still acquire the permit.
+    pub async fn eval_blocker(&self) -> Result<Option<EvalBlocker>, order_up_core::OrderUpError> {
+        let hold = self
+            .deps
+            .db
+            .setting_value("execution_hold")
+            .await
+            .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?;
+        if let Some(hold) =
+            hold.filter(|value| value.get("enabled").and_then(Value::as_bool) == Some(true))
+        {
+            let reason = hold
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Execution is on hold.");
+            return Ok(Some(EvalBlocker::ExecutionHold(reason.to_owned())));
+        }
+        let config = self.config();
+        if config.runtime == order_up_core::config::RuntimeMode::Remote {
+            // Fail closed on a misplaced local reservation guard, without spawning it.
+            if config.builder_slot_helper.is_some() {
+                return Ok(Some(EvalBlocker::RemoteBuilderHelper));
+            }
+        } else if is_builder_reserved(config.builder_slot_helper.as_deref()).await {
+            return Ok(Some(EvalBlocker::BuilderReserved));
+        }
+        Ok(
+            (self.eval_run_semaphore.available_permits() == 0)
+                .then_some(EvalBlocker::RunInProgress),
+        )
+    }
+
+    pub async fn benchmark_verifier_blocker(&self) -> Option<EvalBlocker> {
+        // The replay runner stages a local Git bundle. Neither forge checks nor
+        // sandbox claims can fetch those unpublished commits by repository and SHA.
+        if self.config().runtime == order_up_core::config::RuntimeMode::Remote {
+            return Some(EvalBlocker::RemoteBundleUnsupported);
+        }
+        (!self.verifier_ready().await).then_some(EvalBlocker::VerifierUnavailable)
+    }
+
     /// Launches an on-demand `review_eval` or `benchmark` run asynchronously with single-flight
     /// admission control, immediately persisting a `running` row in `eval_runs` (`LAB-143`).
     pub async fn launch_eval_run(
@@ -3528,49 +3597,14 @@ impl Controller {
             ))
         })?;
 
-        // Enforce execution_hold and builder reservation before admitting new evals/benchmarks.
-        // Fail closed if the execution_hold setting cannot be read.
-        if let Some(hold) = self
-            .deps
-            .db
-            .setting_value("execution_hold")
-            .await
-            .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?
-        {
-            if hold
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let reason = hold
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Execution is on hold.");
-                return Err(order_up_core::OrderUpError::Conflict(format!(
-                    "Refusing to launch eval while execution is on hold: {reason}"
-                )));
-            }
+        if let Some(blocker) = self.eval_blocker().await? {
+            return Err(blocker.conflict());
         }
-        if is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await {
-            return Err(order_up_core::OrderUpError::Conflict(
-                "Builder is reserved; refusing to launch eval or benchmark.".to_owned(),
-            ));
-        }
-        if matches!(kind, EvalKind::Benchmark) && !self.verifier_ready().await {
-            return Err(order_up_core::OrderUpError::Conflict(
-                "Verification account is not ready; refusing to launch benchmark.".to_owned(),
-            ));
-        }
-
         let permit = self
             .eval_run_semaphore
             .clone()
             .try_acquire_owned()
-            .map_err(|_| {
-                order_up_core::OrderUpError::Conflict(
-                    "Another on-demand eval or benchmark run is already in progress.".to_owned(),
-                )
-            })?;
+            .map_err(|_| EvalBlocker::RunInProgress.conflict())?;
 
         let run_id = Uuid::new_v4().to_string();
         let now_stamp = format_utc_seconds(self.deps.db.now());
@@ -3712,11 +3746,11 @@ impl Controller {
                     let worker_run_id = run_id.clone();
                     let worker = tokio::spawn(async move {
                         let cancel = CancellationToken::new();
-                        crate::reviewer_eval::execute_review_eval(
+                        crate::reviewer_eval::execute_controller_review_eval(
                             worker_controller.deps.paseo.as_ref(),
                             &params,
-                            Some(worker_run_id),
-                            "api",
+                            worker_run_id,
+                            worker_controller.config(),
                             &cancel,
                         )
                         .await
@@ -3814,6 +3848,9 @@ impl Controller {
                             "target_id `{target_id}` is not configured in controller repositories"
                         ))
                         })?;
+                if let Some(blocker) = self.benchmark_verifier_blocker().await {
+                    return Err(blocker.conflict());
+                }
                 let repo_path = std::fs::canonicalize(configured_repo).map_err(|err| {
                     order_up_core::OrderUpError::InvalidInput(format!(
                         "configured repository for target `{target_id}` cannot be resolved: {err}"

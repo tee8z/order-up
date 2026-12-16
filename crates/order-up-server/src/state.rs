@@ -143,6 +143,8 @@ pub struct AppState {
     /// Optional directory holding per-run verification logs (`<run_id>.log`).
     pub logs_dir: Option<PathBuf>,
     pub projects_file: Option<PathBuf>,
+    /// Keep the private copy of the packaged suite alive until the last handler exits.
+    pub bundled_benchmarks: Option<Arc<tempfile::TempDir>>,
     pub fallback_registry: ProjectRegistry,
     pub limits: Limits,
     pub live_environments: Vec<String>,
@@ -301,6 +303,9 @@ impl AppState {
             }
         }
         dirs.push(PathBuf::from("benchmarks"));
+        if let Some(root) = &self.bundled_benchmarks {
+            dirs.push(root.path().to_owned());
+        }
         dirs
     }
 

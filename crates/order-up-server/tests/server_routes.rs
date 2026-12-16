@@ -354,6 +354,7 @@ deployment = "Manual review and rollout."
         forecasts,
         builder,
         logs_dir: Some(logs_dir),
+        bundled_benchmarks: None,
         projects_file: Some(projects_path),
         fallback_registry,
         limits: Limits::default(),

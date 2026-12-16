@@ -91,6 +91,40 @@ docker run --rm --entrypoint sh "$IMAGE" -ec '
 '
 ```
 
+### Check eval readiness
+
+The server binary includes the reviewer corpus and the versioned `order-up-core` benchmark suite.
+At startup it extracts the suite into a temporary directory. Project and working-directory suites take precedence.
+To supply your own suites, mount their directory read-only and set `ORDER_UP_BENCHMARKS_DIR` to its mount point.
+This skips extraction. An empty mount with no project or working-directory suites leaves the benchmark catalog empty.
+If temporary storage is unavailable, the server logs the extraction error and keeps reviewer evaluations available.
+
+Call the local API with the same headers you would use to launch a run.
+Include the configured write token when required.
+
+```sh
+curl -fsS -H 'X-Order-Up-Local: 1' http://127.0.0.1:8741/api/v1/evals/preflight
+```
+
+A null `review_eval_blocker` means the controller can admit a reviewer request.
+Launch still validates the request and checks provider availability during execution.
+Use `GET /api/v1/evals/catalog` for case IDs and `GET /api/v1/evals/runs/{id}` for saved scores.
+
+A zero `benchmark_suites` count means no valid suite was found under the active policy.
+Check the mount, task files and policy before trying a benchmark.
+A configured remote verifier cannot replay the local Git bundles produced by the benchmark runner.
+The controller rejects these runs before starting an agent. Reviewer cases remain available independently.
+
+Test a packaged server locally with Python 3 and Git.
+The test runs the server on loopback with a fake Paseo CLI and a temporary database.
+It checks one embedded case without benchmarks, restarts read-only, then checks both scores and the packaged suite.
+
+```sh
+python3 tests/hosted-evals.py "$server_package/bin/order-up-server"
+```
+
+For an unpackaged binary, add `--benchmarks ./benchmarks` to supply the suite on restart.
+
 ## Configure the controller
 
 Mount a writable volume at `/data/order-up`. Save this example as `/data/order-up/projects.toml` and replace the repository and branch. The table key `demo` is the API target ID. Each target repository needs an `.order-up.toml` verification stage (or a `manifest` entry in `projects.toml`).
