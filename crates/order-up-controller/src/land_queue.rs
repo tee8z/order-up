@@ -94,6 +94,10 @@ pub struct LandQueueTickReport {
     pub advanced: usize,
 }
 
+/// How long the observed-CI fetch's report may still answer the named gate.
+/// Short enough that a required job cannot plausibly change state inside it,
+/// long enough that a poll which does not stall shares the one request.
+const MAX_SHARED_REPORT_AGE: Duration = Duration::from_secs(3);
 const DEQUEUED_RECONCILE_LIMIT: i64 = 20;
 const DEQUEUED_RECONCILE_MIN_AGE_SECS: i64 = 60;
 const DEQUEUED_RECONCILE_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
@@ -1803,6 +1807,7 @@ async fn advance_waiting_checks(
     // second `commit_checks` request to a poll that already makes one.
     let mut checks_report = None;
     if info.state == PullRequestState::Open && info.head_ref_oid == expected_head {
+        let fetched_at = std::time::Instant::now();
         match deps
             .github
             .commit_checks(&entry.repository, expected_head)
@@ -1823,7 +1828,7 @@ async fn advance_waiting_checks(
                     &required,
                 )
                 .await;
-                checks_report = Some(report);
+                checks_report = Some((report, fetched_at));
             }
             // The gate below re-fetches and propagates; only the recording is
             // lost, which is what best-effort means.
@@ -1895,11 +1900,17 @@ async fn advance_waiting_checks(
 
     // A waiting entry may predate the named gate or a newer Actions rerun.
     if let Some(required) = deps.config.required_actions_checks(profile) {
-        // Reuse the report the recorder already fetched for this exact head;
-        // only re-fetch when that fetch failed, where the error must propagate.
+        // Reuse the report the recorder fetched for this exact head, but only
+        // while it is still fresh. Everything between that fetch and here --
+        // receipt revalidation with its git fetch, policy evaluation, a second
+        // PR inspection -- can take long enough for a required job to fail, to
+        // be re-run, or to appear where the report says it is missing. Acting
+        // on the stale answer could dequeue a PR with CHECKS_FAILED that would
+        // have passed, which branch protection does not catch. A slow poll pays
+        // for a second request; a fast one, the common case, still makes one.
         let report = match checks_report {
-            Some(report) => report,
-            None => {
+            Some((report, fetched_at)) if fetched_at.elapsed() <= MAX_SHARED_REPORT_AGE => report,
+            _ => {
                 deps.github
                     .commit_checks(&entry.repository, expected_head)
                     .await?

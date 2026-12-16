@@ -380,3 +380,44 @@ async fn recording_never_touches_receipts_or_the_land_queue_and_redacts_secrets(
     }
     stop(writer).await;
 }
+
+#[tokio::test]
+async fn health_says_so_when_it_cannot_show_every_observed_job() {
+    // `MAX_OBSERVED` keeps one Health read finite. Truncating without saying so
+    // would make a partial count read as the whole truth, which is worse than a
+    // slow query: an operator would compare an undercount against reality and
+    // conclude CI was quiet.
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = open(&dir).await;
+    let pool = db.read_handle().readers().clone();
+    let base = ns(t0());
+
+    let over_the_cap = 5_001;
+    let jobs: Vec<_> = (0..over_the_cap)
+        .map(|i| ObservedGateJob {
+            check_run_id: 100_000 + i as u64,
+            name: format!("ci / job-{i:05}"),
+            ..job(
+                "completed",
+                Some("success"),
+                Some(base - MIN),
+                Some(base - MIN / 2),
+            )
+        })
+        .collect();
+    db.record_observed_gate_jobs(batch(jobs)).await.unwrap();
+
+    let health = order_up_db::health::report(&pool, base + MIN, 24)
+        .await
+        .unwrap();
+    assert!(
+        health.observed_ci.truncated,
+        "past the cap Health must admit the list is cut short"
+    );
+    assert!(
+        health.observed_ci.jobs <= over_the_cap,
+        "and must never report more jobs than exist"
+    );
+
+    stop(writer).await;
+}
