@@ -31,6 +31,7 @@ pub mod pr_watch;
 pub mod review_fanout;
 pub mod reviewer_eval;
 pub mod rollout_receipts;
+pub mod sandbox;
 pub mod scope;
 pub mod stages;
 pub mod worktree_hygiene;

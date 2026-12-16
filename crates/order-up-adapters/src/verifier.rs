@@ -21,7 +21,7 @@ use crate::github::{CommitChecksReport, GitHub};
 use order_up_core::config::{ActionsCheckGate, RequiredActionsChecks};
 
 mod sandbox;
-pub use sandbox::{RemoteSandboxVerifier, SandboxResult, SandboxTask};
+pub use sandbox::{RemoteSandboxVerifier, SandboxJournal, SandboxResult, SandboxTask};
 
 /// Verifier exit status denoting a clean repository stage failure (as opposed
 /// to verifier infrastructure failure).
@@ -1112,6 +1112,11 @@ fn parse_optional_u64(val: Option<&Value>) -> AdapterResult<Option<u64>> {
 /// Async trait abstracting privileged `order-up-expo` execution.
 #[async_trait]
 pub trait Verifier: Send + Sync {
+    /// Reconcile owner receipts after a restart or a failed cleanup.
+    async fn reconcile(&self) -> AdapterResult<()> {
+        Ok(())
+    }
+
     /// Can this verifier check an unpublished Git bundle by exact commit?
     fn supports_git_candidates(&self) -> bool {
         true

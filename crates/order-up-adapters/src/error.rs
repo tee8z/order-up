@@ -37,6 +37,11 @@ pub enum AdapterError {
         message: String,
     },
 
+    /// The observed verifier claim or pod is gone, replaced or terminated
+    /// without usable evidence. A transient API failure is not an observation.
+    #[error("{0}")]
+    SandboxLost(&'static str),
+
     /// A legacy tracker comment is too large to fit in a page, even by itself.
     #[error("A historical tracker comment is too large to include in a page.")]
     OversizedTrackerComment,

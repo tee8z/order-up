@@ -264,7 +264,9 @@ impl ControllerDeps {
                     })?;
                     (
                         Arc::new(order_up_adapters::verifier::RemoteSandboxVerifier::new(
-                            backend, template,
+                            backend,
+                            template,
+                            Arc::new(crate::sandbox::OwnerJournal(db.clone())),
                         )?),
                         config.state.join("inputs"),
                         None,
@@ -759,9 +761,18 @@ impl Controller {
         }
     }
 
+    async fn reconcile_verifier(&self) {
+        match tokio::time::timeout(Duration::from_secs(6), self.deps.verifier.reconcile()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(%err, "verifier receipt reconciliation failed"),
+            Err(_) => tracing::warn!("verifier receipt reconciliation will resume next sweep"),
+        }
+    }
+
     /// Startup recovery: reconciles interrupted runs
     /// and stops orphaned Paseo agents for runs transitioned to `interrupted`.
     pub async fn startup_recover(&self) -> Result<RecoveryOutcome> {
+        self.reconcile_verifier().await;
         let registry = self.deps.config.load_registry();
         let target_profiles: BTreeMap<String, (String, String, String)> = registry
             .targets
@@ -1245,6 +1256,7 @@ impl Controller {
             due
         };
         if should_collect_rollouts {
+            self.reconcile_verifier().await;
             if let Some(ref path) = self.deps.config.deployment_sources_file {
                 let reg = self.deps.config.load_registry();
                 if let Ok(sources) = load_sources(path, &reg) {
