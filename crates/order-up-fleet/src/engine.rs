@@ -1,14 +1,13 @@
 //! Two-speed read engine inside `order-up-fleet`:
 //! 1. **Live operational stream (~1-3s E2E):** watches LTX prefixes per developer,
-//!    incrementally applies delta pages to a warm local `<dev_id>.work.db` ->
-//!    atomic `<dev_id>.db` snapshot, extracts sanitized live state via
-//!    [`sole_writer::ReadOnlyDatabase`], and broadcasts SSE wakeups over
-//!    `tokio::sync::broadcast`.
+//!    incrementally applies delta pages to a warm local `<kitchen_id>.work.db` ->
+//!    atomic `<kitchen_id>.db` snapshot, extracts sanitized live state via
+//!    [`sole_writer::ReadOnlyDatabase`] for authorized snapshots.
 //! 2. **Analytical warehouse (debounced 5-10s):** projects sanitized rows into
 //!    Hive-partitioned Parquet (`warehouse/<table>/dev=<dev_id>/data.parquet`)
 //!    for DuckDB company-wide analytics.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,21 +15,20 @@ use std::time::Instant;
 
 use anyhow::Result;
 use order_up_core::digest::{
-    filter_fleet_snapshot, merge_digests, ActivityDigest, FleetAnalytics, FleetAnalyticsWindow,
-    FleetLandQueueItem, FleetReplicaHealth, FleetReplicaStatus, FleetSnapshot,
-    FLEET_SCHEMA_VERSION,
+    FleetAnalytics, FleetAnalyticsWindow, FleetReplicaHealth, FleetReplicaStatus, FleetSnapshot,
+    FleetSnapshotRows,
 };
 use order_up_core::format_utc_seconds;
-use order_up_core::test_health::{summarize_test_health, TestOutcomeObservation};
 use time::OffsetDateTime;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::EngineConfig;
+use crate::auth::CallerIdentity;
+use crate::config::{EngineConfig, SourceBinding};
 use crate::ltx::{apply_ltx_to_warm_cache, decode_ltx, plan_ltx_catchup};
 use crate::replica::{extract_replica, ReplicaExtract};
 use crate::storage::LtxObjectStore;
-use crate::warehouse::{AnalyticsError, FleetWarehouse};
+use crate::warehouse::{AnalyticsError, FleetWarehouse, SourceAccess};
 
 /// Lock-free Prometheus telemetry for `GET /metrics`.
 #[derive(Debug, Default)]
@@ -49,38 +47,35 @@ pub struct FleetMetrics {
 struct DevReplicaState {
     dev_id: String,
     applied_txid: u64,
-    last_ltx_timestamp_ms: Option<i64>,
     last_synced_at: Option<OffsetDateTime>,
     last_error: Option<String>,
-    owner: Option<String>,
-    host_alias: Option<String>,
-    repositories: Vec<String>,
-    digest: Option<ActivityDigest>,
-    land_queue: Vec<FleetLandQueueItem>,
-    test_observations: Vec<TestOutcomeObservation>,
-    open_flake_issues: BTreeMap<(String, String), String>,
-    pending_extract: Option<ReplicaExtract>,
+    repositories: BTreeSet<String>,
+    extract: Arc<ReplicaExtract>,
+    projected: bool,
     dirty_since: Option<Instant>,
 }
 
 impl DevReplicaState {
-    fn new(dev_id: String) -> Self {
-        Self {
-            dev_id,
-            applied_txid: 0,
-            last_ltx_timestamp_ms: None,
-            last_synced_at: None,
-            last_error: None,
-            owner: None,
-            host_alias: None,
-            repositories: Vec::new(),
-            digest: None,
-            land_queue: Vec::new(),
-            test_observations: Vec::new(),
-            open_flake_issues: BTreeMap::new(),
-            pending_extract: None,
-            dirty_since: None,
+    fn access(&self, caller: &CallerIdentity) -> Option<SourceAccess> {
+        if !caller.allowed_developers.contains(&self.dev_id)
+            || !self
+                .repositories
+                .iter()
+                .any(|repo| caller.allows_repo(repo))
+        {
+            return None;
         }
+        Some(
+            if self
+                .repositories
+                .iter()
+                .all(|repo| caller.allows_repo(repo))
+            {
+                SourceAccess::Full
+            } else {
+                SourceAccess::Partial
+            },
+        )
     }
 
     fn status(
@@ -104,14 +99,14 @@ impl DevReplicaState {
         };
         FleetReplicaStatus {
             dev_id: self.dev_id.clone(),
-            owner: self.owner.clone(),
-            host_alias: self.host_alias.clone(),
+            owner: Some(self.dev_id.clone()),
+            host_alias: None,
             last_txid: (self.applied_txid > 0).then_some(self.applied_txid),
             last_synced_at: self.last_synced_at.map(format_utc_seconds),
             lag_secs,
             health,
             last_error: self.last_error.clone(),
-            repositories: self.repositories.clone(),
+            repositories: self.repositories.iter().cloned().collect(),
         }
     }
 }
@@ -121,8 +116,7 @@ pub struct FleetEngine {
     store: Arc<dyn LtxObjectStore>,
     warehouse: FleetWarehouse,
     config: EngineConfig,
-    replicas: RwLock<HashMap<String, DevReplicaState>>,
-    live_tx: broadcast::Sender<()>,
+    replicas: RwLock<BTreeMap<String, DevReplicaState>>,
     pub metrics: Arc<FleetMetrics>,
     fixed_now: Option<OffsetDateTime>,
 }
@@ -131,13 +125,11 @@ impl FleetEngine {
     pub fn new(store: Arc<dyn LtxObjectStore>, config: EngineConfig) -> Arc<Self> {
         let warehouse_dir = config.work_dir.join("warehouse");
         let warehouse = FleetWarehouse::new(warehouse_dir, config.developers.clone());
-        let (live_tx, _) = broadcast::channel(128);
         Arc::new(Self {
             store,
             warehouse,
             config,
-            replicas: RwLock::new(HashMap::new()),
-            live_tx,
+            replicas: RwLock::new(BTreeMap::new()),
             metrics: Arc::new(FleetMetrics::default()),
             fixed_now: None,
         })
@@ -150,13 +142,11 @@ impl FleetEngine {
     ) -> Arc<Self> {
         let warehouse_dir = config.work_dir.join("warehouse");
         let warehouse = FleetWarehouse::new(warehouse_dir, config.developers.clone());
-        let (live_tx, _) = broadcast::channel(128);
         Arc::new(Self {
             store,
             warehouse,
             config,
-            replicas: RwLock::new(HashMap::new()),
-            live_tx,
+            replicas: RwLock::new(BTreeMap::new()),
             metrics: Arc::new(FleetMetrics::default()),
             fixed_now: Some(fixed_now),
         })
@@ -166,26 +156,22 @@ impl FleetEngine {
         self.fixed_now.unwrap_or_else(OffsetDateTime::now_utc)
     }
 
-    pub fn subscribe_live(&self) -> broadcast::Receiver<()> {
-        self.live_tx.subscribe()
-    }
-
     pub fn warehouse(&self) -> &FleetWarehouse {
         &self.warehouse
     }
 
-    fn work_db_path(&self, dev_id: &str) -> PathBuf {
+    fn work_db_path(&self, kitchen_id: &str) -> PathBuf {
         self.config
             .work_dir
             .join("warm")
-            .join(format!("{dev_id}.work.db"))
+            .join(format!("{kitchen_id}.work.db"))
     }
 
-    fn snapshot_db_path(&self, dev_id: &str) -> PathBuf {
+    fn snapshot_db_path(&self, kitchen_id: &str) -> PathBuf {
         self.config
             .work_dir
             .join("warm")
-            .join(format!("{dev_id}.db"))
+            .join(format!("{kitchen_id}.db"))
     }
 
     /// Runs one poll pass across all discovered developers: applies any new LTX
@@ -195,46 +181,43 @@ impl FleetEngine {
         let devs = self.store.list_developers().await?;
         let mut updated_devs = 0usize;
 
-        for dev_id in devs {
-            match self.sync_developer(&dev_id).await {
+        for prefix in devs {
+            let Some(source) = self.config.sources.get(&prefix) else {
+                continue;
+            };
+            match self.sync_developer(source).await {
                 Ok(true) => updated_devs += 1,
                 Ok(false) => {}
-                Err(err) => {
+                Err(_) => {
                     self.metrics
                         .ltx_errors_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let mut guard = self.replicas.write().await;
-                    let entry = guard
-                        .entry(dev_id.clone())
-                        .or_insert_with(|| DevReplicaState::new(dev_id.clone()));
-                    entry.last_error = Some(err.to_string());
+                    if let Some(state) = self.replicas.write().await.get_mut(&source.dev_id) {
+                        state.last_error = Some("replica sync failed".into());
+                    }
                 }
             }
-        }
-
-        if updated_devs > 0 {
-            let _ = self.live_tx.send(());
         }
 
         self.flush_due_parquet(false).await;
         Ok(updated_devs)
     }
 
-    async fn sync_developer(&self, dev_id: &str) -> Result<bool> {
+    async fn sync_developer(&self, source: &SourceBinding) -> Result<bool> {
+        let dev_id = source.dev_id.as_str();
         let applied_txid = {
             let guard = self.replicas.read().await;
             guard.get(dev_id).map_or(0, |s| s.applied_txid)
         };
-        let available = self.store.list_ltx_files(dev_id).await?;
+        let available = self.store.list_ltx_files(&source.prefix).await?;
         let plan = plan_ltx_catchup(applied_txid, &available);
         if plan.is_empty() {
             return Ok(false);
         }
 
-        let work_path = self.work_db_path(dev_id);
-        let snap_path = self.snapshot_db_path(dev_id);
+        let work_path = self.work_db_path(&source.kitchen_id);
+        let snap_path = self.snapshot_db_path(&source.kitchen_id);
         let mut latest_txid = applied_txid;
-        let mut latest_ts_ms: Option<i64> = None;
 
         for obj in plan {
             let raw = self.store.get_object(&obj.key).await?;
@@ -247,48 +230,45 @@ impl FleetEngine {
             })
             .await??;
             latest_txid = header.max_txid;
-            latest_ts_ms = Some(header.timestamp_ms);
             self.metrics
                 .ltx_applied_total
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        let extract = extract_replica(dev_id, &snap_path).await?;
-        let now = self.now();
-        let digest = extract.build_digest(now, self.config.default_digest_hours);
-        let land_queue = extract.land_queue_items();
-        let test_observations = extract.test_observations();
-        let repositories = extract.repositories();
-        let open_flake_issues = extract.open_flake_issues.clone();
-
-        {
-            let mut guard = self.replicas.write().await;
-            let state = guard
-                .entry(dev_id.to_owned())
-                .or_insert_with(|| DevReplicaState::new(dev_id.to_owned()));
-            state.applied_txid = latest_txid;
-            state.last_ltx_timestamp_ms = latest_ts_ms;
-            state.last_synced_at = Some(now);
-            state.last_error = None;
-            state.owner = extract.meta.owner.clone();
-            state.host_alias = extract.meta.host_alias.clone();
-            state.repositories = repositories;
-            state.digest = Some(digest);
-            state.land_queue = land_queue;
-            state.test_observations = test_observations;
-            state.open_flake_issues = open_flake_issues;
-            state.pending_extract = Some(extract);
-            if state.dirty_since.is_none() {
-                state.dirty_since = Some(Instant::now());
+        let extract = match extract_replica(source, &snap_path).await {
+            Ok(extract) => Arc::new(extract),
+            Err(error) => {
+                // A replaced or unidentifiable source invalidates even prior Parquet.
+                self.replicas.write().await.remove(dev_id);
+                return Err(error);
             }
-        }
+        };
+        let mut guard = self.replicas.write().await;
+        let previous = guard.get(dev_id);
+        let projected = previous.is_some_and(|state| state.projected);
+        let dirty_since = previous
+            .and_then(|state| state.dirty_since)
+            .or_else(|| Some(Instant::now()));
+        guard.insert(
+            dev_id.to_owned(),
+            DevReplicaState {
+                dev_id: dev_id.to_owned(),
+                applied_txid: latest_txid,
+                last_synced_at: Some(self.now()),
+                last_error: None,
+                repositories: source.target_repositories.values().cloned().collect(),
+                extract,
+                projected,
+                dirty_since,
+            },
+        );
         Ok(true)
     }
 
     /// Flushes any pending developer extracts to Parquet whose debounce window
     /// elapsed (or all pending extracts when `force == true`).
     pub async fn flush_due_parquet(&self, force: bool) -> usize {
-        let due: Vec<ReplicaExtract> = {
+        let due: Vec<Arc<ReplicaExtract>> = {
             let mut guard = self.replicas.write().await;
             let mut out = Vec::new();
             let debounce = self.config.parquet_debounce;
@@ -298,10 +278,8 @@ impl FleetEngine {
                     None => false,
                 };
                 if ready {
-                    if let Some(extract) = state.pending_extract.take() {
-                        state.dirty_since = None;
-                        out.push(extract);
-                    }
+                    state.dirty_since = None;
+                    out.push(state.extract.clone());
                 }
             }
             out
@@ -310,9 +288,15 @@ impl FleetEngine {
         let mut projected = 0usize;
         for extract in due {
             let wh = self.warehouse.clone();
-            let res = tokio::task::spawn_blocking(move || wh.project_replica(&extract)).await;
+            let pending = extract.clone();
+            let res = tokio::task::spawn_blocking(move || wh.project_replica(&pending)).await;
             match res {
                 Ok(Ok(())) => {
+                    if let Some(state) = self.replicas.write().await.get_mut(&extract.dev_id) {
+                        if Arc::ptr_eq(&extract, &state.extract) {
+                            state.projected = true;
+                        }
+                    }
                     projected += 1;
                     self.metrics
                         .parquet_projections_total
@@ -343,71 +327,43 @@ impl FleetEngine {
     }
 
     /// Builds a fail-closed filtered [`FleetSnapshot`] for the caller's `allowed_repos`.
-    pub async fn snapshot_for(
-        &self,
-        allowed_repos: &BTreeSet<String>,
-        window_hours: u32,
-    ) -> FleetSnapshot {
+    pub async fn snapshot_for(&self, caller: &CallerIdentity, window_hours: u32) -> FleetSnapshot {
         let now = self.now();
         let guard = self.replicas.read().await;
-        let mut digests = Vec::new();
-        let mut land_queue = Vec::new();
-        let mut observations = Vec::new();
-        let mut open_flakes = BTreeMap::new();
-        let mut replicas = Vec::new();
-
+        let mut rows = FleetSnapshotRows::default();
         for state in guard.values() {
-            replicas.push(state.status(
+            if state.access(caller).is_none() {
+                continue;
+            }
+            rows.replicas.push(state.status(
                 now,
                 self.config.replica_lag_warn_secs,
                 self.config.replica_stale_secs,
             ));
-            if let Some(ref d) = state.digest {
-                digests.push(d.clone());
-            }
-            land_queue.extend(state.land_queue.iter().cloned());
-            observations.extend(state.test_observations.iter().cloned());
-            for (k, v) in &state.open_flake_issues {
-                open_flakes.entry(k.clone()).or_insert_with(|| v.clone());
+            let extract = &state.extract;
+            rows.digests
+                .push(extract.build_digest(now, window_hours, &caller.allowed_repos));
+            rows.land_queue.extend(extract.land_queue_items());
+            rows.observations.extend(extract.test_observations());
+            for (k, v) in &extract.open_flake_issues {
+                rows.open_flakes
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
             }
         }
         drop(guard);
-
-        replicas.sort_by(|a, b| a.dev_id.cmp(&b.dev_id));
-        land_queue.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.repository.cmp(&b.repository))
-                .then_with(|| a.pr_number.cmp(&b.pr_number))
-        });
-
-        let unfiltered_test_health = summarize_test_health(
-            &observations,
-            &open_flakes,
-            None,
-            None,
-            None,
-            self.config.test_health_window_days,
-            200,
-        );
-
-        let full = FleetSnapshot {
-            schema_version: FLEET_SCHEMA_VERSION,
-            observed_at: format_utc_seconds(now),
+        rows.into_snapshot(
+            now,
             window_hours,
-            digest: merge_digests(&digests, now, window_hours, None),
-            land_queue,
-            test_health: unfiltered_test_health,
-            replicas,
-        };
-
-        filter_fleet_snapshot(&full, now, window_hours, Some(allowed_repos))
+            self.config.test_health_window_days,
+            &caller.allowed_repos,
+        )
     }
 
     /// Runs DuckDB company-wide analytics filtered fail-closed by `allowed_repos`.
     pub async fn analytics_for(
         &self,
-        allowed_repos: &BTreeSet<String>,
+        caller: &CallerIdentity,
         window: FleetAnalyticsWindow,
         repo_filter: Option<String>,
         dev_filter: Option<String>,
@@ -416,20 +372,37 @@ impl FleetEngine {
         if self.config.parquet_debounce.is_zero() {
             self.flush_due_parquet(true).await;
         }
-        let open_flakes: BTreeMap<(String, String), String> = {
+        let dev_filter = dev_filter
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut sources = BTreeMap::new();
+        let mut open_flakes = BTreeMap::new();
+        {
             let guard = self.replicas.read().await;
-            let mut merged = BTreeMap::new();
             for state in guard.values() {
-                for (k, v) in &state.open_flake_issues {
-                    merged.entry(k.clone()).or_insert_with(|| v.clone());
+                let Some(access) = state.access(caller) else {
+                    continue;
+                };
+                if dev_filter.as_ref().is_some_and(|dev| dev != &state.dev_id) {
+                    continue;
+                }
+                if state.projected {
+                    sources.insert(state.dev_id.clone(), access);
+                    for (k, v) in &state.extract.open_flake_issues {
+                        if caller.allows_repo(&k.0) {
+                            open_flakes.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
                 }
             }
-            merged
-        };
+            if dev_filter.is_some() && sources.is_empty() {
+                return Err(AnalyticsError::ForbiddenDeveloper);
+            }
+        }
 
         let wh = self.warehouse.clone();
         let now = self.now();
-        let allowed = allowed_repos.clone();
+        let allowed = caller.allowed_repos.clone();
         let test_days = self.config.test_health_window_days;
         let started = Instant::now();
         let result = tokio::task::spawn_blocking(move || {
@@ -437,6 +410,7 @@ impl FleetEngine {
                 now,
                 window,
                 &allowed,
+                &sources,
                 repo_filter.as_deref(),
                 dev_filter.as_deref(),
                 &open_flakes,

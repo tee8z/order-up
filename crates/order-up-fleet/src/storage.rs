@@ -77,12 +77,15 @@ impl LocalLtxStore {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 Self::collect_ltx_recursive(base, &path, out)?;
-            } else if path.is_file() {
+            } else if kind.is_file() {
                 if let Ok(rel) = path.strip_prefix(base) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    if let Some(parsed) = parse_ltx_object_key(&rel_str) {
+                    let Some(rel_str) = rel.to_str() else {
+                        continue;
+                    };
+                    if let Some(parsed) = parse_ltx_object_key(rel_str) {
                         out.push(parsed);
                     }
                 }
@@ -126,7 +129,9 @@ impl LtxObjectStore for LocalLtxStore {
         let dev_dir = root.join(dev_id);
         tokio::task::spawn_blocking(move || {
             let mut refs = Vec::new();
-            Self::collect_ltx_recursive(&root, &dev_dir, &mut refs)?;
+            if !dev_dir.is_symlink() {
+                Self::collect_ltx_recursive(&root, &dev_dir, &mut refs)?;
+            }
             refs.sort_by(|a, b| {
                 a.min_txid
                     .cmp(&b.min_txid)
@@ -434,6 +439,11 @@ impl LtxObjectStore for S3LtxStore {
             let bytes = self.signed_get(None, query).await?;
             let xml = String::from_utf8_lossy(&bytes);
             for key in extract_xml_tags(&xml, "Key") {
+                if !key.starts_with(&dev_prefix)
+                    || key.split('/').any(|part| matches!(part, "." | ".."))
+                {
+                    bail!("object outside trusted replica prefix");
+                }
                 if let Some(parsed) = parse_ltx_object_key(&key) {
                     refs.push(parsed);
                 }

@@ -4,7 +4,7 @@ WITH scoped AS (
     SELECT dev, repository, run_id, attempt, seq, provider, model, outcome,
            first_success, try_cast(stamp AS TIMESTAMPTZ) AS observed,
            CASE WHEN outcome = 'replay' THEN 0 ELSE stage_key END AS check_id
-    FROM read_parquet('{glob}', hive_partitioning=true, union_by_name=true)
+    FROM read_parquet({files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
     WHERE lower(repository) IN ({repos}) {developer}
       AND try_cast(stamp AS TIMESTAMPTZ) BETWEEN cast(? AS TIMESTAMPTZ) AND cast(? AS TIMESTAMPTZ)
 ), cycles AS (

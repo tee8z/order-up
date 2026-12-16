@@ -14,7 +14,7 @@ use crate::config::ProjectRegistry;
 use crate::format_utc_seconds;
 use crate::land_queue::{LandQueueEntry, LandQueueState};
 use crate::model::RunRow;
-use crate::test_health::{TestHealthCounts, TestHealthReport, TestHealthStatus};
+use crate::test_health::{summarize_test_health, TestHealthReport, TestOutcomeObservation};
 
 pub const DIGEST_SCHEMA_VERSION: u32 = 1;
 pub const FLEET_SCHEMA_VERSION: u32 = 1;
@@ -22,8 +22,8 @@ pub const DEFAULT_DIGEST_WINDOW_HOURS: u32 = 24;
 pub const MAX_DIGEST_WINDOW_HOURS: u32 = 168;
 
 /// `settings` table key persisting self-contained instance metadata (`owner`,
-/// `host_alias`, `public_url`, `target_repositories`) inside `runs.sqlite3` so
-/// read-only Litestream replicas can be aggregated without per-dev config files.
+/// `host_alias`, `public_url`, `target_repositories`) inside `runs.sqlite3`.
+/// Fleet uses its operator policy for access decisions and attribution.
 pub const FLEET_META_SETTING_KEY: &str = "fleet_meta";
 /// Secondary `settings` table key holding the compact `target_id -> owner/repo` map.
 pub const TARGET_REPOSITORIES_SETTING_KEY: &str = "target_repositories";
@@ -671,126 +671,80 @@ pub fn build_activity_digest_from_map(
     )
 }
 
-/// Filters Land Queue items fail-closed by `allowed_repos`.
-pub fn filter_land_queue(
-    items: &[FleetLandQueueItem],
-    allowed_repos: Option<&BTreeSet<String>>,
-) -> Vec<FleetLandQueueItem> {
-    items
-        .iter()
-        .filter(|item| repo_allowed(Some(&item.repository), allowed_repos))
-        .cloned()
-        .collect()
+/// Input from verified, developer-authorized sources. Keep raw test observations
+/// until repository grants have been applied so hidden failures cannot crowd
+/// visible tests out of the report.
+#[derive(Clone, Default)]
+pub struct FleetSnapshotRows {
+    pub digests: Vec<ActivityDigest>,
+    pub land_queue: Vec<FleetLandQueueItem>,
+    pub observations: Vec<TestOutcomeObservation>,
+    pub open_flakes: BTreeMap<(String, String), String>,
+    pub replicas: Vec<FleetReplicaStatus>,
 }
 
-/// Filters a [`TestHealthReport`] fail-closed by `allowed_repos` and recomputes counts.
-pub fn filter_test_health(
-    report: &TestHealthReport,
-    allowed_repos: Option<&BTreeSet<String>>,
-) -> TestHealthReport {
-    let mut counts = TestHealthCounts::default();
-    let mut tests = Vec::new();
-    for entry in &report.tests {
-        if !repo_allowed(Some(&entry.repository), allowed_repos) {
-            continue;
-        }
-        match entry.health_status {
-            TestHealthStatus::Healthy => counts.healthy += 1,
-            TestHealthStatus::Flaky => counts.flaky += 1,
-            TestHealthStatus::Broken => counts.broken += 1,
-            TestHealthStatus::Unknown => counts.unknown += 1,
-        }
-        tests.push(entry.clone());
-    }
-    let repository = report
-        .repository
-        .as_deref()
-        .filter(|repo| repo_allowed(Some(repo), allowed_repos))
-        .map(ToOwned::to_owned);
-    TestHealthReport {
-        window_days: report.window_days,
-        repository,
-        query: report.query.clone(),
-        counts,
-        tests,
-    }
-}
-
-/// Filters [`FleetReplicaStatus`] entries fail-closed by `allowed_repos`.
-///
-/// Redacts every repository name outside `allowed_repos` and omits replicas that
-/// have no authorized repositories when an ACL is active, so private repository
-/// names and private-only developers never leak.
-pub fn filter_replica_statuses(
-    replicas: &[FleetReplicaStatus],
-    allowed_repos: Option<&BTreeSet<String>>,
-) -> Vec<FleetReplicaStatus> {
-    let mut out = Vec::new();
-    for replica in replicas {
-        let repos: Vec<String> = replica
-            .repositories
+impl FleetSnapshotRows {
+    /// Apply repository grants before grouping, counting, sorting or truncation.
+    pub fn into_snapshot(
+        mut self,
+        observed_at: OffsetDateTime,
+        window_hours: u32,
+        test_window_days: u32,
+        allowed_repos: &BTreeSet<String>,
+    ) -> FleetSnapshot {
+        let window_hours = clamp_window_hours(Some(window_hours));
+        let allows = |repo: &str| repo_allowed(Some(repo), Some(allowed_repos));
+        // Transaction IDs and lag describe the whole database.
+        self.replicas.retain(|replica| {
+            !replica.repositories.is_empty() && replica.repositories.iter().all(|repo| allows(repo))
+        });
+        self.replicas.sort_by(|a, b| a.dev_id.cmp(&b.dev_id));
+        self.land_queue.retain(|item| allows(&item.repository));
+        self.land_queue.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.repository.cmp(&b.repository))
+                .then_with(|| a.pr_number.cmp(&b.pr_number))
+        });
+        self.observations.retain(|row| allows(&row.repository));
+        self.open_flakes.retain(|(repo, _), _| allows(repo));
+        let test_health = summarize_test_health(
+            &self.observations,
+            &self.open_flakes,
+            None,
+            None,
+            None,
+            test_window_days,
+            200,
+        );
+        let mut digest = merge_digests(
+            &self.digests,
+            observed_at,
+            window_hours,
+            Some(allowed_repos),
+        );
+        let visible: BTreeSet<_> = self
+            .replicas
             .iter()
-            .filter(|repo| repo_allowed(Some(repo), allowed_repos))
-            .cloned()
+            .map(|r| &r.dev_id)
+            .chain(digest.items.iter().map(|i| &i.source))
             .collect();
-        if allowed_repos.is_some() && repos.is_empty() {
-            continue;
+        digest.sources.retain(|s| visible.contains(s));
+        FleetSnapshot {
+            schema_version: FLEET_SCHEMA_VERSION,
+            observed_at: format_utc_seconds(observed_at),
+            window_hours,
+            digest,
+            land_queue: self.land_queue,
+            test_health,
+            replicas: self.replicas,
         }
-        let mut filtered = replica.clone();
-        filtered.repositories = repos;
-        out.push(filtered);
-    }
-    out
-}
-
-/// Filters a complete [`FleetSnapshot`] fail-closed for one caller's `allowed_repos`.
-pub fn filter_fleet_snapshot(
-    snapshot: &FleetSnapshot,
-    observed_at: OffsetDateTime,
-    window_hours: u32,
-    allowed_repos: Option<&BTreeSet<String>>,
-) -> FleetSnapshot {
-    let window_hours = window_hours.clamp(1, MAX_DIGEST_WINDOW_HOURS);
-    let replicas = filter_replica_statuses(&snapshot.replicas, allowed_repos);
-    let allowed_sources: BTreeSet<String> = replicas
-        .iter()
-        .flat_map(|r| {
-            let mut names = vec![r.dev_id.clone()];
-            if let Some(ref alias) = r.host_alias {
-                names.push(alias.clone());
-            }
-            names
-        })
-        .collect();
-    let mut digest = merge_digests(
-        std::slice::from_ref(&snapshot.digest),
-        observed_at,
-        window_hours,
-        allowed_repos,
-    );
-    if allowed_repos.is_some() {
-        let item_sources: BTreeSet<String> =
-            digest.items.iter().map(|i| i.source.clone()).collect();
-        digest
-            .sources
-            .retain(|s| item_sources.contains(s) || allowed_sources.contains(s));
-    }
-    let land_queue = filter_land_queue(&snapshot.land_queue, allowed_repos);
-    let test_health = filter_test_health(&snapshot.test_health, allowed_repos);
-    FleetSnapshot {
-        schema_version: FLEET_SCHEMA_VERSION,
-        observed_at: format_utc_seconds(observed_at),
-        window_hours,
-        digest,
-        land_queue,
-        test_health,
-        replicas,
     }
 }
 
 /// Merge digests from multiple OrderUp replicas (e.g. Litestream-replicated SQLite
 /// snapshots in a read-only centralizer) while enforcing fail-closed repository ACLs.
-pub fn merge_digests(
+fn merge_digests(
     digests: &[ActivityDigest],
     observed_at: OffsetDateTime,
     window_hours: u32,
@@ -1079,9 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_fleet_snapshot_redacts_unauthorized_repos_and_private_replicas() {
-        use crate::test_health::TestHealthEntry;
-
+    fn fleet_snapshot_excludes_hidden_rows_before_counting_and_truncation() {
         let now = datetime!(2026-12-11 20:00:00 UTC);
         let reg = sample_registry();
         let d_alice = build_activity_digest(
@@ -1123,11 +1075,8 @@ mod tests {
             24,
             None,
         );
-        let full = FleetSnapshot {
-            schema_version: FLEET_SCHEMA_VERSION,
-            observed_at: format_utc_seconds(now),
-            window_hours: 24,
-            digest: merge_digests(&[d_alice, d_bob], now, 24, None),
+        let mut rows = FleetSnapshotRows {
+            digests: vec![d_alice, d_bob],
             land_queue: vec![
                 FleetLandQueueItem {
                     source: "alice".to_owned(),
@@ -1158,49 +1107,21 @@ mod tests {
                     updated_at: "2026-12-11T19:20:00+00:00".to_owned(),
                 },
             ],
-            test_health: TestHealthReport {
-                window_days: 14,
-                repository: None,
-                query: None,
-                counts: TestHealthCounts {
-                    healthy: 0,
-                    flaky: 1,
-                    broken: 1,
-                    unknown: 0,
-                },
-                tests: vec![
-                    TestHealthEntry {
-                        repository: "org/alpha".to_owned(),
-                        test_name: "test_alpha_flake".to_owned(),
-                        health_status: TestHealthStatus::Flaky,
-                        pass_count: 3,
-                        fail_count: 1,
-                        flake_count: 1,
-                        hung_count: 0,
-                        distinct_heads_failed: 1,
-                        last_outcome: "flaky".to_owned(),
-                        last_observed: "2026-12-11T19:20:00+00:00".to_owned(),
-                        last_head: None,
-                        last_url: None,
-                        open_flake_issue: None,
-                    },
-                    TestHealthEntry {
-                        repository: "org/secret".to_owned(),
-                        test_name: "test_secret_broken".to_owned(),
-                        health_status: TestHealthStatus::Broken,
-                        pass_count: 0,
-                        fail_count: 4,
-                        flake_count: 0,
-                        hung_count: 0,
-                        distinct_heads_failed: 2,
-                        last_outcome: "fail".to_owned(),
-                        last_observed: "2026-12-11T19:20:00+00:00".to_owned(),
-                        last_head: None,
-                        last_url: None,
-                        open_flake_issue: None,
-                    },
-                ],
-            },
+            observations: vec![TestOutcomeObservation {
+                repository: "org/alpha".to_owned(),
+                test_name: "test_alpha_flake".to_owned(),
+                source: "ci".into(),
+                outcome: "flaky".into(),
+                head: None,
+                branch: None,
+                run_id: None,
+                detail_url: None,
+                observed_at: "2026-12-11T19:20:00+00:00".into(),
+            }],
+            open_flakes: BTreeMap::from([(
+                ("org/secret".into(), "test_secret_flake".into()),
+                "hidden-issue".into(),
+            )]),
             replicas: vec![
                 FleetReplicaStatus {
                     dev_id: "alice".to_owned(),
@@ -1227,8 +1148,27 @@ mod tests {
             ],
         };
 
+        // More recent flaky tests would push the authorized test past the
+        // 200-row limit if grants were applied after summarization.
+        for i in 0..201 {
+            rows.observations.push(TestOutcomeObservation {
+                repository: "org/secret".to_owned(),
+                test_name: format!("test_secret_flaky_{i}"),
+                observed_at: "2026-12-11T19:40:00+00:00".into(),
+                ..rows.observations[0].clone()
+            });
+        }
+        for head in ["h1", "h2"] {
+            rows.observations.push(TestOutcomeObservation {
+                repository: "org/secret".to_owned(),
+                test_name: "test_secret_broken".into(),
+                outcome: "fail".into(),
+                head: Some(head.into()),
+                ..rows.observations[0].clone()
+            });
+        }
         let allowed: BTreeSet<String> = ["Org/Alpha".to_owned()].into_iter().collect();
-        let filtered = filter_fleet_snapshot(&full, now, 24, Some(&allowed));
+        let filtered = rows.clone().into_snapshot(now, 24, 14, &allowed);
 
         assert_eq!(filtered.digest.items.len(), 1);
         assert_eq!(filtered.digest.items[0].run_id, "r1");
@@ -1238,9 +1178,19 @@ mod tests {
         assert_eq!(filtered.test_health.tests.len(), 1);
         assert_eq!(filtered.test_health.counts.flaky, 1);
         assert_eq!(filtered.test_health.counts.broken, 0);
-        assert_eq!(filtered.replicas.len(), 1);
-        assert_eq!(filtered.replicas[0].dev_id, "alice");
-        assert_eq!(filtered.replicas[0].repositories, vec!["org/alpha"]);
+        assert!(filtered.replicas.is_empty());
+        let all = BTreeSet::from(["org/alpha".to_owned(), "org/secret".to_owned()]);
+        let complete = rows.clone().into_snapshot(now, 24, 14, &all);
+        assert_eq!(complete.replicas.len(), 2);
+        assert_eq!(complete.replicas[0].dev_id, "alice");
+        assert_eq!(complete.replicas[0].last_txid, Some(7));
+        assert_eq!(complete.test_health.tests.len(), 200);
+        assert_eq!(complete.test_health.counts.broken, 1);
+        assert!(!complete
+            .test_health
+            .tests
+            .iter()
+            .any(|row| row.repository == "org/alpha"));
 
         let json = serde_json::to_string(&filtered).unwrap();
         assert!(!json.contains("org/secret"));
@@ -1249,7 +1199,7 @@ mod tests {
 
         // Empty allowlist is strictly fail-closed: returns zero items/replicas.
         let empty = BTreeSet::new();
-        let denied = filter_fleet_snapshot(&full, now, 24, Some(&empty));
+        let denied = rows.into_snapshot(now, 24, 14, &empty);
         assert!(denied.digest.items.is_empty());
         assert!(denied.land_queue.is_empty());
         assert!(denied.test_health.tests.is_empty());

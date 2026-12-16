@@ -10,11 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use order_up_core::digest::{
-    build_activity_digest_from_map, ActivityDigest, FleetInstanceMeta, FleetLandQueueItem,
-    FLEET_META_SETTING_KEY, FLEET_SCHEMA_VERSION, TARGET_REPOSITORIES_SETTING_KEY,
-};
+use crate::config::SourceBinding;
+use anyhow::{ensure, Context, Result};
+use order_up_core::digest::{build_activity_digest_from_map, ActivityDigest, FleetLandQueueItem};
 use order_up_core::land_queue::LandQueueState;
 use order_up_core::model::RunRow;
 use order_up_core::test_health::TestOutcomeObservation;
@@ -211,7 +209,7 @@ pub struct VerifierEvent {
 #[derive(Debug, Clone)]
 pub struct ReplicaExtract {
     pub dev_id: String,
-    pub meta: FleetInstanceMeta,
+    target_repositories: BTreeMap<String, String>,
     pub runs: Vec<SanitizedRun>,
     pub transitions: Vec<SanitizedTransition>,
     pub coding_sessions: Vec<SanitizedCodingSession>,
@@ -227,62 +225,18 @@ pub struct ReplicaExtract {
 }
 
 impl ReplicaExtract {
-    /// Returns the sorted distinct list of repositories known on this replica.
-    pub fn repositories(&self) -> Vec<String> {
-        let mut repos = BTreeSet::new();
-        for repo in self.meta.target_repositories.values() {
-            let trimmed = repo.trim();
-            if !trimmed.is_empty() {
-                repos.insert(trimmed.to_owned());
-            }
-        }
-        for r in &self.runs {
-            if let Some(ref repo) = r.repository {
-                if !repo.trim().is_empty() {
-                    repos.insert(repo.trim().to_owned());
-                }
-            }
-        }
-        for lq in &self.land_queue {
-            if !lq.repository.trim().is_empty() {
-                repos.insert(lq.repository.trim().to_owned());
-            }
-        }
-        for to in &self.test_outcomes {
-            if !to.repository.trim().is_empty() {
-                repos.insert(to.repository.trim().to_owned());
-            }
-        }
-        for er in &self.eval_runs {
-            if let Some(ref repo) = er.repository {
-                if !repo.trim().is_empty() {
-                    repos.insert(repo.trim().to_owned());
-                }
-            }
-        }
-        for wl in &self.work_lessons {
-            if let Some(ref repo) = wl.repository {
-                if !repo.trim().is_empty() {
-                    repos.insert(repo.trim().to_owned());
-                }
-            }
-        }
-        repos.into_iter().collect()
-    }
-
-    /// Derives the non-sensitive live [`ActivityDigest`] for this replica.
-    pub fn build_digest(&self, now: OffsetDateTime, window_hours: u32) -> ActivityDigest {
-        let source_label = self
-            .meta
-            .host_alias
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.dev_id);
-
+    /// Build the live digest only from runs this viewer is authorized to see.
+    pub fn build_digest(
+        &self,
+        now: OffsetDateTime,
+        window_hours: u32,
+        repos: &BTreeSet<String>,
+    ) -> ActivityDigest {
         // Convert sanitized runs to non-sensitive RunRow shells (instructions/summary empty).
         let run_rows: Vec<RunRow> = self
             .runs
             .iter()
+            .filter(|r| order_up_core::digest::repo_allowed(r.repository.as_deref(), Some(repos)))
             .map(|r| RunRow {
                 id: r.id.clone(),
                 issue_id: 0,
@@ -314,38 +268,25 @@ impl ReplicaExtract {
             })
             .collect();
 
-        let mut map = self.meta.target_repositories.clone();
-        for run in &self.runs {
-            if let Some(ref repo) = run.repository {
-                map.entry(run.target_id.clone())
-                    .or_insert_with(|| repo.clone());
-            }
-        }
-
         build_activity_digest_from_map(
             &run_rows,
-            &map,
-            Some(source_label),
-            self.meta.public_url.as_deref(),
+            &self.target_repositories,
+            Some(&self.dev_id),
+            None,
             now,
             window_hours,
-            None,
+            Some(repos),
         )
     }
 
-    /// Converts extracted land-queue rows into live [`FleetLandQueueItem`]s.
+    /// Converts extracted land-queue rows into live `FleetLandQueueItem`s.
     pub fn land_queue_items(&self) -> Vec<FleetLandQueueItem> {
-        let source = self
-            .meta
-            .host_alias
-            .clone()
-            .unwrap_or_else(|| self.dev_id.clone());
         self.land_queue
             .iter()
             .filter_map(|row| {
                 let state = LandQueueState::parse(&row.state)?;
                 Some(FleetLandQueueItem {
-                    source: source.clone(),
+                    source: self.dev_id.clone(),
                     repository: row.repository.clone(),
                     pr_number: row.pr_number,
                     pr_url: row.pr_url.clone(),
@@ -384,17 +325,21 @@ impl ReplicaExtract {
 /// Opens a published developer snapshot strictly read-only via
 /// [`sole_writer::ReadOnlyDatabase`] and extracts all sanitized fleet data while
 /// gracefully tolerating missing tables and missing columns across schema versions.
-pub async fn extract_replica(dev_id: &str, snapshot_path: &Path) -> Result<ReplicaExtract> {
+pub async fn extract_replica(
+    source: &SourceBinding,
+    snapshot_path: &Path,
+) -> Result<ReplicaExtract> {
     let ro = ReadOnlyDatabase::open(snapshot_path, 2)
         .await
         .with_context(|| {
             format!(
-                "cannot open read-only replica for {dev_id} at {}",
+                "cannot open read-only replica for {} at {}",
+                source.dev_id,
                 snapshot_path.display()
             )
         })?;
     let mut conn = ro.readers().acquire().await?;
-    let res = extract_from_conn(dev_id, &mut conn).await;
+    let res = extract_from_conn(source, &mut conn).await;
     drop(conn);
     ro.close().await;
     res
@@ -423,37 +368,12 @@ async fn table_columns(conn: &mut SqliteConnection, table: &str) -> Result<BTree
     Ok(cols)
 }
 
-async fn load_fleet_meta(conn: &mut SqliteConnection) -> Result<FleetInstanceMeta> {
-    let cols = table_columns(conn, "settings").await?;
-    if !cols.contains("key") || !cols.contains("value") {
-        return Ok(FleetInstanceMeta::default());
-    }
-    let meta_raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(FLEET_META_SETTING_KEY)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if let Some(raw) = meta_raw {
-        if let Ok(parsed) = serde_json::from_str::<FleetInstanceMeta>(&raw) {
-            return Ok(parsed);
-        }
-    }
-    let map_raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(TARGET_REPOSITORIES_SETTING_KEY)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if let Some(raw) = map_raw {
-        if let Ok(target_repositories) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-            return Ok(FleetInstanceMeta {
-                schema_version: FLEET_SCHEMA_VERSION,
-                owner: None,
-                host_alias: None,
-                public_url: None,
-                target_repositories,
-                updated_at: None,
-            });
-        }
-    }
-    Ok(FleetInstanceMeta::default())
+// The controller's settings and display aliases are untrusted. A PR URL
+// may corroborate an operator binding, but cannot establish one.
+fn matches_pr_url(repo: &str, url: Option<&str>) -> bool {
+    url.filter(|s| !s.is_empty()).is_none_or(|s| {
+        repo_from_github_pr_url(s).is_some_and(|slug| repo.eq_ignore_ascii_case(&slug))
+    })
 }
 
 fn col_expr(cols: &BTreeSet<String>, name: &str, fallback_sql: &str) -> String {
@@ -464,8 +384,24 @@ fn col_expr(cols: &BTreeSet<String>, name: &str, fallback_sql: &str) -> String {
     }
 }
 
-async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<ReplicaExtract> {
-    let meta = load_fleet_meta(conn).await?;
+async fn extract_from_conn(
+    source: &SourceBinding,
+    conn: &mut SqliteConnection,
+) -> Result<ReplicaExtract> {
+    ensure!(
+        table_columns(conn, "kitchen_identity")
+            .await?
+            .contains("kitchen_id"),
+        "missing kitchen identity"
+    );
+    let identities: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, kitchen_id FROM kitchen_identity LIMIT 2")
+            .fetch_all(&mut *conn)
+            .await?;
+    ensure!(
+        matches!(identities.as_slice(), [(1, kitchen)] if kitchen == &source.kitchen_id),
+        "invalid kitchen identity"
+    );
 
     // 1. runs (schema-drift tolerant for older DBs missing `order_id`, `cancel`, `target_id`, etc.)
     let mut runs = Vec::new();
@@ -491,15 +427,17 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             let id: String = row.try_get("id")?;
             let target_id: String = row.try_get("target_id")?;
             let pr_url: Option<String> = row.try_get("pr_url")?;
-            let repository = meta
-                .target_repositories
-                .get(&target_id)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| pr_url.as_deref().and_then(repo_from_github_pr_url));
-            if let Some(ref repo) = repository {
-                run_repo_map.insert(id.clone(), repo.clone());
+            let Some(repo) = source.target_repositories.get(&target_id) else {
+                continue;
+            };
+            if !matches_pr_url(repo, pr_url.as_deref()) {
+                continue;
             }
+            ensure!(
+                run_repo_map.insert(id.clone(), repo.clone()).is_none(),
+                "ambiguous run identity"
+            );
+            let repository = Some(repo.clone());
             runs.push(SanitizedRun {
                 id,
                 target_id,
@@ -536,10 +474,13 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             let stage: String = row.try_get("stage")?;
             let stamp: String = row.try_get("stamp")?;
             let pr_url: Option<String> = row.try_get("pr_url")?;
-            let repository = run_repo_map
-                .get(&run_id)
-                .cloned()
-                .or_else(|| pr_url.as_deref().and_then(repo_from_github_pr_url));
+            let Some(repo) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            if !matches_pr_url(repo, pr_url.as_deref()) {
+                continue;
+            }
+            let repository = Some(repo.clone());
             if seen_transitions.insert((run_id.clone(), attempt, stage.clone(), stamp.clone())) {
                 transitions.push(SanitizedTransition {
                     run_id,
@@ -567,7 +508,10 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             let stage: String = row.try_get("stage")?;
             let stamp: String = row.try_get("stamp")?;
             if seen_transitions.insert((run_id.clone(), attempt, stage.clone(), stamp.clone())) {
-                let repository = run_repo_map.get(&run_id).cloned();
+                let Some(repo) = run_repo_map.get(&run_id) else {
+                    continue;
+                };
+                let repository = Some(repo.clone());
                 transitions.push(SanitizedTransition {
                     run_id,
                     attempt,
@@ -642,7 +586,10 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             .await?;
         for row in rows {
             let run_id: String = row.try_get("run_id")?;
-            let repository = run_repo_map.get(&run_id).cloned();
+            let Some(repo) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            let repository = Some(repo.clone());
             coding_sessions.push(SanitizedCodingSession {
                 run_id,
                 attempt: row.try_get("attempt")?,
@@ -672,7 +619,10 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             .await?;
         for row in rows {
             let run_id: String = row.try_get("run_id")?;
-            let repository = run_repo_map.get(&run_id).cloned();
+            let Some(repo) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            let repository = Some(repo.clone());
             rounds.push(SanitizedRound {
                 run_id,
                 attempt: row.try_get("attempt")?,
@@ -686,6 +636,14 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             });
         }
     }
+
+    let matches_run = |repo: &str, run_id: Option<&str>| {
+        run_id.is_none_or(|id| {
+            run_repo_map
+                .get(id)
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        })
+    };
 
     // 5. test_outcomes (optional table from migration 0004)
     let mut test_outcomes = Vec::new();
@@ -706,14 +664,19 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             .fetch_all(&mut *conn)
             .await?;
         for row in rows {
+            let repository: String = row.try_get("repository")?;
+            let run_id: Option<String> = row.try_get("run_id")?;
+            if !source.allows(&repository) || !matches_run(&repository, run_id.as_deref()) {
+                continue;
+            }
             test_outcomes.push(SanitizedTestOutcome {
-                repository: row.try_get("repository")?,
+                repository,
                 test_name: row.try_get("test_name")?,
                 source: row.try_get("source")?,
                 outcome: row.try_get("outcome")?,
                 head: row.try_get("head")?,
                 branch: row.try_get("branch")?,
-                run_id: row.try_get("run_id")?,
+                run_id,
                 observed_at: row.try_get("observed_at")?,
             });
         }
@@ -744,16 +707,29 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             if pr_num <= 0 {
                 continue;
             }
+            let target_id: String = row.try_get("target_id")?;
+            let repository: String = row.try_get("repository")?;
+            let pr_url: String = row.try_get("pr_url")?;
+            let run_id: Option<String> = row.try_get("run_id")?;
+            if !source
+                .target_repositories
+                .get(&target_id)
+                .is_some_and(|r| r.eq_ignore_ascii_case(&repository))
+                || !matches_run(&repository, run_id.as_deref())
+                || !matches_pr_url(&repository, Some(&pr_url))
+            {
+                continue;
+            }
             land_queue.push(SanitizedLandQueue {
-                repository: row.try_get("repository")?,
-                target_id: row.try_get("target_id")?,
+                repository,
+                target_id,
                 pr_number: pr_num as u64,
-                pr_url: row.try_get("pr_url")?,
+                pr_url,
                 branch: row.try_get("branch")?,
                 base_branch: row.try_get("base_branch")?,
                 state: row.try_get("state")?,
                 batch_id: row.try_get("batch_id")?,
-                run_id: row.try_get("run_id")?,
+                run_id,
                 queued_by: row.try_get("queued_by")?,
                 queued_at: row.try_get("queued_at")?,
                 updated_at: row.try_get("updated_at")?,
@@ -781,11 +757,15 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             .fetch_all(&mut *conn)
             .await?;
         for row in rows {
+            let repository: String = row.try_get("repository")?;
+            if !source.allows(&repository) {
+                continue;
+            }
             rollouts.push(SanitizedRollout {
                 source: row.try_get("source")?,
                 app: row.try_get("app")?,
                 target: row.try_get("target")?,
-                repository: row.try_get("repository")?,
+                repository,
                 branch: row.try_get("branch")?,
                 environment: row.try_get("environment")?,
                 revision: row.try_get("revision")?,
@@ -807,9 +787,12 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
         .fetch_all(&mut *conn)
         .await?;
         for row in rows {
-            let source: String = row.try_get("source")?;
+            let flake: String = row.try_get("source")?;
             let issue: String = row.try_get("issue")?;
-            if let Some((repo, test_name)) = source.split_once("::") {
+            if let Some((repo, test_name)) = flake.split_once("::") {
+                if !source.allows(repo) {
+                    continue;
+                }
                 open_flake_issues.insert(
                     (
                         repo.trim().to_ascii_lowercase(),
@@ -823,7 +806,7 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
 
     // 9. eval_runs (optional table from migration 0010; omits `summary_json` and `error_message`)
     let mut eval_runs = Vec::new();
-    let mut eval_run_repo_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut eval_run_repo_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     let er_cols = table_columns(conn, "eval_runs").await?;
     // Fail closed if repository/target_id ACL scope columns are missing on a drifted table,
     // so repo-scoped runs can never be misclassified as synthetic repo-agnostic review evals.
@@ -867,23 +850,33 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             .await?;
         for row in rows {
             let id: String = row.try_get("id")?;
-            let target_id = clean_opt(row.try_get("target_id")?, 128);
-            let raw_repo = clean_opt(row.try_get("repository")?, 200);
-            let repository = raw_repo.or_else(|| {
-                target_id.as_deref().and_then(|tid| {
-                    meta.target_repositories
-                        .get(tid)
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                })
-            });
-            if let Some(ref repo) = repository {
-                eval_run_repo_map.insert(id.clone(), repo.clone());
-            }
+            let target_id: Option<String> = row.try_get("target_id")?;
+            let raw_repo: Option<String> = row.try_get("repository")?;
+            let kind: String = row.try_get("kind")?;
+            let repository = match (target_id.as_ref(), raw_repo) {
+                (Some(target), raw) => {
+                    let Some(repo) = source.target_repositories.get(target) else {
+                        continue;
+                    };
+                    if raw.is_some_and(|r| !repo.eq_ignore_ascii_case(&r)) {
+                        continue;
+                    }
+                    Some(repo.clone())
+                }
+                (None, Some(repo)) if source.allows(&repo) => Some(repo),
+                (None, None) if kind == "review_eval" => None,
+                _ => continue,
+            };
+            ensure!(
+                eval_run_repo_map
+                    .insert(id.clone(), repository.clone())
+                    .is_none(),
+                "ambiguous evaluation identity"
+            );
             let raw_title: String = row.try_get("title")?;
             eval_runs.push(SanitizedEvalRun {
                 id,
-                kind: row.try_get("kind")?,
+                kind,
                 suite_slug: sanitize_inline(&row.try_get::<String, _>("suite_slug")?, 128),
                 title: sanitize_inline(&raw_title, 200),
                 status: row.try_get("status")?,
@@ -946,7 +939,9 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             .await?;
         for row in rows {
             let eval_run_id: String = row.try_get("eval_run_id")?;
-            let repository = eval_run_repo_map.get(&eval_run_id).cloned();
+            let Some(repository) = eval_run_repo_map.get(&eval_run_id).cloned() else {
+                continue;
+            };
             eval_trials.push(SanitizedEvalTrial {
                 id: row.try_get("id")?,
                 eval_run_id,
@@ -1001,17 +996,13 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
             let target_id: String = row.try_get("target_id")?;
             let run_id = clean_opt(row.try_get("run_id")?, 128);
             let pr_url: Option<String> = row.try_get("pr_url")?;
-            let repository = meta
-                .target_repositories
-                .get(&target_id)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    run_id
-                        .as_deref()
-                        .and_then(|rid| run_repo_map.get(rid).cloned())
-                })
-                .or_else(|| pr_url.as_deref().and_then(repo_from_github_pr_url));
+            let Some(repo) = source.target_repositories.get(&target_id) else {
+                continue;
+            };
+            if !matches_run(repo, run_id.as_deref()) || !matches_pr_url(repo, pr_url.as_deref()) {
+                continue;
+            }
+            let repository = Some(repo.clone());
             let scope = sanitize_inline(&row.try_get::<String, _>("scope")?, 32);
             // Never persist personal/owner_profile rule_ref strings into shared warehouse Parquet.
             let rule_ref = if scope == "repo" || scope == "area" {
@@ -1037,8 +1028,8 @@ async fn extract_from_conn(dev_id: &str, conn: &mut SqliteConnection) -> Result<
     }
 
     Ok(ReplicaExtract {
-        dev_id: dev_id.to_owned(),
-        meta,
+        dev_id: source.dev_id.clone(),
+        target_repositories: source.target_repositories.clone(),
         runs,
         transitions,
         coding_sessions,
@@ -1082,8 +1073,7 @@ fn clean_opt(raw: Option<String>, max_chars: usize) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Extracts `owner/repo` from a GitHub pull-request URL when `target_repositories`
-/// lacks a mapping (still subject to fail-closed `allowed_repos` downstream).
+/// Extracts the repository from a GitHub pull request link for consistency checks.
 fn repo_from_github_pr_url(raw: &str) -> Option<String> {
     let parsed = url::Url::parse(raw.trim()).ok()?;
     if parsed.host_str()? != "github.com" {

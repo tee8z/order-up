@@ -40,15 +40,49 @@ For distributed deployments, use a private, authenticated connection from each s
 
 1. Give each developer a unique directory under the replication root, such as `replicas/alice/ltx/` and `replicas/bob/ltx/`.
 2. Grant Fleet read access to the replicas and a separate writable work directory for caches and analytics.
-3. Create a private `auth.toml` file. Replace the placeholder with a unique random token.
-4. List the repositories this host can see in `allowed_repos`.
+3. From the authenticated controller's `GET /api/v1/kitchen` response, record the canonical `kitchen_id`. Confirm the owner and target map against the controller's approved project configuration.
+4. Create a private `auth.toml` file. Replace the sample kitchen ID and tokens. The prefix is one directory name relative to the configured local root or S3 prefix. Give each writer access to its own prefix only.
+5. Add one source per developer and one token per viewing host. A viewer needs both the developer and repository grants.
 
 ```toml
+[[sources]]
+prefix = "alice"
+kitchen_id = "d84ad0e6-386d-4a48-8f03-b29e4f3f6c12"
+dev_id = "alice"
+target_repositories = { demo = "example/demo" }
+
 [[tokens]]
 subject = "demo-host"
 token = "<replace-with-a-private-token>"
+allowed_developers = ["alice"]
 allowed_repos = ["example/demo"]
+
+[[tokens]]
+subject = "prometheus"
+token = "<replace-with-a-different-private-token>"
+metrics = true
 ```
+
+### Upgrade a repository-only policy
+
+Upgrade source controllers through migration 0018 and confirm each replica includes the new kitchen identity. Before starting the new Fleet binary, add `[[sources]]` and `allowed_developers` to the existing private policy. Move metrics scrapers to dedicated credentials. Keep the service private during the switch because older binaries ignore the new restrictions.
+
+Remove leading and trailing whitespace from policy subjects, developer IDs and repository names. For HS256 JWTs, enumerate both grants for each exact subject. Existing signed claims can narrow these lists. A JWT alone cannot grant access to an unlisted subject.
+
+```toml
+[jwt]
+hs256_secret = "<replace-with-a-private-signing-key>"
+issuer = "example-issuer"
+audience = "order-up-fleet"
+
+[jwt.subject_repos]
+"demo-viewer" = ["example/demo"]
+
+[jwt.subject_developers]
+"demo-viewer" = ["alice"]
+```
+
+Fleet rejects missing source configuration and duplicate prefixes, kitchens or developer IDs at startup. Unknown prefixes and replicas with missing or mismatched kitchen IDs contribute no results. Old Parquet partitions stay invisible until Fleet verifies and projects the source again. Check restricted and full viewers separately before enabling access.
 
 ### Start Fleet
 
@@ -70,9 +104,12 @@ Use credentials with access to list and read the replication objects.
 
 ## Access and privacy
 
-The local server authenticates to Fleet on behalf of its clients. Scope its token to repositories every user of that server may see.
-An empty `allowed_repos` list grants access to no repositories.
-The same repository filtering applies to snapshots, streams, analytics and read-only Model Context Protocol (MCP) tools.
+The local server authenticates to Fleet on behalf of its clients. Scope its token to developers and repositories every user of that server may see. Omitting either list or leaving it empty grants no data access.
+Fleet uses the configured developer ID for attribution, even when replica aliases collide. It ignores owner, link and target mappings in replicated settings. Unknown targets and conflicting repository links are excluded.
+
+Snapshots, streams, analytics and read-only Model Context Protocol (MCP) tools share these restrictions. A viewer with partial repository access can see authorized rows. Replica status, lag, transaction IDs and repository-independent review evaluations require access to every configured repository for that developer. The `metrics = true` grant exposes fleet-wide counters and lag through `/metrics`. Keep it separate from viewer tokens.
+
+Replace the policy file atomically to revoke a viewer. Fleet reloads grants on each request and each stream sample. A changed grant, expired credential or unreadable policy closes the stream. Restart Fleet after changing source bindings. Until then Fleet denies requests against the changed policy.
 
 Fleet [selects fields](../crates/order-up-fleet/src/replica.rs) for reporting and excludes task instructions, review replies and raw logs.
 The underlying replication files and SQLite caches can still contain sensitive data.
@@ -87,7 +124,7 @@ Check the data path separately.
 | --- | --- |
 | Fleet is unavailable in Paseo | Check the local server's Fleet URL and confirm it can reach the service. |
 | A request returns HTTP 401 | Check that the token file matches the Fleet policy and the server can read it. |
-| A known run is missing | Verify the repository name in `allowed_repos`, then check the developer's replication prefix and lag. |
+| A known run is missing | Check both viewer grants, the trusted target map, kitchen ID and replication prefix. |
 
 ## Recover a controller on startup
 

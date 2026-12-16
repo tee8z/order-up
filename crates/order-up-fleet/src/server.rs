@@ -1,6 +1,7 @@
 //! HTTP, SSE, and read-only MCP Axum server for `order-up-fleet`.
 
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +16,10 @@ use order_up_core::digest::{clamp_window_hours, FleetAnalyticsWindow};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{wrappers::IntervalStream, StreamExt};
 
 use crate::auth::{AuthError, CallerIdentity, FleetAuthenticator};
+use crate::config::{AuthPolicyConfig, SourceBinding};
 use crate::engine::FleetEngine;
 use crate::mcp::{handle_mcp_request, JsonRpcRequest};
 use crate::warehouse::AnalyticsError;
@@ -28,6 +30,7 @@ const MAX_SSE_CLIENTS: usize = 64;
 pub struct FleetAppState {
     pub engine: Arc<FleetEngine>,
     pub auth: FleetAuthenticator,
+    policy_file: Option<Arc<(PathBuf, Vec<SourceBinding>)>>,
     pub sse_permits: Arc<Semaphore>,
 }
 
@@ -36,17 +39,42 @@ impl FleetAppState {
         Self {
             engine,
             auth,
+            policy_file: None,
             sse_permits: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
         }
     }
 
-    fn authenticate(&self, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
+    /// Reload viewer grants before every request or streamed frame. Source changes
+    /// require a restart to rebuild projections against the new trust boundary.
+    pub fn with_policy_file(mut self, path: PathBuf, sources: Vec<SourceBinding>) -> Self {
+        self.policy_file = Some(Arc::new((path, sources)));
+        self
+    }
+
+    async fn current_auth(&self) -> Result<FleetAuthenticator, AuthError> {
+        let Some(file) = self.policy_file.clone() else {
+            return Ok(self.auth.clone());
+        };
+        tokio::task::spawn_blocking(move || {
+            let policy =
+                AuthPolicyConfig::from_file(&file.0).map_err(|_| AuthError::InvalidToken)?;
+            if policy.sources != file.1 {
+                return Err(AuthError::InvalidToken);
+            }
+            FleetAuthenticator::from_policy(&policy).map_err(|_| AuthError::InvalidToken)
+        })
+        .await
+        .map_err(|_| AuthError::InvalidToken)?
+    }
+
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
         let auth_header = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         match self
-            .auth
-            .authenticate_header(auth_header, self.engine.now())
+            .current_auth()
+            .await
+            .and_then(|auth| auth.authenticate_header(auth_header, self.engine.now()))
         {
             Ok(identity) => Ok(identity),
             Err(err) => {
@@ -92,7 +120,14 @@ async fn ready() -> impl IntoResponse {
     )
 }
 
-async fn metrics(State(state): State<FleetAppState>) -> impl IntoResponse {
+async fn metrics(State(state): State<FleetAppState>, headers: HeaderMap) -> Response {
+    match state.authenticate(&headers).await {
+        Ok(caller) if caller.metrics => {}
+        Ok(_) => {
+            return (StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")]).into_response()
+        }
+        Err(resp) => return resp,
+    }
     let body = state.engine.render_metrics().await;
     (
         StatusCode::OK,
@@ -105,6 +140,7 @@ async fn metrics(State(state): State<FleetAppState>) -> impl IntoResponse {
         ],
         body,
     )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -117,15 +153,12 @@ async fn fleet_digest(
     headers: HeaderMap,
     Query(params): Query<DigestParams>,
 ) -> Response {
-    let caller = match state.authenticate(&headers) {
+    let caller = match state.authenticate(&headers).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let hours = clamp_window_hours(params.hours);
-    let snapshot = state
-        .engine
-        .snapshot_for(&caller.allowed_repos, hours)
-        .await;
+    let snapshot = state.engine.snapshot_for(&caller, hours).await;
     (
         StatusCode::OK,
         [
@@ -151,7 +184,7 @@ async fn fleet_analytics(
     headers: HeaderMap,
     Query(params): Query<AnalyticsParams>,
 ) -> Response {
-    let caller = match state.authenticate(&headers) {
+    let caller = match state.authenticate(&headers).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -165,7 +198,7 @@ async fn fleet_analytics(
     };
     match state
         .engine
-        .analytics_for(&caller.allowed_repos, window, params.repo, params.dev)
+        .analytics_for(&caller, window, params.repo, params.dev)
         .await
     {
         Ok(mut report) => {
@@ -186,10 +219,16 @@ async fn fleet_analytics(
             Json(json!({ "error": format!("repository `{repo}` is not authorized") })),
         )
             .into_response(),
-        Err(AnalyticsError::Internal(err)) => (
+        Err(AnalyticsError::ForbiddenDeveloper) => (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "developer is not authorized" })),
+        )
+            .into_response(),
+        Err(AnalyticsError::Internal(_)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({ "error": err.to_string() })),
+            Json(json!({ "error": "analytics unavailable" })),
         )
             .into_response(),
     }
@@ -213,7 +252,7 @@ async fn fleet_stream(
     headers: HeaderMap,
     Query(params): Query<DigestParams>,
 ) -> Response {
-    let caller = match state.authenticate(&headers) {
+    let caller = match state.authenticate(&headers).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -236,40 +275,42 @@ async fn fleet_stream(
     };
 
     let hours = clamp_window_hours(params.hours);
-    let engine = state.engine.clone();
-    let allowed = caller.allowed_repos.clone();
-    let mut rx = engine.subscribe_live();
-    let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
-
-    tokio::spawn(async move {
-        let _guard = guard;
-        let initial = engine.snapshot_for(&allowed, hours).await;
-        if let Ok(payload) = serde_json::to_string(&initial) {
-            if tx
-                .send(Ok(Event::default().event("fleet").data(payload)))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
-            rx.recv().await
-        {
-            let next = engine.snapshot_for(&allowed, hours).await;
-            if let Ok(payload) = serde_json::to_string(&next) {
-                if tx
-                    .send(Ok(Event::default().event("fleet").data(payload)))
-                    .await
-                    .is_err()
-                {
-                    break;
+    // Fixed sampling avoids leaking hidden database writes through the timing
+    // of global wakeups. Pull directly from the response stream so revocation
+    // cannot leave a queue of sensitive events waiting behind a slow client.
+    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let stream = IntervalStream::new(ticks)
+        .then(move |_| {
+            let _permit = &guard;
+            let state = state.clone();
+            let caller = caller.clone();
+            let headers = headers.clone();
+            async move {
+                let current = state.authenticate(&headers).await.ok()?;
+                if current != caller {
+                    return None;
                 }
+                Some(state.engine.snapshot_for(&current, hours).await)
             }
+        })
+        .map_while(|snapshot| snapshot);
+    let mut previous = None;
+    let stream = stream.filter_map(move |mut snapshot| {
+        let observed_at = std::mem::take(&mut snapshot.observed_at);
+        snapshot.digest.observed_at.clear();
+        if previous.as_ref() == Some(&snapshot) {
+            return None;
         }
+        previous = Some(snapshot.clone());
+        snapshot.digest.observed_at = observed_at.clone();
+        snapshot.observed_at = observed_at;
+        let payload = serde_json::to_string(&snapshot).ok()?;
+        Some(Ok::<_, Infallible>(
+            Event::default().event("fleet").data(payload),
+        ))
     });
-
-    let sse = Sse::new(ReceiverStream::new(stream_rx)).keep_alive(
+    let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),
@@ -291,7 +332,7 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
-    let caller = match state.authenticate(&headers) {
+    let caller = match state.authenticate(&headers).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };

@@ -4,9 +4,8 @@ use order_up_core::actor::{is_valid_actor_name, permits, Actor, Decider};
 use order_up_core::amendments::canonical_json;
 use order_up_core::delivery::OrderRunsOverview;
 use order_up_core::digest::{
-    filter_fleet_snapshot, repo_allowed, ActivityDigest, DigestItem, DigestWindowSummary,
-    FleetLandQueueItem, FleetReplicaHealth, FleetReplicaStatus, FleetSnapshot,
-    DIGEST_SCHEMA_VERSION, FLEET_SCHEMA_VERSION,
+    repo_allowed, ActivityDigest, DigestItem, DigestWindowSummary, FleetLandQueueItem,
+    FleetReplicaHealth, FleetReplicaStatus, FleetSnapshotRows, DIGEST_SCHEMA_VERSION,
 };
 use order_up_core::format_epoch_seconds;
 use order_up_core::kinds::{station_type, type_of_stage, STATION_TYPES};
@@ -14,8 +13,8 @@ use order_up_core::land_queue::{
     decide_blocked_child, would_create_stack_cycle, LandQueueState, ParentPrState, StackDecision,
 };
 use order_up_core::test_health::{
-    decide_flaky_retry, FlakyRetryDecision, TestHealthCounts, TestHealthEntry, TestHealthReport,
-    TestHealthStatus, MAX_FLAKY_RETRIES,
+    decide_flaky_retry, FlakyRetryDecision, TestHealthStatus, TestOutcomeObservation,
+    MAX_FLAKY_RETRIES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use time::macros::datetime;
@@ -157,8 +156,8 @@ proptest! {
 
     #[test]
     fn fleet_snapshot_acl_filter_is_strictly_fail_closed(
-        item_repos in proptest::collection::vec(prop_oneof![Just(None), "[a-z]{2,6}/[a-z]{2,6}".prop_map(Some)], 0..16),
-        allowed_list in proptest::collection::vec("[a-z]{2,6}/[a-z]{2,6}", 0..8),
+        item_repos in proptest::collection::vec(prop_oneof![Just(None), Just(Some("org/alpha".to_string())), "[a-z]{2,6}/[a-z]{2,6}".prop_map(Some)], 0..16),
+        allowed_list in proptest::collection::vec(prop_oneof![Just("Org/Alpha".to_string()), "[a-z]{2,6}/[a-z]{2,6}"], 0..8),
     ) {
         let now = datetime!(2026-12-12 12:00:00 UTC);
         let allowed: BTreeSet<String> = allowed_list.into_iter().collect();
@@ -195,21 +194,14 @@ proptest! {
             })
         }).collect();
 
-        let tests: Vec<TestHealthEntry> = item_repos.iter().enumerate().filter_map(|(idx, repo)| {
-            repo.as_ref().map(|r| TestHealthEntry {
+        let observations = item_repos.iter().enumerate().filter_map(|(idx, repo)| {
+            repo.as_ref().map(|r| TestOutcomeObservation {
                 repository: r.clone(),
                 test_name: format!("test_{idx}"),
-                health_status: TestHealthStatus::Flaky,
-                pass_count: 1,
-                fail_count: 1,
-                flake_count: 1,
-                hung_count: 0,
-                distinct_heads_failed: 1,
-                last_outcome: "flaky".to_owned(),
-                last_observed: "2026-12-12T11:30:00+00:00".to_owned(),
-                last_head: None,
-                last_url: None,
-                open_flake_issue: None,
+                source: "ci".into(),
+                outcome: "flaky".into(),
+                head: None, branch: None, run_id: None, detail_url: None,
+                observed_at: "2026-12-12T11:30:00+00:00".into(),
             })
         }).collect();
 
@@ -225,11 +217,8 @@ proptest! {
             repositories: repo.iter().cloned().collect(),
         }).collect();
 
-        let snap = FleetSnapshot {
-            schema_version: FLEET_SCHEMA_VERSION,
-            observed_at: "2026-12-12T12:00:00+00:00".to_owned(),
-            window_hours: 24,
-            digest: ActivityDigest {
+        let rows = FleetSnapshotRows {
+            digests: vec![ActivityDigest {
                 schema_version: DIGEST_SCHEMA_VERSION,
                 host_alias: None,
                 public_url: None,
@@ -241,19 +230,20 @@ proptest! {
                 stage_counts: BTreeMap::new(),
                 window_summary: DigestWindowSummary::default(),
                 items,
-            },
+            }],
             land_queue,
-            test_health: TestHealthReport {
-                window_days: 14,
-                repository: None,
-                query: None,
-                counts: TestHealthCounts { healthy: 0, flaky: tests.len(), broken: 0, unknown: 0 },
-                tests,
-            },
+            observations,
+            open_flakes: BTreeMap::new(),
             replicas,
         };
 
-        let filtered = filter_fleet_snapshot(&snap, now, 24, Some(&allowed));
+        let filtered = rows.into_snapshot(now, 24, 14, &allowed);
+        let visible = item_repos.iter().filter(|r| repo_allowed(r.as_deref(), Some(&allowed))).count();
+        prop_assert_eq!(filtered.digest.items.len(), visible);
+        prop_assert_eq!(filtered.digest.sources.len(), visible);
+        prop_assert_eq!(filtered.land_queue.len(), visible);
+        prop_assert_eq!(filtered.test_health.counts.flaky, visible);
+        prop_assert_eq!(filtered.replicas.len(), visible);
         for item in &filtered.digest.items {
             prop_assert!(repo_allowed(item.repository.as_deref(), Some(&allowed)));
         }

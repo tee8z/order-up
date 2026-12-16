@@ -31,8 +31,17 @@ use crate::storage::is_valid_dev_id;
 pub enum AnalyticsError {
     #[error("repository `{0}` is not authorized for this caller")]
     ForbiddenRepo(String),
+    #[error("developer is not authorized for this caller")]
+    ForbiddenDeveloper,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+/// Only fully authorized viewers may see source-wide (repository-less) evals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceAccess {
+    Partial,
+    Full,
 }
 
 /// Manages Hive-partitioned Parquet projections and DuckDB rollup queries.
@@ -58,23 +67,17 @@ impl FleetWarehouse {
             .join("data.parquet")
     }
 
-    fn table_has_parquet(&self, table: &str) -> bool {
-        let dir = self.root.join(table);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return false;
-        };
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("data.parquet");
-            if candidate.is_file() {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn table_glob(&self, table: &str) -> String {
-        let path = self.root.join(table).join("dev=*").join("data.parquet");
-        sql_escape_literal(&path.to_string_lossy())
+    // Enumerate exact files. Never include a stale, removed, unverified or
+    // forbidden developer in DuckDB's file discovery, even for schema inference.
+    fn table_files(&self, table: &str, sources: &BTreeMap<String, SourceAccess>) -> Option<String> {
+        let files: Vec<_> = sources
+            .keys()
+            .filter(|dev| is_valid_dev_id(dev))
+            .map(|dev| self.partition_path(table, dev))
+            .filter(|path| path.is_file())
+            .map(|path| format!("'{}'", sql_escape_literal(&path.to_string_lossy())))
+            .collect();
+        (!files.is_empty()).then(|| format!("[{}]", files.join(", ")))
     }
 
     /// Projects one developer's sanitized [`ReplicaExtract`] into Hive-partitioned
@@ -572,17 +575,18 @@ impl FleetWarehouse {
     fn recovery_metrics(
         &self,
         conn: &Connection,
+        sources: &BTreeMap<String, SourceAccess>,
         repos: &[String],
         developer: Option<&str>,
         cutoff: &str,
         now: OffsetDateTime,
     ) -> Result<Vec<FleetRecovery>> {
-        if !self.table_has_parquet("verifier_events") {
+        let Some(files) = self.table_files("verifier_events", sources) else {
             return Ok(Vec::new());
-        }
+        };
         let sql = format!(
             include_str!("recovery.sql"),
-            glob = self.table_glob("verifier_events"),
+            files = files,
             repos = vec!["?"; repos.len()].join(", "),
             developer = if developer.is_some() { "AND dev=?" } else { "" }
         );
@@ -625,6 +629,7 @@ impl FleetWarehouse {
         now: OffsetDateTime,
         window: FleetAnalyticsWindow,
         allowed_repos: &BTreeSet<String>,
+        sources: &BTreeMap<String, SourceAccess>,
         repo_filter: Option<&str>,
         dev_filter: Option<&str>,
         open_flake_issues: &BTreeMap<(String, String), String>,
@@ -684,7 +689,7 @@ impl FleetWarehouse {
             top_repeat_rules: Vec::new(),
         };
 
-        if effective_repos.is_empty() {
+        if effective_repos.is_empty() || sources.is_empty() {
             return Ok(empty_report());
         }
 
@@ -706,8 +711,7 @@ impl FleetWarehouse {
         let mut rollouts = Vec::new();
 
         // --- 1. Throughput, per-repo velocity, per-dev velocity from `runs` ---
-        if self.table_has_parquet("runs") {
-            let runs_glob = self.table_glob("runs");
+        if let Some(runs_files) = self.table_files("runs", sources) {
             let dev_clause = if normalized_dev_filter.is_some() {
                 " AND dev = ?"
             } else {
@@ -727,7 +731,7 @@ impl FleetWarehouse {
             let sql_throughput = format!(
                 "WITH scoped AS (
                     SELECT dev, id, repository, stage, pr_url, created, updated
-                    FROM read_parquet('{runs_glob}', hive_partitioning=true, union_by_name=true)
+                    FROM read_parquet({runs_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                     WHERE repository IS NOT NULL
                       AND lower(repository) IN ({in_placeholders})
                       {dev_clause}
@@ -765,8 +769,7 @@ impl FleetWarehouse {
 
             // Enrich `verified` from `run_transitions` if present (catches runs that verified
             // and later transitioned or failed in review).
-            if self.table_has_parquet("run_transitions") {
-                let tr_glob = self.table_glob("run_transitions");
+            if let Some(tr_files) = self.table_files("run_transitions", sources) {
                 let mut tr_binds: Vec<String> = effective_repos.clone();
                 if let Some(ref d) = normalized_dev_filter {
                     tr_binds.push(d.clone());
@@ -774,7 +777,7 @@ impl FleetWarehouse {
                 tr_binds.push(cutoff_iso.clone());
                 let sql_verified = format!(
                     "SELECT COUNT(DISTINCT dev || ':' || run_id)::BIGINT
-                     FROM read_parquet('{tr_glob}', hive_partitioning=true, union_by_name=true)
+                     FROM read_parquet({tr_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                      WHERE repository IS NOT NULL
                        AND lower(repository) IN ({in_placeholders})
                        {dev_clause}
@@ -795,7 +798,7 @@ impl FleetWarehouse {
             let sql_by_repo = format!(
                 "WITH scoped AS (
                     SELECT dev, repository, stage, pr_url
-                    FROM read_parquet('{runs_glob}', hive_partitioning=true, union_by_name=true)
+                    FROM read_parquet({runs_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                     WHERE repository IS NOT NULL
                       AND lower(repository) IN ({in_placeholders})
                       {dev_clause}
@@ -839,7 +842,7 @@ impl FleetWarehouse {
             let sql_by_dev = format!(
                 "WITH scoped AS (
                     SELECT dev, stage, pr_url
-                    FROM read_parquet('{runs_glob}', hive_partitioning=true, union_by_name=true)
+                    FROM read_parquet({runs_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                     WHERE repository IS NOT NULL
                       AND lower(repository) IN ({in_placeholders})
                       {dev_clause}
@@ -881,8 +884,7 @@ impl FleetWarehouse {
         }
 
         // --- 2. Station cycle times p50 / p90 from `run_transitions` ---
-        if self.table_has_parquet("run_transitions") {
-            let tr_glob = self.table_glob("run_transitions");
+        if let Some(tr_files) = self.table_files("run_transitions", sources) {
             let dev_clause = if normalized_dev_filter.is_some() {
                 " AND dev = ?"
             } else {
@@ -902,7 +904,7 @@ impl FleetWarehouse {
                         attempt,
                         stage,
                         try_cast(stamp AS TIMESTAMPTZ) AS ts
-                    FROM read_parquet('{tr_glob}', hive_partitioning=true, union_by_name=true)
+                    FROM read_parquet({tr_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                     WHERE repository IS NOT NULL
                       AND lower(repository) IN ({in_placeholders})
                       {dev_clause}
@@ -940,9 +942,7 @@ impl FleetWarehouse {
         }
 
         // --- 3. Model / provider pass & rework rates from `coding_sessions` + `rounds` ---
-        if self.table_has_parquet("coding_sessions") {
-            let cs_glob = self.table_glob("coding_sessions");
-            let has_rounds = self.table_has_parquet("rounds");
+        if let Some(cs_files) = self.table_files("coding_sessions", sources) {
             let dev_clause = if normalized_dev_filter.is_some() {
                 " AND cs.dev = ?"
             } else {
@@ -953,19 +953,18 @@ impl FleetWarehouse {
                 m_binds.push(d.clone());
             }
 
-            let sql_models = if has_rounds {
-                let rnd_glob = self.table_glob("rounds");
+            let sql_models = if let Some(rnd_files) = self.table_files("rounds", sources) {
                 format!(
                     "WITH cs AS (
                         SELECT cs.dev, cs.run_id, cs.attempt, cs.provider, cs.model, cs.repository
-                        FROM read_parquet('{cs_glob}', hive_partitioning=true, union_by_name=true) AS cs
+                        FROM read_parquet({cs_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true) AS cs
                         WHERE cs.repository IS NOT NULL
                           AND lower(cs.repository) IN ({in_placeholders})
                           {dev_clause}
                     ),
                     rnd AS (
-                        SELECT dev, run_id, attempt, outcome, started, finished
-                        FROM read_parquet('{rnd_glob}', hive_partitioning=true, union_by_name=true)
+                        SELECT dev, repository, run_id, attempt, outcome, started, finished
+                        FROM read_parquet({rnd_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                     )
                     SELECT
                         cs.provider,
@@ -976,7 +975,7 @@ impl FleetWarehouse {
                         COUNT(*) FILTER (WHERE lower(coalesce(rnd.outcome, '')) IN ('rework', 'fail', 'failed', 'changes_requested', 'rejected'))::BIGINT AS rework_rounds
                     FROM cs
                     LEFT JOIN rnd
-                      ON cs.dev = rnd.dev AND cs.run_id = rnd.run_id AND cs.attempt = rnd.attempt
+                      ON cs.dev = rnd.dev AND cs.repository = rnd.repository AND cs.run_id = rnd.run_id AND cs.attempt = rnd.attempt
                     GROUP BY cs.provider, cs.model
                     ORDER BY sessions DESC, cs.provider ASC, cs.model ASC"
                 )
@@ -989,7 +988,7 @@ impl FleetWarehouse {
                         0::BIGINT AS review_rounds,
                         0::BIGINT AS passed_rounds,
                         0::BIGINT AS rework_rounds
-                    FROM read_parquet('{cs_glob}', hive_partitioning=true, union_by_name=true) AS cs
+                    FROM read_parquet({cs_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true) AS cs
                     WHERE cs.repository IS NOT NULL
                       AND lower(cs.repository) IN ({in_placeholders})
                       {dev_clause}
@@ -1032,8 +1031,7 @@ impl FleetWarehouse {
         }
 
         // --- 4. Delivery rollout durations from `delivery_rollouts` ---
-        if self.table_has_parquet("delivery_rollouts") {
-            let dr_glob = self.table_glob("delivery_rollouts");
+        if let Some(dr_files) = self.table_files("delivery_rollouts", sources) {
             let dev_clause = if normalized_dev_filter.is_some() {
                 " AND dev = ?"
             } else {
@@ -1056,7 +1054,7 @@ impl FleetWarehouse {
                     COUNT(*)::BIGINT AS rollouts,
                     quantile_cont(duration, 0.50) FILTER (WHERE duration IS NOT NULL AND duration >= 0) AS p50_dur,
                     quantile_cont(duration, 0.90) FILTER (WHERE duration IS NOT NULL AND duration >= 0) AS p90_dur
-                FROM read_parquet('{dr_glob}', hive_partitioning=true, union_by_name=true)
+                FROM read_parquet({dr_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                 WHERE repository IS NOT NULL
                   AND lower(repository) IN ({in_placeholders})
                   {dev_clause}
@@ -1081,8 +1079,7 @@ impl FleetWarehouse {
 
         // --- 5. Org-wide Test Health leaderboard from `test_outcomes` ---
         let mut observations = Vec::new();
-        if self.table_has_parquet("test_outcomes") {
-            let to_glob = self.table_glob("test_outcomes");
+        if let Some(to_files) = self.table_files("test_outcomes", sources) {
             let dev_clause = if normalized_dev_filter.is_some() {
                 " AND dev = ?"
             } else {
@@ -1098,7 +1095,7 @@ impl FleetWarehouse {
 
             let sql_tests = format!(
                 "SELECT repository, test_name, source, outcome, head, branch, run_id, observed_at
-                 FROM read_parquet('{to_glob}', hive_partitioning=true, union_by_name=true)
+                 FROM read_parquet({to_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                  WHERE repository IS NOT NULL
                    AND lower(repository) IN ({in_placeholders})
                    {dev_clause}
@@ -1139,22 +1136,27 @@ impl FleetWarehouse {
         // Fail-closed ACL:
         // - Repo-scoped runs (benchmarks or repo-tagged review evals) require `lower(repository) IN (effective_repos)`.
         // - Synthetic repo-agnostic `review_eval` runs (`repository IS NULL` and `target_id IS NULL`)
-        //   are visible only because caller has >=1 authorized repo (checked above) and when no explicit
+        //   require full source access and no explicit
         //   `?repo=` filter narrows to a single repository.
         let mut eval_summary = FleetEvalSummary::default();
         let mut model_evals = Vec::new();
         let mut recent_eval_runs = Vec::new();
 
-        if self.table_has_parquet("eval_runs") {
-            let er_glob = self.table_glob("eval_runs");
-            let eval_repo_acl = if normalized_repo_filter.is_some() {
+        if let Some(er_files) = self.table_files("eval_runs", sources) {
+            let full_sources: Vec<_> = sources
+                .iter()
+                .filter(|(_, access)| **access == SourceAccess::Full)
+                .map(|(dev, _)| format!("'{}'", sql_escape_literal(dev)))
+                .collect();
+            let eval_repo_acl = if normalized_repo_filter.is_some() || full_sources.is_empty() {
                 format!(
                     "(r.repository IS NOT NULL AND trim(r.repository) != '' AND lower(r.repository) IN ({in_placeholders}))"
                 )
             } else {
                 format!(
                     "((r.repository IS NOT NULL AND trim(r.repository) != '' AND lower(r.repository) IN ({in_placeholders})) \
-                      OR (r.kind = 'review_eval' AND (r.repository IS NULL OR trim(r.repository) = '') AND (r.target_id IS NULL OR trim(r.target_id) = '')))"
+                      OR (r.dev IN ({}) AND r.kind = 'review_eval' AND r.repository IS NULL AND r.target_id IS NULL))",
+                    full_sources.join(", ")
                 )
             };
             let eval_dev_clause = if normalized_dev_filter.is_some() {
@@ -1177,7 +1179,7 @@ impl FleetWarehouse {
                         r.status,
                         r.total_trials,
                         r.created_at
-                    FROM read_parquet('{er_glob}', hive_partitioning=true, union_by_name=true) AS r
+                    FROM read_parquet({er_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true) AS r
                     WHERE {eval_repo_acl}
                       {eval_dev_clause}
                       AND (
@@ -1245,7 +1247,7 @@ impl FleetWarehouse {
                     r.total_tokens,
                     r.created_at,
                     r.finished_at
-                FROM read_parquet('{er_glob}', hive_partitioning=true, union_by_name=true) AS r
+                FROM read_parquet({er_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true) AS r
                 WHERE {eval_repo_acl}
                   {eval_dev_clause}
                   AND (
@@ -1300,12 +1302,11 @@ impl FleetWarehouse {
             }
 
             // 6c. Cross-host per-(provider, model, topology) scorecard over completed runs
-            if self.table_has_parquet("eval_trials") {
-                let et_glob = self.table_glob("eval_trials");
+            if let Some(et_files) = self.table_files("eval_trials", sources) {
                 let sql_model_evals = format!(
                     "WITH scoped_runs AS (
-                        SELECT r.dev, r.id, r.kind, r.created_at
-                        FROM read_parquet('{er_glob}', hive_partitioning=true, union_by_name=true) AS r
+                        SELECT r.dev, r.id, r.repository, r.kind, r.created_at
+                        FROM read_parquet({er_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true) AS r
                         WHERE {eval_repo_acl}
                           {eval_dev_clause}
                           AND r.status = 'completed'
@@ -1329,9 +1330,9 @@ impl FleetWarehouse {
                             t.total_tokens,
                             t.advisor_calls,
                             t.advisor_rescued
-                        FROM read_parquet('{et_glob}', hive_partitioning=true, union_by_name=true) AS t
+                        FROM read_parquet({et_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true) AS t
                         INNER JOIN scoped_runs AS r
-                          ON t.dev = r.dev AND t.eval_run_id = r.id
+                          ON t.dev = r.dev AND t.eval_run_id = r.id AND t.repository IS NOT DISTINCT FROM r.repository
                         WHERE t.provider IS NOT NULL AND trim(t.provider) != ''
                           AND t.model IS NOT NULL AND trim(t.model) != ''
                     )
@@ -1429,8 +1430,7 @@ impl FleetWarehouse {
         let mut lessons_summary = FleetLessonsSummary::default();
         let mut top_repeat_rules = Vec::new();
 
-        if self.table_has_parquet("work_lessons") {
-            let wl_glob = self.table_glob("work_lessons");
+        if let Some(wl_files) = self.table_files("work_lessons", sources) {
             let dev_clause = if normalized_dev_filter.is_some() {
                 " AND dev = ?"
             } else {
@@ -1452,7 +1452,7 @@ impl FleetWarehouse {
                         repeat_violation,
                         deterministic_check_candidate,
                         consolidated_at
-                    FROM read_parquet('{wl_glob}', hive_partitioning=true, union_by_name=true)
+                    FROM read_parquet({wl_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                     WHERE repository IS NOT NULL
                       AND trim(repository) != ''
                       AND lower(repository) IN ({in_placeholders})
@@ -1522,7 +1522,7 @@ impl FleetWarehouse {
             // 7b. Breakdown by source_kind
             let sql_by_kind = format!(
                 "SELECT source_kind, COUNT(*)::BIGINT AS cnt
-                 FROM read_parquet('{wl_glob}', hive_partitioning=true, union_by_name=true)
+                 FROM read_parquet({wl_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                  WHERE repository IS NOT NULL
                    AND trim(repository) != ''
                    AND lower(repository) IN ({in_placeholders})
@@ -1555,7 +1555,7 @@ impl FleetWarehouse {
                     COUNT(*) FILTER (WHERE deterministic_check_candidate != 0)::BIGINT AS deterministic_cnt,
                     COUNT(DISTINCT dev)::BIGINT AS developers,
                     MAX(created_at) AS last_seen_at
-                 FROM read_parquet('{wl_glob}', hive_partitioning=true, union_by_name=true)
+                 FROM read_parquet({wl_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                  WHERE repository IS NOT NULL
                    AND trim(repository) != ''
                    AND lower(repository) IN ({in_placeholders})
@@ -1590,6 +1590,7 @@ impl FleetWarehouse {
 
         let recovery = self.recovery_metrics(
             &conn,
+            sources,
             &effective_repos,
             normalized_dev_filter.as_deref(),
             &cutoff_iso,
