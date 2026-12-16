@@ -13,6 +13,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64 = "0.22"
+crc = "3"
 duckdb = { version = "1.10502.0", default-features = false }
 hex.workspace = true
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }

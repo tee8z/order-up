@@ -1,10 +1,10 @@
 //! Litestream LTX (`LTX1`) parser, encoder, compaction planner, and incremental
 //! page applier for warm per-developer SQLite replicas.
 //!
-//! Supports both uncompressed LTX v1/v2 frames and LZ4-compressed LTX v3 frames
-//! (`HeaderFlagCompressLZ4` / `PageHeaderFlagSize`), CRC-64-ISO file checksum
-//! validation, and atomic snapshot publication so `sole_writer::ReadOnlyDatabase`
-//! readers never observe torn writes or lock contention.
+//! Reads Litestream's indexed LZ4 blocks and the legacy fixtures produced here.
+//! Check the file checksum before applying pages or publishing a new snapshot.
+
+mod indexed;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -16,7 +16,7 @@ pub const LTX_MAGIC: &[u8; 4] = b"LTX1";
 pub const LTX_HEADER_SIZE: usize = 100;
 pub const LTX_TRAILER_SIZE: usize = 16;
 
-/// Header flags defined by `superfly/ltx`.
+/// Legacy file-level flag. Indexed Litestream objects use per-page flags.
 pub const HEADER_FLAG_COMPRESS_LZ4: u32 = 1 << 0;
 pub const HEADER_FLAG_NO_CHECKSUM: u32 = 1 << 1;
 
@@ -158,7 +158,7 @@ pub fn plan_ltx_catchup(applied_txid: u64, available: &[LtxObjectRef]) -> Vec<Lt
     plan
 }
 
-/// CRC-64-ISO (polynomial `0xD800000000000000`, reflected) as used by `superfly/ltx`.
+/// Legacy fixture checksum, with zero initial state and no final complement.
 pub fn crc64_iso(bytes: &[u8]) -> u64 {
     const POLY: u64 = 0xD800_0000_0000_0000;
     let mut crc = 0u64;
@@ -339,11 +339,8 @@ pub fn decode_ltx(bytes: &[u8]) -> Result<LtxFile> {
     let trailer_start = bytes.len() - LTX_TRAILER_SIZE;
     let post_apply_checksum = read_u64_be(bytes, trailer_start)?;
     let file_checksum = read_u64_be(bytes, trailer_start + 8)?;
-    let computed_file_checksum = crc64_iso(&bytes[..bytes.len() - 8]);
-    if file_checksum != 0 && file_checksum != computed_file_checksum {
-        bail!(
-            "LTX file checksum mismatch: expected {file_checksum:#018x}, got {computed_file_checksum:#018x}"
-        );
+    if file_checksum == 0 {
+        bail!("missing LTX file checksum");
     }
 
     let header = LtxHeader {
@@ -371,10 +368,23 @@ pub fn decode_ltx(bytes: &[u8]) -> Result<LtxFile> {
 
     let body = &bytes[LTX_HEADER_SIZE..trailer_start];
     let ps = header.page_size as usize;
-    let pages = if header.is_lz4() {
-        decode_pages_v3_lz4(body, ps)?
+    if header.flags & !(HEADER_FLAG_COMPRESS_LZ4 | HEADER_FLAG_NO_CHECKSUM) != 0 {
+        bail!("unsupported LTX header flags");
+    }
+    // A legacy raw file ends in a four-byte zero page. An indexed file
+    // ends in the nonzero byte length of the page index.
+    let legacy_raw = body.ends_with(&[0; 4]) && body.len() % (ps + 4) == 4;
+    let pages = if !header.is_lz4() && !legacy_raw {
+        indexed::decode(bytes, &header, post_apply_checksum, file_checksum)?
     } else {
-        decode_pages_uncompressed(body, ps)?
+        if file_checksum != crc64_iso(&bytes[..bytes.len() - 8]) {
+            bail!("legacy LTX file checksum mismatch");
+        }
+        if header.is_lz4() {
+            decode_pages_v3_lz4(body, ps)?
+        } else {
+            decode_pages_uncompressed(body, ps)?
+        }
     };
 
     Ok(LtxFile {
