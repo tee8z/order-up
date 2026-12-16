@@ -201,6 +201,31 @@ This exercises the verifier binary and its Git mapping. Test the default entrypo
 HTTPS trust, namespace isolation and claim cleanup separately in a disposable cluster.
 Never publish this fixture image or use it for real work.
 
+### Exercise Kubernetes locally
+
+Run this opt-in test on a disposable Linux Docker host with cgroup v2.
+It requires Bash, Python 3, jq, curl, GNU coreutils, k3d 5.8.3 and kubectl 1.36.
+The node is a privileged container. The script uses the local Docker socket and a private kubeconfig.
+It binds the API to loopback and needs network access to download the pinned release and images.
+
+```sh
+bash tests/k3d/run.sh
+```
+
+The test creates one K3s server with a 4 GiB limit and applies a two-CPU limit after creation.
+Each namespace has its own controller identity, one-claim quota, Git mirror and persistent volume.
+A cold worker checks its mirror, tries the other mirror and writes a synthetic result.
+The test checks the claim and pod relationship, then saves the result to the owner's volume.
+After removing workers and replacing the owner pods, both results must still be readable.
+
+The worker and owner are test doubles. The test covers Kubernetes behavior.
+It does not run the Order Up controller or test a hosted cluster, private CA or real repository.
+Use the image check above for the verifier binary.
+
+The script deletes its cluster on exit and checks for leftover resources.
+After a forced interruption, identify the exact trial name from the first output line.
+Use `k3d cluster delete NAME` for that trial only. Docker may retain cached images.
+
 ## Start and verify
 
 For replicated controllers, see [startup recovery and the restore drill](fleet.md#recover-a-controller-on-startup) before enabling `--restore-from`.
