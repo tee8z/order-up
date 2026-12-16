@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Optional per-developer sidecar dimension (`dev_id -> team / role`) so analytics
@@ -41,6 +41,86 @@ impl DeveloperDirectory {
     }
 }
 
+/// Operator-controlled binding. No part of this map comes from replicated settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceBinding {
+    pub prefix: String,
+    pub kitchen_id: String,
+    pub dev_id: String,
+    pub target_repositories: BTreeMap<String, String>,
+}
+
+impl SourceBinding {
+    pub(crate) fn allows(&self, repo: &str) -> bool {
+        self.target_repositories
+            .values()
+            .any(|r| r.eq_ignore_ascii_case(repo))
+    }
+}
+
+pub(crate) fn is_valid_repo(repo: &str) -> bool {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| valid(owner) && valid(name))
+}
+
+/// Each developer owns exactly one prefix and one kitchen in this Fleet.
+#[derive(Debug, Clone, Default)]
+pub struct SourceRegistry(BTreeMap<String, SourceBinding>);
+
+impl SourceRegistry {
+    pub fn new(sources: &[SourceBinding]) -> Result<Self> {
+        let mut registry = Self::default();
+        let mut kitchens = BTreeSet::new();
+        let mut developers = BTreeSet::new();
+        for source in sources {
+            ensure!(
+                crate::storage::is_valid_dev_id(&source.prefix)
+                    && crate::storage::is_valid_dev_id(&source.dev_id),
+                "invalid source prefix or developer"
+            );
+            let kitchen = uuid::Uuid::parse_str(&source.kitchen_id)?;
+            ensure!(
+                kitchen.get_version_num() == 4
+                    && kitchen.get_variant() == uuid::Variant::RFC4122
+                    && kitchen.to_string() == source.kitchen_id,
+                "expected canonical kitchen UUIDv4"
+            );
+            ensure!(
+                kitchens.insert(kitchen)
+                    && developers.insert(source.dev_id.to_ascii_lowercase())
+                    && registry
+                        .0
+                        .insert(source.prefix.clone(), source.clone())
+                        .is_none(),
+                "duplicate prefix, kitchen or developer"
+            );
+            ensure!(
+                !source.target_repositories.is_empty(),
+                "missing target bindings"
+            );
+            for (target, repo) in &source.target_repositories {
+                ensure!(
+                    !target.trim().is_empty() && target.trim() == target && is_valid_repo(repo),
+                    "invalid target or repository"
+                );
+            }
+        }
+        Ok(registry)
+    }
+
+    pub(crate) fn get(&self, prefix: &str) -> Option<&SourceBinding> {
+        self.0.get(prefix)
+    }
+}
+
 /// Static bearer token entry granting strictly enumerated repositories.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticTokenPolicy {
@@ -48,6 +128,11 @@ pub struct StaticTokenPolicy {
     pub token: String,
     #[serde(default)]
     pub allowed_repos: BTreeSet<String>,
+    #[serde(default)]
+    pub allowed_developers: BTreeSet<String>,
+    /// Explicit privileged grant for fleet-wide Prometheus telemetry.
+    #[serde(default)]
+    pub metrics: bool,
 }
 
 /// HS256 JWT verification settings (or Buzz/K8s identity -> allowed_repos mapping).
@@ -62,10 +147,12 @@ pub struct JwtAuthConfig {
     /// Claim name containing an array of allowed `owner/repo` strings (default: `allowed_repos`).
     #[serde(default = "default_repos_claim")]
     pub repos_claim: String,
-    /// Optional server-side subject (`sub`) -> `allowed_repos` policy mapping.
+    /// Server-side subject (`sub`) -> `allowed_repos` policy mapping.
     /// When the JWT lacks a repos claim, the verifier looks up `sub` here (fail-closed if absent).
     #[serde(default)]
     pub subject_repos: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub subject_developers: BTreeMap<String, BTreeSet<String>>,
     /// Clock skew allowance in seconds (default: 60).
     #[serde(default = "default_clock_skew_secs")]
     pub clock_skew_secs: u64,
@@ -82,6 +169,8 @@ fn default_clock_skew_secs() -> u64 {
 /// Complete authentication and fail-closed repository ACL policy file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthPolicyConfig {
+    #[serde(default)]
+    pub sources: Vec<SourceBinding>,
     #[serde(default)]
     pub tokens: Vec<StaticTokenPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +211,7 @@ pub enum StoreConfig {
 /// Runtime tuning for [`crate::engine::FleetEngine`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    pub sources: SourceRegistry,
     pub work_dir: PathBuf,
     pub poll_interval: Duration,
     pub parquet_debounce: Duration,
@@ -135,6 +225,7 @@ pub struct EngineConfig {
 impl EngineConfig {
     pub fn new(work_dir: PathBuf) -> Self {
         Self {
+            sources: SourceRegistry::default(),
             work_dir,
             poll_interval: Duration::from_secs(2),
             parquet_debounce: Duration::from_secs(5),

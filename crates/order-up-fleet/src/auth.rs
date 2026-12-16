@@ -15,7 +15,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-use crate::config::{AuthPolicyConfig, JwtAuthConfig};
+use crate::config::{is_valid_repo, AuthPolicyConfig, JwtAuthConfig};
+use crate::storage::is_valid_dev_id;
+
+fn valid_subject(subject: &str) -> bool {
+    !subject.is_empty() && subject == subject.trim() && !subject.chars().any(char::is_control)
+}
 
 /// Verified caller identity attached to every authenticated request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +28,8 @@ pub struct CallerIdentity {
     pub subject: String,
     /// Strictly fail-closed allowlist of normalized `owner/repo` strings.
     pub allowed_repos: BTreeSet<String>,
+    pub allowed_developers: BTreeSet<String>,
+    pub metrics: bool,
 }
 
 impl CallerIdentity {
@@ -101,9 +108,11 @@ fn constant_time_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn decode_secret(raw: &str) -> Result<Vec<u8>> {
     if let Some(b64) = raw.strip_prefix("base64:") {
-        STANDARD
+        let bytes = STANDARD
             .decode(b64.trim())
-            .map_err(|e| anyhow!("invalid base64 JWT secret: {e}"))
+            .map_err(|e| anyhow!("invalid base64 JWT secret: {e}"))?;
+        anyhow::ensure!(!bytes.is_empty(), "JWT secret cannot be empty");
+        Ok(bytes)
     } else {
         let bytes = raw.as_bytes().to_vec();
         if bytes.is_empty() {
@@ -114,7 +123,7 @@ fn decode_secret(raw: &str) -> Result<Vec<u8>> {
 }
 
 /// Built-in HS256 JWT verifier supporting `iss`, `aud`, `exp`, `nbf`, and
-/// `allowed_repos` claim or server-side `subject_repos` lookup (strictly fail-closed).
+/// server-side grants optionally narrowed by signed claims.
 #[derive(Debug, Clone)]
 pub struct Hs256JwtVerifier {
     secret: Vec<u8>,
@@ -123,6 +132,19 @@ pub struct Hs256JwtVerifier {
 
 impl Hs256JwtVerifier {
     pub fn new(config: JwtAuthConfig) -> Result<Self> {
+        anyhow::ensure!(
+            config
+                .subject_developers
+                .iter()
+                .all(|(subject, devs)| valid_subject(subject)
+                    && devs.iter().all(|dev| is_valid_dev_id(dev)))
+                && config
+                    .subject_repos
+                    .iter()
+                    .all(|(subject, repos)| valid_subject(subject)
+                        && repos.iter().all(|repo| is_valid_repo(repo))),
+            "invalid JWT subject or grant"
+        );
         let secret = decode_secret(&config.hs256_secret)?;
         Ok(Self { secret, config })
     }
@@ -180,7 +202,7 @@ impl TokenVerifier for Hs256JwtVerifier {
             .get("exp")
             .and_then(Value::as_i64)
             .ok_or(AuthError::InvalidToken)?;
-        if now_unix > exp.saturating_add(skew) {
+        if now_unix >= exp.saturating_add(skew) {
             return Err(AuthError::InvalidToken);
         }
         if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64) {
@@ -209,39 +231,42 @@ impl TokenVerifier for Hs256JwtVerifier {
         let subject = claims
             .get("sub")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| valid_subject(s))
             .ok_or(AuthError::InvalidToken)?
             .to_owned();
 
-        let claim_repos: Option<BTreeSet<String>> = claims
-            .get(&self.config.repos_claim)
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
+        // Signed claims may narrow explicit policy, never recreate a revoked grant.
+        let mut allowed_repos = self
+            .config
+            .subject_repos
+            .get(&subject)
+            .ok_or(AuthError::InvalidToken)?
+            .clone();
+        let mut allowed_developers = self
+            .config
+            .subject_developers
+            .get(&subject)
+            .ok_or(AuthError::InvalidToken)?
+            .clone();
+        if let Some(raw) = claims.get(&self.config.repos_claim) {
+            let repos = raw.as_array().ok_or(AuthError::InvalidToken)?;
+            allowed_repos.retain(|repo| {
+                repos
+                    .iter()
                     .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect()
+                    .any(|grant| grant.eq_ignore_ascii_case(repo))
             });
-
-        // If server-side `subject_repos` has an entry for `sub`, intersect when JWT also
-        // carries a claim (so a token can only narrow, never widen server-side policy).
-        let allowed_repos = match (self.config.subject_repos.get(&subject), claim_repos) {
-            (Some(policy_set), Some(claim_set)) => policy_set
-                .iter()
-                .filter(|r| claim_set.iter().any(|c| c.eq_ignore_ascii_case(r.as_str())))
-                .cloned()
-                .collect(),
-            (Some(policy_set), None) => policy_set.clone(),
-            (None, Some(claim_set)) => claim_set,
-            (None, None) => BTreeSet::new(), // fail-closed
-        };
+        }
+        if let Some(raw) = claims.get("allowed_developers") {
+            let devs = raw.as_array().ok_or(AuthError::InvalidToken)?;
+            allowed_developers.retain(|dev| devs.iter().any(|grant| grant.as_str() == Some(dev)));
+        }
 
         Ok(CallerIdentity {
             subject,
             allowed_repos,
+            allowed_developers,
+            metrics: false,
         })
     }
 }
@@ -249,27 +274,39 @@ impl TokenVerifier for Hs256JwtVerifier {
 /// Composite authenticator checking configured static tokens and pluggable JWT verifiers.
 #[derive(Clone)]
 pub struct FleetAuthenticator {
-    static_tokens: Arc<Vec<(String, String, BTreeSet<String>)>>,
+    static_tokens: Arc<Vec<(String, CallerIdentity)>>,
     verifiers: Arc<Vec<Arc<dyn TokenVerifier>>>,
 }
 
 impl FleetAuthenticator {
     pub fn from_policy(policy: &AuthPolicyConfig) -> Result<Self> {
         let mut static_tokens = Vec::new();
+        let mut seen = BTreeSet::new();
         for entry in &policy.tokens {
-            if entry.token.trim().is_empty() {
-                return Err(anyhow!(
-                    "static token for subject `{}` cannot be empty",
-                    entry.subject
-                ));
-            }
-            let repos = entry
-                .allowed_repos
-                .iter()
-                .map(|r| r.trim().to_owned())
-                .filter(|r| !r.is_empty())
-                .collect();
-            static_tokens.push((entry.subject.clone(), entry.token.clone(), repos));
+            anyhow::ensure!(
+                valid_subject(&entry.subject)
+                    && !entry.token.is_empty()
+                    && entry.token == entry.token.trim()
+                    && seen.insert(&entry.token),
+                "invalid subject or duplicate or invalid static credential"
+            );
+            anyhow::ensure!(
+                entry
+                    .allowed_developers
+                    .iter()
+                    .all(|dev| is_valid_dev_id(dev))
+                    && entry.allowed_repos.iter().all(|repo| is_valid_repo(repo)),
+                "invalid static credential grant"
+            );
+            static_tokens.push((
+                entry.token.clone(),
+                CallerIdentity {
+                    subject: entry.subject.clone(),
+                    allowed_repos: entry.allowed_repos.clone(),
+                    allowed_developers: entry.allowed_developers.clone(),
+                    metrics: entry.metrics,
+                },
+            ));
         }
 
         let mut verifiers: Vec<Arc<dyn TokenVerifier>> = Vec::new();
@@ -311,12 +348,9 @@ impl FleetAuthenticator {
         token: &str,
         now: OffsetDateTime,
     ) -> std::result::Result<CallerIdentity, AuthError> {
-        for (subject, expected, repos) in self.static_tokens.iter() {
+        for (expected, identity) in self.static_tokens.iter() {
             if constant_time_token_eq(token, expected) {
-                return Ok(CallerIdentity {
-                    subject: subject.clone(),
-                    allowed_repos: repos.clone(),
-                });
+                return Ok(identity.clone());
             }
         }
         for verifier in self.verifiers.iter() {
@@ -345,9 +379,12 @@ mod tests {
             ["org/alpha".to_owned()].into_iter().collect(),
         );
         let policy = AuthPolicyConfig {
+            sources: vec![],
             tokens: vec![StaticTokenPolicy {
                 subject: "dev-alice".to_owned(),
                 token: "tok-alice-secret".to_owned(),
+                allowed_developers: BTreeSet::from(["alice".into()]),
+                metrics: false,
                 allowed_repos: ["org/alpha".to_owned(), "org/beta".to_owned()]
                     .into_iter()
                     .collect(),
@@ -358,6 +395,10 @@ mod tests {
                 audience: Some("order-up-fleet".to_owned()),
                 repos_claim: "allowed_repos".to_owned(),
                 subject_repos,
+                subject_developers: BTreeMap::from([(
+                    "dev-bob".into(),
+                    BTreeSet::from(["bob".into(), "carol".into()]),
+                )]),
                 clock_skew_secs: 30,
             }),
         };
@@ -389,6 +430,7 @@ mod tests {
                 "iss": "buzz",
                 "aud": "order-up-fleet",
                 "exp": now.unix_timestamp() + 300,
+                "allowed_developers": ["alice", "bob"],
                 "allowed_repos": ["org/alpha", "org/secret"]
             }),
         )
@@ -397,9 +439,54 @@ mod tests {
             .authenticate_header(Some(&format!("Bearer {bob_jwt}")), now)
             .unwrap();
         assert_eq!(bob.subject, "dev-bob");
+        assert_eq!(bob.allowed_developers, BTreeSet::from(["bob".into()]));
+        assert!(!bob.metrics);
+        let mut revoked = policy.clone();
+        revoked.jwt.as_mut().unwrap().subject_developers.clear();
+        assert_eq!(
+            FleetAuthenticator::from_policy(&revoked)
+                .unwrap()
+                .authenticate_token(&bob_jwt, now),
+            Err(AuthError::InvalidToken)
+        );
         assert!(bob.allows_repo("org/alpha"));
         // Server policy forbids org/secret even if JWT claimed it.
         assert!(!bob.allows_repo("org/secret"));
+
+        // An issuer can distinguish two subjects that differ only in whitespace.
+        for subject in ["dev-bob ", " dev-bob", "never-listed"] {
+            let token = Hs256JwtVerifier::sign_hs256(
+                b"fleet-test-signing-key",
+                &json!({
+                    "sub": subject,
+                    "iss": "buzz",
+                    "aud": "order-up-fleet",
+                    "exp": now.unix_timestamp() + 300,
+                    "allowed_developers": ["bob"],
+                    "allowed_repos": ["org/alpha"]
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                auth.authenticate_token(&token, now),
+                Err(AuthError::InvalidToken)
+            );
+        }
+        let mut padded_dev = policy.clone();
+        padded_dev.tokens[0]
+            .allowed_developers
+            .insert("alice ".into());
+        assert!(FleetAuthenticator::from_policy(&padded_dev).is_err());
+        let mut padded_repo = policy.clone();
+        padded_repo
+            .jwt
+            .as_mut()
+            .unwrap()
+            .subject_repos
+            .get_mut("dev-bob")
+            .unwrap()
+            .insert(" org/alpha".into());
+        assert!(FleetAuthenticator::from_policy(&padded_repo).is_err());
 
         // Expired JWT rejected.
         let expired_jwt = Hs256JwtVerifier::sign_hs256(

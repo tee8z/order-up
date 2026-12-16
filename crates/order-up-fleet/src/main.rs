@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use order_up_fleet::auth::FleetAuthenticator;
-use order_up_fleet::config::{AuthPolicyConfig, DeveloperDirectory, EngineConfig};
+use order_up_fleet::config::{AuthPolicyConfig, DeveloperDirectory, EngineConfig, SourceRegistry};
 use order_up_fleet::engine::FleetEngine;
 use order_up_fleet::server::{router, FleetAppState};
 use order_up_fleet::storage::{LocalLtxStore, LtxObjectStore, S3LtxStore};
@@ -129,6 +129,10 @@ async fn run() -> Result<()> {
     };
 
     let mut cfg = EngineConfig::new(work_dir);
+    if auth_policy.sources.is_empty() {
+        bail!("no trusted Fleet sources configured; see docs/fleet.md for upgrade steps");
+    }
+    cfg.sources = SourceRegistry::new(&auth_policy.sources)?;
     cfg.poll_interval = Duration::from_secs(poll_secs);
     cfg.parquet_debounce = Duration::from_secs(parquet_debounce_secs);
     cfg.developers = developers;
@@ -155,7 +159,8 @@ async fn run() -> Result<()> {
         .with_context(|| format!("cannot bind {addr}"))?;
     eprintln!("order-up-fleet: serving http://{addr}/");
 
-    let app = router(FleetAppState::new(engine, auth));
+    let app =
+        router(FleetAppState::new(engine, auth).with_policy_file(auth_path, auth_policy.sources));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.cancelled().await;

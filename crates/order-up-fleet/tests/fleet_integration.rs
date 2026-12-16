@@ -10,7 +10,8 @@ use http_body_util::BodyExt;
 use order_up_core::digest::{FleetAnalytics, FleetSnapshot};
 use order_up_fleet::auth::FleetAuthenticator;
 use order_up_fleet::config::{
-    AuthPolicyConfig, DeveloperDimension, DeveloperDirectory, EngineConfig, StaticTokenPolicy,
+    AuthPolicyConfig, DeveloperDimension, DeveloperDirectory, EngineConfig, SourceBinding,
+    SourceRegistry, StaticTokenPolicy,
 };
 use order_up_fleet::engine::FleetEngine;
 use order_up_fleet::ltx::{encode_sqlite_delta_as_ltx, encode_sqlite_snapshot_as_ltx};
@@ -21,6 +22,64 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::ConnectOptions;
 use time::macros::datetime;
 use tower::ServiceExt;
+
+fn source(dev: &str) -> SourceBinding {
+    let id = match dev {
+        "alice" => 1,
+        "bob" => 2,
+        "carol" => 3,
+        _ => unreachable!(),
+    };
+    let target = if dev == "carol" {
+        "local-alias"
+    } else {
+        "alpha"
+    };
+    SourceBinding {
+        prefix: dev.into(),
+        kitchen_id: format!("00000000-0000-4000-8000-{id:012}"),
+        dev_id: dev.into(),
+        target_repositories: BTreeMap::from([(target.into(), "org/alpha".into())]),
+    }
+}
+
+async fn identify(conn: &mut sqlx::SqliteConnection, dev: &str) {
+    sqlx::query("CREATE TABLE kitchen_identity(id INTEGER PRIMARY KEY, kitchen_id TEXT NOT NULL)")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO kitchen_identity VALUES (1, ?)")
+        .bind(source(dev).kitchen_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
+fn reader(token: &str, developers: &[&str], repos: &[&str]) -> StaticTokenPolicy {
+    StaticTokenPolicy {
+        subject: format!("{token}-reader"),
+        token: token.into(),
+        allowed_developers: developers.iter().map(|&dev| dev.into()).collect(),
+        allowed_repos: repos.iter().map(|&repo| repo.into()).collect(),
+        metrics: false,
+    }
+}
+
+fn policy(sources: Vec<SourceBinding>) -> AuthPolicyConfig {
+    let developers = ["alice", "bob", "carol"];
+    AuthPolicyConfig {
+        sources,
+        tokens: vec![
+            reader("tok-alpha", &developers, &["org/alpha"]),
+            reader("tok-empty", &developers, &[]),
+            StaticTokenPolicy {
+                metrics: true,
+                ..reader("tok-metrics", &[], &[])
+            },
+        ],
+        jwt: None,
+    }
+}
 
 async fn create_modern_alice_db(path: &Path) -> Vec<u8> {
     let mut conn = SqliteConnectOptions::new()
@@ -217,6 +276,7 @@ async fn create_modern_alice_db(path: &Path) -> Vec<u8> {
     .await
     .unwrap();
 
+    identify(&mut conn, "alice").await;
     drop(conn);
     fs::read(path).unwrap()
 }
@@ -287,6 +347,7 @@ async fn create_drifted_bob_db(path: &Path) -> Vec<u8> {
     .await
     .unwrap();
 
+    identify(&mut conn, "bob").await;
     drop(conn);
     fs::read(path).unwrap()
 }
@@ -340,27 +401,17 @@ async fn fleet_end_to_end_schema_drift_acl_duckdb_sse_and_mcp() {
     let mut cfg = EngineConfig::new(work_dir.clone());
     cfg.parquet_debounce = Duration::ZERO;
     cfg.developers = DeveloperDirectory { developers };
+    let mut auth_policy = policy(vec![source("alice"), source("bob")]);
+    auth_policy.sources[0]
+        .target_repositories
+        .insert("secret".into(), "org/secret".into());
+    cfg.sources = SourceRegistry::new(&auth_policy.sources).unwrap();
 
     let store = Arc::new(LocalLtxStore::new(store_root.clone()));
     let engine = FleetEngine::with_fixed_now(store, cfg, now);
     let updated = engine.sync_once().await.unwrap();
     assert_eq!(updated, 2);
 
-    let auth_policy = AuthPolicyConfig {
-        tokens: vec![
-            StaticTokenPolicy {
-                subject: "alpha-reader".to_owned(),
-                token: "tok-alpha".to_owned(),
-                allowed_repos: ["org/alpha".to_owned()].into_iter().collect(),
-            },
-            StaticTokenPolicy {
-                subject: "empty-reader".to_owned(),
-                token: "tok-empty".to_owned(),
-                allowed_repos: BTreeSet::new(),
-            },
-        ],
-        jwt: None,
-    };
     let auth = FleetAuthenticator::from_policy(&auth_policy).unwrap();
     let app = router(FleetAppState::new(engine.clone(), auth));
 
@@ -399,7 +450,11 @@ async fn fleet_end_to_end_schema_drift_acl_duckdb_sse_and_mcp() {
     assert_eq!(snap.land_queue[0].pr_number, 102);
     assert_eq!(snap.test_health.tests.len(), 1);
     assert_eq!(snap.test_health.tests[0].test_name, "tests::flaky_socket");
-    assert_eq!(snap.replicas.len(), 2);
+    // Alice has a second, hidden repository. Its database-wide counters are private.
+    assert_eq!(snap.replicas.len(), 1);
+    assert_eq!(snap.replicas[0].dev_id, "bob");
+    assert_eq!(snap.replicas[0].lag_secs, Some(0));
+    assert_eq!(snap.replicas[0].last_txid, Some(1));
     for forbidden in [
         "org/secret",
         "SUPER_SECRET_PROMPT",
@@ -757,10 +812,37 @@ async fn fleet_end_to_end_schema_drift_acl_duckdb_sse_and_mcp() {
         .unwrap();
     assert_eq!(ready_resp.status(), StatusCode::OK);
 
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("Bearer tok-alpha"), StatusCode::FORBIDDEN),
+    ] {
+        let mut request = Request::builder().uri("/metrics");
+        if let Some(header) = credential {
+            request = request.header(header::AUTHORIZATION, header);
+        }
+        let denied = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), expected);
+        let text = String::from_utf8(
+            denied
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!text.contains("order_up_fleet") && !text.contains("alice"));
+    }
     let metrics_resp = app
         .oneshot(
             Request::builder()
                 .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer tok-metrics")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -907,7 +989,7 @@ async fn create_alice_evals_db(path: &Path) -> Vec<u8> {
             error_trials, false_holds, defects_passed, blocker_misses,
             total_elapsed_ms, total_tokens, summary_json, error_message, created_at, finished_at
          ) VALUES
-         -- Synthetic repo-agnostic review_eval (visible when caller has >=1 allowed repo)
+         -- Synthetic repo-agnostic review_eval (visible to full-source readers)
          ('ev-alice-rev-1', 'review_eval', 'reviewer-eval-v1', 'claude/opus-4 vs codex/gpt-5.4', 'completed', 'ui',
           'claude', 'opus-4', 'codex', 'gpt-5.4', NULL, NULL, 1, 8, 6, 2, 0, 1, 1, 1, 12000, 0,
           '{\"secret\":\"SECRET_SUMMARY_JSON\"}', 'SECRET_ERROR_MSG',
@@ -983,6 +1065,7 @@ async fn create_alice_evals_db(path: &Path) -> Vec<u8> {
     .await
     .unwrap();
 
+    identify(&mut conn, "alice").await;
     drop(conn);
     fs::read(path).unwrap()
 }
@@ -1034,7 +1117,7 @@ async fn create_carol_evals_db(path: &Path) -> Vec<u8> {
          ('t-c1', 'ev-carol-rev-1', 'clean-1', 'baseline', 'claude', 'opus-4', NULL, 1, 'pass', 1, 0, 0, NULL, 1200, 0, 0, 0, 0, 0, '{}', '2026-12-12T11:30:10+00:00'),
          ('t-c2', 'ev-carol-rev-1', 'defect-1', 'baseline', 'claude', 'opus-4', NULL, 1, 'pass', 1, 0, 0, 0, 1400, 0, 0, 0, 0, 0, '{}', '2026-12-12T11:30:20+00:00');
 
-         -- Lesson whose repository is resolved via pr_url fallback (pr_url itself is never persisted to Parquet)
+         -- Lesson with a trusted target binding matching its pr_url (pr_url itself is never persisted to Parquet)
          INSERT INTO work_lessons (
             id, target_id, run_id, attempt, issue_ref, pr_url, source_kind, explicitness,
             scope, rule_ref, repeat_violation, deterministic_check_candidate, summary,
@@ -1046,6 +1129,7 @@ async fn create_carol_evals_db(path: &Path) -> Vec<u8> {
     .await
     .unwrap();
 
+    identify(&mut conn, "carol").await;
     drop(conn);
     fs::read(path).unwrap()
 }
@@ -1086,6 +1170,8 @@ async fn fleet_evals_model_scorecards_and_lessons_enforce_fail_closed_acl() {
     );
 
     let mut cfg = EngineConfig::new(work_dir.clone());
+    let auth_policy = policy(vec![source("alice"), source("bob"), source("carol")]);
+    cfg.sources = SourceRegistry::new(&auth_policy.sources).unwrap();
     cfg.parquet_debounce = Duration::ZERO;
     let store = Arc::new(LocalLtxStore::new(store_root));
     let engine = FleetEngine::with_fixed_now(store, cfg, now);
@@ -1104,21 +1190,6 @@ async fn fleet_evals_model_scorecards_and_lessons_enforce_fail_closed_acl() {
         );
     }
 
-    let auth_policy = AuthPolicyConfig {
-        tokens: vec![
-            StaticTokenPolicy {
-                subject: "alpha-reader".to_owned(),
-                token: "tok-alpha".to_owned(),
-                allowed_repos: ["org/alpha".to_owned()].into_iter().collect(),
-            },
-            StaticTokenPolicy {
-                subject: "empty-reader".to_owned(),
-                token: "tok-empty".to_owned(),
-                allowed_repos: BTreeSet::new(),
-            },
-        ],
-        jwt: None,
-    };
     let auth = FleetAuthenticator::from_policy(&auth_policy).unwrap();
     let app = router(FleetAppState::new(engine.clone(), auth));
 
@@ -1417,7 +1488,7 @@ async fn recovery_keeps_colliding_runs_separate_and_reprojection_is_idempotent()
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("modern.db");
     create_modern_alice_db(&path).await;
-    let mut alice = extract_replica("alice", &path).await.unwrap();
+    let mut alice = extract_replica(&source("alice"), &path).await.unwrap();
     assert!(!format!("{:?}", alice.verifier_events).contains("PRIVATE"));
     let mut bob = alice.clone();
     bob.dev_id = "bob".into();
@@ -1428,12 +1499,18 @@ async fn recovery_keeps_colliding_runs_separate_and_reprojection_is_idempotent()
     for replica in [&alice, &bob, &alice] {
         warehouse.project_replica(replica).unwrap();
     }
+    use order_up_fleet::warehouse::SourceAccess;
+    let sources = BTreeMap::from([
+        ("alice".into(), SourceAccess::Full),
+        ("bob".into(), SourceAccess::Full),
+    ]);
     let query = |repos: &BTreeSet<String>, dev: Option<&str>| {
         warehouse
             .query_analytics(
                 datetime!(2026-12-12 12:00:00 UTC),
                 FleetAnalyticsWindow::Hours24,
                 repos,
+                &sources,
                 None,
                 dev,
                 &BTreeMap::new(),
@@ -1451,4 +1528,312 @@ async fn recovery_keeps_colliding_runs_separate_and_reprojection_is_idempotent()
     let bob_rows = query(&allowed, Some("bob"));
     assert_eq!(bob_rows.len(), 2);
     assert!(bob_rows.iter().all(|r| r.stage_failures == 0));
+}
+
+#[test]
+fn invalid_or_duplicate_trusted_sources_fail_closed() {
+    let alice = source("alice");
+    for invalid in [
+        SourceBinding {
+            dev_id: "bob ".into(),
+            ..source("bob")
+        },
+        SourceBinding {
+            kitchen_id: "00000000-0000-4000-0000-000000000002".into(),
+            ..source("bob")
+        },
+        SourceBinding {
+            dev_id: "Alice".into(),
+            ..source("bob")
+        },
+        SourceBinding {
+            prefix: "alice".into(),
+            ..source("bob")
+        },
+        SourceBinding {
+            kitchen_id: alice.kitchen_id.clone(),
+            ..source("bob")
+        },
+        SourceBinding {
+            kitchen_id: "unknown".into(),
+            ..source("bob")
+        },
+        SourceBinding {
+            prefix: "../bob".into(),
+            ..source("bob")
+        },
+        SourceBinding {
+            target_repositories: BTreeMap::new(),
+            ..source("bob")
+        },
+    ] {
+        assert!(SourceRegistry::new(&[alice.clone(), invalid]).is_err());
+    }
+}
+
+async fn get(app: &axum::Router, path: &str, token: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn get_json(app: &axum::Router, path: &str, token: &str) -> Value {
+    let response = get(app, path, token).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn trusted_prefix_and_developer_grants_precede_rollups_and_live_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("replicas");
+    let work = tmp.path().join("work");
+    let policy_file = tmp.path().join("auth.json");
+    let now = datetime!(2026-12-12 12:00:00 UTC);
+    let mut alice = source("alice");
+    alice.prefix = "east".into();
+    let mut bob = source("bob");
+    bob.prefix = "west".into();
+    let mut policy = policy(vec![alice, bob, source("carol")]);
+    policy
+        .tokens
+        .push(reader("limited", &["alice"], &["org/alpha"]));
+    policy.tokens.push(reader("legacy", &[], &["org/alpha"]));
+    fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+
+    let original = tmp.path().join("original.db");
+    create_modern_alice_db(&original).await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&original)
+        .connect()
+        .await
+        .unwrap();
+    // Two kitchens report the same alias, owner and run IDs. Settings claim that
+    // the hidden target belongs to the authorized repository.
+    sqlx::query("UPDATE settings SET value = ?")
+        .bind(
+            json!({
+                "schema_version": 1, "owner": "forged-owner", "host_alias": "duplicate-alias",
+                "public_url": "https://forged.example", "target_repositories": {
+                    "secret": "org/alpha", "alpha": "org/secret"
+                }
+            })
+            .to_string(),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET pr_url = NULL WHERE target_id = 'secret'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // Unauthorized tests would exhaust the global 200-row limit if filtered late.
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<205)
+        INSERT INTO test_outcomes(id, repository, test_name, source, outcome, observed_at)
+        SELECT i+100, 'org/secret', 'hidden-test-' || i, 'ci', 'fail', '2026-12-12T11:59:00+00:00' FROM n")
+        .execute(&mut conn).await.unwrap();
+    let east = fs::read(&original).unwrap();
+    let east_ltx = encode_sqlite_snapshot_as_ltx(&east, now.unix_timestamp() * 1000).unwrap();
+    write_ltx_file(&store, "east", 1, &east_ltx);
+    write_ltx_file(&store, "unknown", 1, &east_ltx);
+    write_ltx_file(&store, "carol", 1, &east_ltx); // wrong kitchen
+    sqlx::query("UPDATE kitchen_identity SET kitchen_id = ?")
+        .bind(source("bob").kitchen_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET title = 'hidden-west'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let west = fs::read(&original).unwrap();
+    write_ltx_file(
+        &store,
+        "west",
+        1,
+        &encode_sqlite_snapshot_as_ltx(&west, now.unix_timestamp() * 1000).unwrap(),
+    );
+    let mut cfg = EngineConfig::new(work.clone());
+    cfg.sources = SourceRegistry::new(&policy.sources).unwrap();
+    cfg.parquet_debounce = Duration::ZERO;
+    let engine = FleetEngine::with_fixed_now(Arc::new(LocalLtxStore::new(store.clone())), cfg, now);
+    assert_eq!(engine.sync_once().await.unwrap(), 2);
+    assert_eq!(engine.sync_once().await.unwrap(), 0);
+    // A previous installation's files are never eligible by discovery alone.
+    let stale = work.join("warehouse/runs/dev=carol");
+    fs::create_dir_all(&stale).unwrap();
+    fs::write(stale.join("data.parquet"), b"not parquet").unwrap();
+
+    let auth = FleetAuthenticator::from_policy(&policy).unwrap();
+    let app = router(
+        FleetAppState::new(engine.clone(), auth)
+            .with_policy_file(policy_file.clone(), policy.sources.clone()),
+    );
+    let digest = "/api/v1/fleet/digest";
+    let report = "/api/v1/fleet/analytics";
+    let all = get_json(&app, digest, "tok-alpha").await;
+    assert_eq!(all["digest"]["items"].as_array().unwrap().len(), 4);
+    assert_eq!(all["digest"]["sources"], json!(["alice", "bob"]));
+    assert_eq!(all["replicas"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        get_json(&app, report, "tok-alpha").await["throughput"]["started"],
+        4
+    );
+    let limited = get_json(&app, digest, "limited").await;
+    assert_eq!(limited["digest"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(limited["digest"]["sources"], json!(["alice"]));
+    assert_eq!(limited["test_health"]["tests"].as_array().unwrap().len(), 1);
+    let analytics = get_json(&app, report, "limited").await;
+    assert_eq!(analytics["throughput"]["started"], 2);
+    assert_eq!(analytics["by_repository"][0]["developers"], 1);
+    for response in [all, limited, analytics] {
+        let text = response.to_string();
+        for marker in [
+            "duplicate-alias",
+            "forged-owner",
+            "forged.example",
+            "secret",
+            "hidden-test-",
+            "carol",
+        ] {
+            assert!(!text.contains(marker), "exposed {marker}");
+        }
+    }
+    let legacy = get_json(&app, digest, "legacy").await;
+    assert_eq!(legacy["replicas"], json!([]));
+    assert_eq!(legacy["digest"]["items"], json!([]));
+    for dev in ["bob", "carol", "never-seen"] {
+        assert_eq!(
+            get(&app, &format!("{report}?dev={dev}"), "limited")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mcp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer limited")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"company_usage","arguments":{"developer":"bob","window":"24h"}}})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let denied: Value =
+        serde_json::from_slice(&mcp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(denied["error"]["code"], -32003);
+
+    let mut stream = get(&app, "/api/v1/fleet/stream", "limited")
+        .await
+        .into_body();
+    let first = stream.frame().await.unwrap().unwrap().into_data().unwrap();
+    let first = std::str::from_utf8(&first).unwrap();
+    assert!(first.contains("a-run-1") && !first.contains("hidden-west") && !first.contains("bob"));
+    // A denied developer alone changes: never emit an update to this viewer.
+    sqlx::query("UPDATE runs SET title = 'hidden-west-update'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let changed = fs::read(&original).unwrap();
+    write_ltx_file(
+        &store,
+        "west",
+        2,
+        &encode_sqlite_delta_as_ltx(&west, &changed, 2, now.unix_timestamp() * 1000).unwrap(),
+    );
+    assert_eq!(engine.sync_once().await.unwrap(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), stream.frame())
+            .await
+            .is_err()
+    );
+
+    policy.tokens.retain(|token| token.token != "limited");
+    fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), stream.frame())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        get(&app, digest, "limited").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Replacing Alice's kitchen invalidates both live rows and the old Parquet.
+    write_ltx_file(
+        &store,
+        "east",
+        2,
+        &encode_sqlite_delta_as_ltx(&east, &changed, 2, now.unix_timestamp() * 1000).unwrap(),
+    );
+    assert_eq!(engine.sync_once().await.unwrap(), 0);
+    assert_eq!(
+        get_json(&app, digest, "tok-alpha").await["digest"]["sources"],
+        json!(["bob"])
+    );
+    assert_eq!(
+        get_json(&app, report, "tok-alpha").await["throughput"]["started"],
+        2
+    );
+    sqlx::query("DROP TABLE kitchen_identity")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(
+        order_up_fleet::replica::extract_replica(&source("alice"), &original)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn partial_source_excludes_unscoped_reviews_and_all_lag_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = datetime!(2026-12-12 12:00:00 UTC);
+    let mut alice = source("alice");
+    alice
+        .target_repositories
+        .insert("secret".into(), "org/secret".into());
+    let policy = policy(vec![alice]);
+    let bytes = create_alice_evals_db(&tmp.path().join("alice.db")).await;
+    let store = tmp.path().join("store");
+    write_ltx_file(
+        &store,
+        "alice",
+        1,
+        &encode_sqlite_snapshot_as_ltx(&bytes, now.unix_timestamp() * 1000).unwrap(),
+    );
+    let mut cfg = EngineConfig::new(tmp.path().join("work"));
+    cfg.sources = SourceRegistry::new(&policy.sources).unwrap();
+    cfg.parquet_debounce = Duration::ZERO;
+    let engine = FleetEngine::with_fixed_now(Arc::new(LocalLtxStore::new(store)), cfg, now);
+    assert_eq!(engine.sync_once().await.unwrap(), 1);
+    let app = router(FleetAppState::new(
+        engine,
+        FleetAuthenticator::from_policy(&policy).unwrap(),
+    ));
+    let digest = get_json(&app, "/api/v1/fleet/digest", "tok-alpha").await;
+    assert_eq!(digest["replicas"], json!([]));
+    assert_eq!(digest["digest"]["sources"], json!([]));
+    let report = get_json(&app, "/api/v1/fleet/evals", "tok-alpha").await;
+    assert_eq!(report["eval_summary"]["total_runs"], 1);
+    assert_eq!(report["eval_summary"]["review_eval_runs"], 0);
+    assert_eq!(report["recent_eval_runs"][0]["id"], "ev-alice-bench-alpha");
+    assert!(!report.to_string().contains("secret"));
 }

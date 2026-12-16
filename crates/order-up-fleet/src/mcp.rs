@@ -222,12 +222,12 @@ async fn call_tool(
                     .and_then(Value::as_u64)
                     .map(|v| v.min(u32::MAX as u64) as u32),
             );
-            let snap = engine.snapshot_for(&caller.allowed_repos, hours).await;
+            let snap = engine.snapshot_for(caller, hours).await;
             serde_json::to_value(snap).map_err(|e| (-32603, e.to_string()))
         }
         "active_work" => {
             let repo_filter = validate_optional_repo(caller, args)?;
-            let snap = engine.snapshot_for(&caller.allowed_repos, 24).await;
+            let snap = engine.snapshot_for(caller, 24).await;
             let active_items: Vec<_> = snap
                 .digest
                 .items
@@ -264,13 +264,16 @@ async fn call_tool(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let mut analytics = engine
-                .analytics_for(&caller.allowed_repos, window, repo_filter, dev_filter)
+                .analytics_for(caller, window, repo_filter, dev_filter)
                 .await
                 .map_err(|e| match e {
                     AnalyticsError::ForbiddenRepo(r) => {
                         (-32003, format!("repository `{r}` is not authorized"))
                     }
-                    AnalyticsError::Internal(err) => (-32603, err.to_string()),
+                    AnalyticsError::ForbiddenDeveloper => {
+                        (-32003, "developer is not authorized".into())
+                    }
+                    AnalyticsError::Internal(_) => (-32603, "analytics unavailable".into()),
                 })?;
             analytics.filter_agent_metrics(
                 args.get("provider").and_then(Value::as_str),
@@ -292,7 +295,7 @@ async fn call_tool(
                 ),
                 None => None,
             };
-            let snap = engine.snapshot_for(&caller.allowed_repos, 24).await;
+            let snap = engine.snapshot_for(caller, 24).await;
             let tests: Vec<_> = snap
                 .test_health
                 .tests
@@ -318,7 +321,7 @@ async fn call_tool(
                 .get("active_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let snap = engine.snapshot_for(&caller.allowed_repos, 24).await;
+            let snap = engine.snapshot_for(caller, 24).await;
             let items: Vec<_> = snap
                 .land_queue
                 .into_iter()
