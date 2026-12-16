@@ -14,6 +14,7 @@
 //!   offline `order-up migrate` administration & baseline adoption CLI.
 
 pub mod builder;
+pub mod buzz_builds;
 pub mod buzz_intents;
 pub mod controller_events;
 pub mod controller_store;

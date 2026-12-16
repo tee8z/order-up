@@ -320,11 +320,27 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn)]
-    pub async fn begin_buzz_claim(&self, id: String) -> std::result::Result<bool, OrderWriteError> {
+    pub async fn record_buzz_build(
+        &self,
+        decision: crate::buzz_builds::BuildDecision,
+    ) -> std::result::Result<(), OrderWriteError> {
+        decision.record(conn).await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn begin_buzz_claim(
+        &self,
+        scope: crate::buzz_builds::BuildScope,
+        id: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        if !scope.allows_claim(conn, &id).await? {
+            return Ok(false);
+        }
         let row = sqlx::query(
-            "INSERT INTO buzz_claim_attempts(handoff_id) VALUES (?) ON CONFLICT DO NOTHING",
+            "INSERT INTO buzz_claim_attempts(handoff_id,planning_scope) VALUES (?,?) ON CONFLICT DO NOTHING",
         )
         .bind(id)
+        .bind(scope.scope_hash)
         .execute(conn)
         .await?;
         Ok(row.rows_affected() == 1)

@@ -772,3 +772,6 @@ async fn dispatch_does_not_imply_result_access() {
     );
     close_writer(h.writer).await;
 }
+
+#[path = "build_controls.rs"]
+mod build_controls;

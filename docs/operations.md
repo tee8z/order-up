@@ -42,6 +42,47 @@ An unconfirmed claim can delay later requests until the owner withdraws it or it
 To disable dispatch, withdraw execution and read permissions, drain released work and remove the scope.
 Preserve the database. Migration 0015 refuses downgrade after a claim attempt or admission.
 
+### Plan one build in a shared thread
+
+Order Up exposes an opt-in [controller interface](../crates/order-up-controller/src/controller/buzz_intake/hosted/planning.rs)
+for a trusted Buzz or Paseo host. The buttons below describe the proposed host UI.
+The controller ships without a host implementation, chat command or public endpoint.
+Ordinary signed dispatch stays available on threads without a recorded offer.
+
+1. **Ready to build** opens a brief with the thread, repository, title, instructions,
+   acceptance checks and one builder. Default to the initiating developer's kitchen.
+   The host must authenticate the initiator, verify current membership and grants,
+   and route the offer to the selected kitchen's enrolled scope. Give the action
+   a stable UUID. Call `record_build_control` with a `PlanningControls` provider.
+   Only display the offer once the controller has recorded it. Keep discussion,
+   quotes, copied task JSON and agent replies separate from the controls.
+2. **Decline build** records the selected builder's refusal. Return to planning.
+   A new offer needs the next revision and a fresh action ID. Start at revision 1.
+   Keep the exact brief in the host. The controller records its digest.
+3. **Accept build** requires the selected builder to inspect the exact revision
+   and sign the existing v1 task using the brief title and `BuildBrief::task_instructions`.
+   Bind the authenticated click to that signed event ID. Record the acceptance
+   before the owner issues the separate private relay reservation. The controller
+   checks the signed task against the brief and checks current channel access.
+   Neither an offer nor an acceptance starts work by itself.
+4. The scheduler checks the accepted event and scope before claiming it.
+   Existing dispatch, membership, launch, result-read and required review checks
+   still apply. Acceptance grants no merge or release permission. Recover a lost
+   action acknowledgement with the same action ID and exact contents. For an
+   uncertain relay or run acknowledgement use the read-only reconciliation above.
+
+The fence covers one controller database and one channel and thread root. A host
+with multiple independent kitchens needs a shared authority to prevent competing
+offers across databases. Named reviewer selection is unavailable until the host
+can verify independent review of the current commit. Keep that option disabled.
+A brief requesting it is rejected, never silently converted to a solo build.
+
+Upgrade the scheduler before enabling planning. Migration 0021 protects accepted
+claims and reserved threads from older writers and refuses rollback once an
+offer exists. Preserve the action records with the admission database.
+An out-of-order or conflicting relay reservation can block later deliveries.
+Reconcile it and have the owner withdraw it when appropriate.
+
 ## Define checks
 
 The controller reads stages from the frozen base commit. A candidate cannot change its own verification commands.

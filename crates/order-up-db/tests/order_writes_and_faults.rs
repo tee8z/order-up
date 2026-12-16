@@ -1530,3 +1530,67 @@ async fn durable_rejection_rolls_back_partial_writes_preflight_prevents_poisonin
 
     close_writer(writer).await;
 }
+
+#[tokio::test]
+async fn buzz_build_claim_requires_the_accepted_scope_and_event_before_take() {
+    use order_up_db::buzz_builds::{BuildAction, BuildDecision, BuildScope};
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("planning.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let scope = || BuildScope {
+        channel: Uuid::from_u128(1),
+        root: "b".repeat(64),
+        scope_hash: "c".repeat(64),
+    };
+    let action = |action_id, action| BuildDecision {
+        scope: scope(),
+        revision: 1,
+        brief_hash: "d".repeat(64),
+        action_id,
+        action,
+        valid_until: OffsetDateTime::now_utc() + time::Duration::minutes(1),
+    };
+    let id = Uuid::new_v4();
+    let handoff = "e".repeat(64);
+    let ambiguous = "9".repeat(64);
+    assert!(db
+        .begin_buzz_claim(scope(), ambiguous.clone())
+        .await
+        .unwrap());
+    db.record_buzz_build(action(id, BuildAction::Offer))
+        .await
+        .unwrap();
+    assert!(db
+        .record_buzz_build(action(
+            Uuid::new_v4(),
+            BuildAction::Accept {
+                handoff_id: ambiguous
+            }
+        ))
+        .await
+        .is_err());
+    assert!(!db.begin_buzz_claim(scope(), handoff.clone()).await.unwrap());
+    let accept = BuildAction::Accept {
+        handoff_id: handoff.clone(),
+    };
+    assert!(db
+        .record_buzz_build(action(id, accept.clone()))
+        .await
+        .is_err());
+    db.record_buzz_build(action(Uuid::new_v4(), accept))
+        .await
+        .unwrap();
+    close_writer(writer).await;
+    drop(db);
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let mut other = scope();
+    other.scope_hash = "f".repeat(64);
+    assert!(!db.begin_buzz_claim(other, handoff.clone()).await.unwrap());
+    assert!(!db.begin_buzz_claim(scope(), "a".repeat(64)).await.unwrap());
+    assert!(db.begin_buzz_claim(scope(), handoff.clone()).await.unwrap());
+    assert!(!db.begin_buzz_claim(scope(), handoff).await.unwrap());
+    close_writer(writer).await;
+}
