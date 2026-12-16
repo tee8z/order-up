@@ -24,7 +24,13 @@ import {
   type LandQueueSnapshot,
   type SpeculativeLaneRecord,
 } from "../shared/land-queue";
-import { orderUpRuns, orderUpSchedule, type FastRunSummary, type FastRunsResult } from "../shared/ops-api";
+import {
+  orderUpRuns,
+  orderUpSchedule,
+  scheduleAccess,
+  type FastRunSummary,
+  type FastRunsResult,
+} from "../shared/ops-api";
 import { signalSpec, type AndonSignal } from "./andon-view";
 import { buildWorkInMotion, formatObservedTime, type WorkInMotionRow } from "./plugin-views";
 import { formatProviderModel } from "./provider-format";
@@ -1367,11 +1373,8 @@ function ManagedRunsPanel({
     queryFn: () => askSchedule({}),
     staleTime: 30_000,
   });
-  const canMutate = Boolean(
-    schedQuery.data?.reachable &&
-      schedQuery.data.read_only === false &&
-      schedQuery.data.controller_live,
-  );
+  const access = scheduleAccess(schedQuery.data);
+  const canMutate = access.canMutate;
 
   const actionMutation = useMutation({
     mutationFn: (input: Parameters<typeof kitchen>[0]) => kitchen(input),
@@ -1492,6 +1495,14 @@ function ManagedRunsPanel({
             <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
+      )}
+
+      {/* Only explains hidden run actions; it says nothing about run history. */}
+      {!canMutate && access.reason !== "loading" && shownRuns.length > 0 && (
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginBottom: 8 }}>
+          Run actions unavailable · {access.label}
+          {access.detail ? ` (${access.detail})` : ""}
+        </Text>
       )}
 
       {shownRuns.length === 0 ? (

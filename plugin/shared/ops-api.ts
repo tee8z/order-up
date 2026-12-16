@@ -278,6 +278,9 @@ export type ScheduleConfig = z.infer<typeof scheduleConfig>;
 export const scheduleSnapshotResult = z.object({
   reachable: z.boolean(),
   errorMessage: z.string().nullable().default(null),
+  // Why `reachable` is false: the server could not be reached, or it answered with a
+  // payload that does not match this contract. Neither is a permission decision.
+  errorKind: z.enum(["unreachable", "invalid_payload"]).nullable().default(null),
   observed_at: z.string().nullable().default(null),
   read_only: z.boolean().default(true),
   controller_live: z.boolean().default(false),
@@ -285,9 +288,65 @@ export const scheduleSnapshotResult = z.object({
   health_message: z.string().default(""),
   schedule: scheduleConfig.nullable().default(null),
   builder_watcher: builderWatcherState.nullable().default(null),
+  // Set when only the optional `builder_watcher` section was unusable; the rest of the
+  // snapshot (and its access decision) is still valid.
+  builder_watcher_error: z.string().nullable().default(null),
   skill_consolidate: skillConsolidateSummary,
 });
 export type ScheduleSnapshotResult = z.infer<typeof scheduleSnapshotResult>;
+
+export type ScheduleAccessReason =
+  | "loading"
+  | "unreachable"
+  | "invalid_payload"
+  | "read_only"
+  | "controller_offline";
+
+export interface ScheduleAccess {
+  canMutate: boolean;
+  reason: ScheduleAccessReason | null;
+  label: string;
+  detail: string | null;
+}
+
+/**
+ * The single write-access decision for Ops views. Mutation is allowed only when the
+ * snapshot was reachable and valid, the server is not read-only, and the controller is
+ * live; every other state names its own reason instead of a generic "Read-only".
+ */
+export function scheduleAccess(data: ScheduleSnapshotResult | null | undefined): ScheduleAccess {
+  if (!data) {
+    return { canMutate: false, reason: "loading", label: "Checking access…", detail: null };
+  }
+  if (!data.reachable) {
+    if (data.errorKind === "invalid_payload") {
+      return {
+        canMutate: false,
+        reason: "invalid_payload",
+        label: "Schedule unreadable — view only",
+        detail: data.errorMessage,
+      };
+    }
+    return {
+      canMutate: false,
+      reason: "unreachable",
+      label: "Server unreachable — view only",
+      detail: data.errorMessage,
+    };
+  }
+  if (data.read_only !== false) {
+    return { canMutate: false, reason: "read_only", label: "Read-only server", detail: null };
+  }
+  if (data.controller_live !== true) {
+    return {
+      canMutate: false,
+      reason: "controller_offline",
+      label: "Head Chef offline — view only",
+      detail: data.health_message || null,
+    };
+  }
+  return { canMutate: true, reason: null, label: "Head Chef live", detail: null };
+}
 
 export const fastRunSummary = z.object({
   id: z.string(),
