@@ -6,7 +6,7 @@ const DIGEST: &str = "/api/v1/fleet/digest";
 
 // Each transaction adds one interval. This distinguishes a complete replay
 // from a cursor change with an unchanged or partially published snapshot.
-async fn segments(root: &Path, dev: &str, count: u64) -> Vec<Vec<u8>> {
+pub(super) async fn segments(root: &Path, dev: &str, count: u64) -> Vec<Vec<u8>> {
     let path = root.join(format!("{dev}.db"));
     let mut conn = SqliteConnectOptions::new()
         .filename(&path)
