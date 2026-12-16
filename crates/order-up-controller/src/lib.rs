@@ -28,6 +28,7 @@ pub mod paseo_watch;
 pub mod pipeline;
 pub mod pr_evidence;
 pub mod pr_watch;
+mod quota_shadow;
 pub mod review_fanout;
 pub mod reviewer_eval;
 pub mod rollout_receipts;

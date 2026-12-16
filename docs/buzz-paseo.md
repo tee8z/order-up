@@ -218,6 +218,22 @@ The worker fetches read-only, checks ancestry, reads the base manifest and check
 For branch protection set `status_context` on the target in `projects.toml`. Give only the controller a `GITHUB_TOKEN` with commit status write permission.
 Require that context on the branch. Leave `github_write_enabled` off for a read-only controller that records receipts without publishing statuses.
 
+### Compare quota decisions
+
+Remote controllers compare coding admissions with a shadow ledger for the first 128 candidates per tick.
+Sandbox verifier launches sample namespace capacity in parallel with claim creation.
+If the claim request finishes first, the controller skips the unfinished observation.
+The shadow decision never rejects a launch. Kubernetes makes the final admission decision.
+Debug logs named `cluster quota shadow` report the scope, sample count and number of differences.
+
+The controller stores pending holds in SQLite under `quota_shadow:v1:<namespace>`.
+A fresh observation retires a hold when the session or claim appears. The shadow counts an active session or pending claim until a pod takes its place. A worker claim and its sandbox share one unit of demand.
+Unconfirmed holds expire within 120 seconds or at the verifier deadline, whichever comes first.
+A definite admission rejection or successful UID-bound cancellation releases the verifier hold. A transport error leaves it available for reconciliation.
+The shadow uses the existing one-pod request and reported CPU and memory usage. It does not infer template requests from controller resources.
+Only the ordered coding queue simulates backfill. A waiting head can be passed once and has three retries after its first fit failure.
+Changes in limits, usage or pending demand reset the retry budget. No shadow operation creates or retries a Kubernetes claim.
+
 ### Check a verifier image locally
 
 On Linux with Docker and jq, run the following from the repository root with a trusted local image.
