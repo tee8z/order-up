@@ -29,7 +29,8 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
-use crate::verifier::{SandboxResult, SandboxTask};
+use crate::verifier::{SandboxPoll, SandboxResult, SandboxTask};
+use order_up_core::sandbox::SandboxPlacement;
 
 pub const DEFAULT_K8S_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 pub const DEFAULT_K8S_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
@@ -311,11 +312,8 @@ pub trait RemoteExecutionBackend: Send + Sync {
         deadline: OffsetDateTime,
     ) -> AdapterResult<WorkerTaskHandle>;
 
-    /// Read only the trusted verifier container's terminal result.
-    async fn verifier_result(
-        &self,
-        handle: &WorkerTaskHandle,
-    ) -> AdapterResult<Option<SandboxResult>>;
+    /// Read the bound verifier pod’s placement or its trusted terminal result.
+    async fn poll_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<SandboxPoll>;
 }
 
 /// Configuration for [`KubernetesClusterClient`].
@@ -791,10 +789,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         self.create_worker_claim(&task.task_id, payload).await
     }
 
-    async fn verifier_result(
-        &self,
-        handle: &WorkerTaskHandle,
-    ) -> AdapterResult<Option<SandboxResult>> {
+    async fn poll_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<SandboxPoll> {
         let Some(claim) = self.worker_status(&handle.claim_name).await? else {
             return Err(AdapterError::SandboxLost("verifier claim lost"));
         };
@@ -818,7 +813,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
             return Err(AdapterError::SandboxLost("verifier claim lost or expired"));
         }
         let Some(name) = claim.sandbox_name else {
-            return Ok(None);
+            return Ok(SandboxPoll::Active(SandboxPlacement::default()));
         };
         validate_worker_task_id(&handle.task_id)?;
         let pods = self
@@ -828,7 +823,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
             ))
             .await?;
         if pods.is_empty() && claim.ready.as_deref() != Some("True") {
-            return Ok(None);
+            return Ok(SandboxPoll::Active(SandboxPlacement::default()));
         }
         let [pod] = pods.as_slice() else {
             return Err(AdapterError::SandboxLost("verifier pod lost or ambiguous"));
@@ -846,6 +841,27 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         let status = pod["status"]["containerStatuses"]
             .as_array()
             .and_then(|all| all.iter().find(|s| s["name"] == "verifier"));
+        let placement = || {
+            SandboxPoll::Active(SandboxPlacement {
+                worker: pod["metadata"]["name"].as_str().map(str::to_owned),
+                node_name: pod["spec"]["nodeName"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                running: status.is_some_and(|s| s["state"]["running"].is_object()),
+                waiting_reason: status
+                    .and_then(|s| s["state"]["waiting"]["reason"].as_str())
+                    .or_else(|| {
+                        pod["status"]["conditions"]
+                            .as_array()?
+                            .iter()
+                            .find(|c| c["type"] == "PodScheduled" && c["status"] == "False")?
+                            ["reason"]
+                            .as_str()
+                    })
+                    .map(str::to_owned),
+            })
+        };
         if let Some(terminated) = status.and_then(|s| s.pointer("/state/terminated")) {
             let exit_code = terminated["exitCode"]
                 .as_i64()
@@ -859,10 +875,10 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
                     return Err(AdapterError::SandboxLost("verifier pod failed"))
                 }
                 Some("Succeeded" | "Failed") => {}
-                _ => return Ok(None),
+                _ => return Ok(placement()),
             }
             let message = terminated["message"].as_str().unwrap_or_default();
-            return Ok(Some(SandboxResult {
+            return Ok(SandboxPoll::Finished(SandboxResult {
                 worker: pod["metadata"]["name"].as_str().map(str::to_owned),
                 node_name: pod["spec"]["nodeName"].as_str().map(str::to_owned),
                 exit_code,
@@ -877,7 +893,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
                 "verifier pod stopped without a result",
             ));
         }
-        Ok(None)
+        Ok(placement())
     }
 
     async fn worker_status(&self, claim_name: &str) -> AdapterResult<Option<WorkerClaimSummary>> {
@@ -2012,6 +2028,7 @@ mod tests {
             "spec":{"lifecycle":{"shutdownTime":deadline.format(&Rfc3339).unwrap()}},
             "status":{"sandbox":{"name":"isolated"}}
         });
+        let first_poll = Arc::new(AtomicBool::new(true));
         let app = Router::new()
             .route(&claim, axum::routing::post(|Json(mut body):Json<Value>| async move {
                 assert_eq!(body["spec"]["warmPoolRef"]["name"], "check-only");
@@ -2029,7 +2046,14 @@ mod tests {
                 assert_eq!(options["preconditions"]["uid"], "claim-a");
                 StatusCode::OK
             }))
-            .route("/api/v1/namespaces/test/pods",get(||async {
+            .route("/api/v1/namespaces/test/pods",get(move ||async move {
+                if first_poll.swap(false, Ordering::SeqCst) {
+                    return Json(json!({"items":[{
+                        "metadata":{"name":"pod-a","ownerReferences":[{"kind":"Sandbox","name":"isolated"}]},
+                        "spec":{"nodeName":"node-a"},
+                        "status":{"phase":"Running","containerStatuses":[{"name":"verifier","state":{"running":{}}}]}
+                    }]}));
+                }
                 Json(json!({"items":[{
                     "metadata":{"ownerReferences":[{"kind":"Sandbox","name":"isolated"}]},
                     "status":{"phase":"Failed","containerStatuses":[{"name":"verifier","state":{"terminated":{"exitCode":20,"message":"failed"}}}]}
@@ -2054,13 +2078,21 @@ mod tests {
             .spawn_verifier("check-only", &task, deadline)
             .await
             .unwrap();
-        let result = client.verifier_result(&handle).await.unwrap().unwrap();
+        let SandboxPoll::Active(placement) = client.poll_verifier(&handle).await.unwrap() else {
+            panic!("expected an active placement")
+        };
+        assert_eq!(placement.worker.as_deref(), Some("pod-a"));
+        assert_eq!(placement.node_name.as_deref(), Some("node-a"));
+        assert!(placement.running);
+        let SandboxPoll::Finished(result) = client.poll_verifier(&handle).await.unwrap() else {
+            panic!("expected terminal result")
+        };
         assert_eq!(result.exit_code, 20);
         assert_eq!(result.message, "failed");
         client.cancel_verifier(&handle).await.unwrap();
         let mut replaced = handle;
         replaced.claim_uid = Some("claim-b".to_owned());
-        assert!(client.verifier_result(&replaced).await.is_err());
+        assert!(client.poll_verifier(&replaced).await.is_err());
         replaced.namespace = "other".into();
         assert!(client.cancel_verifier(&replaced).await.is_err());
     }

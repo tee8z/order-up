@@ -432,7 +432,13 @@ fn allowlist_payload(
         if value.is_null() {
             continue;
         }
-        if TEXT_FIELDS.contains(&key) {
+        // Only the namespace observer can report pod placement.
+        if key == "node_name" && matches!(observer, Observer::Controller | Observer::Verifier) {
+            let node = text(value, key, MAX_FIELD_CHARS)?;
+            if !node.trim().is_empty() {
+                out.insert(key.to_owned(), Value::String(node));
+            }
+        } else if TEXT_FIELDS.contains(&key) {
             out.insert(
                 key.to_owned(),
                 Value::String(text(value, key, MAX_FIELD_CHARS)?),
@@ -1191,9 +1197,9 @@ async fn project_interval(
           contribution_id, run_id, attempt, kind, runtime, worker, claim_name, claim_uid, slot,
           agent, provider, model, role, stage, queue_reason, requested_cpu_millis,
           requested_mem_mib, measured_cpu_millis, measured_mem_mib, started_at_ns,
-          finished_at_ns, last_observed_at_ns, end_reason, failure_category, status_rank)
+          finished_at_ns, last_observed_at_ns, end_reason, failure_category, status_rank, node_name)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?26, ?28, ?29, ?30)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?26, ?28, ?29, ?30, ?33)
          ON CONFLICT(interval_id) DO UPDATE SET
              parent_interval_id = COALESCE(execution_intervals.parent_interval_id, excluded.parent_interval_id),
              feature = COALESCE(execution_intervals.feature, excluded.feature),
@@ -1203,6 +1209,7 @@ async fn project_interval(
              attempt = COALESCE(execution_intervals.attempt, excluded.attempt),
              kind = CASE WHEN ?31 THEN excluded.kind ELSE execution_intervals.kind END,
              runtime = CASE WHEN ?32 THEN excluded.runtime ELSE execution_intervals.runtime END,
+             node_name = COALESCE(execution_intervals.node_name, excluded.node_name),
              worker = COALESCE(execution_intervals.worker, excluded.worker),
              claim_name = COALESCE(execution_intervals.claim_name, excluded.claim_name),
              claim_uid = COALESCE(execution_intervals.claim_uid, excluded.claim_uid),
@@ -1212,7 +1219,9 @@ async fn project_interval(
              model = COALESCE(execution_intervals.model, excluded.model),
              role = COALESCE(execution_intervals.role, excluded.role),
              stage = COALESCE(execution_intervals.stage, excluded.stage),
-             queue_reason = COALESCE(execution_intervals.queue_reason, excluded.queue_reason),
+             queue_reason = CASE WHEN ?34 AND execution_intervals.finished_at_ns IS NULL
+                 AND excluded.last_observed_at_ns >= execution_intervals.last_observed_at_ns
+                 THEN excluded.queue_reason ELSE COALESCE(execution_intervals.queue_reason, excluded.queue_reason) END,
              requested_cpu_millis = COALESCE(execution_intervals.requested_cpu_millis, excluded.requested_cpu_millis),
              requested_mem_mib = COALESCE(execution_intervals.requested_mem_mib, excluded.requested_mem_mib),
              measured_cpu_millis = CASE
@@ -1267,6 +1276,8 @@ async fn project_interval(
     .bind(rank)
     .bind(explicit_kind.is_some())
     .bind(payload_str(e, "runtime").is_some())
+    .bind(payload_str(e, "node_name"))
+    .bind(e.observer == Observer::Verifier && e.kind == EventKind::Heartbeat && payload_str(e, "status").is_some())
     .execute(conn)
     .await
     .map_err(db_err)?;
@@ -1281,13 +1292,14 @@ async fn project_claim(
     let res = sqlx::query(
         "INSERT INTO worker_claims
          (claim_uid, claim_name, kitchen_id, repo, run_id, attempt, interval_id, worker, slot,
-          lease_expires_at_ns, first_observed_at_ns, last_observed_at_ns, released_at_ns)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          lease_expires_at_ns, first_observed_at_ns, last_observed_at_ns, released_at_ns, node_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(claim_uid) DO UPDATE SET
              claim_name = COALESCE(worker_claims.claim_name, excluded.claim_name),
              run_id = COALESCE(worker_claims.run_id, excluded.run_id),
              attempt = COALESCE(worker_claims.attempt, excluded.attempt),
              interval_id = COALESCE(worker_claims.interval_id, excluded.interval_id),
+             node_name = COALESCE(worker_claims.node_name, excluded.node_name),
              worker = COALESCE(worker_claims.worker, excluded.worker),
              slot = COALESCE(worker_claims.slot, excluded.slot),
              lease_expires_at_ns = CASE
@@ -1313,6 +1325,7 @@ async fn project_claim(
     .bind(e.source_time_ns)
     .bind(e.source_time_ns)
     .bind((e.kind == EventKind::End).then_some(e.source_time_ns))
+    .bind(payload_str(e, "node_name"))
     .execute(conn)
     .await
     .map_err(db_err)?;
@@ -1458,6 +1471,8 @@ pub struct IntervalRow {
     pub kind: String,
     pub runtime: String,
     pub worker: Option<String>,
+    #[sqlx(default)]
+    pub node_name: Option<String>,
     pub claim_name: Option<String>,
     pub claim_uid: Option<String>,
     pub slot: Option<String>,
@@ -1781,6 +1796,7 @@ mod tests {
             worker: None,
             claim_name: None,
             claim_uid: None,
+            node_name: None,
             slot: None,
             agent: None,
             provider: None,

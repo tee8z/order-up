@@ -21,7 +21,7 @@ use crate::github::{CommitChecksReport, GitHub};
 use order_up_core::config::{ActionsCheckGate, RequiredActionsChecks};
 
 mod sandbox;
-pub use sandbox::{RemoteSandboxVerifier, SandboxJournal, SandboxResult, SandboxTask};
+pub use sandbox::{RemoteSandboxVerifier, SandboxJournal, SandboxPoll, SandboxResult, SandboxTask};
 
 /// Verifier exit status denoting a clean repository stage failure (as opposed
 /// to verifier infrastructure failure).

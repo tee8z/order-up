@@ -19,6 +19,22 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 async fn open_app(db_path: &Path, tmp_dir: &Path) -> (axum::Router, OrderUpWriteDb, Writer) {
+    open_app_with_units(
+        db_path,
+        tmp_dir,
+        Units::Fixed {
+            states: HashMap::new(),
+            memory: HashMap::new(),
+        },
+    )
+    .await
+}
+
+async fn open_app_with_units(
+    db_path: &Path,
+    tmp_dir: &Path,
+    units: Units,
+) -> (axum::Router, OrderUpWriteDb, Writer) {
     let metrics = Arc::new(ServerMetrics::default());
     let (write_db, writer) = OrderUpWriteDb::open(db_path, 32, Some(metrics.clone()))
         .await
@@ -31,10 +47,7 @@ async fn open_app(db_path: &Path, tmp_dir: &Path) -> (axum::Router, OrderUpWrite
     let builder = Arc::new(BuilderConfig {
         home: tmp_dir.to_path_buf(),
         policy: tmp_dir.join("missing-policy.toml"),
-        units: Units::Fixed {
-            states: HashMap::new(),
-            memory: HashMap::new(),
-        },
+        units,
         host: None,
         now: Some(1_797_357_600.0),
         allowed_hosts: vec!["order-up.lab.example".to_owned()],
@@ -709,5 +722,170 @@ async fn interval_range_query_unclamped_edges_states_and_parallel_durations() {
     assert_eq!(by_id.get("open-int"), Some(&"open"));
     assert_eq!(by_id.get("stale-int"), Some(&"stale"));
 
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn remote_builder_replays_nodes_and_bounds_pages_and_wire_frames() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("remote.sqlite3");
+    let home = tmp.path().join("absent-home");
+    let (app, db, writer) = open_app_with_units(&db_path, &home, Units::Remote).await;
+    let kitchen = fetch_kitchen_id(&app).await;
+    let now = datetime!(2026-12-15 18:00:00 UTC).unix_timestamp_nanos() as i64;
+    let (_, empty) = send(&app, get_loopback("/builder/api/board.json")).await;
+    assert_eq!(empty["remote"]["coverage"], "missing");
+    assert_eq!(empty["remote"]["capacity"]["coverage"], "missing");
+    assert!(empty.get("layout").is_none());
+
+    let event = |i: usize, kind: &str, at: i64, payload: Value| {
+        json!({
+            "schema_version": 1, "observer": "controller", "kind": kind,
+            "source_event_id": format!("{kind}-{i}"), "interval_id": format!("interval-{i}"),
+            "kitchen_id": kitchen, "repo": "example/demo", "source_time_ns": at, "payload": payload
+        })
+    };
+    let start = event(
+        0,
+        "start",
+        now - 600_000_000_000,
+        json!({
+            "runtime":"remote","interval_kind":"verify","worker":"pod-0",
+            "node_name":"node-zero","claim_uid":"uid-0",
+            "capacity":{"slots_total":8, "slots_used":0}
+        }),
+    );
+    let (_, ack) = send(&app, post_owner_json("/api/v1/events", &json!([start]))).await;
+    assert_eq!(ack["accepted"], 1, "{ack}");
+    let (_, stale) = send(&app, get_loopback("/builder/api/board.json")).await;
+    assert_eq!(stale["remote"]["coverage"], "stale");
+    assert_eq!(stale["remote"]["workers"][0]["stale"], true);
+    assert_eq!(stale["remote"]["capacity"]["slots_used"], 0);
+    assert!(stale["remote"]["capacity"]["quota_mem_mib"].is_null());
+
+    let end = event(
+        0,
+        "end",
+        now,
+        json!({"claim_uid":"uid-0","end_reason":"passed"}),
+    );
+    let (_, ack) = send(&app, post_owner_json("/api/v1/events", &json!([end]))).await;
+    assert_eq!(ack["accepted"], 1);
+    let (_, zero) = send(&app, get_loopback("/builder/api/board.json")).await;
+    assert_eq!(zero["remote"]["coverage"], "fresh");
+    assert_eq!(zero["remote"]["total"], 0);
+    assert_eq!(zero["remote"]["capacity"]["coverage"], "stale");
+    assert_eq!(zero["recent"][0]["ok"], true);
+    let preserved: (String,String) = sqlx::query_as(
+        "SELECT i.node_name,c.node_name FROM execution_intervals i JOIN worker_claims c USING(claim_uid)
+         WHERE i.interval_id='interval-0' AND c.released_at_ns IS NOT NULL",
+    ).fetch_one(db.readers()).await.unwrap();
+    assert_eq!(preserved, ("node-zero".to_owned(), "node-zero".to_owned()));
+
+    for batch in 0..40 {
+        let events: Vec<_> = (1 + batch * 50..=50 + batch * 50)
+            .map(|i| {
+                let pending = i == 1;
+                event(
+                    i,
+                    "start",
+                    now,
+                    json!({
+                        "runtime":"remote","interval_kind":if pending {"provision"} else {"verify"},
+                        "worker":format!("pod-{i}-{}", "🐈".repeat(200)),
+                        "node_name":if pending {None} else {Some("node-a")},
+                        "claim_uid":format!("uid-{i}"),"role":"verifier",
+                        "queue_reason":if i==999 || pending {Some("waiting")} else {None}
+                    }),
+                )
+            })
+            .collect();
+        let (_, ack) = send(&app, post_owner_json("/api/v1/events", &json!(events))).await;
+        assert_eq!(ack["accepted"], 50, "{ack}");
+    }
+
+    let (_, first) = send(&app, get_loopback("/builder/api/board.json")).await;
+    assert!(serde_json::to_vec(&first).unwrap().len() <= 256 * 1024);
+    assert_eq!(first["remote"]["running"], 1999);
+    assert_eq!(first["remote"]["provisioning"], 1);
+    assert_eq!(first["remote"]["omitted"], 1976);
+    assert!(first["remote"]["workers"][0]["node_name"].is_null());
+    assert_eq!(first["remote"]["workers"][1]["node_degraded"], 1);
+    let (_, second) = send(&app, get_loopback("/builder/api/board.json?offset=24")).await;
+    assert_eq!(second["remote"]["total"], 2000);
+    assert_eq!(second["remote"]["omitted"], 1976);
+    let unique: std::collections::HashSet<_> = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page["remote"]["workers"].as_array().unwrap())
+        .map(|worker| worker["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(unique.len(), 48);
+
+    let resp = app
+        .clone()
+        .oneshot(get_loopback("/builder/api/events"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body();
+    let frame = stream.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(frame.len() <= 256 * 1024);
+    let text = std::str::from_utf8(&frame).unwrap();
+    assert!(text.contains("id: "));
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(data).unwrap()["remote"],
+        first["remote"]
+    );
+    let cursor = text
+        .lines()
+        .find_map(|line| line.strip_prefix("id: "))
+        .unwrap();
+    drop(stream);
+    let mut valid = get_loopback("/builder/api/events");
+    valid
+        .headers_mut()
+        .insert("last-event-id", cursor.parse().unwrap());
+    let resumed = app.clone().oneshot(valid).await.unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let mut stream = resumed.into_body();
+    let ended = event(
+        1,
+        "end",
+        now,
+        json!({"claim_uid":"uid-1","end_reason":"passed"}),
+    );
+    let (_, ack) = send(&app, post_owner_json("/api/v1/events", &json!([ended]))).await;
+    assert_eq!(ack["accepted"], 1);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(frame.len() <= 256 * 1024);
+    let frame = std::str::from_utf8(&frame).unwrap();
+    let data = frame
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let updated: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(updated["remote"]["total"], 1999);
+    let (_, poll) = send(&app, get_loopback("/api/v1/builder")).await;
+    assert_eq!(poll["remote"], updated["remote"]);
+    drop(stream);
+    let mut expired = get_loopback("/builder/api/events");
+    expired
+        .headers_mut()
+        .insert("last-event-id", cursor.parse().unwrap());
+    assert_eq!(
+        app.clone().oneshot(expired).await.unwrap().status(),
+        StatusCode::GONE
+    );
+    assert!(!home.exists());
     close_writer(writer).await;
 }

@@ -407,8 +407,12 @@ pub async fn signals(_actor: Actor, State(state): State<AppState>) -> Response {
 }
 
 /// `GET /api/v1/builder` — live `builder-board` JSON snapshot.
-pub async fn builder(_actor: Actor, State(state): State<AppState>) -> Response {
-    json_ok(state.order_up_board().await)
+pub async fn builder(
+    actor: Actor,
+    state: State<AppState>,
+    page: Query<crate::pages::builder::BuilderPage>,
+) -> Response {
+    crate::pages::builder::json(actor, state, page).await
 }
 
 /// `GET /api/v1/operations/{id}` — inspect a `sole-writer` durable operation receipt

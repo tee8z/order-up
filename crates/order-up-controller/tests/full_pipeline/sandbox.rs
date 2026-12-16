@@ -3,13 +3,13 @@ use order_up_adapters::cluster::{
     RemoteExecutionBackend, WorkerClaimSummary, WorkerTaskHandle, WorkerTaskRequest,
 };
 use order_up_adapters::verifier::{
-    RemoteSandboxVerifier, SandboxJournal, SandboxResult, SandboxTask,
+    RemoteSandboxVerifier, SandboxJournal, SandboxPoll, SandboxResult, SandboxTask,
 };
 use order_up_controller::config::RemoteVerifier;
 use order_up_controller::sandbox::OwnerJournal;
 use order_up_core::config::RuntimeMode;
 use order_up_core::land_queue::{VerificationReceiptSource, VerificationTier};
-use order_up_core::sandbox::{SandboxAttempt, SandboxDisposition, SandboxUpdate};
+use order_up_core::sandbox::{SandboxAttempt, SandboxDisposition, SandboxPlacement, SandboxUpdate};
 
 #[derive(Default)]
 struct Worker {
@@ -86,7 +86,7 @@ impl RemoteExecutionBackend for Worker {
         })
     }
 
-    async fn verifier_result(&self, _: &WorkerTaskHandle) -> AdapterResult<Option<SandboxResult>> {
+    async fn poll_verifier(&self, _: &WorkerTaskHandle) -> AdapterResult<SandboxPoll> {
         if self.fail_lookup.load(Ordering::SeqCst) {
             return Err(AdapterError::unavailable("temporary API failure"));
         }
@@ -94,7 +94,8 @@ impl RemoteExecutionBackend for Worker {
         match self.mode {
             "expired" => std::future::pending().await,
             "lost" => Err(AdapterError::SandboxLost("claim lost")),
-            _ => Ok(Some(SandboxResult {
+            "active" => Ok(SandboxPoll::Active(running_placement())),
+            _ => Ok(SandboxPoll::Finished(SandboxResult {
                 worker: Some("verifier-pod".to_owned()),
                 node_name: Some("node-a".to_owned()),
                 exit_code: if self.mode == "stage_failed" { 20 } else { 0 },
@@ -315,6 +316,114 @@ async fn remote_sandbox_refuses_mismatched_or_stale_results_and_fails_expired_or
             assert!(result.evidence.is_none());
         }
     }
+    close_writer(writer).await;
+}
+
+fn running_placement() -> SandboxPlacement {
+    SandboxPlacement {
+        worker: Some("verifier-pod".into()),
+        node_name: Some("node-a".into()),
+        running: true,
+        waiting_reason: None,
+    }
+}
+
+struct ObservingJournal {
+    owner: OwnerJournal,
+    observed: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl SandboxJournal for ObservingJournal {
+    async fn record(&self, attempt: &SandboxAttempt, update: SandboxUpdate) -> AdapterResult<()> {
+        let observed = matches!(update, SandboxUpdate::Observed { .. });
+        self.owner.record(attempt, update).await?;
+        if observed {
+            self.observed.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+        self.owner.pending(after).await
+    }
+}
+
+#[tokio::test]
+async fn remote_sandbox_records_live_placement_before_result_and_rejects_stale_updates() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("live.sqlite3"), 16, None)
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    let journal = Arc::new(ObservingJournal {
+        owner: OwnerJournal(db.clone()),
+        observed: tokio::sync::Notify::new(),
+    });
+    let worker = Arc::new(Worker {
+        mode: "active",
+        ..Default::default()
+    });
+    let verifier =
+        RemoteSandboxVerifier::new(worker.clone(), "isolated-verifier", journal.clone()).unwrap();
+    let cancel = CancellationToken::new();
+    let req = request();
+    let log = dir.path().join("log");
+    let run = verifier.run(&req, &log, VerifierLimits::default(), cancel.clone());
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("unexpected completion: {result:?}"),
+        seen = tokio::time::timeout(std::time::Duration::from_secs(5),journal.observed.notified()) => seen.unwrap(),
+    }
+    let task = worker.task.lock().unwrap().clone();
+    let (attempt, result, released) = db
+        .read_handle()
+        .sandbox_receipt(&task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_none() && released.is_none());
+    assert!(!worker.deleted.load(Ordering::SeqCst));
+    let now = OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    let (page, completed) = order_up_db::builder::snapshot(db.readers(), now, 0)
+        .await
+        .unwrap();
+    assert!(completed.is_empty());
+    assert_eq!(page.running, 1);
+    assert_eq!(page.workers[0].node_name.as_deref(), Some("node-a"));
+    assert_eq!(page.workers[0].pod.as_deref(), Some("verifier-pod"));
+    assert_eq!(page.workers[0].role, "verifier");
+    let observation = |at| SandboxUpdate::Observed {
+        placement: running_placement(),
+        observed_at_ns: at,
+    };
+    db.record_sandbox_update(attempt.clone(), observation(now + 1_000_000))
+        .await
+        .unwrap();
+    let (repeat, _) = order_up_db::builder::snapshot(db.readers(), now, 0)
+        .await
+        .unwrap();
+    assert_eq!(page, repeat);
+    let mut wrong_uid = attempt.clone();
+    wrong_uid.claim.as_mut().unwrap().claim_uid = Some("replaced".into());
+    assert!(db
+        .record_sandbox_update(wrong_uid, observation(now))
+        .await
+        .is_err());
+    assert!(db
+        .record_sandbox_update(attempt.clone(), observation(attempt.lease_expires_at_ns))
+        .await
+        .is_err());
+    cancel.cancel();
+    assert!(matches!(run.await, Err(AdapterError::Cancelled { .. })));
+    assert!(db
+        .record_sandbox_update(attempt, observation(now))
+        .await
+        .is_err());
+    let (after, _) = order_up_db::builder::snapshot(db.readers(), now, 0)
+        .await
+        .unwrap();
+    assert_eq!(after.total, 0);
     close_writer(writer).await;
 }
 

@@ -6,6 +6,7 @@ import test from "node:test";
 register("./ts-resolve.mjs", import.meta.url);
 const {
   builderPulse,
+  groupWorkers,
   builderPulseA11y,
   builderRowLabel,
   builderSummary,
@@ -982,4 +983,125 @@ test("parseBoardPayload parses witness_alerts, filters invalid kinds, and enforc
   });
   assert.equal(summary.witnessAlerts[1].kind, "hung");
   assert.equal(summary.witnessAlerts[2].kind, "long_turn");
+});
+
+function cloudBoard(total, id, offset = 0) {
+  const row = {
+    id, repo: "acme/demo", pod: "pod-猫", node_name: "node-a", node_total: total - 1,
+    node_degraded: 2, role: "verifier", state: "running", reason: null,
+    observed_ms: 123, stale: false,
+  };
+  return {
+    running_count: total - 1, waiting_count: 0,
+    remote: {
+      coverage: "fresh", observed_ms: 123, total, offset, omitted: total - 2,
+      running: total - 1, coding: 0, provisioning: 1, queued: 0, degraded: 3,
+      capacity: {
+        coverage: "stale", observed_ms: 100, scope: "namespace", quota_cpu_millis: 8000,
+        used_cpu_millis: 0, quota_mem_mib: null, used_mem_mib: null, slots_total: 10000, slots_used: null,
+      },
+      workers: [row, { ...row, id: "pending", node_name: null, node_total: 1,
+        node_degraded: 1, pod: null, state: "provisioning", reason: "Scheduling" }],
+    },
+  };
+}
+
+test("remote groups preserve hidden degradation, unscheduled pods, and zero vs missing capacity", async () => {
+  const srv = await listen((req, res) => {
+    assert.equal(req.url, "/api/board.json?offset=24");
+    res.end(JSON.stringify(cloudBoard(5000, "worker", 24)));
+  });
+  try {
+    const page = await readBuilderBoard({ ORDER_UP_BOARD_API: srv.url }, 24);
+    assert.equal(page.layout, null);
+    assert.equal(page.remote.offset, 24);
+    assert.equal(page.remote.omitted, 4998);
+    assert.equal(page.remote.capacity.used_cpu_millis, 0);
+    assert.equal(page.remote.capacity.used_mem_mib, null);
+    const groups = groupWorkers(page.remote);
+    assert.deepEqual(groups.map(([name]) => name), ["node-a", "Unscheduled / Pending"]);
+    assert.equal(groups[0][1][0].node_degraded, 2);
+    assert.equal(groups[1][1][0].reason, "Scheduling");
+    assert.equal(builderRowLabel({ ...page, remote: { ...page.remote, coverage: "missing" } }), "Builder: missing");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("expired cursor triggers a snapshot and duplicate-free convergence after a dropped frame", { timeout: 9000 }, async () => {
+  const abort = new AbortController();
+  const ids = [];
+  const pushed = [];
+  let polls = 0;
+  const current = cloudBoard(5001, "new");
+  const srv = await listen((req, res) => {
+    if (req.url === "/api/board.json") {
+      polls++;
+      res.end(JSON.stringify(current));
+      return;
+    }
+    ids.push(req.headers["last-event-id"]);
+    if (ids.length === 2) {
+      res.writeHead(410).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (ids.length === 1) {
+      const raw = Buffer.from(`id: old\r\nevent: board\r\ndata: ${JSON.stringify(cloudBoard(5000, "old"))}\r\n\r\n`);
+      const split = raw.indexOf("猫") + 1;
+      res.write(raw.subarray(0, split));
+      res.end(raw.subarray(split));
+    } else {
+      res.write(`id: new\nevent: board\ndata: ${JSON.stringify(current)}\n\n` +
+        `id: next\nevent: board\ndata: ${JSON.stringify(cloudBoard(5002, "next"))}\n\n`);
+    }
+  });
+  try {
+    await new Promise((resolve) => {
+      startBuilderBoardStream({ signal: abort.signal, push: async (page) => {
+        pushed.push(page.remote.workers[0].id);
+        if (page.remote.total === 5002) resolve();
+      } }, { ORDER_UP_BOARD_API: srv.url });
+    });
+    assert.deepEqual(ids, [undefined, "old", undefined]);
+    assert.deepEqual(pushed, ["old", "new", "next"]);
+    assert.equal(polls, 1);
+  } finally {
+    abort.abort();
+    await srv.close();
+  }
+});
+
+test("multibyte wire frame over the byte cap falls back to polling", { timeout: 6000 }, async () => {
+  const abort = new AbortController();
+  const pushed = [];
+  let polls = 0;
+  const srv = await listen((req, res) => {
+    if (req.url === "/api/events") {
+      const frame = `event: board\ndata: ${JSON.stringify({ ...cloudBoard(5000, "bad"), extra: "猫".repeat(90000) })}\n\n`;
+      assert.ok(frame.length < MAX_RESPONSE_BYTES && Buffer.byteLength(frame) > MAX_RESPONSE_BYTES);
+      res.writeHead(200, { "content-type": "text/event-stream" }).write(frame);
+    } else {
+      res.end(JSON.stringify(cloudBoard(5000 + ++polls, `poll-${polls}`)));
+    }
+  });
+  try {
+    await new Promise((resolve) => {
+      startBuilderBoardStream({ signal: abort.signal, push: async (page) => {
+        pushed.push(page.remote.workers[0].id);
+        if (polls === 2) resolve();
+      } }, { ORDER_UP_BOARD_API: srv.url });
+    });
+    assert.deepEqual(pushed, ["poll-1", "poll-2"]);
+  } finally {
+    abort.abort();
+    await srv.close();
+  }
+});
+
+test("oversized detail fallback remains visible with its original totals", () => {
+  const summary = parseBoardPayload({ running_count: 5050, waiting_count: 10, details_omitted: true }, null);
+  assert.equal(summary.detailsOmitted, true);
+  assert.equal(summary.running, 5050);
+  assert.equal(summary.waiting, 10);
 });

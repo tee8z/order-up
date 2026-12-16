@@ -1,10 +1,10 @@
 //! Composed `builder-board` routes at `/builder/` — zero duplication of `crates/builder-board`.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::Json;
 use maud::{html, Markup};
+use order_up_board::board::Board;
 use order_up_core::evals::FastRunsResponse;
 use order_up_core::land_queue::LandQueueEntry;
 use order_up_webkit::components::{
@@ -12,6 +12,7 @@ use order_up_webkit::components::{
 };
 use order_up_webkit::{NavItem, BOARD_CSS_URL};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::actor::Actor;
 use crate::pages::{encode_segment, render_fragment_with_topbar, render_view};
@@ -189,16 +190,98 @@ pub async fn fragment(_actor: Actor, State(state): State<AppState>) -> Response 
     .await
 }
 
-/// `GET /builder/api/board.json` — live builder snapshot matching standalone `builder-board`.
-pub async fn json(_actor: Actor, State(state): State<AppState>) -> Response {
-    let board = state.order_up_board().await;
+#[derive(Default, serde::Deserialize)]
+pub struct BuilderPage {
+    #[serde(default)]
+    pub offset: u32,
+}
+
+// Reserve space for the UUID, event name, field separators and final blank line.
+// Keep headroom for the plugin's normalized defaults and subscription envelope.
+const MAX_PAYLOAD: usize = 256 * 1024 - 4096;
+
+pub(crate) fn encode(mut board: Board) -> (Uuid, String) {
+    let fp = order_up_board::web::board_fingerprint(&board);
+    let cursor = Uuid::new_v5(&Uuid::NAMESPACE_URL, fp.as_bytes());
+    loop {
+        let body = serde_json::to_string(&board).expect("serializable Builder snapshot");
+        if body.len() <= MAX_PAYLOAD {
+            return (cursor, body);
+        }
+        if let Some(remote) = &mut board.remote {
+            if remote.workers.pop().is_some() {
+                remote.omitted += 1;
+                continue;
+            }
+        }
+        // A pathological local ledger or old unbounded metadata must not break
+        // transport limits. Retain the global counts and mark missing detail.
+        let mut counts = serde_json::json!({
+            "running_count": board.running_count,
+            "waiting_count": board.waiting_count,
+            "coding_count": board.coding_count,
+            "details_omitted": true,
+        });
+        if let Some(mut remote) = board.remote {
+            remote.capacity.scope = None;
+            counts["remote"] = serde_json::json!(remote);
+        }
+        return (cursor, counts.to_string());
+    }
+}
+
+/// `GET /builder/api/board.json`. The live stream always follows the first page.
+pub async fn json(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(page): Query<BuilderPage>,
+) -> Response {
+    let (_, payload) = encode(state.builder_page(page.offset).await);
     (
         StatusCode::OK,
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_TYPE, "application/json"),
         ],
-        Json(board),
+        payload,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_board::{board, source::Host};
+    use order_up_core::builder::RemoteBuilder;
+
+    #[test]
+    fn oversized_metadata_preserves_coverage_and_global_counts() {
+        let mut board = board::build(
+            &Default::default(),
+            &[],
+            &Default::default(),
+            Host {
+                cores: 0,
+                mem_total_gb: 0,
+            },
+            0,
+            0.0,
+        );
+        board.running_count = 4000;
+        board.next_wait_summary = Some("猫".repeat(90_000));
+        board.remote = Some(RemoteBuilder {
+            total: 4000,
+            running: 4000,
+            omitted: 4000,
+            ..Default::default()
+        });
+        let (_, body) = encode(board);
+        assert!(body.len() <= MAX_PAYLOAD);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["running_count"], 4000);
+        assert_eq!(value["details_omitted"], true);
+        assert_eq!(value["remote"]["coverage"], "missing");
+        assert_eq!(value["remote"]["omitted"], 4000);
+    }
 }

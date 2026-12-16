@@ -83,3 +83,24 @@ authorizing a landing or launching another worker. Normal pull request and
 landing receipts still require the enclosing controller operation to finish.
 If the controller stops before recording the claim returned by Kubernetes,
 the claim's shutdown deadline bounds its lifetime.
+
+## Read the remote Builder
+
+With `--runtime remote`, Builder reads the kitchen's SQLite projections.
+The verifier records changes to pod placement and waiting reason while polling
+the original claim. Unchanged placement refreshes once a minute. Builder groups
+those pods by their recorded node, with unassigned pods under **Unscheduled /
+Pending**. This view covers the developer's observed work only. It requires no
+cluster-wide node list.
+
+`/builder/api/board.json` and `/api/v1/builder` return up to 24 active rows.
+Use `?offset=N` to skip N rows. Each page includes the full totals and
+`remote.omitted` counts rows outside the page. A changing queue can move page
+boundaries. Refresh the first page to resume live updates. Worker and capacity
+coverage are independent. Observations older than five minutes are stale.
+Missing quota values are null. A recorded zero remains zero.
+
+Each `/builder/api/events` event replaces the first page. The server budgets
+256 KiB including UTF-8 framing. Reconnect with `Last-Event-ID` to skip an
+unchanged page. On HTTP 410 fetch a snapshot and reconnect without a cursor.
+If the stream fails, the plugin polls snapshots until it can reconnect.

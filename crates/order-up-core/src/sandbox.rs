@@ -47,9 +47,24 @@ pub struct SandboxCompletion {
     pub evidence: Option<Value>,
 }
 
+/// Metadata only, from the owning namespace. Never a verification result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPlacement {
+    pub worker: Option<String>,
+    pub node_name: Option<String>,
+    pub running: bool,
+    pub waiting_reason: Option<String>,
+}
+
+pub const PLACEMENT_REFRESH_NS: i64 = 60_000_000_000;
+
 #[derive(Debug, Clone)]
 pub enum SandboxUpdate {
     Claimed,
+    Observed {
+        placement: SandboxPlacement,
+        observed_at_ns: i64,
+    },
     Finished(SandboxCompletion),
     Released,
 }

@@ -1,7 +1,7 @@
 //! Trusted verifier handoff and derived telemetry share one writer transaction.
 use crate::{controller_events, OrderUpReadDb, OrderWriteError};
 use order_up_core::sandbox::{
-    SandboxAttempt, SandboxCompletion, SandboxDisposition, SandboxUpdate,
+    SandboxAttempt, SandboxCompletion, SandboxDisposition, SandboxUpdate, PLACEMENT_REFRESH_NS,
 };
 use order_up_core::OrderUpError;
 use serde_json::json;
@@ -88,6 +88,15 @@ pub(crate) async fn record(
         }
         match update {
             SandboxUpdate::Claimed => return Ok(()),
+            SandboxUpdate::Observed { observed_at_ns, .. }
+                if result.is_some()
+                    || handle.is_none()
+                    || now >= attempt.lease_expires_at_ns
+                    || *observed_at_ns >= attempt.lease_expires_at_ns
+                    || *observed_at_ns < attempt.claimed_at_ns.ok_or_else(conflict)? =>
+            {
+                return Err(conflict())
+            }
             SandboxUpdate::Finished(incoming) if result.is_some() => {
                 return if result.as_ref().is_some_and(|saved| saved == incoming) {
                     Ok(())
@@ -139,12 +148,51 @@ pub(crate) async fn record(
         })
     };
     let events = match update {
-        SandboxUpdate::Claimed => vec![event(
-            "start",
-            "verify",
-            attempt.claimed_at_ns.ok_or_else(conflict)?,
-            None,
-        )],
+        SandboxUpdate::Claimed => {
+            let mut start = event(
+                "start",
+                "verify",
+                attempt.claimed_at_ns.ok_or_else(conflict)?,
+                None,
+            );
+            start["payload"]["status"] = json!("queued");
+            vec![start]
+        }
+        SandboxUpdate::Observed {
+            placement,
+            observed_at_ns,
+        } => {
+            // The attempt including claim UID and original lease matched above.
+            // Do not let delayed delivery regress placement or revive a completed claim.
+            let changed = sqlx::query(
+                "UPDATE sandbox_receipts SET placement_at_ns=?1,placement_json=?2
+                 WHERE task_id=?3 AND completion_json IS NULL AND
+                    (placement_at_ns IS NULL OR (placement_at_ns < ?1 AND
+                     (placement_json != ?2 OR placement_at_ns <= ?4)))",
+            )
+            .bind(observed_at_ns)
+            .bind(json!(placement).to_string())
+            .bind(id)
+            .bind(observed_at_ns.saturating_sub(PLACEMENT_REFRESH_NS))
+            .execute(&mut *conn)
+            .await?;
+            if changed.rows_affected() == 0 {
+                return Ok(());
+            }
+            let mut heartbeat = event("heartbeat", "verify", *observed_at_ns, None);
+            heartbeat["source_event_id"] = json!(format!("{id}/verify/heartbeat/{observed_at_ns}"));
+            let payload = &mut heartbeat["payload"];
+            payload["claim_uid"] = json!(uid);
+            payload["worker"] = json!(placement.worker);
+            payload["node_name"] = json!(placement.node_name);
+            payload["queue_reason"] = json!(placement.waiting_reason);
+            payload["status"] = json!(if placement.running {
+                "active"
+            } else {
+                "queued"
+            });
+            vec![heartbeat]
+        }
         SandboxUpdate::Finished(result) => {
             let conclusive = matches!(
                 result.outcome,

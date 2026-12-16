@@ -135,7 +135,63 @@ export const builderWitnessAlert = z.object({
   summary: z.string(),
 });
 
+const coverage = z.enum(["fresh", "stale", "missing", "unavailable"]);
+const count = z.number().int().nonnegative();
+
+const remoteBuilder = z.object({
+  coverage,
+  observed_ms: count.nullable(),
+  total: count,
+  omitted: count,
+  offset: count,
+  running: count,
+  coding: count,
+  provisioning: count,
+  queued: count,
+  degraded: count,
+  capacity: z.object({
+    coverage,
+    observed_ms: count.nullable(),
+    scope: z.string().nullable(),
+    quota_cpu_millis: count.nullable(),
+    used_cpu_millis: count.nullable(),
+    quota_mem_mib: count.nullable(),
+    used_mem_mib: count.nullable(),
+    slots_total: count.nullable(),
+    slots_used: count.nullable(),
+  }),
+  workers: z.array(z.object({
+    id: z.string(),
+    repo: z.string(),
+    pod: z.string().nullable(),
+    node_name: z.string().nullable(),
+    node_total: count,
+    node_degraded: count,
+    role: z.string(),
+    state: z.enum(["queued", "provisioning", "running"]),
+    reason: z.string().nullable(),
+    observed_ms: count,
+    stale: z.boolean(),
+  })).max(24),
+});
+
+export type RemoteBuilder = z.infer<typeof remoteBuilder>;
+
+// Badges refer to the entire node, including pods on other pages.
+export function groupWorkers(page: RemoteBuilder) {
+  const groups = new Map<string, RemoteBuilder["workers"]>();
+  for (const worker of page.workers) {
+    const key = worker.state === "queued" ? "Ticket Rail" : worker.node_name || "Unscheduled / Pending";
+    const group = groups.get(key);
+    if (group) group.push(worker);
+    else groups.set(key, [worker]);
+  }
+  return Array.from(groups);
+}
+
 export const builderSummary = z.object({
+  remote: remoteBuilder.optional(),
+  detailsOmitted: z.boolean().optional(),
   reachable: z.boolean(),
   errorMessage: z.string().nullable().default(null),
   running: z.number().int().nonnegative(),
@@ -169,7 +225,7 @@ export const builderSummary = z.object({
 
 export const orderUpBuilderBoard = defineRpc({
   name: "order-up.builder",
-  input: z.object({}),
+  input: z.object({ offset: count.max(4294967295).optional() }),
   output: builderSummary,
 });
 
@@ -203,6 +259,7 @@ export function orderUpWebUrl(url: string | null | undefined): string | null {
 }
 
 type PulseSource = Pick<BuilderSummary, "reachable" | "running" | "waiting"> & {
+  remote?: RemoteBuilder;
   coding?: number;
   codingUnits?: readonly Pick<BuilderCodingUnit, "signal">[];
   gateBlocked?: boolean;
@@ -279,6 +336,12 @@ export function builderRowLabel(
   const builderPrefix = alias ? `Builder · ${alias}` : "Builder";
   if (failed) return `${builderPrefix}: unreachable`;
   if (!summary) return builderPrefix;
+  if (summary.remote && summary.remote.coverage !== "fresh") {
+    return `${builderPrefix}: ${summary.remote.coverage}`;
+  }
+  if (summary.remote?.provisioning) {
+    return `${summary.remote.running} running · ${summary.remote.provisioning} provisioning · ${summary.remote.queued} queued`;
+  }
   const pulse = builderPulse(summary);
   if (!pulse) return `${builderPrefix}: unreachable`;
   const label = builderPulseLabel(pulse);
