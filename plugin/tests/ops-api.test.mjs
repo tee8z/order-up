@@ -10,6 +10,7 @@ const {
   formatElapsedMs,
   formatPctValue,
   formatTokenCount,
+  scheduleAccess,
 } = await import("../shared/ops-api.ts");
 const {
   launchEvalRun,
@@ -482,4 +483,159 @@ test("readProvidersSnapshot fails closed to read_only=true when omitted or unrea
   const offline = await readProvidersSnapshot({}, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
   assert.equal(offline.reachable, false);
   assert.equal(offline.read_only, true);
+});
+
+// Exactly what `GET /api/v1/schedule` returns for a fresh database (zero `settings` rows)
+// on a read-only server with no controller; see
+// `fresh_database_schedule_snapshot_satisfies_plugin_contract` in
+// `crates/order-up-server/tests/evals_and_fast_apis.rs`.
+const FRESH_DB_SCHEDULE = {
+  observed_at: "2026-12-13T12:00:00Z",
+  read_only: true,
+  controller_live: false,
+  health_message: "The order up controller is offline. Queued tasks are retained.",
+  schedule: { enabled: false, hour: 9, minute: 0, last: null },
+  builder_watcher: {
+    config: {
+      enabled: false,
+      mode: "shadow",
+      tripwire_interval_secs: 300,
+      audit_interval_secs: 14400,
+      anomaly_cooldown_secs: 1800,
+      provider: null,
+      model: null,
+      max_remediations_per_hour: 3,
+      max_issues_per_day: 4,
+    },
+    active_escalations: [],
+    recent_runs: [],
+  },
+  skill_consolidate: { unconsolidated_lessons: 0, repeat_violations: 0, deterministic_candidates: 0 },
+};
+
+async function scheduleFrom(payload) {
+  const srv = await listen((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(typeof payload === "string" ? payload : JSON.stringify(payload));
+  });
+  try {
+    return await readScheduleSnapshot({ ORDER_UP_SERVER_API: srv.baseUrl });
+  } finally {
+    await srv.close();
+  }
+}
+
+test("readScheduleSnapshot accepts the fresh-database payload as reachable", async () => {
+  const sched = await scheduleFrom(FRESH_DB_SCHEDULE);
+  assert.equal(sched.reachable, true);
+  assert.equal(sched.errorKind, null);
+  assert.equal(sched.errorMessage, null);
+  assert.equal(sched.schedule?.timezone, "America/New_York");
+  assert.deepEqual(sched.builder_watcher?.config, FRESH_DB_SCHEDULE.builder_watcher.config);
+  assert.equal(sched.builder_watcher_error, null);
+  const access = scheduleAccess(sched);
+  assert.equal(access.canMutate, false);
+  assert.equal(access.reason, "read_only");
+});
+
+test("readScheduleSnapshot fills defaults for an old partial builder_watcher row", async () => {
+  const sched = await scheduleFrom({
+    ...FRESH_DB_SCHEDULE,
+    read_only: false,
+    controller_live: true,
+    worker_ready: true,
+    health_message: "ok",
+    builder_watcher: {
+      config: { enabled: true, mode: "remediate", tripwire_interval_secs: 600, audit_interval_secs: 7200 },
+      last_status: "clean",
+    },
+  });
+  assert.equal(sched.reachable, true);
+  assert.equal(sched.builder_watcher_error, null);
+  assert.deepEqual(sched.builder_watcher?.config, {
+    enabled: true,
+    mode: "remediate",
+    tripwire_interval_secs: 600,
+    audit_interval_secs: 7200,
+    anomaly_cooldown_secs: 1800,
+    max_remediations_per_hour: 3,
+    max_issues_per_day: 4,
+  });
+  assert.deepEqual(sched.builder_watcher?.recent_runs, []);
+  assert.deepEqual(sched.builder_watcher?.active_escalations, []);
+  assert.equal(sched.builder_watcher?.last_status, "clean");
+  const access = scheduleAccess(sched);
+  assert.equal(access.canMutate, true);
+  assert.equal(access.reason, null);
+});
+
+test("a malformed builder_watcher section degrades only that section", async () => {
+  const sched = await scheduleFrom({
+    ...FRESH_DB_SCHEDULE,
+    read_only: false,
+    controller_live: true,
+    builder_watcher: { config: { enabled: "yes", mode: "turbo" }, recent_runs: "nope" },
+  });
+  assert.equal(sched.reachable, true);
+  assert.equal(sched.errorKind, null);
+  assert.equal(sched.builder_watcher, null);
+  assert.match(sched.builder_watcher_error ?? "", /Builder watcher state is unreadable/);
+  assert.equal(sched.controller_live, true);
+  assert.equal(sched.schedule?.hour, 9);
+  assert.equal(scheduleAccess(sched).canMutate, true);
+});
+
+test("an invalid top-level schedule payload fails closed with a distinct reason", async () => {
+  // Claims write access, but the schedule itself breaks the contract.
+  const invalid = await scheduleFrom({
+    ...FRESH_DB_SCHEDULE,
+    read_only: false,
+    controller_live: true,
+    schedule: { enabled: true, hour: 99, minute: 0, last: null },
+  });
+  assert.equal(invalid.reachable, false);
+  assert.equal(invalid.errorKind, "invalid_payload");
+  assert.match(invalid.errorMessage ?? "", /Unexpected schedule payload.*schedule\.hour/);
+  assert.equal(invalid.read_only, true);
+  assert.equal(invalid.controller_live, false);
+  const access = scheduleAccess(invalid);
+  assert.equal(access.canMutate, false);
+  assert.equal(access.reason, "invalid_payload");
+  assert.notEqual(access.label, scheduleAccess({ ...invalid, reachable: true, errorKind: null }).label);
+
+  const wrongType = await scheduleFrom({ ...FRESH_DB_SCHEDULE, read_only: "no", controller_live: true });
+  assert.equal(wrongType.reachable, false);
+  assert.equal(wrongType.errorKind, "invalid_payload");
+  assert.equal(scheduleAccess(wrongType).canMutate, false);
+
+  const notObject = await scheduleFrom([FRESH_DB_SCHEDULE]);
+  assert.equal(notObject.reachable, false);
+  assert.equal(notObject.errorKind, "invalid_payload");
+  assert.equal(scheduleAccess(notObject).canMutate, false);
+
+  const notJson = await scheduleFrom("<html>proxy error</html>");
+  assert.equal(notJson.reachable, false);
+  assert.equal(notJson.errorKind, "invalid_payload");
+});
+
+test("scheduleAccess separates unreachable, read-only, and controller-offline states", async () => {
+  const offline = await readScheduleSnapshot({ ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
+  assert.equal(offline.reachable, false);
+  assert.equal(offline.errorKind, "unreachable");
+  const unreachable = scheduleAccess(offline);
+  assert.equal(unreachable.canMutate, false);
+  assert.equal(unreachable.reason, "unreachable");
+
+  const live = await scheduleFrom({ ...FRESH_DB_SCHEDULE, read_only: false, controller_live: true });
+  assert.equal(scheduleAccess(live).canMutate, true);
+  const controllerOffline = scheduleAccess({ ...live, controller_live: false });
+  assert.equal(controllerOffline.canMutate, false);
+  assert.equal(controllerOffline.reason, "controller_offline");
+  const readOnly = scheduleAccess({ ...live, read_only: true });
+  assert.equal(readOnly.canMutate, false);
+  assert.equal(readOnly.reason, "read_only");
+  assert.equal(scheduleAccess(undefined).reason, "loading");
+
+  const labels = new Set([unreachable, controllerOffline, readOnly].map((a) => a.label));
+  assert.equal(labels.size, 3);
 });

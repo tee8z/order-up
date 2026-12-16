@@ -302,6 +302,132 @@ async fn eval_catalog_runs_models_schedule_runs_and_providers_endpoints() {
     cancel.cancel();
 }
 
+fn assert_positive_int(value: &Value, field: &str) {
+    assert!(
+        value.as_u64().is_some_and(|n| n > 0),
+        "expected `{field}` to be a positive integer, got {value}"
+    );
+}
+
+/// Asserts every `builder_watcher` field `plugin/shared/contracts.ts` requires.
+fn assert_builder_watcher_contract(watcher: &Value) {
+    let config = &watcher["config"];
+    assert!(config["enabled"].is_boolean(), "enabled: {watcher}");
+    assert!(
+        matches!(config["mode"].as_str(), Some("shadow" | "remediate")),
+        "mode: {watcher}"
+    );
+    for field in [
+        "tripwire_interval_secs",
+        "audit_interval_secs",
+        "anomaly_cooldown_secs",
+        "max_remediations_per_hour",
+        "max_issues_per_day",
+    ] {
+        assert_positive_int(&config[field], field);
+    }
+    for field in ["provider", "model"] {
+        assert!(
+            config[field].is_null() || config[field].is_string(),
+            "{field}: {watcher}"
+        );
+    }
+    assert!(watcher["recent_runs"].is_array(), "recent_runs: {watcher}");
+    assert!(
+        watcher["active_escalations"].is_array(),
+        "active_escalations: {watcher}"
+    );
+}
+
+#[tokio::test]
+async fn fresh_database_schedule_snapshot_satisfies_plugin_contract() {
+    // No seeding at all: zero `settings` rows.
+    let (_tmp, state, _write_db, cancel) = setup_app(false).await;
+
+    let (status, sched) = send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{sched}");
+
+    assert!(sched["observed_at"].is_string(), "{sched}");
+    assert_eq!(sched["read_only"], true);
+    assert_eq!(sched["controller_live"], false);
+    assert!(sched["health_message"].is_string(), "{sched}");
+    assert!(
+        sched.get("worker_ready").is_none_or(Value::is_boolean),
+        "{sched}"
+    );
+
+    let schedule = &sched["schedule"];
+    assert_eq!(schedule["enabled"], false);
+    assert!(
+        schedule["hour"].as_u64().is_some_and(|h| h <= 23),
+        "{sched}"
+    );
+    assert!(
+        schedule["minute"].as_u64().is_some_and(|m| m <= 59),
+        "{sched}"
+    );
+    assert!(schedule["last"].is_null(), "{sched}");
+
+    let watcher = &sched["builder_watcher"];
+    assert_builder_watcher_contract(watcher);
+    // The fresh-database fallback must be the controller's canonical default.
+    assert_eq!(
+        watcher["config"],
+        serde_json::to_value(order_up_controller::builder_watcher::BuilderWatcherConfig::default())
+            .unwrap()
+    );
+    assert_eq!(watcher["recent_runs"], json!([]));
+    assert_eq!(watcher["active_escalations"], json!([]));
+
+    let skill = &sched["skill_consolidate"];
+    for field in [
+        "unconsolidated_lessons",
+        "repeat_violations",
+        "deterministic_candidates",
+    ] {
+        assert_eq!(skill[field], 0, "{field}: {sched}");
+    }
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn partial_builder_watcher_row_is_completed_with_canonical_defaults() {
+    let (_tmp, state, write_db, cancel) = setup_app(false).await;
+
+    // A row persisted before the anomaly/remediation/issue budget fields existed.
+    write_db
+        .set_setting(
+            "builder_watcher".to_owned(),
+            json!({
+                "config": {
+                    "enabled": true,
+                    "mode": "remediate",
+                    "tripwire_interval_secs": 600,
+                    "audit_interval_secs": 7200
+                },
+                "last_status": "clean"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let (status, sched) = send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{sched}");
+    let watcher = &sched["builder_watcher"];
+    assert_builder_watcher_contract(watcher);
+    assert_eq!(watcher["config"]["enabled"], true);
+    assert_eq!(watcher["config"]["mode"], "remediate");
+    assert_eq!(watcher["config"]["tripwire_interval_secs"], 600);
+    assert_eq!(watcher["config"]["audit_interval_secs"], 7200);
+    assert_eq!(watcher["config"]["anomaly_cooldown_secs"], 1_800);
+    assert_eq!(watcher["config"]["max_remediations_per_hour"], 3);
+    assert_eq!(watcher["config"]["max_issues_per_day"], 4);
+    assert_eq!(watcher["last_status"], "clean");
+
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn launch_eval_run_enforces_local_csrf_guard_and_controller_availability() {
     let (_tmp, state, _write_db, cancel) = setup_app(true).await;

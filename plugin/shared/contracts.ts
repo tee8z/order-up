@@ -147,18 +147,22 @@ const builderWatcherEscalation = z.object({
   dismissed: z.boolean().default(false),
   dismissed_at: z.string().nullish(),
 });
+// Defaults mirror `BuilderWatcherConfig::default()` in
+// `crates/order-up-controller/src/builder_watcher.rs`, so a settings row persisted before a
+// field existed still parses instead of invalidating the whole snapshot.
+const builderWatcherConfig = z.object({
+  enabled: z.boolean().default(false),
+  mode: z.enum(["shadow", "remediate"]).default("shadow"),
+  tripwire_interval_secs: z.number().int().positive().default(300),
+  audit_interval_secs: z.number().int().positive().default(14_400),
+  anomaly_cooldown_secs: z.number().int().positive().default(1_800),
+  provider: z.string().nullish(),
+  model: z.string().nullish(),
+  max_remediations_per_hour: z.number().int().positive().default(3),
+  max_issues_per_day: z.number().int().positive().default(4),
+});
 export const builderWatcherState = z.object({
-  config: z.object({
-    enabled: z.boolean(),
-    mode: z.enum(["shadow", "remediate"]),
-    tripwire_interval_secs: z.number().int().positive(),
-    audit_interval_secs: z.number().int().positive(),
-    anomaly_cooldown_secs: z.number().int().positive(),
-    provider: z.string().nullish(),
-    model: z.string().nullish(),
-    max_remediations_per_hour: z.number().int().positive(),
-    max_issues_per_day: z.number().int().positive(),
-  }),
+  config: builderWatcherConfig,
   last_tripwire_at: z.string().nullish(),
   last_ai_run_at: z.string().nullish(),
   last_audit_at: z.string().nullish(),

@@ -13,6 +13,7 @@ import {
   orderUpModelsPerformance,
   orderUpProviders,
   orderUpSchedule,
+  scheduleAccess,
   type EvalKind,
   type EvalRunRecord,
   type ModelPerformanceRow,
@@ -494,11 +495,8 @@ export function EvalsView({
   });
 
   const enrolledProviders = providersQuery.data?.agents?.order ?? [];
-  const canMutate = Boolean(
-    scheduleQuery.data?.reachable &&
-      scheduleQuery.data.read_only === false &&
-      scheduleQuery.data.controller_live,
-  );
+  const access = scheduleAccess(scheduleQuery.data);
+  const canMutate = access.canMutate;
   const reviewEvalReady = Boolean(
     baselineProvider.trim() &&
       baselineModel.trim() &&
@@ -633,7 +631,11 @@ export function EvalsView({
               </Text>
             </Pressable>
           ) : (
-            <Pill label="Read-only" color={c.foregroundMuted} c={c} />
+            <Pill
+              label={access.label}
+              color={access.reason === "read_only" || access.reason === "loading" ? c.foregroundMuted : c.statusWarning}
+              c={c}
+            />
           )}
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>

@@ -10,6 +10,7 @@ import {
   orderUpLessons,
   orderUpModelsPerformance,
   orderUpSchedule,
+  scheduleAccess,
 } from "../shared/ops-api";
 import { ChitDivider, HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
 
@@ -220,11 +221,8 @@ export function SelfCorrectionPanel({
   const brief = briefQuery.data;
   const advisor = perfQuery.data?.advisor_summary;
   const skill = scheduleQuery.data?.skill_consolidate;
-  const canMutate = Boolean(
-    scheduleQuery.data?.reachable &&
-      scheduleQuery.data.read_only === false &&
-      scheduleQuery.data.controller_live,
-  );
+  const access = scheduleAccess(scheduleQuery.data);
+  const canMutate = access.canMutate;
 
   const repeatPct =
     lessonsData?.reachable && summary
@@ -618,7 +616,7 @@ export function SelfCorrectionPanel({
             ) : (
               unconsolidatedTargets.length > 0 && (
                 <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                  Read-only mode · {unconsolidatedTargets.map(([t, n]) => `${t} (${n})`).join(", ")} ready for consolidation
+                  {access.label} · {unconsolidatedTargets.map(([t, n]) => `${t} (${n})`).join(", ")} ready for consolidation
                 </Text>
               )
             )}
@@ -767,7 +765,8 @@ export function AutomationSchedulePanel({
   });
 
   const data = scheduleQuery.data;
-  const canMutate = Boolean(data?.reachable && data.read_only === false && data.controller_live);
+  const access = scheduleAccess(data);
+  const canMutate = access.canMutate;
 
   useEffect(() => {
     if (!data?.schedule || dirty) return;
@@ -840,7 +839,7 @@ export function AutomationSchedulePanel({
         </Text>
         {data && (
           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-            {data.controller_live ? "● Head Chef live" : "○ Read-only / offline"}
+            {access.canMutate ? `● ${access.label}` : `○ ${access.label}`}
             {data.worker_ready === false ? " · verifier paused" : ""}
           </Text>
         )}
@@ -1039,6 +1038,11 @@ export function AutomationSchedulePanel({
               {tripwireMins}m tripwire · {auditHours}h audit
               {bw?.last_status ? ` · last status: ${bw.last_status}` : ""}
             </Text>
+            {!!data?.builder_watcher_error && (
+              <Text style={{ color: c.statusWarning, fontSize: 12, marginTop: 4 }}>
+                {data.builder_watcher_error}
+              </Text>
+            )}
             {!!bw?.last_summary && (
               <Text style={{ color: c.foreground, fontSize: 12.5, marginTop: 5 }}>
                 {bw.last_summary}

@@ -22,6 +22,7 @@ import {
   type ProvidersSnapshotResult,
   type ScheduleSnapshotResult,
 } from "../shared/ops-api";
+import { builderWatcherState, type BuilderWatcherState } from "../shared/contracts";
 import { extractErrorMessage, orderUpGet, orderUpPost } from "./order-up-http";
 
 const EMPTY_EVAL_SUMMARY = {
@@ -71,22 +72,29 @@ async function getJson(
   path: string,
   timeoutMs = 8_000,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ ok: true; data: unknown } | { ok: false; error: string }> {
+): Promise<
+  { ok: true; data: unknown } | { ok: false; error: string; kind: "unreachable" | "invalid_payload" }
+> {
   try {
     const reply = await orderUpGet(path, { timeoutMs, env });
     if (reply.status < 200 || reply.status >= 300) {
       return {
         ok: false,
         error: extractErrorMessage(reply.body, `order-up-server returned HTTP ${reply.status}`),
+        kind: "unreachable",
       };
     }
     try {
       return { ok: true, data: JSON.parse(reply.body) };
     } catch {
-      return { ok: false, error: `order-up-server returned invalid JSON for ${path}` };
+      return {
+        ok: false,
+        error: `order-up-server returned invalid JSON for ${path}`,
+        kind: "invalid_payload",
+      };
     }
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    return { ok: false, error: err instanceof Error ? err.message : String(err), kind: "unreachable" };
   }
 }
 
@@ -263,55 +271,84 @@ export async function readModelsPerformance(
   return parsed.data;
 }
 
+function scheduleFailure(
+  errorKind: "unreachable" | "invalid_payload",
+  errorMessage: string,
+): ScheduleSnapshotResult {
+  // Fail closed: an unusable answer never grants write access.
+  return {
+    reachable: false,
+    errorMessage,
+    errorKind,
+    observed_at: null,
+    read_only: true,
+    controller_live: false,
+    worker_ready: null,
+    health_message: "",
+    schedule: null,
+    builder_watcher: null,
+    builder_watcher_error: null,
+    skill_consolidate: EMPTY_SKILL_CONSOLIDATE,
+  };
+}
+
+function zodIssueSummary(error: { issues: ReadonlyArray<{ path: PropertyKey[]; message: string }> }): string {
+  return error.issues
+    .slice(0, 3)
+    .map((issue) => `${issue.path.map(String).join(".") || "(root)"}: ${issue.message}`)
+    .join("; ");
+}
+
+// The optional builder watcher section is parsed on its own so an old or malformed
+// settings row degrades only that panel, never the whole schedule snapshot.
+function parseBuilderWatcher(raw: unknown): {
+  builder_watcher: BuilderWatcherState | null;
+  builder_watcher_error: string | null;
+} {
+  if (raw === null || raw === undefined) return { builder_watcher: null, builder_watcher_error: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { builder_watcher: null, builder_watcher_error: "Builder watcher state is not an object." };
+  }
+  if (!("config" in raw)) return { builder_watcher: null, builder_watcher_error: null };
+  const parsed = builderWatcherState.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      builder_watcher: null,
+      builder_watcher_error: `Builder watcher state is unreadable (${zodIssueSummary(parsed.error)}).`,
+    };
+  }
+  return { builder_watcher: parsed.data, builder_watcher_error: null };
+}
+
 export async function readScheduleSnapshot(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScheduleSnapshotResult> {
   const res = await getJson("/api/v1/schedule", 5_000, env);
-  if (!res.ok) {
-    return {
-      reachable: false,
-      errorMessage: res.error,
-      observed_at: null,
-      read_only: true,
-      controller_live: false,
-      worker_ready: null,
-      health_message: "",
-      schedule: null,
-      builder_watcher: null,
-      skill_consolidate: EMPTY_SKILL_CONSOLIDATE,
-    };
+  if (!res.ok) return scheduleFailure(res.kind, res.error);
+  if (typeof res.data !== "object" || res.data === null || Array.isArray(res.data)) {
+    return scheduleFailure("invalid_payload", "Unexpected schedule payload from order-up-server: not a JSON object.");
   }
-  const raw = typeof res.data === "object" && res.data !== null ? (res.data as Record<string, unknown>) : {};
+  const raw = res.data as Record<string, unknown>;
+  const watcher = parseBuilderWatcher(raw.builder_watcher);
   const parsed = scheduleSnapshotResult.safeParse({
     reachable: true,
     errorMessage: null,
+    errorKind: null,
     observed_at: raw.observed_at ?? null,
     read_only: raw.read_only ?? true,
     controller_live: raw.controller_live ?? false,
     worker_ready: raw.worker_ready ?? null,
     health_message: raw.health_message ?? "",
     schedule: raw.schedule && typeof raw.schedule === "object" && Object.keys(raw.schedule).length > 0 ? raw.schedule : null,
-    builder_watcher:
-      raw.builder_watcher &&
-      typeof raw.builder_watcher === "object" &&
-      "config" in raw.builder_watcher
-        ? raw.builder_watcher
-        : null,
+    builder_watcher: watcher.builder_watcher,
+    builder_watcher_error: watcher.builder_watcher_error,
     skill_consolidate: raw.skill_consolidate ?? EMPTY_SKILL_CONSOLIDATE,
   });
   if (!parsed.success) {
-    return {
-      reachable: false,
-      errorMessage: "Unexpected schedule payload from order-up-server.",
-      observed_at: null,
-      read_only: true,
-      controller_live: false,
-      worker_ready: null,
-      health_message: "",
-      schedule: null,
-      builder_watcher: null,
-      skill_consolidate: EMPTY_SKILL_CONSOLIDATE,
-    };
+    return scheduleFailure(
+      "invalid_payload",
+      `Unexpected schedule payload from order-up-server (${zodIssueSummary(parsed.error)}).`,
+    );
   }
   return parsed.data;
 }

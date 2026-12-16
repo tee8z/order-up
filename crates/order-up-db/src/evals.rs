@@ -1227,6 +1227,51 @@ pub async fn recent_runs_fast(
     })
 }
 
+/// Canonical `builder_watcher.config` for a database with no persisted watcher row.
+///
+/// Mirrors `order_up_controller::builder_watcher::BuilderWatcherConfig::default()` field for
+/// field (this crate cannot depend on the controller), and satisfies the plugin's
+/// `builderWatcherState` schema in `plugin/shared/contracts.ts`.
+fn default_builder_watcher_config() -> serde_json::Map<String, Value> {
+    let mut config = serde_json::Map::new();
+    config.insert("enabled".to_owned(), json!(false));
+    config.insert("mode".to_owned(), json!("shadow"));
+    config.insert("tripwire_interval_secs".to_owned(), json!(300));
+    config.insert("audit_interval_secs".to_owned(), json!(14_400));
+    config.insert("anomaly_cooldown_secs".to_owned(), json!(1_800));
+    config.insert("provider".to_owned(), Value::Null);
+    config.insert("model".to_owned(), Value::Null);
+    config.insert("max_remediations_per_hour".to_owned(), json!(3));
+    config.insert("max_issues_per_day".to_owned(), json!(4));
+    config
+}
+
+/// Returns the persisted `builder_watcher` state with every missing (or null) canonical
+/// config field filled from [`default_builder_watcher_config`], so fresh databases and rows
+/// written before newer watcher fields existed both yield the complete contract.
+fn builder_watcher_with_defaults(stored: Option<Value>) -> Value {
+    let mut state = match stored {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut config = match state.remove("config") {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    for (key, default) in default_builder_watcher_config() {
+        if config.get(&key).is_none_or(Value::is_null) {
+            config.insert(key, default);
+        }
+    }
+    state.insert("config".to_owned(), Value::Object(config));
+    for key in ["active_escalations", "recent_runs"] {
+        if !state.get(key).is_some_and(Value::is_array) {
+            state.insert(key.to_owned(), json!([]));
+        }
+    }
+    Value::Object(state)
+}
+
 /// Fast SQLite-only snapshot of weekday triage schedule, builder watcher state,
 /// `skill-consolidate` backlog/latest run, and controller heartbeat (zero Lific/Paseo calls).
 pub async fn schedule_snapshot_fast(
@@ -1280,18 +1325,7 @@ pub async fn schedule_snapshot_fast(
             "last": null,
         })
     });
-    let builder_watcher = settings.remove("builder_watcher").unwrap_or_else(|| {
-        json!({
-            "config": {
-                "enabled": false,
-                "mode": "shadow",
-                "tripwire_interval_secs": 300,
-                "audit_interval_secs": 14400
-            },
-            "active_escalations": [],
-            "recent_runs": []
-        })
-    });
+    let builder_watcher = builder_watcher_with_defaults(settings.remove("builder_watcher"));
 
     let mut skill_consolidate = SkillConsolidateSummary::default();
     if has_work_lessons_table(conn).await? {
@@ -1340,4 +1374,57 @@ pub async fn schedule_snapshot_fast(
         builder_watcher,
         skill_consolidate,
     })
+}
+
+#[cfg(test)]
+mod builder_watcher_default_tests {
+    use super::*;
+
+    #[test]
+    fn missing_row_yields_complete_canonical_config() {
+        let state = builder_watcher_with_defaults(None);
+        assert_eq!(
+            state["config"],
+            Value::Object(default_builder_watcher_config())
+        );
+        assert_eq!(state["active_escalations"], json!([]));
+        assert_eq!(state["recent_runs"], json!([]));
+    }
+
+    #[test]
+    fn partial_row_keeps_stored_values_and_fills_missing_fields() {
+        let stored = json!({
+            "config": {
+                "enabled": true,
+                "mode": "remediate",
+                "tripwire_interval_secs": 600,
+                "audit_interval_secs": 7200,
+                "anomaly_cooldown_secs": null
+            },
+            "last_status": "clean",
+            "recent_runs": [{ "run_id": "r1" }]
+        });
+        let state = builder_watcher_with_defaults(Some(stored));
+        let config = &state["config"];
+        assert_eq!(config["enabled"], true);
+        assert_eq!(config["mode"], "remediate");
+        assert_eq!(config["tripwire_interval_secs"], 600);
+        assert_eq!(config["audit_interval_secs"], 7200);
+        assert_eq!(config["anomaly_cooldown_secs"], 1_800);
+        assert_eq!(config["max_remediations_per_hour"], 3);
+        assert_eq!(config["max_issues_per_day"], 4);
+        assert!(config["provider"].is_null());
+        assert_eq!(state["last_status"], "clean");
+        assert_eq!(state["recent_runs"][0]["run_id"], "r1");
+        assert_eq!(state["active_escalations"], json!([]));
+    }
+
+    #[test]
+    fn non_object_row_falls_back_to_defaults() {
+        let state = builder_watcher_with_defaults(Some(json!("corrupt")));
+        assert_eq!(
+            state["config"],
+            Value::Object(default_builder_watcher_config())
+        );
+    }
 }
