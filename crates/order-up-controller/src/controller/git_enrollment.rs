@@ -150,6 +150,11 @@ impl Controller {
         profile: &TargetProfile,
         head: &str,
     ) -> Result<String> {
+        // This path can publish outside the draft PR pipeline.
+        ensure!(
+            db.buzz_review(&run.id).await?.is_none(),
+            "named review requires draft publication"
+        );
         ensure!(
             eligible(run, profile)
                 && run.head.as_deref() == Some(head)

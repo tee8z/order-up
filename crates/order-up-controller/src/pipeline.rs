@@ -426,6 +426,8 @@ pub(crate) fn verifier_stage_inputs_digest(
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
+    pub(crate) review_authority:
+        Option<Arc<dyn crate::controller::buzz_intake::hosted::review::ReviewAuthority>>,
     pub config: ControllerConfig,
     pub db: Arc<OrderUpWriteDb>,
     pub tracker: Arc<dyn Tracker>,
@@ -5007,6 +5009,11 @@ impl PipelineContext {
         round_id: i64,
         ctx: &LandConflictContext,
     ) -> Result<()> {
+        // Conflict recovery can push a replacement commit directly. The
+        // independent review contract only authorizes the draft path.
+        if self.db.buzz_review(&run.id).await?.is_some() {
+            bail!("Named review requires a new reviewed draft for conflict resolution");
+        }
         let registry = self.config.load_registry();
         let profile = registry
             .targets
@@ -5196,6 +5203,7 @@ impl PipelineContext {
             bail!("Verification policy changed. Queue a new run before publishing.");
         }
 
+        let named_review = self.require_buzz_review(&run.id, head).await?;
         let claim = self.db.publication_claim(&run.id).await?;
         let branch = claim
             .as_ref()
@@ -5216,7 +5224,7 @@ impl PipelineContext {
             .await?;
         // If a remote coding Sandbox already opened a draft PR, verify its state and head
         // read-only so read-only daemons never need GitHub write credentials.
-        if existing.is_none() {
+        if !named_review && existing.is_none() {
             if let Some(ref recorded_url) = run.pr_url {
                 if let Ok((pr_repo, pr_number)) =
                     order_up_adapters::github::parse_pr_url(recorded_url)
@@ -5329,6 +5337,7 @@ impl PipelineContext {
                     .as_deref()
                     == Some(head);
             if !already_pushed {
+                self.require_buzz_review(&run.id, head).await?;
                 self.git
                     .push_branch(&repo, head, &branch)
                     .await
@@ -5361,6 +5370,7 @@ impl PipelineContext {
             let skip_builder_status = is_bootstrap_task && !has_affirmative_base_gate;
             if !skip_builder_status {
                 if let Some(status_context) = profile.effective_status_context() {
+                    self.require_buzz_review(&run.id, head).await?;
                     if let Err(err) = self
                         .github
                         .set_commit_status(
@@ -5459,6 +5469,12 @@ impl PipelineContext {
             );
             std::fs::write(&body_path, body_text)?;
 
+            // The draft API takes a branch name. A successful push does not
+            // guarantee that it still points at the reviewed commit.
+            if named_review && self.git.fetch_branch(&repo, &remote_url, &branch).await? != head {
+                bail!("Remote branch changed after review. Inspect the branch before retrying.");
+            }
+            self.require_buzz_review(&run.id, head).await?;
             let created_pr_url = match self
                 .github
                 .create_draft_pr(&CreateDraftPrRequest {
@@ -5484,6 +5500,21 @@ impl PipelineContext {
                 }
                 Err(err) => return Err(err.into()),
             };
+            if named_review {
+                let found = self
+                    .github
+                    .find_branch_pr(&profile.repository, &profile.branch, &branch, head)
+                    .await?
+                    .context(
+                        "Cannot confirm the reviewed draft. Inspect the branch before retrying.",
+                    )?;
+                if found.state != PullRequestState::Open || found.url != created_pr_url {
+                    bail!(
+                        "The draft does not match the reviewed branch. Inspect it before retrying."
+                    );
+                }
+                self.require_buzz_review(&run.id, head).await?;
+            }
             if profile.post_review_comment {
                 if let Ok((_, pr_number)) = order_up_adapters::github::parse_pr_url(&created_pr_url)
                 {

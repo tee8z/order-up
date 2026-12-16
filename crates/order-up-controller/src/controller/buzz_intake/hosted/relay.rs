@@ -150,14 +150,11 @@ impl BuzzIntake<'_> {
         if !canonical(id) || !canonical(&scope.root) {
             return None;
         }
+        let mut claim = scope.build_scope().ok()?;
+        claim.claim_reviewer = self.claim_reviewer(&scope, id).await.ok()?;
         // Commit the attempt before sending. A transport failure cannot
         // establish whether the relay committed, even after process restart.
-        if !self
-            .db
-            .begin_buzz_claim(scope.build_scope().ok()?, id.to_owned())
-            .await
-            .ok()?
-        {
+        if !self.db.begin_buzz_claim(claim, id.to_owned()).await.ok()? {
             return None;
         }
         let (receipt, expires) = relay
@@ -225,6 +222,11 @@ impl PipelineContext {
         let Some((id, root)) = self.db.buzz_origin(&run.id).await? else {
             return Ok(true);
         };
+        if self.db.buzz_review(&run.id).await?.is_some()
+            && (self.review_authority.is_none() || !self.review_route_supported(&run.target_id))
+        {
+            return Ok(false);
+        }
         let Some(scope) = enrolled(&root) else {
             return Ok(false);
         };
