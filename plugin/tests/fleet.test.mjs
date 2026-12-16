@@ -5,7 +5,9 @@ import test from "node:test";
 
 register("./ts-resolve.mjs", import.meta.url);
 
+const { fleetCoverage, fleetDay, fleetRunKey, fleetToday } = await import("../client/fleet-today.ts");
 const {
+  FLEET_TODAY_HOURS,
   formatCompactTokens,
   formatCycleDuration,
   formatEvalDurationMs,
@@ -48,46 +50,15 @@ function listen(handler) {
   });
 }
 
-test("standalone hosts hide Fleet tab and never request /api/v1/fleet/*", async () => {
-  assert.deepEqual(visibleOrderUpTabs(false), ORDER_UP_TABS);
-  assert.deepEqual(visibleOrderUpTabs(true), [...ORDER_UP_TABS, "Fleet"]);
-  assert.equal(parseOrderUpTab("Fleet", false), null);
-  assert.equal(parseOrderUpTab("Fleet", true), "Fleet");
-
-  const requestedPaths = [];
-  const srv = await listen((req, res) => {
-    requestedPaths.push(req.url);
-    if (req.url === "/api/v1/summary") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ needsYouCount: 0, fleetEnabled: false }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  try {
-    const info = await readHostInfo({ ORDER_UP_SERVER_API: srv.url });
-    assert.equal(info.fleetEnabled, false);
-    assert.deepEqual(requestedPaths, ["/api/v1/summary"]);
-  } finally {
-    await srv.close();
-  }
-});
-
-test("fleet client enforces loopback guard and reads digest, analytics, and multiplexed SSE", async () => {
-  // Non-loopback ORDER_UP_SERVER_API fails closed without contacting remote host.
-  const denied = await readFleetDigest({}, { ORDER_UP_SERVER_API: "https://evil.example.com" });
-  assert.equal(denied.reachable, false);
-  assert.match(denied.errorMessage ?? "", /loopback/i);
-
-  const sampleSnapshot = {
+function fleetSnapshot() {
+  return {
     schema_version: 1,
     observed_at: "2026-12-12T12:00:00+00:00",
-    window_hours: 24,
+    window_hours: 26,
     digest: {
       schema_version: 1,
       observed_at: "2026-12-12T12:00:00+00:00",
-      window_hours: 24,
+      window_hours: 26,
       sources: ["alice"],
       active_count: 1,
       needs_you_count: 0,
@@ -139,7 +110,41 @@ test("fleet client enforces loopback guard and reads digest, analytics, and mult
       },
     ],
   };
+}
 
+test("standalone hosts hide Fleet tab and never request /api/v1/fleet/*", async () => {
+  assert.deepEqual(visibleOrderUpTabs(false), ORDER_UP_TABS);
+  assert.deepEqual(visibleOrderUpTabs(true), [...ORDER_UP_TABS, "Fleet"]);
+  assert.equal(parseOrderUpTab("Fleet", false), null);
+  assert.equal(parseOrderUpTab("Fleet", true), "Fleet");
+
+  const requestedPaths = [];
+  const srv = await listen((req, res) => {
+    requestedPaths.push(req.url);
+    if (req.url === "/api/v1/summary") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ needsYouCount: 0, fleetEnabled: false }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    const info = await readHostInfo({ ORDER_UP_SERVER_API: srv.url });
+    assert.equal(info.fleetEnabled, false);
+    assert.deepEqual(requestedPaths, ["/api/v1/summary"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("fleet client enforces loopback guard and reads digest, analytics, and multiplexed SSE", async () => {
+  // Non-loopback ORDER_UP_SERVER_API fails closed without contacting remote host.
+  const denied = await readFleetDigest({}, { ORDER_UP_SERVER_API: "https://evil.example.com" });
+  assert.equal(denied.reachable, false);
+  assert.match(denied.errorMessage ?? "", /loopback/i);
+
+  const sampleSnapshot = fleetSnapshot();
   const sampleAnalytics = {
     schema_version: 1,
     observed_at: "2026-12-12T12:00:00+00:00",
@@ -175,7 +180,7 @@ test("fleet client enforces loopback guard and reads digest, analytics, and mult
     },
   };
 
-  let sseConnections = 0;
+  const streamPaths = [];
   const srv = await listen((req, res) => {
     if (req.url?.startsWith("/api/v1/fleet/digest")) {
       res.writeHead(200, { "content-type": "application/json" });
@@ -188,7 +193,7 @@ test("fleet client enforces loopback guard and reads digest, analytics, and mult
       return;
     }
     if (req.url?.startsWith("/api/v1/fleet/stream")) {
-      sseConnections += 1;
+      streamPaths.push(req.url);
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       res.write(`event: fleet\ndata: ${JSON.stringify(sampleSnapshot)}\n\n`);
       return;
@@ -198,8 +203,9 @@ test("fleet client enforces loopback guard and reads digest, analytics, and mult
   });
 
   try {
-    const digest = await readFleetDigest({ hours: 24 }, { ORDER_UP_SERVER_API: srv.url });
+    const digest = await readFleetDigest({ hours: FLEET_TODAY_HOURS }, { ORDER_UP_SERVER_API: srv.url });
     assert.equal(digest.reachable, true);
+    assert.equal(digest.polling, true);
     assert.equal(digest.digest?.active_count, 1);
     assert.equal(digest.replicas[0]?.dev_id, "alice");
 
@@ -234,8 +240,9 @@ test("fleet client enforces loopback guard and reads digest, analytics, and mult
       });
     });
     await gotBoth;
-    assert.equal(sseConnections, 1);
+    assert.deepEqual(streamPaths, ["/api/v1/fleet/stream?hours=26"]);
     assert.equal(received1[0].replicas[0].dev_id, "alice");
+    assert.equal(received1[0].polling, false);
     assert.equal(received2[0].replicas[0].dev_id, "alice");
     ac1.abort();
     ac2.abort();
@@ -448,6 +455,179 @@ test("fleet analytics decodes cross-host eval scorecards, repeat rules, and lega
     assert.equal(evals.top_repeat_rules[0].rule_ref, "AGENTS.md#cargo-fmt");
     assert.equal(evals.top_repeat_rules[0].developers, 2);
   } finally {
+    await srv.close();
+  }
+});
+
+test("Today uses local midnight through a 25-hour day and rolls over without dropping active work", () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const day = fleetDay(new Date("2026-11-01T23:50:00-05:00"));
+    assert.equal(day.zone, "America/New_York");
+    assert.equal(day.end - day.start, 25 * 3_600_000);
+    assert.equal(FLEET_TODAY_HOURS, 26);
+    const run = fleetSnapshot().digest.items[0];
+    const old = "2026-10-29T23:00:00-04:00";
+    const closed = { ...run, stage: "closed", active: false, created: old, updated: old };
+    const rows = [
+      { ...run, run_id: "overnight", created: old, updated: old },
+      { ...closed, run_id: "waiting", stage: "ready", needs_you: true },
+      { ...closed, run_id: "before", updated: "2026-11-01T03:59:59Z" },
+      { ...closed, run_id: "start", created: "2026-11-01T04:00:00Z", updated: "" },
+      { ...closed, run_id: "end", updated: "2026-11-02T04:59:59Z" },
+      { ...closed, run_id: "next", updated: "2026-11-02T05:00:00Z" },
+      { ...closed, run_id: "invalid", updated: "unknown" },
+    ];
+    const today = fleetToday(rows, day);
+    assert.equal(today.total, 4);
+    assert.deepEqual(today.groups.other.map(r => r.run_id), ["end", "start"]);
+    assert.deepEqual(today.groups.active.map(r => r.run_id), ["overnight"]);
+    assert.deepEqual(today.groups.decisions.map(r => r.run_id), ["waiting"]);
+    const tomorrow = fleetToday(rows, fleetDay(new Date(day.end)));
+    assert.deepEqual(tomorrow.groups.other.map(r => r.run_id), ["next"]);
+    assert.equal(tomorrow.total, 3);
+    const spring = fleetDay(new Date("2026-03-08T04:00:00-04:00"));
+    assert.equal(spring.end - spring.start, 23 * 3_600_000);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test("Today deduplicates before filtering, keeps distinct developers and sorts each group by instant", () => {
+  const day = fleetDay(new Date(2026, 11, 12));
+  const at = minutes => new Date(day.start + minutes * 60_000).toISOString();
+  const run = { ...fleetSnapshot().digest.items[0], created: at(0), updated: at(1) };
+  const closed = ["closed", "cancelled", "canceled", "done", "failed", "merged", "pr_open", "unknown"];
+  const rows = [
+    ...closed.map((stage, index) => ({
+      ...run, run_id: String(index), active: false, stage, updated: at(index + 2),
+    })),
+    { ...run, source: "bob" },
+    { ...run, source: "carol", updated: at(2) },
+    { ...run, active: false, stage: "failed", title: "New title", updated: at(15) },
+    { ...run, title: "Old title" },
+  ];
+  const { groups, total } = fleetToday(rows, day);
+  assert.deepEqual(groups.active.map(r => r.source), ["carol", "bob"]);
+  assert.deepEqual(groups.other.map(r => r.stage), ["failed", ...closed.reverse()]);
+  assert.equal(groups.other[0].title, "New title");
+  assert.equal(total, 11);
+  assert.equal(fleetToday(rows, day, "old title").matched, 0);
+  assert.equal(fleetToday(rows, day, " BOB ").matched, 1);
+  assert.notEqual(fleetRunKey({ source: "a:b", run_id: "c" }), fleetRunKey({ source: "a", run_id: "b:c" }));
+});
+
+test("Today filters the complete authorized snapshot, including runs past the first 20", () => {
+  const run = fleetSnapshot().digest.items[0];
+  const day = fleetDay(new Date(run.created));
+  const rows = Array.from({ length: 45 }, (_, i) => ({
+    ...run, run_id: String(i), repository: i === 44 ? "org/extra" : run.repository,
+  }));
+  assert.equal(fleetToday(rows, day).groups.active.length, 45);
+  assert.equal(fleetToday(rows, day, "Building the change").matched, 45);
+  assert.equal(fleetToday([{ ...run, stage: "checking" }], day, "running checks").matched, 1);
+  const result = fleetToday(rows, day, "ORG/EXTRA");
+  assert.equal(result.total, 45);
+  assert.equal(result.matched, 1);
+  assert.equal(result.groups.active[0].run_id, "44");
+  assert.equal(fleetToday(rows.slice(0, 44), day, "org/extra").matched, 0);
+});
+
+test("Today distinguishes empty authorized data, unavailable digests and partial replicas", () => {
+  const snapshot = { ...fleetSnapshot(), reachable: true };
+  const day = fleetDay(new Date(snapshot.observed_at));
+  snapshot.digest.items = [];
+  snapshot.digest.active_count = 0;
+  snapshot.digest.window_summary.total_in_window = 0;
+  assert.equal(fleetCoverage(snapshot, day), "available");
+  assert.equal(fleetCoverage({ ...snapshot, replicas: [] }, day), "partial");
+  for (const key of ["active_count", "needs_you_count"]) {
+    assert.equal(fleetCoverage({ ...snapshot, digest: { ...snapshot.digest, [key]: 1 } }, day), "partial");
+  }
+  assert.equal(fleetCoverage({ ...snapshot, digest: null }, day), "offline");
+  assert.equal(fleetCoverage({ ...snapshot, reachable: false }, day), "offline");
+  for (const health of ["error", "lagging", "stale"]) {
+    snapshot.replicas[0].health = health;
+    assert.equal(fleetCoverage(snapshot, day), "partial");
+  }
+});
+
+test("Fleet discards rows and replay data when revocation closes a live stream", { timeout: 5000 }, async () => {
+  const srv = await listen((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(`event: fleet\ndata: ${JSON.stringify(fleetSnapshot())}\n\n`);
+  });
+  const controller = new AbortController();
+  try {
+    const hub = createFleetStreamHub({ ORDER_UP_SERVER_API: srv.url });
+    const first = [];
+    await new Promise(resolve => hub.subscribe({
+      signal: controller.signal,
+      push(next) {
+        first.push(next);
+        if (!next.reachable) resolve();
+      },
+    }));
+    assert.equal(first[0].digest.items.length, 1);
+    assert.equal(first[1].digest, null);
+    const replay = await new Promise(resolve => hub.subscribe({ signal: controller.signal, push: resolve }));
+    assert.equal(replay.reachable, false);
+    assert.deepEqual(replay.replicas, []);
+    assert.equal(replay.digest, null);
+  } finally {
+    controller.abort();
+    await srv.close();
+  }
+});
+
+test("A stream with only headers and a heartbeat falls back to a labeled HTTP snapshot", { timeout: 12000 }, async () => {
+  const paths = [];
+  const srv = await listen((req, res) => {
+    paths.push(req.url);
+    if (req.url.includes("stream")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": keepalive\n\n");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(fleetSnapshot()));
+  });
+  const controller = new AbortController();
+  try {
+    const hub = createFleetStreamHub({ ORDER_UP_SERVER_API: srv.url });
+    const result = await new Promise(resolve => hub.subscribe({ signal: controller.signal, push: resolve }));
+    assert.deepEqual(paths, ["/api/v1/fleet/stream?hours=26", "/api/v1/fleet/digest?hours=26"]);
+    assert.equal(result.polling, true);
+    assert.equal(result.digest.items.length, 1);
+  } finally {
+    controller.abort();
+    await srv.close();
+  }
+});
+
+test("Fleet HTTP fallback requests the same 26 hours and fails closed on denied access", { timeout: 5000 }, async () => {
+  const paths = [];
+  const srv = await listen((req, res) => {
+    paths.push(req.url);
+    res.writeHead(req.url.includes("stream") ? 503 : 403);
+    res.end(JSON.stringify({ error: "Permission denied" }));
+  });
+  const controller = new AbortController();
+  try {
+    const hub = createFleetStreamHub({ ORDER_UP_SERVER_API: srv.url });
+    const result = await new Promise(resolve => hub.subscribe({
+      signal: controller.signal,
+      push(next) {
+        if (paths.length >= 2) resolve(next);
+      },
+    }));
+    assert.deepEqual(paths, ["/api/v1/fleet/stream?hours=26", "/api/v1/fleet/digest?hours=26"]);
+    assert.equal(result.reachable, false);
+    assert.equal(result.digest, null);
+  } finally {
+    controller.abort();
     await srv.close();
   }
 });

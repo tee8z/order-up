@@ -3,6 +3,9 @@ import { z } from "zod";
 import { landQueueState, safeHttpsUrl } from "./land-queue";
 import { testHealthCounts, testHealthStatus } from "./test-health";
 
+// Cover a 25-hour local day plus an hour of slack on both transports.
+export const FLEET_TODAY_HOURS = 26;
+
 export const FLEET_ANALYTICS_WINDOWS = ["24h", "7d", "30d", "90d"] as const;
 export const fleetAnalyticsWindowSchema = z.enum(FLEET_ANALYTICS_WINDOWS);
 export type FleetAnalyticsWindow = z.infer<typeof fleetAnalyticsWindowSchema>;
@@ -103,6 +106,7 @@ export const fleetLandQueueItemSchema = z.object({
 
 export const fleetSnapshotSchema = z.object({
   reachable: z.boolean().default(true),
+  polling: z.boolean().optional(),
   errorMessage: z.string().nullable().optional(),
   schema_version: z.number().int().positive().default(1),
   observed_at: z.string().default(""),
