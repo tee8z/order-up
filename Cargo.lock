@@ -1642,6 +1642,7 @@ dependencies = [
  "axum",
  "http-body-util",
  "maud",
+ "order-up-core",
  "proptest",
  "serde",
  "serde_json",

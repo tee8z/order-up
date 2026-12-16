@@ -16,6 +16,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use order_up_core::capacity::{
+    CapacityBackend, CapacityLimits, CapacityScope, CapacityShape, CapacityUsage, CapacityVerdict,
+    CapacityView, ObservedClaim,
+};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use reqwest::{redirect, Certificate, Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -43,6 +47,10 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 const MAX_WORKER_MINUTES: u32 = 120;
 
 /// Namespace resource quota rollup derived from Kubernetes `ResourceQuota` objects.
+///
+/// The flat fields show, per resource, the single quota with the least headroom
+/// (its `hard` and `used` read together, never mixed across quotas). Admission
+/// reads [`ClusterQuotaSummary::entries`], which keeps every quota separately.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterQuotaSummary {
     pub sandboxes_used: u64,
@@ -62,6 +70,58 @@ pub struct ClusterQuotaSummary {
     pub cpu_used_millicores: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_hard_millicores: Option<u64>,
+    /// Every `ResourceQuota`, keyed by its own name and scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ResourceQuotaEntry>,
+}
+
+/// Quota dimension: `count/sandboxes.agents.x-k8s.io` (primary coding sessions).
+const DIM_SANDBOXES: &str = "sandboxes";
+/// Quota dimension: `count/sandboxclaims.extensions.agents.x-k8s.io` (workers and verifiers).
+const DIM_SANDBOXCLAIMS: &str = "sandboxclaims";
+const DIM_PODS: &str = "pods";
+/// CPU in millicores.
+const DIM_CPU: &str = "cpu";
+/// Memory in bytes.
+const DIM_MEMORY: &str = "memory";
+
+/// One Kubernetes `ResourceQuota`, kept separate so overlapping quotas
+/// (`primary-sessions`, `worker-pods`, `agent-capacity`, ...) are each enforced.
+/// Dimensions: `sandboxes`, `sandboxclaims`, `pods`, `cpu` (millicores), `memory` (bytes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceQuotaEntry {
+    pub name: String,
+    /// `spec.scopes` or `spec.scopeSelector` limits which pods this quota counts.
+    #[serde(default)]
+    pub scoped: bool,
+    #[serde(default)]
+    pub hard: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub used: BTreeMap<String, u64>,
+}
+
+impl ResourceQuotaEntry {
+    /// Whether this quota constrains work in `scope`. An unscoped quota counts the
+    /// whole namespace; a scoped one counts only the work its object-count names.
+    fn applies_to(&self, count_dim: &str) -> bool {
+        let names = |dim: &str| self.hard.contains_key(dim) || self.used.contains_key(dim);
+        let has_count = names(DIM_SANDBOXES) || names(DIM_SANDBOXCLAIMS);
+        !self.scoped || !has_count || names(count_dim)
+    }
+}
+
+/// A pod that has not started yet (`status.phase = Pending`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPodSummary {
+    pub name: String,
+    /// Owning Sandbox (primary or a worker claim's Sandbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_sandbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// `PodScheduled=False` with reason `Unschedulable`.
+    #[serde(default)]
+    pub unschedulable: bool,
 }
 
 /// Observed state of one primary Buzz Agent Sandbox (`agents.x-k8s.io/v1beta1`).
@@ -148,6 +208,9 @@ pub struct ClusterSnapshot {
     pub gate: Option<GateStatusSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Pods still waiting to start (scheduling or image pull).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_pods: Vec<PendingPodSummary>,
 }
 
 impl ClusterSnapshot {
@@ -159,39 +222,28 @@ impl ClusterSnapshot {
         self.worker_claims.iter().filter(|w| !w.deleting).count() as u64
     }
 
-    /// Whether the developer's namespace has room for another primary Sandbox session.
-    pub fn has_primary_capacity(&self) -> bool {
-        if let Some(hard) = self.quotas.sandboxes_hard {
-            if self.quotas.sandboxes_used.max(self.active_sandboxes()) >= hard {
-                return false;
-            }
-        }
-        if let Some(hard) = self.quotas.pods_hard {
-            if self.quotas.pods_used >= hard {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Whether the developer's namespace has room for another headless worker SandboxClaim.
-    pub fn has_worker_capacity(&self) -> bool {
-        if let Some(hard) = self.quotas.worker_claims_hard {
-            if self
-                .quotas
-                .worker_claims_used
-                .max(self.active_worker_claims())
-                >= hard
-            {
-                return false;
-            }
-        }
-        if let Some(hard) = self.quotas.pods_hard {
-            if self.quotas.pods_used >= hard {
-                return false;
-            }
-        }
-        true
+    /// Work the cluster already reports, keyed for [`ReservationLedger::reconcile`]:
+    /// primary Sandboxes by session ID (or name), worker claims by claim name.
+    ///
+    /// [`ReservationLedger::reconcile`]: order_up_core::capacity::ReservationLedger::reconcile
+    pub fn observed_claims(&self) -> Vec<ObservedClaim> {
+        let primaries = self
+            .sandboxes
+            .iter()
+            .filter(|s| s.is_active())
+            .map(|s| ObservedClaim {
+                idem_key: s.session_id.clone().unwrap_or_else(|| s.name.clone()),
+                scope: CapacityScope::Coding,
+            });
+        let workers = self
+            .worker_claims
+            .iter()
+            .filter(|w| !w.deleting)
+            .map(|w| ObservedClaim {
+                idem_key: w.name.clone(),
+                scope: CapacityScope::Verification,
+            });
+        primaries.chain(workers).collect()
     }
 }
 
@@ -1010,12 +1062,46 @@ pub fn build_cluster_snapshot(
     let mut pods_by_owner: BTreeMap<String, &Value> = BTreeMap::new();
     let mut pods_by_uid: BTreeMap<String, &Value> = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut pending_pods = Vec::new();
 
     for pod in raw_pods {
         let pod_name = pod
             .pointer("/metadata/name")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if pod.pointer("/status/phase").and_then(Value::as_str) == Some("Pending")
+            && pod.pointer("/metadata/deletionTimestamp").is_none()
+        {
+            let unschedulable = pod
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|conds| {
+                    conds.iter().any(|c| {
+                        c.get("type").and_then(Value::as_str) == Some("PodScheduled")
+                            && c.get("status").and_then(Value::as_str) == Some("False")
+                            && c.get("reason").and_then(Value::as_str) == Some("Unschedulable")
+                    })
+                });
+            let owner_sandbox = pod
+                .pointer("/metadata/ownerReferences")
+                .and_then(Value::as_array)
+                .and_then(|owners| {
+                    owners
+                        .iter()
+                        .find(|o| o.get("kind").and_then(Value::as_str) == Some("Sandbox"))
+                })
+                .and_then(|o| o.get("name").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            pending_pods.push(PendingPodSummary {
+                name: pod_name.to_owned(),
+                owner_sandbox,
+                created_at: pod
+                    .pointer("/metadata/creationTimestamp")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                unschedulable,
+            });
+        }
         if let Some(uid) = pod.pointer("/metadata/uid").and_then(Value::as_str) {
             pods_by_uid.insert(uid.to_owned(), pod);
         }
@@ -1204,6 +1290,7 @@ pub fn build_cluster_snapshot(
         worker_claims,
         gate,
         warnings,
+        pending_pods,
     }
 }
 
@@ -1255,88 +1342,363 @@ fn parse_worker_claim(claim: &Value) -> WorkerClaimSummary {
 }
 
 fn parse_resource_quotas(raw_quotas: &[Value]) -> (ClusterQuotaSummary, bool) {
-    let mut summary = ClusterQuotaSummary::default();
-    let mut has_pods_quota = false;
-    for rq in raw_quotas {
+    // Each dimension reads the first key the quota sets in `hard` (else `used`), and
+    // then reads `hard` and `used` with that same key so the pair stays consistent.
+    const DIM_KEYS: &[(&str, &[&str])] = &[
+        (DIM_SANDBOXES, &["count/sandboxes.agents.x-k8s.io"]),
+        (
+            DIM_SANDBOXCLAIMS,
+            &["count/sandboxclaims.extensions.agents.x-k8s.io"],
+        ),
+        (DIM_PODS, &["pods", "count/pods"]),
+        (DIM_CPU, &["requests.cpu", "cpu", "limits.cpu"]),
+        (DIM_MEMORY, &["requests.memory", "memory", "limits.memory"]),
+    ];
+    let mut entries = Vec::with_capacity(raw_quotas.len());
+    for (index, rq) in raw_quotas.iter().enumerate() {
         let hard = rq.pointer("/status/hard").and_then(Value::as_object);
         let used = rq.pointer("/status/used").and_then(Value::as_object);
-        let read_u64 =
-            |map: Option<&serde_json::Map<String, Value>>, keys: &[&str]| -> Option<u64> {
-                let m = map?;
-                for k in keys {
-                    if let Some(raw) = m.get(*k).and_then(Value::as_str) {
-                        if let Some(n) = parse_k8s_quantity_int(raw) {
-                            return Some(n);
-                        }
-                    }
-                }
-                None
+        let scoped = rq
+            .pointer("/spec/scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty())
+            || rq
+                .pointer("/spec/scopeSelector")
+                .is_some_and(|s| !s.is_null());
+        let mut entry = ResourceQuotaEntry {
+            name: rq
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("quota-{index}")),
+            scoped,
+            ..Default::default()
+        };
+        for (dim, keys) in DIM_KEYS {
+            let has = |map: Option<&serde_json::Map<String, Value>>, key: &&str| {
+                map.is_some_and(|m| m.contains_key(*key))
             };
-        if let Some(h) = read_u64(hard, &["count/sandboxes.agents.x-k8s.io"]) {
-            summary.sandboxes_hard = Some(summary.sandboxes_hard.map_or(h, |prev| prev.min(h)));
-        }
-        if let Some(u) = read_u64(used, &["count/sandboxes.agents.x-k8s.io"]) {
-            summary.sandboxes_used = summary.sandboxes_used.max(u);
-        }
-        if let Some(h) = read_u64(hard, &["count/sandboxclaims.extensions.agents.x-k8s.io"]) {
-            summary.worker_claims_hard =
-                Some(summary.worker_claims_hard.map_or(h, |prev| prev.min(h)));
-        }
-        if let Some(u) = read_u64(used, &["count/sandboxclaims.extensions.agents.x-k8s.io"]) {
-            summary.worker_claims_used = summary.worker_claims_used.max(u);
-        }
-        if let Some(h) = read_u64(hard, &["pods", "count/pods"]) {
-            summary.pods_hard = Some(summary.pods_hard.map_or(h, |prev| prev.min(h)));
-            has_pods_quota = true;
-        }
-        if let Some(u) = read_u64(used, &["pods", "count/pods"]) {
-            summary.pods_used = summary.pods_used.max(u);
-            has_pods_quota = true;
-        }
-        for key in ["limits.memory", "requests.memory", "memory"] {
-            let h = hard
-                .and_then(|m| m.get(key))
-                .and_then(Value::as_str)
-                .and_then(parse_k8s_quantity_int);
-            let u = used
-                .and_then(|m| m.get(key))
-                .and_then(Value::as_str)
-                .and_then(parse_k8s_quantity_int);
-            if h.is_some() || u.is_some() {
-                if let Some(hv) = h {
-                    summary.memory_hard_bytes =
-                        Some(summary.memory_hard_bytes.map_or(hv, |prev| prev.min(hv)));
+            let Some(key) = keys
+                .iter()
+                .find(|k| has(hard, k))
+                .or_else(|| keys.iter().find(|k| has(used, k)))
+            else {
+                continue;
+            };
+            let read = |map: Option<&serde_json::Map<String, Value>>| {
+                let raw = map?.get(*key)?.as_str()?;
+                if *dim == DIM_CPU {
+                    parse_k8s_cpu_millicores(raw)
+                } else {
+                    parse_k8s_quantity_int(raw)
                 }
-                if let Some(uv) = u {
-                    summary.memory_used_bytes =
-                        Some(summary.memory_used_bytes.map_or(uv, |prev| prev.max(uv)));
-                }
-                break;
+            };
+            if let Some(h) = read(hard) {
+                entry.hard.insert((*dim).to_owned(), h);
+            }
+            if let Some(u) = read(used) {
+                entry.used.insert((*dim).to_owned(), u);
             }
         }
-        for key in ["requests.cpu", "limits.cpu", "cpu"] {
-            let h = hard
-                .and_then(|m| m.get(key))
-                .and_then(Value::as_str)
-                .and_then(parse_k8s_cpu_millicores);
-            let u = used
-                .and_then(|m| m.get(key))
-                .and_then(Value::as_str)
-                .and_then(parse_k8s_cpu_millicores);
-            if h.is_some() || u.is_some() {
-                if let Some(hv) = h {
-                    summary.cpu_hard_millicores =
-                        Some(summary.cpu_hard_millicores.map_or(hv, |prev| prev.min(hv)));
-                }
-                if let Some(uv) = u {
-                    summary.cpu_used_millicores =
-                        Some(summary.cpu_used_millicores.map_or(uv, |prev| prev.max(uv)));
-                }
-                break;
+        entries.push(entry);
+    }
+
+    // Display rollup: the quota with the least headroom per dimension, never a
+    // `min(hard)` from one quota beside a `max(used)` from another.
+    let binding = |dim: &str| -> (Option<u64>, Option<u64>) {
+        let tightest = entries
+            .iter()
+            .filter_map(|e| {
+                let hard = *e.hard.get(dim)?;
+                let used = e.used.get(dim).copied().unwrap_or(0);
+                Some((hard.saturating_sub(used), hard, used))
+            })
+            .min_by_key(|(headroom, _, _)| *headroom);
+        match tightest {
+            Some((_, hard, used)) => (Some(hard), Some(used)),
+            None => (
+                None,
+                entries
+                    .iter()
+                    .filter_map(|e| e.used.get(dim))
+                    .max()
+                    .copied(),
+            ),
+        }
+    };
+    let (sandboxes_hard, sandboxes_used) = binding(DIM_SANDBOXES);
+    let (worker_claims_hard, worker_claims_used) = binding(DIM_SANDBOXCLAIMS);
+    let (pods_hard, pods_used) = binding(DIM_PODS);
+    let (memory_hard_bytes, memory_used_bytes) = binding(DIM_MEMORY);
+    let (cpu_hard_millicores, cpu_used_millicores) = binding(DIM_CPU);
+    let has_pods_quota = pods_hard.is_some() || pods_used.is_some();
+    let summary = ClusterQuotaSummary {
+        sandboxes_used: sandboxes_used.unwrap_or(0),
+        sandboxes_hard,
+        worker_claims_used: worker_claims_used.unwrap_or(0),
+        worker_claims_hard,
+        pods_used: pods_used.unwrap_or(0),
+        pods_hard,
+        memory_used_bytes,
+        memory_hard_bytes,
+        cpu_used_millicores,
+        cpu_hard_millicores,
+        entries,
+    };
+    (summary, has_pods_quota)
+}
+
+/// Thresholds for turning a [`ClusterSnapshot`] into a [`CapacityView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterCapacityPolicy {
+    /// A snapshot older than this is `Stale` and admits nothing.
+    pub max_age_secs: u64,
+    /// Claims or pods still provisioning after this long block further admission.
+    pub provisioning_grace_secs: u64,
+    /// What one admitted unit is assumed to request when reserving capacity.
+    pub unit_shape: CapacityShape,
+}
+
+impl Default for ClusterCapacityPolicy {
+    fn default() -> Self {
+        Self {
+            max_age_secs: 120,
+            provisioning_grace_secs: 300,
+            unit_shape: CapacityShape {
+                cpu_millis: 0,
+                mem_mib: 0,
+                pods: 1,
+                ephemeral_mib: None,
+            },
+        }
+    }
+}
+
+fn unix_secs(raw: &str) -> Option<i64> {
+    OffsetDateTime::parse(raw, &Rfc3339)
+        .ok()
+        .map(OffsetDateTime::unix_timestamp)
+}
+
+fn quota_entries_from_summary(q: &ClusterQuotaSummary) -> Vec<ResourceQuotaEntry> {
+    if !q.entries.is_empty() {
+        return q.entries.clone();
+    }
+    // Pre-aggregated snapshots (HTTP sources) only carry the flat rollup.
+    let mut entry = ResourceQuotaEntry {
+        name: "namespace".to_owned(),
+        ..Default::default()
+    };
+    let mut put = |dim: &str, hard: Option<u64>, used: Option<u64>| {
+        if let Some(h) = hard {
+            entry.hard.insert(dim.to_owned(), h);
+            entry.used.insert(dim.to_owned(), used.unwrap_or(0));
+        }
+    };
+    put(DIM_SANDBOXES, q.sandboxes_hard, Some(q.sandboxes_used));
+    put(
+        DIM_SANDBOXCLAIMS,
+        q.worker_claims_hard,
+        Some(q.worker_claims_used),
+    );
+    put(DIM_PODS, q.pods_hard, Some(q.pods_used));
+    put(DIM_CPU, q.cpu_hard_millicores, q.cpu_used_millicores);
+    put(DIM_MEMORY, q.memory_hard_bytes, q.memory_used_bytes);
+    if entry.hard.is_empty() {
+        Vec::new()
+    } else {
+        vec![entry]
+    }
+}
+
+/// Classify a cluster observation into the shared [`CapacityView`] for `scope`.
+///
+/// Fails closed: a snapshot error is `Unknown`, an old snapshot is `Stale`, and a
+/// zero quota is `Zero`. Every `ResourceQuota` is checked on its own, so primary
+/// Sandboxes and worker/verifier claims are accounted independently while
+/// namespace-wide pod, CPU, and memory quotas bound both. Never reads host sizing.
+pub fn classify_cluster_capacity(
+    snapshot: Result<&ClusterSnapshot, &str>,
+    policy: &ClusterCapacityPolicy,
+    scope: CapacityScope,
+    now: i64,
+) -> CapacityView {
+    let backend = CapacityBackend::KubernetesClaims;
+    let snap = match snapshot {
+        Ok(snap) => snap,
+        Err(reason) => return CapacityView::unknown(backend, "kubernetes", scope, now, reason),
+    };
+    let source = snap.namespace.clone();
+    let count_dim = match scope {
+        CapacityScope::Coding => DIM_SANDBOXES,
+        CapacityScope::Verification | CapacityScope::Landing => DIM_SANDBOXCLAIMS,
+        CapacityScope::Provider => {
+            return CapacityView::unknown(
+                backend,
+                source,
+                scope,
+                now,
+                "Kubernetes does not measure provider capacity",
+            )
+        }
+    };
+    let Some(observed_at) = unix_secs(&snap.collected_at) else {
+        return CapacityView::unknown(
+            backend,
+            source,
+            scope,
+            now,
+            format!("unreadable snapshot time `{}`", snap.collected_at),
+        );
+    };
+
+    // Work in this scope: what is active, and what is still provisioning (with age).
+    let age = |created: Option<&str>| {
+        created
+            .and_then(unix_secs)
+            .map_or(0, |t| now.saturating_sub(t).max(0).unsigned_abs())
+    };
+    let (active, provisioning_ages, scope_sandboxes): (u64, Vec<u64>, Vec<&str>) = match scope {
+        CapacityScope::Coding => {
+            let live: Vec<&SandboxSummary> = snap
+                .sandboxes
+                .iter()
+                .filter(|s| s.is_active() && !s.deleting)
+                .collect();
+            let ages = live
+                .iter()
+                .filter(|s| s.pod_phase.is_none() || s.pod_phase.as_deref() == Some("Pending"))
+                .map(|s| age(s.created_at.as_deref()))
+                .collect();
+            let names = live.iter().map(|s| s.name.as_str()).collect();
+            (snap.active_sandboxes(), ages, names)
+        }
+        _ => {
+            let live: Vec<&WorkerClaimSummary> =
+                snap.worker_claims.iter().filter(|w| !w.deleting).collect();
+            let ages = live
+                .iter()
+                .filter(|w| w.ready.as_deref() != Some("True"))
+                .map(|w| age(w.created_at.as_deref()))
+                .collect();
+            let names = live
+                .iter()
+                .filter_map(|w| w.sandbox_name.as_deref())
+                .collect();
+            (snap.active_worker_claims(), ages, names)
+        }
+    };
+    let pending = provisioning_ages.len() as u64;
+    // Unschedulable pods of this scope's Sandboxes, or of no known Sandbox (the
+    // namespace itself cannot place work), mean more admissions cannot start.
+    let known_sandbox = |name: &str| {
+        snap.sandboxes.iter().any(|s| s.name == name)
+            || snap
+                .worker_claims
+                .iter()
+                .any(|w| w.sandbox_name.as_deref() == Some(name))
+    };
+    let unschedulable_ages: Vec<u64> = snap
+        .pending_pods
+        .iter()
+        .filter(|p| p.unschedulable)
+        .filter(|p| match p.owner_sandbox.as_deref() {
+            Some(owner) => scope_sandboxes.contains(&owner) || !known_sandbox(owner),
+            None => true,
+        })
+        .map(|p| age(p.created_at.as_deref()))
+        .collect();
+
+    // Per-quota limits: the binding (least headroom) quota per dimension.
+    let mut zero = false;
+    let mut exhausted: Option<CapacityVerdict> = None;
+    let mut binding: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for entry in quota_entries_from_summary(&snap.quotas)
+        .iter()
+        .filter(|e| e.applies_to(count_dim))
+    {
+        for dim in [count_dim, DIM_PODS, DIM_CPU, DIM_MEMORY] {
+            let Some(&hard) = entry.hard.get(dim) else {
+                continue;
+            };
+            let mut used = entry.used.get(dim).copied().unwrap_or(0);
+            if dim == count_dim {
+                used = used.max(active);
+            }
+            if hard == 0 {
+                zero = true;
+            } else if used >= hard && exhausted.is_none() {
+                exhausted = Some(CapacityVerdict::QuotaExhausted {
+                    quota: entry.name.clone(),
+                    dim: dim.to_owned(),
+                });
+            }
+            let tighter = binding
+                .get(dim)
+                .is_none_or(|(h, u)| hard.saturating_sub(used) < h.saturating_sub(*u));
+            if tighter {
+                binding.insert(dim, (hard, used));
             }
         }
     }
-    (summary, has_pods_quota)
+    let to_u32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    const MIB: u64 = 1024 * 1024;
+    let count_used = binding
+        .get(count_dim)
+        .map_or(active, |(_, u)| *u)
+        .max(active);
+    let limits = CapacityLimits {
+        concurrent: binding.get(count_dim).map(|(h, _)| to_u32(*h)),
+        cpu_millis: binding.get(DIM_CPU).map(|(h, _)| *h),
+        mem_mib: binding.get(DIM_MEMORY).map(|(h, _)| *h / MIB),
+        pods: binding.get(DIM_PODS).map(|(h, _)| to_u32(*h)),
+    };
+    let usage = CapacityUsage {
+        running: to_u32(count_used.saturating_sub(pending)),
+        pending: to_u32(pending),
+        reserved: 0,
+        cpu_millis: binding.get(DIM_CPU).map_or(0, |(_, u)| *u),
+        mem_mib: binding.get(DIM_MEMORY).map_or(0, |(_, u)| u.div_ceil(MIB)),
+        pods: binding.get(DIM_PODS).map_or(0, |(_, u)| to_u32(*u)),
+    };
+
+    let oldest_provisioning = provisioning_ages.iter().copied().max().unwrap_or(0);
+    let gate_full = matches!(scope, CapacityScope::Verification | CapacityScope::Landing)
+        && snap
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.total_slots > 0 && g.active_slots >= g.total_slots);
+    let verdict = if zero {
+        CapacityVerdict::Zero
+    } else if let Some(exhausted) = exhausted {
+        exhausted
+    } else if !unschedulable_ages.is_empty() {
+        CapacityVerdict::Provisioning {
+            oldest_age_secs: unschedulable_ages.iter().copied().max().unwrap_or(0),
+        }
+    } else if oldest_provisioning > policy.provisioning_grace_secs {
+        CapacityVerdict::Provisioning {
+            oldest_age_secs: oldest_provisioning,
+        }
+    } else if gate_full {
+        CapacityVerdict::Saturated {
+            dim: "gate".to_owned(),
+        }
+    } else {
+        CapacityVerdict::Available
+    };
+    let mut view = CapacityView {
+        backend,
+        source,
+        scope,
+        observed_at,
+        limits,
+        usage,
+        verdict,
+        fresh_after_secs: policy.max_age_secs,
+    };
+    view.verdict = view.effective_verdict(now);
+    view
 }
 
 /// Parse Kubernetes integer/byte quantities (`10`, `512Mi`, `32Gi`, `1000k`, `2G`).
@@ -1565,8 +1927,12 @@ mod tests {
         assert_eq!(snap.quotas.worker_claims_hard, Some(5));
         assert_eq!(snap.quotas.cpu_used_millicores, Some(2500));
         assert_eq!(snap.quotas.cpu_hard_millicores, Some(16000));
-        assert!(snap.has_primary_capacity());
-        assert!(snap.has_worker_capacity());
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let policy = ClusterCapacityPolicy::default();
+        for scope in [CapacityScope::Coding, CapacityScope::Verification] {
+            let view = classify_cluster_capacity(Ok(&snap), &policy, scope, now);
+            assert!(view.is_admissible(now), "{scope:?}: {:?}", view.verdict);
+        }
         assert_eq!(
             snap.gate,
             Some(GateStatusSummary {
@@ -1683,5 +2049,407 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-sa-jwt"));
         assert!(dbg.contains("[redacted]"));
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn ts(unix: i64) -> String {
+        OffsetDateTime::from_unix_timestamp(unix)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap()
+    }
+
+    fn quota(name: &str, scoped: bool, hard: &[(&str, &str)], used: &[(&str, &str)]) -> Value {
+        let map = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), json!(v)))
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let mut spec = json!({});
+        if scoped {
+            spec = json!({ "scopeSelector": { "matchExpressions": [
+                { "operator": "In", "scopeName": "PriorityClass", "values": ["worker"] }
+            ]}});
+        }
+        json!({
+            "metadata": { "name": name },
+            "spec": spec,
+            "status": { "hard": map(hard), "used": map(used) }
+        })
+    }
+
+    fn sandbox(name: &str, created: i64) -> Value {
+        json!({ "metadata": { "name": name, "creationTimestamp": ts(created) } })
+    }
+
+    fn running_pod(owner: &str) -> Value {
+        json!({
+            "metadata": { "name": format!("{owner}-pod"), "ownerReferences": [{ "kind": "Sandbox", "name": owner }] },
+            "status": { "phase": "Running" }
+        })
+    }
+
+    fn claim(name: &str, created: i64, ready: bool) -> Value {
+        json!({
+            "metadata": { "name": name, "creationTimestamp": ts(created) },
+            "spec": { "warmPoolRef": { "name": "agent-worker" } },
+            "status": {
+                "sandbox": { "name": format!("sb-{name}") },
+                "conditions": [{ "type": "Ready", "status": if ready { "True" } else { "False" } }]
+            }
+        })
+    }
+
+    fn snapshot_of(
+        sandboxes: &[Value],
+        claims: &[Value],
+        pods: &[Value],
+        quotas: &[Value],
+        collected: i64,
+    ) -> ClusterSnapshot {
+        build_cluster_snapshot(
+            "buzz-agent-staging",
+            ts(collected),
+            sandboxes,
+            claims,
+            pods,
+            quotas,
+            None,
+        )
+    }
+
+    fn classify(snap: &ClusterSnapshot, scope: CapacityScope) -> CapacityView {
+        classify_cluster_capacity(Ok(snap), &ClusterCapacityPolicy::default(), scope, NOW)
+    }
+
+    fn exhausted(quota: &str, dim: &str) -> CapacityVerdict {
+        CapacityVerdict::QuotaExhausted {
+            quota: quota.into(),
+            dim: dim.into(),
+        }
+    }
+
+    #[test]
+    fn overlapping_quotas_account_primary_sessions_and_worker_pods_independently() {
+        let agent_capacity = quota(
+            "agent-capacity",
+            false,
+            &[
+                ("pods", "20"),
+                ("requests.cpu", "16"),
+                ("requests.memory", "64Gi"),
+            ],
+            &[
+                ("pods", "5"),
+                ("requests.cpu", "4"),
+                ("requests.memory", "16Gi"),
+            ],
+        );
+        // Workers have filled their scoped pod quota; primaries still have room.
+        let worker_pods = quota(
+            "worker-pods",
+            true,
+            &[
+                ("count/sandboxclaims.extensions.agents.x-k8s.io", "4"),
+                ("pods", "4"),
+            ],
+            &[
+                ("count/sandboxclaims.extensions.agents.x-k8s.io", "4"),
+                ("pods", "4"),
+            ],
+        );
+        let primary_room = quota(
+            "primary-sessions",
+            false,
+            &[("count/sandboxes.agents.x-k8s.io", "3")],
+            &[("count/sandboxes.agents.x-k8s.io", "1")],
+        );
+        let quotas = [agent_capacity.clone(), worker_pods.clone(), primary_room];
+        let snap = snapshot_of(
+            &[sandbox("sb-1", NOW - 600)],
+            &[],
+            &[running_pod("sb-1")],
+            &quotas,
+            NOW,
+        );
+        assert_eq!(snap.quotas.entries.len(), 3);
+        let coding = classify(&snap, CapacityScope::Coding);
+        assert_eq!(coding.verdict, CapacityVerdict::Available);
+        assert_eq!(coding.limits.concurrent, Some(3));
+        assert_eq!(
+            coding.limits.pods,
+            Some(20),
+            "scoped worker pods do not bound primaries"
+        );
+        assert_eq!(coding.limits.cpu_millis, Some(16_000));
+        assert_eq!(coding.limits.mem_mib, Some(64 * 1024));
+        assert_eq!(coding.usage.cpu_millis, 4_000);
+        assert_eq!(
+            classify(&snap, CapacityScope::Verification).verdict,
+            exhausted("worker-pods", "sandboxclaims")
+        );
+
+        // Primaries full, workers with room: verification stays available.
+        let primary_full = quota(
+            "primary-sessions",
+            false,
+            &[("count/sandboxes.agents.x-k8s.io", "1")],
+            &[("count/sandboxes.agents.x-k8s.io", "1")],
+        );
+        let worker_room = quota(
+            "worker-pods",
+            true,
+            &[
+                ("count/sandboxclaims.extensions.agents.x-k8s.io", "4"),
+                ("pods", "4"),
+            ],
+            &[
+                ("count/sandboxclaims.extensions.agents.x-k8s.io", "1"),
+                ("pods", "1"),
+            ],
+        );
+        let snap = snapshot_of(
+            &[sandbox("sb-1", NOW - 600)],
+            &[claim("worker-a", NOW - 600, true)],
+            &[running_pod("sb-1")],
+            &[agent_capacity, worker_room, primary_full],
+            NOW,
+        );
+        assert_eq!(
+            classify(&snap, CapacityScope::Coding).verdict,
+            exhausted("primary-sessions", "sandboxes")
+        );
+        let verify = classify(&snap, CapacityScope::Verification);
+        assert_eq!(verify.verdict, CapacityVerdict::Available);
+        assert_eq!(verify.limits.concurrent, Some(4));
+        assert_eq!(verify.limits.pods, Some(4), "least headroom quota binds");
+        assert_eq!(verify.usage.running, 1);
+    }
+
+    #[test]
+    fn ordinary_worker_claims_reduce_verifier_and_landing_availability() {
+        // The quota controller has not caught up yet; observed claims still count.
+        let quotas = [quota(
+            "worker-pods",
+            true,
+            &[("count/sandboxclaims.extensions.agents.x-k8s.io", "3")],
+            &[("count/sandboxclaims.extensions.agents.x-k8s.io", "0")],
+        )];
+        let two = [
+            claim("worker-a", NOW - 60, true),
+            claim("worker-b", NOW - 60, true),
+        ];
+        let snap = snapshot_of(&[], &two, &[], &quotas, NOW);
+        let view = classify(&snap, CapacityScope::Verification);
+        assert!(view.is_admissible(NOW));
+        assert_eq!(view.usage.running, 2);
+        let three = [
+            two[0].clone(),
+            two[1].clone(),
+            claim("worker-c", NOW - 60, true),
+        ];
+        let snap = snapshot_of(&[], &three, &[], &quotas, NOW);
+        for scope in [CapacityScope::Verification, CapacityScope::Landing] {
+            assert_eq!(
+                classify(&snap, scope).verdict,
+                exhausted("worker-pods", "sandboxclaims")
+            );
+        }
+        assert!(classify(&snap, CapacityScope::Coding).is_admissible(NOW));
+    }
+
+    #[test]
+    fn cpu_and_memory_quota_exhaustion_blocks_every_scope() {
+        for (hard, used, dim) in [
+            (("requests.cpu", "4"), ("requests.cpu", "4000m"), "cpu"),
+            (
+                ("requests.memory", "32Gi"),
+                ("requests.memory", "32Gi"),
+                "memory",
+            ),
+        ] {
+            let quotas = [quota("agent-capacity", false, &[hard], &[used])];
+            let snap = snapshot_of(&[], &[], &[], &quotas, NOW);
+            for scope in [CapacityScope::Coding, CapacityScope::Verification] {
+                assert_eq!(
+                    classify(&snap, scope).verdict,
+                    exhausted("agent-capacity", dim)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pending_unschedulable_pods_and_old_claims_report_provisioning() {
+        let young = snapshot_of(&[], &[claim("worker-a", NOW - 30, false)], &[], &[], NOW);
+        let view = classify(&young, CapacityScope::Verification);
+        assert_eq!(view.verdict, CapacityVerdict::Available);
+        assert_eq!(view.usage.pending, 1);
+        assert_eq!(view.usage.running, 0);
+
+        let old = snapshot_of(&[], &[claim("worker-a", NOW - 600, false)], &[], &[], NOW);
+        assert_eq!(
+            classify(&old, CapacityScope::Verification).verdict,
+            CapacityVerdict::Provisioning {
+                oldest_age_secs: 600
+            }
+        );
+
+        let unschedulable = json!({
+            "metadata": {
+                "name": "sb-1-pod",
+                "creationTimestamp": ts(NOW - 45),
+                "ownerReferences": [{ "kind": "Sandbox", "name": "sb-1" }]
+            },
+            "status": {
+                "phase": "Pending",
+                "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable" }]
+            }
+        });
+        let snap = snapshot_of(
+            &[sandbox("sb-1", NOW - 50)],
+            &[],
+            &[unschedulable],
+            &[],
+            NOW,
+        );
+        assert_eq!(snap.pending_pods.len(), 1);
+        assert!(snap.pending_pods[0].unschedulable);
+        assert_eq!(
+            classify(&snap, CapacityScope::Coding).verdict,
+            CapacityVerdict::Provisioning {
+                oldest_age_secs: 45
+            }
+        );
+        assert!(
+            classify(&snap, CapacityScope::Verification).is_admissible(NOW),
+            "a primary's unschedulable pod does not block verifiers"
+        );
+    }
+
+    #[test]
+    fn stale_unknown_and_zero_fail_closed_and_stay_distinct() {
+        let policy = ClusterCapacityPolicy::default();
+        let stale = snapshot_of(&[], &[], &[], &[], NOW - 121);
+        let view = classify(&stale, CapacityScope::Coding);
+        assert_eq!(view.verdict, CapacityVerdict::Stale { age_secs: 121 });
+        assert!(!view.is_admissible(NOW));
+        assert!(classify(
+            &snapshot_of(&[], &[], &[], &[], NOW - 120),
+            CapacityScope::Coding
+        )
+        .is_admissible(NOW));
+
+        let unknown = classify_cluster_capacity(
+            Err("Kubernetes API request failed: connection refused"),
+            &policy,
+            CapacityScope::Coding,
+            NOW,
+        );
+        assert!(matches!(unknown.verdict, CapacityVerdict::Unknown { .. }));
+        assert!(!unknown.is_admissible(NOW));
+
+        let mut garbled = snapshot_of(&[], &[], &[], &[], NOW);
+        garbled.collected_at = "yesterday".into();
+        assert!(matches!(
+            classify(&garbled, CapacityScope::Coding).verdict,
+            CapacityVerdict::Unknown { .. }
+        ));
+        assert!(matches!(
+            classify(&garbled, CapacityScope::Provider).verdict,
+            CapacityVerdict::Unknown { .. }
+        ));
+
+        let zero = snapshot_of(
+            &[],
+            &[],
+            &[],
+            &[quota(
+                "primary-sessions",
+                false,
+                &[("count/sandboxes.agents.x-k8s.io", "0")],
+                &[],
+            )],
+            NOW,
+        );
+        assert_eq!(
+            classify(&zero, CapacityScope::Coding).verdict,
+            CapacityVerdict::Zero
+        );
+    }
+
+    #[test]
+    fn a_quota_change_takes_effect_without_code_changes() {
+        let with_hard = |hard: &str| {
+            snapshot_of(
+                &[sandbox("sb-1", NOW - 600), sandbox("sb-2", NOW - 600)],
+                &[],
+                &[running_pod("sb-1"), running_pod("sb-2")],
+                &[quota(
+                    "primary-sessions",
+                    false,
+                    &[("count/sandboxes.agents.x-k8s.io", hard)],
+                    &[("count/sandboxes.agents.x-k8s.io", "2")],
+                )],
+                NOW,
+            )
+        };
+        assert_eq!(
+            classify(&with_hard("2"), CapacityScope::Coding).verdict,
+            exhausted("primary-sessions", "sandboxes")
+        );
+        let raised = classify(&with_hard("3"), CapacityScope::Coding);
+        assert_eq!(raised.verdict, CapacityVerdict::Available);
+        assert_eq!(raised.limits.concurrent, Some(3));
+        assert_eq!(raised.usage.running, 2);
+    }
+
+    #[test]
+    fn pre_aggregated_snapshots_without_quota_entries_still_classify() {
+        let snap = ClusterSnapshot {
+            namespace: "ns".into(),
+            collected_at: ts(NOW),
+            quotas: ClusterQuotaSummary {
+                sandboxes_used: 10,
+                sandboxes_hard: Some(10),
+                worker_claims_used: 1,
+                worker_claims_hard: Some(5),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            classify(&snap, CapacityScope::Coding).verdict,
+            exhausted("namespace", "sandboxes")
+        );
+        assert!(classify(&snap, CapacityScope::Verification).is_admissible(NOW));
+        assert_eq!(snap.observed_claims(), Vec::new());
+    }
+
+    #[test]
+    fn capacity_sources_never_probe_host_sizing() {
+        let banned = [
+            ["/pr", "oc/"].concat(),
+            ["sys", "conf"].concat(),
+            ["num_", "cpus"].concat(),
+            ["available_", "parallelism"].concat(),
+        ];
+        for (name, src) in [
+            ("cluster.rs", include_str!("cluster.rs")),
+            (
+                "capacity.rs",
+                include_str!("../../order-up-core/src/capacity.rs"),
+            ),
+        ] {
+            let production = src.split("#[cfg(test)]").next().unwrap();
+            for needle in &banned {
+                assert!(
+                    !production.contains(needle.as_str()),
+                    "{name} uses {needle}"
+                );
+            }
+        }
     }
 }

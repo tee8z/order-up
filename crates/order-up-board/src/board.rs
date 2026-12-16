@@ -8,6 +8,7 @@ use crate::source::{
     ServiceMemory,
 };
 use crate::units::UnitInfo;
+use order_up_core::capacity::{CapacityVerdict, CapacityView};
 use serde::Serialize;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -251,6 +252,9 @@ pub struct Board {
     pub repeat_failures: Vec<RepeatFailure>,
     pub witness_alerts: Vec<WitnessAlert>,
     pub unreadable: usize,
+    /// Shared capacity view when supplied by a remote backend (e.g. Kubernetes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityView>,
 }
 
 /// What the live systems say about the gates and agents on the builder.
@@ -269,6 +273,8 @@ pub struct Live {
     pub paseo_memory: Option<ServiceMemory>,
     /// Live memory use of `paseo-agents.slice` (where coding agent shells run).
     pub agents_memory: Option<ServiceMemory>,
+    /// Optional shared capacity view from a remote backend; overrides host sizing when present.
+    pub capacity: Option<CapacityView>,
 }
 
 pub fn paseo_thread_url(
@@ -495,10 +501,85 @@ pub fn build(
     let witness_alerts =
         compute_witness_alerts(&history, live, &gate_agent_ids, now, base_url, server_id);
 
-    let (pool_gb, pool_jobs) = host.pool();
-    let running_count = running.len();
-    let (layout, gate_full, gate_blocked, next_wait_summary) =
-        build_layout(running, &waiting, host);
+    let (
+        cores,
+        mem_total_gb,
+        pool_gb,
+        pool_jobs,
+        running_count,
+        waiting_count,
+        layout,
+        gate_full,
+        gate_blocked,
+        next_wait_summary,
+        capacity,
+    ) = if let Some(cap) = &live.capacity {
+        let effective_verdict = cap.effective_verdict(now as i64);
+        let cores = cap.limits.cpu_millis.map(|m| m.div_ceil(1000)).unwrap_or(0);
+        let mem_total_gb = cap.limits.mem_mib.map(|m| m.div_ceil(1024)).unwrap_or(0);
+        let pool_gb = mem_total_gb;
+        let pool_jobs = u64::from(cap.limits.concurrent.or(cap.limits.pods).unwrap_or(0));
+        let used_gb = cap.usage.mem_mib as f64 / 1024.0;
+        let used_jobs = u64::from(
+            cap.usage
+                .running
+                .saturating_add(cap.usage.pending)
+                .saturating_add(cap.usage.reserved),
+        );
+        let running_count = cap.usage.running as usize;
+        let waiting_count = cap.usage.pending as usize;
+        let admissible = effective_verdict == CapacityVerdict::Available;
+        let gate_full = !admissible;
+        let gate_blocked = !admissible;
+        let next_wait_summary = (!admissible).then(|| effective_verdict.describe());
+        let slot_count = (pool_jobs as usize).min(MAX_GATES);
+        let mut slots: Vec<Option<Item>> = running.into_iter().map(Some).collect();
+        while slots.len() < slot_count {
+            slots.push(None);
+        }
+        let layout = Layout::Shared {
+            slots,
+            used_gb,
+            used_jobs,
+            limit_gb: pool_gb,
+            limit_jobs: pool_jobs,
+        };
+        let resolved = CapacityView {
+            verdict: effective_verdict,
+            ..cap.clone()
+        };
+        (
+            cores,
+            mem_total_gb,
+            pool_gb,
+            pool_jobs,
+            running_count,
+            waiting_count,
+            layout,
+            gate_full,
+            gate_blocked,
+            next_wait_summary,
+            Some(resolved),
+        )
+    } else {
+        let (pool_gb, pool_jobs) = host.pool();
+        let running_count = running.len();
+        let (layout, gate_full, gate_blocked, next_wait_summary) =
+            build_layout(running, &waiting, host);
+        (
+            host.cores,
+            host.mem_total_gb,
+            pool_gb,
+            pool_jobs,
+            running_count,
+            waiting.len(),
+            layout,
+            gate_full,
+            gate_blocked,
+            next_wait_summary,
+            None,
+        )
+    };
     annotate_waiting_queue(&mut waiting, gate_blocked, next_wait_summary.as_deref());
     let gate_signal = if running_count > 0 {
         let verifying_signal = station_signal(
@@ -523,12 +604,12 @@ pub fn build(
     let repeat_failures = compute_repeat_failures(&recent);
     Board {
         now,
-        cores: host.cores,
-        mem_total_gb: host.mem_total_gb,
+        cores,
+        mem_total_gb,
         pool_gb,
         pool_jobs,
         running_count,
-        waiting_count: waiting.len(),
+        waiting_count,
         coding_count: coding.len(),
         attention_count,
         error_count,
@@ -559,6 +640,7 @@ pub fn build(
         repeat_failures,
         witness_alerts,
         unreadable: ledger.unreadable.len(),
+        capacity,
     }
 }
 
@@ -3553,5 +3635,105 @@ mod tests {
         assert_eq!(board.witness_alerts[0].agent_id, "a-fast-5");
         assert_eq!(board.witness_alerts[0].kind, "thrashing");
         assert_eq!(board.witness_alerts[0].fail_streak, 5);
+    }
+
+    #[test]
+    fn remote_capacity_view_drives_board_limits_usage_and_verdict_consistently() {
+        use order_up_core::capacity::{
+            CapacityBackend, CapacityLimits, CapacityScope, CapacityUsage, CapacityVerdict,
+            CapacityView,
+        };
+
+        let mut view = CapacityView {
+            backend: CapacityBackend::KubernetesClaims,
+            source: "buzz-agent-staging".into(),
+            scope: CapacityScope::Verification,
+            observed_at: NOW as i64 - 10,
+            limits: CapacityLimits {
+                concurrent: Some(4),
+                cpu_millis: Some(16_000),
+                mem_mib: Some(64 * 1024),
+                pods: Some(8),
+            },
+            usage: CapacityUsage {
+                running: 2,
+                pending: 1,
+                reserved: 0,
+                cpu_millis: 4_000,
+                mem_mib: 16 * 1024,
+                pods: 3,
+            },
+            verdict: CapacityVerdict::Available,
+            fresh_after_secs: 120,
+        };
+
+        let decoy_host = Host {
+            cores: 99,
+            mem_total_gb: 512,
+        };
+        let live = Live {
+            capacity: Some(view.clone()),
+            ..Live::default()
+        };
+        let board = build(&Ledger::default(), &[], &live, decoy_host, 50, NOW);
+        assert_eq!(board.cores, 16);
+        assert_eq!(board.mem_total_gb, 64);
+        assert_eq!(board.pool_gb, 64);
+        assert_eq!(board.pool_jobs, 4);
+        assert_eq!(board.running_count, 2);
+        assert_eq!(board.waiting_count, 1);
+        assert!(!board.gate_full);
+        assert!(!board.gate_blocked);
+        assert_eq!(board.next_wait_summary, None);
+        let cap = board.capacity.as_ref().expect("capacity view attached");
+        assert_eq!(cap.observed_at, NOW as i64 - 10);
+        assert_eq!(cap.verdict, CapacityVerdict::Available);
+
+        // Changing the effective limit once in CapacityView updates the board immediately.
+        view.limits.concurrent = Some(6);
+        view.limits.mem_mib = Some(96 * 1024);
+        view.verdict = CapacityVerdict::QuotaExhausted {
+            quota: "worker-pods".into(),
+            dim: "sandboxclaims".into(),
+        };
+        let updated = build(
+            &Ledger::default(),
+            &[],
+            &Live {
+                capacity: Some(view.clone()),
+                ..Live::default()
+            },
+            decoy_host,
+            50,
+            NOW,
+        );
+        assert_eq!(updated.pool_jobs, 6);
+        assert_eq!(updated.pool_gb, 96);
+        assert!(updated.gate_full);
+        assert!(updated.gate_blocked);
+        assert!(updated
+            .next_wait_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("worker-pods")));
+
+        // A stale CapacityView fails closed on the board too.
+        view.verdict = CapacityVerdict::Available;
+        view.observed_at = NOW as i64 - 300;
+        let stale = build(
+            &Ledger::default(),
+            &[],
+            &Live {
+                capacity: Some(view),
+                ..Live::default()
+            },
+            decoy_host,
+            50,
+            NOW,
+        );
+        assert!(stale.gate_full);
+        assert!(matches!(
+            stale.capacity.as_ref().unwrap().verdict,
+            CapacityVerdict::Stale { .. }
+        ));
     }
 }

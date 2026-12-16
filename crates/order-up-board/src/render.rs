@@ -2205,6 +2205,7 @@ mod tests {
             repeat_failures: vec![],
             witness_alerts: vec![],
             unreadable: 0,
+            capacity: None,
         }
     }
 

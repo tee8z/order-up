@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 use order_up_adapters::buzz::{BuzzNotifyClient, BuzzRelayClient};
 use order_up_adapters::cluster::{
-    ClusterCapacitySource, ClusterSnapshot, HttpClusterCapacitySource, KubernetesClusterClient,
-    KubernetesClusterConfig, RemoteExecutionBackend, SandboxControl, WorkerTaskHandle,
-    WorkerTaskRequest,
+    classify_cluster_capacity, ClusterCapacityPolicy, ClusterCapacitySource, ClusterSnapshot,
+    HttpClusterCapacitySource, KubernetesClusterClient, KubernetesClusterConfig,
+    RemoteExecutionBackend, SandboxControl, WorkerTaskHandle, WorkerTaskRequest,
 };
 use order_up_adapters::command::{CommandRunner, TokioCommandRunner};
 use order_up_adapters::git::GitOps;
@@ -33,6 +33,9 @@ use order_up_adapters::paseo::{
 };
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, LificClient, LificConfig, Tracker};
 use order_up_adapters::verifier::{KitchenCheckRunner, Verifier};
+use order_up_core::capacity::{
+    CapacityScope, CapacityVerdict, CapacityView, ReservationLedger, ReserveOutcome, ReserveRequest,
+};
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
@@ -209,7 +212,11 @@ impl ControllerDeps {
         let mut cluster_capacity: Option<Arc<dyn ClusterCapacitySource>> = None;
         let mut sandbox_control: Option<Arc<dyn SandboxControl>> = None;
         let mut remote_execution: Option<Arc<dyn RemoteExecutionBackend>> = None;
-        if let Some(ref cluster_cfg) = config.cluster {
+        if is_local {
+            if config.cluster.is_some() {
+                bail!("cluster backend is not supported in runtime = \"local\" mode");
+            }
+        } else if let Some(ref cluster_cfg) = config.cluster {
             let mode = cluster_cfg.mode.trim().to_ascii_lowercase();
             match mode.as_str() {
                 "http" => {
@@ -233,13 +240,11 @@ impl ControllerDeps {
                     bail!("Unsupported cluster.mode `{other}` (expected `kubernetes` or `http`)")
                 }
             }
-        } else if !is_local {
-            if let Some(k8s_cfg) = KubernetesClusterConfig::from_env() {
-                let k8s = Arc::new(KubernetesClusterClient::new(k8s_cfg)?);
-                cluster_capacity = Some(k8s.clone());
-                sandbox_control = Some(k8s.clone());
-                remote_execution = Some(k8s);
-            }
+        } else if let Some(k8s_cfg) = KubernetesClusterConfig::from_env() {
+            let k8s = Arc::new(KubernetesClusterClient::new(k8s_cfg)?);
+            cluster_capacity = Some(k8s.clone());
+            sandbox_control = Some(k8s.clone());
+            remote_execution = Some(k8s);
         }
         let (verifier, inputs_dir, rollout_owner_uid): (Arc<dyn Verifier>, PathBuf, Option<u32>) =
             match config.runtime {
@@ -365,6 +370,7 @@ struct TickState {
     next_nightly_check_unix: Option<i64>,
     nightly_sweep_cancel: Option<CancellationToken>,
     nightly_sweep_task: Option<tokio::task::JoinHandle<()>>,
+    capacity_ledger: ReservationLedger,
 }
 
 /// Exclusive `flock` guard preventing two controller processes from running on
@@ -493,6 +499,7 @@ impl Controller {
                 next_nightly_check_unix: None,
                 nightly_sweep_cancel: None,
                 nightly_sweep_task: None,
+                capacity_ledger: ReservationLedger::default(),
             })),
             live_providers_cache: Arc::new(Mutex::new(None)),
             model_catalog_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2401,7 +2408,9 @@ impl Controller {
             .supervisor
             .next_publication(&remaining);
 
-        let mut cached_cluster_snap: Option<Option<ClusterSnapshot>> = None;
+        let mut cached_cluster_snap: Option<std::result::Result<ClusterSnapshot, String>> = None;
+        let now_unix_i64 = now.unix_timestamp();
+        let cluster_policy = ClusterCapacityPolicy::default();
         for run in remaining {
             let is_start = run.stage == "queued";
             let is_coder_start = is_start && run.stage_id.is_empty();
@@ -2416,6 +2425,7 @@ impl Controller {
                 continue;
             }
 
+            let mut cluster_reserved = false;
             if is_coder_start {
                 let used = self.deps.db.coding_slots_used().await?;
                 if (used as u64) >= self.deps.config.limits.max_coding_sessions {
@@ -2432,47 +2442,61 @@ impl Controller {
                     continue;
                 }
                 if let Some(ref cap) = self.deps.cluster_capacity {
-                    let snap = match &cached_cluster_snap {
-                        Some(s) => s.as_ref(),
+                    let snap_res = match &cached_cluster_snap {
+                        Some(res) => res,
                         None => {
-                            let fetched = cap.snapshot().await.ok();
+                            let fetched = cap.snapshot().await.map_err(|err| err.to_string());
+                            if let Ok(ref snap) = fetched {
+                                let observed = snap.observed_claims();
+                                self.tick_state
+                                    .lock()
+                                    .await
+                                    .capacity_ledger
+                                    .reconcile(&observed, now_unix_i64);
+                            }
                             cached_cluster_snap = Some(fetched);
-                            cached_cluster_snap.as_ref().and_then(Option::as_ref)
+                            cached_cluster_snap.as_ref().expect("just populated")
                         }
                     };
-                    if let Some(cluster_snap) = snap {
-                        if !cluster_snap.has_primary_capacity() {
-                            let hard = cluster_snap
-                                .quotas
-                                .sandboxes_hard
-                                .or(cluster_snap.quotas.pods_hard)
-                                .unwrap_or(0);
-                            let active = cluster_snap
-                                .quotas
-                                .sandboxes_used
-                                .max(cluster_snap.active_sandboxes());
-                            let _ = self
-                                .deps
-                                .db
-                                .update_waiting_summary(
-                                    run.id,
-                                    run.attempt,
-                                    run.stage,
-                                    format!(
-                                        "Waiting for Kubernetes Sandbox quota in {} ({active}/{hard}).",
-                                        cluster_snap.namespace
-                                    ),
-                                )
-                                .await;
-                            continue;
-                        }
+                    let view = classify_cluster_capacity(
+                        snap_res.as_ref().map_err(String::as_str),
+                        &cluster_policy,
+                        CapacityScope::Coding,
+                        now_unix_i64,
+                    );
+                    let outcome = self.tick_state.lock().await.capacity_ledger.reserve(
+                        &view,
+                        ReserveRequest {
+                            idem_key: run.id.clone(),
+                            scope: CapacityScope::Coding,
+                            shape: cluster_policy.unit_shape,
+                            now: now_unix_i64,
+                            ttl_secs: 120,
+                        },
+                    );
+                    if let ReserveOutcome::Denied(verdict) = outcome {
+                        let msg = format_cluster_wait_summary(&view, &verdict);
+                        let _ = self
+                            .deps
+                            .db
+                            .update_waiting_summary(run.id, run.attempt, run.stage, msg)
+                            .await;
+                        continue;
                     }
+                    cluster_reserved = true;
                 }
             }
 
             if is_start {
                 let starts_today = self.deps.db.daily_starts_count(&utc_day).await?;
                 if (starts_today as u64) >= self.deps.config.limits.max_daily_starts {
+                    if cluster_reserved {
+                        self.tick_state
+                            .lock()
+                            .await
+                            .capacity_ledger
+                            .release(&run.id);
+                    }
                     let _ = self
                         .deps
                         .db
@@ -7427,10 +7451,34 @@ impl crate::advisor_mcp::AdvisorMcpBackend for Controller {
     }
 }
 
+fn format_cluster_wait_summary(view: &CapacityView, verdict: &CapacityVerdict) -> String {
+    match verdict {
+        CapacityVerdict::QuotaExhausted { .. } => {
+            let active = view.usage.running.saturating_add(view.usage.pending);
+            let hard = view.limits.concurrent.or(view.limits.pods).unwrap_or(0);
+            format!(
+                "Waiting for Kubernetes Sandbox quota in {} ({active}/{hard}; {}).",
+                view.source,
+                verdict.describe()
+            )
+        }
+        _ => format!(
+            "Waiting for Kubernetes capacity in {}: {}.",
+            view.source,
+            verdict.describe()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod paseo_selector_tests {
-    use super::paseo_daemon_selector;
+    use super::{format_cluster_wait_summary, paseo_daemon_selector, ControllerDeps};
+    use crate::config::{ClusterSettings, ControllerConfig};
+    use order_up_adapters::cluster::{classify_cluster_capacity, ClusterCapacityPolicy};
+    use order_up_core::capacity::{CapacityScope, CapacityVerdict};
+    use order_up_core::config::RuntimeMode;
     use std::path::Path;
+    use std::sync::Arc;
 
     #[test]
     fn host_or_home_selects_the_daemon_and_both_are_refused() {
@@ -7447,5 +7495,66 @@ mod paseo_selector_tests {
         assert_eq!((home.as_path(), host), (Path::new("/tmp/.paseo"), None));
 
         assert!(paseo_daemon_selector(Some("h:1".into()), Some("/p".into()), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_runtime_refuses_cluster_backend_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wdb, _writer) =
+            order_up_db::OrderUpWriteDb::open(&tmp.path().join("runs.sqlite3"), 16, None)
+                .await
+                .unwrap();
+        let db = Arc::new(wdb);
+        let mut cfg: ControllerConfig = serde_json::from_value(serde_json::json!({
+            "runtime": "local",
+            "state": tmp.path(),
+            "owner": "test",
+            "cluster": {
+                "mode": "kubernetes",
+                "namespace": "dev",
+                "api_server": "https://127.0.0.1:6443",
+                "worker_pool": "agent-worker",
+                "timeout_secs": 5
+            }
+        }))
+        .unwrap();
+        assert_eq!(cfg.runtime, RuntimeMode::Local);
+        let err = match ControllerDeps::production(cfg.clone(), db.clone()) {
+            Ok(_) => panic!("local runtime must reject explicit cluster config"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("local"),
+            "unexpected error: {err:#}"
+        );
+
+        // Also reject mode = "http" in local mode.
+        cfg.cluster = Some(ClusterSettings {
+            mode: "http".to_owned(),
+            namespace: None,
+            api_server: None,
+            token_path: None,
+            ca_cert_path: None,
+            worker_pool: "agent-worker".to_owned(),
+            gate_status_url: None,
+            snapshot_url: Some("http://127.0.0.1:9999/snap".to_owned()),
+            timeout_secs: 5,
+        });
+        assert!(ControllerDeps::production(cfg, db).is_err());
+    }
+
+    #[test]
+    fn cluster_snapshot_error_formats_fail_closed_wait_summary() {
+        let policy = ClusterCapacityPolicy::default();
+        let view = classify_cluster_capacity(
+            Err("Kubernetes API unreachable"),
+            &policy,
+            CapacityScope::Coding,
+            1_800_000_000,
+        );
+        assert!(matches!(view.verdict, CapacityVerdict::Unknown { .. }));
+        let msg = format_cluster_wait_summary(&view, &view.verdict);
+        assert!(msg.contains("capacity unknown"), "{msg}");
+        assert!(msg.contains("Kubernetes API unreachable"), "{msg}");
     }
 }

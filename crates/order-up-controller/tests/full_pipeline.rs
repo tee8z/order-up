@@ -9086,7 +9086,12 @@ async fn trackerless_pa_enqueue_and_attach_session_work_without_lific() {
 
 #[tokio::test]
 async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
-    use order_up_adapters::cluster::{ClusterCapacitySource, ClusterQuotaSummary, ClusterSnapshot};
+    use order_up_adapters::cluster::{
+        classify_cluster_capacity, ClusterCapacityPolicy, ClusterCapacitySource,
+        ClusterQuotaSummary, ClusterSnapshot,
+    };
+    use order_up_core::capacity::CapacityScope;
+    use time::format_description::well_known::Rfc3339;
 
     struct SaturatedCluster;
 
@@ -9095,7 +9100,7 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
         async fn snapshot(&self) -> AdapterResult<ClusterSnapshot> {
             Ok(ClusterSnapshot {
                 namespace: "buzz-agent-staging".to_owned(),
-                collected_at: "2026-12-12T12:00:00Z".to_owned(),
+                collected_at: OffsetDateTime::now_utc().format(&Rfc3339).unwrap(),
                 quotas: ClusterQuotaSummary {
                     sandboxes_used: 10,
                     sandboxes_hard: Some(10),
@@ -9109,6 +9114,7 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
                 worker_claims: Vec::new(),
                 gate: None,
                 warnings: Vec::new(),
+                pending_pods: Vec::new(),
             })
         }
     }
@@ -9167,8 +9173,85 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
     );
 
     let snap = controller.cluster_snapshot().await.unwrap().unwrap();
-    assert!(!snap.has_primary_capacity());
-    assert!(snap.has_worker_capacity());
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let policy = ClusterCapacityPolicy::default();
+    assert!(
+        !classify_cluster_capacity(Ok(&snap), &policy, CapacityScope::Coding, now)
+            .is_admissible(now)
+    );
+    assert!(
+        classify_cluster_capacity(Ok(&snap), &policy, CapacityScope::Verification, now)
+            .is_admissible(now)
+    );
+}
+
+#[tokio::test]
+async fn k8s_cluster_snapshot_error_fails_closed_without_dispatching() {
+    use order_up_adapters::cluster::{ClusterCapacitySource, ClusterSnapshot};
+    use order_up_adapters::error::AdapterError;
+
+    struct FailingCluster;
+
+    #[async_trait]
+    impl ClusterCapacitySource for FailingCluster {
+        async fn snapshot(&self) -> AdapterResult<ClusterSnapshot> {
+            Err(AdapterError::unavailable("apiserver connection refused"))
+        }
+    }
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let controller = Controller::new(ControllerDeps {
+        config: h.controller.config().clone(),
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
+        runner: Arc::new(TokioCommandRunner::new()),
+        channels: vec![h._channel.clone()],
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: Some(Arc::new(FailingCluster)),
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    let queued = controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let report = controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert!(
+        report.dispatched_runs.is_empty(),
+        "snapshot error must fail closed and hold queued runs"
+    );
+
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.stage, "queued");
+    assert!(
+        row.summary.contains("capacity unknown")
+            && row.summary.contains("apiserver connection refused"),
+        "unexpected waiting summary: {}",
+        row.summary
+    );
 }
 
 #[tokio::test]

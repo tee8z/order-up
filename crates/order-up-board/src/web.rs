@@ -16,6 +16,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use order_up_core::capacity::{CapacityBackend, CapacityScope, CapacityView};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -122,7 +123,17 @@ fn loopback_name(name: &str) -> bool {
 
 /// Read the ledger, the history, Paseo agents and live units, and arrange them.
 pub async fn snapshot(config: &Config) -> Board {
+    snapshot_with_capacity(config, None).await
+}
+
+/// Like [`snapshot`], but accepts an optional remote [`CapacityView`].
+///
+/// When a remote `CapacityView` is supplied (or `config.units` is [`Units::Remote`]),
+/// `/proc` host probing (`Host::read`) is skipped so the board reflects only the
+/// shared capacity view instead of the controller pod's local CPU/RAM.
+pub async fn snapshot_with_capacity(config: &Config, capacity: Option<CapacityView>) -> Board {
     let now = config.now.unwrap_or_else(unix_now);
+    let is_remote = capacity.is_some() || matches!(config.units, Units::Remote);
     let (home, policy, paseo_cgroup, agents_cgroup) = (
         config.home.clone(),
         config.policy.clone(),
@@ -189,7 +200,27 @@ pub async fn snapshot(config: &Config) -> Board {
             memory_gb.insert(owner.clone(), bytes as f64 / GIB);
         }
     }
-    let host = config.host.unwrap_or_else(Host::read);
+    let host = if is_remote {
+        config.host.unwrap_or(Host {
+            cores: 0,
+            mem_total_gb: 0,
+        })
+    } else {
+        config.host.unwrap_or_else(Host::read)
+    };
+    let effective_capacity = if is_remote {
+        Some(capacity.unwrap_or_else(|| {
+            CapacityView::unknown(
+                CapacityBackend::KubernetesClaims,
+                "remote",
+                CapacityScope::Verification,
+                now as i64,
+                "no cluster capacity view supplied",
+            )
+        }))
+    } else {
+        None
+    };
     build(
         &ledger,
         &events,
@@ -201,6 +232,7 @@ pub async fn snapshot(config: &Config) -> Board {
             paseo_server_id,
             paseo_memory,
             agents_memory,
+            capacity: effective_capacity,
         },
         host,
         priority,
@@ -866,5 +898,67 @@ mod tests {
             .trim();
         let parsed: serde_json::Value = serde_json::from_str(data_line).unwrap();
         assert_eq!(parsed["running_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn remote_snapshot_with_capacity_never_uses_proc_host_sizing() {
+        use order_up_core::capacity::{CapacityLimits, CapacityUsage, CapacityVerdict};
+
+        let home = tempfile::tempdir().unwrap();
+        let config = Config {
+            home: home.path().to_path_buf(),
+            policy: home.path().join("missing-policy.toml"),
+            units: Units::Remote,
+            host: None,
+            now: Some(NOW),
+            allowed_hosts: Vec::new(),
+            paseo_url: None,
+            paseo_cgroup: None,
+        };
+
+        // Without a CapacityView in remote mode, fail closed (Unknown) with zeroed host fields
+        // rather than reading /proc from the controller pod.
+        let unknown_board = snapshot(&config).await;
+        assert_eq!(unknown_board.cores, 0);
+        assert_eq!(unknown_board.mem_total_gb, 0);
+        assert!(unknown_board.gate_full);
+        assert!(matches!(
+            unknown_board.capacity.as_ref().map(|c| &c.verdict),
+            Some(CapacityVerdict::Unknown { .. })
+        ));
+
+        // With an explicit CapacityView, the board renders its limits, usage, pending, verdict,
+        // and observation timestamp.
+        let view = CapacityView {
+            backend: CapacityBackend::KubernetesClaims,
+            source: "buzz-agent-staging".into(),
+            scope: CapacityScope::Verification,
+            observed_at: NOW as i64 - 5,
+            limits: CapacityLimits {
+                concurrent: Some(5),
+                cpu_millis: Some(12_000),
+                mem_mib: Some(48 * 1024),
+                pods: Some(10),
+            },
+            usage: CapacityUsage {
+                running: 3,
+                pending: 2,
+                reserved: 0,
+                cpu_millis: 6_000,
+                mem_mib: 24 * 1024,
+                pods: 5,
+            },
+            verdict: CapacityVerdict::Available,
+            fresh_after_secs: 120,
+        };
+        let board = snapshot_with_capacity(&config, Some(view)).await;
+        assert_eq!(board.cores, 12);
+        assert_eq!(board.mem_total_gb, 48);
+        assert_eq!(board.pool_gb, 48);
+        assert_eq!(board.pool_jobs, 5);
+        assert_eq!(board.running_count, 3);
+        assert_eq!(board.waiting_count, 2);
+        assert!(!board.gate_full);
+        assert_eq!(board.capacity.as_ref().unwrap().observed_at, NOW as i64 - 5);
     }
 }
