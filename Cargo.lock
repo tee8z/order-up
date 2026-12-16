@@ -1726,6 +1726,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "crc",
  "duckdb",
  "hex",
  "http-body-util",

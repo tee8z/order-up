@@ -38,6 +38,8 @@ For distributed deployments, use a private, authenticated connection from each s
 
 ### Prepare the replicas and access policy
 
+Fleet reads indexed LZ4 page blocks from Litestream 0.5.17. It checks the page index and file checksum before applying a replica, even when the writer disables database checksums. A rejected file leaves the last published snapshot in place. Use a fresh Litestream restore to check the source independently.
+
 1. Give each developer a unique directory under the replication root, such as `replicas/alice/ltx/` and `replicas/bob/ltx/`.
 2. Grant Fleet read access to the replicas and a separate writable work directory for caches and analytics.
 3. From the authenticated controller's `GET /api/v1/kitchen` response, record the canonical `kitchen_id`. Confirm the owner and target map against the controller's approved project configuration.
