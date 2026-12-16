@@ -311,7 +311,7 @@ fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
             "attempt must be >= 0 and pr_number > 0".to_owned(),
         ));
     }
-    let payload = allowlist_payload(&env.payload, env.observer)?;
+    let payload = allowlist_payload(&env.payload, env.observer, env.kind)?;
     let run_id = optional(env.run_id.as_deref(), "run_id")?;
     if payload.contains_key("test_cases") && run_id.is_none() {
         return Err(EventError::Invalid("test_cases need a run_id".to_owned()));
@@ -426,15 +426,89 @@ const CAPACITY_FIELDS: &[&str] = &[
 ];
 const TEST_OUTCOMES: &[&str] = &["passed", "failed", "skipped", "flaky", "error"];
 
+/// Gate reports are untrusted measurements. Keep their fields in the event
+/// ledger without projecting runner outcomes into verification or test health.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum JobObservation<'a> {
+    HeavyGateAdmission {
+        wait_ms: u64,
+        outcome: AdmissionOutcome,
+    },
+    RunnerResult {
+        runner: &'a str,
+        outcome: RunnerOutcome,
+        duration_ms: u64,
+    },
+    WorkSplit {
+        observed_ms: u64,
+        managed_ms: u64,
+        idle_ms: u64,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AdmissionOutcome {
+    Admitted,
+    TimedOut,
+    Denied,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RunnerOutcome {
+    Passed,
+    Failed,
+    Skipped,
+    Errored,
+}
+
+fn job_observation(value: &Value) -> Result<Value, EventError> {
+    let invalid = || EventError::Invalid("invalid payload.job_observation".to_owned());
+    let observation = JobObservation::deserialize(value).map_err(|_| invalid())?;
+    if let JobObservation::RunnerResult { runner, .. } = &observation {
+        // Reject sensitive names instead of collapsing distinct names to the
+        // same redaction marker in the event hash.
+        if runner.is_empty()
+            || runner.len() > 64
+            || !runner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || redact_text(runner) != *runner
+        {
+            return Err(EventError::Invalid(
+                "invalid job observation runner".to_owned(),
+            ));
+        }
+    }
+    let normalized = serde_json::to_value(observation).map_err(|_| invalid())?;
+    // Serde also accepts unit variants as objects. Only string outcomes are valid.
+    if normalized != *value {
+        return Err(invalid());
+    }
+    Ok(normalized)
+}
+
 /// Keep only allowlisted payload fields, type-check them and redact text.
 /// Everything else (credentials, prompts, environment dumps, raw logs) is dropped.
 fn allowlist_payload(
     raw: &Map<String, Value>,
     observer: Observer,
+    kind: EventKind,
 ) -> Result<Map<String, Value>, EventError> {
     let mut out = Map::new();
     for (key, value) in raw {
         let key = key.as_str();
+        if key == "job_observation" {
+            if observer != Observer::Gate || kind != EventKind::Point {
+                return Err(EventError::Invalid(
+                    "job_observation requires a gate point event".to_owned(),
+                ));
+            }
+            out.insert(key.to_owned(), job_observation(value)?);
+            continue;
+        }
         if value.is_null() {
             continue;
         }
@@ -922,6 +996,10 @@ pub struct EventAck {
     pub status: AckStatus,
     /// `false` when the interval belongs to another repository and was left alone.
     pub projected: bool,
+    /// Require this confirmation before retiring a job observation. Older
+    /// writers silently drop unknown payload fields and omit this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job_observation_stored: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1015,6 +1093,8 @@ pub(crate) async fn ingest(
             source_event_id: event.source_event_id.clone(),
             status,
             projected,
+            job_observation_stored: matches!(status, AckStatus::Accepted | AckStatus::Duplicate)
+                && event.payload.contains_key("job_observation"),
         });
     }
     Ok(ack)
@@ -1697,6 +1777,42 @@ mod tests {
         assert_eq!(p["worker"], "pod-a");
         assert_eq!(p["message"], "failed with API_KEY=[REDACTED]");
         assert!(!events[0].payload_json.contains("sk-live"));
+    }
+
+    #[test]
+    fn job_observations_require_gate_points_and_exact_bounded_fields() {
+        use serde_json::json;
+
+        let runner = |name: &str| json!({"kind": "runner_result", "runner": name, "outcome": "failed", "duration_ms": 0});
+        let point =
+            |body: Value| event(json!({"kind": "point", "payload": {"job_observation": body}}));
+        let valid = runner(&"a".repeat(64));
+        assert!(decode(point(valid.clone())).is_ok());
+        for (field, value) in [("observer", "test_runner"), ("kind", "start")] {
+            let mut wrong = point(valid.clone());
+            wrong[field] = json!(value);
+            assert!(matches!(decode(wrong), Err(EventError::Invalid(_))));
+        }
+        for bad in [
+            Value::Null,
+            json!({"kind": "unknown"}),
+            json!({"kind": "heavy_gate_admission", "wait_ms": -1, "outcome": "denied"}),
+            json!({"kind": "heavy_gate_admission", "wait_ms": 0, "outcome": "passed"}),
+            json!({"kind": "work_split", "managed_ms": 1, "idle_ms": 2}),
+            json!({"kind": "work_split", "observed_ms": 1, "managed_ms": 1.5, "idle_ms": 0}),
+            json!({"kind": "work_split", "observed_ms": 1, "managed_ms": 0, "idle_ms": 0, "logs": "raw"}),
+            json!({"kind": "runner_result", "runner": "test", "outcome": "error", "duration_ms": 1}),
+            json!({"kind": "runner_result", "runner": "test", "outcome": {"passed": null}, "duration_ms": 1}),
+            runner(""),
+            runner("bad/name"),
+            runner(&"a".repeat(65)),
+            runner("ghp_abcdefghijklmnop1234"),
+        ] {
+            assert!(
+                matches!(decode(point(bad.clone())), Err(EventError::Invalid(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

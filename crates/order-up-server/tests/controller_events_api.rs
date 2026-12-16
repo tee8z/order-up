@@ -397,6 +397,83 @@ async fn scoped_auth_rejects_wrong_kitchen_repo_observer_run_and_bad_schema_with
 }
 
 #[tokio::test]
+async fn job_observation_ack_confirms_exact_storage_without_verification_authority() {
+    let tmp = TempDir::new().unwrap();
+    let (app, db, writer) = open_app(&tmp.path().join("runs.sqlite3"), tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+    let point = |id: &str, observation: Value| {
+        json!({
+            "schema_version": 1, "observer": "gate", "kind": "point",
+            "source_event_id": id, "kitchen_id": kid, "repo": "example/app",
+            "run_id": "run-1", "attempt": 1, "source_time_ns": 1_000,
+            "payload": {"job_observation": observation}
+        })
+    };
+    let batch = json!([
+        point(
+            "1",
+            json!({"kind": "heavy_gate_admission", "wait_ms": 7, "outcome": "admitted"})
+        ),
+        point(
+            "2",
+            json!({"kind": "runner_result", "runner": "check.a-1_b", "outcome": "failed", "duration_ms": 12})
+        ),
+        point(
+            "3",
+            json!({"kind": "work_split", "observed_ms": 0, "managed_ms": 12, "idle_ms": 0})
+        )
+    ]);
+    let mut legacy = batch[0].clone();
+    legacy["source_event_id"] = json!("4");
+    legacy["payload"] = json!({"stage": "setup"});
+    let (status, ack) = send(&app, post_owner_json("/api/v1/events", &json!([legacy]))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ack["events"][0].get("job_observation_stored").is_none());
+
+    for expected in ["accepted", "duplicate"] {
+        let (status, ack) = send(&app, post_owner_json("/api/v1/events", &batch)).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        let events = ack["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        for event in events {
+            assert_eq!(event["status"], expected);
+            assert_eq!(event["job_observation_stored"], true);
+        }
+    }
+    let mut changed = batch[1].clone();
+    changed["payload"]["job_observation"]["duration_ms"] = json!(13);
+    let (status, ack) = send(&app, post_owner_json("/api/v1/events", &json!([changed]))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack["events"][0]["status"], "conflict");
+    assert!(ack["events"][0].get("job_observation_stored").is_none());
+
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM controller_events WHERE source_event_id != '4' ORDER BY source_event_id",
+    )
+    .fetch_all(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 3);
+    for (i, payload) in stored.iter().enumerate() {
+        assert_eq!(
+            serde_json::from_str::<Value>(payload).unwrap(),
+            batch[i]["payload"]
+        );
+    }
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM controller_event_conflicts),
+                (SELECT COUNT(*) FROM verification_receipts),
+                (SELECT COUNT(*) FROM land_queue),
+                (SELECT COUNT(*) FROM test_case_results)",
+    )
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 0, 0, 0));
+    close_writer(writer).await;
+}
+
+#[tokio::test]
 async fn replay_handles_duplicates_conflicts_out_of_order_late_events_and_restart() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("runs.sqlite3");
