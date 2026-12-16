@@ -13,6 +13,7 @@ mod health_view;
 pub mod http;
 pub mod metrics;
 pub mod pages;
+pub mod replication;
 pub mod router;
 pub mod signals;
 pub mod sse;

@@ -160,6 +160,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/builder", get(api::builder))
         .route("/api/v1/health", get(api::health_json))
         .route("/api/v1/kitchen", get(api::kitchen_identity))
+        .route(
+            "/api/v1/replication",
+            get(crate::replication::replication_status),
+        )
         .route("/api/v1/events", post(api::ingest_controller_events))
         .route("/api/v1/events/tokens", post(api::mint_observer_token))
         .route("/api/v1/intervals", get(api::query_intervals))

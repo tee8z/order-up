@@ -277,6 +277,9 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
     );
     let mut body = body;
     append_nightly_target_metrics(&mut body, &nightly_state);
+    if let Some(status) = state.metrics.replication.snapshot(now_unix as i64) {
+        body.push_str(&crate::replication::prometheus(&status));
+    }
 
     (
         [

@@ -877,11 +877,13 @@ impl Controller {
 
     /// Run the supervised controller tick loop using an already-acquired
     /// [`ControllerLock`] (after [`Controller::startup_recover`] has completed).
+    /// A server sharing the writer can retain a guard through writer and runtime shutdown.
     pub async fn serve_with_lock(
         &self,
-        _lock: ControllerLock,
+        lock: impl Into<Arc<ControllerLock>>,
         cancel: CancellationToken,
     ) -> Result<()> {
+        let _lock = lock.into();
         self.tick_state.lock().await.shutting_down = false;
         let pause = Duration::from_secs(self.deps.config.tick_seconds.max(1));
         while !cancel.is_cancelled() {

@@ -22,13 +22,51 @@ use tokio_util::sync::CancellationToken;
 mod restore;
 
 const USAGE: &str = "usage:
-  order-up-server [--listen 127.0.0.1:PORT] --db PATH [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server [--listen 127.0.0.1:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server restore --config FILE --from REPLICA_URL
   order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8741";
+/// How long the controller may take to drain after `SIGTERM` before its
+/// in-flight work is abandoned. Kubernetes `terminationGracePeriodSeconds`
+/// must cover HTTP drain, this grace, writer and runtime drain, and the Litestream
+/// sidecar's shutdown sync (see `docs/kubernetes-litestream.md`).
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// The sole writer always gets at least this long to drain admitted writes and
+/// close connections, even when the controller used its whole grace period.
+const WRITER_DRAIN_FLOOR: Duration = Duration::from_secs(10);
+/// Replication counts as lagging once no flushed position has been covered by
+/// the replica for this long.
+const DEFAULT_REPLICATION_STALE: Duration = Duration::from_secs(900);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Tokio cannot abort work already running on a blocking thread. Reserve
+/// the rest of the pod grace for the native sidecar's final upload.
+const RUNTIME_DRAIN: Duration = Duration::from_secs(5);
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("order-up-server: cannot start runtime: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut process_lock = None;
+    let code = runtime.block_on(entrypoint(&mut process_lock));
+    shutdown_runtime(runtime, process_lock, RUNTIME_DRAIN);
+    code
+}
+
+fn shutdown_runtime(
+    runtime: tokio::runtime::Runtime,
+    process_lock: Option<Arc<ControllerLock>>,
+    timeout: Duration,
+) {
+    runtime.shutdown_timeout(timeout);
+    drop(process_lock);
+}
+
+async fn entrypoint(process_lock: &mut Option<Arc<ControllerLock>>) -> ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().and_then(|a| a.to_str()) == Some("reconcile-buzz") {
         let [_, path, root, id] = raw_args.as_slice() else {
@@ -66,7 +104,12 @@ async fn main() -> ExitCode {
         };
     }
 
-    match run().await {
+    let result = if raw_args.first().and_then(|a| a.to_str()) == Some("restore") {
+        restore::run_cli(&raw_args[1..], std::path::Path::new("litestream")).await
+    } else {
+        run(process_lock).await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("order-up-server: {message}");
@@ -98,7 +141,7 @@ fn bundled_benchmarks() -> std::io::Result<tempfile::TempDir> {
     Ok(root)
 }
 
-async fn run() -> Result<(), String> {
+async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut db_path: Option<PathBuf> = None;
     let mut restore_from = None;
@@ -128,6 +171,10 @@ async fn run() -> Result<(), String> {
     let mut config_file: Option<PathBuf> = None;
     let mut runtime_override: Option<RuntimeMode> = None;
     let mut api_write_token: Option<String> = None;
+    let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
+    let mut litestream_socket: Option<PathBuf> = None;
+    let mut litestream_replica: Option<String> = None;
+    let mut replication_stale = DEFAULT_REPLICATION_STALE;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -135,6 +182,30 @@ async fn run() -> Result<(), String> {
             "--listen" => listen = value(&mut args, &arg)?,
             "--db" => db_path = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--restore-from" => restore_from = Some(value(&mut args, &arg)?),
+            "--litestream-socket" => {
+                litestream_socket = Some(PathBuf::from(value(&mut args, &arg)?));
+            }
+            "--litestream-replica" => litestream_replica = Some(value(&mut args, &arg)?),
+            "--replication-stale-secs" => {
+                let raw = value(&mut args, &arg)?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|e| format!("--replication-stale-secs {raw}: {e}"))?;
+                if !(60..=order_up_server::replication::MAX_STALE_SECS).contains(&secs) {
+                    return Err("--replication-stale-secs must be between 60 and 604800".to_owned());
+                }
+                replication_stale = Duration::from_secs(secs);
+            }
+            "--shutdown-grace-secs" => {
+                let raw = value(&mut args, &arg)?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|e| format!("--shutdown-grace-secs {raw}: {e}"))?;
+                if !(1..=600).contains(&secs) {
+                    return Err("--shutdown-grace-secs must be between 1 and 600".to_owned());
+                }
+                shutdown_grace = Duration::from_secs(secs);
+            }
             "--read-only" => read_write = false,
             "--read-write" => read_write = true,
             "--controller" => controller_enabled = true,
@@ -259,6 +330,11 @@ async fn run() -> Result<(), String> {
     if restore_from.is_some() && !controller_enabled {
         return Err("--restore-from requires --controller".to_owned());
     }
+    if litestream_socket.is_some() != litestream_replica.is_some() {
+        return Err(
+            "--litestream-socket and --litestream-replica must be given together".to_owned(),
+        );
+    }
     if controller_enabled && !read_write {
         return Err("--controller requires --read-write".to_owned());
     }
@@ -301,14 +377,21 @@ async fn run() -> Result<(), String> {
     let home = home.ok_or("HOME is not set; pass --home")?;
 
     // Acquire the exclusive controller lock BEFORE opening runs.sqlite3 read-write
-    // so a second controller process never touches SQLite concurrently.
-    let controller_lock = match controller_config.as_ref() {
-        Some(cfg) => Some(
-            ControllerLock::acquire(&cfg.state)
-                .map_err(|e| format!("cannot acquire controller lock: {e:#}"))?,
-        ),
+    // so a second controller process never touches SQLite concurrently. A held
+    // lock also refuses a restore: during a rollout only one pod may own the
+    // volume (Kubernetes `Recreate`), and a second writer is never tolerated.
+    *process_lock = match controller_config.as_ref() {
+        Some(cfg) => Some(ControllerLock::acquire(&cfg.state).map_err(|e| {
+            format!(
+                "cannot acquire controller lock in {}: {e:#}; refusing to restore or open \
+                 the database while another controller holds it (roll out with Recreate so \
+                 the old pod stops before the new one starts)",
+                cfg.state.display()
+            )
+        })?),
         None => None,
-    };
+    }
+    .map(Arc::new);
 
     let db_path = db_path.unwrap_or_else(|| {
         controller_config
@@ -316,9 +399,51 @@ async fn run() -> Result<(), String> {
             .map(|cfg| cfg.state.join("runs.sqlite3"))
             .unwrap_or_else(|| home.join(".local/state/paseo-lific-kitchen/runs.sqlite3"))
     });
-    if let Some(replica) = restore_from {
-        restore::restore_if_missing(&db_path, &replica, std::path::Path::new("litestream")).await?;
+    // Ordinary local controllers support --db overrides. For replicated
+    // controllers the init command and the server must agree on the file
+    // protected by controller.lock, including after an init-only restore.
+    if let Some(cfg) = &controller_config {
+        let default_path = cfg.state.join("runs.sqlite3");
+        if db_path != default_path
+            && (restore_from.is_some()
+                || litestream_socket.is_some()
+                || restore::expected_kitchen_id(&default_path)?.is_some()
+                || restore::expected_kitchen_id(&db_path)?.is_some())
+        {
+            return Err("a restored or replicated controller requires runs.sqlite3 in its configured state directory; omit --db".into());
+        }
     }
+    let restored = match (restore_from, process_lock.as_deref()) {
+        (Some(replica), Some(lock)) => {
+            restore::restore_if_missing(
+                &db_path,
+                &replica,
+                std::path::Path::new("litestream"),
+                lock,
+            )
+            .await?
+        }
+        _ => None,
+    };
+    if let Some(ref restored) = restored {
+        restored.report();
+    }
+    let expected_kitchen = if read_write {
+        restore::expected_kitchen_id(&db_path)?
+    } else {
+        None
+    };
+    let replication = match (litestream_socket, litestream_replica) {
+        (Some(socket), Some(replica)) => {
+            Some(order_up_server::replication::ReplicationConfig::new(
+                socket,
+                db_path.clone(),
+                replica,
+                replication_stale,
+            )?)
+        }
+        _ => None,
+    };
     let forecasts_db_path = forecasts_db_path.or_else(|| {
         let candidate = db_path
             .parent()
@@ -410,10 +535,24 @@ async fn run() -> Result<(), String> {
     // all writes are pumped immediately and drained cleanly only after HTTP and
     // controller workers finish shutting down.
     let writer_shutdown = CancellationToken::new();
+    // The process retains its own lock across controller, writer and
+    // runtime shutdown, even if a task is aborted or fails to join.
     let writer_handle = writer_task.map(|writer| {
         let token = writer_shutdown.clone();
         tokio::spawn(async move { writer.run(token).await })
     });
+
+    // Migrations ran on open. A restored kitchen must keep the identity its
+    // replica carried; a fresh identity would split its history in Fleet.
+    if let Some(expected) = expected_kitchen.as_deref() {
+        let actual = order_up_db::controller_events::kitchen_id(db.readers()).await;
+        if !matches!(actual.as_ref(), Ok(Some(id)) if id == expected) {
+            shutdown_writer(writer_shutdown, writer_handle, &db).await;
+            return Err(
+                "restored kitchen identity did not survive startup, refusing to start".to_owned(),
+            );
+        }
+    }
 
     let controller = match (controller_config, writer_db.as_ref()) {
         (Some(cfg), Some(wdb)) => {
@@ -457,7 +596,7 @@ async fn run() -> Result<(), String> {
                     Ok(root) => root,
                     Err(err) => {
                         if let Some(fdb) = forecasts {
-                            fdb.close().await;
+                            let _ = tokio::time::timeout(WRITER_DRAIN_FLOOR, fdb.close()).await;
                         }
                         shutdown_writer(writer_shutdown, writer_handle, &db).await;
                         return Err(err);
@@ -558,14 +697,14 @@ async fn run() -> Result<(), String> {
         public_url: public_url.clone(),
         fleet,
         fixed_now: None,
-        metrics,
+        metrics: metrics.clone(),
     };
 
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(l) => l,
         Err(error) => {
             if let Some(fdb) = forecasts {
-                fdb.close().await;
+                let _ = tokio::time::timeout(WRITER_DRAIN_FLOOR, fdb.close()).await;
             }
             shutdown_writer(writer_shutdown, writer_handle, &db).await;
             return Err(format!("cannot listen on {listen}: {error}"));
@@ -586,6 +725,15 @@ async fn run() -> Result<(), String> {
     );
 
     let app_shutdown = CancellationToken::new();
+    if let Some(config) = replication {
+        // Optional and advisory: a replication failure is reported, never fatal.
+        metrics.replication.configure(config.stale_after());
+        let token = app_shutdown.clone();
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            order_up_server::replication::monitor(config, &metrics.replication, token).await;
+        });
+    }
     if let (Some(wdb), Some(path)) = (writer_db.clone(), projects_file.clone()) {
         let token = app_shutdown.clone();
         let owner = instance_owner.clone();
@@ -640,7 +788,7 @@ async fn run() -> Result<(), String> {
         signal_token.cancel();
     });
 
-    let controller_handle = match (controller, controller_lock) {
+    let controller_handle = match (controller, process_lock.as_ref().cloned()) {
         (Some(ctrl), Some(lock)) => {
             let token = app_shutdown.clone();
             Some(tokio::spawn(async move {
@@ -713,48 +861,93 @@ async fn run() -> Result<(), String> {
     }
     app_shutdown.cancel();
 
+    // Bounded drain: the pod's grace period also has to cover the Litestream
+    // sidecar's shutdown sync, which starts only after this process exits.
+    let drain_deadline = tokio::time::Instant::now() + shutdown_grace;
     if let Some(handle) = controller_handle {
-        match handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+        match join_by(handle, drain_deadline).await {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(e))) => {
                 if exit_err.is_none() {
                     exit_err = Some(format!("controller loop failed: {e:#}"));
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 if exit_err.is_none() {
                     exit_err = Some(format!("controller task panicked: {e}"));
+                }
+            }
+            None => {
+                eprintln!(
+                    "order-up-server: controller did not drain within {}s; abandoning its in-flight work",
+                    shutdown_grace.as_secs()
+                );
+                if exit_err.is_none() {
+                    exit_err =
+                        Some("controller did not drain within the shutdown grace".to_owned());
                 }
             }
         }
     }
 
     if let Some(fdb) = forecasts {
-        fdb.close().await;
+        if tokio::time::timeout_at(drain_deadline, fdb.close())
+            .await
+            .is_err()
+        {
+            exit_err.get_or_insert_with(|| {
+                "forecast readers did not drain before the deadline".to_owned()
+            });
+        }
     }
 
+    let writer_deadline = drain_deadline.max(tokio::time::Instant::now() + WRITER_DRAIN_FLOOR);
     if let Some(handle) = writer_handle {
         writer_shutdown.cancel();
-        match handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+        match join_by(handle, writer_deadline).await {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(e))) => {
                 if exit_err.is_none() {
                     exit_err = Some(format!("database writer shutdown failed: {e:#}"));
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 if exit_err.is_none() {
                     exit_err = Some(format!("database writer task panicked: {e}"));
                 }
             }
+            None => {
+                if exit_err.is_none() {
+                    exit_err = Some("database writer did not drain before the deadline".to_owned());
+                }
+            }
         }
-    } else {
-        db.close().await;
+    } else if tokio::time::timeout_at(writer_deadline, db.close())
+        .await
+        .is_err()
+    {
+        exit_err
+            .get_or_insert_with(|| "database readers did not drain before the deadline".to_owned());
     }
 
     match exit_err {
         Some(msg) => Err(msg),
         None => Ok(()),
+    }
+}
+
+/// Awaits a shutdown task until `deadline`. An overrunning task is aborted and
+/// `None` returned. Runtime shutdown separately bounds blocking tasks.
+async fn join_by<T>(
+    mut handle: tokio::task::JoinHandle<T>,
+    deadline: tokio::time::Instant,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(result) => Some(result),
+        Err(_) => {
+            handle.abort();
+            None
+        }
     }
 }
 
@@ -765,9 +958,9 @@ async fn shutdown_writer<E>(
 ) {
     if let Some(handle) = writer_handle {
         writer_shutdown.cancel();
-        let _ = handle.await;
+        let _ = join_by(handle, tokio::time::Instant::now() + WRITER_DRAIN_FLOOR).await;
     } else {
-        db.close().await;
+        let _ = tokio::time::timeout(WRITER_DRAIN_FLOOR, db.close()).await;
     }
 }
 
@@ -800,5 +993,82 @@ async fn wait_for_signal() {
         Err(_) => {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn join_by_returns_a_task_that_finishes_in_time() {
+        let handle = tokio::spawn(async { 7 });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(join_by(handle, deadline).await.unwrap().unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn join_by_aborts_a_task_that_overruns_the_grace() {
+        let (alive, dropped) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _alive = alive;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert!(join_by(handle, deadline).await.is_none());
+        // Aborting drops the task, and with it the sender it owned.
+        tokio::time::timeout(Duration::from_secs(5), dropped)
+            .await
+            .expect("aborted task must be dropped")
+            .unwrap_err();
+    }
+
+    #[test]
+    fn runtime_drain_returns_with_blocking_work_still_running() {
+        // Run in a subprocess so the blocked worker must also let the process exit.
+        const CHILD: &str = "ORDER_UP_TEST_BLOCKED_WORKER";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shutdown_tests::runtime_drain_returns_with_blocking_work_still_running",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let state = tempfile::tempdir().unwrap();
+        let lock = Arc::new(ControllerLock::acquire(state.path()).unwrap());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            // Bound even the failure case if runtime shutdown regresses.
+            std::thread::sleep(Duration::from_secs(5));
+            let _ = finished.send(());
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        shutdown_runtime(runtime, Some(lock), Duration::from_millis(50));
+        assert_eq!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert!(ControllerLock::acquire(state.path()).is_ok());
+    }
+
+    #[test]
+    fn default_drain_budget_fits_the_documented_grace_period() {
+        // docs/kubernetes-litestream.md: 5 s HTTP drain + controller grace +
+        // writer floor + runtime drain + 30 s Litestream shutdown sync < 90 s.
+        let budget = Duration::from_secs(5)
+            + DEFAULT_SHUTDOWN_GRACE
+            + WRITER_DRAIN_FLOOR
+            + RUNTIME_DRAIN
+            + Duration::from_secs(30);
+        assert!(budget < Duration::from_secs(90), "{budget:?}");
     }
 }

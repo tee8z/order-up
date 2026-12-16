@@ -1,0 +1,216 @@
+//! Real controller, migrations, lock and SIGTERM. Only copying the checkpointed
+//! database from the backup is simulated.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use order_up_controller::ControllerLock;
+use serde_json::{json, Value};
+use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(20);
+const SERVER: &[&str] = &[
+    "--listen",
+    "127.0.0.1:0",
+    "--controller",
+    "--read-write",
+    "--config",
+    "config.json",
+];
+const INIT: &[&str] = &[
+    "restore",
+    "--config",
+    "config.json",
+    "--from",
+    "file:///fixture",
+];
+
+fn tool(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(name))
+        .find(|file| file.is_absolute() && file.is_file())
+        .unwrap_or_else(|| panic!("test requires {name}"))
+}
+
+fn configure(root: &Path, state: &Path) {
+    let config = json!({
+        "runtime": "remote",
+        "owner": "synthetic",
+        "state": state,
+        "github_write_enabled": false,
+        "nightly_interval_secs": 0,
+        "remote_paseo_cwd": root,
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+}
+
+fn server(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_order-up-server"));
+    cmd.current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("PASEO_HOME", root.join("paseo"))
+        .env("PATH", root.join("bin"))
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("COPY_PROGRAM", tool("cp"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .args(args);
+    cmd
+}
+
+async fn run(mut cmd: Command, code: i32, message: &str) {
+    let output = timeout(WAIT, cmd.output())
+        .await
+        .expect("command timed out")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(code), "{stderr}");
+    assert!(stderr.contains(message), "expected {message:?} in {stderr}");
+}
+
+async fn get(port: u16, path: &str) -> Value {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{port}/{path}"))
+        .header("X-Order-Up-Local", "1")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn start(root: &Path) -> (Child, Uuid) {
+    let mut child = server(root, SERVER).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let port = timeout(WAIT, async {
+        let mut log = String::new();
+        loop {
+            let n = stderr.read_line(&mut log).await.unwrap();
+            assert_ne!(n, 0, "server exited before listening: {log}");
+            if let Some((_, bound)) =
+                log.split_once("serving controller+read-write http://127.0.0.1:")
+            {
+                return bound.split_once('/').unwrap().0.parse::<u16>().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("server did not bind loopback");
+    child.stderr = Some(stderr.into_inner());
+    let ready = get(port, "ready").await;
+    assert_eq!(ready["ready"], true);
+    assert_eq!(ready["mode"], "controller");
+    let kitchen = get(port, "api/v1/kitchen").await;
+    let id = Uuid::parse_str(kitchen["kitchen_id"].as_str().unwrap()).unwrap();
+    assert_eq!(id.get_version_num(), 4);
+    (child, id)
+}
+
+async fn terminate(child: Child, state: &Path) {
+    // The Nix development shell supplies a shell builtin but may lack kill(1).
+    let signal = Command::new(tool("sh"))
+        .env_clear()
+        .args(["-c", "kill -TERM \"$1\"", "sh"])
+        .arg(child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap();
+    assert!(signal.success());
+    let output = timeout(WAIT, child.wait_with_output())
+        .await
+        .expect("controller failed to drain")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(ControllerLock::acquire(state).is_ok(), "lock not released");
+}
+
+#[tokio::test]
+async fn restore_survives_restart_and_refuses_a_changed_kitchen_on_every_boot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source");
+    let target = root.join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    configure(root, &source);
+    let mut migrate = server(root, &["migrate", "up", "--database"]);
+    migrate.arg(source.join("runs.sqlite3")).arg("--create");
+    run(migrate, 0, "").await;
+
+    let (first, kitchen) = start(root).await;
+    run(server(root, SERVER), 2, "controller lock").await;
+    run(server(root, INIT), 2, "controller lock").await;
+    terminate(first, &source).await;
+
+    // Restore into a different volume with no local database or identity pin.
+    configure(root, &target);
+    let mock = root.join("bin/litestream");
+    let script = format!(
+        r#"#!{}
+set -eu
+[ "$#" = 5 ] && [ "$1" = restore ] && [ "$2" = -if-replica-exists ] &&
+    [ "$3" = -o ] && [ "$5" = file:///fixture ] || exit 70
+exec "$COPY_PROGRAM" "$HOME/source/runs.sqlite3" "$4"
+"#,
+        tool("sh").display()
+    );
+    fs::write(&mock, script).unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut wrong_path = server(root, SERVER);
+    wrong_path.args(["--restore-from", "file:///fixture", "--db", "other.db"]);
+    run(wrong_path, 2, "omit --db").await;
+    assert!(!root.join("other.db").exists());
+    run(server(root, INIT), 0, "").await;
+    let pin = target.join("runs.sqlite3.kitchen-id");
+    assert_eq!(
+        fs::read_to_string(&pin).unwrap().trim(),
+        kitchen.to_string()
+    );
+    let (second, restored) = start(root).await;
+    assert_eq!(restored, kitchen);
+    terminate(second, &target).await;
+
+    // Replace only the DB identity with another valid UUID. The pin must
+    // survive a failed startup so a pod restart cannot legitimize the change.
+    let options = SqliteConnectOptions::new().filename(target.join("runs.sqlite3"));
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    let changed = sqlx::query("UPDATE kitchen_identity SET kitchen_id = ? WHERE id = 1")
+        .bind(Uuid::new_v4().to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    conn.close().await.unwrap();
+    for _ in 0..2 {
+        run(server(root, INIT), 2, "kitchen identity").await;
+        run(server(root, SERVER), 2, "kitchen identity").await;
+        assert_eq!(
+            fs::read_to_string(&pin).unwrap().trim(),
+            kitchen.to_string()
+        );
+        assert!(ControllerLock::acquire(&target).is_ok());
+    }
+}

@@ -396,7 +396,7 @@ A merge does not grant release approval.
 ## Recover a local controller
 
 The server requires `--read-write --controller --config FILE`. Only `builder-slot` uses `ORDER_UP_CONFIG` for its reservation check.
-By default the controller stores `runs.sqlite3` under `state`. An explicit `--db` overrides that path.
+By default the controller stores `runs.sqlite3` under `state`. An explicit `--db` overrides that path for local controllers. For [Litestream restore and replication](kubernetes-litestream.md), keep the database in the configured state directory.
 
 | Symptom | Action |
 | --- | --- |
