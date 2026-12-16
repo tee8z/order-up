@@ -208,6 +208,22 @@ Both passes are required even when the Nix edit leaves the manifest unchanged.
 The verifier independently checks the registry, commits, file modes and policy
 hashes. Neither pass alone grants a status or a reusable verification receipt.
 
+## Read pipeline health
+
+Open `/health` or read `GET /api/v1/health?hours=24`. The supported windows are 24, 48 and 168 hours.
+Check `mode` and `sources` first. Remote kitchens use the SQLite projections under `persisted`.
+Local gate and host sources marked `not_applicable` supply no measurements.
+A missing capacity sample leaves utilization unknown.
+
+The report groups intervals by repository, run and attempt. For deliveries that touch the window, it includes earlier attempts to account for retries and intake time.
+Throughput counts completions inside the window. A delivery counts as landed only when its landing reports `passed`, `success`, `succeeded`, `merged` or `landed`.
+An aborted landing counts as cancelled. Missing or unrecognized landing verdicts contribute to `unknown_attempts` and stay out of model pass rates.
+Coding time excludes overlapping queue, provisioning and setup intervals.
+Utilization includes the portion of claim cleanup inside the window, even when verification finished earlier. Cleanup alone adds no attempts or deliveries.
+A bound remote verifier that reports `infra_loss` without an exit code counts as a lost worker. When an exit code was observed, the same category records an infrastructure failure without inferring worker loss.
+A failed test that passes on retry appears once as flaky. Lost workers and other infrastructure failures are excluded from test and model pass rates.
+Check `truncated` and `tests_truncated` before comparing large windows. Each scan keeps at most 50,000 rows.
+
 ## Measure and enable gate backfill
 
 Open **Health** at `/health` and check **Gate scheduling**. The JSON report at
@@ -438,6 +454,9 @@ Preflight leaves the slot available and never contacts a reviewer. The launch ch
 
 Hosted reviewer sessions receive the synthetic task and both file versions inline.
 The API stores the scores in the controller database. Reopen them with `GET /api/v1/evals/runs/{id}`.
+Compare the recorded `suite_version` and `suite_hash` with the catalog before comparing scores.
+Older runs can lack both fields. Trial rows retain the profile, provider and model.
+The model report separates synthetic scores from live attempts. A missing live pass rate means there were no scored attempts.
 For a local test with fake providers, see [Check eval readiness](buzz-paseo.md#check-eval-readiness).
 
 ## Measure reviewer fault containment

@@ -2026,6 +2026,41 @@ pub struct ModelsPerformanceQuery {
     pub hours: Option<u32>,
 }
 
+/// Finds or creates the scorecard row for a `(provider, model)` seen outside SQLite runs.
+///
+/// Prefers an exact match; otherwise links a bare provider (`claude`) to its isolated
+/// kitchen counterpart (`kitchen-claude`) when present. Blank models are skipped.
+fn model_row<'a>(
+    models: &'a mut std::collections::BTreeMap<(String, String), ModelPerformanceRow>,
+    provider: Option<&str>,
+    model: &str,
+) -> Option<&'a mut ModelPerformanceRow> {
+    let model_name = model.trim().to_owned();
+    if model_name.is_empty() {
+        return None;
+    }
+    let provider_raw = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let exact = (provider_raw.to_owned(), model_name.clone());
+    let isolated = (format!("kitchen-{provider_raw}"), model_name);
+    let key = if !models.contains_key(&exact) && models.contains_key(&isolated) {
+        isolated
+    } else {
+        exact
+    };
+    Some(
+        models
+            .entry(key.clone())
+            .or_insert_with(|| ModelPerformanceRow {
+                provider: key.0,
+                model: key.1,
+                ..Default::default()
+            }),
+    )
+}
+
 /// Shared computation for `GET /api/v1/models/performance` and SSR `/evals` & `/providers` views.
 pub(crate) async fn compute_model_performance_report(
     state: &AppState,
@@ -2036,74 +2071,22 @@ pub(crate) async fn compute_model_performance_report(
     let gate_hours = gate_hours.clamp(1, 168);
     let now = state.now();
 
-    let (db_res, health_report) = tokio::join!(
+    let live_window = order_up_board::health::normalize_window_hours(Some(gate_hours));
+    let (db_res, health_report, live_res) = tokio::join!(
         state.db.model_performance_from_db(window_days, now),
         state.order_up_health(Some(gate_hours)),
+        order_up_db::health::live_models(
+            state.db.readers(),
+            now.unix_timestamp_nanos() as i64,
+            live_window
+        ),
     );
     let mut perf = db_res?;
 
     for gm in health_report.models {
-        let model_name = gm.model.trim().to_owned();
-        if model_name.is_empty() {
+        let Some(entry) = model_row(&mut perf.models, gm.provider.as_deref(), &gm.model) else {
             continue;
-        }
-        let provider_raw = gm
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
-
-        // Prefer exact (provider, model) match; otherwise link bare provider (`claude`)
-        // to its isolated kitchen counterpart (`kitchen-claude`) when uniquely present.
-        let target_key = if perf
-            .models
-            .contains_key(&(provider_raw.to_owned(), model_name.clone()))
-        {
-            (provider_raw.to_owned(), model_name.clone())
-        } else {
-            let isolated = format!("kitchen-{provider_raw}");
-            if perf
-                .models
-                .contains_key(&(isolated.clone(), model_name.clone()))
-            {
-                (isolated, model_name.clone())
-            } else {
-                (provider_raw.to_owned(), model_name.clone())
-            }
         };
-
-        let entry = perf
-            .models
-            .entry(target_key.clone())
-            .or_insert_with(|| ModelPerformanceRow {
-                provider: target_key.0.clone(),
-                model: target_key.1.clone(),
-                coding_runs: 0,
-                coding_verified: 0,
-                coding_failed: 0,
-                coding_pass_rate_pct: None,
-                review_rounds: 0,
-                review_passed: 0,
-                review_held: 0,
-                review_pass_rate_pct: None,
-                advisor_rounds: 0,
-                advisor_succeeded: 0,
-                advisor_rescued_runs: 0,
-                advisor_rescue_rate_pct: None,
-                recon_rounds: 0,
-                recon_succeeded: 0,
-                gate_agents: 0,
-                gates: 0,
-                gate_pass_rate_pct: None,
-                avg_fails_per_agent: None,
-                hung_gates: 0,
-                gate_run_minutes: 0.0,
-                gate_wait_minutes: 0.0,
-                latest_review_eval: None,
-                latest_benchmark: None,
-                benchmark_profiles: Vec::new(),
-            });
         entry.gate_agents += gm.agents as i64;
         entry.gates += gm.gates as i64;
         entry.hung_gates += gm.hung as i64;
@@ -2115,18 +2098,40 @@ pub(crate) async fn compute_model_performance_report(
         entry.avg_fails_per_agent = Some((gm.avg_fails_per_agent * 100.0).round() / 100.0);
     }
 
+    // Live attempt outcomes from persisted intervals; infra loss never counts.
+    match live_res {
+        Ok(live) => {
+            for q in live {
+                let Some(entry) = model_row(&mut perf.models, q.provider.as_deref(), &q.model)
+                else {
+                    continue;
+                };
+                entry.live_attempts += q.attempts as i64;
+                entry.live_passed += q.passed as i64;
+                entry.live_failed += q.failed as i64;
+                entry.live_infra_excluded += q.infra_excluded as i64;
+                let decided = entry.live_passed + entry.live_failed;
+                entry.live_pass_rate_pct = (decided > 0)
+                    .then(|| (entry.live_passed as f64 / decided as f64 * 1000.0).round() / 10.0);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "live model quality unavailable"),
+    }
+
     let mut rows: Vec<ModelPerformanceRow> = perf.models.into_values().collect();
     rows.sort_by(|a, b| {
         let score_a = a.coding_runs
             + a.review_rounds
             + a.advisor_rounds
             + a.gates
+            + a.live_attempts
             + i64::from(a.latest_review_eval.is_some()) * 5
             + i64::from(a.latest_benchmark.is_some()) * 5;
         let score_b = b.coding_runs
             + b.review_rounds
             + b.advisor_rounds
             + b.gates
+            + b.live_attempts
             + i64::from(b.latest_review_eval.is_some()) * 5
             + i64::from(b.latest_benchmark.is_some()) * 5;
         score_b
@@ -2137,7 +2142,7 @@ pub(crate) async fn compute_model_performance_report(
 
     Ok(ModelPerformanceReport {
         window_days,
-        gate_window_hours: gate_hours,
+        gate_window_hours: live_window,
         observed_at: format_utc_seconds(now),
         eval_summary: perf.eval_summary,
         advisor_summary: perf.advisor_summary,
@@ -2293,13 +2298,14 @@ pub struct HealthApiQuery {
     pub hours: Option<u32>,
 }
 
-/// `GET /api/v1/health` — builder/controller health JSON with additive `kitchen_id`.
+/// `GET /api/v1/health` — builder/controller health JSON with additive `kitchen_id`,
+/// `mode`, `sources` and the persisted SQLite report.
 pub async fn health_json(
     _actor: Actor,
     State(state): State<AppState>,
     Query(query): Query<HealthApiQuery>,
 ) -> Response {
-    let report = state.order_up_health(query.hours).await;
+    let report = state.health_view(query.hours).await;
     let kitchen = order_up_db::controller_events::kitchen_id(state.db.readers())
         .await
         .ok()

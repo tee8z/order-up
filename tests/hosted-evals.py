@@ -111,6 +111,9 @@ def exercise(binary, root, benchmarks):
             "baseline_provider": "alpha", "baseline_model": "buzz",
             "challenger_provider": "beta", "challenger_model": "buzz",
         })
+        suite = request(port, "catalog")["reviewer_eval"]
+        assert run["suite_version"] == str(suite["version"])
+        assert run["suite_hash"] == suite["suite_hash"] and re.fullmatch("[0-9a-f]{64}", run["suite_hash"])
         path = "runs/" + run["id"]
         deadline = time.monotonic() + 20
         while request(port, path)["run"]["status"] == "running":
@@ -124,6 +127,9 @@ def exercise(binary, root, benchmarks):
         result = recorded["run"]
         assert result["status"] == "completed" and result["passed_trials"] == 2, result
         assert result["suite_slug"] == "reviewer-eval-v1" and result["summary_json"]["corpus_version"] == 1
+        history = next(item for item in request(port, "runs")["runs"] if item["id"] == run["id"])
+        for key in ("suite_slug", "suite_version", "suite_hash"):
+            assert result[key] == run[key] == history[key], key
         trials = recorded["trials"]
         assert len(trials) == 2 and all(t["case_id"] == "descriptive-parameter" and t["passed"] for t in trials)
         assert {(t["profile_id"], t["provider"], t["model"]) for t in trials} == {
