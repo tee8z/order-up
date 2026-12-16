@@ -11,13 +11,13 @@ use order_up_db::{
     verifier_identity, AbandonPublicationRequest, BrowserReviewCheckRequest,
     BrowserReviewReplyRequest, ClaimPublicationRequest, CompletePublicationRequest,
     DurableSplitCommand, EnqueueOutboxRequest, InsertRunRequest, KeepKindVersionRequest,
-    OrderUpWriteDb, PhaseActivityRequest, RecordCodingSessionRequest, RecordDeploymentRequest,
-    RecordRoundRequest, RecordRunEventRequest, RecordTerminalPrRequest,
+    OrderUpWriteDb, OrderWriteError, PhaseActivityRequest, RecordCodingSessionRequest,
+    RecordDeploymentRequest, RecordRoundRequest, RecordRunEventRequest, RecordTerminalPrRequest,
     RecordVerifierExecutionRequest, RecordWorkLessonRequest, RepeatRuleStat,
     UpdateRunFieldsRequest, ORDER_SPLITS_QUEUE,
 };
 use sole_writer::durable::{journal_path, State as DurableState};
-use sole_writer::Writer;
+use sole_writer::{WriteError, Writer, DEFAULT_QUEUE_WAIT};
 use tempfile::TempDir;
 use time::macros::datetime;
 use tokio_util::sync::CancellationToken;
@@ -349,89 +349,112 @@ async fn startup_recovery_reconciles_all_executing_stages_and_settles_stops() {
     close_writer(writer).await;
 }
 
+const CRASH_DB: &str = "ORDER_UP_TEST_CRASH_DB";
+const CRASH_EXIT: i32 = 73;
+
+fn replay_requests() -> (EnqueueOutboxRequest, ClaimPublicationRequest) {
+    let outbox = EnqueueOutboxRequest {
+        op_key: "crash-test-msg".to_owned(),
+        issue_id: 200,
+        content: "Durable outbox message after crash".to_owned(),
+    };
+    let claim = ClaimPublicationRequest {
+        run_id: "crash-test-run".to_owned(),
+        repository: "example/order-up".to_owned(),
+        base_ref: "main".to_owned(),
+        branch: "order-up/lab-200".to_owned(),
+        head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
+    };
+    (outbox, claim)
+}
+
+#[tokio::test]
+#[ignore = "child process of the durable replay test"]
+async fn crash_after_journaling_before_sqlite_apply() {
+    let Some(path) = std::env::var_os(CRASH_DB) else {
+        return;
+    };
+    let db_path = std::path::Path::new(&path);
+    let (db, _writer) = OrderUpWriteDb::open(db_path, 16, None).await.unwrap();
+    let (outbox, claim) = replay_requests();
+    let run_id = claim.run_id.clone();
+    db.insert_run(InsertRunRequest {
+        run_id: Some(run_id.clone()),
+        ..sample_run_req(200, "LAB-200", "publish_queued")
+    })
+    .await
+    .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: run_id.clone(),
+        head: Some(claim.head.clone()),
+        tree: Some("cafebabecafebabecafebabecafebabecafebabe".to_owned()),
+        base: Some("1234567812345678123456781234567812345678".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (reached, _release) = db.mutations().hold();
+    reached.await.unwrap();
+    for cmd in [
+        DurableSplitCommand::EnqueueOutbox(outbox.clone()),
+        DurableSplitCommand::ClaimPublication(claim),
+    ] {
+        let receipt = db.submit_durable_split(cmd).await.unwrap();
+        assert_eq!(receipt.state, DurableState::Queued);
+    }
+
+    let wal = journal_path(db_path, ORDER_SPLITS_QUEUE).unwrap();
+    assert!(std::fs::metadata(wal).unwrap().len() > 0);
+    assert!(db.publication_claim(&run_id).await.unwrap().is_none());
+    assert!(db
+        .list_unsent_outbox(10)
+        .await
+        .unwrap()
+        .iter()
+        .all(|row| row.content != outbox.content));
+    // Exit with the writer still held. No Rust destructors or graceful drain.
+    std::process::exit(CRASH_EXIT);
+}
+
+async fn wait_for_prior_writes(db: &OrderUpWriteDb) {
+    // The writer processes recovery and earlier admissions before this hold.
+    let (reached, release) = db.mutations().hold();
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("writer did not finish earlier commands")
+        .expect("writer stopped before reaching the hold");
+    release.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn durable_outbox_and_publication_claims_survive_crash_replay_and_deduplicate() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("durable.sqlite3");
-
-    let run_id;
-    let outbox_req;
-    let claim_req;
-    let outbox_op_id;
-    let claim_op_id;
-
-    {
-        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
-        let inserted = db
-            .insert_run(sample_run_req(200, "LAB-200", "publish_queued"))
-            .await
-            .unwrap();
-        run_id = inserted.run_id;
-        db.update_run_fields(UpdateRunFieldsRequest {
-            run_id: run_id.clone(),
-            head: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned()),
-            tree: Some("cafebabecafebabecafebabecafebabecafebabe".to_owned()),
-            base: Some("1234567812345678123456781234567812345678".to_owned()),
-            ..Default::default()
-        })
+    // Aborting a Tokio task can leave SQLx worker threads closing SQLite handles.
+    // Waiting for process exit ensures those threads cannot race the reopen.
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "crash_after_journaling_before_sqlite_apply",
+        ])
+        .env(CRASH_DB, &db_path)
+        .kill_on_drop(true)
+        .output()
         .await
         .unwrap();
+    assert_eq!(child.status.code(), Some(CRASH_EXIT), "{child:?}");
 
-        outbox_req = EnqueueOutboxRequest {
-            op_key: "crash-test-msg".to_owned(),
-            issue_id: 200,
-            content: "Durable outbox message after crash".to_owned(),
-        };
-        claim_req = ClaimPublicationRequest {
-            run_id: run_id.clone(),
-            repository: "example/order-up".to_owned(),
-            base_ref: "main".to_owned(),
-            branch: "order-up/lab-200".to_owned(),
-            head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
-        };
-        let outbox_cmd = DurableSplitCommand::EnqueueOutbox(outbox_req.clone());
-        let claim_cmd = DurableSplitCommand::ClaimPublication(claim_req.clone());
-        outbox_op_id = outbox_cmd.operation_id();
-        claim_op_id = claim_cmd.operation_id();
-
-        // Hold writer so commands are fsynced to order-splits.wal BEFORE reaching SQLite.
-        let (reached, _release) = db.mutations().hold();
-        reached.await.unwrap();
-
-        let r1 = db.submit_durable_split(outbox_cmd).await.unwrap();
-        let r2 = db.submit_durable_split(claim_cmd).await.unwrap();
-        assert_eq!(r1.state, DurableState::Queued);
-        assert_eq!(r2.state, DurableState::Queued);
-
-        let wal = journal_path(&db_path, ORDER_SPLITS_QUEUE).unwrap();
-        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
-        assert!(db.publication_claim(&run_id).await.unwrap().is_none());
-
-        // Simulate abrupt crash before SQLite apply!
-        writer.abort_for_test().await;
-    }
-
-    // Reopen: sole-writer replays both durable commands from the WAL automatically.
+    let (outbox_req, claim_req) = replay_requests();
+    let run_id = claim_req.run_id.clone();
+    let outbox_op_id = DurableSplitCommand::EnqueueOutbox(outbox_req.clone()).operation_id();
+    let claim_op_id = DurableSplitCommand::ClaimPublication(claim_req).operation_id();
     let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let s1 = db.durable_split_status(outbox_op_id).await.unwrap();
-        let s2 = db.durable_split_status(claim_op_id).await.unwrap();
-        if s1
-            .as_ref()
-            .is_some_and(|s| s.state == DurableState::Succeeded)
-            && s2
-                .as_ref()
-                .is_some_and(|s| s.state == DurableState::Succeeded)
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "durable outbox/publication commands did not replay after restart: s1={s1:?} s2={s2:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    wait_for_prior_writes(&db).await;
+    for id in [outbox_op_id, claim_op_id] {
+        let receipt = db.durable_split_status(id).await.unwrap().unwrap();
+        assert_eq!(receipt.state, DurableState::Succeeded, "{receipt:?}");
     }
 
     // Verify both materialized cleanly and deduplicate on identical resubmission.
@@ -471,16 +494,35 @@ async fn durable_outbox_and_publication_claims_survive_crash_replay_and_deduplic
     let run_now = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
     assert_eq!(run_now.stage, "publishing");
 
-    // Complete publication durably -> `pr_open`, claim cleared.
-    let complete_rcpt = db
-        .complete_publication_durable(CompletePublicationRequest {
-            run_id: run_id.clone(),
-            pr_url: "https://github.com/example/order-up/pull/999".to_owned(),
-            summary: "Draft PR opened.".to_owned(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(complete_rcpt.state, DurableState::Succeeded);
+    // Force the caller's deadline to expire after admission, before SQLite apply.
+    let completion = CompletePublicationRequest {
+        run_id: run_id.clone(),
+        pr_url: "https://github.com/example/order-up/pull/999".to_owned(),
+        summary: "Draft PR opened.".to_owned(),
+    };
+    let id = DurableSplitCommand::CompletePublication(completion.clone()).operation_id();
+    let (reached, release) = db.mutations().hold();
+    reached.await.unwrap();
+    let started = tokio::time::Instant::now();
+    let result = db.complete_publication_durable(completion.clone()).await;
+    assert!(
+        matches!(
+            result,
+            Err(OrderWriteError::Write(WriteError::OutcomeUnknown))
+        ),
+        "{result:?}"
+    );
+    assert!(started.elapsed() >= DEFAULT_QUEUE_WAIT);
+    let pending = db.durable_split_status(id).await.unwrap().unwrap();
+    assert_eq!(pending.state, DurableState::Queued);
+    assert!(db.publication_claim(&run_id).await.unwrap().is_some());
+
+    // Reconcile by ID before testing deduplication. The first submission alone
+    // must have committed the transition and cleared the claim.
+    release.send(()).unwrap();
+    wait_for_prior_writes(&db).await;
+    let committed = db.durable_split_status(id).await.unwrap().unwrap();
+    assert_eq!(committed.state, DurableState::Succeeded);
     assert!(db.publication_claim(&run_id).await.unwrap().is_none());
     let run_open = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
     assert_eq!(run_open.stage, "pr_open");
@@ -488,6 +530,9 @@ async fn durable_outbox_and_publication_claims_survive_crash_replay_and_deduplic
         run_open.pr_url.as_deref(),
         Some("https://github.com/example/order-up/pull/999")
     );
+
+    let duplicate = db.complete_publication_durable(completion).await.unwrap();
+    assert_eq!(duplicate, committed);
 
     // Test durable abandon_publication on a second run stuck in publication_attention.
     let stuck = db
