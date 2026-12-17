@@ -1494,6 +1494,42 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
 }
 
 #[tokio::test]
+async fn hosted_result_request_queues_only_on_the_same_idle_agent() {
+    let id = Uuid::new_v4();
+    let inspect = |who: Uuid, status: &str, pending: bool| {
+        MockCommandRunner::ok_stdout(
+            json!({
+                "Id":who, "Status":status, "PendingPermissions": pending,
+                "Cwd":"/home/paseo/assistant", "Provider":"bifrost", "Model":"buzz"
+            })
+            .to_string(),
+        )
+    };
+    let runner = MockCommandRunner::new(vec![
+        inspect(Uuid::new_v4(), "idle", false),
+        inspect(id, "running", false),
+        inspect(id, "idle", true),
+        inspect(id, "idle", false),
+        MockCommandRunner::ok_stdout(json!({"agentId":id}).to_string()),
+    ]);
+    let local = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+    assert!(!local.request_coder_result(id).await.unwrap());
+    assert!(runner.calls().is_empty());
+    let hosted = PaseoCliClient::new(runner.clone(), PaseoConfig::hosted("/tmp/home"));
+    for _ in 0..3 {
+        assert!(!hosted.request_coder_result(id).await.unwrap());
+    }
+    assert!(hosted.request_coder_result(id).await.unwrap());
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 5);
+    let args = &calls[4].args;
+    assert_eq!(args[0], "send");
+    assert_eq!(args[1], id.to_string());
+    assert!(args[2].contains("order-up-result"));
+    assert_eq!(&args[3..6], ["--behavior", "queue", "--no-wait"]);
+}
+
+#[tokio::test]
 async fn hosted_launch_omits_only_an_unset_mode() {
     let agent_id = Uuid::new_v4();
     let runner = MockCommandRunner::new(
