@@ -395,7 +395,18 @@ mod tests {
             Err(TryLockError::WouldBlock)
         ));
         drop(second);
-        collector.try_lock().unwrap();
+        // A parallel fixture spawning Git can briefly inherit the readers'
+        // descriptors between fork and exec. A leaked lock must still fail.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match collector.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => panic!("workspace still locked after both readers exited: {err}"),
+            }
+        }
     }
 
     #[test]
