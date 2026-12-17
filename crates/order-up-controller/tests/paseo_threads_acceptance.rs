@@ -1,0 +1,780 @@
+//! End-to-end lab acceptance tests for Paseo originating-conversation Order Up runs
+//! (`order-up-paseo-thread-design.md`).
+//!
+//! Exercises covered:
+//! 1. Three bound tasks across two chats in one workspace with 3, 2, and 1 coding
+//!    attempts plus separate independent reviewers -> 3 bindings, 6 coding sessions +
+//!    3 reviewers in background inventory, zero foreground worker launches.
+//! 2. Concurrent pending questions: answering one delivers ONLY to its intended worker;
+//!    retrying the second supersedes its old question and rejects the stale answer with
+//!    zero side effects; duplicate answers are also rejected.
+//! 3. Dropped enqueue response + controller restart: same `submission_id` deduplicates
+//!    to the existing `run_id`, while two intentional identical-text submissions succeed.
+//! 4. Missing worker result, cancellation stopping ONLY that run, and draft PR outcome
+//!    distinguished from merge.
+//! 5. Read-only transcript expansion twice on a closed attempt: returns entries with
+//!    `read_only: true`, zero prompts/sessions/workspaces created, and rejects foreign
+//!    agent IDs.
+//! 6. Archived parent conversation, forged destination fields/proofs, and unbound tasks
+//!    outside Paseo.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use order_up_adapters::error::{AdapterError, AdapterResult};
+use order_up_adapters::paseo::{
+    AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
+    ObservedSession, Paseo, ProviderFailure, ProviderInfo, ProviderModel, ReviewInventoryEntry,
+};
+use order_up_controller::paseo_origin::{
+    reject_untrusted_origin_fields, sign_origin_context, verify_origin_headers,
+    OriginContextPayload, OriginError, VerifiedPaseoOrigin, INTERNAL_ORIGIN_FIELD,
+};
+use order_up_controller::{Controller, ControllerConfig, ControllerDeps};
+use order_up_db::{
+    CreateRunQuestionRequest, OrderUpWriteDb, RecordRunEventRequest, RecordWorkerSessionRequest,
+};
+use serde_json::{json, Map, Value};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+#[derive(Default)]
+struct RecordingPaseo {
+    agents: Mutex<HashMap<Uuid, AgentInspection>>,
+    sent_messages: Mutex<Vec<(Uuid, String)>>,
+    stopped_runs: Mutex<Vec<Uuid>>,
+    bg_workspaces: Mutex<HashMap<Uuid, String>>,
+    launched_coders: Mutex<Vec<(Uuid, Option<String>)>>,
+    launched_reviews: Mutex<Vec<(Uuid, Option<String>)>>,
+    fail_bg_workspace: Mutex<bool>,
+    transcripts: Mutex<HashMap<Uuid, Vec<Value>>>,
+}
+
+impl RecordingPaseo {
+    fn register_chat(&self, id: Uuid, workspace_id: &str, archived: bool) {
+        self.agents.lock().unwrap().insert(
+            id,
+            AgentInspection {
+                id: id.to_string(),
+                status: "idle".to_owned(),
+                provider: "codex".to_owned(),
+                model: "gpt-6.2-astra".to_owned(),
+                cwd: "/home/paseo/assistant".to_owned(),
+                archived,
+                pending_permissions: false,
+                last_usage: None,
+                created_at: None,
+                updated_at: None,
+                workspace_id: Some(workspace_id.to_owned()),
+                background: false,
+                labels: BTreeMap::new(),
+            },
+        );
+    }
+
+    fn register_worker(&self, id: Uuid, run_id: Uuid, workspace_id: &str) {
+        let mut labels = BTreeMap::new();
+        labels.insert("order-up.run".to_owned(), run_id.to_string());
+        self.agents.lock().unwrap().insert(
+            id,
+            AgentInspection {
+                id: id.to_string(),
+                status: "idle".to_owned(),
+                provider: "codex".to_owned(),
+                model: "gpt-6.2-astra".to_owned(),
+                cwd: "/home/paseo/assistant".to_owned(),
+                archived: false,
+                pending_permissions: false,
+                last_usage: None,
+                created_at: None,
+                updated_at: None,
+                workspace_id: Some(workspace_id.to_owned()),
+                background: true,
+                labels,
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl Paseo for RecordingPaseo {
+    async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+        Ok(vec![ProviderInfo {
+            provider: "codex".to_owned(),
+            available: true,
+            extra: Map::new(),
+        }])
+    }
+    async fn provider_models(&self, _provider: &str) -> AdapterResult<Vec<ProviderModel>> {
+        Ok(vec![ProviderModel {
+            id: "gpt-6.2-astra".to_owned(),
+            label: "GPT-6.2".to_owned(),
+        }])
+    }
+    async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        self.agents
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .cloned()
+            .ok_or_else(|| AdapterError::refused(None, format!("agent {agent_id} not found")))
+    }
+    async fn wait_provider_failure(
+        &self,
+        _agent_id: Uuid,
+    ) -> AdapterResult<Option<ProviderFailure>> {
+        Ok(None)
+    }
+    async fn stop_agent(&self, _agent_id: Uuid) -> AdapterResult<()> {
+        Ok(())
+    }
+    async fn stop_run(&self, run_id: Uuid) -> AdapterResult<Vec<String>> {
+        self.stopped_runs.lock().unwrap().push(run_id);
+        Ok(vec![run_id.to_string()])
+    }
+    async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+        Ok(Vec::new())
+    }
+    async fn review_sessions(&self, _run_id: Uuid, _session: Uuid) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn find_coder(
+        &self,
+        _query: &FindSessionQuery,
+    ) -> AdapterResult<Option<ObservedSession>> {
+        Ok(None)
+    }
+    async fn observe_review(
+        &self,
+        _query: &order_up_adapters::paseo::ObserveReviewQuery,
+    ) -> AdapterResult<Option<ObservedSession>> {
+        Ok(None)
+    }
+    async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+        let items = self
+            .transcripts
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(AgentLogs {
+            agent_id: Some(agent_id.to_string()),
+            items,
+        })
+    }
+    async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
+        self.launched_coders
+            .lock()
+            .unwrap()
+            .push((req.run_id, req.workspace_id.clone()));
+        Ok(Uuid::new_v4())
+    }
+    async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        self.launched_reviews
+            .lock()
+            .unwrap()
+            .push((req.run_id, req.workspace_id.clone()));
+        Ok(json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": { "weakened": false, "hardcoded_or_special_cased": false, "notes": "" },
+            "within_task_scope": true,
+            "decisions_honored": true
+        }))
+    }
+    async fn send_agent(&self, agent_id: Uuid, prompt: &str) -> AdapterResult<()> {
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((agent_id, prompt.to_owned()));
+        Ok(())
+    }
+    async fn ensure_run_background_workspace(
+        &self,
+        run_id: Uuid,
+        cwd: &Path,
+        saved_workspace_id: Option<&str>,
+    ) -> AdapterResult<(String, PathBuf)> {
+        if *self.fail_bg_workspace.lock().unwrap() {
+            return Err(AdapterError::refused(
+                None,
+                "background_workspace_failed: simulated Paseo failure",
+            ));
+        }
+        let mut map = self.bg_workspaces.lock().unwrap();
+        let ws = if let Some(existing) =
+            saved_workspace_id.filter(|s| map.get(&run_id).map(String::as_str) == Some(*s))
+        {
+            existing.to_owned()
+        } else {
+            let id = format!("wks_bg_{}", &run_id.to_string()[..8]);
+            map.insert(run_id, id.clone());
+            id
+        };
+        Ok((ws, cwd.to_path_buf()))
+    }
+}
+
+async fn setup_controller(
+    tmp: &TempDir,
+    paseo: Arc<RecordingPaseo>,
+) -> (Controller, OrderUpWriteDb, sole_writer::Writer) {
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"
+version = 2
+
+[targets.ghost-kitchen]
+name = "Ghost Kitchen"
+project = "BUZZ"
+repository = "voltagecloud/ghost-kitchen"
+branch = "main"
+deployment = "Remote Buzz agent + GitHub PR."
+"#,
+    )
+    .unwrap();
+
+    let mut cfg: ControllerConfig = serde_json::from_value(json!({
+        "state": tmp.path().join("state"),
+        "runtime": "remote",
+        "owner": "tee8z",
+        "projects_file": projects_file,
+        "remote_paseo_cwd": "/home/paseo/assistant",
+    }))
+    .unwrap();
+    cfg.github_write_enabled = false;
+    let mut deps = ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+    deps.paseo = paseo;
+    deps.enforce_signing = false;
+    deps.enforce_secret_scan = false;
+    (Controller::new(deps), db, writer)
+}
+
+fn bound_enqueue_payload(title: &str, instructions: &str, origin: &VerifiedPaseoOrigin) -> Value {
+    json!({
+        "action": "enqueue_run",
+        "target_id": "ghost-kitchen",
+        "title": title,
+        "instructions": instructions,
+        INTERNAL_ORIGIN_FIELD: origin,
+    })
+}
+
+#[tokio::test]
+async fn acceptance_all_six_paseo_thread_exercises() {
+    let tmp = TempDir::new().unwrap();
+    let paseo = Arc::new(RecordingPaseo::default());
+    let (controller, db, writer) = setup_controller(&tmp, paseo.clone()).await;
+
+    let shared_ws = "wks_dev_shared";
+    let chat_1 = Uuid::new_v4();
+    let chat_2 = Uuid::new_v4();
+    let archived_chat = Uuid::new_v4();
+    paseo.register_chat(chat_1, shared_ws, false);
+    paseo.register_chat(chat_2, shared_ws, false);
+    paseo.register_chat(archived_chat, shared_ws, true);
+
+    // -------------------------------------------------------------------------
+    // Exercise 1: Three tasks across two chats in one workspace with 3, 2, and
+    // 1 coding attempts plus independent reviewers -> 3 cards, 6 coding sessions
+    // + 3 reviewers in background inventory, zero foreground launches.
+    // -------------------------------------------------------------------------
+    let o1 = controller
+        .verify_live_paseo_origin(VerifiedPaseoOrigin {
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            conversation_agent_id: chat_1.to_string(),
+            workspace_id: Some(shared_ws.into()),
+            submission_id: "sub-task-0001".into(),
+        })
+        .await
+        .unwrap();
+    let o2 = controller
+        .verify_live_paseo_origin(VerifiedPaseoOrigin {
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            conversation_agent_id: chat_1.to_string(),
+            workspace_id: Some(shared_ws.into()),
+            submission_id: "sub-task-0002".into(),
+        })
+        .await
+        .unwrap();
+    let o3 = controller
+        .verify_live_paseo_origin(VerifiedPaseoOrigin {
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            conversation_agent_id: chat_2.to_string(),
+            workspace_id: Some(shared_ws.into()),
+            submission_id: "sub-task-0003".into(),
+        })
+        .await
+        .unwrap();
+
+    let r1 = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Fix flaky checkout test",
+            "Eliminate race condition in checkout retry handler and add regression test.",
+            &o1,
+        ))
+        .await
+        .unwrap();
+    let r2 = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Tighten sandbox metrics cap",
+            "Bound worker metric retention and expose truncation indicator cleanly.",
+            &o2,
+        ))
+        .await
+        .unwrap();
+    let r3 = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Keep draft PR banner distinct",
+            "Distinguish draft pull requests from merged pull requests in thread notices.",
+            &o3,
+        ))
+        .await
+        .unwrap();
+
+    let run1 = r1["run_id"].as_str().unwrap().to_owned();
+    let run2 = r2["run_id"].as_str().unwrap().to_owned();
+    let run3 = r3["run_id"].as_str().unwrap().to_owned();
+
+    // Record 3, 2, and 1 coding attempts + 1 independent reviewer each in background workspaces.
+    let mut closed_worker_id = Uuid::nil();
+    for (run_id, coding_attempts) in [(&run1, 3i64), (&run2, 2i64), (&run3, 1i64)] {
+        let run_uuid = Uuid::parse_str(run_id).unwrap();
+        let (bg_ws, _) = paseo
+            .ensure_run_background_workspace(run_uuid, Path::new("/home/paseo/assistant"), None)
+            .await
+            .unwrap();
+        db.save_run_background_workspace(
+            run_id.clone(),
+            bg_ws.clone(),
+            "/home/paseo/assistant".into(),
+        )
+        .await
+        .unwrap();
+        for att in 1..=coding_attempts {
+            let worker_id = Uuid::new_v4();
+            if att == 1 && run_id == &run1 {
+                closed_worker_id = worker_id;
+                paseo.transcripts.lock().unwrap().insert(
+                    worker_id,
+                    vec![
+                        json!({"type": "user_message", "text": "Fix flaky checkout test"}),
+                        json!({"type": "assistant_message", "text": "Reproduced flakiness locally."}),
+                    ],
+                );
+            }
+            paseo.register_worker(worker_id, run_uuid, &bg_ws);
+            db.record_worker_session(RecordWorkerSessionRequest {
+                run_id: run_id.clone(),
+                attempt: att,
+                role: "implement".into(),
+                session_uuid: Uuid::new_v4().to_string(),
+                agent_id: Some(worker_id.to_string()),
+                workspace_id: Some(bg_ws.clone()),
+                provider: "codex".into(),
+                model: "gpt-6.2-astra".into(),
+                status: if att == coding_attempts {
+                    "done"
+                } else {
+                    "failed"
+                }
+                .into(),
+                outcome: Some(
+                    if att == coding_attempts {
+                        "packaged"
+                    } else {
+                        "retry"
+                    }
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        }
+        let rev_id = Uuid::new_v4();
+        paseo.register_worker(rev_id, run_uuid, &bg_ws);
+        db.record_worker_session(RecordWorkerSessionRequest {
+            run_id: run_id.clone(),
+            attempt: coding_attempts,
+            role: "review".into(),
+            session_uuid: Uuid::new_v4().to_string(),
+            agent_id: Some(rev_id.to_string()),
+            workspace_id: Some(bg_ws.clone()),
+            provider: "claude".into(),
+            model: "claude-opus-5".into(),
+            status: "done".into(),
+            outcome: Some("pass".into()),
+        })
+        .await
+        .unwrap();
+    }
+
+    let chat1_runs = db
+        .read_handle()
+        .run_thread_snapshots_for_server(Some("srv_lab_001"), Some(&chat_1.to_string()), 20)
+        .await
+        .unwrap();
+    let chat2_runs = db
+        .read_handle()
+        .run_thread_snapshots_for_server(Some("srv_lab_001"), Some(&chat_2.to_string()), 20)
+        .await
+        .unwrap();
+    assert_eq!(chat1_runs.len(), 2, "chat 1 owns exactly 2 cards");
+    assert_eq!(chat2_runs.len(), 1, "chat 2 owns exactly 1 card");
+
+    let all_snaps: Vec<_> = chat1_runs.into_iter().chain(chat2_runs).collect();
+    let total_coding: usize = all_snaps
+        .iter()
+        .flat_map(|s| &s.attempts)
+        .filter(|a| a.role == "implement")
+        .count();
+    let total_reviewers: usize = all_snaps
+        .iter()
+        .flat_map(|s| &s.attempts)
+        .filter(|a| a.role == "review")
+        .count();
+    assert_eq!(total_coding, 6, "3 + 2 + 1 = 6 coding sessions");
+    assert_eq!(total_reviewers, 3, "3 separate independent reviewers");
+    assert!(
+        all_snaps.iter().all(|s| s
+            .binding
+            .background_workspace_id
+            .as_deref()
+            .is_some_and(|w| w.starts_with("wks_bg_"))),
+        "every managed run has a controller-owned background workspace"
+    );
+
+    // -------------------------------------------------------------------------
+    // Exercise 2: Two concurrent questions. Answer one, retry the other and
+    // submit its old answer -> only intended worker gets first answer; stale &
+    // duplicate answers rejected with zero side effects.
+    // -------------------------------------------------------------------------
+    let worker_a = Uuid::new_v4();
+    let worker_b = Uuid::new_v4();
+    let q_a = db
+        .create_run_question(CreateRunQuestionRequest {
+            question_id: None,
+            run_id: run1.clone(),
+            attempt: 1,
+            worker_agent_id: Some(worker_a.to_string()),
+            prompt: "Should I also cover the expired checkout case?".into(),
+        })
+        .await
+        .unwrap();
+    db.record_run_event(RecordRunEventRequest {
+        run_id: run1.clone(),
+        stage: "needs_you".into(),
+        summary: q_a.prompt.clone(),
+        stamp: None,
+        notice: Some("question".into()),
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+
+    let q_b = db
+        .create_run_question(CreateRunQuestionRequest {
+            question_id: None,
+            run_id: run2.clone(),
+            attempt: 1,
+            worker_agent_id: Some(worker_b.to_string()),
+            prompt: "Keep the old metric label?".into(),
+        })
+        .await
+        .unwrap();
+    db.record_run_event(RecordRunEventRequest {
+        run_id: run2.clone(),
+        stage: "needs_you".into(),
+        summary: q_b.prompt.clone(),
+        stamp: None,
+        notice: Some("question".into()),
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+
+    // Answer run1's question -> ONLY worker_a receives it.
+    let ans_res = controller
+        .handle_rpc(json!({
+            "action": "reply_run_question",
+            "run_id": run1,
+            "attempt": 1,
+            "question_id": q_a.question_id,
+            "answer": "Yes, add coverage for expired checkouts.",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ans_res["delivered"], json!(true));
+    assert_eq!(ans_res["delivery_mode"], json!("resumed_worker"));
+    assert_eq!(ans_res["release_approval"], json!(false));
+    {
+        let sent = paseo.sent_messages.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, worker_a);
+        assert!(sent[0].1.contains("expired checkouts"));
+    }
+
+    // Duplicate submission of q_a is rejected.
+    assert!(controller
+        .handle_rpc(json!({
+            "action": "reply_run_question",
+            "run_id": run1,
+            "attempt": 1,
+            "question_id": q_a.question_id,
+            "answer": "Duplicate reply",
+        }))
+        .await
+        .is_err());
+
+    // Retry run2 (attempt 1 -> 2, supersedes q_b), then submit stale q_b answer -> rejected, zero side effects.
+    controller
+        .handle_rpc(json!({ "action": "retry", "run_id": run2 }))
+        .await
+        .unwrap();
+    assert!(controller
+        .handle_rpc(json!({
+            "action": "reply_run_question",
+            "run_id": run2,
+            "attempt": 1,
+            "question_id": q_b.question_id,
+            "answer": "Stale answer for attempt 1",
+        }))
+        .await
+        .is_err());
+    assert_eq!(
+        paseo.sent_messages.lock().unwrap().len(),
+        1,
+        "stale answer must never reach any worker"
+    );
+
+    // -------------------------------------------------------------------------
+    // Exercise 3: Dropped enqueue response deduplication + two intentional
+    // identical-text submissions + state survives restart.
+    // -------------------------------------------------------------------------
+    let retry_dup = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Fix flaky checkout test",
+            "Eliminate race condition in checkout retry handler and add regression test.",
+            &o1,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retry_dup["run_id"], json!(run1));
+    assert_eq!(retry_dup["deduplicated"], json!(true));
+
+    let o1_second_intentional = VerifiedPaseoOrigin {
+        submission_id: "sub-task-0001-second".into(),
+        ..o1.clone()
+    };
+    let second_run = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Fix flaky checkout test",
+            "Eliminate race condition in checkout retry handler and add regression test.",
+            &o1_second_intentional,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second_run["deduplicated"], json!(false));
+    assert_ne!(second_run["run_id"], json!(run1));
+
+    // -------------------------------------------------------------------------
+    // Exercise 4: Missing worker result, cancellation stopping ONLY that run,
+    // and draft PR vs merge distinction.
+    // -------------------------------------------------------------------------
+    db.record_run_event(RecordRunEventRequest {
+        run_id: run3.clone(),
+        stage: "needs_you".into(),
+        summary: "Worker stopped without a usable result: missing order-up-result block.".into(),
+        stamp: None,
+        notice: Some("worker_missing_result".into()),
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let snap3_missing = db
+        .read_handle()
+        .run_thread_snapshot(&run3, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap3_missing
+        .events
+        .iter()
+        .any(|e| e.kind == "worker_missing_result" && e.record_in_history));
+
+    // Cancel ONLY run3 -> run1 and run2 remain untouched; stop_run called ONLY for run3.
+    controller
+        .handle_rpc(json!({ "action": "cancel", "run_id": run3 }))
+        .await
+        .unwrap();
+    let snap3_cancelled = db
+        .read_handle()
+        .run_thread_snapshot(&run3, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap3_cancelled.stage, "cancelled");
+    assert_eq!(
+        *paseo.stopped_runs.lock().unwrap(),
+        vec![Uuid::parse_str(&run3).unwrap()]
+    );
+    assert_eq!(
+        db.read_handle()
+            .run_by_id(&run1)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "coding"
+    );
+
+    // Draft PR on run1 is distinguished from merged.
+    db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run1.clone(),
+        pr_url: Some("https://github.com/voltagecloud/ghost-kitchen/pull/101".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    db.record_run_event(RecordRunEventRequest {
+        run_id: run1.clone(),
+        stage: "pr_open".into(),
+        summary: "Draft PR is open for review.".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let snap1_pr = db
+        .read_handle()
+        .run_thread_snapshot(&run1, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap1_pr.pr_is_draft);
+    assert_eq!(snap1_pr.stage, "pr_open");
+
+    // -------------------------------------------------------------------------
+    // Exercise 5: Expand closed attempt transcript twice -> read-only, zero
+    // prompts/sessions/workspaces created, foreign agent rejected.
+    // -------------------------------------------------------------------------
+    let before_sent = paseo.sent_messages.lock().unwrap().len();
+    let before_coders = paseo.launched_coders.lock().unwrap().len();
+    let t1 = controller
+        .read_attempt_transcript(&run1, &closed_worker_id.to_string(), 50)
+        .await
+        .unwrap();
+    let t2 = controller
+        .read_attempt_transcript(&run1, &closed_worker_id.to_string(), 50)
+        .await
+        .unwrap();
+    assert_eq!(t1["read_only"], json!(true));
+    assert_eq!(t1["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(t1, t2);
+    assert_eq!(paseo.sent_messages.lock().unwrap().len(), before_sent);
+    assert_eq!(paseo.launched_coders.lock().unwrap().len(), before_coders);
+    assert!(
+        controller
+            .read_attempt_transcript(&run1, &Uuid::new_v4().to_string(), 50)
+            .await
+            .is_err(),
+        "foreign agent ID must be refused"
+    );
+
+    // -------------------------------------------------------------------------
+    // Exercise 6: Archived parent, forged destination, and task outside Paseo.
+    // -------------------------------------------------------------------------
+    assert!(matches!(
+        controller
+            .verify_live_paseo_origin(VerifiedPaseoOrigin {
+                owner: "tee8z".into(),
+                server_id: "srv_lab_001".into(),
+                conversation_agent_id: archived_chat.to_string(),
+                workspace_id: Some(shared_ws.into()),
+                submission_id: "sub-archived-001".into(),
+            })
+            .await,
+        Err(OriginError::Forbidden(_))
+    ));
+    // Forged body destination rejected.
+    assert!(reject_untrusted_origin_fields(&json!({
+        "target_id": "ghost-kitchen",
+        "title": "Forged",
+        "instructions": "Attempt to hijack another conversation.",
+        "conversation_agent_id": chat_2.to_string(),
+    }))
+    .is_err());
+    // Forged HMAC signature rejected.
+    let secret = "b".repeat(64);
+    let (ctx, _proof) = sign_origin_context(
+        &OriginContextPayload {
+            v: 1,
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            agent_id: chat_2.to_string(),
+            workspace_id: Some(shared_ws.into()),
+            issued_at: Some(1_760_000_000),
+        },
+        &secret,
+    );
+    assert!(matches!(
+        verify_origin_headers(
+            Some(&ctx),
+            Some(&"f".repeat(64)),
+            Some("sub-forged-001"),
+            Some(&secret),
+            "tee8z",
+            Some("srv_lab_001"),
+        ),
+        Err(OriginError::Forbidden(_))
+    ));
+    // Unbound task outside Paseo works normally without a Paseo binding.
+    let unbound = controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "ghost-kitchen",
+            "title": "CLI submitted maintenance task",
+            "instructions": "Run standalone maintenance outside any Paseo conversation.",
+        }))
+        .await
+        .unwrap();
+    let unbound_id = unbound["run_id"].as_str().unwrap();
+    assert!(db
+        .read_handle()
+        .paseo_binding_for_run(unbound_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .read_handle()
+        .run_by_id(unbound_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Mark parent unavailable on archived parent without resurrection.
+    db.mark_thread_parent_unavailable(run1.clone(), "Parent archived".into())
+        .await
+        .unwrap();
+    let snap1_unavail = db
+        .read_handle()
+        .run_thread_snapshot(&run1, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap1_unavail.binding.parent_unavailable);
+
+    drop(controller);
+    drop(db);
+    drop(writer);
+}

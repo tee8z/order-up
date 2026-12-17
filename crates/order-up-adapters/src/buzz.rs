@@ -550,6 +550,7 @@ pub fn parse_latest_checkpoint(
 pub enum CoderThreadState {
     Running,
     Done(RemoteCandidateRef),
+    NeedsInput(String),
     Error(String),
 }
 
@@ -659,6 +660,18 @@ pub fn parse_coder_reply(events: &[BuzzEvent], expected_pubkey: &str) -> CoderTh
             continue;
         };
         match status {
+            "needs_input" | "question" | "needs_owner" => {
+                let question = val
+                    .get("question")
+                    .or_else(|| val.get("prompt"))
+                    .or_else(|| val.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Worker needs your input to continue.")
+                    .to_owned();
+                return CoderThreadState::NeedsInput(question);
+            }
             "error" | "failed" => {
                 let reason = val
                     .get("reason")
@@ -906,7 +919,7 @@ impl Paseo for BuzzRelayClient {
             .await?;
         let status = match parse_coder_reply(&events, &binding.agent_pubkey) {
             CoderThreadState::Running => "running",
-            CoderThreadState::Done(_) => "idle",
+            CoderThreadState::Done(_) | CoderThreadState::NeedsInput(_) => "idle",
             CoderThreadState::Error(_) => "error",
         };
         let model = self
@@ -926,6 +939,9 @@ impl Paseo for BuzzRelayClient {
             last_usage: None,
             created_at: None,
             updated_at: None,
+            workspace_id: None,
+            background: false,
+            labels: BTreeMap::new(),
         })
     }
 
@@ -996,6 +1012,7 @@ impl Paseo for BuzzRelayClient {
         let (status, remote_candidate) = match parse_coder_reply(&events, &binding.agent_pubkey) {
             CoderThreadState::Running => ("running".to_owned(), None),
             CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
+            CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
             CoderThreadState::Error(_) => ("error".to_owned(), None),
         };
         Ok(Some(ObservedSession::Found {
@@ -1523,6 +1540,7 @@ mod tests {
                 target_id: None,
                 extra_env: Vec::new(),
                 resume: None,
+                workspace_id: None,
             })
             .await
             .unwrap();
@@ -1581,6 +1599,7 @@ mod tests {
                 schema_path: tmp.path().join("schema.json"),
                 wait_timeout: "10s".to_owned(),
                 extra_env: Vec::new(),
+                workspace_id: None,
             })
             .await
             .unwrap();
@@ -1693,6 +1712,7 @@ mod tests {
                     buzz_thread_root: prior_root.clone(),
                     buzz_agent_pubkey: agent_pk.clone(),
                 }),
+                workspace_id: None,
             })
             .await
             .unwrap();
@@ -1722,6 +1742,7 @@ mod tests {
                     buzz_thread_root: prior_root.clone(),
                     buzz_agent_pubkey: foreign_pk,
                 }),
+                workspace_id: None,
             })
             .await
             .unwrap();
@@ -1855,6 +1876,7 @@ mod tests {
                 target_id: Some("acme-widget".to_owned()),
                 extra_env: Vec::new(),
                 resume: None,
+                workspace_id: None,
             })
             .await
             .unwrap();
@@ -1909,6 +1931,7 @@ mod tests {
                 target_id: Some("acme-widget".to_owned()),
                 extra_env: Vec::new(),
                 resume: None,
+                workspace_id: None,
             })
             .await
             .unwrap_err();

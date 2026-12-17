@@ -597,6 +597,7 @@ async fn run_single_trial(
                 target_id: None,
                 extra_env: Vec::new(),
                 resume: None,
+                workspace_id: None,
             })
             .await;
 
@@ -1321,6 +1322,7 @@ async fn run_recon_turn(
             schema_path,
             wait_timeout: "5m".to_owned(),
             extra_labels: vec![("order-up.benchmark-task".into(), task.slug.clone())],
+            workspace_id: None,
         })
         .await;
 
@@ -1451,6 +1453,7 @@ async fn run_advisor_turn(
                     checkpoint.as_str().to_owned(),
                 ),
             ],
+            workspace_id: None,
         })
         .await;
 
@@ -1606,6 +1609,7 @@ async fn run_benchmark_review(
             schema_path,
             wait_timeout: format!("{}s", suite.spec.defaults.review_timeout_secs),
             extra_env: Vec::new(),
+            workspace_id: None,
         })
         .await?;
     let elapsed_ms = start.elapsed().as_millis();
@@ -2313,6 +2317,9 @@ hours = 1
                 last_usage: None,
                 created_at: None,
                 updated_at: None,
+                workspace_id: None,
+                background: false,
+                labels: std::collections::BTreeMap::new(),
             })
         }
 

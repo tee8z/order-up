@@ -1483,6 +1483,7 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
             target_id: None,
             extra_env: vec![],
             resume: None,
+            workspace_id: None,
         })
         .await
         .unwrap();
@@ -1556,6 +1557,7 @@ async fn hosted_launch_omits_only_an_unset_mode() {
         target_id: None,
         extra_env: vec![],
         resume: None,
+        workspace_id: Some("wks_hosted_bg".into()),
     };
     assert_eq!(client.launch_coder(&req).await.unwrap(), agent_id);
     client
@@ -1570,6 +1572,10 @@ async fn hosted_launch_omits_only_an_unset_mode() {
         &calls[0].args[2..6],
         ["--provider", "helper", "--model", "buzz"]
     );
+    assert!(calls[0]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--workspace", "wks_hosted_bg"]));
     assert!(!calls[0]
         .args
         .iter()
@@ -2081,6 +2087,7 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         schema_path: "/tmp/schema.json".into(),
         wait_timeout: "5m".into(),
         extra_env: vec![],
+        workspace_id: None,
     };
     let response = |v: serde_json::Value| MockCommandRunner::ok_stdout(v.to_string());
     let visible_ws = json!({
@@ -2124,7 +2131,16 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         .windows(2)
         .any(|pair| pair == ["--mode", "read-only"]));
 
-    let hosted_runner = MockCommandRunner::new(vec![response(json!({"verdict": "pass"}))]);
+    let hosted_bg_ws = json!({
+        "workspaceId": "wks_hosted_review_bg",
+        "cwd": "/tmp/.tmpEval1",
+        "name": "order up reviewer eval",
+        "background": true
+    });
+    let hosted_runner = MockCommandRunner::new(vec![
+        response(hosted_bg_ws),
+        response(json!({"verdict": "pass"})),
+    ]);
     let hosted = PaseoCliClient::new(hosted_runner.clone(), PaseoConfig::hosted("/tmp/home"));
     hosted
         .launch_structured_review(&LaunchReviewRequest {
@@ -2137,8 +2153,14 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         .await
         .unwrap();
     let calls = hosted_runner.calls();
-    assert_eq!(calls.len(), 1);
-    assert!(!calls[0]
+    assert_eq!(calls.len(), 2);
+    assert_eq!(&calls[0].args[..2], ["workspace", "create"]);
+    assert!(calls[0].args.iter().any(|arg| arg == "--background"));
+    assert!(calls[1]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--workspace", "wks_hosted_review_bg"]));
+    assert!(!calls[1]
         .args
         .iter()
         .any(|arg| arg == "--mode" || arg.is_empty()));
@@ -2160,6 +2182,7 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         schema_path: "/tmp/turn-schema.json".into(),
         wait_timeout: "5m".into(),
         extra_labels: vec![],
+        workspace_id: None,
     };
     let bg_turn_ws = json!({
         "workspaceId": "wks_turn_bg",

@@ -305,9 +305,40 @@ impl AppState {
         order_up_board::web::health_snapshot(&self.builder, hours).await
     }
 
-    /// Reads the host's Paseo server ID (used for direct thread links).
+    /// Resolves the host's Paseo home directory (`PASEO_HOME` or `<home>/.paseo`).
+    pub fn paseo_home_dir(&self) -> PathBuf {
+        if self.fixed_now.is_some() {
+            return self.builder.home.join(".paseo");
+        }
+        std::env::var_os("PASEO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.builder.home.join(".paseo"))
+    }
+
+    /// Reads the host's Paseo server ID (used for direct thread links and origin binding).
     pub fn paseo_server_id(&self) -> Option<String> {
+        if self.fixed_now.is_none() {
+            if let Ok(raw) = std::env::var("PASEO_SERVER_ID") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 64 {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        let home_file = self.paseo_home_dir().join("server-id");
+        if let Ok(raw) = std::fs::read_to_string(home_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 64 {
+                return Some(trimmed.to_owned());
+            }
+        }
         order_up_board::source::read_paseo_server_id(&self.builder.home)
+    }
+
+    /// Loads or atomically creates the shared HMAC key for Paseo origin proofs.
+    pub fn paseo_origin_secret(&self) -> Option<String> {
+        order_up_controller::paseo_origin::load_or_create_origin_secret(&self.paseo_home_dir()).ok()
     }
 
     /// Directories searched for pinned-SHA benchmark suites (`benchmarks/<slug>/suite.{yaml,toml}`).

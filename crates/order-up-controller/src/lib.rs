@@ -28,6 +28,7 @@ pub mod nightly;
 mod observed_ci;
 pub mod outbox;
 mod pairing;
+pub mod paseo_origin;
 pub mod paseo_watch;
 pub mod pipeline;
 pub mod pr_evidence;

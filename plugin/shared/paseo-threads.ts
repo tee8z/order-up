@@ -1,0 +1,384 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const RUN_CARD_KIND = "order-up-run-card";
+export const RUN_CARD_VERSION = 1;
+export const RUN_NOTICE_KIND = "order-up-run-notice";
+export const RUN_NOTICE_VERSION = 1;
+
+export const runCardItemDataSchema = z.object({
+  runId: z.string().min(1).max(128),
+  identifier: z.string().max(128).default(""),
+  targetId: z.string().max(128).default(""),
+  title: z.string().max(240).default("Order Up task"),
+  submissionId: z.string().max(128).optional(),
+});
+
+export type RunCardItemData = z.infer<typeof runCardItemDataSchema>;
+
+export const runNoticeItemDataSchema = z.object({
+  runId: z.string().min(1).max(128),
+  eventId: z.string().min(1).max(200),
+  seq: z.number().int().positive(),
+  attempt: z.number().int().positive(),
+  kind: z.string().min(1).max(64),
+  stage: z.string().min(1).max(64),
+  title: z.string().max(240),
+  targetId: z.string().max(128),
+  summary: z.string().max(2000),
+  questionId: z.string().max(128).nullable().optional(),
+  prUrl: z.string().max(512).nullable().optional(),
+  prIsDraft: z.boolean().optional(),
+  checksStatus: z.string().max(64).nullable().optional(),
+  reviewStatus: z.string().max(64).nullable().optional(),
+});
+
+export type RunNoticeItemData = z.infer<typeof runNoticeItemDataSchema>;
+
+export const runPaseoBindingSchema = z.object({
+  run_id: z.string(),
+  owner: z.string(),
+  paseo_server_id: z.string(),
+  conversation_agent_id: z.string(),
+  workspace_id: z.string().nullable(),
+  submission_id: z.string(),
+  mode: z.string(),
+  background_workspace_id: z.string().nullable(),
+  background_workspace_cwd: z.string().nullable(),
+  card_message_id: z.string().nullable(),
+  parent_unavailable: z.boolean(),
+  parent_unavailable_reason: z.string().nullable(),
+  created: z.string(),
+  updated: z.string(),
+});
+
+export const runWorkerSessionSchema = z.object({
+  run_id: z.string(),
+  attempt: z.number().int(),
+  role: z.string(),
+  session_uuid: z.string(),
+  agent_id: z.string().nullable(),
+  workspace_id: z.string().nullable(),
+  provider: z.string(),
+  model: z.string(),
+  status: z.string(),
+  outcome: z.string().nullable(),
+  started: z.string(),
+  finished: z.string().nullable(),
+});
+
+export const runQuestionSchema = z.object({
+  question_id: z.string(),
+  run_id: z.string(),
+  attempt: z.number().int(),
+  worker_agent_id: z.string().nullable(),
+  prompt: z.string(),
+  status: z.string(),
+  answer: z.string().nullable(),
+  answered_by: z.string().nullable(),
+  answered_at: z.string().nullable(),
+  reply_id: z.string().nullable(),
+  created: z.string(),
+  updated: z.string(),
+});
+
+export const runThreadEventSchema = z.object({
+  run_id: z.string(),
+  seq: z.number().int(),
+  event_id: z.string(),
+  attempt: z.number().int(),
+  kind: z.string(),
+  stage: z.string(),
+  summary: z.string(),
+  payload_json: z.string(),
+  record_in_history: z.boolean(),
+  delivered_to_chat: z.boolean(),
+  created: z.string(),
+});
+
+export const runThreadSnapshotSchema = z.object({
+  binding: runPaseoBindingSchema,
+  run_id: z.string(),
+  identifier: z.string(),
+  target_id: z.string(),
+  title: z.string(),
+  stage: z.string(),
+  attempt: z.number().int(),
+  summary: z.string(),
+  pr_url: z.string().nullable(),
+  pr_is_draft: z.boolean(),
+  published_branch: z.string().nullable(),
+  checks_status: z.string().nullable(),
+  review_status: z.string().nullable(),
+  next_actions: z.array(z.string()),
+  pending_question: runQuestionSchema.nullable(),
+  attempts: z.array(runWorkerSessionSchema),
+  events: z.array(runThreadEventSchema),
+  latest_seq: z.number().int(),
+  updated: z.string(),
+});
+
+export type RunThreadSnapshot = z.infer<typeof runThreadSnapshotSchema>;
+export type RunWorkerSession = z.infer<typeof runWorkerSessionSchema>;
+export type RunThreadEvent = z.infer<typeof runThreadEventSchema>;
+export type RunQuestion = z.infer<typeof runQuestionSchema>;
+
+export const attemptTranscriptEntrySchema = z.object({
+  type: z.string(),
+  text: z.string(),
+  timestamp: z.union([z.string(), z.number()]).nullable().optional(),
+});
+
+export const attemptTranscriptSchema = z.object({
+  run_id: z.string(),
+  agent_id: z.string(),
+  read_only: z.boolean(),
+  entries: z.array(attemptTranscriptEntrySchema),
+});
+
+export type AttemptTranscript = z.infer<typeof attemptTranscriptSchema>;
+
+export const orderUpThreadRunSnapshot = defineRpc({
+  name: "order-up.thread.run.snapshot",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    snapshot: runThreadSnapshotSchema.nullable(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const orderUpThreadRunSubscribe = defineSubscription({
+  name: "order-up.thread.run.subscribe",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+  }),
+  event: z.object({
+    snapshot: runThreadSnapshotSchema.nullable(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const orderUpThreadRunReply = defineRpc({
+  name: "order-up.thread.run.reply",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+    attempt: z.number().int().positive(),
+    questionId: z.string().min(1).max(128),
+    answer: z.string().trim().min(1).max(12_000),
+    replyId: z.string().max(128).optional(),
+  }),
+  output: z.object({
+    delivered: z.boolean(),
+    deliveryMode: z.string(),
+    message: z.string(),
+  }),
+});
+
+export const orderUpThreadRunCancel = defineRpc({
+  name: "order-up.thread.run.cancel",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    message: z.string(),
+  }),
+});
+
+export const orderUpThreadRunRetry = defineRpc({
+  name: "order-up.thread.run.retry",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    message: z.string(),
+  }),
+});
+
+export const orderUpThreadAttemptTranscript = defineRpc({
+  name: "order-up.thread.attempt.transcript",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+    agentId: z.string().uuid(),
+    tail: z.number().int().min(1).max(200).optional(),
+  }),
+  output: attemptTranscriptSchema,
+});
+
+export type CardTone = "active" | "warning" | "success" | "danger" | "muted";
+
+export interface CardPresentation {
+  statusLabel: string;
+  tone: CardTone;
+  subtitle: string;
+  headline: string;
+  prBadge: string | null;
+}
+
+export function presentRunSnapshot(snapshot: RunThreadSnapshot): CardPresentation {
+  const attemptTag = `Attempt ${snapshot.attempt}`;
+  if (snapshot.pending_question && snapshot.stage === "needs_you") {
+    return {
+      statusLabel: "Needs your input",
+      tone: "warning",
+      subtitle: attemptTag,
+      headline: snapshot.pending_question.prompt,
+      prBadge: null,
+    };
+  }
+  const checksLabel = snapshot.checks_status === "pass"
+    ? "Checks passed"
+    : snapshot.checks_status === "fail"
+      ? "Checks failed"
+      : null;
+  const reviewLabel = snapshot.review_status === "pass"
+    ? "Independent review passed"
+    : snapshot.review_status === "changes"
+      ? "Review requested changes"
+      : snapshot.review_status === "escalate"
+        ? "Review escalated"
+        : null;
+  const statusParts = [checksLabel, reviewLabel].filter(Boolean).join(" · ");
+
+  switch (snapshot.stage) {
+    case "queued":
+    case "claiming":
+    case "preparing":
+      return {
+        statusLabel: "Queued",
+        tone: "active",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "Queued for Order Up.",
+        prBadge: null,
+      };
+    case "coding":
+    case "packaging":
+      return {
+        statusLabel: snapshot.stage === "packaging" ? "Packaging" : "Coding",
+        tone: "active",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "Worker is implementing the task.",
+        prBadge: null,
+      };
+    case "verification_queued":
+    case "verifying":
+      return {
+        statusLabel: "Verifying",
+        tone: "active",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "Running repository verification checks.",
+        prBadge: null,
+      };
+    case "review_queued":
+    case "reviewing":
+      return {
+        statusLabel: "Reviewing",
+        tone: "active",
+        subtitle: [attemptTag, checksLabel].filter(Boolean).join(" · "),
+        headline: snapshot.summary || "Running independent review.",
+        prBadge: null,
+      };
+    case "publish_queued":
+    case "publishing":
+    case "publication_retry":
+      return {
+        statusLabel: "Publishing draft PR",
+        tone: "active",
+        subtitle: [attemptTag, statusParts].filter(Boolean).join(" · "),
+        headline: snapshot.summary || "Opening draft pull request.",
+        prBadge: null,
+      };
+    case "ready":
+    case "pr_open":
+      return {
+        statusLabel: "Ready for review",
+        tone: "success",
+        subtitle: statusParts || attemptTag,
+        headline: snapshot.summary || (snapshot.pr_url ? "The draft PR is open for review (not merged)." : "Ready to open a draft PR."),
+        prBadge: snapshot.pr_url ? (snapshot.pr_is_draft ? "Draft PR" : "Open PR") : null,
+      };
+    case "merged":
+    case "done":
+    case "closed":
+      return {
+        statusLabel: snapshot.stage === "merged" ? "Merged" : "Done",
+        tone: "success",
+        subtitle: statusParts || attemptTag,
+        headline: snapshot.summary || "Completed.",
+        prBadge: snapshot.pr_url ? "Merged PR" : null,
+      };
+    case "cancelled":
+      return {
+        statusLabel: "Cancelled",
+        tone: "muted",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "Cancelled.",
+        prBadge: null,
+      };
+    case "needs_you":
+    case "failed":
+    case "interrupted":
+    case "publication_attention":
+      return {
+        statusLabel: snapshot.stage === "needs_you" ? "Needs attention" : "Failed",
+        tone: snapshot.stage === "needs_you" ? "warning" : "danger",
+        subtitle: [attemptTag, statusParts].filter(Boolean).join(" · "),
+        headline: snapshot.summary || "Run stopped and needs attention.",
+        prBadge: snapshot.pr_url ? (snapshot.pr_is_draft ? "Draft PR" : "Open PR") : null,
+      };
+    default:
+      return {
+        statusLabel: snapshot.stage,
+        tone: "muted",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "",
+        prBadge: null,
+      };
+  }
+}
+
+/**
+ * Guard snapshot updates against out-of-order / replayed older events:
+ * never regress `latest_seq` or `attempt` for the same run.
+ */
+export function acceptOrderedSnapshot(
+  current: RunThreadSnapshot | null,
+  incoming: RunThreadSnapshot | null,
+): RunThreadSnapshot | null {
+  if (!incoming) return current;
+  if (!current || current.run_id !== incoming.run_id) return incoming;
+  if (incoming.attempt < current.attempt) return current;
+  if (incoming.attempt === current.attempt && incoming.latest_seq < current.latest_seq) {
+    return current;
+  }
+  return incoming;
+}
+
+/**
+ * Disambiguate a plain chat reply when zero, one, or multiple runs in the same
+ * conversation currently have a pending worker question.
+ */
+export function resolvePlainReplyTarget(
+  snapshots: readonly RunThreadSnapshot[],
+):
+  | { kind: "none" }
+  | { kind: "unique"; snapshot: RunThreadSnapshot; question: RunQuestion }
+  | { kind: "ambiguous"; candidates: Array<{ runId: string; title: string; attempt: number; questionId: string }> } {
+  const pending = snapshots.filter(
+    (s) => s.stage === "needs_you" && s.pending_question && s.pending_question.status === "pending",
+  );
+  if (pending.length === 0) return { kind: "none" };
+  if (pending.length === 1 && pending[0].pending_question) {
+    return { kind: "unique", snapshot: pending[0], question: pending[0].pending_question };
+  }
+  return {
+    kind: "ambiguous",
+    candidates: pending.map((s) => ({
+      runId: s.run_id,
+      title: s.title,
+      attempt: s.attempt,
+      questionId: s.pending_question!.question_id,
+    })),
+  };
+}

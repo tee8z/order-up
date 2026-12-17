@@ -61,6 +61,7 @@ import {
   scheduleSnapshotHandler,
   verifiedAutonomyHandler,
 } from "./server/ops-api";
+import { registerPaseoThreads } from "./server/paseo-threads";
 export default function contribute(server: PluginServerContext) {
   server.handle(kitchenRpc, request);
   server.handle(orderUpDelivery, deliveryTimes);
@@ -97,8 +98,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpConsolidationBrief, consolidationBriefHandler);
   const stopDecisionInstructions = server.addHook("agent.open.before", addDecisionInstructions);
   const stopRecordingDecisionTurns = server.addHook("agent.turn.after", decisionTurnEnded);
+  const stopPaseoThreads = registerPaseoThreads(server);
   return () => {
     stopDecisionInstructions();
     stopRecordingDecisionTurns();
+    stopPaseoThreads();
   };
 }

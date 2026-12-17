@@ -746,6 +746,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         None => None,
     };
     let mode = if controller.is_some() {
+        let _ = state.paseo_origin_secret();
         "controller+read-write"
     } else if read_write {
         "read-write"

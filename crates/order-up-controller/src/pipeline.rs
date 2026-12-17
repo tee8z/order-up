@@ -960,20 +960,66 @@ impl PipelineContext {
     }
 
     async fn owner_decisions_for_run(&self, run: &RunRow) -> Result<Vec<String>> {
-        if run.issue_id <= 0 {
-            return Ok(Vec::new());
+        let mut decisions = if run.issue_id <= 0 {
+            Vec::new()
+        } else {
+            let comments = self
+                .tracker
+                .comments(run.issue_id, 50)
+                .await
+                .context("Could not check the task discussion for owner decisions")?;
+            let stored = self.db.owner_decisions(&run.identifier).await?;
+            extract_owner_decisions(&comments, &self.config.owner, stored)
+        };
+        if let Ok(answered) = self.db.read_handle().answered_run_questions(&run.id).await {
+            for q in answered {
+                if let Some(ans) = q.answer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let formatted = format!("Q: {}\nOwner answer: {}", q.prompt.trim(), ans);
+                    if !decisions.contains(&formatted) {
+                        decisions.push(formatted);
+                    }
+                }
+            }
         }
-        let comments = self
-            .tracker
-            .comments(run.issue_id, 50)
+        Ok(decisions)
+    }
+
+    async fn resolve_run_background_workspace(
+        &self,
+        run: &RunRow,
+        run_uuid: Uuid,
+        cwd: &std::path::Path,
+    ) -> Result<Option<String>> {
+        let binding = self
+            .db
+            .read_handle()
+            .paseo_binding_for_run(&run.id)
             .await
-            .context("Could not check the task discussion for owner decisions")?;
-        let stored = self.db.owner_decisions(&run.identifier).await?;
-        Ok(extract_owner_decisions(
-            &comments,
-            &self.config.owner,
-            stored,
-        ))
+            .ok()
+            .flatten();
+        let needs_bg =
+            self.is_remote_runtime() || binding.as_ref().is_some_and(|b| b.mode == "managed");
+        if !needs_bg {
+            return Ok(None);
+        }
+        let saved_ws = binding
+            .as_ref()
+            .and_then(|b| b.background_workspace_id.as_deref());
+        let (ws_id, ws_cwd) = self
+            .paseo
+            .ensure_run_background_workspace(run_uuid, cwd, saved_ws)
+            .await?;
+        if binding.is_some() {
+            let _ = self
+                .db
+                .save_run_background_workspace(
+                    run.id.clone(),
+                    ws_id.clone(),
+                    ws_cwd.to_string_lossy().into_owned(),
+                )
+                .await;
+        }
+        Ok(Some(ws_id))
     }
 
     /// Best-effort carry over of a prior attempt's candidate diff onto a fresh checkout
@@ -2139,6 +2185,29 @@ impl PipelineContext {
         if !self.buzz_execution_allowed(run).await? {
             bail!("Buzz dispatch unavailable");
         }
+        let background_workspace_id = match self
+            .resolve_run_background_workspace(run, run_uuid, &repo)
+            .await
+        {
+            Ok(ws) => ws,
+            Err(err) => {
+                let err_msg = format!(
+                    "Could not prepare a controller-owned background workspace ({err}). \
+                     Refusing to launch in a visible foreground workspace; retry once Paseo recovers."
+                );
+                self.db
+                    .record_run_event(RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: err_msg,
+                        stamp: None,
+                        notice: Some("background_workspace_error".to_owned()),
+                        emit_outbox: true,
+                    })
+                    .await?;
+                return Ok(());
+            }
+        };
         let kitchen_id = order_up_db::controller_events::kitchen_id(self.db.readers())
             .await
             .ok()
@@ -2176,6 +2245,21 @@ impl PipelineContext {
         } else {
             None
         };
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "implement".to_owned(),
+                session_uuid: session_uuid.to_string(),
+                agent_id: None,
+                workspace_id: background_workspace_id.clone(),
+                provider: actor.provider.clone(),
+                model: actor.model.clone(),
+                status: "starting".to_owned(),
+                outcome: None,
+            })
+            .await;
         let launch_res = self
             .paseo
             .launch_coder(&LaunchCoderRequest {
@@ -2185,7 +2269,7 @@ impl PipelineContext {
                 provider: actor.provider.clone(),
                 model: actor.model.clone(),
                 mode: mode.to_owned(),
-                cwd: repo,
+                cwd: repo.clone(),
                 prompt,
                 title: format!(
                     "{} · Attempt {} · {}",
@@ -2199,17 +2283,69 @@ impl PipelineContext {
                 target_id: Some(run.target_id.clone()),
                 extra_env: Vec::new(),
                 resume: coder_resume_target,
+                workspace_id: background_workspace_id.clone(),
             })
             .await;
         let agent_id = match launch_res {
             Ok(id) => id,
-            Err(err) => {
-                if let Some(ref nonce) = pending_job_bind_nonce {
-                    self.job_binds.cancel(nonce);
+            Err(launch_err) => {
+                // If launch timed out after Paseo already created the worker,
+                // adopt the original session instead of starting a duplicate.
+                let recovered = self
+                    .paseo
+                    .find_coder(&FindSessionQuery {
+                        run_id: run_uuid,
+                        session: session_uuid,
+                        role: "implement".to_owned(),
+                        provider: actor.provider.clone(),
+                        model: actor.model.clone(),
+                        expected_cwd: repo.clone(),
+                        for_cleanup: false,
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                match recovered {
+                    Some(ObservedSession::Found { id, .. }) => id,
+                    _ => {
+                        if let Some(ref nonce) = pending_job_bind_nonce {
+                            self.job_binds.cancel(nonce);
+                        }
+                        let _ = self
+                            .db
+                            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                role: "implement".to_owned(),
+                                session_uuid: session_uuid.to_string(),
+                                agent_id: None,
+                                workspace_id: background_workspace_id.clone(),
+                                provider: actor.provider.clone(),
+                                model: actor.model.clone(),
+                                status: "failed".to_owned(),
+                                outcome: Some("launch_failed".to_owned()),
+                            })
+                            .await;
+                        return Err(launch_err.into());
+                    }
                 }
-                return Err(err.into());
             }
         };
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "implement".to_owned(),
+                session_uuid: session_uuid.to_string(),
+                agent_id: Some(agent_id.to_string()),
+                workspace_id: background_workspace_id,
+                provider: actor.provider.clone(),
+                model: actor.model.clone(),
+                status: "running".to_owned(),
+                outcome: None,
+            })
+            .await;
 
         self.db
             .mark_coding_started(
@@ -2567,6 +2703,50 @@ impl PipelineContext {
         }
         let coder_telemetry = self.paseo.capture_session_telemetry(agent_id).await.ok();
 
+        // Check if the worker ended its turn with an explicit owner question
+        // (`NEEDS_OWNER:` or remote `order-up-result` `status: "needs_input"`)
+        // BEFORE packaging or flagging missing output.
+        if remote_candidate.is_none() {
+            if let Ok(logs) = self.paseo.agent_logs(agent_id, 50).await {
+                if let Some(question) =
+                    order_up_adapters::paseo::extract_needs_owner_question(&logs.items)
+                {
+                    let _ = self
+                        .db
+                        .create_run_question(order_up_db::CreateRunQuestionRequest {
+                            question_id: None,
+                            run_id: run.id.clone(),
+                            attempt: run.attempt,
+                            worker_agent_id: Some(agent_id.to_string()),
+                            prompt: question.clone(),
+                        })
+                        .await;
+                    let _ = self
+                        .db
+                        .update_worker_session_by_agent(
+                            run.id.clone(),
+                            run.attempt,
+                            "implement".to_owned(),
+                            agent_id.to_string(),
+                            "needs_input".to_owned(),
+                            Some("question".to_owned()),
+                        )
+                        .await;
+                    self.db
+                        .record_run_event(RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: question,
+                            stamp: None,
+                            notice: Some("question".to_owned()),
+                            emit_outbox: true,
+                        })
+                        .await?;
+                    return Ok(());
+                }
+            }
+        }
+
         // Coder finished -> package changes in `repo`.
         self.db
             .record_run_event(RecordRunEventRequest {
@@ -2630,9 +2810,29 @@ impl PipelineContext {
             let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
             (fetched, tree, Some(remote.branch), remote.pr_url)
         } else if self.config.runtime == order_up_core::config::RuntimeMode::Remote {
-            bail!(
-                "Remote coding session finished without an `order-up-result` block (pushed branch and 40-hex commit SHA)."
-            );
+            let missing_msg = "Worker stopped without a usable result: missing `order-up-result` block with a pushed branch and 40-hex commit SHA. Retry or cancel this run.";
+            let _ = self
+                .db
+                .update_worker_session_by_agent(
+                    run.id.clone(),
+                    run.attempt,
+                    "implement".to_owned(),
+                    agent_id.to_string(),
+                    "failed".to_owned(),
+                    Some("missing_result".to_owned()),
+                )
+                .await;
+            self.db
+                .record_run_event(RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "needs_you".to_owned(),
+                    summary: missing_msg.to_owned(),
+                    stamp: None,
+                    notice: Some("worker_missing_result".to_owned()),
+                    emit_outbox: true,
+                })
+                .await?;
+            return Ok(());
         } else {
             // Local coder path: stage, check protected paths & secrets, and commit locally.
             let status_out = self.git.status_porcelain(&repo).await?;
@@ -2725,7 +2925,29 @@ impl PipelineContext {
 
             let head = self.git.rev_parse(&repo, "HEAD").await?;
             if head == session.base {
-                bail!("Coding session produced no changes on top of base commit.");
+                let missing_msg = "Worker stopped without a usable result: no committed or staged changes on top of base commit. Retry or cancel this run.";
+                let _ = self
+                    .db
+                    .update_worker_session_by_agent(
+                        run.id.clone(),
+                        run.attempt,
+                        "implement".to_owned(),
+                        agent_id.to_string(),
+                        "failed".to_owned(),
+                        Some("missing_result".to_owned()),
+                    )
+                    .await;
+                self.db
+                    .record_run_event(RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: missing_msg.to_owned(),
+                        stamp: None,
+                        notice: Some("worker_missing_result".to_owned()),
+                        emit_outbox: true,
+                    })
+                    .await?;
+                return Ok(());
             }
             // Post-commit `base..HEAD` protected path & file-mode check catches any
             // commits made directly in the worktree (even when `status --porcelain` was empty).
@@ -2754,6 +2976,17 @@ impl PipelineContext {
                 ..Default::default()
             })
             .await?;
+        let _ = self
+            .db
+            .update_worker_session_by_agent(
+                run.id.clone(),
+                run.attempt,
+                "implement".to_owned(),
+                agent_id.to_string(),
+                "done".to_owned(),
+                Some("packaged".to_owned()),
+            )
+            .await;
 
         let (files_changed, insertions, deletions) =
             diff_numstat_totals(self.runner.as_ref(), &repo, &session.base, &head).await;
@@ -4486,6 +4719,7 @@ impl PipelineContext {
                         schema_path,
                         wait_timeout: timeout,
                         extra_env: Vec::new(),
+                        workspace_id: None,
                     })
                     .await;
                 let elapsed_ms = t0.elapsed().as_millis();
@@ -4934,6 +5168,30 @@ impl PipelineContext {
             return Ok(());
         }
 
+        let review_workspace_id = match self
+            .resolve_run_background_workspace(run, run_uuid, &repo)
+            .await
+        {
+            Ok(ws) => ws,
+            Err(err) => {
+                let err_msg = format!(
+                    "Could not prepare a controller-owned background workspace for review ({err}). \
+                     Refusing to launch reviewer in a visible foreground workspace; retry once Paseo recovers."
+                );
+                self.db
+                    .record_run_event(RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: err_msg,
+                        stamp: None,
+                        notice: Some("background_workspace_error".to_owned()),
+                        emit_outbox: true,
+                    })
+                    .await?;
+                return Ok(());
+            }
+        };
+
         let request = LaunchReviewRequest {
             run_id: run_uuid,
             session: review_session,
@@ -4948,8 +5206,55 @@ impl PipelineContext {
             schema_path,
             wait_timeout: "15m".to_owned(),
             extra_env: Vec::new(),
+            workspace_id: review_workspace_id.clone(),
         };
-        let raw_verdict = self.paseo.launch_structured_review(&request).await?;
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "review".to_owned(),
+                session_uuid: review_session.to_string(),
+                agent_id: None,
+                workspace_id: review_workspace_id.clone(),
+                provider: reviewer.provider.clone(),
+                model: reviewer.model.clone(),
+                status: "running".to_owned(),
+                outcome: None,
+            })
+            .await;
+        let raw_verdict = match self.paseo.launch_structured_review(&request).await {
+            Ok(v) => v,
+            Err(launch_err) => {
+                let recovered = self
+                    .paseo
+                    .observe_review(&order_up_adapters::paseo::ObserveReviewQuery {
+                        base_query: FindSessionQuery {
+                            run_id: run_uuid,
+                            session: review_session,
+                            role: "review".to_owned(),
+                            provider: reviewer.provider.clone(),
+                            model: reviewer.model.clone(),
+                            expected_cwd: repo.clone(),
+                            for_cleanup: false,
+                        },
+                        head: head.to_owned(),
+                        prompt: request.prompt.clone(),
+                        browser_criteria: Vec::new(),
+                        expected_agent_id: None,
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                match recovered {
+                    Some(ObservedSession::Found {
+                        recovered_verdict: Some(v),
+                        ..
+                    }) => v,
+                    _ => return Err(launch_err.into()),
+                }
+            }
+        };
         let (mut parsed, mut decision) =
             evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions)?;
         let primary = json!({"decision":decision,"findings":parsed.findings});
@@ -5053,6 +5358,21 @@ impl PipelineContext {
                 review_agent_id = ids.into_iter().find_map(|s| Uuid::parse_str(&s).ok());
             }
         }
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "review".to_owned(),
+                session_uuid: review_session.to_string(),
+                agent_id: review_agent_id.map(|id| id.to_string()),
+                workspace_id: review_workspace_id,
+                provider: reviewer.provider.clone(),
+                model: reviewer.model.clone(),
+                status: "done".to_owned(),
+                outcome: Some(decision.clone()),
+            })
+            .await;
         let reviewer_telemetry = match review_agent_id {
             Some(rev_agent_id) => self
                 .paseo

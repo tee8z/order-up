@@ -237,7 +237,7 @@ impl Controller {
             mode:policy.mode_for_role(&definition.provider,"review")?.into(),
             provider:definition.provider,model:definition.model,cwd:repo,
             prompt:format!("{}\nIndependently assess {}..{head}. A pass approves landing this exact change. Do not publish, merge or release.",definition.prompt,run.base.as_deref().context("Missing base")?),
-            title:format!("Approve {head} for {}",run.target_id),schema_path,wait_timeout:"15m".into(),extra_env:Vec::new(),
+            title:format!("Approve {head} for {}",run.target_id),schema_path,wait_timeout:"15m".into(),extra_env:Vec::new(),workspace_id:None,
         };
         // A crash after launching this session must never grant implicit approval
         // or reroll an uncertain decision. A person or a new run can proceed.

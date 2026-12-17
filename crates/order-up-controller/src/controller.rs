@@ -522,6 +522,129 @@ pub struct LaunchEvalRequest {
 }
 
 impl Controller {
+    pub fn owner(&self) -> &str {
+        &self.deps.config.owner
+    }
+
+    /// Live-verify a cryptographically authenticated Paseo origin against the
+    /// daemon: the originating chat must exist, must not be archived, must not
+    /// be a background/Order Up worker session, and its workspace (if provided)
+    /// must match the live agent's workspace.
+    pub async fn verify_live_paseo_origin(
+        &self,
+        mut origin: crate::paseo_origin::VerifiedPaseoOrigin,
+    ) -> std::result::Result<
+        crate::paseo_origin::VerifiedPaseoOrigin,
+        crate::paseo_origin::OriginError,
+    > {
+        let agent_uuid = Uuid::parse_str(&origin.conversation_agent_id).map_err(|_| {
+            crate::paseo_origin::OriginError::Forbidden(
+                "Invalid originating conversation agent ID.".to_owned(),
+            )
+        })?;
+        let detail = self
+            .deps
+            .paseo
+            .inspect_origin_agent(agent_uuid)
+            .await
+            .map_err(|_| {
+                crate::paseo_origin::OriginError::Forbidden(
+                    "Originating Paseo conversation is unavailable.".to_owned(),
+                )
+            })?;
+        if detail.id != origin.conversation_agent_id {
+            return Err(crate::paseo_origin::OriginError::Forbidden(
+                "Originating Paseo conversation identity mismatch.".to_owned(),
+            ));
+        }
+        if detail.archived {
+            return Err(crate::paseo_origin::OriginError::Forbidden(
+                "Originating Paseo conversation is archived; refusing to bind or revive it."
+                    .to_owned(),
+            ));
+        }
+        if detail.background || detail.is_order_up_worker() {
+            return Err(crate::paseo_origin::OriginError::Forbidden(
+                "Managed background workers cannot bind new runs as an originating chat."
+                    .to_owned(),
+            ));
+        }
+        if let (Some(claimed_ws), Some(live_ws)) = (
+            origin.workspace_id.as_deref(),
+            detail.workspace_id.as_deref(),
+        ) {
+            if claimed_ws != live_ws {
+                return Err(crate::paseo_origin::OriginError::Forbidden(
+                    "Originating Paseo workspace context does not match the conversation."
+                        .to_owned(),
+                ));
+            }
+        }
+        if detail.workspace_id.is_some() {
+            origin.workspace_id = detail.workspace_id;
+        }
+        Ok(origin)
+    }
+
+    /// Read-only transcript lookup for one worker session belonging to `run_id`.
+    /// Never starts a turn, sends a prompt, or creates/revives a workspace.
+    pub async fn read_attempt_transcript(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        tail: usize,
+    ) -> Result<Value> {
+        let agent_uuid =
+            Uuid::parse_str(agent_id.trim()).map_err(|_| anyhow!("Invalid worker agent ID."))?;
+        let allowed = self
+            .deps
+            .db
+            .read_handle()
+            .worker_session_belongs_to_run(run_id, &agent_uuid.to_string())
+            .await?;
+        if !allowed {
+            bail!("Worker session `{agent_uuid}` does not belong to run `{run_id}`.");
+        }
+        let logs = self
+            .deps
+            .paseo
+            .agent_logs(agent_uuid, tail.clamp(1, 200))
+            .await?;
+        let entries: Vec<Value> = logs
+            .items
+            .iter()
+            .filter_map(|item| {
+                let kind = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("event");
+                let text = item
+                    .get("text")
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("message"))
+                    .or_else(|| item.get("toolName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if text.is_empty() && kind == "event" {
+                    return None;
+                }
+                let clipped: String = text.chars().take(2000).collect();
+                Some(json!({
+                    "type": kind,
+                    "text": clipped,
+                    "timestamp": item.get("timestamp").or_else(|| item.get("createdAt")).cloned().unwrap_or(Value::Null),
+                }))
+            })
+            .collect();
+        Ok(json!({
+            "run_id": run_id,
+            "agent_id": agent_uuid.to_string(),
+            "read_only": true,
+            "entries": entries,
+        }))
+    }
+
     pub fn new(deps: ControllerDeps) -> Self {
         let land_dry_run_github = deps.config.land_dry_run.then(|| {
             Arc::new(crate::land_dry_run::DryRunGitHub::new(
@@ -2832,9 +2955,13 @@ impl Controller {
             "bootstrap_verification" => self.rpc_bootstrap_verification(&request).await,
             "mark_lessons_consolidated" => self.rpc_mark_lessons_consolidated(&request).await,
             "attach_session" => self.rpc_attach_session(&request).await,
+            "reply_run_question" => self.rpc_reply_run_question(&request).await,
             "cancel" => {
                 let run_id = req_str(&request, "run_id")?;
                 self.deps.db.request_cancel(run_id.to_owned()).await?;
+                if let Ok(run_uuid) = Uuid::parse_str(run_id) {
+                    let _ = self.deps.paseo.stop_run(run_uuid).await;
+                }
                 Ok(
                     json!({ "message": "Stop requested. The controller will stop the active process." }),
                 )
@@ -5261,6 +5388,14 @@ impl Controller {
         if request.get("handoffId").is_some() || request.get("handoff_id").is_some() {
             bail!("Buzz handoffs require verified intake");
         }
+        crate::paseo_origin::reject_untrusted_origin_fields(request)
+            .map_err(|err| anyhow!("{err}"))?;
+        let verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin> = request
+            .get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD)
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|err| anyhow!("Invalid verified Paseo origin payload: {err}"))?;
         let target_id = req_str(request, "target_id")?.trim().to_owned();
         let title = req_str(request, "title")?.trim().to_owned();
         let instructions = req_str(request, "instructions")?.trim().to_owned();
@@ -5282,6 +5417,82 @@ impl Controller {
             .map(ToOwned::to_owned)
             .or_else(|| Some(default_kind.to_owned()));
 
+        if let Some(origin) = verified_origin {
+            if title.is_empty() || title.chars().count() > 240 {
+                bail!("Title is required and must be at most 240 characters.");
+            }
+            if instructions.len() < 20 || instructions.len() > 65_536 {
+                bail!(
+                    "Add expected behavior and acceptance criteria (20 to 65536 bytes) before queuing."
+                );
+            }
+            let registry = self.deps.config.load_registry();
+            let profile = registry
+                .targets
+                .get(&target_id)
+                .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+            let ids = TrackerlessIds::fresh("PA");
+            let run_id = ids.run.to_string();
+            let synthetic_issue_id = synthetic_trackerless_issue_id(ids.issue);
+            let identifier = match requested_identifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ident) => {
+                    validate_trackerless_identifier(ident)?;
+                    ident.to_owned()
+                }
+                None => format!("{}-{}", ids.prefix, &run_id[..8]),
+            };
+            let fingerprint = trackerless_fingerprint(&target_id, &title, &instructions);
+            let bound = self
+                .deps
+                .db
+                .insert_run_with_paseo_binding(
+                    InsertRunRequest {
+                        run_id: Some(run_id),
+                        issue_id: synthetic_issue_id,
+                        identifier,
+                        title,
+                        instructions,
+                        fingerprint,
+                        target_id: target_id.clone(),
+                        profile_hash: profile.digest(),
+                        stage_id: String::new(),
+                        stage_hash: None,
+                        stage_spec: None,
+                        task_spec,
+                        feedback_parent: None,
+                        attach_kind,
+                        initial_stage: "queued".to_owned(),
+                        initial_summary: "Queued directly by the Paseo assistant.".to_owned(),
+                    },
+                    order_up_db::CreatePaseoBindingRequest {
+                        owner: origin.owner,
+                        paseo_server_id: origin.server_id,
+                        conversation_agent_id: origin.conversation_agent_id,
+                        workspace_id: origin.workspace_id,
+                        submission_id: origin.submission_id,
+                        mode: "managed".to_owned(),
+                    },
+                )
+                .await?;
+            return Ok(json!({
+                "run_id": bound.run_id,
+                "identifier": bound.identifier,
+                "target_id": target_id,
+                "stage": bound.stage,
+                "order_id": bound.order_id,
+                "deduplicated": bound.deduplicated,
+                "paseo_binding": bound.binding,
+                "message": if bound.deduplicated {
+                    "Submission already queued for this conversation."
+                } else {
+                    "Queued for the order up controller."
+                },
+            }));
+        }
+
         let (outcome, identifier) = self
             .enqueue_trackerless_run(
                 &target_id,
@@ -5301,6 +5512,7 @@ impl Controller {
             "target_id": target_id,
             "stage": "queued",
             "order_id": outcome.order_id,
+            "deduplicated": false,
             "message": "Queued for the order up controller.",
         }))
     }
@@ -5730,6 +5942,14 @@ impl Controller {
     /// `coding` so `step_observe_coder` drives packaging, CI verification, independent
     /// review, and follow-up repair rounds automatically.
     async fn rpc_attach_session(&self, request: &Value) -> Result<Value> {
+        crate::paseo_origin::reject_untrusted_origin_fields(request)
+            .map_err(|err| anyhow!("{err}"))?;
+        let verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin> = request
+            .get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD)
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|err| anyhow!("Invalid verified Paseo origin payload: {err}"))?;
         let target_id = req_str(request, "target_id")?.trim().to_owned();
         let title = req_str(request, "title")?.trim().to_owned();
         let instructions = req_str(request, "instructions")?.trim().to_owned();
@@ -5900,35 +6120,88 @@ impl Controller {
             });
 
         let fingerprint = trackerless_fingerprint(&target_id, &title, &instructions);
-        let outcome = self
-            .deps
-            .db
-            .insert_run(InsertRunRequest {
-                run_id: Some(run_id.clone()),
-                issue_id: synthetic_issue_id,
-                identifier: identifier.clone(),
-                title,
-                instructions,
-                fingerprint,
-                target_id: target_id.clone(),
-                profile_hash: profile.digest(),
-                stage_id: String::new(),
-                stage_hash: Some(stage_hash.clone()),
-                stage_spec: None,
-                task_spec: None,
-                feedback_parent: None,
-                attach_kind,
-                initial_stage: "coding".to_owned(),
-                initial_summary: format!(
-                    "Attached to Paseo session `{agent_uuid}` ({provider}). Watching for completion."
-                ),
-            })
-            .await?;
+        let run_req = InsertRunRequest {
+            run_id: Some(run_id.clone()),
+            issue_id: synthetic_issue_id,
+            identifier: identifier.clone(),
+            title,
+            instructions,
+            fingerprint,
+            target_id: target_id.clone(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: Some(stage_hash.clone()),
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind,
+            initial_stage: "coding".to_owned(),
+            initial_summary: format!(
+                "Attached to Paseo session `{agent_uuid}` ({provider}). Watching for completion."
+            ),
+        };
+        let (
+            final_run_id,
+            final_identifier,
+            final_stage,
+            final_order_id,
+            deduplicated,
+            binding_out,
+        ) = if let Some(origin) = verified_origin {
+            let bound = self
+                .deps
+                .db
+                .insert_run_with_paseo_binding(
+                    run_req,
+                    order_up_db::CreatePaseoBindingRequest {
+                        owner: origin.owner,
+                        paseo_server_id: origin.server_id,
+                        conversation_agent_id: origin.conversation_agent_id,
+                        workspace_id: origin.workspace_id,
+                        submission_id: origin.submission_id,
+                        mode: "attached".to_owned(),
+                    },
+                )
+                .await?;
+            if bound.deduplicated {
+                let _ = std::fs::remove_dir_all(self.deps.config.state.join("work").join(&run_id));
+                return Ok(json!({
+                    "run_id": bound.run_id,
+                    "identifier": bound.identifier,
+                    "target_id": target_id,
+                    "stage": bound.stage,
+                    "agent_id": agent_uuid.to_string(),
+                    "base": base,
+                    "order_id": bound.order_id,
+                    "deduplicated": true,
+                    "paseo_binding": bound.binding,
+                    "message": "Attached session already recorded for this submission.",
+                }));
+            }
+            (
+                bound.run_id,
+                bound.identifier,
+                bound.stage,
+                bound.order_id,
+                false,
+                Some(bound.binding),
+            )
+        } else {
+            let outcome = self.deps.db.insert_run(run_req).await?;
+            (
+                outcome.run_id,
+                identifier,
+                "coding".to_owned(),
+                outcome.order_id,
+                false,
+                None,
+            )
+        };
 
         self.deps
             .db
             .update_run_fields(order_up_db::UpdateRunFieldsRequest {
-                run_id: outcome.run_id.clone(),
+                run_id: final_run_id.clone(),
                 base: Some(base.clone()),
                 stage_hash: Some(stage_hash),
                 agent_id: Some(agent_uuid.to_string()),
@@ -5942,7 +6215,7 @@ impl Controller {
         self.deps
             .db
             .record_coding_session(order_up_db::RecordCodingSessionRequest {
-                run_id: outcome.run_id.clone(),
+                run_id: final_run_id.clone(),
                 attempt: 1,
                 session: session_uuid.to_string(),
                 base: base.clone(),
@@ -5955,16 +6228,171 @@ impl Controller {
                 coder_family,
             })
             .await?;
+        let _ = self
+            .deps
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: final_run_id.clone(),
+                attempt: 1,
+                role: "implement".to_owned(),
+                session_uuid: session_uuid.to_string(),
+                agent_id: Some(agent_uuid.to_string()),
+                workspace_id: None,
+                provider,
+                model,
+                status: "running".to_owned(),
+                outcome: Some("attached".to_owned()),
+            })
+            .await;
 
         Ok(json!({
-            "run_id": outcome.run_id,
-            "identifier": identifier,
+            "run_id": final_run_id,
+            "identifier": final_identifier,
             "target_id": target_id,
-            "stage": "coding",
+            "stage": final_stage,
             "agent_id": agent_uuid.to_string(),
             "base": base,
-            "order_id": outcome.order_id,
+            "order_id": final_order_id,
+            "deduplicated": deduplicated,
+            "paseo_binding": binding_out,
             "message": "Attached session to order up.",
+        }))
+    }
+
+    /// Deliver an owner's answer to a pending worker question tied to `(run_id, attempt, question_id)`.
+    /// Re-validates owner, current attempt, and pending state; rejects stale or duplicate answers
+    /// without side effects; never enqueues a second task or implies release approval.
+    async fn rpc_reply_run_question(&self, request: &Value) -> Result<Value> {
+        let run_id = req_str(request, "run_id")?.trim().to_owned();
+        let question_id = req_str(request, "question_id")?.trim().to_owned();
+        let attempt = request
+            .get("attempt")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing attempt number for question reply."))?;
+        let answer = req_str(request, "answer")?.trim().to_owned();
+        if answer.is_empty() || answer.chars().count() > 12_000 {
+            bail!("Answer must be between 1 and 12,000 characters.");
+        }
+        let reply_id = request
+            .get("reply_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        // Never accept an untrusted owner override from a caller; if an explicit
+        // owner field is supplied it must match the configured controller owner.
+        let owner = match request
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(supplied) if supplied != self.deps.config.owner => {
+                return Err(order_up_db::OrderWriteError::Domain(
+                    order_up_core::OrderUpError::Conflict(
+                        "Only the configured run owner can answer this question.".to_owned(),
+                    ),
+                )
+                .into());
+            }
+            _ => self.deps.config.owner.clone(),
+        };
+
+        let outcome = self
+            .deps
+            .db
+            .answer_run_question(order_up_db::AnswerRunQuestionRequest {
+                run_id: run_id.clone(),
+                attempt,
+                question_id: question_id.clone(),
+                owner,
+                answer: answer.clone(),
+                reply_id,
+            })
+            .await?;
+
+        let worker_prompt = format!(
+            "Owner answer to your question ({}):\n\n{}\n\n\
+             Continue the current task using this answer. Do not treat this reply as merge or production release approval.",
+            outcome.question.prompt.chars().take(400).collect::<String>(),
+            answer
+        );
+        let mut delivery_mode = "recorded";
+        if outcome.run_stage == "needs_you" {
+            let resumed = if let Some(worker_uuid) = outcome
+                .worker_agent_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                if self
+                    .deps
+                    .paseo
+                    .send_agent(worker_uuid, &worker_prompt)
+                    .await
+                    .is_ok()
+                {
+                    let _ = self
+                        .deps
+                        .db
+                        .update_worker_session_by_agent(
+                            run_id.clone(),
+                            attempt,
+                            "implement".to_owned(),
+                            worker_uuid.to_string(),
+                            "running".to_owned(),
+                            Some("answered".to_owned()),
+                        )
+                        .await;
+                    let _ = self
+                        .deps
+                        .db
+                        .record_run_event(order_up_db::RecordRunEventRequest {
+                            run_id: run_id.clone(),
+                            stage: "coding".to_owned(),
+                            summary: "Owner answered question; worker resumed.".to_owned(),
+                            stamp: None,
+                            notice: None,
+                            emit_outbox: false,
+                        })
+                        .await;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if resumed {
+                delivery_mode = "resumed_worker";
+            } else if let Some(run) = self.deps.db.read_handle().run_by_id(&run_id).await? {
+                let registry = self.deps.config.load_registry();
+                if let Some(profile) = registry.targets.get(&run.target_id) {
+                    if self
+                        .deps
+                        .db
+                        .queue_retry(
+                            run.id.clone(),
+                            self.deps.config.limits.max_attempts as i64,
+                            profile.digest(),
+                            run.fingerprint.clone(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        delivery_mode = "requeued_with_answer";
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "run_id": run_id,
+            "attempt": attempt,
+            "question_id": question_id,
+            "delivered": true,
+            "delivery_mode": delivery_mode,
+            "release_approval": false,
+            "message": "Reply delivered to the active worker. Replies never enqueue a second task or approve releases.",
         }))
     }
 

@@ -1,0 +1,1385 @@
+//! Durable Paseo originating-conversation bindings, worker session inventory,
+//! per-attempt questions, and sequenced thread events (`0027`).
+//!
+//! Order Up owns all run state. The Paseo plugin renders one live card per bound
+//! run using [`RunThreadSnapshot`] plus sequenced [`RunThreadEvent`] items, records
+//! questions and final outcomes once in conversation history, and routes replies
+//! strictly through [`answer_run_question`].
+
+use order_up_core::model::RunRow;
+use order_up_core::{format_utc_seconds, OrderUpError, Result};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqliteConnection};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::controller_store::{ControllerStore, InsertRunRequest, TERMINAL_STAGES};
+use crate::store::OrderUpReadStore;
+
+fn db_err(err: sqlx::Error) -> OrderUpError {
+    OrderUpError::Database(err.to_string())
+}
+
+/// Binding linking an Order Up run to the originating Paseo conversation that
+/// submitted it. `workspace_id` is retained only as navigation context; the
+/// conversation is addressed strictly by `conversation_agent_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPaseoBinding {
+    pub run_id: String,
+    pub owner: String,
+    pub paseo_server_id: String,
+    pub conversation_agent_id: String,
+    pub workspace_id: Option<String>,
+    pub submission_id: String,
+    /// `"managed"` (default `enqueue_run`) or `"attached"` (`attach_session`).
+    pub mode: String,
+    pub background_workspace_id: Option<String>,
+    pub background_workspace_cwd: Option<String>,
+    pub card_message_id: Option<String>,
+    pub parent_unavailable: bool,
+    pub parent_unavailable_reason: Option<String>,
+    pub created: String,
+    pub updated: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePaseoBindingRequest {
+    pub owner: String,
+    pub paseo_server_id: String,
+    pub conversation_agent_id: String,
+    pub workspace_id: Option<String>,
+    pub submission_id: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertBoundRunOutcome {
+    pub run_id: String,
+    pub identifier: String,
+    pub stage: String,
+    pub order_id: Option<String>,
+    pub deduplicated: bool,
+    pub binding: RunPaseoBinding,
+}
+
+/// One worker session launched (or attached) for a run attempt and role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunWorkerSession {
+    pub run_id: String,
+    pub attempt: i64,
+    pub role: String,
+    pub session_uuid: String,
+    pub agent_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub outcome: Option<String>,
+    pub started: String,
+    pub finished: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordWorkerSessionRequest {
+    pub run_id: String,
+    pub attempt: i64,
+    pub role: String,
+    pub session_uuid: String,
+    pub agent_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub outcome: Option<String>,
+}
+
+/// One pending, answered, superseded, or cancelled worker question tied to a
+/// specific `(run_id, attempt)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunQuestion {
+    pub question_id: String,
+    pub run_id: String,
+    pub attempt: i64,
+    pub worker_agent_id: Option<String>,
+    pub prompt: String,
+    pub status: String,
+    pub answer: Option<String>,
+    pub answered_by: Option<String>,
+    pub answered_at: Option<String>,
+    pub reply_id: Option<String>,
+    pub created: String,
+    pub updated: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRunQuestionRequest {
+    pub question_id: Option<String>,
+    pub run_id: String,
+    pub attempt: i64,
+    pub worker_agent_id: Option<String>,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerRunQuestionRequest {
+    pub run_id: String,
+    pub attempt: i64,
+    pub question_id: String,
+    pub owner: String,
+    pub answer: String,
+    pub reply_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerRunQuestionOutcome {
+    pub question: RunQuestion,
+    pub run_stage: String,
+    pub worker_agent_id: Option<String>,
+}
+
+/// Ordered, deduplicated thread event for card reconciliation and one-time
+/// conversation history notices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunThreadEvent {
+    pub run_id: String,
+    pub seq: i64,
+    pub event_id: String,
+    pub attempt: i64,
+    pub kind: String,
+    pub stage: String,
+    pub summary: String,
+    pub payload_json: String,
+    pub record_in_history: bool,
+    pub delivered_to_chat: bool,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendRunThreadEventRequest {
+    pub run_id: String,
+    pub event_id: String,
+    pub attempt: i64,
+    pub kind: String,
+    pub stage: String,
+    pub summary: String,
+    pub payload_json: String,
+    pub record_in_history: bool,
+}
+
+/// Complete live card snapshot for one Paseo-bound run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunThreadSnapshot {
+    pub binding: RunPaseoBinding,
+    pub run_id: String,
+    pub identifier: String,
+    pub target_id: String,
+    pub title: String,
+    pub stage: String,
+    pub attempt: i64,
+    pub summary: String,
+    pub pr_url: Option<String>,
+    pub pr_is_draft: bool,
+    pub published_branch: Option<String>,
+    pub checks_status: Option<String>,
+    pub review_status: Option<String>,
+    pub next_actions: Vec<String>,
+    pub pending_question: Option<RunQuestion>,
+    pub attempts: Vec<RunWorkerSession>,
+    pub events: Vec<RunThreadEvent>,
+    pub latest_seq: i64,
+    pub updated: String,
+}
+
+fn binding_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RunPaseoBinding> {
+    Ok(RunPaseoBinding {
+        run_id: row.try_get("run_id").map_err(db_err)?,
+        owner: row.try_get("owner").map_err(db_err)?,
+        paseo_server_id: row.try_get("paseo_server_id").map_err(db_err)?,
+        conversation_agent_id: row.try_get("conversation_agent_id").map_err(db_err)?,
+        workspace_id: row.try_get("workspace_id").map_err(db_err)?,
+        submission_id: row.try_get("submission_id").map_err(db_err)?,
+        mode: row.try_get("mode").map_err(db_err)?,
+        background_workspace_id: row.try_get("background_workspace_id").map_err(db_err)?,
+        background_workspace_cwd: row.try_get("background_workspace_cwd").map_err(db_err)?,
+        card_message_id: row.try_get("card_message_id").map_err(db_err)?,
+        parent_unavailable: row
+            .try_get::<i64, _>("parent_unavailable")
+            .map_err(db_err)?
+            != 0,
+        parent_unavailable_reason: row.try_get("parent_unavailable_reason").map_err(db_err)?,
+        created: row.try_get("created").map_err(db_err)?,
+        updated: row.try_get("updated").map_err(db_err)?,
+    })
+}
+
+fn worker_session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RunWorkerSession> {
+    Ok(RunWorkerSession {
+        run_id: row.try_get("run_id").map_err(db_err)?,
+        attempt: row.try_get("attempt").map_err(db_err)?,
+        role: row.try_get("role").map_err(db_err)?,
+        session_uuid: row.try_get("session_uuid").map_err(db_err)?,
+        agent_id: row.try_get("agent_id").map_err(db_err)?,
+        workspace_id: row.try_get("workspace_id").map_err(db_err)?,
+        provider: row.try_get("provider").map_err(db_err)?,
+        model: row.try_get("model").map_err(db_err)?,
+        status: row.try_get("status").map_err(db_err)?,
+        outcome: row.try_get("outcome").map_err(db_err)?,
+        started: row.try_get("started").map_err(db_err)?,
+        finished: row.try_get("finished").map_err(db_err)?,
+    })
+}
+
+fn question_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RunQuestion> {
+    Ok(RunQuestion {
+        question_id: row.try_get("question_id").map_err(db_err)?,
+        run_id: row.try_get("run_id").map_err(db_err)?,
+        attempt: row.try_get("attempt").map_err(db_err)?,
+        worker_agent_id: row.try_get("worker_agent_id").map_err(db_err)?,
+        prompt: row.try_get("prompt").map_err(db_err)?,
+        status: row.try_get("status").map_err(db_err)?,
+        answer: row.try_get("answer").map_err(db_err)?,
+        answered_by: row.try_get("answered_by").map_err(db_err)?,
+        answered_at: row.try_get("answered_at").map_err(db_err)?,
+        reply_id: row.try_get("reply_id").map_err(db_err)?,
+        created: row.try_get("created").map_err(db_err)?,
+        updated: row.try_get("updated").map_err(db_err)?,
+    })
+}
+
+fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RunThreadEvent> {
+    Ok(RunThreadEvent {
+        run_id: row.try_get("run_id").map_err(db_err)?,
+        seq: row.try_get("seq").map_err(db_err)?,
+        event_id: row.try_get("event_id").map_err(db_err)?,
+        attempt: row.try_get("attempt").map_err(db_err)?,
+        kind: row.try_get("kind").map_err(db_err)?,
+        stage: row.try_get("stage").map_err(db_err)?,
+        summary: row.try_get("summary").map_err(db_err)?,
+        payload_json: row.try_get("payload_json").map_err(db_err)?,
+        record_in_history: row.try_get::<i64, _>("record_in_history").map_err(db_err)? != 0,
+        delivered_to_chat: row.try_get::<i64, _>("delivered_to_chat").map_err(db_err)? != 0,
+        created: row.try_get("created").map_err(db_err)?,
+    })
+}
+
+/// Classify a run stage transition into `(thread_event_kind, record_in_history)`.
+pub fn classify_stage_thread_event(stage: &str, notice: Option<&str>) -> (&'static str, bool) {
+    match notice {
+        Some("worker_missing_result") => return ("worker_missing_result", true),
+        Some("background_workspace_error") => return ("background_workspace_error", true),
+        Some("question") => return ("question", true),
+        Some("review_changes") | Some("review_revision") => return ("review_changes", false),
+        Some("retry") => return ("retry", false),
+        _ => {}
+    }
+    match stage {
+        "queued" | "claiming" | "preparing" => ("queued", false),
+        "coding" | "packaging" => ("coding", false),
+        "verification_queued" | "verifying" => ("verifying", false),
+        "review_queued" | "reviewing" => ("reviewing", false),
+        "publish_queued" | "publishing" | "publication_retry" => ("publishing", false),
+        "ready" | "pr_open" => ("ready", true),
+        "done" | "merged" | "closed" => ("merged", true),
+        "failed" | "interrupted" | "publication_attention" => ("failed", true),
+        "cancelled" => ("cancelled", true),
+        "needs_you" => ("needs_input", true),
+        _ => ("progress", false),
+    }
+}
+
+/// Atomically persist a new run together with its originating Paseo chat binding
+/// and initial `seq = 1` event, or deduplicate and return the existing run when
+/// `(owner, paseo_server_id, conversation_agent_id, submission_id)` was already
+/// persisted.
+pub async fn insert_run_with_paseo_binding(
+    controller: &ControllerStore,
+    conn: &mut SqliteConnection,
+    run_req: &InsertRunRequest,
+    binding_req: &CreatePaseoBindingRequest,
+    now: OffsetDateTime,
+) -> Result<InsertBoundRunOutcome> {
+    if let Some(existing) = lookup_binding_by_submission(
+        conn,
+        &binding_req.owner,
+        &binding_req.paseo_server_id,
+        &binding_req.conversation_agent_id,
+        &binding_req.submission_id,
+    )
+    .await?
+    {
+        let read = OrderUpReadStore;
+        let run = read
+            .run_by_id(conn, &existing.run_id)
+            .await?
+            .ok_or_else(|| {
+                OrderUpError::Database(format!(
+                    "binding references missing run `{}`",
+                    existing.run_id
+                ))
+            })?;
+        return Ok(InsertBoundRunOutcome {
+            run_id: run.id,
+            identifier: run.identifier,
+            stage: run.stage,
+            order_id: run.order_id,
+            deduplicated: true,
+            binding: existing,
+        });
+    }
+
+    let outcome = controller.insert_run(conn, run_req, now).await?;
+    let stamp = format_utc_seconds(now);
+    let mode = if binding_req.mode == "attached" {
+        "attached"
+    } else {
+        "managed"
+    };
+
+    sqlx::query(
+        "INSERT INTO run_paseo_bindings (
+            run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+            submission_id, mode, created, updated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&outcome.run_id)
+    .bind(&binding_req.owner)
+    .bind(&binding_req.paseo_server_id)
+    .bind(&binding_req.conversation_agent_id)
+    .bind(&binding_req.workspace_id)
+    .bind(&binding_req.submission_id)
+    .bind(mode)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let initial_kind = if mode == "attached" {
+        "coding"
+    } else {
+        "queued"
+    };
+    let initial_summary = if run_req.initial_summary.trim().is_empty() {
+        if mode == "attached" {
+            "Attached existing coding session.".to_owned()
+        } else {
+            "Queued for Order Up.".to_owned()
+        }
+    } else {
+        run_req.initial_summary.clone()
+    };
+    let _ = append_run_thread_event(
+        conn,
+        &AppendRunThreadEventRequest {
+            run_id: outcome.run_id.clone(),
+            event_id: format!("run:{}:att:1:{initial_kind}", outcome.run_id),
+            attempt: 1,
+            kind: initial_kind.to_owned(),
+            stage: run_req.initial_stage.clone(),
+            summary: initial_summary,
+            payload_json: serde_json::json!({
+                "mode": mode,
+                "submission_id": binding_req.submission_id,
+            })
+            .to_string(),
+            record_in_history: false,
+        },
+        now,
+    )
+    .await?;
+
+    let binding = binding_for_run(conn, &outcome.run_id)
+        .await?
+        .ok_or_else(|| OrderUpError::Database("failed to read inserted Paseo binding".into()))?;
+    Ok(InsertBoundRunOutcome {
+        run_id: outcome.run_id,
+        identifier: run_req.identifier.clone(),
+        stage: run_req.initial_stage.clone(),
+        order_id: outcome.order_id,
+        deduplicated: false,
+        binding,
+    })
+}
+
+pub async fn lookup_binding_by_submission(
+    conn: &mut SqliteConnection,
+    owner: &str,
+    paseo_server_id: &str,
+    conversation_agent_id: &str,
+    submission_id: &str,
+) -> Result<Option<RunPaseoBinding>> {
+    let row = sqlx::query(
+        "SELECT run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+                submission_id, mode, background_workspace_id, background_workspace_cwd,
+                card_message_id, parent_unavailable, parent_unavailable_reason, created, updated
+         FROM run_paseo_bindings
+         WHERE owner = ? AND paseo_server_id = ? AND conversation_agent_id = ? AND submission_id = ?",
+    )
+    .bind(owner)
+    .bind(paseo_server_id)
+    .bind(conversation_agent_id)
+    .bind(submission_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(binding_from_row).transpose()
+}
+
+pub async fn binding_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Option<RunPaseoBinding>> {
+    let row = sqlx::query(
+        "SELECT run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+                submission_id, mode, background_workspace_id, background_workspace_cwd,
+                card_message_id, parent_unavailable, parent_unavailable_reason, created, updated
+         FROM run_paseo_bindings
+         WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(binding_from_row).transpose()
+}
+
+pub async fn bindings_for_server(
+    conn: &mut SqliteConnection,
+    paseo_server_id: Option<&str>,
+    conversation_agent_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<RunPaseoBinding>> {
+    let limit = limit.clamp(1, 200);
+    let rows = match (paseo_server_id, conversation_agent_id) {
+        (Some(server), Some(conv)) => {
+            sqlx::query(
+                "SELECT run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+                        submission_id, mode, background_workspace_id, background_workspace_cwd,
+                        card_message_id, parent_unavailable, parent_unavailable_reason, created, updated
+                 FROM run_paseo_bindings
+                 WHERE paseo_server_id = ? AND conversation_agent_id = ?
+                 ORDER BY updated DESC, created DESC
+                 LIMIT ?",
+            )
+            .bind(server)
+            .bind(conv)
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?
+        }
+        (Some(server), None) => {
+            sqlx::query(
+                "SELECT run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+                        submission_id, mode, background_workspace_id, background_workspace_cwd,
+                        card_message_id, parent_unavailable, parent_unavailable_reason, created, updated
+                 FROM run_paseo_bindings
+                 WHERE paseo_server_id = ?
+                 ORDER BY updated DESC, created DESC
+                 LIMIT ?",
+            )
+            .bind(server)
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?
+        }
+        (None, Some(conv)) => {
+            sqlx::query(
+                "SELECT run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+                        submission_id, mode, background_workspace_id, background_workspace_cwd,
+                        card_message_id, parent_unavailable, parent_unavailable_reason, created, updated
+                 FROM run_paseo_bindings
+                 WHERE conversation_agent_id = ?
+                 ORDER BY updated DESC, created DESC
+                 LIMIT ?",
+            )
+            .bind(conv)
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?
+        }
+        (None, None) => {
+            sqlx::query(
+                "SELECT run_id, owner, paseo_server_id, conversation_agent_id, workspace_id,
+                        submission_id, mode, background_workspace_id, background_workspace_cwd,
+                        card_message_id, parent_unavailable, parent_unavailable_reason, created, updated
+                 FROM run_paseo_bindings
+                 ORDER BY updated DESC, created DESC
+                 LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?
+        }
+    };
+    rows.iter().map(binding_from_row).collect()
+}
+
+pub async fn save_run_background_workspace(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    workspace_id: &str,
+    workspace_cwd: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let stamp = format_utc_seconds(now);
+    sqlx::query(
+        "UPDATE run_paseo_bindings
+         SET background_workspace_id = ?, background_workspace_cwd = ?, updated = ?
+         WHERE run_id = ?",
+    )
+    .bind(workspace_id)
+    .bind(workspace_cwd)
+    .bind(&stamp)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub async fn mark_thread_card_placed(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    card_message_id: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let stamp = format_utc_seconds(now);
+    sqlx::query(
+        "UPDATE run_paseo_bindings
+         SET card_message_id = COALESCE(card_message_id, ?),
+             parent_unavailable = 0,
+             parent_unavailable_reason = NULL,
+             updated = ?
+         WHERE run_id = ?",
+    )
+    .bind(card_message_id)
+    .bind(&stamp)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub async fn mark_thread_parent_unavailable(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let stamp = format_utc_seconds(now);
+    let clipped: String = reason.trim().chars().take(500).collect();
+    sqlx::query(
+        "UPDATE run_paseo_bindings
+         SET parent_unavailable = 1,
+             parent_unavailable_reason = ?,
+             updated = ?
+         WHERE run_id = ?",
+    )
+    .bind(&clipped)
+    .bind(&stamp)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub async fn record_worker_session(
+    conn: &mut SqliteConnection,
+    req: &RecordWorkerSessionRequest,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let stamp = format_utc_seconds(now);
+    let finished: Option<&str> = match req.status.as_str() {
+        "done" | "failed" | "cancelled" | "needs_input" => Some(stamp.as_str()),
+        _ => None,
+    };
+    sqlx::query(
+        "INSERT INTO run_worker_sessions (
+            run_id, attempt, role, session_uuid, agent_id, workspace_id,
+            provider, model, status, outcome, started, finished
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, attempt, role, session_uuid) DO UPDATE SET
+            agent_id = COALESCE(excluded.agent_id, run_worker_sessions.agent_id),
+            workspace_id = COALESCE(excluded.workspace_id, run_worker_sessions.workspace_id),
+            provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE run_worker_sessions.provider END,
+            model = CASE WHEN excluded.model != '' THEN excluded.model ELSE run_worker_sessions.model END,
+            status = excluded.status,
+            outcome = COALESCE(excluded.outcome, run_worker_sessions.outcome),
+            finished = COALESCE(excluded.finished, run_worker_sessions.finished)",
+    )
+    .bind(&req.run_id)
+    .bind(req.attempt)
+    .bind(&req.role)
+    .bind(&req.session_uuid)
+    .bind(&req.agent_id)
+    .bind(&req.workspace_id)
+    .bind(&req.provider)
+    .bind(&req.model)
+    .bind(&req.status)
+    .bind(&req.outcome)
+    .bind(&stamp)
+    .bind(finished)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_worker_session_by_agent(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    role: &str,
+    agent_id: &str,
+    status: &str,
+    outcome: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let stamp = format_utc_seconds(now);
+    let finished: Option<&str> = match status {
+        "done" | "failed" | "cancelled" | "needs_input" => Some(stamp.as_str()),
+        _ => None,
+    };
+    sqlx::query(
+        "UPDATE run_worker_sessions
+         SET status = ?,
+             outcome = COALESCE(?, outcome),
+             finished = COALESCE(?, finished)
+         WHERE run_id = ? AND attempt = ? AND role = ? AND agent_id = ?",
+    )
+    .bind(status)
+    .bind(outcome)
+    .bind(finished)
+    .bind(run_id)
+    .bind(attempt)
+    .bind(role)
+    .bind(agent_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub async fn worker_sessions_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Vec<RunWorkerSession>> {
+    let rows = sqlx::query(
+        "SELECT run_id, attempt, role, session_uuid, agent_id, workspace_id,
+                provider, model, status, outcome, started, finished
+         FROM run_worker_sessions
+         WHERE run_id = ?
+         ORDER BY attempt ASC, started ASC, role ASC",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    rows.iter().map(worker_session_from_row).collect()
+}
+
+pub async fn worker_session_belongs_to_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    agent_id: &str,
+) -> Result<bool> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM run_worker_sessions WHERE run_id = ? AND agent_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(agent_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if found.is_some() {
+        return Ok(true);
+    }
+    let from_coding: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM coding_sessions WHERE run_id = ? AND agent_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(agent_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if from_coding.is_some() {
+        return Ok(true);
+    }
+    let from_review: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM review_handles rh
+         JOIN rounds r ON r.id = rh.round_id
+         WHERE r.run_id = ? AND rh.agent_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(agent_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(from_review.is_some())
+}
+
+pub async fn append_run_thread_event(
+    conn: &mut SqliteConnection,
+    req: &AppendRunThreadEventRequest,
+    now: OffsetDateTime,
+) -> Result<Option<RunThreadEvent>> {
+    let existing: Option<sqlx::sqlite::SqliteRow> = sqlx::query(
+        "SELECT run_id, seq, event_id, attempt, kind, stage, summary, payload_json,
+                record_in_history, delivered_to_chat, created
+         FROM run_thread_events
+         WHERE event_id = ?",
+    )
+    .bind(&req.event_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if existing.is_some() {
+        return Ok(None);
+    }
+
+    let next_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_thread_events WHERE run_id = ?",
+    )
+    .bind(&req.run_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let stamp = format_utc_seconds(now);
+    let clipped_summary: String = req.summary.trim().chars().take(2000).collect();
+    sqlx::query(
+        "INSERT OR IGNORE INTO run_thread_events (
+            run_id, seq, event_id, attempt, kind, stage, summary,
+            payload_json, record_in_history, delivered_to_chat, created
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+    )
+    .bind(&req.run_id)
+    .bind(next_seq)
+    .bind(&req.event_id)
+    .bind(req.attempt)
+    .bind(&req.kind)
+    .bind(&req.stage)
+    .bind(&clipped_summary)
+    .bind(&req.payload_json)
+    .bind(i64::from(req.record_in_history))
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    sqlx::query("UPDATE run_paseo_bindings SET updated = ? WHERE run_id = ?")
+        .bind(&stamp)
+        .bind(&req.run_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+    let row = sqlx::query(
+        "SELECT run_id, seq, event_id, attempt, kind, stage, summary, payload_json,
+                record_in_history, delivered_to_chat, created
+         FROM run_thread_events
+         WHERE event_id = ?",
+    )
+    .bind(&req.event_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(event_from_row).transpose()
+}
+
+pub async fn mark_thread_events_delivered(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    event_ids: &[String],
+    now: OffsetDateTime,
+) -> Result<usize> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let stamp = format_utc_seconds(now);
+    let mut updated = 0usize;
+    for event_id in event_ids {
+        let res = sqlx::query(
+            "UPDATE run_thread_events
+             SET delivered_to_chat = 1
+             WHERE run_id = ? AND event_id = ? AND delivered_to_chat = 0",
+        )
+        .bind(run_id)
+        .bind(event_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        updated += res.rows_affected() as usize;
+    }
+    if updated > 0 {
+        sqlx::query("UPDATE run_paseo_bindings SET updated = ? WHERE run_id = ?")
+            .bind(&stamp)
+            .bind(run_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(updated)
+}
+
+pub async fn thread_events_since(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<RunThreadEvent>> {
+    let rows = sqlx::query(
+        "SELECT run_id, seq, event_id, attempt, kind, stage, summary, payload_json,
+                record_in_history, delivered_to_chat, created
+         FROM run_thread_events
+         WHERE run_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?",
+    )
+    .bind(run_id)
+    .bind(after_seq)
+    .bind(limit.clamp(1, 500))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    rows.iter().map(event_from_row).collect()
+}
+
+/// Record a new pending question for `(run_id, attempt)`, superseding any older
+/// pending questions for the run, and emit a `record_in_history = true` thread
+/// event tied to `question_id`.
+pub async fn create_run_question(
+    conn: &mut SqliteConnection,
+    req: &CreateRunQuestionRequest,
+    now: OffsetDateTime,
+) -> Result<RunQuestion> {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() || prompt.chars().count() > 8_000 {
+        return Err(OrderUpError::InvalidInput(
+            "Question prompt must be between 1 and 8,000 characters.".to_owned(),
+        ));
+    }
+    let stamp = format_utc_seconds(now);
+    // Avoid duplicating an identical pending question on the exact same attempt.
+    if let Some(existing) = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE run_id = ? AND attempt = ? AND status = 'pending' AND prompt = ?
+         LIMIT 1",
+    )
+    .bind(&req.run_id)
+    .bind(req.attempt)
+    .bind(prompt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    {
+        return question_from_row(&existing);
+    }
+
+    sqlx::query(
+        "UPDATE run_questions
+         SET status = 'superseded', updated = ?
+         WHERE run_id = ? AND status = 'pending'",
+    )
+    .bind(&stamp)
+    .bind(&req.run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let question_id = req
+        .question_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    sqlx::query(
+        "INSERT INTO run_questions (
+            question_id, run_id, attempt, worker_agent_id, prompt, status, created, updated
+        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+    )
+    .bind(&question_id)
+    .bind(&req.run_id)
+    .bind(req.attempt)
+    .bind(&req.worker_agent_id)
+    .bind(prompt)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let _ = append_run_thread_event(
+        conn,
+        &AppendRunThreadEventRequest {
+            run_id: req.run_id.clone(),
+            event_id: format!(
+                "run:{}:att:{}:question:{}",
+                req.run_id, req.attempt, question_id
+            ),
+            attempt: req.attempt,
+            kind: "question".to_owned(),
+            stage: "needs_you".to_owned(),
+            summary: prompt.to_owned(),
+            payload_json: serde_json::json!({
+                "question_id": question_id,
+                "attempt": req.attempt,
+                "worker_agent_id": req.worker_agent_id,
+            })
+            .to_string(),
+            record_in_history: true,
+        },
+        now,
+    )
+    .await?;
+
+    let row = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE question_id = ?",
+    )
+    .bind(&question_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    question_from_row(&row)
+}
+
+/// Supersede or cancel any pending questions for a run (called on retry,
+/// review revision, auto-recovery, or cancellation).
+pub async fn supersede_pending_questions(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    new_status: &str,
+    now: OffsetDateTime,
+) -> Result<usize> {
+    let status = if new_status == "cancelled" {
+        "cancelled"
+    } else {
+        "superseded"
+    };
+    let stamp = format_utc_seconds(now);
+    let res = sqlx::query(
+        "UPDATE run_questions
+         SET status = ?, updated = ?
+         WHERE run_id = ? AND status = 'pending'",
+    )
+    .bind(status)
+    .bind(&stamp)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() as usize)
+}
+
+/// Validate owner, current attempt, and pending status, then atomically record
+/// the answer to a pending worker question. Rejects stale or duplicate answers
+/// with [`OrderUpError::Conflict`] without side effects.
+pub async fn answer_run_question(
+    conn: &mut SqliteConnection,
+    req: &AnswerRunQuestionRequest,
+    now: OffsetDateTime,
+) -> Result<AnswerRunQuestionOutcome> {
+    let answer = req.answer.trim();
+    if answer.is_empty() || answer.chars().count() > 12_000 {
+        return Err(OrderUpError::InvalidInput(
+            "Answer must be between 1 and 12,000 characters.".to_owned(),
+        ));
+    }
+    let read = OrderUpReadStore;
+    let run = read
+        .run_by_id(conn, &req.run_id)
+        .await?
+        .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+
+    if let Some(binding) = binding_for_run(conn, &req.run_id).await? {
+        if binding.owner != req.owner {
+            return Err(OrderUpError::Conflict(
+                "Only the run owner can answer this question.".to_owned(),
+            ));
+        }
+    }
+
+    if run.is_cancelled() || run.stage == "cancelled" {
+        return Err(OrderUpError::Conflict(
+            "This run was cancelled; the question is no longer active.".to_owned(),
+        ));
+    }
+    if run.attempt != req.attempt {
+        return Err(OrderUpError::Conflict(format!(
+            "Stale reply: question was for attempt {}, but run is now on attempt {}.",
+            req.attempt, run.attempt
+        )));
+    }
+
+    let q_row = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE question_id = ? AND run_id = ?",
+    )
+    .bind(&req.question_id)
+    .bind(&req.run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| OrderUpError::NotFound(format!("question `{}` not found", req.question_id)))?;
+    let question = question_from_row(&q_row)?;
+
+    if question.attempt != req.attempt {
+        return Err(OrderUpError::Conflict(
+            "Stale reply: question attempt does not match.".to_owned(),
+        ));
+    }
+    match question.status.as_str() {
+        "pending" => {}
+        "answered" => {
+            return Err(OrderUpError::Conflict(
+                "Duplicate reply: this question was already answered.".to_owned(),
+            ));
+        }
+        "superseded" | "cancelled" => {
+            return Err(OrderUpError::Conflict(format!(
+                "Stale reply: this question was already {}.",
+                question.status
+            )));
+        }
+        other => {
+            return Err(OrderUpError::Conflict(format!(
+                "Question is not pending (status={other})."
+            )));
+        }
+    }
+
+    let stamp = format_utc_seconds(now);
+    let updated = sqlx::query(
+        "UPDATE run_questions
+         SET status = 'answered',
+             answer = ?,
+             answered_by = ?,
+             answered_at = ?,
+             reply_id = ?,
+             updated = ?
+         WHERE question_id = ? AND run_id = ? AND attempt = ? AND status = 'pending'",
+    )
+    .bind(answer)
+    .bind(&req.owner)
+    .bind(&stamp)
+    .bind(&req.reply_id)
+    .bind(&stamp)
+    .bind(&req.question_id)
+    .bind(&req.run_id)
+    .bind(req.attempt)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if updated.rows_affected() == 0 {
+        return Err(OrderUpError::Conflict(
+            "Question is no longer pending.".to_owned(),
+        ));
+    }
+
+    let _ = append_run_thread_event(
+        conn,
+        &AppendRunThreadEventRequest {
+            run_id: req.run_id.clone(),
+            event_id: format!(
+                "run:{}:att:{}:answer:{}",
+                req.run_id, req.attempt, req.question_id
+            ),
+            attempt: req.attempt,
+            kind: "answer".to_owned(),
+            stage: run.stage.clone(),
+            summary: format!(
+                "Owner answered question: {}",
+                answer.chars().take(400).collect::<String>()
+            ),
+            payload_json: serde_json::json!({
+                "question_id": req.question_id,
+                "attempt": req.attempt,
+                "answered_by": req.owner,
+                "release_approval": false,
+            })
+            .to_string(),
+            record_in_history: false,
+        },
+        now,
+    )
+    .await?;
+
+    let fresh_row = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE question_id = ?",
+    )
+    .bind(&req.question_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let fresh = question_from_row(&fresh_row)?;
+    let worker_agent_id = fresh.worker_agent_id.clone().or(run.agent_id.clone());
+
+    Ok(AnswerRunQuestionOutcome {
+        question: fresh,
+        run_stage: run.stage,
+        worker_agent_id,
+    })
+}
+
+pub async fn questions_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Vec<RunQuestion>> {
+    let rows = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE run_id = ?
+         ORDER BY attempt ASC, created ASC",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    rows.iter().map(question_from_row).collect()
+}
+
+pub async fn pending_question_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+) -> Result<Option<RunQuestion>> {
+    let row = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE run_id = ? AND attempt = ? AND status = 'pending'
+         ORDER BY created DESC
+         LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(question_from_row).transpose()
+}
+
+pub async fn answered_questions_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Vec<RunQuestion>> {
+    let rows = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
+                answer, answered_by, answered_at, reply_id, created, updated
+         FROM run_questions
+         WHERE run_id = ? AND status = 'answered' AND answer IS NOT NULL
+         ORDER BY answered_at ASC, created ASC",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    rows.iter().map(question_from_row).collect()
+}
+
+fn derive_next_actions(run: &RunRow, pending_question: Option<&RunQuestion>) -> Vec<String> {
+    let mut actions = Vec::new();
+    if pending_question.is_some() {
+        actions.push("reply".to_owned());
+    }
+    if run.pr_url.is_some() {
+        actions.push("open_pr".to_owned());
+    }
+    actions.push("view_attempts".to_owned());
+    if matches!(run.stage.as_str(), "needs_you" | "failed" | "interrupted")
+        && pending_question.is_none()
+    {
+        actions.push("retry".to_owned());
+    }
+    let cancellable = (!TERMINAL_STAGES.contains(&run.stage.as_str())
+        && !matches!(
+            run.stage.as_str(),
+            "publishing" | "publication_retry" | "publication_attention" | "pr_open"
+        ))
+        || run.stage == "needs_you";
+    if cancellable && !run.is_cancelled() {
+        actions.push("cancel".to_owned());
+    }
+    actions
+}
+
+/// Assemble the complete [`RunThreadSnapshot`] for a bound run.
+pub async fn run_thread_snapshot(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    after_seq: i64,
+) -> Result<Option<RunThreadSnapshot>> {
+    let Some(binding) = binding_for_run(conn, run_id).await? else {
+        return Ok(None);
+    };
+    let read = OrderUpReadStore;
+    let Some(run) = read.run_by_id(conn, run_id).await? else {
+        return Ok(None);
+    };
+    let pending_question = pending_question_for_run(conn, run_id, run.attempt).await?;
+    let mut attempts = worker_sessions_for_run(conn, run_id).await?;
+    // Backfill from `coding_sessions` if a session predates worker_sessions recording.
+    if attempts.is_empty() {
+        let coding_rows = sqlx::query(
+            "SELECT attempt, session, provider, model, agent_id
+             FROM coding_sessions
+             WHERE run_id = ?
+             ORDER BY attempt ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        for row in coding_rows {
+            attempts.push(RunWorkerSession {
+                run_id: run_id.to_owned(),
+                attempt: row.try_get("attempt").map_err(db_err)?,
+                role: "implement".to_owned(),
+                session_uuid: row.try_get("session").map_err(db_err)?,
+                agent_id: row.try_get("agent_id").map_err(db_err)?,
+                workspace_id: binding.background_workspace_id.clone(),
+                provider: row.try_get("provider").map_err(db_err)?,
+                model: row.try_get("model").map_err(db_err)?,
+                status: if run.stage == "coding" {
+                    "running".to_owned()
+                } else {
+                    run.stage.clone()
+                },
+                outcome: None,
+                started: run.created.clone(),
+                finished: None,
+            });
+        }
+    }
+
+    let checks_status: Option<String> = sqlx::query_scalar(
+        "SELECT outcome FROM rounds
+         WHERE run_id = ? AND attempt = ? AND kind IN ('quick', 'full')
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(run.attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .flatten();
+
+    let review_status: Option<String> = sqlx::query_scalar(
+        "SELECT outcome FROM rounds
+         WHERE run_id = ? AND attempt = ? AND kind = 'review'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(run.attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .flatten();
+
+    let events = thread_events_since(conn, run_id, after_seq, 200).await?;
+    let latest_seq: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM run_thread_events WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+
+    let next_actions = derive_next_actions(&run, pending_question.as_ref());
+    // Order Up always opens draft PRs until explicitly merged.
+    let pr_is_draft = run.pr_url.is_some() && !matches!(run.stage.as_str(), "merged" | "done");
+
+    Ok(Some(RunThreadSnapshot {
+        binding,
+        run_id: run.id,
+        identifier: run.identifier,
+        target_id: run.target_id,
+        title: run.title,
+        stage: run.stage,
+        attempt: run.attempt,
+        summary: run.summary,
+        pr_url: run.pr_url,
+        pr_is_draft,
+        published_branch: run.published_branch,
+        checks_status,
+        review_status,
+        next_actions,
+        pending_question,
+        attempts,
+        events,
+        latest_seq,
+        updated: run.updated,
+    }))
+}
+
+/// Automatically emit a sequenced `run_thread_events` row if `run_id` has a
+/// Paseo conversation binding. Safe to call inside existing `sole_writer`
+/// transitions (no-op for unbound runs).
+pub async fn maybe_record_bound_stage_event(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    stage: &str,
+    summary: &str,
+    notice: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let bound: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM run_paseo_bindings WHERE run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    if bound.is_none() {
+        return Ok(());
+    }
+    let (kind, record_in_history) = classify_stage_thread_event(stage, notice);
+    // Avoid generating a duplicate generic `needs_input` history notice when an
+    // explicit `question` event already exists for this attempt.
+    if stage == "needs_you" && notice.is_none() {
+        let has_pending_q: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM run_questions WHERE run_id = ? AND attempt = ? AND status = 'pending' LIMIT 1",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if has_pending_q.is_some() {
+            return Ok(());
+        }
+    }
+    let discriminator = notice.unwrap_or(stage);
+    let event_id = format!("run:{run_id}:att:{attempt}:{kind}:{discriminator}");
+    let _ = append_run_thread_event(
+        conn,
+        &AppendRunThreadEventRequest {
+            run_id: run_id.to_owned(),
+            event_id,
+            attempt,
+            kind: kind.to_owned(),
+            stage: stage.to_owned(),
+            summary: summary.to_owned(),
+            payload_json: "{}".to_owned(),
+            record_in_history,
+        },
+        now,
+    )
+    .await?;
+    Ok(())
+}

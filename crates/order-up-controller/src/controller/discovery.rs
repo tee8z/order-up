@@ -597,6 +597,7 @@ single-line text under 400 bytes each. Omit private data, links, logs and code s
                 schema_path,
                 wait_timeout: "5m".into(),
                 extra_labels: vec![("order-up.target".into(), target.to_owned())],
+                workspace_id: None,
             })
             .await;
         cleanup_auxiliary_paseo_resources(

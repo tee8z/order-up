@@ -2240,6 +2240,130 @@ impl OrderUpWriteDb {
         )
         .await?)
     }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn insert_run_with_paseo_binding(
+        &self,
+        run_req: InsertRunRequest,
+        binding_req: crate::paseo_threads::CreatePaseoBindingRequest,
+    ) -> std::result::Result<crate::paseo_threads::InsertBoundRunOutcome, OrderWriteError> {
+        Ok(crate::paseo_threads::insert_run_with_paseo_binding(
+            &self.controller,
+            conn,
+            &run_req,
+            &binding_req,
+            now,
+        )
+        .await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn save_run_background_workspace(
+        &self,
+        run_id: String,
+        workspace_id: String,
+        workspace_cwd: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::paseo_threads::save_run_background_workspace(
+            conn,
+            &run_id,
+            &workspace_id,
+            &workspace_cwd,
+            now,
+        )
+        .await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_thread_card_placed(
+        &self,
+        run_id: String,
+        card_message_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(
+            crate::paseo_threads::mark_thread_card_placed(conn, &run_id, &card_message_id, now)
+                .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_thread_parent_unavailable(
+        &self,
+        run_id: String,
+        reason: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(
+            crate::paseo_threads::mark_thread_parent_unavailable(conn, &run_id, &reason, now)
+                .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_worker_session(
+        &self,
+        req: crate::paseo_threads::RecordWorkerSessionRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::paseo_threads::record_worker_session(conn, &req, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_worker_session_by_agent(
+        &self,
+        run_id: String,
+        attempt: i64,
+        role: String,
+        agent_id: String,
+        status: String,
+        outcome: Option<String>,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::paseo_threads::update_worker_session_by_agent(
+            conn,
+            &run_id,
+            attempt,
+            &role,
+            &agent_id,
+            &status,
+            outcome.as_deref(),
+            now,
+        )
+        .await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn append_run_thread_event(
+        &self,
+        req: crate::paseo_threads::AppendRunThreadEventRequest,
+    ) -> std::result::Result<Option<crate::paseo_threads::RunThreadEvent>, OrderWriteError> {
+        Ok(crate::paseo_threads::append_run_thread_event(conn, &req, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_thread_events_delivered(
+        &self,
+        run_id: String,
+        event_ids: Vec<String>,
+    ) -> std::result::Result<usize, OrderWriteError> {
+        Ok(
+            crate::paseo_threads::mark_thread_events_delivered(conn, &run_id, &event_ids, now)
+                .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn create_run_question(
+        &self,
+        req: crate::paseo_threads::CreateRunQuestionRequest,
+    ) -> std::result::Result<crate::paseo_threads::RunQuestion, OrderWriteError> {
+        Ok(crate::paseo_threads::create_run_question(conn, &req, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn answer_run_question(
+        &self,
+        req: crate::paseo_threads::AnswerRunQuestionRequest,
+    ) -> std::result::Result<crate::paseo_threads::AnswerRunQuestionOutcome, OrderWriteError> {
+        Ok(crate::paseo_threads::answer_run_question(conn, &req, now).await?)
+    }
 }
 
 async fn run_write_migrations(conn: &mut sqlx::SqliteConnection) -> Result<()> {
