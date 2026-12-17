@@ -891,9 +891,19 @@ pub struct AgentInspection {
     pub last_usage: Option<SessionUsage>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    pub workspace_id: Option<String>,
+    pub background: bool,
+    pub labels: BTreeMap<String, String>,
 }
 
 impl AgentInspection {
+    /// Returns `true` if this agent carries Order Up worker labels.
+    pub fn is_order_up_worker(&self) -> bool {
+        self.labels.contains_key(LABEL_RUN)
+            || self.labels.contains_key("kitchen.run")
+            || self.labels.contains_key(LABEL_WATCHER_RUN)
+    }
+
     /// Effective status returned to controller loops (`"permission"` when blocked on permissions).
     pub fn effective_status(&self) -> &str {
         if self.pending_permissions {
@@ -1553,6 +1563,8 @@ pub struct LaunchCoderRequest {
     pub target_id: Option<String>,
     pub extra_env: Vec<(String, String)>,
     pub resume: Option<CoderResumeTarget>,
+    /// Explicit controller-owned background workspace ID (`paseo run --workspace`).
+    pub workspace_id: Option<String>,
 }
 
 /// Request to run a structured review session with `--output-schema`.
@@ -1571,6 +1583,8 @@ pub struct LaunchReviewRequest {
     pub schema_path: PathBuf,
     pub wait_timeout: String,
     pub extra_env: Vec<(String, String)>,
+    /// Explicit controller-owned background workspace ID (`paseo run --workspace`).
+    pub workspace_id: Option<String>,
 }
 
 /// Request to run a structured builder-watcher analysis session via `paseo run --output-schema`.
@@ -1611,6 +1625,8 @@ pub struct LaunchStructuredTurnRequest {
     pub schema_path: PathBuf,
     pub wait_timeout: String,
     pub extra_labels: Vec<(String, String)>,
+    /// Explicit controller-owned background workspace ID (`paseo run --workspace`).
+    pub workspace_id: Option<String>,
 }
 
 /// Outcome of a structured auxiliary Paseo turn.
@@ -1628,6 +1644,13 @@ pub trait Paseo: Send + Sync {
     async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>>;
 
     async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection>;
+
+    /// Inspect an originating Paseo conversation agent, enriching
+    /// `workspace_id`, `background`, and `labels` from `agent ls` when
+    /// `agent inspect` omits them (e.g., Paseo 0.17.4).
+    async fn inspect_origin_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        self.inspect_agent(agent_id).await
+    }
 
     async fn wait_provider_failure(&self, agent_id: Uuid)
         -> AdapterResult<Option<ProviderFailure>>;
@@ -1715,6 +1738,33 @@ pub trait Paseo: Send + Sync {
         Ok(())
     }
 
+    /// Send a follow-up message to an existing Paseo worker session without
+    /// waiting for completion (used to deliver a validated owner answer to a
+    /// pending worker question).
+    async fn send_agent(&self, _agent_id: Uuid, _prompt: &str) -> AdapterResult<()> {
+        Err(AdapterError::refused(
+            None,
+            "Sending replies to worker sessions is not supported by this Paseo adapter",
+        ))
+    }
+
+    /// Create or verify/reuse a controller-owned background workspace for `run_id`
+    /// at `cwd` (or `remote_cwd` in remote mode). Never falls back to a foreground
+    /// workspace. Returns `(workspace_id, effective_cwd)`.
+    async fn ensure_run_background_workspace(
+        &self,
+        _run_id: Uuid,
+        cwd: &Path,
+        saved_workspace_id: Option<&str>,
+    ) -> AdapterResult<(String, PathBuf)> {
+        Ok((
+            saved_workspace_id
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("bg-{}", _run_id)),
+            cwd.to_path_buf(),
+        ))
+    }
+
     async fn workspaces_for_cwd(&self, _cwd: &Path) -> AdapterResult<Vec<String>> {
         Ok(Vec::new())
     }
@@ -1730,6 +1780,51 @@ pub trait Paseo: Send + Sync {
     async fn delete_project(&self, _project_id: &str) -> AdapterResult<()> {
         Ok(())
     }
+}
+
+/// Extract a worker question from Paseo agent timeline items.
+/// Recognizes both `order-up-result` fenced JSON (`status: "needs_input" | "question" | "needs_owner"`)
+/// and explicit `NEEDS_OWNER: <question>` handoff lines in the latest assistant message.
+pub fn extract_needs_owner_question(items: &[Value]) -> Option<String> {
+    if let crate::buzz::CoderThreadState::NeedsInput(q) = parse_remote_coder_from_logs(items) {
+        let trimmed = q.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    for item in items.iter().rev() {
+        if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
+            continue;
+        }
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("NEEDS_OWNER:") {
+                let mut question = rest.trim().to_owned();
+                for next_line in lines.by_ref() {
+                    let next_trim = next_line.trim();
+                    if next_trim.starts_with("```") {
+                        break;
+                    }
+                    if !question.is_empty() {
+                        question.push('\n');
+                    }
+                    question.push_str(next_trim);
+                }
+                let final_q = question.trim();
+                if !final_q.is_empty() {
+                    return Some(final_q.chars().take(4000).collect());
+                }
+            }
+        }
+        // Only inspect the latest assistant message so earlier resolved questions
+        // in a multi-turn session are never re-triggered.
+        break;
+    }
+    None
 }
 
 /// Parse remote coding output (`order-up-result` fenced JSON) from Paseo
@@ -1874,6 +1969,11 @@ fn same_workspace_path(actual: &Path, expected: &Path) -> bool {
     }
 }
 
+/// Canonical controller-owned background workspace title for a managed run.
+pub fn run_background_workspace_title(run_id: Uuid) -> String {
+    format!("order-up-run:{run_id}")
+}
+
 impl WorkspaceEntry {
     fn is_background_for(&self, cwd: &Path) -> bool {
         self.background
@@ -1884,6 +1984,10 @@ impl WorkspaceEntry {
 
     fn is_watcher(&self, cwd: &Path) -> bool {
         self.is_background_for(cwd) && self.name == WATCHER_WORKSPACE
+    }
+
+    fn is_run_background(&self, run_id: Uuid, cwd: &Path) -> bool {
+        self.is_background_for(cwd) && self.name == run_background_workspace_title(run_id)
     }
 }
 
@@ -2149,6 +2253,16 @@ impl Paseo for PaseoCliClient {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         };
+        let labels: BTreeMap<String, String> = obj
+            .get("Labels")
+            .or_else(|| obj.get("labels"))
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(AgentInspection {
             id: str_field("Id")?,
             status: str_field("Status")?,
@@ -2157,13 +2271,84 @@ impl Paseo for PaseoCliClient {
             cwd: str_field("Cwd")?,
             archived: obj
                 .get("Archived")
+                .or_else(|| obj.get("archived"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             pending_permissions,
             last_usage,
             created_at: opt_str(&["CreatedAt", "createdAt", "created_at"]),
             updated_at: opt_str(&["UpdatedAt", "updatedAt", "updated_at"]),
+            workspace_id: opt_str(&["WorkspaceId", "workspaceId", "workspace_id"]),
+            background: obj
+                .get("Background")
+                .or_else(|| obj.get("background"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            labels,
         })
+    }
+
+    async fn inspect_origin_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        let mut info = self.inspect_agent(agent_id).await?;
+        if info.workspace_id.is_none() && !info.background && info.labels.is_empty() {
+            let raw = self
+                .invoke(
+                    vec![
+                        "agent".into(),
+                        "ls".into(),
+                        "--global".into(),
+                        "--all".into(),
+                        "--background".into(),
+                    ],
+                    self.config.timeout,
+                )
+                .await?;
+            let entries = raw.as_array().ok_or_else(|| {
+                AdapterError::malformed("invalid paseo agent ls output during origin verification")
+            })?;
+            let target_id = agent_id.to_string();
+            let entry = entries
+                .iter()
+                .find(|item| {
+                    item.get("id")
+                        .or_else(|| item.get("Id"))
+                        .and_then(Value::as_str)
+                        == Some(target_id.as_str())
+                })
+                .ok_or_else(|| {
+                    AdapterError::refused(
+                        None,
+                        "Originating Paseo conversation was not found in live agent listing",
+                    )
+                })?;
+            if let Some(ws) = entry
+                .get("workspaceId")
+                .or_else(|| entry.get("WorkspaceId"))
+                .or_else(|| entry.get("workspace_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                info.workspace_id = Some(ws.to_owned());
+            }
+            if let Some(bg) = entry
+                .get("background")
+                .or_else(|| entry.get("Background"))
+                .and_then(Value::as_bool)
+            {
+                info.background = bg;
+            }
+            if let Some(map) = entry
+                .get("labels")
+                .or_else(|| entry.get("Labels"))
+                .and_then(Value::as_object)
+            {
+                info.labels = map
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect();
+            }
+        }
+        Ok(info)
     }
 
     async fn wait_provider_failure(
@@ -2208,7 +2393,7 @@ impl Paseo for PaseoCliClient {
         let mut wanted = BTreeMap::new();
         wanted.insert(LABEL_RUN.to_string(), run_id.to_string());
         let sessions = self
-            .sessions_with(&["--global", "--background"], &wanted)
+            .sessions_with(&["--global", "--all", "--background"], &wanted)
             .await?;
         let mut stopped = Vec::with_capacity(sessions.len());
         for session in sessions {
@@ -2244,7 +2429,7 @@ impl Paseo for PaseoCliClient {
         wanted.insert(LABEL_RUN.to_string(), run_id.to_string());
         wanted.insert(LABEL_SESSION.to_string(), session.to_string());
         let sessions = self
-            .sessions_with(&["--global", "--background"], &wanted)
+            .sessions_with(&["--global", "--all", "--background"], &wanted)
             .await?;
         Ok(sessions.into_iter().map(|s| s.id).collect())
     }
@@ -2255,7 +2440,9 @@ impl Paseo for PaseoCliClient {
         wanted.insert(LABEL_SESSION.to_string(), query.session.to_string());
         wanted.insert(LABEL_ROLE.to_string(), "implement".to_string());
 
-        let matches = self.sessions_with(&["--global", "--all"], &wanted).await?;
+        let matches = self
+            .sessions_with(&["--global", "--all", "--background"], &wanted)
+            .await?;
         if matches.is_empty() {
             return Ok(None);
         }
@@ -2291,6 +2478,7 @@ impl Paseo for PaseoCliClient {
                 crate::buzz::CoderThreadState::Done(candidate) => {
                     remote_candidate = Some(candidate);
                 }
+                crate::buzz::CoderThreadState::NeedsInput(_) => {}
                 crate::buzz::CoderThreadState::Error(_) => {
                     status = "error".to_owned();
                 }
@@ -2320,6 +2508,7 @@ impl Paseo for PaseoCliClient {
                 crate::buzz::CoderThreadState::Done(candidate) => {
                     remote_candidate = Some(candidate);
                 }
+                crate::buzz::CoderThreadState::NeedsInput(_) => {}
                 crate::buzz::CoderThreadState::Error(_) => {
                     status = "error".to_owned();
                 }
@@ -2486,16 +2675,26 @@ impl Paseo for PaseoCliClient {
 
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
         let prompt = if self.config.remote_mode {
+            let worker_header = format!("[order-up-worker run={} role=implement]", req.run_id);
+            let prefixed_body = if req.prompt.starts_with(crate::buzz::JOB_BIND_MARKER_PREFIX) {
+                if let Some((marker_line, rest)) = req.prompt.split_once('\n') {
+                    format!("{marker_line}\n{worker_header}\n{rest}")
+                } else {
+                    format!("{}\n{worker_header}", req.prompt)
+                }
+            } else {
+                format!("{worker_header}\n{}", req.prompt)
+            };
             format!(
-                "{}\n\n\
+                "{prefixed_body}\n\n\
                  Ending the turn ends this coding attempt. Do not end with a progress update or wait for a background notification. \
                  Finish required local checks in this turn. Report pending external CI separately. Order Up verifies it independently.\n\
                  When finished, push your signed branch to origin, open a draft PR (do not merge), and end your reply with a fenced `{fence}` JSON block:\n\
                  ```{fence}\n\
                  {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<draft-pr-url>\"}}\n\
                  ```\n\
-                 If blocked, reply with `{{\"status\":\"error\",\"reason\":\"<concise reason>\"}}` inside `{fence}`.",
-                req.prompt,
+                 If you need an answer from the owner, reply with `{{\"status\":\"needs_input\",\"question\":\"<exact question>\"}}` inside `{fence}`.\n\
+                 If blocked by an unrecoverable error, reply with `{{\"status\":\"error\",\"reason\":\"<concise reason>\"}}` inside `{fence}`.",
                 fence = crate::buzz::CODER_RESULT_FENCE,
             )
         } else {
@@ -2509,10 +2708,36 @@ impl Paseo for PaseoCliClient {
         } else {
             req.cwd.as_path()
         };
+        let resolved_workspace_id = match req
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ws) => {
+                if ws.starts_with('-') {
+                    return Err(AdapterError::refused(
+                        None,
+                        "background_workspace_failed: invalid Paseo workspace ID",
+                    ));
+                }
+                Some(ws.to_owned())
+            }
+            None if self.config.remote_mode => {
+                let (ws_id, _) = self
+                    .ensure_run_background_workspace(req.run_id, effective_cwd, None)
+                    .await?;
+                Some(ws_id)
+            }
+            None => None,
+        };
         let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
         for (k, v) in &req.extra_env {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
+        }
+        if let Some(ref ws_id) = resolved_workspace_id {
+            args.extend(["--workspace".into(), ws_id.clone()]);
         }
         args.extend([
             "--cwd".into(),
@@ -2567,69 +2792,72 @@ impl Paseo for PaseoCliClient {
         let agent_id = Uuid::parse_str(id_str)
             .map_err(|err| AdapterError::malformed(format!("invalid agentId UUID: {err}")))?;
 
-        // Best-effort cosmetic workspace/project renaming; never hides the launched agent ID.
-        if let Some(ref ident) = req.identifier {
-            let project = req
-                .project_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ident.rsplit_once('-').map_or(ident.as_str(), |(p, _)| p));
-            let cwd_str = req.cwd.to_string_lossy();
-            let dir_name = req
-                .cwd
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if let Ok(Value::Array(ws)) = self
-                .invoke(vec!["workspace".into(), "ls".into()], self.config.timeout)
-                .await
-            {
-                let matching: Vec<&str> = ws
-                    .iter()
-                    .filter(|w| {
-                        w.get("cwd").and_then(Value::as_str) == Some(cwd_str.as_ref())
-                            && w.get("name").and_then(Value::as_str) == Some(dir_name)
-                    })
-                    .filter_map(|w| w.get("workspaceId").and_then(Value::as_str))
-                    .collect();
-                if matching.len() == 1 {
-                    let _ = self
-                        .invoke(
-                            vec![
-                                "workspace".into(),
-                                "rename".into(),
-                                matching[0].to_string(),
-                                req.title.clone(),
-                            ],
-                            self.config.timeout,
-                        )
-                        .await;
+        // Best-effort cosmetic workspace/project renaming for foreground local runs only;
+        // never rename or touch workspaces when running in a background workspace.
+        if resolved_workspace_id.is_none() {
+            if let Some(ref ident) = req.identifier {
+                let project = req
+                    .project_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ident.rsplit_once('-').map_or(ident.as_str(), |(p, _)| p));
+                let cwd_str = req.cwd.to_string_lossy();
+                let dir_name = req
+                    .cwd
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if let Ok(Value::Array(ws)) = self
+                    .invoke(vec!["workspace".into(), "ls".into()], self.config.timeout)
+                    .await
+                {
+                    let matching: Vec<&str> = ws
+                        .iter()
+                        .filter(|w| {
+                            w.get("cwd").and_then(Value::as_str) == Some(cwd_str.as_ref())
+                                && w.get("name").and_then(Value::as_str) == Some(dir_name)
+                        })
+                        .filter_map(|w| w.get("workspaceId").and_then(Value::as_str))
+                        .collect();
+                    if matching.len() == 1 {
+                        let _ = self
+                            .invoke(
+                                vec![
+                                    "workspace".into(),
+                                    "rename".into(),
+                                    matching[0].to_string(),
+                                    req.title.clone(),
+                                ],
+                                self.config.timeout,
+                            )
+                            .await;
+                    }
                 }
-            }
-            if let Ok(Value::Array(ps)) = self
-                .invoke(vec!["project".into(), "ls".into()], self.config.timeout)
-                .await
-            {
-                let matching: Vec<&str> = ps
-                    .iter()
-                    .filter(|p| {
-                        p.get("path").and_then(Value::as_str) == Some(cwd_str.as_ref())
-                            && p.get("name").and_then(Value::as_str) == Some(dir_name)
-                    })
-                    .filter_map(|p| p.get("projectId").and_then(Value::as_str))
-                    .collect();
-                if matching.len() == 1 {
-                    let _ = self
-                        .invoke(
-                            vec![
-                                "project".into(),
-                                "rename".into(),
-                                matching[0].to_string(),
-                                format!("{project} · order up checkout"),
-                            ],
-                            self.config.timeout,
-                        )
-                        .await;
+                if let Ok(Value::Array(ps)) = self
+                    .invoke(vec!["project".into(), "ls".into()], self.config.timeout)
+                    .await
+                {
+                    let matching: Vec<&str> = ps
+                        .iter()
+                        .filter(|p| {
+                            p.get("path").and_then(Value::as_str) == Some(cwd_str.as_ref())
+                                && p.get("name").and_then(Value::as_str) == Some(dir_name)
+                        })
+                        .filter_map(|p| p.get("projectId").and_then(Value::as_str))
+                        .collect();
+                    if matching.len() == 1 {
+                        let _ = self
+                            .invoke(
+                                vec![
+                                    "project".into(),
+                                    "rename".into(),
+                                    matching[0].to_string(),
+                                    format!("{project} · order up checkout"),
+                                ],
+                                self.config.timeout,
+                            )
+                            .await;
+                    }
                 }
             }
         }
@@ -2650,11 +2878,13 @@ impl Paseo for PaseoCliClient {
         };
         let prompt = if self.config.remote_mode {
             format!(
-                "{}\n\n\
+                "[order-up-worker run={} role={}]\n{}\n\n\
                  Reply with a fenced `{fence}` JSON verdict matching OrderUp's review schema:\n\
                  ```{fence}\n\
                  {{\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true,\"verdict\":\"pass|changes|escalate\"}}\n\
                  ```",
+                req.run_id,
+                req.role,
                 req.prompt,
                 fence = crate::buzz::REVIEW_RESULT_FENCE,
             )
@@ -2696,14 +2926,39 @@ impl Paseo for PaseoCliClient {
             "--wait-timeout".into(),
             req.wait_timeout.clone(),
         ]);
+        let workspace_id = match req
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ws) => {
+                if ws.starts_with('-') {
+                    return Err(AdapterError::refused(
+                        None,
+                        "background_workspace_failed: invalid Paseo workspace ID",
+                    ));
+                }
+                ws.to_owned()
+            }
+            None if !self.config.remote_mode
+                || req.role != "review-eval"
+                || self.config.remote_cwd.is_some() =>
+            {
+                self.create_background_workspace(effective_cwd, &req.title)
+                    .await
+                    .map_err(|err| {
+                        AdapterError::refused(None, format!("background_workspace_failed: {err}"))
+                    })?
+                    .workspace_id
+            }
+            None => String::new(),
+        };
+        if !workspace_id.is_empty() {
+            args.extend(["--workspace".into(), workspace_id]);
+        }
         if !self.config.remote_mode {
-            let workspace_id = self
-                .create_background_workspace(effective_cwd, &req.title)
-                .await?
-                .workspace_id;
             args.extend([
-                "--workspace".into(),
-                workspace_id,
                 "--output-schema".into(),
                 req.schema_path.to_string_lossy().into_owned(),
             ]);
@@ -2812,7 +3067,8 @@ impl Paseo for PaseoCliClient {
         };
         let prompt = if self.config.remote_mode {
             format!(
-                "{}\n\nReply with a fenced `order-up-json` JSON object matching the required output schema.",
+                "[order-up-worker run={} role={role}]\n{}\n\nReply with a fenced `order-up-json` JSON object matching the required output schema.",
+                req.run_id,
                 req.prompt
             )
         } else {
@@ -2833,14 +3089,39 @@ impl Paseo for PaseoCliClient {
             "--wait-timeout".into(),
             req.wait_timeout.clone(),
         ]);
+        let workspace_id = match req
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ws) => {
+                if ws.starts_with('-') {
+                    return Err(AdapterError::refused(
+                        None,
+                        "background_workspace_failed: invalid Paseo workspace ID",
+                    ));
+                }
+                ws.to_owned()
+            }
+            None if !self.config.remote_mode
+                || req.role != "review-eval"
+                || self.config.remote_cwd.is_some() =>
+            {
+                self.create_background_workspace(effective_cwd, &req.title)
+                    .await
+                    .map_err(|err| {
+                        AdapterError::refused(None, format!("background_workspace_failed: {err}"))
+                    })?
+                    .workspace_id
+            }
+            None => String::new(),
+        };
+        if !workspace_id.is_empty() {
+            args.extend(["--workspace".into(), workspace_id]);
+        }
         if !self.config.remote_mode {
-            let workspace_id = self
-                .create_background_workspace(effective_cwd, &req.title)
-                .await?
-                .workspace_id;
             args.extend([
-                "--workspace".into(),
-                workspace_id,
                 "--output-schema".into(),
                 req.schema_path.to_string_lossy().into_owned(),
             ]);
@@ -2906,6 +3187,78 @@ impl Paseo for PaseoCliClient {
             )
             .await?;
         Ok(())
+    }
+
+    async fn send_agent(&self, agent_id: Uuid, prompt: &str) -> AdapterResult<()> {
+        let _ = self
+            .invoke(
+                vec![
+                    "send".into(),
+                    agent_id.to_string(),
+                    "--no-wait".into(),
+                    "--prompt".into(),
+                    prompt.to_owned(),
+                ],
+                self.config.timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn ensure_run_background_workspace(
+        &self,
+        run_id: Uuid,
+        cwd: &Path,
+        saved_workspace_id: Option<&str>,
+    ) -> AdapterResult<(String, PathBuf)> {
+        let effective_cwd = if self.config.remote_mode {
+            self.config
+                .remote_cwd
+                .as_deref()
+                .unwrap_or(cwd)
+                .to_path_buf()
+        } else {
+            cwd.to_path_buf()
+        };
+        let expected_title = run_background_workspace_title(run_id);
+        let existing = self.list_workspaces().await.map_err(|err| {
+            AdapterError::refused(
+                None,
+                format!("background_workspace_failed: could not list Paseo workspaces: {err}"),
+            )
+        })?;
+        // Verify ownership, background status, and matching directory before reuse.
+        if let Some(saved_id) = saved_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            if let Some(entry) = existing.iter().find(|w| w.workspace_id == saved_id) {
+                if entry.is_run_background(run_id, &effective_cwd) {
+                    return Ok((entry.workspace_id.clone(), effective_cwd));
+                }
+            }
+        }
+        // Crash recovery: adopt an already-created controller-owned background
+        // workspace for this run and directory rather than creating duplicates.
+        if let Some(entry) = existing
+            .iter()
+            .find(|w| w.is_run_background(run_id, &effective_cwd))
+        {
+            return Ok((entry.workspace_id.clone(), effective_cwd));
+        }
+        let created = self
+            .create_background_workspace(&effective_cwd, &expected_title)
+            .await
+            .map_err(|err| {
+                AdapterError::refused(None, format!("background_workspace_failed: {err}"))
+            })?;
+        if !created.is_run_background(run_id, &effective_cwd) {
+            return Err(AdapterError::refused(
+                None,
+                "background_workspace_failed: Paseo did not confirm a controller-owned background workspace",
+            ));
+        }
+        Ok((created.workspace_id, effective_cwd))
     }
 
     async fn workspaces_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {

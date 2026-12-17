@@ -951,6 +951,7 @@ pub async fn consult_advisor_for_run(
                 ),
                 ("order-up.target".into(), run.target_id.clone()),
             ],
+            workspace_id: None,
         })
         .await;
     let elapsed_ms = start.elapsed().as_millis();
@@ -1211,6 +1212,7 @@ pub async fn run_pre_coding_recon(
             schema_path,
             wait_timeout: "4m".to_owned(),
             extra_labels: vec![("order-up.target".into(), run.target_id.clone())],
+            workspace_id: None,
         })
         .await
     {
@@ -1585,6 +1587,9 @@ mod tests {
                     last_usage: None,
                     created_at: None,
                     updated_at: None,
+                    workspace_id: None,
+                    background: false,
+                    labels: std::collections::BTreeMap::new(),
                 })
             }
             async fn wait_provider_failure(

@@ -791,7 +791,23 @@ pub async fn queue_auto_recovery(
     .await
     .map_err(db_err)?;
 
-    Ok(updated.rows_affected() > 0)
+    let changed = updated.rows_affected() > 0;
+    if changed {
+        let _ =
+            crate::paseo_threads::supersede_pending_questions(conn, &req.run_id, "superseded", now)
+                .await?;
+        crate::paseo_threads::maybe_record_bound_stage_event(
+            conn,
+            &req.run_id,
+            req.from_attempt + 1,
+            "queued",
+            &req.summary,
+            Some("retry"),
+            now,
+        )
+        .await?;
+    }
+    Ok(changed)
 }
 
 /// Reads recorded stage receipts for one `(run_id, head, tree, stage_hash, phase)` tuple.

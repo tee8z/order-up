@@ -1055,6 +1055,26 @@ impl ControllerStore {
                 .map_err(db_err)?;
         }
 
+        if req.stage == "cancelled" {
+            let _ = crate::paseo_threads::supersede_pending_questions(
+                conn,
+                &req.run_id,
+                "cancelled",
+                now,
+            )
+            .await?;
+        }
+        crate::paseo_threads::maybe_record_bound_stage_event(
+            conn,
+            &req.run_id,
+            run.attempt,
+            &req.stage,
+            &req.summary,
+            req.notice.as_deref(),
+            now,
+        )
+        .await?;
+
         self.read
             .run_by_id(conn, &req.run_id)
             .await?
@@ -1142,18 +1162,46 @@ impl ControllerStore {
             run.stage.as_str(),
             "publishing" | "publication_retry" | "publication_attention" | "pr_open"
         );
-        if !ACTIVE_STAGES.contains(&run.stage.as_str()) || uncancellable {
+        let is_needs_you = run.stage == "needs_you";
+        if (!ACTIVE_STAGES.contains(&run.stage.as_str()) && !is_needs_you) || uncancellable {
             return Err(OrderUpError::InvalidInput(
                 "This run is no longer cancellable".to_owned(),
             ));
         }
         let stamp = format_utc_seconds(now);
-        sqlx::query("UPDATE runs SET cancel = 1, updated = ? WHERE id = ?")
+        if is_needs_you {
+            sqlx::query(
+                "UPDATE runs SET stage = 'cancelled', cancel = 1, summary = 'Cancelled by owner.', updated = ? WHERE id = ?",
+            )
             .bind(&stamp)
             .bind(run_id)
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
+            let _ =
+                crate::paseo_threads::supersede_pending_questions(conn, run_id, "cancelled", now)
+                    .await?;
+            crate::paseo_threads::maybe_record_bound_stage_event(
+                conn,
+                run_id,
+                run.attempt,
+                "cancelled",
+                "Cancelled by owner.",
+                Some("cancelled"),
+                now,
+            )
+            .await?;
+        } else {
+            sqlx::query("UPDATE runs SET cancel = 1, updated = ? WHERE id = ?")
+                .bind(&stamp)
+                .bind(run_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            let _ =
+                crate::paseo_threads::supersede_pending_questions(conn, run_id, "cancelled", now)
+                    .await?;
+        }
         // The process may die before a verifier sees its cancellation token.
         // Keep the stop and all unresolved creates for this run in one commit,
         // including an ambiguous POST deferred back to verification_queued.
@@ -1214,6 +1262,27 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        let _ = crate::paseo_threads::supersede_pending_questions(conn, run_id, "superseded", now)
+            .await?;
+        let next_attempt = run.attempt + 1;
+        let retry_summary = if run.summary.trim().is_empty() {
+            format!("Retrying as attempt {next_attempt}.")
+        } else {
+            format!(
+                "Retrying as attempt {next_attempt} (previous: {}).",
+                run.summary.trim().chars().take(240).collect::<String>()
+            )
+        };
+        crate::paseo_threads::maybe_record_bound_stage_event(
+            conn,
+            run_id,
+            next_attempt,
+            "queued",
+            &retry_summary,
+            Some("retry"),
+            now,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1283,6 +1352,20 @@ impl ControllerStore {
         if updated.rows_affected() == 0 {
             return Ok(false);
         }
+
+        let _ =
+            crate::paseo_threads::supersede_pending_questions(conn, &req.run_id, "superseded", now)
+                .await?;
+        crate::paseo_threads::maybe_record_bound_stage_event(
+            conn,
+            &req.run_id,
+            req.from_attempt + 1,
+            "queued",
+            &req.summary,
+            Some("review_changes"),
+            now,
+        )
+        .await?;
 
         if run.issue_id <= 0 {
             return Ok(true);

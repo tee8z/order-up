@@ -1367,6 +1367,118 @@ impl OrderUpReadDb {
             shared,
         }))
     }
+
+    pub async fn paseo_binding_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::paseo_threads::RunPaseoBinding>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::binding_for_run(snap.conn(), run_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn paseo_bindings_for_server(
+        &self,
+        paseo_server_id: Option<&str>,
+        conversation_agent_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::paseo_threads::RunPaseoBinding>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::bindings_for_server(
+            snap.conn(),
+            paseo_server_id,
+            conversation_agent_id,
+            limit,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_thread_snapshot(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+    ) -> Result<Option<crate::paseo_threads::RunThreadSnapshot>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::run_thread_snapshot(snap.conn(), run_id, after_seq).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_thread_snapshots_for_server(
+        &self,
+        paseo_server_id: Option<&str>,
+        conversation_agent_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::paseo_threads::RunThreadSnapshot>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = async {
+            let bindings = crate::paseo_threads::bindings_for_server(
+                snap.conn(),
+                paseo_server_id,
+                conversation_agent_id,
+                limit,
+            )
+            .await?;
+            let mut out = Vec::with_capacity(bindings.len());
+            for b in bindings {
+                if let Some(item) =
+                    crate::paseo_threads::run_thread_snapshot(snap.conn(), &b.run_id, 0).await?
+                {
+                    out.push(item);
+                }
+            }
+            Ok(out)
+        }
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_worker_sessions(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::paseo_threads::RunWorkerSession>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::worker_sessions_for_run(snap.conn(), run_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn worker_session_belongs_to_run(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+    ) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::paseo_threads::worker_session_belongs_to_run(snap.conn(), run_id, agent_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_questions(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::paseo_threads::RunQuestion>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::questions_for_run(snap.conn(), run_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn answered_run_questions(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::paseo_threads::RunQuestion>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::answered_questions_for_run(snap.conn(), run_id).await;
+        snap.rollback().await;
+        res
+    }
 }
 
 struct SnapshotGuard<'a> {

@@ -559,6 +559,9 @@ impl Paseo for MockPaseo {
             last_usage,
             created_at: Some("2026-12-12T20:00:00Z".to_owned()),
             updated_at: Some("2026-12-12T20:01:30Z".to_owned()),
+            workspace_id: None,
+            background: false,
+            labels: std::collections::BTreeMap::new(),
         })
     }
 

@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (through 0026) and confirm status + tables.
+    // Now apply remaining migrations (through 0027) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 24);
+    assert_eq!(applied.len(), 25);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -250,6 +250,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[21]["version"], 24);
     assert_eq!(applied[22]["version"], 25);
     assert_eq!(applied[23]["version"], 26);
+    assert_eq!(applied[24]["version"], 27);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -263,7 +264,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 24);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 25);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -480,7 +481,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 24);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 25);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -612,7 +613,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 24);
+    assert_eq!(applied.len(), 25);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -637,6 +638,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[21]["version"], 24);
     assert_eq!(applied[22]["version"], 25);
     assert_eq!(applied[23]["version"], 26);
+    assert_eq!(applied[24]["version"], 27);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -872,7 +874,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 24);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 25);
 }
 
 #[tokio::test]
@@ -1186,7 +1188,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 24);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 25);
 
     {
         let mut conn = connect_rw(&db_path).await;

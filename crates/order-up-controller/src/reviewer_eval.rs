@@ -439,6 +439,7 @@ async fn run_trial(
         schema_path: checkout.schema_path.clone(),
         wait_timeout: "15m".to_owned(),
         extra_env: Vec::new(),
+        workspace_id: None,
     };
 
     if cancel.is_cancelled() {

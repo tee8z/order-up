@@ -151,6 +151,24 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/runs/{id}", get(api::run_detail))
         .route("/api/v1/runs/{id}/checkpoints", get(api::run_checkpoints))
+        .route("/api/v1/runs/{id}/reply", post(api::reply_run_question))
+        .route("/api/v1/paseo/threads/runs", get(api::paseo_thread_runs))
+        .route(
+            "/api/v1/paseo/threads/runs/{id}",
+            get(api::paseo_thread_run_detail),
+        )
+        .route(
+            "/api/v1/paseo/threads/runs/{id}/attempts/{agent_id}/transcript",
+            get(api::paseo_thread_attempt_transcript),
+        )
+        .route(
+            "/api/v1/paseo/threads/runs/{id}/ack",
+            post(api::paseo_thread_ack),
+        )
+        .route(
+            "/api/v1/paseo/threads/events",
+            get(sse::paseo_thread_events),
+        )
         .route("/api/v1/workstreams", get(api::workstreams))
         .route(
             "/api/v1/workstreams/{issue_ref}",

@@ -1,0 +1,251 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+
+register("./ts-resolve.mjs", import.meta.url);
+
+const {
+  RUN_CARD_KIND,
+  RUN_NOTICE_KIND,
+  acceptOrderedSnapshot,
+  presentRunSnapshot,
+  resolvePlainReplyTarget,
+} = await import("../shared/paseo-threads.ts");
+const {
+  reconcileBoundRunSnapshot,
+  signOriginPayload,
+} = await import("../server/paseo-threads.ts");
+
+function makeSnapshot(overrides = {}) {
+  const { binding: bindingOverrides, ...rest } = overrides;
+  const runId = rest.run_id ?? "11111111-1111-4111-8111-111111111111";
+  return {
+    binding: {
+      run_id: runId,
+      owner: "tee8z",
+      paseo_server_id: "srv_test123456",
+      conversation_agent_id: "22222222-2222-4222-8222-222222222222",
+      workspace_id: "wks_origin",
+      submission_id: "sub-12345678",
+      mode: "managed",
+      background_workspace_id: "wks_bg_1",
+      background_workspace_cwd: "/home/paseo/assistant",
+      card_message_id: null,
+      parent_unavailable: false,
+      parent_unavailable_reason: null,
+      created: "2026-12-17T20:00:00Z",
+      updated: "2026-12-17T20:00:00Z",
+      ...(bindingOverrides ?? {}),
+    },
+    run_id: runId,
+    identifier: "PA-11111111",
+    target_id: "ghost-kitchen",
+    title: "Fix the flaky checkout test",
+    stage: "coding",
+    attempt: 1,
+    summary: "Coding session running.",
+    pr_url: null,
+    pr_is_draft: false,
+    published_branch: null,
+    checks_status: null,
+    review_status: null,
+    next_actions: ["view_attempts", "cancel"],
+    pending_question: null,
+    attempts: [],
+    events: [],
+    latest_seq: 1,
+    updated: "2026-12-17T20:00:00Z",
+    ...rest,
+  };
+}
+
+test("signOriginPayload produces verifiable base64url context and 64-hex HMAC", () => {
+  const secret = "a".repeat(64);
+  const signed = signOriginPayload(
+    {
+      owner: "tee8z",
+      server_id: "srv_test123456",
+      agent_id: "22222222-2222-4222-8222-222222222222",
+      workspace_id: "wks_1",
+      issued_at: 1_760_000_000,
+    },
+    secret,
+  );
+  assert.match(signed.proof, /^[0-9a-f]{64}$/);
+  const decoded = JSON.parse(Buffer.from(signed.context, "base64url").toString("utf8"));
+  assert.equal(decoded.v, 1);
+  assert.equal(decoded.owner, "tee8z");
+  assert.equal(decoded.server_id, "srv_test123456");
+  assert.equal(decoded.agent_id, "22222222-2222-4222-8222-222222222222");
+});
+
+test("reconcileBoundRunSnapshot places one card, skips routine notices, records question & outcome once, and ignores replayed older events", async () => {
+  const appended = [];
+  const acks = [];
+  const adapter = {
+    async inspectParent() {
+      return { exists: true, archived: false };
+    },
+    async appendTimeline(agentId, item) {
+      appended.push({ agentId, item });
+    },
+    async ack(runId, body) {
+      acks.push({ runId, body });
+    },
+  };
+  const seen = new Map();
+
+  // Pass 1: routine queued + coding events -> ONLY 1 card appended, ZERO history notices.
+  const snap1 = makeSnapshot({
+    events: [
+      {
+        run_id: "11111111-1111-4111-8111-111111111111",
+        seq: 1,
+        event_id: "ev-queued",
+        attempt: 1,
+        kind: "queued",
+        stage: "queued",
+        summary: "Queued",
+        payload_json: "{}",
+        record_in_history: false,
+        delivered_to_chat: false,
+        created: "2026-12-17T20:00:00Z",
+      },
+      {
+        run_id: "11111111-1111-4111-8111-111111111111",
+        seq: 2,
+        event_id: "ev-coding",
+        attempt: 1,
+        kind: "coding",
+        stage: "coding",
+        summary: "Coding",
+        payload_json: "{}",
+        record_in_history: false,
+        delivered_to_chat: false,
+        created: "2026-12-17T20:00:05Z",
+      },
+    ],
+    latest_seq: 2,
+  });
+  await reconcileBoundRunSnapshot(snap1, "srv_test123456", adapter, seen);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].item.kind, RUN_CARD_KIND);
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].body.card_message_id, "order-up-run-card:11111111-1111-4111-8111-111111111111");
+
+  // Pass 2: worker asks question on attempt 2 -> 1 history notice recorded.
+  const snap2 = makeSnapshot({
+    binding: { card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111" },
+    stage: "needs_you",
+    attempt: 2,
+    events: [
+      ...snap1.events,
+      {
+        run_id: "11111111-1111-4111-8111-111111111111",
+        seq: 3,
+        event_id: "ev-question-q1",
+        attempt: 2,
+        kind: "question",
+        stage: "needs_you",
+        summary: "Should I also cover the expired checkout case?",
+        payload_json: JSON.stringify({ question_id: "q1", attempt: 2 }),
+        record_in_history: true,
+        delivered_to_chat: false,
+        created: "2026-12-17T20:01:00Z",
+      },
+    ],
+    latest_seq: 3,
+  });
+  await reconcileBoundRunSnapshot(snap2, "srv_test123456", adapter, seen);
+  assert.equal(appended.length, 2);
+  assert.equal(appended[1].item.kind, RUN_NOTICE_KIND);
+  assert.equal(appended[1].item.data.questionId, "q1");
+
+  // Pass 3: replay same snapshot -> zero duplicate notices!
+  await reconcileBoundRunSnapshot(snap2, "srv_test123456", adapter, seen);
+  assert.equal(appended.length, 2);
+});
+
+test("reconcileBoundRunSnapshot marks parent_unavailable without reviving or redirecting archived parent", async () => {
+  const appended = [];
+  const acks = [];
+  const adapter = {
+    async inspectParent() {
+      return { exists: true, archived: true };
+    },
+    async appendTimeline(agentId, item) {
+      appended.push({ agentId, item });
+    },
+    async ack(runId, body) {
+      acks.push({ runId, body });
+    },
+  };
+  await reconcileBoundRunSnapshot(makeSnapshot(), "srv_test123456", adapter, new Map());
+  assert.equal(appended.length, 0);
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].body.parent_unavailable, true);
+});
+
+test("acceptOrderedSnapshot ignores replayed older sequence or earlier attempt", () => {
+  const current = makeSnapshot({ attempt: 2, latest_seq: 5, stage: "reviewing" });
+  const olderSeq = makeSnapshot({ attempt: 2, latest_seq: 3, stage: "coding" });
+  const olderAttempt = makeSnapshot({ attempt: 1, latest_seq: 9, stage: "coding" });
+  const newer = makeSnapshot({ attempt: 2, latest_seq: 6, stage: "ready" });
+
+  assert.equal(acceptOrderedSnapshot(current, olderSeq), current);
+  assert.equal(acceptOrderedSnapshot(current, olderAttempt), current);
+  assert.equal(acceptOrderedSnapshot(current, newer), newer);
+});
+
+test("presentRunSnapshot distinguishes draft PR from merge and formats checks/review", () => {
+  const draft = presentRunSnapshot(
+    makeSnapshot({
+      stage: "pr_open",
+      pr_url: "https://github.com/voltagecloud/ghost-kitchen/pull/99",
+      pr_is_draft: true,
+      checks_status: "pass",
+      review_status: "pass",
+    }),
+  );
+  assert.equal(draft.statusLabel, "Ready for review");
+  assert.equal(draft.subtitle, "Checks passed · Independent review passed");
+  assert.equal(draft.prBadge, "Draft PR");
+
+  const merged = presentRunSnapshot(
+    makeSnapshot({
+      stage: "merged",
+      pr_url: "https://github.com/voltagecloud/ghost-kitchen/pull/99",
+      pr_is_draft: false,
+    }),
+  );
+  assert.equal(merged.statusLabel, "Merged");
+  assert.equal(merged.prBadge, "Merged PR");
+});
+
+test("resolvePlainReplyTarget disambiguates single vs multiple pending questions in one chat", () => {
+  const q1 = {
+    question_id: "q1",
+    run_id: "r1",
+    attempt: 1,
+    worker_agent_id: null,
+    prompt: "Cover expired case?",
+    status: "pending",
+    answer: null,
+    answered_by: null,
+    answered_at: null,
+    reply_id: null,
+    created: "2026-12-17T20:00:00Z",
+    updated: "2026-12-17T20:00:00Z",
+  };
+  const q2 = { ...q1, question_id: "q2", run_id: "r2", prompt: "Keep legacy flag?" };
+  const s1 = makeSnapshot({ run_id: "r1", stage: "needs_you", pending_question: q1 });
+  const s2 = makeSnapshot({ run_id: "r2", stage: "needs_you", pending_question: q2 });
+
+  assert.equal(resolvePlainReplyTarget([]).kind, "none");
+  assert.equal(resolvePlainReplyTarget([s1]).kind, "unique");
+  const ambig = resolvePlainReplyTarget([s1, s2]);
+  assert.equal(ambig.kind, "ambiguous");
+  if (ambig.kind === "ambiguous") {
+    assert.equal(ambig.candidates.length, 2);
+  }
+});

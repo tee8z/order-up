@@ -28,6 +28,7 @@ pub mod harness;
 pub mod health;
 pub mod history;
 pub mod migrations;
+pub mod paseo_threads;
 pub mod review_escapes;
 mod sandbox_receipts;
 pub mod store;
@@ -73,6 +74,12 @@ pub use order_up_core::lessons::{
 pub use order_up_core::usage::{
     format_review_cost_brief, ReviewCostBriefInput, SessionChurnStats, SessionUsage,
     SessionUsageRecord, SessionUsageSummary,
+};
+pub use paseo_threads::{
+    AnswerRunQuestionOutcome, AnswerRunQuestionRequest, AppendRunThreadEventRequest,
+    CreatePaseoBindingRequest, CreateRunQuestionRequest, InsertBoundRunOutcome,
+    RecordWorkerSessionRequest, RunPaseoBinding, RunQuestion, RunThreadEvent, RunThreadSnapshot,
+    RunWorkerSession,
 };
 pub use store::{
     MetricsEfficiencyRatingRow, MetricsPhaseTelemetryRow, MetricsPublishedPrRow, MetricsRoundRow,

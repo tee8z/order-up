@@ -856,6 +856,7 @@ pub async fn controller_rpc(
     state.metrics.inc_writes();
     if let Some(body) = payload.as_object_mut() {
         body.remove("_paseo_thread");
+        body.remove(order_up_controller::paseo_origin::INTERNAL_ORIGIN_FIELD);
         if body.get("action").and_then(serde_json::Value::as_str) == Some("resolve_decision_chat") {
             let server_id = state.paseo_server_id();
             let link = body
@@ -892,12 +893,35 @@ pub async fn controller_rpc(
     }
 }
 
-/// `POST /api/v1/runs` — trackerless PA / orchestrator run intake (`enqueue_run`).
-pub async fn enqueue_run(
-    actor: Actor,
-    State(state): State<AppState>,
-    Json(mut payload): Json<serde_json::Value>,
+fn origin_error_response(err: order_up_controller::paseo_origin::OriginError) -> Response {
+    let status = match &err {
+        order_up_controller::paseo_origin::OriginError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        order_up_controller::paseo_origin::OriginError::Forbidden(_) => StatusCode::FORBIDDEN,
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
+        .into_response()
+}
+
+async fn dispatch_bound_run_intake(
+    state: AppState,
+    headers: axum::http::HeaderMap,
+    mut payload: serde_json::Value,
+    action: &str,
 ) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up controller RPC is not enabled on this server instance."
+            })),
+        )
+            .into_response();
+    };
     let Some(obj) = payload.as_object_mut() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -906,14 +930,87 @@ pub async fn enqueue_run(
         )
             .into_response();
     };
-    obj.insert("action".to_owned(), serde_json::json!("enqueue_run"));
-    controller_rpc(actor, State(state), Json(payload)).await
+    obj.remove(order_up_controller::paseo_origin::INTERNAL_ORIGIN_FIELD);
+    if let Err(err) = order_up_controller::paseo_origin::reject_untrusted_origin_fields(&payload) {
+        return origin_error_response(err);
+    }
+
+    let hdr = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let secret = state.paseo_origin_secret();
+    let expected_server = state.paseo_server_id();
+    let verified = match order_up_controller::paseo_origin::verify_origin_headers(
+        hdr(order_up_controller::paseo_origin::HEADER_ORIGIN_CONTEXT),
+        hdr(order_up_controller::paseo_origin::HEADER_ORIGIN_PROOF),
+        hdr(order_up_controller::paseo_origin::HEADER_SUBMISSION_ID),
+        secret.as_deref(),
+        controller.owner(),
+        expected_server.as_deref(),
+    ) {
+        Ok(Some(origin)) => match controller.verify_live_paseo_origin(origin).await {
+            Ok(live) => Some(live),
+            Err(err) => return origin_error_response(err),
+        },
+        Ok(None) => None,
+        Err(err) => return origin_error_response(err),
+    };
+
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("action".to_owned(), serde_json::json!(action));
+        if let Some(origin) = verified {
+            obj.insert(
+                order_up_controller::paseo_origin::INTERNAL_ORIGIN_FIELD.to_owned(),
+                serde_json::to_value(origin).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+    state.metrics.inc_writes();
+    match controller.handle_rpc(payload).await {
+        Ok(result) => json_ok(result),
+        Err(err) => {
+            if let Some(write_err) = err.downcast_ref::<order_up_db::OrderWriteError>() {
+                return api_write_error(&state, write_err);
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /api/v1/runs` — trackerless PA / orchestrator run intake (`enqueue_run`).
+pub async fn enqueue_run(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    dispatch_bound_run_intake(state, headers, payload, "enqueue_run").await
 }
 
 /// `POST /api/v1/runs/attach` — adopt an existing Paseo / Buzz sub-agent session (`attach_session`).
 pub async fn attach_run_session(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    dispatch_bound_run_intake(state, headers, payload, "attach_session").await
+}
+
+/// `POST /api/v1/runs/{id}/reply` — submit an owner's answer to a pending worker question.
+pub async fn reply_run_question(
     actor: Actor,
     State(state): State<AppState>,
+    Path(id): Path<String>,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
     let Some(obj) = payload.as_object_mut() else {
@@ -924,8 +1021,185 @@ pub async fn attach_run_session(
         )
             .into_response();
     };
-    obj.insert("action".to_owned(), serde_json::json!("attach_session"));
+    obj.insert("action".to_owned(), serde_json::json!("reply_run_question"));
+    obj.insert("run_id".to_owned(), serde_json::json!(id));
     controller_rpc(actor, State(state), Json(payload)).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PaseoThreadRunsQuery {
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub conversation_agent_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/v1/paseo/threads/runs` — list Paseo-bound run snapshots for reconciliation.
+pub async fn paseo_thread_runs(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<PaseoThreadRunsQuery>,
+) -> Response {
+    let server_id = query
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| state.paseo_server_id());
+    let conv = query
+        .conversation_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = query.limit.unwrap_or(100);
+    match state
+        .db
+        .run_thread_snapshots_for_server(server_id.as_deref(), conv, limit)
+        .await
+    {
+        Ok(runs) => json_ok(serde_json::json!({
+            "server_id": server_id,
+            "runs": runs,
+        })),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PaseoThreadDetailQuery {
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}` — single bound run card snapshot and events.
+pub async fn paseo_thread_run_detail(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<PaseoThreadDetailQuery>,
+) -> Response {
+    let after_seq = query.after_seq.unwrap_or(0).max(0);
+    match state.db.run_thread_snapshot(&id, after_seq).await {
+        Ok(Some(snapshot)) => json_ok(snapshot),
+        Ok(None) => api_error(&state, OrderUpError::NotFound(format!("bound run {id}"))),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AttemptTranscriptQuery {
+    #[serde(default)]
+    pub tail: Option<usize>,
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}/attempts/{agent_id}/transcript` — strictly
+/// read-only transcript read for one worker session belonging to `id`.
+pub async fn paseo_thread_attempt_transcript(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path((id, agent_id)): Path<(String, String)>,
+    Query(query): Query<AttemptTranscriptQuery>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up controller is not enabled on this server instance."
+            })),
+        )
+            .into_response();
+    };
+    let tail = query.tail.unwrap_or(120).clamp(1, 200);
+    match controller
+        .read_attempt_transcript(&id, &agent_id, tail)
+        .await
+    {
+        Ok(transcript) => json_ok(transcript),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PaseoThreadAckBody {
+    #[serde(default)]
+    pub card_message_id: Option<String>,
+    #[serde(default)]
+    pub delivered_event_ids: Vec<String>,
+    #[serde(default)]
+    pub parent_unavailable: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/paseo/threads/runs/{id}/ack` — record card placement, delivered
+/// history notice IDs, or parent conversation unavailability.
+pub async fn paseo_thread_ack(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PaseoThreadAckBody>,
+) -> Response {
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    state.metrics.inc_writes();
+    if let Some(card_id) = body
+        .card_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+    {
+        if let Err(err) = writer
+            .mark_thread_card_placed(id.clone(), card_id.to_owned())
+            .await
+        {
+            return api_write_error(&state, &err);
+        }
+    }
+    let delivered_count = if !body.delivered_event_ids.is_empty() {
+        let bounded: Vec<String> = body
+            .delivered_event_ids
+            .into_iter()
+            .take(100)
+            .filter(|s| !s.trim().is_empty() && s.len() <= 200)
+            .collect();
+        match writer
+            .mark_thread_events_delivered(id.clone(), bounded)
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => return api_write_error(&state, &err),
+        }
+    } else {
+        0
+    };
+    if body.parent_unavailable == Some(true) {
+        let reason = body
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Originating conversation is archived, deleted, or inaccessible.");
+        if let Err(err) = writer
+            .mark_thread_parent_unavailable(id.clone(), reason.to_owned())
+            .await
+        {
+            return api_write_error(&state, &err);
+        }
+    }
+    json_ok(serde_json::json!({
+        "run_id": id,
+        "delivered_count": delivered_count,
+    }))
 }
 
 /// `GET /api/v1/cluster` — live Kubernetes Sandbox, worker claim, quota, and gate snapshot.
@@ -2383,6 +2657,8 @@ pub async fn kitchen_identity(_actor: Actor, State(state): State<AppState>) -> R
         Ok(Some(kitchen_id)) => json_ok(serde_json::json!({
             "kitchen_id": kitchen_id,
             "schema_version": order_up_db::controller_events::SCHEMA_VERSION,
+            "owner": state.controller.as_ref().map(|c| c.owner()),
+            "paseo_server_id": state.paseo_server_id(),
         })),
         Ok(None) => api_error(
             &state,

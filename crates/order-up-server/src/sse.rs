@@ -120,6 +120,144 @@ pub async fn builder_api_events(
     response
 }
 
+/// `GET /api/v1/paseo/threads/events` — live JSON SSE stream of Paseo-bound run
+/// snapshots for card updates, history notice delivery, and reconnect reconciliation.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct PaseoThreadEventsQuery {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub conversation_agent_id: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<String>,
+}
+
+pub async fn paseo_thread_events(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<PaseoThreadEventsQuery>,
+) -> Response {
+    let Some(permit) = state.try_acquire_sse_permit() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active live event streams\n",
+        )
+            .into_response();
+    };
+    let mut live_rx = state.subscribe_live();
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
+    let server_filter = query
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| state.paseo_server_id());
+    let run_filter = query
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let conv_filter = query
+        .conversation_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let load = |st: AppState,
+                    srv: Option<String>,
+                    rid: Option<String>,
+                    conv: Option<String>| async move {
+            let runs = if let Some(id) = rid.as_deref() {
+                match st.db.run_thread_snapshot(id, 0).await {
+                    Ok(Some(snap)) => vec![snap],
+                    _ => Vec::new(),
+                }
+            } else {
+                st.db
+                    .run_thread_snapshots_for_server(srv.as_deref(), conv.as_deref(), 100)
+                    .await
+                    .unwrap_or_default()
+            };
+            serde_json::to_string(&serde_json::json!({ "runs": runs })).unwrap_or_default()
+        };
+        let mut last = load(
+            state.clone(),
+            server_filter.clone(),
+            run_filter.clone(),
+            conv_filter.clone(),
+        )
+        .await;
+        let mut seq: u64 = 1;
+        if tx
+            .send(Ok(SseEvent::default()
+                .event("thread_runs")
+                .id(seq.to_string())
+                .data(last.clone())))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                msg = live_rx.recv() => {
+                    if !matches!(msg, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                        break;
+                    }
+                }
+                _ = tx.closed() => break,
+            }
+            let next = load(
+                state.clone(),
+                server_filter.clone(),
+                run_filter.clone(),
+                conv_filter.clone(),
+            )
+            .await;
+            if next != last {
+                seq += 1;
+                if tx
+                    .send(Ok(SseEvent::default()
+                        .event("thread_runs")
+                        .id(seq.to_string())
+                        .data(next.clone())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                last = next;
+            }
+        }
+    });
+    let mut response = Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 /// `GET /events/orders` — real-time SSE stream for `/` (Orders home board) + live topbar.
 pub async fn orders_events(_actor: Actor, State(state): State<AppState>) -> Response {
     stream_fragments(
