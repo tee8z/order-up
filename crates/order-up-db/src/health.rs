@@ -129,6 +129,9 @@ pub struct PersistedHealth {
     /// GitHub Actions jobs the controller only watches. They never enter the
     /// attempt, quality or utilization numbers above.
     pub observed_ci: ObservedCi,
+    /// Untrusted agent-reported worker job observations (`observer = 'gate'`).
+    /// Never feeds verification, test health, or merge authority.
+    pub worker_job_observations: crate::controller_events::WorkerJobObservations,
 }
 
 /// Observed (not dispatched) Actions jobs in the window, bounded to
@@ -636,6 +639,8 @@ pub async fn report(
     .fetch_one(&mut *tx)
     .await?;
     let observed_ci = read_observed_ci(&mut tx, from, now_ns).await?;
+    let worker_job_observations =
+        crate::controller_events::summarize_job_observations_in_tx(&mut tx, from, now_ns).await?;
 
     let (intervals, truncated) = read_intervals(&mut tx, from, now_ns).await?;
 
@@ -983,6 +988,7 @@ pub async fn report(
         models,
         models_total,
         observed_ci,
+        worker_job_observations,
     })
 }
 

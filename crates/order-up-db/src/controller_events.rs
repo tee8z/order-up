@@ -12,11 +12,17 @@
 //! `verification_receipts` or `land_queue`.
 
 mod cluster;
+mod job_observations;
 mod observed;
 pub(crate) use cluster::record as cluster_record;
 pub use cluster::{
     claim_interval_id, sandbox_interval_id, ClusterCapacityObservation, ClusterObservation,
     ClusterObservationAck, ObservedClusterClaim, ObservedClusterSandbox, CLUSTER_PROVIDER,
+};
+pub(crate) use job_observations::summarize_in_tx as summarize_job_observations_in_tx;
+pub use job_observations::{
+    summarize_totals as summarize_job_observation_totals, HeavyGateSummary, JobObservationTotals,
+    RunnerOutcomeTotal, RunnerSummary, WorkSplitSummary, WorkerJobObservations,
 };
 pub(crate) use observed::record as observed_record;
 pub use observed::{
@@ -436,7 +442,7 @@ const TEST_OUTCOMES: &[&str] = &["passed", "failed", "skipped", "flaky", "error"
 /// ledger without projecting runner outcomes into verification or test health.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum JobObservation<'a> {
+pub(super) enum JobObservation<'a> {
     HeavyGateAdmission {
         wait_ms: u64,
         outcome: AdmissionOutcome,
@@ -455,7 +461,7 @@ enum JobObservation<'a> {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum AdmissionOutcome {
+pub(super) enum AdmissionOutcome {
     Admitted,
     TimedOut,
     Denied,
@@ -463,7 +469,7 @@ enum AdmissionOutcome {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum RunnerOutcome {
+pub(super) enum RunnerOutcome {
     Passed,
     Failed,
     Skipped,
