@@ -188,6 +188,10 @@ pub struct ControllerConfig {
     /// (default 24h = 86400s; set to 0 to disable automatic background nightly sweeps).
     #[serde(default = "default_nightly_interval_secs")]
     pub nightly_interval_secs: u64,
+    /// Optional pre-launch NIP-JE job-event binding settings for remote Buzz coding attempts
+    /// (disabled by default; fails closed when configured).
+    #[serde(default)]
+    pub job_events: Option<order_up_adapters::buzz::BuzzJobEventsConfig>,
 }
 
 /// Policy governing automatic bounded coder recovery on transient failures
@@ -399,7 +403,11 @@ fn default_buzz_timeout_secs() -> u64 {
 }
 
 impl BuzzSettings {
-    pub fn to_buzz_config(&self, state_dir: &Path) -> BuzzConfig {
+    pub fn to_buzz_config(
+        &self,
+        state_dir: &Path,
+        job_events: Option<&order_up_adapters::buzz::BuzzJobEventsConfig>,
+    ) -> BuzzConfig {
         BuzzConfig {
             cli_path: expand_tilde(&self.cli_path),
             channel_id: self.channel_id.clone(),
@@ -412,6 +420,7 @@ impl BuzzSettings {
             agents: self.agents.clone(),
             review_poll_interval_secs: self.review_poll_interval_secs,
             timeout_secs: self.timeout_secs,
+            job_events: job_events.map(crate::job_events::expand_job_events_config),
         }
     }
 

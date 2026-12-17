@@ -1478,6 +1478,9 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
             identifier: Some("LAB-91".into()),
             project_name: Some("order up".into()),
             task_title: Some("Port adapters".into()),
+            kitchen_id: None,
+            repository: None,
+            target_id: None,
             extra_env: vec![],
             resume: None,
         })
@@ -1512,6 +1515,9 @@ async fn hosted_launch_omits_only_an_unset_mode() {
         identifier: None,
         project_name: None,
         task_title: None,
+        kitchen_id: None,
+        repository: None,
+        target_id: None,
         extra_env: vec![],
         resume: None,
     };

@@ -1888,6 +1888,7 @@ apps = ["demo"]
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+        job_events: None,
     };
     customize(&mut config);
     let use_sandbox =
@@ -5847,6 +5848,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+        job_events: None,
     };
 
     let issue = Issue {
@@ -6139,6 +6141,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+        job_events: None,
     };
 
     let issue = Issue {
@@ -6587,6 +6590,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: 0,
+        job_events: None,
     };
 
     let issue = Issue {
@@ -6871,6 +6875,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: 0,
+        job_events: None,
     };
 
     let issue = Issue {

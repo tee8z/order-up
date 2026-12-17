@@ -1548,6 +1548,9 @@ pub struct LaunchCoderRequest {
     pub identifier: Option<String>,
     pub project_name: Option<String>,
     pub task_title: Option<String>,
+    pub kitchen_id: Option<String>,
+    pub repository: Option<String>,
+    pub target_id: Option<String>,
     pub extra_env: Vec<(String, String)>,
     pub resume: Option<CoderResumeTarget>,
 }

@@ -446,6 +446,7 @@ pub struct PipelineContext {
     /// Skip SSH commit signing & Gitleaks in hermetic unit tests when false.
     pub enforce_signing: bool,
     pub enforce_secret_scan: bool,
+    pub(crate) job_binds: Arc<crate::job_events::PendingJobBindStore>,
 }
 
 /// Only the controller can publish a verdict to the configured forge.
@@ -2138,7 +2139,44 @@ impl PipelineContext {
         if !self.buzz_execution_allowed(run).await? {
             bail!("Buzz dispatch unavailable");
         }
-        let agent_id = self
+        let kitchen_id = order_up_db::controller_events::kitchen_id(self.db.readers())
+            .await
+            .ok()
+            .flatten();
+        let pending_job_bind_nonce = if self.config.job_events.is_some()
+            && self.config.buzz.is_none()
+            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+        {
+            let Some(ref kid) = kitchen_id else {
+                bail!("job_events enabled but kitchen_identity is not initialized");
+            };
+            let (agent_pubkey, channel_id) =
+                crate::job_events::resolve_buzz_paseo_agent(&self.config, &actor.provider)?;
+            let project = order_up_adapters::buzz::sanitize_scope_project(
+                Some(run.target_id.as_str()),
+                &profile.repository,
+            );
+            let nonce = self
+                .job_binds
+                .register(crate::job_events::PendingJobBind::new(
+                    agent_pubkey,
+                    channel_id,
+                    kid.clone(),
+                    run.id.clone(),
+                    run.attempt as u32,
+                    session_uuid.to_string(),
+                    profile.repository.clone(),
+                    project,
+                ))?;
+            prompt = format!(
+                "{}\n{prompt}",
+                order_up_adapters::buzz::format_job_bind_marker(&nonce)
+            );
+            Some(nonce)
+        } else {
+            None
+        };
+        let launch_res = self
             .paseo
             .launch_coder(&LaunchCoderRequest {
                 run_id: run_uuid,
@@ -2156,10 +2194,22 @@ impl PipelineContext {
                 identifier: Some(run.identifier.clone()),
                 project_name: Some(profile.name.clone()),
                 task_title: Some(run.title.clone()),
+                kitchen_id,
+                repository: Some(profile.repository.clone()),
+                target_id: Some(run.target_id.clone()),
                 extra_env: Vec::new(),
                 resume: coder_resume_target,
             })
-            .await?;
+            .await;
+        let agent_id = match launch_res {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(ref nonce) = pending_job_bind_nonce {
+                    self.job_binds.cancel(nonce);
+                }
+                return Err(err.into());
+            }
+        };
 
         self.db
             .mark_coding_started(

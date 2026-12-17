@@ -592,6 +592,9 @@ async fn run_single_trial(
                 identifier: Some(format!("BENCH-{}", task.slug)),
                 project_name: Some(suite.spec.slug.clone()),
                 task_title: Some(task.title.clone()),
+                kitchen_id: None,
+                repository: None,
+                target_id: None,
                 extra_env: Vec::new(),
                 resume: None,
             })

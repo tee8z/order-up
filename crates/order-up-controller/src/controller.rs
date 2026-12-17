@@ -175,8 +175,11 @@ impl ControllerDeps {
         if let Some(ref ntfy) = config.ntfy {
             channels.push(Arc::new(NtfyClient::new(ntfy.to_ntfy_config())?));
         }
+        if let Some(ref je) = config.job_events {
+            crate::job_events::expand_job_events_config(je).validate()?;
+        }
         let paseo: Arc<dyn Paseo> = if let Some(ref buzz) = config.buzz {
-            let buzz_cfg = buzz.to_buzz_config(&config.state);
+            let buzz_cfg = buzz.to_buzz_config(&config.state, config.job_events.as_ref());
             let relay = BuzzRelayClient::new(runner.clone(), buzz_cfg.clone())?;
             channels.push(Arc::new(BuzzNotifyClient::from_buzz_config(
                 runner.clone(),
@@ -451,6 +454,7 @@ pub struct Controller {
     decision_chats_lock: Arc<Mutex<()>>,
     eval_run_semaphore: Arc<Semaphore>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
+    job_binds: Arc<crate::job_events::PendingJobBindStore>,
     /// Present only when `land_dry_run` is enabled; shared across ticks so the
     /// one-simulated-landing budget survives between Land Queue ticks.
     land_dry_run_github: Option<Arc<crate::land_dry_run::DryRunGitHub>>,
@@ -572,6 +576,7 @@ impl Controller {
             decision_chats_lock: Arc::new(Mutex::new(())),
             eval_run_semaphore: Arc::new(Semaphore::new(1)),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
+            job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
         }
     }
 
@@ -792,7 +797,28 @@ impl Controller {
             inputs_dir: self.deps.inputs_dir.clone(),
             enforce_signing: self.deps.enforce_signing,
             enforce_secret_scan: self.deps.enforce_secret_scan,
+            job_binds: Arc::clone(&self.job_binds),
         }
+    }
+
+    /// Consume a single-use launch nonce from hosted `buzz acp-bridge` and execute
+    /// `buzz-job-receiver bind` before the signed mention event is published.
+    pub async fn bind_job_thread(
+        &self,
+        req: crate::job_events::BindThreadRequest,
+    ) -> std::result::Result<(), crate::job_events::JobBindError> {
+        let Some(ref cfg) = self.deps.config.job_events else {
+            return Err(crate::job_events::JobBindError::NotConfigured);
+        };
+        self.job_binds
+            .bind_thread(self.deps.runner.as_ref(), cfg, req)
+            .await
+    }
+
+    /// Expose the pending job-bind reservation store for integration tests.
+    #[doc(hidden)]
+    pub fn job_bind_store(&self) -> Arc<crate::job_events::PendingJobBindStore> {
+        Arc::clone(&self.job_binds)
     }
 
     /// Best-effort checkpoint capture for any unowned `coding` runs whose
