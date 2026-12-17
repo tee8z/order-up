@@ -81,3 +81,33 @@ Submit checks through one admission gate. Adjust the repository name and budget 
 ```sh
 lab-job order-up-checks -- lab-gate --project example/order-up --memory-gb 6 --jobs 6 -- nix develop --command just check
 ```
+
+### Verifier Cargo cache retention
+
+Run the `order-up-verifier` package as the verifier account with Git on its path.
+First update the verifier and let any checks or browser reviews started with the
+previous version finish. Older sessions do not hold the workspace lock.
+
+Inventory caches idle for at least 24 hours with the following command.
+The threshold can range from 1 to 8760 hours.
+
+```sh
+order-up-verifier cache-gc 24
+```
+
+The JSON report counts inspected checkouts, measured profiles, removals and errors.
+Compare `estimated_cache_bytes` with `estimated_eligible_bytes` to see how much
+space you could recover. If `busy` is true, a check or browser review holds the
+workspace lock. The report is partial. Try again when the verifier is idle.
+
+To remove eligible caches, run `order-up-verifier cache-gc 24 --apply`.
+This checks eligibility again and reports `estimated_removed_bytes`.
+Estimates count allocated blocks in single-link files. Check filesystem free
+space to confirm actual savings. The command does not schedule future runs.
+
+Only Cargo-tagged top-level `target/debug` and `target/release` profiles in verifier
+clones qualify. The command removes `deps`, `build`, `incremental` and `.fingerprint`
+after the profile directory and all candidate files have aged past the threshold.
+It skips tracked targets, locked builds and cache trees containing symlinks.
+Checkouts, top-level binaries, reports, shared compiler caches and worktree trash
+remain in place. The next build may need to recompile dependencies.

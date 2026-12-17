@@ -3,9 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -473,8 +472,8 @@ pub async fn browser_target_workspace(
 
 /// Entrypoint for `order-up-review-browser`.
 /// Reads the initialization line 1 byte at a time directly from FD 0 so subsequent
-/// browser command lines remain untouched on stdin across `exec`.
-pub async fn run_browser_target(root: &Path, data_dir: &Path) -> Result<()> {
+/// browser command lines remain untouched on stdin for the driver.
+pub async fn run_browser_target(root: &Path, data_dir: &Path) -> Result<ExitStatus> {
     let mut line = Vec::with_capacity(512);
     loop {
         let mut byte = [0u8; 1];
@@ -504,12 +503,14 @@ pub async fn run_browser_target(root: &Path, data_dir: &Path) -> Result<()> {
     let executable = std::env::var("ORDER_UP_BROWSER_DRIVER")
         .map_err(|_| anyhow!("ORDER_UP_BROWSER_DRIVER not set"))?;
     let app_json = serde_json::to_string(&app)?;
-    let err = Command::new(&executable)
+    // Keep the workspace lock in the verifier until the driver exits.
+    // The sandbox can close inherited descriptors during startup.
+    Command::new(&executable)
         .arg(&work)
         .arg("review")
         .arg(&app_json)
-        .exec();
-    Err(anyhow!("exec {executable} failed: {err}"))
+        .status()
+        .map_err(|err| anyhow!("launch {executable} failed: {err}"))
 }
 
 #[cfg(test)]
