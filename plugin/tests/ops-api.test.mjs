@@ -6,6 +6,7 @@ import test from "node:test";
 register("./ts-resolve.mjs", import.meta.url);
 
 const {
+  evalBlockerMessage,
   findModelPerformance,
   formatElapsedMs,
   formatPctValue,
@@ -16,6 +17,7 @@ const {
   launchEvalRun,
   readConsolidationBrief,
   readEvalCatalog,
+  readEvalPreflight,
   readEvalRunDetail,
   readEvalRuns,
   readFastRuns,
@@ -638,4 +640,43 @@ test("scheduleAccess separates unreachable, read-only, and controller-offline st
 
   const labels = new Set([unreachable, controllerOffline, readOnly].map((a) => a.label));
   assert.equal(labels.size, 3);
+});
+
+test("eval admission checks only authenticate the preflight and block each kind separately", async () => {
+  const requests = [];
+  const srv = await listen((req, res) => {
+    requests.push([req.method, req.url, req.headers["x-order-up-local"], req.headers["x-order-up-token"]]);
+    res.end(JSON.stringify({
+      benchmark_blocker: "no_configured_target", benchmark_verifier: "forge-ci",
+      review_eval_blocker: null,
+    }));
+  });
+  try {
+    const env = { ORDER_UP_SERVER_API: srv.baseUrl, ORDER_UP_API_TOKEN: "fixture" };
+    const admission = await readEvalPreflight(env);
+    assert.equal(evalBlockerMessage(admission, "review_eval"), null);
+    assert.match(evalBlockerMessage(admission, "benchmark"), /local builder/);
+    assert.equal(evalBlockerMessage({ ...admission, benchmark_blocker: null }, "benchmark"), null);
+    assert.match(evalBlockerMessage({ ...admission, review_eval_blocker: "execution_hold" }, "review_eval"), /on hold/);
+    await readEvalCatalog(env);
+    assert.deepEqual(requests, [
+      ["GET", "/api/v1/evals/preflight", "1", "fixture"],
+      ["GET", "/api/v1/evals/catalog", undefined, undefined],
+    ]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("direct order intake requires a repository and separate acceptance criteria", async () => {
+  const { kitchenRpc } = await import("../shared/contracts.ts");
+  const order = { action: "enqueue_run", target_id: "example", title: "Test",
+    instructions: "Verify that the suite passes.", identifier: "ignored" };
+  const parsed = kitchenRpc.input.parse(order);
+  assert.equal(parsed.target_id, "example");
+  assert.equal(parsed.identifier, undefined);
+  for (const change of [{ target_id: "" }, { target_id: "   " }, { title: " " }, { instructions: "too short" }]) {
+    assert.equal(kitchenRpc.input.safeParse({ ...order, ...change }).success, false);
+  }
+  assert.equal(kitchenRpc.output.parse({ identifier: "PA-01234567" }).identifier, "PA-01234567");
 });

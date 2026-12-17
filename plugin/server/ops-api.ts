@@ -1,6 +1,7 @@
 import {
   consolidationBriefResult,
   evalCatalogResult,
+  evalPreflight,
   evalRunDetailResult,
   evalRunRecord,
   evalRunsResult,
@@ -517,6 +518,13 @@ export async function readConsolidationBrief(
   }
   return parsed.data;
 }
+
+export async function readEvalPreflight(env: NodeJS.ProcessEnv = process.env) {
+  const res = await getJson("/api/v1/evals/preflight", 8_000, env);
+  if (!res.ok) throw new Error("Could not check evaluation availability.");
+  return evalPreflight.parse(res.data);
+}
+export const evalPreflightHandler = () => readEvalPreflight();
 
 export const evalCatalogHandler = () => readEvalCatalog();
 export const evalRunsHandler = (input: { kind?: EvalKind; limit?: number } = {}) => readEvalRuns(input);

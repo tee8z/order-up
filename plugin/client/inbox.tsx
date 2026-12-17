@@ -355,6 +355,7 @@ function HostInbox({
   const [reply, setReply] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [directTarget, setDirectTarget] = useState("");
   const [chosenProject, setChosenProject] = useState<number | null>();
   const [editSeq, setEditSeq] = useState<number | null>(null);
   const [editTitle, setEditTitle] = useState("");
@@ -395,7 +396,13 @@ function HostInbox({
       setNotice(data.message || "Saved.");
       setReply("");
       if (input.action === "edit") setEditSeq(null);
-      if (input.action === "create") {
+      if (input.action === "enqueue_run") {
+        setNotice(data.identifier ? `Queued ${data.identifier} on ${input.target_id}.` : "Queued direct order.");
+        setDirectTarget("");
+        void cache.invalidateQueries({ queryKey: ["order-up.board", host.id] });
+        void cache.invalidateQueries({ queryKey: ["order-up.runs", host.id] });
+      }
+      if (input.action === "create" || input.action === "enqueue_run") {
         setTitle("");
         setDescription("");
         setChosenProject(undefined);
@@ -825,7 +832,7 @@ function HostInbox({
               onPress={() => act({ action: "publish", run_id: run.id, head: run.head! })}
             />
           )}
-          {!run.feedback_parent &&
+          {!run.feedback_parent && data?.targets?.some(t => t.id === run.target_id) &&
             ["failed", "needs_you", "interrupted"].includes(run.stage) &&
             run.attempt < 3 && (
               <ActionBtn
@@ -1026,6 +1033,10 @@ function HostInbox({
           ? "blocked"
           : selectedIssue?.status;
   const projects = data?.projects ?? [];
+  // Backlog saves must never dispatch work. Require an explicit target selection for direct orders.
+  const directTargets = data?.projects?.length === 0 && !snapshot.isError ? data.targets ?? [] : [];
+  const direct = directTargets.find(t => t.id === directTarget);
+  const canStart = !!direct && !!title.trim() && description.trim().length >= 20;
   const defaultId = data?.inbox
     ? data.inbox.default_project_id
     : projects.length === 1
@@ -1511,9 +1522,13 @@ function HostInbox({
                     marginBottom: 4,
                   }}
                 >
-                  PROJECT
+                  {directTargets.length ? "DIRECT ORDER · SELECT REPOSITORY" : "PROJECT"}
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 8 }}>
+                  {directTargets.map(t => (
+                    <ActionBtn key={t.id} label={`${directTarget === t.id ? "• " : ""}${t.repository} (${t.id})`}
+                      selected={directTarget === t.id} onPress={() => setDirectTarget(t.id)} />
+                  ))}
                   {projects.map((p) => (
                     <ActionBtn
                       key={p.id}
@@ -1523,7 +1538,7 @@ function HostInbox({
                     />
                   ))}
                 </View>
-                {data && !project && (
+                {data && !project && !directTargets.length && (
                   <Text style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 8 }}>
                     {projects.length
                       ? "Choose a project for this task."
@@ -1584,42 +1599,56 @@ function HostInbox({
                   style={{ ...inputStyle, minHeight: 150, textAlignVertical: "top" }}
                 />
 
-                <View
-                  style={{
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    marginTop: 8,
-                  }}
-                >
-                  <ActionBtn
-                    label="Save to backlog"
-                    tone="primary"
-                    disabled={!project || !title.trim()}
-                    onPress={() => {
-                      if (project) {
-                        act({
-                          action: "create",
-                          project: project.identifier,
-                          project_id: project.id,
-                          title,
-                          description,
-                        });
-                      }
-                    }}
-                  />
-                  <Text
+                {directTargets.length > 0 ? (
+                  <View style={{ marginTop: 8 }}>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 12, marginBottom: 8 }}>
+                      This host has no backlog. Select a repository, enter a title and add at least 20 characters of acceptance criteria.
+                      Starting an order queues an agent that can push a branch and open a draft PR.
+                    </Text>
+                    <ActionBtn tone="primary" disabled={!canStart}
+                      label={direct ? `Start order on ${direct.repository}` : "Start direct order"}
+                      onPress={() => {
+                        if (direct && canStart) act({ action: "enqueue_run", target_id: direct.id, title, instructions: description });
+                      }} />
+                  </View>
+                ) : (
+                  <View
                     style={{
-                      color: c.foregroundMuted,
-                      fontSize: 12,
-                      flexShrink: 1,
-                      marginTop: 6,
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      marginTop: 8,
                     }}
                   >
-                    Saving does not start an agent. Open the task and queue it when ready.
-                  </Text>
-                </View>
+                    <ActionBtn
+                      label="Save to backlog"
+                      tone="primary"
+                      disabled={!project || !title.trim()}
+                      onPress={() => {
+                        if (project) {
+                          act({
+                            action: "create",
+                            project: project.identifier,
+                            project_id: project.id,
+                            title,
+                            description,
+                          });
+                        }
+                      }}
+                    />
+                    <Text
+                      style={{
+                        color: c.foregroundMuted,
+                        fontSize: 12,
+                        flexShrink: 1,
+                        marginTop: 6,
+                      }}
+                    >
+                      Saving does not start an agent. Open the task and queue it when ready.
+                    </Text>
+                  </View>
+                )}
               </View>
             </>
           )}

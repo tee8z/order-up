@@ -74,6 +74,20 @@ export type HttpReply = {
   body: string;
 };
 
+function localHeaders(env: NodeJS.ProcessEnv): Record<string, string> {
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    [LOCAL_API_HEADER]: "1",
+  };
+  const token =
+    env.ORDER_UP_API_TOKEN?.trim() ||
+    env.ORDERUP_API_TOKEN?.trim();
+  if (token) {
+    headers[LOCAL_API_TOKEN_HEADER] = token;
+  }
+  return headers;
+}
+
 export async function orderUpGet(
   path: string,
   options: { timeoutMs?: number; maxBytes?: number; env?: NodeJS.ProcessEnv } = {},
@@ -87,7 +101,8 @@ export async function orderUpGet(
   try {
     const response = await fetch(`${base}${path}`, {
       method: "GET",
-      headers: { accept: "application/json" },
+      // Preflight checks the launch credentials but cannot reserve a slot.
+      headers: path === "/api/v1/evals/preflight" ? localHeaders(env) : { accept: "application/json" },
       redirect: "error",
       signal: controller.signal,
     });
@@ -107,17 +122,7 @@ export async function orderUpPost(
   const base = resolveServerApi(env);
   const timeoutMs = options.timeoutMs ?? 30_000;
   const maxBytes = options.maxBytes ?? MAX_RESPONSE_BYTES;
-  const headers: Record<string, string> = {
-    accept: "application/json",
-    "content-type": "application/json",
-    [LOCAL_API_HEADER]: "1",
-  };
-  const token =
-    env.ORDER_UP_API_TOKEN?.trim() ||
-    env.ORDERUP_API_TOKEN?.trim();
-  if (token) {
-    headers[LOCAL_API_TOKEN_HEADER] = token;
-  }
+  const headers = { ...localHeaders(env), "content-type": "application/json" };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {

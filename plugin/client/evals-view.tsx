@@ -7,6 +7,8 @@ import {
   formatPctValue,
   formatTokenCount,
   orderUpEvalCatalog,
+  orderUpEvalPreflight,
+  evalBlockerMessage,
   orderUpEvalRunDetail,
   orderUpEvalRuns,
   orderUpLaunchEval,
@@ -421,6 +423,17 @@ export function EvalsView({
   const [targetId, setTargetId] = useState("");
   const [repeats, setRepeats] = useState("1");
   const [launchNotice, setLaunchNotice] = useState("");
+
+  const askPreflight = useRpc(orderUpEvalPreflight);
+  const preflight = useQuery({
+    queryKey: ["order-up.evals.preflight", hostId],
+    queryFn: () => askPreflight({}),
+    enabled: showLauncher,
+    refetchInterval: showLauncher ? 15000 : false,
+    retry: false,
+  });
+  const blocked = preflight.isError ? "Could not check evaluation availability."
+    : preflight.data ? evalBlockerMessage(preflight.data, launchKind) : "Checking availability…";
 
   const catalogQuery = useQuery({
     queryKey: ["order-up.evals.catalog", hostId],
@@ -927,7 +940,7 @@ export function EvalsView({
           <Pressable
             accessibilityRole="button"
             disabled={
-              launchMutation.isPending ||
+              !!blocked || launchMutation.isPending ||
               (launchKind === "review_eval" && !reviewEvalReady)
             }
             onPress={() => launchMutation.mutate()}
@@ -939,7 +952,7 @@ export function EvalsView({
               borderRadius: 8,
               backgroundColor: c.accent,
               opacity:
-                launchMutation.isPending ||
+                !!blocked || launchMutation.isPending ||
                 (launchKind === "review_eval" && !reviewEvalReady)
                   ? 0.55
                   : 1,
@@ -953,7 +966,10 @@ export function EvalsView({
                   : "Start Coding Benchmark"}
             </Text>
           </Pressable>
-          {launchKind === "review_eval" && !reviewEvalReady && (
+          {!!blocked && <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12, marginTop: 6 }}>
+            {blocked}
+          </Text>}
+          {!blocked && launchKind === "review_eval" && !reviewEvalReady && (
             <Text style={{ color: c.statusWarning, fontSize: 11.5, marginTop: 4 }}>
               Select baseline & challenger provider + model above to launch.
             </Text>

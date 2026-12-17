@@ -472,6 +472,38 @@ export const consolidationBriefResult = z.object({
 });
 export type ConsolidationBriefResult = z.infer<typeof consolidationBriefResult>;
 
+export const evalPreflight = z.object({
+  review_eval_blocker: z.string().nullable(),
+  benchmark_blocker: z.string().nullable(),
+  benchmark_verifier: z.string().nullable(),
+});
+export const orderUpEvalPreflight = defineRpc({
+  name: "order-up.evals.preflight",
+  input: z.object({}),
+  output: evalPreflight,
+});
+
+export function evalBlockerMessage(check: z.infer<typeof evalPreflight>, kind: EvalKind): string | null {
+  const blocker = kind === "review_eval" ? check.review_eval_blocker : check.benchmark_blocker;
+  if (blocker === null) return null;
+  if (kind === "benchmark" && (blocker === "remote_bundle_unsupported" ||
+      (blocker === "no_configured_target" && ["forge-ci", "sandbox"].includes(check.benchmark_verifier ?? "")))) {
+    return "This host cannot verify local benchmark bundles. Run the pinned tasks on a local builder.";
+  }
+  const messages: Record<string, string> = {
+    execution_hold: "Execution is on hold.",
+    run_in_progress: "Another evaluation is running.",
+    builder_reserved: "The builder is reserved.",
+    no_valid_suites: "No valid benchmark suites were found.",
+    no_configured_target: "Configure a local checkout for the benchmark target.",
+    read_only: "This controller is read-only.",
+    write_access_required: "Launching evaluations requires write access.",
+    controller_disabled: "The controller is disabled.",
+    verifier_unavailable: "The verifier is unavailable.",
+  };
+  return messages[blocker] ?? `Evaluation unavailable (${blocker}).`;
+}
+
 export const orderUpEvalCatalog = defineRpc({
   name: "order-up.evals.catalog",
   input: z.object({}),

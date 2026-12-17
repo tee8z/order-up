@@ -342,6 +342,7 @@ test("pull queue orders live error -> permission -> stopped kitchen run / stale 
   assert.equal(demoCard.agentId, "a-linked");
   assert.equal(demoCard.hasHistory, true);
   assert.equal(demoCard.subtitle, "attempt 1 of 3");
+  assert.equal(demoCard.confidence, null);
 
   // Multi-agent workspace exposes each agent's distinct title as subtitle.
   const recentOrderup = model.attention.find((c) => c.agentId === "a-reply-new");
@@ -813,6 +814,20 @@ test("witness alerts surface thrashing/hung in AT THE PASS with sidebar parity, 
     sidebarAttentionCount({ board: needsYouBoard, builder: linkedBuilder, agents: linkedAgents }),
     linkedModel.needsYouCount,
   );
+});
+
+test("a stopped run counts prior attempts, not the attempt limit", () => {
+  for (const [attempt, expected] of [[1, null], [2, "⚠ 1 refire"], [3, "⚠ 2 refires"], [null, null]]) {
+    const item = {
+      key: "run:demo", issueRef: "PA-abcdef12", title: "Direct order", reason: "Stopped",
+      owner: "operator", action: "retry", runId: "demo", attempt, attempts: 3, stage: "needs_you",
+    };
+    const board = { projects: [], unfiled: [], needsYou: [item], needsYouCount: 1, pending: false };
+    const model = buildAndonBoard({
+      projects: [], workspaces: [], agents: [], board, builder: builder(), nowMs: NOW,
+    });
+    assert.equal(model.attention[0].confidence?.label ?? null, expected);
+  }
 });
 
 test("computeVerificationConfidence distinguishes clean first pass, refires, passed-after-refire, and fail streaks", () => {
