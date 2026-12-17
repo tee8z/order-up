@@ -1339,11 +1339,11 @@ impl OrderUpReadDb {
             },
             prs: PrCapacity {
                 open: open_prs,
-                limit: limits.max_open_prs,
+                limit: limits.open_pr_cap().unwrap_or(Limits::UNLIMITED),
             },
             starts: StartsCapacity {
                 today: starts_today,
-                limit: limits.max_daily_starts,
+                limit: limits.daily_start_cap().unwrap_or(Limits::UNLIMITED),
                 day: today,
             },
             hold,

@@ -457,6 +457,20 @@ deployment = "Staging"
         )
         .await
         .unwrap();
+    // Paseo rejects numeric limits larger than JavaScript's safe integer range.
+    assert_eq!(flow.shared.starts.limit, 9_007_199_254_740_991);
+    assert_eq!(flow.shared.prs.limit, 9_007_199_254_740_991);
+    let legacy = Limits {
+        max_daily_starts: u64::MAX,
+        max_open_prs: u64::MAX,
+        ..Default::default()
+    };
+    let old = read_db
+        .flow_map(&registry, &legacy, far_future, RECENT_DAYS, &[])
+        .await
+        .unwrap();
+    assert_eq!(old.shared.starts.limit, flow.shared.starts.limit);
+    assert_eq!(old.shared.prs.limit, flow.shared.prs.limit);
     assert_eq!(flow.targets.len(), 1);
     let demo = &flow.targets[0];
     assert_eq!(demo.deployed.tickets.len(), 1);

@@ -207,7 +207,7 @@ fn count_open_orders_by_target(
 }
 
 fn format_usage(count: u64, limit: u64) -> String {
-    if limit == u64::MAX {
+    if limit >= order_up_core::config::Limits::UNLIMITED {
         count.to_string()
     } else {
         format!("{count} / {limit}")
@@ -935,6 +935,7 @@ mod tests {
     #[test]
     fn usage_renders_only_configured_limits() {
         assert_eq!(format_usage(7, u64::MAX), "7");
+        assert_eq!(format_usage(7, 9_007_199_254_740_991), "7");
         assert_eq!(format_usage(2, 3), "2 / 3");
     }
 

@@ -19,7 +19,8 @@ The controller still allows two concurrent coding sessions and three attempts pe
 To set a daily budget, specify a positive `limits.max_daily_starts` in `config.json`.
 Assignments count even if the worker declines the task. The budget resets at midnight UTC.
 To limit draft publication across enrolled repositories, set a positive `limits.max_open_prs`.
-Omit either option to disable its check. The numeric Flow API represents an unlimited count as `18446744073709551615`.
+Omit either option to disable its check. Flow represents an unlimited count as `9007199254740991`, JavaScript’s largest safe integer.
+The controller treats this value and larger legacy values as unlimited.
 
 ## Accept signed Buzz requests
 
