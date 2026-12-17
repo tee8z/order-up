@@ -18,6 +18,7 @@ pub mod dead_dep_items;
 pub mod delivery_forecasts;
 pub mod git_queue;
 pub mod integrity;
+pub mod job_events;
 pub mod land_dry_run;
 pub mod land_queue;
 pub mod loop_guard;
@@ -49,6 +50,7 @@ pub use config::{
 pub use controller::{
     Controller, ControllerDeps, ControllerLock, ExecuteSplitRequest, LaunchEvalRequest, TickReport,
 };
+pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJobBindStore};
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;
 pub use review_fanout::{

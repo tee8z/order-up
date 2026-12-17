@@ -170,6 +170,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/events", post(api::ingest_controller_events))
         .route("/api/v1/events/tokens", post(api::mint_observer_token))
+        .route("/api/v1/job-events/bind-thread", post(api::bind_job_thread))
         .route("/api/v1/intervals", get(api::query_intervals))
         .route("/api/v1/tests", get(api::tests_health))
         .route("/api/v1/land-queue", get(api::land_queue))
@@ -372,6 +373,17 @@ async fn write_security_guard(
                     .into_response();
             }
         }
+    }
+
+    if path == "/api/v1/job-events/bind-thread" && *request.method() == Method::POST {
+        // Loopback + non-simple header guard; authentication is the single-use
+        // 128-bit controller-minted launch nonce rather than ORDER_UP_API_TOKEN
+        // (which is blanked from the buzz acp-bridge subprocess environment).
+        if let Err(reason) = verify_local_api_write(&host, headers, None) {
+            state.metrics.inc_rejected_csrf();
+            return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+        }
+        return next.run(request).await;
     }
 
     if path.starts_with("/api/v1/") {

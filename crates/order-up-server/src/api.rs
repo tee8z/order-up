@@ -2524,3 +2524,61 @@ pub async fn query_intervals(
         Err(err) => api_error(&state, err),
     }
 }
+
+/// `POST /api/v1/job-events/bind-thread` — loopback callback invoked by hosted
+/// `buzz acp-bridge` before publishing a signed mention event. Consumes a
+/// single-use 128-bit controller-minted launch nonce and runs
+/// `buzz-job-receiver bind` using the controller's own trusted scope metadata.
+pub async fn bind_job_thread(
+    State(state): State<AppState>,
+    Json(req): Json<order_up_controller::BindThreadRequest>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "controller is not enabled on this server",
+            })),
+        )
+            .into_response();
+    };
+    match controller.bind_job_thread(req).await {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(order_up_controller::JobBindError::NotConfigured) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "job_events is not configured on this controller",
+            })),
+        )
+            .into_response(),
+        Err(order_up_controller::JobBindError::Unauthorized(reason)) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+            })),
+        )
+            .into_response(),
+        Err(order_up_controller::JobBindError::CapacityExhausted) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "job binding capacity exhausted",
+            })),
+        )
+            .into_response(),
+        Err(order_up_controller::JobBindError::Failed(msg)) => {
+            state.metrics.inc_errors();
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": msg,
+                })),
+            )
+                .into_response()
+        }
+    }
+}

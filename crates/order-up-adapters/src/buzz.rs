@@ -28,8 +28,347 @@ use crate::paseo::{
 };
 
 pub const DEFAULT_BUZZ_CLI: &str = "/usr/local/bin/buzz";
+pub const DEFAULT_JOB_RECEIVER_CLI: &str = "/usr/local/bin/buzz-job-receiver";
 pub const CODER_RESULT_FENCE: &str = "order-up-result";
 pub const REVIEW_RESULT_FENCE: &str = "order-up-review";
+pub const JOB_BIND_MARKER_PREFIX: &str = "<!-- order-up-bind:";
+pub const JOB_BIND_MARKER_SUFFIX: &str = " -->";
+pub const MAX_JOB_EVENT_LIFETIME_SECS: u64 = 24 * 60 * 60;
+const DEFAULT_JOB_EVENT_LIFETIME_SECS: u64 = 4 * 60 * 60;
+const DEFAULT_JOB_BIND_TIMEOUT_SECS: u64 = 60;
+const MAX_SCOPE_ID_BYTES: usize = 128;
+
+/// Optional pre-launch job-event binding settings for scoped worker telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuzzJobEventsConfig {
+    /// Path to the `buzz-job-receiver` executable (controller-only).
+    #[serde(default = "default_job_receiver_cli")]
+    pub receiver_cli_path: PathBuf,
+    /// Controller-private `0700` grant issuance store shared with `buzz-job-receiver serve`.
+    pub state_dir: PathBuf,
+    /// Path to the controller job-event signing key file (`0400`/`0600`).
+    pub key_file: PathBuf,
+    /// Exact WebSocket URL of the Buzz relay (`ws://` or `wss://`, no credentials/query).
+    pub relay_url: String,
+    /// Optional internal dial address override for the relay.
+    #[serde(default)]
+    pub relay_addr: Option<String>,
+    /// 64-hex Nostr public key of the sandbox manager that accepts `Op::JobBind`.
+    pub manager_pubkey: String,
+    /// 64-hex Nostr public key of the developer chat owner.
+    pub chat_owner_pubkey: String,
+    /// Developer Kubernetes namespace for the bound sandboxes.
+    pub namespace: String,
+    /// Signed grant lifetime in seconds (`1..=86400`, default 4h).
+    #[serde(default = "default_job_event_lifetime_secs")]
+    pub lifetime_secs: u64,
+    /// Enable per-launch tool isolation on bound sandboxes (default `true`).
+    #[serde(default = "default_job_event_isolated")]
+    pub isolated: bool,
+    /// Subprocess timeout in seconds for `buzz-job-receiver bind` (default 60s).
+    #[serde(default = "default_job_bind_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_job_receiver_cli() -> PathBuf {
+    PathBuf::from(DEFAULT_JOB_RECEIVER_CLI)
+}
+
+const fn default_job_event_lifetime_secs() -> u64 {
+    DEFAULT_JOB_EVENT_LIFETIME_SECS
+}
+
+const fn default_job_event_isolated() -> bool {
+    true
+}
+
+const fn default_job_bind_timeout_secs() -> u64 {
+    DEFAULT_JOB_BIND_TIMEOUT_SECS
+}
+
+impl BuzzJobEventsConfig {
+    pub fn validate(&self) -> AdapterResult<()> {
+        if !is_valid_ws_relay_url(&self.relay_url) {
+            return Err(AdapterError::refused(
+                None,
+                format!("Invalid job_events relay_url: {}", self.relay_url),
+            ));
+        }
+        if !is_hex64(&self.manager_pubkey) {
+            return Err(AdapterError::refused(
+                None,
+                "job_events manager_pubkey must be 64 lowercase hex characters",
+            ));
+        }
+        if !is_hex64(&self.chat_owner_pubkey) {
+            return Err(AdapterError::refused(
+                None,
+                "job_events chat_owner_pubkey must be 64 lowercase hex characters",
+            ));
+        }
+        if self.manager_pubkey == self.chat_owner_pubkey {
+            return Err(AdapterError::refused(
+                None,
+                "job_events manager_pubkey and chat_owner_pubkey must be distinct",
+            ));
+        }
+        if !is_valid_k8s_namespace(&self.namespace) {
+            return Err(AdapterError::refused(
+                None,
+                format!(
+                    "Invalid job_events Kubernetes namespace: {}",
+                    self.namespace
+                ),
+            ));
+        }
+        if self.lifetime_secs == 0 || self.lifetime_secs > MAX_JOB_EVENT_LIFETIME_SECS {
+            return Err(AdapterError::refused(
+                None,
+                format!(
+                    "job_events lifetime_secs must be 1..={MAX_JOB_EVENT_LIFETIME_SECS}, got {}",
+                    self.lifetime_secs
+                ),
+            ));
+        }
+        if self.state_dir.as_os_str().is_empty() || self.key_file.as_os_str().is_empty() {
+            return Err(AdapterError::refused(
+                None,
+                "job_events state_dir and key_file must be non-empty paths",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn bind_timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.clamp(15, 300))
+    }
+}
+
+/// Controller-trusted inputs passed to `buzz-job-receiver bind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobBindInput<'a> {
+    pub producer: &'a str,
+    pub channel_id: &'a str,
+    pub thread_root: &'a str,
+    pub repository: &'a str,
+    pub attempt_number: u32,
+    pub kitchen: &'a str,
+    pub run: &'a str,
+    pub session: &'a str,
+    pub attempt: &'a str,
+    pub project: &'a str,
+}
+
+/// Format an opaque single-use correlation marker prepended to a hosted Paseo prompt
+/// so `buzz acp-bridge` can call back to `order-up-server` before publishing the mention.
+pub fn format_job_bind_marker(nonce: &str) -> String {
+    format!("{JOB_BIND_MARKER_PREFIX}{nonce}{JOB_BIND_MARKER_SUFFIX}")
+}
+
+/// Check whether `value` matches the NIP-JE `ScopeIds` character and length rules.
+pub fn is_valid_scope_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SCOPE_ID_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Produce a valid NIP-JE `ScopeIds.project` identifier from a target ID or repository slug.
+pub fn sanitize_scope_project(target_id: Option<&str>, repository: &str) -> String {
+    if let Some(tid) = target_id.map(str::trim).filter(|s| is_valid_scope_id(s)) {
+        return tid.to_owned();
+    }
+    let cleaned: String = repository
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(MAX_SCOPE_ID_BYTES)
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if is_valid_scope_id(trimmed) {
+        trimmed.to_owned()
+    } else {
+        "project".to_owned()
+    }
+}
+
+/// Check whether `repo` is a clean `owner/repository` slug.
+pub fn is_valid_repository(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && !repo.chars().any(char::is_whitespace)
+        && repo.len() <= 200
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Check whether `ns` is a valid Kubernetes DNS label namespace name.
+pub fn is_valid_k8s_namespace(ns: &str) -> bool {
+    !ns.is_empty()
+        && ns.len() <= 63
+        && !ns.starts_with('-')
+        && !ns.ends_with('-')
+        && ns
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Check whether `raw` is a clean `ws://` or `wss://` relay endpoint without credentials/query.
+pub fn is_valid_ws_relay_url(raw: &str) -> bool {
+    if raw.len() > 2048 || raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "ws" | "wss")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
+/// Issue a durable grant and bind the thread via `buzz-job-receiver bind`.
+/// Fails closed if any input is invalid, the subprocess fails, or `{"ok": true}` is missing.
+pub async fn bind_job_events(
+    runner: &dyn CommandRunner,
+    cfg: &BuzzJobEventsConfig,
+    input: &JobBindInput<'_>,
+) -> AdapterResult<()> {
+    cfg.validate()?;
+    if !is_hex64(input.producer) {
+        return Err(AdapterError::refused(
+            None,
+            "job_events producer pubkey must be 64 lowercase hex characters",
+        ));
+    }
+    if input.producer == cfg.chat_owner_pubkey || input.producer == cfg.manager_pubkey {
+        return Err(AdapterError::refused(
+            None,
+            "job_events producer pubkey must be distinct from chat owner and manager",
+        ));
+    }
+    if Uuid::parse_str(input.channel_id).is_err() {
+        return Err(AdapterError::refused(
+            None,
+            format!("Invalid job_events channel_id UUID: {}", input.channel_id),
+        ));
+    }
+    if !is_hex64(input.thread_root) {
+        return Err(AdapterError::refused(
+            None,
+            "job_events thread_root must be 64 lowercase hex characters",
+        ));
+    }
+    if !is_valid_repository(input.repository) {
+        return Err(AdapterError::refused(
+            None,
+            format!("Invalid job_events repository slug: {}", input.repository),
+        ));
+    }
+    if input.attempt_number == 0 {
+        return Err(AdapterError::refused(
+            None,
+            "job_events attempt_number must be >= 1",
+        ));
+    }
+    for (label, value) in [
+        ("kitchen", input.kitchen),
+        ("run", input.run),
+        ("session", input.session),
+        ("attempt", input.attempt),
+        ("project", input.project),
+    ] {
+        if !is_valid_scope_id(value) {
+            return Err(AdapterError::refused(
+                None,
+                format!("Invalid job_events scope.{label}: {value}"),
+            ));
+        }
+    }
+
+    let binding_json = serde_json::to_vec(&json!({
+        "producer": input.producer,
+        "chat_owner": cfg.chat_owner_pubkey,
+        "relay": cfg.relay_url,
+        "namespace": cfg.namespace,
+        "channel_id": input.channel_id,
+        "thread_root": input.thread_root,
+        "repository": input.repository,
+        "attempt_number": input.attempt_number,
+        "scope": {
+            "kitchen": input.kitchen,
+            "run": input.run,
+            "session": input.session,
+            "attempt": input.attempt,
+            "project": input.project,
+        }
+    }))
+    .map_err(|e| AdapterError::malformed(format!("serialize job binding JSON: {e}")))?;
+
+    let mut args = vec![
+        "bind".to_owned(),
+        "--state-dir".to_owned(),
+        cfg.state_dir.to_string_lossy().into_owned(),
+        "--key-file".to_owned(),
+        cfg.key_file.to_string_lossy().into_owned(),
+        "--relay-url".to_owned(),
+        cfg.relay_url.clone(),
+        "--manager-pubkey".to_owned(),
+        cfg.manager_pubkey.clone(),
+        "--binding-file".to_owned(),
+        "-".to_owned(),
+        "--lifetime-secs".to_owned(),
+        cfg.lifetime_secs.to_string(),
+        "--timeout-secs".to_owned(),
+        cfg.bind_timeout().as_secs().to_string(),
+    ];
+    if let Some(ref addr) = cfg.relay_addr {
+        if !addr.trim().is_empty() {
+            args.push("--relay-addr".to_owned());
+            args.push(addr.trim().to_owned());
+        }
+    }
+    if !cfg.isolated {
+        args.push("--no-isolated".to_owned());
+    }
+
+    let spec = CommandSpec::new(cfg.receiver_cli_path.to_string_lossy().into_owned(), args)
+        .with_stdin(binding_json)
+        .with_timeout(cfg.bind_timeout() + Duration::from_secs(10));
+    let out = run_checked(runner, spec).await?;
+    let stdout = out.stdout_utf8()?;
+    let val: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        AdapterError::malformed(format!("invalid buzz-job-receiver bind JSON: {e}"))
+    })?;
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        let reason = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("job binding refused");
+        return Err(AdapterError::refused(
+            None,
+            format!("buzz-job-receiver bind refused: {reason}"),
+        ));
+    }
+    Ok(())
+}
 
 /// One remote Buzz agent enrolled in a developer's OrderUp instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +406,9 @@ pub struct BuzzConfig {
     /// CLI subprocess timeout seconds.
     #[serde(default = "default_cli_timeout_secs")]
     pub timeout_secs: u64,
+    /// Optional pre-launch job-event binding settings (disabled by default).
+    #[serde(default)]
+    pub job_events: Option<BuzzJobEventsConfig>,
 }
 
 fn default_buzz_cli() -> PathBuf {
@@ -104,6 +446,9 @@ impl BuzzConfig {
                     format!("Buzz agent `{name}` pubkey must be 64 lowercase hex characters"),
                 ));
             }
+        }
+        if let Some(ref je) = self.job_events {
+            je.validate()?;
         }
         Ok(())
     }
@@ -744,15 +1089,83 @@ impl Paseo for BuzzRelayClient {
             .then_some(r.buzz_thread_root.as_str())
         });
 
-        let event_id = self
-            .send_message(
+        let root_event_id = if let Some(ref je) = self.config.job_events {
+            let kitchen = req
+                .kitchen_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AdapterError::refused(
+                        None,
+                        "job_events enabled but launch request is missing kitchen_id",
+                    )
+                })?;
+            let repository = req
+                .repository
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AdapterError::refused(
+                        None,
+                        "job_events enabled but launch request is missing repository",
+                    )
+                })?;
+            let project = sanitize_scope_project(req.target_id.as_deref(), repository);
+            let run_str = req.run_id.to_string();
+            let session_str = req.session.to_string();
+            let attempt_str = req.attempt.to_string();
+
+            // Establish thread_root without mentioning the agent so the sandbox
+            // manager does not wake a Pod before Op::JobBind completes.
+            let thread_root = match resume_root {
+                Some(existing) => existing.to_owned(),
+                None => {
+                    let root_header = format!(
+                        "order up task `{}` (run `{}`, attempt `{}`).",
+                        req.title, req.run_id, req.attempt
+                    );
+                    self.send_message(&self.config.channel_id, None, None, &root_header)
+                        .await?
+                }
+            };
+            bind_job_events(
+                self.runner.as_ref(),
+                je,
+                &JobBindInput {
+                    producer: &agent.pubkey,
+                    channel_id: &self.config.channel_id,
+                    thread_root: &thread_root,
+                    repository,
+                    attempt_number: req.attempt,
+                    kitchen,
+                    run: &run_str,
+                    session: &session_str,
+                    attempt: &attempt_str,
+                    project: &project,
+                },
+            )
+            .await?;
+            self.send_message(
                 &self.config.channel_id,
                 Some(&agent.pubkey),
-                resume_root,
+                Some(&thread_root),
                 &prompt,
             )
             .await?;
-        let root_event_id = resume_root.map(ToOwned::to_owned).unwrap_or(event_id);
+            thread_root
+        } else {
+            let event_id = self
+                .send_message(
+                    &self.config.channel_id,
+                    Some(&agent.pubkey),
+                    resume_root,
+                    &prompt,
+                )
+                .await?;
+            resume_root.map(ToOwned::to_owned).unwrap_or(event_id)
+        };
         self.save_binding(BuzzThreadBinding {
             session_id: req.session.to_string(),
             run_id: req.run_id.to_string(),
@@ -1059,6 +1472,7 @@ mod tests {
             agents,
             review_poll_interval_secs: 1,
             timeout_secs: 10,
+            job_events: None,
         };
 
         let thread_reply = serde_json::to_string(&vec![json!({
@@ -1104,6 +1518,9 @@ mod tests {
                 identifier: Some("DEMO-1".to_owned()),
                 project_name: Some("Demo".to_owned()),
                 task_title: Some("Add widget".to_owned()),
+                kitchen_id: None,
+                repository: None,
+                target_id: None,
                 extra_env: Vec::new(),
                 resume: None,
             })
@@ -1237,6 +1654,7 @@ mod tests {
             agents,
             review_poll_interval_secs: 1,
             timeout_secs: 10,
+            job_events: None,
         };
         let runner = Arc::new(StubBuzzRunner::new(vec![
             format!(
@@ -1266,6 +1684,9 @@ mod tests {
                 identifier: Some("DEMO-2".to_owned()),
                 project_name: None,
                 task_title: None,
+                kitchen_id: None,
+                repository: None,
+                target_id: None,
                 extra_env: Vec::new(),
                 resume: Some(crate::paseo::CoderResumeTarget {
                     buzz_channel_id: channel_id.clone(),
@@ -1292,6 +1713,9 @@ mod tests {
                 identifier: Some("DEMO-2".to_owned()),
                 project_name: None,
                 task_title: None,
+                kitchen_id: None,
+                repository: None,
+                target_id: None,
                 extra_env: Vec::new(),
                 resume: Some(crate::paseo::CoderResumeTarget {
                     buzz_channel_id: channel_id,
@@ -1314,5 +1738,181 @@ mod tests {
             "foreign-pubkey resume must not reply in-thread: {:?}",
             calls[1].0
         );
+    }
+
+    #[test]
+    fn buzz_job_events_config_validates_strictly() {
+        let base = BuzzJobEventsConfig {
+            receiver_cli_path: PathBuf::from(DEFAULT_JOB_RECEIVER_CLI),
+            state_dir: PathBuf::from("/var/lib/order-up-job-events"),
+            key_file: PathBuf::from("/etc/order-up-job-events/controller.key"),
+            relay_url: "wss://relay.example.com".to_owned(),
+            relay_addr: None,
+            manager_pubkey: "1".repeat(64),
+            chat_owner_pubkey: "2".repeat(64),
+            namespace: "buzz-agent-dev".to_owned(),
+            lifetime_secs: 14400,
+            isolated: true,
+            timeout_secs: 60,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut bad_scheme = base.clone();
+        bad_scheme.relay_url = "https://relay.example.com".to_owned();
+        assert!(bad_scheme.validate().is_err());
+
+        let mut same_keys = base.clone();
+        same_keys.manager_pubkey = same_keys.chat_owner_pubkey.clone();
+        assert!(same_keys.validate().is_err());
+
+        let mut bad_ns = base.clone();
+        bad_ns.namespace = "Bad_Namespace".to_owned();
+        assert!(bad_ns.validate().is_err());
+
+        let mut bad_ttl = base.clone();
+        bad_ttl.lifetime_secs = MAX_JOB_EVENT_LIFETIME_SECS + 1;
+        assert!(bad_ttl.validate().is_err());
+
+        assert_eq!(
+            sanitize_scope_project(Some("acme-widget"), "acme/widget"),
+            "acme-widget"
+        );
+        assert_eq!(sanitize_scope_project(None, "acme/widget"), "acme-widget");
+        assert!(is_valid_scope_id(&sanitize_scope_project(
+            Some("bad/target with spaces"),
+            "acme/widget"
+        )));
+    }
+
+    #[tokio::test]
+    async fn buzz_relay_client_binds_job_events_before_mention_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_pk = "a".repeat(64);
+        let root_id = "c".repeat(64);
+        let reply_id = "d".repeat(64);
+
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "claude-sandbox".to_owned(),
+            BuzzAgentConfig {
+                pubkey: agent_pk.clone(),
+                family: "anthropic".to_owned(),
+                models: vec!["claude-sonnet-4-6".to_owned()],
+                review_model: None,
+            },
+        );
+        let je = BuzzJobEventsConfig {
+            receiver_cli_path: PathBuf::from("/usr/local/bin/buzz-job-receiver"),
+            state_dir: tmp.path().join("issuance"),
+            key_file: tmp.path().join("controller.key"),
+            relay_url: "wss://relay.example.com".to_owned(),
+            relay_addr: Some("ws://relay.internal:8080".to_owned()),
+            manager_pubkey: "1".repeat(64),
+            chat_owner_pubkey: "2".repeat(64),
+            namespace: "buzz-agent-dev".to_owned(),
+            lifetime_secs: 7200,
+            isolated: true,
+            timeout_secs: 60,
+        };
+        let cfg = BuzzConfig {
+            cli_path: PathBuf::from("/usr/local/bin/buzz"),
+            channel_id: channel_id.clone(),
+            notify_channel_id: None,
+            state_file: tmp.path().join("buzz-threads.json"),
+            agents,
+            review_poll_interval_secs: 1,
+            timeout_secs: 10,
+            job_events: Some(je),
+        };
+
+        let runner = Arc::new(StubBuzzRunner::new(vec![
+            format!(r#"{{"event_id":"{root_id}","accepted":true,"message":""}}"#),
+            r#"{"ok":true,"slot":"slot1","expires_at":1700007200}"#.to_owned(),
+            format!(r#"{{"event_id":"{reply_id}","accepted":true,"message":""}}"#),
+        ]));
+        let client = BuzzRelayClient::new(runner.clone(), cfg.clone()).unwrap();
+        let run_id = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let kitchen_id = Uuid::new_v4().to_string();
+
+        client
+            .launch_coder(&LaunchCoderRequest {
+                run_id,
+                attempt: 1,
+                session,
+                provider: "claude-sandbox".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                mode: "workspace-write".to_owned(),
+                cwd: tmp.path().to_path_buf(),
+                prompt: "Implement feature".to_owned(),
+                title: "TASK-1".to_owned(),
+                identifier: Some("TASK-1".to_owned()),
+                project_name: Some("Widget".to_owned()),
+                task_title: Some("Implement feature".to_owned()),
+                kitchen_id: Some(kitchen_id.clone()),
+                repository: Some("acme/widget".to_owned()),
+                target_id: Some("acme-widget".to_owned()),
+                extra_env: Vec::new(),
+                resume: None,
+            })
+            .await
+            .unwrap();
+
+        {
+            let calls = runner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            // 1) Non-mention root message establishes thread_root without waking the sandbox.
+            assert!(!calls[0].0.contains(&"--mention".to_owned()));
+            assert!(!calls[0].0.contains(&"--reply-to".to_owned()));
+            // 2) buzz-job-receiver bind runs before mention with full trusted binding JSON.
+            assert_eq!(calls[1].0[0], "bind");
+            assert!(calls[1].0.contains(&"--relay-addr".to_owned()));
+            let binding: Value = serde_json::from_str(&calls[1].1).unwrap();
+            assert_eq!(binding["producer"], agent_pk);
+            assert_eq!(binding["thread_root"], root_id);
+            assert_eq!(binding["repository"], "acme/widget");
+            assert_eq!(binding["attempt_number"], 1);
+            assert_eq!(binding["scope"]["kitchen"], kitchen_id);
+            assert_eq!(binding["scope"]["run"], run_id.to_string());
+            assert_eq!(binding["scope"]["session"], session.to_string());
+            assert_eq!(binding["scope"]["attempt"], "1");
+            assert_eq!(binding["scope"]["project"], "acme-widget");
+            // 3) Mention reply wakes the sandbox inside the already-bound thread.
+            assert!(calls[2].0.contains(&"--mention".to_owned()));
+            assert!(calls[2].0.contains(&"--reply-to".to_owned()));
+            assert!(calls[2].0.contains(&root_id));
+        }
+
+        // Fail closed: if buzz-job-receiver refuses, never send the mention reply.
+        let fail_runner = Arc::new(StubBuzzRunner::new(vec![
+            format!(r#"{{"event_id":"{root_id}","accepted":true,"message":""}}"#),
+            r#"{"ok":false,"error":"manager refused"}"#.to_owned(),
+        ]));
+        let fail_client = BuzzRelayClient::new(fail_runner.clone(), cfg).unwrap();
+        let err = fail_client
+            .launch_coder(&LaunchCoderRequest {
+                run_id,
+                attempt: 2,
+                session: Uuid::new_v4(),
+                provider: "claude-sandbox".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                mode: "workspace-write".to_owned(),
+                cwd: tmp.path().to_path_buf(),
+                prompt: "Retry".to_owned(),
+                title: "TASK-1".to_owned(),
+                identifier: Some("TASK-1".to_owned()),
+                project_name: Some("Widget".to_owned()),
+                task_title: Some("Retry".to_owned()),
+                kitchen_id: Some(kitchen_id),
+                repository: Some("acme/widget".to_owned()),
+                target_id: Some("acme-widget".to_owned()),
+                extra_env: Vec::new(),
+                resume: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("manager refused"));
+        assert_eq!(fail_runner.calls.lock().unwrap().len(), 2);
     }
 }

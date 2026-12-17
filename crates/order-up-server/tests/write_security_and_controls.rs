@@ -710,6 +710,48 @@ async fn local_api_write_guard_actor_permissions_route_moved_and_429_backpressur
         .unwrap();
     assert_eq!(send(&app, req).await.0, StatusCode::OK);
 
+    // 10. /api/v1/job-events/bind-thread enforces loopback + x-order-up-local
+    //     while allowing acp-bridge callbacks without ORDER_UP_API_TOKEN.
+    let bind_body = json!({
+        "nonce": "0".repeat(32),
+        "agent": "a".repeat(64),
+        "channel_id": uuid::Uuid::new_v4().to_string(),
+        "thread_root": "b".repeat(64),
+    })
+    .to_string();
+    let remote_bind = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/job-events/bind-thread")
+        .header(header::HOST, "order-up.lab.example")
+        .header(LOCAL_API_HEADER, "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bind_body.clone()))
+        .unwrap();
+    assert_eq!(send(&app, remote_bind).await.0, StatusCode::FORBIDDEN);
+
+    let missing_hdr_bind = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/job-events/bind-thread")
+        .header(header::HOST, "127.0.0.1:8741")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bind_body.clone()))
+        .unwrap();
+    assert_eq!(send(&app, missing_hdr_bind).await.0, StatusCode::FORBIDDEN);
+
+    let local_bind = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/job-events/bind-thread")
+        .header(header::HOST, "127.0.0.1:8741")
+        .header(LOCAL_API_HEADER, "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bind_body))
+        .unwrap();
+    // Reaches handler without LOCAL_API_TOKEN_HEADER (503 because controller is None).
+    assert_eq!(
+        send(&app, local_bind).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
     close_writer(writer).await;
 }
 
