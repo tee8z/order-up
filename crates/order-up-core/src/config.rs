@@ -59,7 +59,7 @@ const fn default_max_coding_sessions() -> u64 {
 // Preserve the numeric configuration and Flow API. An explicit smaller cap
 // opts in, while older installations can select the same value during rollout.
 const fn unlimited() -> u64 {
-    u64::MAX
+    Limits::UNLIMITED
 }
 const fn default_max_attempts() -> u64 {
     3
@@ -77,12 +77,15 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Largest safe JavaScript integer, also accepted by the Paseo Flow schema.
+    pub const UNLIMITED: u64 = (1 << 53) - 1;
+
     pub fn daily_start_cap(&self) -> Option<u64> {
-        (self.max_daily_starts != unlimited()).then_some(self.max_daily_starts)
+        (self.max_daily_starts < Self::UNLIMITED).then_some(self.max_daily_starts)
     }
 
     pub fn open_pr_cap(&self) -> Option<u64> {
-        (self.max_open_prs != unlimited()).then_some(self.max_open_prs)
+        (self.max_open_prs < Self::UNLIMITED).then_some(self.max_open_prs)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -916,6 +919,7 @@ deployment = "Manual"
             r#"{"state":"/tmp/x"}"#,
             r#"{"state":"/tmp/x","limits":{"max_coding_sessions":2}}"#,
             r#"{"state":"/tmp/x","limits":{"max_daily_starts":18446744073709551615,"max_open_prs":18446744073709551615}}"#,
+            r#"{"state":"/tmp/x","limits":{"max_daily_starts":9007199254740991,"max_open_prs":9007199254740991}}"#,
         ] {
             let limits = OrderUpConfig::from_json_str(raw).unwrap().limits;
             assert_eq!(limits.daily_start_cap(), None);
