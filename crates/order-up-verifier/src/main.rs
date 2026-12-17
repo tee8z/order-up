@@ -32,7 +32,8 @@ use order_up_verifier::tasks;
 
 const USAGE: &str = "usage:
   order-up-verifier sandbox [RESULT_PATH]
-  order-up-verifier cache-gc HOURS [--apply]
+  order-up-verifier cache-gc HOURS [--apply] [--retire-hours HOURS]
+  order-up-verifier storage-inventory [HOURS]
   order-up-verifier check [--data-dir DIR] [--inputs DIR] [--workspace DIR]
   order-up-verifier browser-target [--data-dir DIR] [--workspace DIR]
   order-up-verifier plan [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--target ID] [--rev REV] [--base REF] [--tier TIER] [--json]
@@ -77,6 +78,13 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("order-up-verifier cache-gc: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        "storage-inventory" => match cache_gc::run_inventory(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("order-up-verifier storage-inventory: {e:#}");
                 ExitCode::FAILURE
             }
         },
