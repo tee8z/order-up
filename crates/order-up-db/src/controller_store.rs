@@ -3475,6 +3475,20 @@ impl ControllerStore {
             .collect())
     }
 
+    pub async fn occupied_coder_providers(&self, pool: &sqlx::SqlitePool) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT c.provider FROM coding_sessions c
+             JOIN runs r ON r.id = c.run_id AND r.attempt = c.attempt
+             WHERE r.stage IN ('preparing', 'coding')
+             UNION
+             SELECT p.provider FROM pending_coder_cleanup p
+             WHERE NOT EXISTS (SELECT 1 FROM released_coder_slots s WHERE s.session = p.session)",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)
+    }
+
     pub async fn coding_slots_used(&self, pool: &sqlx::SqlitePool) -> Result<usize> {
         let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE stage = 'coding'")
             .fetch_one(pool)

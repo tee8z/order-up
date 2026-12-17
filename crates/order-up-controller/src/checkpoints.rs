@@ -2067,6 +2067,7 @@ mod tests {
             channel_id: Some(channel_id.clone()),
             thread_root: Some(thread_root.clone()),
             agent_pubkey: Some(agent_pk.clone()),
+            operating_mode: Some("Suspended".to_owned()),
             lifecycle: Some("ended".to_owned()),
             ended_reason: Some("lost".to_owned()),
             checkpoint: Some("dev/gen1/cp.tar.gz".to_owned()),

@@ -428,6 +428,7 @@ pub(crate) fn verifier_stage_inputs_digest(
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
+    pub(crate) hosted_assignment_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) review_authority:
         Option<Arc<dyn crate::controller::buzz_intake::hosted::review::ReviewAuthority>>,
     pub config: ControllerConfig,
@@ -1696,7 +1697,31 @@ impl PipelineContext {
         let now_unix = now.unix_timestamp() as f64;
         let available = self.available_providers().await?;
         let cooldowns = self.active_cooldowns(&agent_policy, now_unix).await;
-        let actor = agent_policy.select_coder(&prefs, &available, &cooldowns)?;
+        let mut actor = agent_policy.select_coder(&prefs, &available, &cooldowns)?;
+        // Concurrent checkouts can finish together. Keep the occupancy read and
+        // assignment write together, leaving Paseo calls outside the lock.
+        let hosted =
+            self.is_remote_runtime() && agent_policy.adapter_name(&actor.provider) == "paseo-buzz";
+        let assignment_guard = if hosted {
+            Some(self.hosted_assignment_lock.lock().await)
+        } else {
+            None
+        };
+        if hosted && prefs.coder.is_none() {
+            let busy = self.db.occupied_coder_providers().await?;
+            if busy.contains(&actor.provider) {
+                let idle = available
+                    .iter()
+                    .filter(|p| !busy.contains(p) && agent_policy.adapter_name(p) == "paseo-buzz")
+                    .cloned()
+                    .collect();
+                // Workers may support concurrency. Keep the configured choice if
+                // no other eligible worker is idle.
+                actor = agent_policy
+                    .select_coder(&prefs, &idle, &cooldowns)
+                    .unwrap_or(actor);
+            }
+        }
 
         let session_uuid = Uuid::new_v4();
         let deadline_unix = now_unix + 45.0 * 60.0;
@@ -1740,6 +1765,7 @@ impl PipelineContext {
                 },
             )
             .await?;
+        drop(assignment_guard);
 
         if cancel.is_cancelled() {
             return Ok(());

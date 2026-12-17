@@ -1478,6 +1478,13 @@ impl OrderUpWriteDb {
             .await
     }
 
+    /// Providers assigned to current coding attempts or awaiting slot cleanup.
+    pub async fn occupied_coder_providers(&self) -> order_up_core::Result<Vec<String>> {
+        self.controller
+            .occupied_coder_providers(self.db.readers())
+            .await
+    }
+
     pub async fn coding_slots_used(&self) -> order_up_core::Result<usize> {
         self.controller.coding_slots_used(self.db.readers()).await
     }

@@ -143,6 +143,9 @@ pub struct SandboxSummary {
     pub thread_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_pubkey: Option<String>,
+    /// Kubernetes can suspend a Sandbox independently of the session lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operating_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,10 +177,12 @@ pub struct SandboxSummary {
 }
 
 impl SandboxSummary {
-    /// True when the Sandbox is actively occupying a live primary session slot
-    /// (not tombstoned as `ended`).
+    /// Retained terminal pods consume no slots. A suspended Sandbox can still
+    /// have a draining pod, but it will not provision one after it disappears.
     pub fn is_active(&self) -> bool {
         self.lifecycle.as_deref() != Some("ended")
+            && !terminal_pod_phase(self.pod_phase.as_deref())
+            && (self.operating_mode.as_deref() != Some("Suspended") || self.pod_name.is_some())
     }
 }
 
@@ -1239,11 +1244,12 @@ fn validate_worker_task_id(task_id: &str) -> AdapterResult<()> {
     Ok(())
 }
 
+fn terminal_pod_phase(phase: Option<&str>) -> bool {
+    matches!(phase, Some("Succeeded" | "Failed"))
+}
+
 fn live_pod(pod: &Value) -> bool {
-    !matches!(
-        pod.pointer("/status/phase").and_then(Value::as_str),
-        Some("Succeeded" | "Failed")
-    )
+    !terminal_pod_phase(pod.pointer("/status/phase").and_then(Value::as_str))
 }
 
 /// Pure decoder correlating Kubernetes Sandboxes, SandboxClaims, Pods, and ResourceQuotas
@@ -1350,7 +1356,8 @@ pub fn build_cluster_snapshot_with_metrics(
                             Some(existing) => {
                                 let existing_deleting =
                                     existing.pointer("/metadata/deletionTimestamp").is_some();
-                                existing_deleting && !pod_deleting
+                                (live_pod(pod), !pod_deleting)
+                                    > (live_pod(existing), !existing_deleting)
                             }
                         };
                         if replace {
@@ -1516,6 +1523,10 @@ pub fn build_cluster_snapshot_with_metrics(
             channel_id: ann("buzz.block.xyz/channel-id"),
             thread_root: ann("buzz.block.xyz/thread-root"),
             agent_pubkey: ann("buzz.block.xyz/agent-pubkey-full"),
+            operating_mode: sb
+                .pointer("/spec/operatingMode")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             lifecycle: ann("buzz.block.xyz/lifecycle"),
             ended_reason: ann("buzz.block.xyz/ended-reason"),
             checkpoint: ann("buzz.block.xyz/checkpoint"),
@@ -2850,6 +2861,63 @@ mod tests {
                     exhausted("agent-capacity", dim)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn suspended_sandbox_without_a_tombstone_does_not_block_coding() {
+        let mut suspended = sandbox("paused", NOW - 1_900_000);
+        suspended["spec"] = json!({"operatingMode": "Suspended"});
+        let snap = snapshot_of(&[suspended], &[], &[], &[], NOW);
+        assert_eq!(snap.sandboxes[0].lifecycle, None);
+        let view = classify(&snap, CapacityScope::Coding);
+        assert_eq!(view.verdict, CapacityVerdict::Available);
+        assert_eq!(view.usage.pending, 0);
+        assert_eq!(snap.active_sandboxes(), 0);
+        assert!(snap.observed_claims().is_empty());
+        assert_eq!(snap.quotas.sandboxes_used, 0);
+        assert_eq!(snap.quotas.pod_demand, Some(0));
+    }
+
+    #[test]
+    fn retained_terminal_pods_do_not_count_as_coders_or_hide_a_live_replacement() {
+        let sessions = [sandbox("sb", NOW - 900)];
+        for phase in ["Failed", "Succeeded"] {
+            let mut old = running_pod("sb");
+            old["status"]["phase"] = json!(phase);
+            old["metadata"]["name"] = json!("old");
+            let snap = snapshot_of(&sessions, &[], std::slice::from_ref(&old), &[], NOW);
+            assert_eq!(snap.sandboxes[0].pod_phase.as_deref(), Some(phase));
+            assert_eq!(snap.active_sandboxes(), 0);
+            assert_eq!(snap.quotas.pod_demand, Some(0));
+            assert_eq!(classify(&snap, CapacityScope::Coding).usage.running, 0);
+
+            let snap = snapshot_of(&sessions, &[], &[old, running_pod("sb")], &[], NOW);
+            assert_eq!(snap.sandboxes[0].pod_name.as_deref(), Some("sb-pod"));
+            assert_eq!(snap.active_sandboxes(), 1);
+            assert_eq!(snap.quotas.pod_demand, Some(1));
+        }
+    }
+
+    #[test]
+    fn suspension_keeps_live_pods_and_real_provisioning_in_capacity_checks() {
+        let mut draining = sandbox("draining", NOW - 900);
+        draining["spec"] = json!({"operatingMode": "Suspended"});
+        let pods = [running_pod("draining")];
+        let mut starting = sandbox("starting", NOW - 600);
+        for spec in [json!({}), json!({"operatingMode": "Running"})] {
+            starting["spec"] = spec;
+            let snap = snapshot_of(&[draining.clone(), starting.clone()], &[], &pods, &[], NOW);
+            let view = classify(&snap, CapacityScope::Coding);
+            assert_eq!(view.usage.running, 1);
+            assert_eq!(view.usage.pending, 1);
+            assert_eq!(snap.quotas.pod_demand, Some(2));
+            assert_eq!(
+                view.verdict,
+                CapacityVerdict::Provisioning {
+                    oldest_age_secs: 600
+                }
+            );
         }
     }
 

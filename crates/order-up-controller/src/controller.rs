@@ -447,6 +447,7 @@ pub struct Controller {
     model_catalog_cache: Arc<Mutex<BTreeMap<String, CachedModelCatalog>>>,
     verifier_ready_cache: Arc<Mutex<Option<CachedVerifierReady>>>,
     watcher_run_lock: Arc<Mutex<()>>,
+    hosted_assignment_lock: Arc<Mutex<()>>,
     decision_chats_lock: Arc<Mutex<()>>,
     eval_run_semaphore: Arc<Semaphore>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
@@ -567,6 +568,7 @@ impl Controller {
             model_catalog_cache: Arc::new(Mutex::new(BTreeMap::new())),
             verifier_ready_cache: Arc::new(Mutex::new(None)),
             watcher_run_lock: Arc::new(Mutex::new(())),
+            hosted_assignment_lock: Arc::new(Mutex::new(())),
             decision_chats_lock: Arc::new(Mutex::new(())),
             eval_run_semaphore: Arc::new(Semaphore::new(1)),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
@@ -776,6 +778,7 @@ impl Controller {
 
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
+            hosted_assignment_lock: self.hosted_assignment_lock.clone(),
             review_authority: self.review_authority.clone(),
             config: self.deps.config.clone(),
             db: self.deps.db.clone(),
