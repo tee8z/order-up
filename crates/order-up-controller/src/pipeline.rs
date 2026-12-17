@@ -5590,31 +5590,34 @@ impl PipelineContext {
                 return Ok(()); // Observe-only until owner retries or abandons.
             }
 
-            // Enforce open draft PR cap across all enrolled repositories.
-            let mut occupied = BTreeSet::new();
-            for prof in registry
-                .targets
-                .values()
-                .filter(|prof| !prof.uses_git_queue())
-            {
-                let open = self.github.list_open_order_up_prs(&prof.repository).await?;
-                for pr in open {
-                    occupied.insert((pr.repository.to_ascii_lowercase(), pr.number));
+            // Avoid making publication depend on unrelated repositories unless
+            // the operator explicitly chose a shared open-PR cap.
+            if let Some(cap) = self.config.limits.open_pr_cap() {
+                let mut occupied = BTreeSet::new();
+                for prof in registry
+                    .targets
+                    .values()
+                    .filter(|prof| !prof.uses_git_queue())
+                {
+                    let open = self.github.list_open_order_up_prs(&prof.repository).await?;
+                    for pr in open {
+                        occupied.insert((pr.repository.to_ascii_lowercase(), pr.number));
+                    }
                 }
-            }
-            if (occupied.len() as u64) >= self.config.limits.max_open_prs {
-                self.db
-                    .update_waiting_summary(
-                        run.id.clone(),
-                        run.attempt,
-                        run.stage.clone(),
-                        format!(
-                            "{} order up pull requests are open. Waiting for a publication slot.",
-                            occupied.len()
-                        ),
-                    )
-                    .await?;
-                return Ok(());
+                if (occupied.len() as u64) >= cap {
+                    self.db
+                        .update_waiting_summary(
+                            run.id.clone(),
+                            run.attempt,
+                            run.stage.clone(),
+                            format!(
+                                "{} order up pull requests are open. Waiting for a publication slot.",
+                                occupied.len()
+                            ),
+                        )
+                        .await?;
+                    return Ok(());
+                }
             }
 
             let repo = self.run_work_dir(&run.id, run.attempt);

@@ -206,6 +206,14 @@ fn count_open_orders_by_target(
     counts
 }
 
+fn format_usage(count: u64, limit: u64) -> String {
+    if limit == u64::MAX {
+        count.to_string()
+    } else {
+        format!("{count} / {limit}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_flow_fragment(
     git_queue: Markup,
@@ -287,8 +295,8 @@ fn render_flow_fragment(
         },
         StatItem {
             label: "Open PRs",
-            value: format!("{} / {}", shared.prs.open, shared.prs.limit),
-            sub: Some("order up PR cap".to_owned()),
+            value: format_usage(shared.prs.open, shared.prs.limit),
+            sub: Some("Order Up pull requests".to_owned()),
             class: if shared.prs.open >= shared.prs.limit {
                 "warn"
             } else {
@@ -297,7 +305,7 @@ fn render_flow_fragment(
         },
         StatItem {
             label: "Starts today",
-            value: format!("{} / {}", shared.starts.today, shared.starts.limit),
+            value: format_usage(shared.starts.today, shared.starts.limit),
             sub: Some(shared.starts.day.clone()),
             class: if shared.starts.today >= shared.starts.limit {
                 "warn"
@@ -923,6 +931,12 @@ fn render_flow_ticket(
 mod tests {
     use super::*;
     use order_up_core::flow_map::{DeployedSection, ExtendedSection, FlowStation, FlowTicket};
+
+    #[test]
+    fn usage_renders_only_configured_limits() {
+        assert_eq!(format_usage(7, u64::MAX), "7");
+        assert_eq!(format_usage(2, 3), "2 / 3");
+    }
 
     fn sample_ticket(state: &str, attempt: i64) -> FlowTicket {
         FlowTicket {

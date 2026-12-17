@@ -11,6 +11,16 @@
 
 The target key in `[targets.demo]` is the `target_id` for API requests. Keep credentials outside the registry.
 
+## Scheduling limits
+
+Order Up counts starts and open pull requests without limiting either by default.
+The controller still allows two concurrent coding sessions and three attempts per order by default.
+
+To set a daily budget, specify a positive `limits.max_daily_starts` in `config.json`.
+Assignments count even if the worker declines the task. The budget resets at midnight UTC.
+To limit draft publication across enrolled repositories, set a positive `limits.max_open_prs`.
+Omit either option to disable its check. The numeric Flow API represents an unlimited count as `18446744073709551615`.
+
 ## Accept signed Buzz requests
 
 Dispatch is off by default. Leave `ORDER_UP_DISPATCH_SCOPE` unset to keep it off.

@@ -45,9 +45,9 @@ impl RuntimeMode {
 pub struct Limits {
     #[serde(default = "default_max_coding_sessions")]
     pub max_coding_sessions: u64,
-    #[serde(default = "default_max_daily_starts")]
+    #[serde(default = "unlimited")]
     pub max_daily_starts: u64,
-    #[serde(default = "default_max_open_prs")]
+    #[serde(default = "unlimited")]
     pub max_open_prs: u64,
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u64,
@@ -56,11 +56,10 @@ pub struct Limits {
 const fn default_max_coding_sessions() -> u64 {
     2
 }
-const fn default_max_daily_starts() -> u64 {
-    6
-}
-const fn default_max_open_prs() -> u64 {
-    3
+// Preserve the numeric configuration and Flow API. An explicit smaller cap
+// opts in, while older installations can select the same value during rollout.
+const fn unlimited() -> u64 {
+    u64::MAX
 }
 const fn default_max_attempts() -> u64 {
     3
@@ -70,14 +69,22 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_coding_sessions: default_max_coding_sessions(),
-            max_daily_starts: default_max_daily_starts(),
-            max_open_prs: default_max_open_prs(),
+            max_daily_starts: unlimited(),
+            max_open_prs: unlimited(),
             max_attempts: default_max_attempts(),
         }
     }
 }
 
 impl Limits {
+    pub fn daily_start_cap(&self) -> Option<u64> {
+        (self.max_daily_starts != unlimited()).then_some(self.max_daily_starts)
+    }
+
+    pub fn open_pr_cap(&self) -> Option<u64> {
+        (self.max_open_prs != unlimited()).then_some(self.max_open_prs)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.max_coding_sessions < 1
             || self.max_daily_starts < 1
@@ -901,6 +908,24 @@ deployment = "Manual"
         ] {
             assert!(serde_json::from_value::<ActionsCheckGate>(bad).is_err());
         }
+    }
+
+    #[test]
+    fn throughput_caps_are_opt_in_even_with_partial_configuration() {
+        for raw in [
+            r#"{"state":"/tmp/x"}"#,
+            r#"{"state":"/tmp/x","limits":{"max_coding_sessions":2}}"#,
+            r#"{"state":"/tmp/x","limits":{"max_daily_starts":18446744073709551615,"max_open_prs":18446744073709551615}}"#,
+        ] {
+            let limits = OrderUpConfig::from_json_str(raw).unwrap().limits;
+            assert_eq!(limits.daily_start_cap(), None);
+            assert_eq!(limits.open_pr_cap(), None);
+            assert_eq!((limits.max_coding_sessions, limits.max_attempts), (2, 3));
+        }
+        let raw = r#"{"state":"/tmp/x","limits":{"max_daily_starts":6,"max_open_prs":3}}"#;
+        let limits = OrderUpConfig::from_json_str(raw).unwrap().limits;
+        assert_eq!(limits.daily_start_cap(), Some(6));
+        assert_eq!(limits.open_pr_cap(), Some(3));
     }
 
     #[test]
