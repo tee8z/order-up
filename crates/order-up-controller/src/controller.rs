@@ -2538,6 +2538,7 @@ impl Controller {
             return Ok(dispatched);
         }
 
+        let daily_cap = self.deps.config.limits.daily_start_cap();
         let utc_day = format!(
             "{:04}-{:02}-{:02}",
             now.year(),
@@ -2643,9 +2644,9 @@ impl Controller {
                 }
             }
 
-            if is_start {
+            if let (true, Some(cap)) = (is_start, daily_cap) {
                 let starts_today = self.deps.db.daily_starts_count(&utc_day).await?;
-                if (starts_today as u64) >= self.deps.config.limits.max_daily_starts {
+                if (starts_today as u64) >= cap {
                     if cluster_reserved {
                         if let Some(ticket) = shadow_queue
                             .last_mut()

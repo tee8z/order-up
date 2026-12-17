@@ -1229,6 +1229,7 @@ enum DraftRace {
 }
 
 struct MockGitHub {
+    open_pr_scans: AtomicUsize,
     pr_state: Mutex<PullRequestState>,
     lose_pr_reply: AtomicBool,
     draft_race: Mutex<Option<DraftRace>>,
@@ -1260,6 +1261,7 @@ struct MockGitHub {
 impl MockGitHub {
     fn new() -> Self {
         Self {
+            open_pr_scans: AtomicUsize::new(0),
             pr_state: Mutex::new(PullRequestState::Open),
             lose_pr_reply: AtomicBool::new(false),
             draft_race: Mutex::new(None),
@@ -1375,6 +1377,7 @@ impl GitHub for MockGitHub {
     }
 
     async fn list_open_order_up_prs(&self, _repository: &str) -> AdapterResult<Vec<OpenOrderUpPr>> {
+        self.open_pr_scans.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
     }
 
@@ -1972,6 +1975,52 @@ async fn close_writer(writer: Writer) {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn daily_admission_requires_an_explicit_limit() {
+    for cap in [None, Some(6)] {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            1,
+            0,
+            |config| {
+                if let Some(limit) = cap {
+                    config.limits.max_daily_starts = limit;
+                }
+            },
+        )
+        .await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"
+            }))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        for _ in 0..6 {
+            h.db.record_start(id.to_owned()).await.unwrap();
+        }
+        let tick = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        if cap.is_some() {
+            assert!(tick.dispatched_runs.is_empty());
+            assert_eq!(row.stage, "queued");
+            assert!(row.summary.contains("Daily limit reached"));
+        } else {
+            assert_eq!(tick.dispatched_runs, vec![id.to_owned()]);
+            assert_eq!(row.stage, "coding");
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
 async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_forecasts() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let cancel = CancellationToken::new();
@@ -2078,6 +2127,7 @@ async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_fo
         run.pr_url.as_deref(),
         Some("https://github.com/example/demo/pull/42")
     );
+    assert_eq!(h.github.open_pr_scans.load(Ordering::SeqCst), 0);
     assert_eq!(h.github.created_prs.lock().unwrap().len(), 1);
     assert_eq!(h.github.statuses.lock().unwrap().len(), 1);
 
