@@ -109,6 +109,8 @@ export function ticketLine(ticket:Ticket, now:number):string {
 // A limit as a pull signal: in use over allowed, and the word "full" when nothing more
 // can start. Full is not an error, it is the reason the next task waits.
 export function capacity(used:number, limit:number):{label:string; full:boolean} {
+  // Flow reserves the largest safe integer for an unlimited budget.
+  if (limit >= Number.MAX_SAFE_INTEGER) return {label:String(used), full:false};
   const full = used >= limit;
   return {label:used + "/" + limit + (full ? " full" : ""), full};
 }

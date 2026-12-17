@@ -70,6 +70,11 @@ test("a limit reads as in use over allowed, and says full", () => {
   assert.deepEqual(capacity(1, 1), {label:"1/1 full", full:true});
 });
 
+test("unlimited starts and open PRs show just their counts", () => {
+  assert.deepEqual(capacity(9, Number.MAX_SAFE_INTEGER), {label:"9", full:false});
+  assert.deepEqual(capacity(0, Number.MAX_SAFE_INTEGER), {label:"0", full:false});
+});
+
 test("the first repository shown is the one that needs a person", () => {
   const target = (id, name, tickets) => ({id, name, stations:[{id:"coding", label:"Coding", tickets}]});
   const targets = [target("coordinator", "Coordinator", [ticket("moving"), ticket("moving")]),
