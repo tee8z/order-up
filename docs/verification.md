@@ -83,18 +83,35 @@ witness, Order Up re-checks that the checkout still matches the signed commit: a
 `tests/<name>.rs`, a manifest, a `build.rs` — fails the stage and names the test that
 left it. Ignored files count, because `.gitignore` is itself tracked.
 
-That catches a witness planting another witness's source directly, but it is not
-isolation and does not claim to be. Two routes survive it. A tracked `build.rs` can
-generate a test from a file the filter does not read as source — a fixture an earlier
-witness wrote — so the generated test appears without any untracked `.rs` ever existing.
-Build artifacts in the shared target directory are likewise unchecked. Both require the
-candidate's own tracked code to cooperate, which is exactly what a reviewer is reading
-the diff for.
+That re-check is hygiene, not isolation, and it is worth being precise about which one.
+It catches a witness that mutates the checkout naively — the shape an honest candidate's
+bug takes. It is not a boundary against a candidate written to defeat it, because
+witnesses run unsandboxed and hold write access to more than the paths it inspects:
 
-What remains is the verdict itself: it is read from the test process's own standard
+- The shared Cargo target directory. A witness can replace the compiled test binary in
+  `deps/` at its own `current_exe()` path; the next witness's build sees a fresh
+  fingerprint, skips `rustc`, and runs whatever is there. No recompilation, and nothing
+  in the checkout changes.
+- The checkout's Git metadata. `update-index --assume-unchanged` (or `--skip-worktree`)
+  on a tracked test file, or repointing the worktree's gitdir at a decoy, leaves `HEAD`,
+  `status` and the untracked listing all clean while Cargo builds the edited tree.
+- Paths `git ls-files --others` does not descend into or follow — a nested `.git` inside
+  `tests/<name>/`, or a `tests/<name>` symlink into the parent temporary directory —
+  both of which Cargo still discovers and compiles.
+- Configuration Cargo reads from outside the checkout. A `.cargo/config.toml` in the
+  parent directory can set a target `runner` or an `rustc-wrapper` that fabricates the
+  listing and the result without any test existing at all.
+- A tracked `build.rs` generating a test from a fixture an earlier witness wrote, which
+  the source filter does not read as source.
+
+Only the last of these needs the candidate's tracked code to cooperate.
+
+The verdict itself is likewise uncovered: it is read from the test process's own standard
 output, which a registered test can write directly before exiting successfully, without
-the assertion that follows ever running. Treat a witness as a coverage check on an
-honest candidate, not as a sandbox: a reviewer still reads the test.
+the assertion that follows ever running. Closing these paths means running witnesses
+under a real sandbox and taking the verdict from a trusted execution boundary. Until
+then, treat a witness as a coverage check on an honest candidate, not as a sandbox: a
+reviewer still reads the test.
 
 ## Recover a sandbox verification
 

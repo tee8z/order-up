@@ -910,14 +910,22 @@ fn run_exact_libtest(
 /// modified tracked file, or a new untracked path Cargo could compile fails the stage
 /// and names the test that left it. Ignored files are included deliberately, since
 /// `.gitignore` is tracked and excluding them would let a candidate ignore `tests/` and
-/// plant freely. One witness therefore cannot supply a later witness's missing test.
+/// plant freely.
 ///
-/// What is still not covered is the verdict itself: it is parsed from the test process's
-/// own stdout, which a registered test can write directly before exiting successfully,
-/// never reaching the assertion that follows. Taking the verdict from a trusted
-/// execution boundary instead of the candidate's stdout is the change that would close
-/// that path, so the row must not be read as proof against a candidate written to
-/// defeat it.
+/// That re-check is hygiene, not isolation. It catches a witness that mutates the
+/// checkout naively, which is what an honest candidate's bug looks like. It is not a
+/// boundary against a candidate written to defeat it: witnesses run unsandboxed with
+/// write access to the checkout, to its Git metadata and index, to the parent temporary
+/// directory, and to the shared Cargo target directory, and each of those reaches the
+/// next witness's build without producing a modified tracked file or an untracked path
+/// this check would see.
+///
+/// Nor is the verdict itself covered: it is parsed from the test process's own stdout,
+/// which a registered test can write directly before exiting successfully, never
+/// reaching the assertion that follows. Running witnesses under a real sandbox and
+/// taking the verdict from a trusted execution boundary instead of the candidate's
+/// stdout are the changes that would close these paths, so a `pass` row must not be
+/// read as proof against an adversarial candidate.
 pub fn run_acceptance_tests_in_repo(
     repo: &Path,
     base: &str,
@@ -1213,15 +1221,23 @@ pub fn run_acceptance_tests_in_repo(
         }
         match run_shards(&node, &candidate, &cand_env, 1, jobs, None) {
             Ok(()) => {
-                outcomes.insert(test_name.clone(), "pass".to_owned());
-                if let Err(err) = checkout_unchanged(&candidate) {
-                    cleanup();
-                    return Err((
-                        outcomes,
-                        StageRunError::CommandFailed(format!(
-                            "Exact test `{test_name}` contaminated the candidate checkout: {err}"
-                        )),
-                    ));
+                // The hygiene re-check decides the row, so it runs before the row is
+                // written: a witness that left the checkout changed must not be
+                // reported as `pass` in the failure control record.
+                match checkout_unchanged(&candidate) {
+                    Ok(()) => {
+                        outcomes.insert(test_name.clone(), "pass".to_owned());
+                    }
+                    Err(err) => {
+                        outcomes.insert(test_name.clone(), "fail".to_owned());
+                        cleanup();
+                        return Err((
+                            outcomes,
+                            StageRunError::CommandFailed(format!(
+                                "Exact test `{test_name}` contaminated the candidate checkout: {err}"
+                            )),
+                        ));
+                    }
                 }
             }
             Err(StageRunError::CommandFailed(msg)) => {
@@ -1261,10 +1277,12 @@ pub fn run_acceptance_tests_in_repo(
 /// Whether an untracked path left in the candidate checkout is source a later Cargo
 /// invocation could compile.
 ///
-/// This is the vector by which one acceptance test witness supplies a later witness's
-/// missing test: automatic target discovery picks up a new `tests/<name>.rs`, and a new
-/// or rewritten manifest can declare targets outright. Artifacts that Cargo never
-/// compiles — logs, fixtures, coverage output — are not source and do not qualify.
+/// This is the most direct route by which one acceptance test witness could supply a
+/// later witness's missing test: automatic target discovery picks up a new
+/// `tests/<name>.rs`, and a new or rewritten manifest can declare targets outright.
+/// Artifacts that Cargo never compiles — logs, fixtures, coverage output — are not
+/// source and do not qualify. It is not the only route; see the trust boundary on
+/// [`run_acceptance_tests_in_repo`].
 pub fn is_compilable_source_path(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     if path.is_empty() {

@@ -2764,6 +2764,11 @@ async fn acceptance_tests_verify_exact_libtest_witnesses_and_reject_missing_igno
              fn ignored_witness() { assert_eq!(mul(2, 2), 4); }\n\
              #[test]\n\
              fn failing_witness() { assert_eq!(mul(2, 2), 5); }\n\
+             #[test]\n\
+             fn planting_witness() {\n\
+                 std::fs::create_dir_all(\"tests\").unwrap();\n\
+                 std::fs::write(\"tests/generated.rs\", \"#[test]\\nfn planted() {}\\n\").unwrap();\n\
+             }\n\
          }\n",
     )
     .unwrap();
@@ -2880,6 +2885,27 @@ async fn acceptance_tests_verify_exact_libtest_witnesses_and_reject_missing_igno
             "math::mul_works": "pass",
             "math::failing_witness": "fail"
         })
+    );
+
+    // 4b. A witness that leaves compilable source behind in the shared checkout fails the
+    //     stage and is itself recorded as `fail`, never as `pass`.
+    let (code_plant, stdout_plant, stderr_plant) = run_check_json(
+        &inputs,
+        &checks,
+        &data,
+        &make_req(json!(["math::planting_witness"])),
+    );
+    assert_eq!(code_plant, STAGE_FAILED, "stderr:\n{stderr_plant}");
+    let ctrl_plant: Value = serde_json::from_str(stdout_plant.trim()).unwrap();
+    assert_eq!(ctrl_plant["failed_stage"], json!("acceptance-tests"));
+    assert_eq!(
+        ctrl_plant["acceptance_tests"],
+        json!({ "math::planting_witness": "fail" }),
+        "a contaminating witness must not be reported as passing"
+    );
+    assert!(
+        stderr_plant.contains("contaminated the candidate checkout"),
+        "expected contamination refusal, got:\n{stderr_plant}"
     );
 
     // 5. Candidate declaring `[[bench]] test = true; harness = false` is rejected.

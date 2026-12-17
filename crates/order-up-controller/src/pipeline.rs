@@ -3416,14 +3416,22 @@ impl PipelineContext {
                 {
                     Ok(rec) => replayed_ev = rec.verifier_result,
                     Err(err) => {
-                        tracing::warn!(
-                            run_id = %run.id,
-                            attempt = run.attempt,
-                            error = %err,
-                            "Could not read stored verifier evidence; rerunning verification \
-                             instead of replaying receipts."
-                        );
-                        if !acceptance_tests.is_empty() {
+                        if acceptance_tests.is_empty() {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                attempt = run.attempt,
+                                error = %err,
+                                "Could not read stored verifier evidence; replaying receipts \
+                                 without carrying it forward."
+                            );
+                        } else {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                attempt = run.attempt,
+                                error = %err,
+                                "Could not read stored verifier evidence; rerunning \
+                                 verification instead of replaying receipts."
+                            );
                             verif_replayed = false;
                         }
                     }
