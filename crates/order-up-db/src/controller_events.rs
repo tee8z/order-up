@@ -11,7 +11,13 @@
 //! These rows are untrusted telemetry. Nothing here reads or writes
 //! `verification_receipts` or `land_queue`.
 
+mod cluster;
 mod observed;
+pub(crate) use cluster::record as cluster_record;
+pub use cluster::{
+    claim_interval_id, sandbox_interval_id, ClusterCapacityObservation, ClusterObservation,
+    ClusterObservationAck, ObservedClusterClaim, ObservedClusterSandbox, CLUSTER_PROVIDER,
+};
 pub(crate) use observed::record as observed_record;
 pub use observed::{
     observed_interval_id, ObservedAck, ObservedGateBatch, ObservedGateJob, OBSERVED_PROVIDER,
@@ -1295,8 +1301,14 @@ async fn project_interval(
              attempt = COALESCE(execution_intervals.attempt, excluded.attempt),
              kind = CASE WHEN ?31 THEN excluded.kind ELSE execution_intervals.kind END,
              runtime = CASE WHEN ?32 THEN excluded.runtime ELSE execution_intervals.runtime END,
-             node_name = COALESCE(execution_intervals.node_name, excluded.node_name),
-             worker = COALESCE(execution_intervals.worker, excluded.worker),
+             node_name = CASE WHEN ?34 AND execution_intervals.finished_at_ns IS NULL
+                 AND excluded.last_observed_at_ns >= execution_intervals.last_observed_at_ns
+                 THEN COALESCE(excluded.node_name, execution_intervals.node_name)
+                 ELSE COALESCE(execution_intervals.node_name, excluded.node_name) END,
+             worker = CASE WHEN ?34 AND execution_intervals.finished_at_ns IS NULL
+                 AND excluded.last_observed_at_ns >= execution_intervals.last_observed_at_ns
+                 THEN COALESCE(excluded.worker, execution_intervals.worker)
+                 ELSE COALESCE(execution_intervals.worker, excluded.worker) END,
              claim_name = COALESCE(execution_intervals.claim_name, excluded.claim_name),
              claim_uid = COALESCE(execution_intervals.claim_uid, excluded.claim_uid),
              slot = COALESCE(execution_intervals.slot, excluded.slot),
@@ -1363,7 +1375,11 @@ async fn project_interval(
     .bind(explicit_kind.is_some())
     .bind(payload_str(e, "runtime").is_some())
     .bind(payload_str(e, "node_name"))
-    .bind(e.observer == Observer::Verifier && e.kind == EventKind::Heartbeat && payload_str(e, "status").is_some())
+    .bind(
+        matches!(e.observer, Observer::Verifier | Observer::Controller)
+            && e.kind == EventKind::Heartbeat
+            && payload_str(e, "status").is_some(),
+    )
     .execute(conn)
     .await
     .map_err(db_err)?;

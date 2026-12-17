@@ -2202,6 +2202,19 @@ impl OrderUpWriteDb {
         Ok(crate::controller_events::observed_record(conn, &batch, now_ns).await?)
     }
 
+    /// Records a periodic Kubernetes namespace snapshot (`capacity_samples` and
+    /// active Sandboxes / SandboxClaims) as idempotent `observer = 'controller'`
+    /// events so remote Builder, Health and Fleet views stay fresh without
+    /// hitting the Kubernetes API on page loads.
+    #[sole_writer::write(conn, now)]
+    pub async fn record_cluster_observation(
+        &self,
+        obs: crate::controller_events::ClusterObservation,
+    ) -> std::result::Result<crate::controller_events::ClusterObservationAck, OrderWriteError> {
+        let now_ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
+        Ok(crate::controller_events::cluster_record(conn, &obs, now_ns).await?)
+    }
+
     /// Mints a scoped observer bearer token for `POST /api/v1/events`.
     #[sole_writer::write(conn, now)]
     pub async fn mint_observer_token(

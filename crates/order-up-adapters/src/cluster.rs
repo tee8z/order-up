@@ -39,6 +39,7 @@ pub const DEFAULT_K8S_NAMESPACE_PATH: &str =
 
 pub const SANDBOX_API_GROUP: &str = "apis/agents.x-k8s.io/v1beta1";
 pub const WORKER_CLAIM_API_GROUP: &str = "apis/extensions.agents.x-k8s.io/v1beta1";
+pub const POD_METRICS_API_GROUP: &str = "apis/metrics.k8s.io/v1beta1";
 pub const DEFAULT_WORKER_POOL: &str = "agent-worker";
 pub const WORKER_TASK_LABEL: &str = "voltage.cloud/worker-task";
 const CREATE_MARKER_LABEL: &str = "order-up.dev/create";
@@ -160,6 +161,13 @@ pub struct SandboxSummary {
     pub waiting_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_name: Option<String>,
+    /// Present when this Sandbox is owned by a `SandboxClaim` (`ownerReferences`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     pub deleting: bool,
@@ -193,6 +201,9 @@ pub struct WorkerClaimSummary {
     pub shutdown_time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// True when the claim carries Order Up's create marker label (`order-up.dev/create`).
+    #[serde(default)]
+    pub order_up_managed: bool,
     pub deleting: bool,
 }
 
@@ -202,6 +213,14 @@ pub struct GateStatusSummary {
     pub active_slots: u64,
     pub total_slots: u64,
     pub waiting: u64,
+}
+
+/// Optional live namespace pod usage read from `metrics.k8s.io/v1beta1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespacePodMetrics {
+    pub pods_measured: u64,
+    pub cpu_used_millicores: u64,
+    pub memory_used_bytes: u64,
 }
 
 /// Complete point-in-time cluster observation for a developer's agent namespace.
@@ -214,6 +233,8 @@ pub struct ClusterSnapshot {
     pub worker_claims: Vec<WorkerClaimSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateStatusSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_metrics: Option<NamespacePodMetrics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Pods still waiting to start (scheduling or image pull).
@@ -633,12 +654,15 @@ impl ClusterCapacitySource for KubernetesClusterClient {
         let claims_path = format!("{WORKER_CLAIM_API_GROUP}/namespaces/{ns}/sandboxclaims");
         let pods_path = format!("api/v1/namespaces/{ns}/pods");
         let quotas_path = format!("api/v1/namespaces/{ns}/resourcequotas");
+        let pod_metrics_path = format!("{POD_METRICS_API_GROUP}/namespaces/{ns}/pods");
 
-        let (sandboxes_res, claims_res, pods_res, quotas_res, gate) = tokio::join!(
+        let pod_metrics_timeout = self.timeout.min(Duration::from_secs(3));
+        let (sandboxes_res, claims_res, pods_res, quotas_res, pod_metrics_res, gate) = tokio::join!(
             self.get_list_items(&sandboxes_path),
             self.get_list_items(&claims_path),
             self.get_list_items(&pods_path),
             self.get_list_items(&quotas_path),
+            tokio::time::timeout(pod_metrics_timeout, self.get_list_items(&pod_metrics_path)),
             self.fetch_gate_status(),
         );
 
@@ -656,18 +680,22 @@ impl ClusterCapacitySource for KubernetesClusterClient {
             Err(err) if err.status_code() == Some(404) => Vec::new(),
             Err(err) => return Err(err),
         };
+        // Pod metrics (`metrics.k8s.io`) are strictly optional and short-timeout bounded:
+        // degrade gracefully when metrics-server is slow, unavailable, or lacks RBAC.
+        let raw_pod_metrics = pod_metrics_res.ok().and_then(Result::ok);
 
         let collected_at = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default();
 
-        Ok(build_cluster_snapshot(
+        Ok(build_cluster_snapshot_with_metrics(
             ns,
             collected_at,
             &raw_sandboxes,
             &raw_claims,
             &raw_pods,
             &raw_quotas,
+            raw_pod_metrics.as_deref(),
             gate,
         ))
     }
@@ -1229,6 +1257,35 @@ pub fn build_cluster_snapshot(
     raw_quotas: &[Value],
     gate: Option<GateStatusSummary>,
 ) -> ClusterSnapshot {
+    build_cluster_snapshot_with_metrics(
+        namespace,
+        collected_at,
+        raw_sandboxes,
+        raw_claims,
+        raw_pods,
+        raw_quotas,
+        None,
+        gate,
+    )
+}
+
+/// Pure decoder correlating Kubernetes Sandboxes, SandboxClaims, Pods, ResourceQuotas,
+/// and optional `metrics.k8s.io/v1beta1` PodMetrics into a [`ClusterSnapshot`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_cluster_snapshot_with_metrics(
+    namespace: &str,
+    collected_at: String,
+    raw_sandboxes: &[Value],
+    raw_claims: &[Value],
+    raw_pods: &[Value],
+    raw_quotas: &[Value],
+    raw_pod_metrics: Option<&[Value]>,
+    gate: Option<GateStatusSummary>,
+) -> ClusterSnapshot {
+    let (pod_usage_by_name, pod_metrics) = match raw_pod_metrics {
+        Some(items) => parse_pod_metrics(items),
+        None => (BTreeMap::new(), None),
+    };
     let mut pods_by_owner: BTreeMap<String, &Value> = BTreeMap::new();
     let mut pods_by_uid: BTreeMap<String, &Value> = BTreeMap::new();
     let mut placed = BTreeSet::new();
@@ -1361,6 +1418,7 @@ pub fn build_cluster_snapshot(
             placed.insert(name.clone());
         }
         // A Sandbox can become visible before the claim's status is updated.
+        let mut owner_claim = None;
         if let Some(owners) = sb
             .pointer("/metadata/ownerReferences")
             .and_then(Value::as_array)
@@ -1368,6 +1426,7 @@ pub fn build_cluster_snapshot(
             for owner in owners {
                 if owner.get("kind").and_then(Value::as_str) == Some("SandboxClaim") {
                     if let Some(claim) = owner.get("name").and_then(Value::as_str) {
+                        owner_claim = Some(claim.to_owned());
                         claim_sandboxes.insert(claim, name.clone());
                     }
                 }
@@ -1417,7 +1476,24 @@ pub fn build_cluster_snapshot(
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                 ),
-                _ => (None, None),
+                _ => {
+                    let unscheduled_reason = p
+                        .pointer("/status/conditions")
+                        .and_then(Value::as_array)
+                        .and_then(|conds| {
+                            conds.iter().find(|c| {
+                                c.get("type").and_then(Value::as_str) == Some("PodScheduled")
+                                    && c.get("status").and_then(Value::as_str) == Some("False")
+                            })
+                        })
+                        .and_then(|c| c.get("reason").and_then(Value::as_str))
+                        .map(ToOwned::to_owned);
+                    if unscheduled_reason.is_some() {
+                        (Some("waiting".to_owned()), unscheduled_reason)
+                    } else {
+                        (None, None)
+                    }
+                }
             };
             (pname, phase, cstate, wreason, node)
         } else {
@@ -1428,6 +1504,11 @@ pub fn build_cluster_snapshot(
         if checkpoint_source.as_deref() == Some("quarantine") {
             warnings.push(format!("sandbox/{name}: checkpoint quarantined"));
         }
+
+        let (cpu_millicores, memory_bytes) = pod_name
+            .as_deref()
+            .and_then(|name| pod_usage_by_name.get(name).copied())
+            .map_or((None, None), |(cpu, mem)| (Some(cpu), Some(mem)));
 
         sandboxes.push(SandboxSummary {
             name,
@@ -1444,6 +1525,9 @@ pub fn build_cluster_snapshot(
             container_state,
             waiting_reason,
             node_name,
+            owner_claim,
+            cpu_millicores,
+            memory_bytes,
             created_at: sb
                 .pointer("/metadata/creationTimestamp")
                 .and_then(Value::as_str)
@@ -1501,9 +1585,66 @@ pub fn build_cluster_snapshot(
         sandboxes,
         worker_claims,
         gate,
+        pod_metrics,
         warnings,
         pending_pods,
     }
+}
+
+/// Decode `metrics.k8s.io/v1beta1` `PodMetricsList.items` into per-pod
+/// `(cpu_millicores, memory_bytes)` totals plus a namespace rollup.
+fn parse_pod_metrics(
+    raw_items: &[Value],
+) -> (BTreeMap<String, (u64, u64)>, Option<NamespacePodMetrics>) {
+    let mut per_pod = BTreeMap::new();
+    let mut total_cpu = 0u64;
+    let mut total_mem = 0u64;
+    for item in raw_items {
+        let Some(pod_name) = item
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let Some(containers) = item.get("containers").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut pod_cpu = 0u64;
+        let mut pod_mem = 0u64;
+        let mut measured = false;
+        for c in containers {
+            if let Some(cpu) = c
+                .pointer("/usage/cpu")
+                .and_then(Value::as_str)
+                .and_then(parse_k8s_cpu_millicores)
+            {
+                pod_cpu = pod_cpu.saturating_add(cpu);
+                measured = true;
+            }
+            if let Some(mem) = c
+                .pointer("/usage/memory")
+                .and_then(Value::as_str)
+                .and_then(parse_k8s_quantity_int)
+            {
+                pod_mem = pod_mem.saturating_add(mem);
+                measured = true;
+            }
+        }
+        if measured {
+            per_pod.insert(pod_name.to_owned(), (pod_cpu, pod_mem));
+        }
+    }
+    for (pod_cpu, pod_mem) in per_pod.values() {
+        total_cpu = total_cpu.saturating_add(*pod_cpu);
+        total_mem = total_mem.saturating_add(*pod_mem);
+    }
+    let rollup = NamespacePodMetrics {
+        pods_measured: per_pod.len() as u64,
+        cpu_used_millicores: total_cpu,
+        memory_used_bytes: total_mem,
+    };
+    (per_pod, Some(rollup))
 }
 
 fn parse_worker_claim(claim: &Value) -> WorkerClaimSummary {
@@ -1550,6 +1691,11 @@ fn parse_worker_claim(claim: &Value) -> WorkerClaimSummary {
             .pointer("/metadata/creationTimestamp")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
+        order_up_managed: claim
+            .pointer("/metadata/labels")
+            .and_then(|l| l.get(CREATE_MARKER_LABEL))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty()),
         deleting: claim.pointer("/metadata/deletionTimestamp").is_some(),
     }
 }
@@ -1992,9 +2138,18 @@ pub fn parse_k8s_quantity_int(raw: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-/// Parse Kubernetes CPU quantities into millicores (`250m` -> 250, `4` -> 4000, `1.5` -> 1500).
+/// Parse Kubernetes CPU quantities into millicores
+/// (`250m` -> 250, `4` -> 4000, `1.5` -> 1500, `250000000n` -> 250, `125000u` -> 125).
 pub fn parse_k8s_cpu_millicores(raw: &str) -> Option<u64> {
     let s = raw.trim();
+    if let Some(nano) = s.strip_suffix('n') {
+        let v = nano.trim().parse::<u64>().ok()?;
+        return Some(v.saturating_add(500_000) / 1_000_000);
+    }
+    if let Some(micro) = s.strip_suffix('u') {
+        let v = micro.trim().parse::<u64>().ok()?;
+        return Some(v.saturating_add(500) / 1_000);
+    }
     if let Some(milli) = s.strip_suffix('m') {
         return milli.trim().parse::<u64>().ok();
     }
@@ -2843,6 +2998,198 @@ mod tests {
         );
         assert!(classify(&snap, CapacityScope::Verification).is_admissible(NOW));
         assert_eq!(snap.observed_claims(), Vec::new());
+    }
+
+    #[test]
+    fn build_cluster_snapshot_surfaces_unschedulable_reason_owner_claim_and_managed_label() {
+        let raw_sandboxes = vec![
+            json!({
+                "metadata": { "name": "sb-unsched" }
+            }),
+            json!({
+                "metadata": {
+                    "name": "sb-worker-1",
+                    "ownerReferences": [{ "kind": "SandboxClaim", "name": "worker-1" }]
+                }
+            }),
+        ];
+        let raw_pods = vec![json!({
+            "metadata": {
+                "name": "sb-unsched-pod",
+                "ownerReferences": [{ "kind": "Sandbox", "name": "sb-unsched" }]
+            },
+            "status": {
+                "phase": "Pending",
+                "conditions": [{
+                    "type": "PodScheduled",
+                    "status": "False",
+                    "reason": "Unschedulable"
+                }]
+            }
+        })];
+        let raw_claims = vec![json!({
+            "metadata": {
+                "name": "worker-1",
+                "uid": "uid-1",
+                "labels": { "order-up.dev/create": "marker-1" }
+            },
+            "spec": { "warmPoolRef": { "name": "order-up-verifier" } }
+        })];
+
+        let snap = build_cluster_snapshot(
+            "agent-ns-dev",
+            ts(NOW),
+            &raw_sandboxes,
+            &raw_claims,
+            &raw_pods,
+            &[],
+            None,
+        );
+        let unsched = snap
+            .sandboxes
+            .iter()
+            .find(|s| s.name == "sb-unsched")
+            .unwrap();
+        assert_eq!(unsched.container_state.as_deref(), Some("waiting"));
+        assert_eq!(unsched.waiting_reason.as_deref(), Some("Unschedulable"));
+        assert_eq!(unsched.owner_claim, None);
+        let worker_sb = snap
+            .sandboxes
+            .iter()
+            .find(|s| s.name == "sb-worker-1")
+            .unwrap();
+        assert_eq!(worker_sb.owner_claim.as_deref(), Some("worker-1"));
+        assert!(snap.worker_claims[0].order_up_managed);
+    }
+
+    #[test]
+    fn parse_k8s_cpu_millicores_handles_metrics_server_nanocores_and_microcores() {
+        assert_eq!(parse_k8s_cpu_millicores("0n"), Some(0));
+        assert_eq!(parse_k8s_cpu_millicores("250000000n"), Some(250));
+        assert_eq!(parse_k8s_cpu_millicores("500000n"), Some(1));
+        assert_eq!(parse_k8s_cpu_millicores("125000u"), Some(125));
+        assert_eq!(parse_k8s_cpu_millicores("250m"), Some(250));
+        assert_eq!(parse_k8s_cpu_millicores("1.5"), Some(1500));
+    }
+
+    #[tokio::test]
+    async fn k8s_cluster_client_collects_pod_metrics_and_degrades_gracefully_on_forbidden() {
+        let pod_metrics_route = || {
+            Json(json!({
+                "items": [
+                    {
+                        "metadata": { "name": "sb-tyr-1-pod" },
+                        "containers": [
+                            { "name": "agent", "usage": { "cpu": "750000000n", "memory": "1536Mi" } },
+                            { "name": "tools", "usage": { "cpu": "50000u", "memory": "512Mi" } }
+                        ]
+                    },
+                    {
+                        "metadata": { "name": "other-pod" },
+                        "containers": [
+                            { "name": "worker", "usage": { "cpu": "200m", "memory": "256Mi" } }
+                        ]
+                    }
+                ]
+            }))
+        };
+        let base_routes = |with_metrics: bool| {
+            let mut r = Router::new()
+                .route(
+                    "/apis/agents.x-k8s.io/v1beta1/namespaces/buzz-agent-staging/sandboxes",
+                    get(|| async {
+                        Json(json!({
+                            "items": [{
+                                "metadata": {
+                                    "name": "sb-tyr-1",
+                                    "creationTimestamp": "2026-12-12T10:00:00Z",
+                                    "annotations": { "buzz.block.xyz/session-id": "sess-1" }
+                                }
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/buzz-agent-staging/sandboxclaims",
+                    get(|| async { Json(json!({ "items": [] })) }),
+                )
+                .route(
+                    "/api/v1/namespaces/buzz-agent-staging/pods",
+                    get(|| async {
+                        Json(json!({
+                            "items": [{
+                                "metadata": {
+                                    "name": "sb-tyr-1-pod",
+                                    "ownerReferences": [{ "kind": "Sandbox", "name": "sb-tyr-1" }]
+                                },
+                                "spec": { "nodeName": "ip-10-0-1-42" },
+                                "status": {
+                                    "phase": "Running",
+                                    "containerStatuses": [{ "name": "agent", "state": { "running": {} } }]
+                                }
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/buzz-agent-staging/resourcequotas",
+                    get(|| async { Json(json!({ "items": [] })) }),
+                );
+            if with_metrics {
+                r = r.route(
+                    "/apis/metrics.k8s.io/v1beta1/namespaces/buzz-agent-staging/pods",
+                    get(move || async move { pod_metrics_route() }),
+                );
+            } else {
+                r = r.route(
+                    "/apis/metrics.k8s.io/v1beta1/namespaces/buzz-agent-staging/pods",
+                    get(|| async { axum::http::StatusCode::FORBIDDEN }),
+                );
+            }
+            r
+        };
+
+        let url_ok = spawn_mock_k8s(base_routes(true)).await;
+        let client_ok = KubernetesClusterClient::new(KubernetesClusterConfig {
+            api_server: url_ok,
+            namespace: "buzz-agent-staging".into(),
+            token_path: None,
+            token_override: Some("tok".into()),
+            ca_cert_path: None,
+            worker_pool: "agent-worker".into(),
+            gate_status_url: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let snap = client_ok.snapshot().await.unwrap();
+        assert_eq!(snap.sandboxes.len(), 1);
+        assert_eq!(snap.sandboxes[0].cpu_millicores, Some(800));
+        assert_eq!(snap.sandboxes[0].memory_bytes, Some(2048 * 1024 * 1024));
+        assert_eq!(
+            snap.pod_metrics,
+            Some(NamespacePodMetrics {
+                pods_measured: 2,
+                cpu_used_millicores: 1000,
+                memory_used_bytes: 2304 * 1024 * 1024,
+            })
+        );
+
+        let url_forbidden = spawn_mock_k8s(base_routes(false)).await;
+        let client_forbidden = KubernetesClusterClient::new(KubernetesClusterConfig {
+            api_server: url_forbidden,
+            namespace: "buzz-agent-staging".into(),
+            token_path: None,
+            token_override: Some("tok".into()),
+            ca_cert_path: None,
+            worker_pool: "agent-worker".into(),
+            gate_status_url: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let snap = client_forbidden.snapshot().await.unwrap();
+        assert_eq!(snap.sandboxes.len(), 1);
+        assert_eq!(snap.sandboxes[0].cpu_millicores, None);
+        assert_eq!(snap.pod_metrics, None);
     }
 
     #[test]

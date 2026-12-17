@@ -11,7 +11,7 @@ use order_up_controller::{Controller, ControllerConfig, ControllerDeps, Controll
 use order_up_core::config::{normalize_host_alias, ProjectRegistry, RuntimeMode};
 use order_up_db::{ForecastReadDb, OrderUpReadDb, OrderUpWriteDb, DEFAULT_WRITE_CAPACITY};
 use order_up_server::http::{serve, DEFAULT_HEADER_READ_TIMEOUT};
-use order_up_server::router::router;
+use order_up_server::router::{metrics_router, router};
 use order_up_server::state::{AppState, ServerMetrics};
 use sole_writer::{
     OpenOptions as SoleWriterOpenOptions, WriterObserver, DEFAULT_LOCK_WAIT, DEFAULT_QUEUE_WAIT,
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 mod restore;
 
 const USAGE: &str = "usage:
-  order-up-server [--listen 127.0.0.1:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
   order-up-server restore --config FILE --from REPLICA_URL
   order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
@@ -143,6 +143,7 @@ fn bundled_benchmarks() -> std::io::Result<tempfile::TempDir> {
 
 async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
+    let mut metrics_listen: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut restore_from = None;
     let mut forecasts_db_path: Option<PathBuf> = None;
@@ -180,6 +181,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => listen = value(&mut args, &arg)?,
+            "--metrics-listen" => metrics_listen = Some(value(&mut args, &arg)?),
             "--db" => db_path = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--restore-from" => restore_from = Some(value(&mut args, &arg)?),
             "--litestream-socket" => {
@@ -372,6 +374,26 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         return Err(format!(
             "--listen {listen}: use a loopback address and put the tunnel in front"
         ));
+    }
+    let metrics_listen = metrics_listen
+        .or_else(|| {
+            std::env::var("ORDER_UP_METRICS_LISTEN")
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty())
+        })
+        .map(|raw| {
+            raw.parse::<SocketAddr>()
+                .map_err(|error| format!("--metrics-listen {raw}: {error}"))
+        })
+        .transpose()?;
+    if let Some(m_addr) = metrics_listen {
+        let same_port = m_addr.port() != 0 && m_addr.port() == listen.port();
+        if m_addr == listen || (same_port && m_addr.ip().is_unspecified()) {
+            return Err(format!(
+                "--metrics-listen {m_addr}: must use a distinct address/port from --listen"
+            ));
+        }
     }
 
     let home = home.ok_or("HOME is not set; pass --home")?;
@@ -710,6 +732,19 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             return Err(format!("cannot listen on {listen}: {error}"));
         }
     };
+    let metrics_listener = match metrics_listen {
+        Some(m_addr) => match tokio::net::TcpListener::bind(m_addr).await {
+            Ok(l) => Some(l),
+            Err(error) => {
+                if let Some(fdb) = forecasts {
+                    let _ = tokio::time::timeout(WRITER_DRAIN_FLOOR, fdb.close()).await;
+                }
+                shutdown_writer(writer_shutdown, writer_handle, &db).await;
+                return Err(format!("cannot listen for metrics on {m_addr}: {error}"));
+            }
+        },
+        None => None,
+    };
     let mode = if controller.is_some() {
         "controller+read-write"
     } else if read_write {
@@ -723,6 +758,11 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         "order-up-server: serving {mode} http://{listen}/ (db={})",
         db_path.display()
     );
+    if let Some(ref ml) = metrics_listener {
+        if let Ok(addr) = ml.local_addr() {
+            eprintln!("order-up-server: serving read-only metrics http://{addr}/metrics");
+        }
+    }
 
     let app_shutdown = CancellationToken::new();
     if let Some(config) = replication {
@@ -801,6 +841,13 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     let mut exit_err: Option<String> = None;
     let mut writer_handle = writer_handle;
     let mut controller_handle = controller_handle;
+    let metrics_serve_handle = metrics_listener.map(|ml| {
+        let m_state = state.clone();
+        let m_shutdown = app_shutdown.clone();
+        tokio::spawn(async move {
+            serve(ml, metrics_router(m_state), header_timeout, m_shutdown).await;
+        })
+    });
     let serve_fut = serve(
         listener,
         router(state),
@@ -864,6 +911,9 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     // Bounded drain: the pod's grace period also has to cover the Litestream
     // sidecar's shutdown sync, which starts only after this process exits.
     let drain_deadline = tokio::time::Instant::now() + shutdown_grace;
+    if let Some(handle) = metrics_serve_handle {
+        let _ = join_by(handle, drain_deadline).await;
+    }
     if let Some(handle) = controller_handle {
         match join_by(handle, drain_deadline).await {
             Some(Ok(Ok(()))) => {}

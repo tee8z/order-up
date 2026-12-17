@@ -276,6 +276,9 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
         loop_guard_summary.observed_total,
     );
     let mut body = body;
+    if let Some(ref remote) = board.remote {
+        append_remote_cluster_metrics(&mut body, remote);
+    }
     append_nightly_target_metrics(&mut body, &nightly_state);
     if let Some(status) = state.metrics.replication.snapshot(now_unix as i64) {
         body.push_str(&crate::replication::prometheus(&status));
@@ -300,6 +303,76 @@ fn escape_prom_label(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('\n', "\\n")
         .replace('"', "\\\"")
+}
+
+fn append_remote_cluster_metrics(
+    body: &mut String,
+    remote: &order_up_core::builder::RemoteBuilder,
+) {
+    use order_up_core::builder::Coverage;
+    let cap = &remote.capacity;
+    let cap_fresh = u8::from(cap.coverage == Coverage::Fresh);
+    let workers_fresh = u8::from(remote.coverage == Coverage::Fresh);
+    body.push_str(&format!(
+        "# HELP order_up_cluster_capacity_fresh Whether persisted Kubernetes cluster capacity metrics are fresh (1) or stale/missing (0).\n\
+         # TYPE order_up_cluster_capacity_fresh gauge\n\
+         order_up_cluster_capacity_fresh {cap_fresh}\n\
+         # HELP order_up_cluster_workers_fresh Whether persisted remote worker observations are fresh (1) or stale/missing (0).\n\
+         # TYPE order_up_cluster_workers_fresh gauge\n\
+         order_up_cluster_workers_fresh {workers_fresh}\n\
+         # HELP order_up_cluster_workers_provisioning Remote cluster workers currently provisioning or starting.\n\
+         # TYPE order_up_cluster_workers_provisioning gauge\n\
+         order_up_cluster_workers_provisioning {}\n\
+         # HELP order_up_cluster_workers_degraded Remote cluster workers currently degraded, stale, or waiting.\n\
+         # TYPE order_up_cluster_workers_degraded gauge\n\
+         order_up_cluster_workers_degraded {}\n\
+         # HELP order_up_cluster_observed_jobs Observed external CI jobs tracked for this kitchen.\n\
+         # TYPE order_up_cluster_observed_jobs gauge\n\
+         order_up_cluster_observed_jobs {}\n",
+        remote.provisioning, remote.degraded, remote.observed,
+    ));
+    if let Some(v) = cap.slots_used {
+        body.push_str(&format!(
+            "# HELP order_up_cluster_slots_used Namespace pod/sandbox slots currently used.\n\
+             # TYPE order_up_cluster_slots_used gauge\n\
+             order_up_cluster_slots_used {v}\n"
+        ));
+    }
+    if let Some(v) = cap.slots_total {
+        body.push_str(&format!(
+            "# HELP order_up_cluster_slots_total Namespace pod/sandbox slot quota.\n\
+             # TYPE order_up_cluster_slots_total gauge\n\
+             order_up_cluster_slots_total {v}\n"
+        ));
+    }
+    if let Some(v) = cap.used_cpu_millis {
+        body.push_str(&format!(
+            "# HELP order_up_cluster_cpu_used_millicores Namespace CPU usage in millicores (live pod metrics when available, else quota requests).\n\
+             # TYPE order_up_cluster_cpu_used_millicores gauge\n\
+             order_up_cluster_cpu_used_millicores {v}\n"
+        ));
+    }
+    if let Some(v) = cap.quota_cpu_millis {
+        body.push_str(&format!(
+            "# HELP order_up_cluster_cpu_quota_millicores Namespace CPU request quota in millicores.\n\
+             # TYPE order_up_cluster_cpu_quota_millicores gauge\n\
+             order_up_cluster_cpu_quota_millicores {v}\n"
+        ));
+    }
+    if let Some(v) = cap.used_mem_mib {
+        body.push_str(&format!(
+            "# HELP order_up_cluster_memory_used_mib Namespace memory usage in MiB (live pod metrics when available, else quota requests).\n\
+             # TYPE order_up_cluster_memory_used_mib gauge\n\
+             order_up_cluster_memory_used_mib {v}\n"
+        ));
+    }
+    if let Some(v) = cap.quota_mem_mib {
+        body.push_str(&format!(
+            "# HELP order_up_cluster_memory_quota_mib Namespace memory request quota in MiB.\n\
+             # TYPE order_up_cluster_memory_quota_mib gauge\n\
+             order_up_cluster_memory_quota_mib {v}\n"
+        ));
+    }
 }
 
 fn append_nightly_target_metrics(

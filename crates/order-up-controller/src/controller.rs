@@ -355,6 +355,7 @@ struct TickState {
     next_rollout_read: Option<Instant>,
     next_pub_watch: Option<Instant>,
     next_metrics: Option<Instant>,
+    next_cluster_metrics: Option<Instant>,
     pairing_table: String,
     next_board_refresh: Option<Instant>,
     next_land_queue: Option<Instant>,
@@ -535,6 +536,7 @@ impl Controller {
                 next_rollout_read: None,
                 next_pub_watch: None,
                 next_metrics: None,
+                next_cluster_metrics: None,
                 pairing_table: String::new(),
                 next_board_refresh: None,
                 next_land_queue: None,
@@ -1404,6 +1406,34 @@ impl Controller {
                         error = %err,
                         "order-up-controller: failed to render metrics snapshot"
                     );
+                }
+            }
+        }
+
+        // 5b. Remote Kubernetes cluster metrics persistence (every 30s).
+        if let Some(ref cap) = self.deps.cluster_capacity {
+            let should_poll_cluster = {
+                let mut st = self.tick_state.lock().await;
+                let due = st.next_cluster_metrics.is_none_or(|t| mono >= t);
+                if due {
+                    st.next_cluster_metrics = Some(mono + Duration::from_secs(30));
+                }
+                due
+            };
+            if should_poll_cluster && !cancel.is_cancelled() {
+                match tokio::time::timeout(Duration::from_secs(10), cap.snapshot()).await {
+                    Ok(Ok(snap)) => {
+                        crate::cluster_metrics::record_snapshot(&self.deps.db, &snap).await;
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            %error,
+                            "order-up-controller: periodic cluster snapshot failed"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!("order-up-controller: periodic cluster snapshot timed out");
+                    }
                 }
             }
         }

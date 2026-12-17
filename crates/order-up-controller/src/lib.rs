@@ -11,6 +11,7 @@ pub mod advisor_mcp;
 pub mod benchmark;
 pub mod builder_watcher;
 pub mod checkpoints;
+mod cluster_metrics;
 pub mod config;
 pub mod controller;
 pub mod dead_dep_items;
