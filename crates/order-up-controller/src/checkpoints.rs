@@ -2076,6 +2076,9 @@ mod tests {
             container_state: None,
             waiting_reason: None,
             node_name: None,
+            owner_claim: None,
+            cpu_millicores: None,
+            memory_bytes: None,
             created_at: None,
             deleting: false,
         };

@@ -9372,6 +9372,7 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
                 sandboxes: Vec::new(),
                 worker_claims: Vec::new(),
                 gate: None,
+                pod_metrics: None,
                 warnings: Vec::new(),
                 pending_pods: Vec::new(),
             })
@@ -9442,6 +9443,106 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
         classify_cluster_capacity(Ok(&snap), &policy, CapacityScope::Verification, now)
             .is_admissible(now)
     );
+}
+
+#[tokio::test]
+async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
+    use order_up_adapters::cluster::{
+        ClusterCapacitySource, ClusterQuotaSummary, ClusterSnapshot, NamespacePodMetrics,
+        SandboxSummary,
+    };
+    use order_up_core::builder::Coverage;
+    use time::format_description::well_known::Rfc3339;
+    use time::OffsetDateTime;
+
+    struct LiveMetricsCluster;
+
+    #[async_trait]
+    impl ClusterCapacitySource for LiveMetricsCluster {
+        async fn snapshot(&self) -> AdapterResult<ClusterSnapshot> {
+            Ok(ClusterSnapshot {
+                namespace: "agent-ns-dev".to_owned(),
+                collected_at: OffsetDateTime::now_utc().format(&Rfc3339).unwrap(),
+                quotas: ClusterQuotaSummary {
+                    pods_used: 2,
+                    pods_hard: Some(25),
+                    cpu_used_millicores: Some(2000),
+                    cpu_hard_millicores: Some(30_000),
+                    memory_used_bytes: Some(12 * 1024 * 1024 * 1024),
+                    memory_hard_bytes: Some(130 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                },
+                sandboxes: vec![SandboxSummary {
+                    name: "sb-live-1".into(),
+                    session_id: Some("sess-live-1".into()),
+                    channel_id: None,
+                    thread_root: None,
+                    agent_pubkey: None,
+                    lifecycle: Some("running".into()),
+                    ended_reason: None,
+                    checkpoint: None,
+                    checkpoint_source: None,
+                    pod_name: Some("sb-live-1-pod".into()),
+                    pod_phase: Some("Running".into()),
+                    container_state: Some("running".into()),
+                    waiting_reason: None,
+                    node_name: Some("ip-10-0-1-77".into()),
+                    owner_claim: None,
+                    cpu_millicores: Some(640),
+                    memory_bytes: Some(2048 * 1024 * 1024),
+                    created_at: None,
+                    deleting: false,
+                }],
+                worker_claims: Vec::new(),
+                gate: None,
+                pod_metrics: Some(NamespacePodMetrics {
+                    pods_measured: 2,
+                    cpu_used_millicores: 880,
+                    memory_used_bytes: 3072 * 1024 * 1024,
+                }),
+                warnings: Vec::new(),
+                pending_pods: Vec::new(),
+            })
+        }
+    }
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let controller = Controller::new(ControllerDeps {
+        config: h.controller.config().clone(),
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
+        runner: Arc::new(TokioCommandRunner::new()),
+        channels: vec![h._channel.clone()],
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: Some(Arc::new(LiveMetricsCluster)),
+        sandbox_control: None,
+        remote_execution: None,
+    });
+
+    // Even with zero queued/active runs, a tick persists fresh cluster capacity and workers.
+    controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    let now_ns = h.db.now().unix_timestamp_nanos() as i64;
+    let (board, _) = order_up_db::builder::snapshot(h.db.read_handle().readers(), now_ns, 0)
+        .await
+        .unwrap();
+    assert_eq!(board.capacity.coverage, Coverage::Fresh);
+    assert_eq!(board.capacity.slots_used, Some(2));
+    assert_eq!(board.capacity.slots_total, Some(25));
+    assert_eq!(board.capacity.used_cpu_millis, Some(880));
+    assert_eq!(board.capacity.used_mem_mib, Some(3072));
+    assert_eq!(board.total, 1);
+    assert_eq!(board.workers[0].node_name.as_deref(), Some("ip-10-0-1-77"));
 }
 
 #[tokio::test]

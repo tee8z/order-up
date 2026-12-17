@@ -216,6 +216,57 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Strictly read-only Prometheus and readiness router for an optional
+/// `--metrics-listen` address (for example `0.0.0.0:8743` in Kubernetes).
+///
+/// Serves only `GET`/`HEAD` on `/metrics` and `/ready` so cluster scrapers can
+/// reach metrics by Pod IP without exposing `/api/v1/*` or HTML pages off
+/// loopback.
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/ready", get(metrics::ready))
+        .route("/metrics", get(metrics::metrics))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics_listener_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            count_requests,
+        ))
+        .with_state(state)
+}
+
+async fn metrics_listener_guard(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        state.metrics.inc_rejected_method();
+        let mut resp = (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "metrics listener serves GET and HEAD only\n",
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return resp;
+    }
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(|raw| host_name(raw).trim().to_owned())
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
+    let Some(name) = host else {
+        state.metrics.inc_rejected_host();
+        return (StatusCode::MISDIRECTED_REQUEST, "missing or invalid host\n").into_response();
+    };
+    request.extensions_mut().insert(VerifiedHost(name));
+    next.run(request).await
+}
+
 async fn count_requests(State(state): State<AppState>, request: Request, next: Next) -> Response {
     state.metrics.inc_requests();
     next.run(request).await

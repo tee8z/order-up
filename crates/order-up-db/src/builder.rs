@@ -168,7 +168,7 @@ pub async fn snapshot(
             finished_at_ns-started_at_ns AS duration_ns,finished_at_ns
          FROM execution_intervals WHERE runtime='remote' AND finished_at_ns IS NOT NULL
          AND kitchen_id=(SELECT kitchen_id FROM kitchen_identity WHERE id=1)
-         AND COALESCE(provider,'') != 'github-actions'
+         AND COALESCE(provider,'') NOT IN ('github-actions', 'kubernetes')
          AND kind IN ('verify','run','land') ORDER BY finished_at_ns DESC,interval_id LIMIT 8",
     )
     .fetch_all(&mut *tx)

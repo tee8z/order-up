@@ -463,7 +463,7 @@ async fn read_intervals(
              SELECT DISTINCT repo, COALESCE(run_id, contribution_id, interval_id) AS delivery
              FROM execution_intervals
              WHERE kitchen_id = (SELECT kitchen_id FROM k) AND started_at_ns <= ?2
-               AND kind <> 'cleanup' AND COALESCE(provider, '') <> 'github-actions'
+               AND kind <> 'cleanup' AND COALESCE(provider, '') NOT IN ('github-actions', 'kubernetes')
                AND COALESCE(finished_at_ns, last_observed_at_ns) >= ?1
          )
          SELECT i.repo, COALESCE(i.run_id, i.contribution_id, i.interval_id) AS delivery,
@@ -487,7 +487,8 @@ async fn read_intervals(
          WHERE i.kitchen_id = (SELECT kitchen_id FROM k) AND i.started_at_ns <= ?2
            AND COALESCE(i.provider, '') <> 'github-actions'
            AND (t.delivery IS NOT NULL OR
-                (i.kind = 'cleanup' AND COALESCE(i.finished_at_ns, i.last_observed_at_ns) >= ?1))
+                ((i.kind = 'cleanup' OR i.provider = 'kubernetes')
+                 AND COALESCE(i.finished_at_ns, i.last_observed_at_ns) >= ?1))
          ORDER BY i.started_at_ns DESC, i.interval_id
          LIMIT ?3",
     )
@@ -523,7 +524,7 @@ async fn read_intervals(
 fn group_attempts(intervals: &[Interval]) -> Attempts {
     let mut attempts = Attempts::new();
     for (idx, i) in intervals.iter().enumerate() {
-        if i.kind == "cleanup" {
+        if i.kind == "cleanup" || i.provider.as_deref() == Some("kubernetes") {
             continue;
         }
         attempts
