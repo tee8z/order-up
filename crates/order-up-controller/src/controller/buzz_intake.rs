@@ -99,7 +99,15 @@ impl<'a> BuzzIntake<'a> {
                 && task.owner == config.owner,
             "invalid intent scope"
         );
-        let registry = config.load_registry();
+        let registry = if task
+            .delivery
+            .as_ref()
+            .is_some_and(|d| d.lific_issue.is_some())
+        {
+            config.try_load_registry()?
+        } else {
+            config.load_registry()
+        };
         let profile = registry
             .targets
             .get(&task.target_id)
@@ -115,6 +123,16 @@ impl<'a> BuzzIntake<'a> {
                 && task.instructions.len() <= 65536,
             "invalid intent task"
         );
+        if let Some((project, branch)) = task
+            .delivery
+            .as_ref()
+            .and_then(|d| d.lific_profile.as_ref())
+        {
+            ensure!(
+                profile.project == *project && profile.branch == *branch,
+                "Lific target changed"
+            );
+        }
         let profile_hash = profile.digest();
         // Payload is a conflict check only. The event ID is the unique key.
         let payload = serde_json::to_vec(&(
@@ -134,6 +152,10 @@ impl<'a> BuzzIntake<'a> {
             None => payload,
         };
         let intent = BuzzIntent {
+            lific_issue: task
+                .delivery
+                .as_ref()
+                .and_then(|binding| binding.lific_issue),
             planning_scope: task
                 .delivery
                 .as_ref()

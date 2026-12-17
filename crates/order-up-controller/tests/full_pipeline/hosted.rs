@@ -792,3 +792,193 @@ async fn dispatch_does_not_imply_result_access() {
 
 #[path = "build_controls.rs"]
 mod build_controls;
+
+#[tokio::test]
+async fn lific_claim_is_shared_across_threads_and_returns_only_to_owner_scope() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h.controller.config().projects_file.as_ref().unwrap(),
+        r#"version = 2
+[targets.ghost-kitchen]
+name = "Ghost Kitchen"
+project = "BUZZ"
+repository = "voltagecloud/ghost-kitchen"
+branch = "main"
+status_context = "order-up/verification"
+deployment = "Draft PR only."
+"#,
+    )
+    .unwrap();
+    let channel = "11111111-1111-4111-8111-111111111111";
+    let work = format!("## Acceptance criteria\n\nExplain why a lost receipt must reuse the same request.\n\nBuzz thread: buzz://message?channel={channel}&id={}", "b".repeat(64));
+    let intake = h.controller.buzz_intake();
+    let a = LificApproval {
+        origin: "https://lific.example.test".into(),
+        project: 1,
+        issue: 1,
+        seq: 2,
+        title: "Document backlog retries".into(),
+        work,
+        project_key: "BUZZ".into(),
+        branch: "main".into(),
+    };
+    let make = |letter: &str| {
+        let mut f = Fixture::new(Fault::None);
+        f.scope.root = letter.repeat(64);
+        f.scope.target = "ghost-kitchen".into();
+        f.scope.repository = "voltagecloud/ghost-kitchen".into();
+        f.scope.channel = channel.parse().unwrap();
+        f.scope.owner_key = "a".repeat(64);
+        f.rows[0]["author"] = json!(f.scope.owner_key);
+        let id = if letter == "a" { "1" } else { "2" }.repeat(64);
+        publish_original(&f.records.0, &f.scope, &id, Uuid::new_v4());
+        f.rows[0]["id"] = json!(id);
+        f.rows[0]["root"] = json!(f.scope.root);
+        f.rows[0]["content"] = json!(
+            json!({"operation":"order-up.enqueue.lific.v1","channel":f.scope.channel,
+            "root":f.scope.root,"owner":"operator","repository":f.scope.repository,"target":f.scope.target,
+            "title":a.title,"instructions":format!("Lific issue: {} 1 1 2\n{}",a.origin,a.work)})
+            .to_string()
+        );
+        f
+    };
+    let mut x = make("b");
+    let mut y = make("a");
+    assert_eq!(
+        serde_json::from_str::<Value>(x.rows[0]["content"].as_str().unwrap()).unwrap(),
+        serde_json::from_str::<Value>(include_str!("lific_task.json")).unwrap()
+    );
+    assert!(intake
+        .hosted(Some(&x.host()), Delivery::Original, x.id(0))
+        .await
+        .is_none());
+    assert!(intake
+        .lific(&x.host(), Delivery::Import, x.id(0), &a)
+        .await
+        .is_none());
+    struct ChangedRegistry<'a>(&'a Fixture, &'a std::path::Path);
+    #[async_trait]
+    impl Grants for ChangedRegistry<'_> {
+        async fn current(&self, request: &Request) -> Option<Permit> {
+            if request.permission == Permission::Dispatch {
+                let original = std::fs::read_to_string(self.1).unwrap();
+                std::fs::write(self.1, original.replace("main", "other")).unwrap();
+            }
+            self.0.current(request).await
+        }
+    }
+    {
+        let path = h.controller.config().projects_file.as_ref().unwrap();
+        let original = std::fs::read(path).unwrap();
+        let mut host = x.host();
+        let changed = ChangedRegistry(&x, path);
+        host.grants = &changed;
+        assert!(intake
+            .lific(&host, Delivery::Original, x.id(0), &a)
+            .await
+            .is_none());
+        assert_eq!(count(&h.db).await, 0);
+        std::fs::write(path, original).unwrap();
+    }
+    x.fault = Fault::NoDispatch;
+    assert!(intake
+        .lific(&x.host(), Delivery::Original, x.id(0), &a)
+        .await
+        .is_none());
+    x.fault = Fault::None;
+    assert_eq!(count(&h.db).await, 0);
+    let hx = x.host();
+    let hy = y.host();
+    let (first, second) = tokio::join!(
+        intake.lific(&hx, Delivery::Original, x.id(0), &a),
+        intake.lific(&hy, Delivery::Original, y.id(0), &a)
+    );
+    assert_ne!(first.is_some(), second.is_some());
+    let (winner, loser) = if first.is_some() {
+        (&mut x, &y)
+    } else {
+        (&mut y, &x)
+    };
+    let result = first.or(second).unwrap();
+    assert_eq!(result["root"], winner.scope.root);
+    assert_eq!(result["stage"], "queued");
+    for mode in [Delivery::ReplyLost, Delivery::Original, Delivery::Reconnect] {
+        assert_eq!(
+            intake.lific(&winner.host(), mode, winner.id(0), &a).await,
+            Some(result.clone())
+        );
+        assert!(intake
+            .lific(&loser.host(), mode, loser.id(0), &a)
+            .await
+            .is_none());
+    }
+    // Simulate publication by the existing pipeline, including a stale head.
+    let pr = "https://github.com/voltagecloud/ghost-kitchen/pull/999999";
+    let run_id = result["run"].as_str().unwrap().to_owned();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run_id.clone(),
+        stage: Some("pr_open".into()),
+        head: Some("f".repeat(40)),
+        published_head: Some("e".repeat(40)),
+        pr_url: Some(pr.replace("voltagecloud", "VoltageCloud")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(intake
+        .lific(&winner.host(), Delivery::Reconnect, winner.id(0), &a)
+        .await
+        .is_none());
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id,
+        published_head: Some("f".repeat(40)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let published = intake
+        .lific(&winner.host(), Delivery::Reconnect, winner.id(0), &a)
+        .await
+        .unwrap();
+    assert_eq!(published["pr"], pr);
+    assert_eq!(published["run"], result["run"]);
+    assert_eq!(published["root"], winner.scope.root);
+    assert!(intake
+        .lific(&loser.host(), Delivery::Reconnect, loser.id(0), &a)
+        .await
+        .is_none());
+    println!("Synthetic return {published}");
+    struct ExpiringLookup<'a>(&'a Fixture, AtomicUsize);
+    #[async_trait]
+    impl Grants for ExpiringLookup<'_> {
+        async fn current(&self, request: &Request) -> Option<Permit> {
+            let mut grant = self.0.current(request).await?;
+            match request.permission {
+                Permission::Lookup if self.1.load(Ordering::SeqCst) == 1 => {
+                    grant.expires = OffsetDateTime::now_utc() + time::Duration::milliseconds(50);
+                }
+                Permission::ReadRun(_) if self.1.fetch_add(1, Ordering::SeqCst) == 1 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+                _ => {}
+            }
+            Some(grant)
+        }
+    }
+    {
+        let grants = ExpiringLookup(winner, AtomicUsize::new(0));
+        let mut host = winner.host();
+        host.grants = &grants;
+        assert!(intake
+            .lific(&host, Delivery::Reconnect, winner.id(0), &a)
+            .await
+            .is_none());
+        assert_eq!(grants.1.load(Ordering::SeqCst), 2);
+    }
+    winner.fault = Fault::NoRead;
+    assert!(intake
+        .lific(&winner.host(), Delivery::Reconnect, winner.id(0), &a)
+        .await
+        .is_none());
+    assert_eq!(count(&h.db).await, 1);
+}

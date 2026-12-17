@@ -7,6 +7,7 @@ use time::OffsetDateTime;
 use crate::{ControllerStore, InsertRunRequest};
 
 pub struct BuzzIntent {
+    pub lific_issue: Option<i64>,
     pub planning_scope: Option<String>,
     pub valid_until: Option<OffsetDateTime>,
     pub handoff_id: String,
@@ -29,6 +30,8 @@ impl crate::OrderUpReadDb {
 impl BuzzIntent {
     /// A missing or retargeted run is a conflict, never permission to replace it.
     pub(crate) async fn lookup(&self, conn: &mut SqliteConnection) -> Result<Option<String>> {
+        // A read-only CLI can still reconcile ordinary intents on schema 24.
+        // The signed payload digest also distinguishes the two protocols.
         let found: Option<(String, bool)> = sqlx::query_as(
             "SELECT b.run_id, (b.channel=? AND b.root=? AND b.author=? AND b.owner=?
              AND b.repository=? AND b.target_id=? AND b.request_hash IN (?, 'review-v1:' || ?)
@@ -44,9 +47,20 @@ impl BuzzIntent {
         .bind(&self.request_hash)
         .bind(&self.request_hash)
         .bind(&self.handoff_id)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        if let Some(issue) = self.lific_issue {
+            let claim: Option<Option<i64>> =
+                sqlx::query_scalar("SELECT lific_issue FROM buzz_intents WHERE handoff_id=?")
+                    .bind(&self.handoff_id)
+                    .fetch_optional(conn)
+                    .await
+                    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+            if claim != found.as_ref().map(|_| Some(issue)) {
+                return Err(OrderUpError::Conflict("Lific claim mismatch".into()));
+            }
+        }
         match found {
             None => Ok(None),
             Some((id, true)) => Ok(Some(id)),
@@ -93,8 +107,8 @@ impl BuzzIntent {
         let run = store.insert_run(conn, req, now).await?;
         sqlx::query(
             "INSERT INTO buzz_intents
-            (handoff_id,channel,root,author,owner,repository,target_id,request_hash,run_id,planning_scope)
-            VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (handoff_id,channel,root,author,owner,repository,target_id,request_hash,run_id,planning_scope,lific_issue)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&self.handoff_id)
         .bind(&self.channel)
@@ -106,6 +120,7 @@ impl BuzzIntent {
         .bind(request_hash)
         .bind(&run.run_id)
         .bind(&self.planning_scope)
+        .bind(self.lific_issue)
         .execute(conn)
         .await
         .map_err(|e| OrderUpError::Database(e.to_string()))?;
