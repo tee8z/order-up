@@ -215,7 +215,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (through 0024) and confirm status + tables.
+    // Now apply remaining migrations (through 0025) and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 22);
+    assert_eq!(applied.len(), 23);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -248,6 +248,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     assert_eq!(applied[19]["version"], 20);
     assert_eq!(applied[20]["version"], 21);
     assert_eq!(applied[21]["version"], 24);
+    assert_eq!(applied[22]["version"], 25);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -261,7 +262,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 22);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 23);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -478,7 +479,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 22);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 23);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -610,7 +611,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 22);
+    assert_eq!(applied.len(), 23);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -633,6 +634,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     assert_eq!(applied[19]["version"], 20);
     assert_eq!(applied[20]["version"], 21);
     assert_eq!(applied[21]["version"], 24);
+    assert_eq!(applied[22]["version"], 25);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -868,7 +870,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 22);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 23);
 }
 
 #[tokio::test]
@@ -1182,7 +1184,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 22);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 23);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1684,6 +1686,24 @@ async fn migration_0024_preserves_solo_offers_and_refuses_to_drop_named_review()
     .unwrap();
     conn.close().await.unwrap();
     migrate(Action::Up, 24, false).await.unwrap();
+    let reader = order_up_db::OrderUpReadDb::open(&path).await.unwrap();
+    let mut intent = order_up_db::buzz_intents::BuzzIntent {
+        lific_issue: None,
+        planning_scope: None,
+        valid_until: None,
+        handoff_id: "e".repeat(64),
+        channel: "channel".into(),
+        root: "solo".into(),
+        author: "owner".into(),
+        owner: "owner".into(),
+        repository: "example/demo".into(),
+        target_id: "demo".into(),
+        request_hash: "d".repeat(64),
+    };
+    assert!(reader.lookup_buzz_intent(&intent).await.unwrap().is_none());
+    intent.lific_issue = Some(1);
+    assert!(reader.lookup_buzz_intent(&intent).await.is_err());
+    reader.close().await;
     migrate(Action::Down, 21, false).await.unwrap();
     migrate(Action::Up, 24, false).await.unwrap();
     let mut conn = connect_rw(&path).await;

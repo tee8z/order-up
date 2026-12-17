@@ -180,6 +180,22 @@ impl Hosted<'_> {
     }
 
     async fn task(&self, id: &str) -> Result<Task> {
+        self.scoped_task(id, None).await
+    }
+
+    async fn scoped_task(&self, id: &str, approval: Option<&LificApproval>) -> Result<Task> {
+        let task = self.signed_task(id).await?;
+        ensure!(
+            match approval {
+                None => task.operation == "order-up.enqueue.v1",
+                Some(a) => task.operation == "order-up.enqueue.lific.v1" && a.matches(&task),
+            },
+            "unapproved operation"
+        );
+        Ok(task)
+    }
+
+    async fn signed_task(&self, id: &str) -> Result<Task> {
         let s = self.scope;
         ensure!(
             canonical(&s.owner_key)
@@ -207,8 +223,7 @@ impl Hosted<'_> {
         );
         let task: Task = serde_json::from_str(&row.content)?;
         ensure!(
-            task.operation == "order-up.enqueue.v1"
-                && task.channel == s.channel
+            task.channel == s.channel
                 && task.root == s.root
                 && task.owner == s.owner
                 && task.repository == s.repository
@@ -220,13 +235,13 @@ impl Hosted<'_> {
 }
 
 // Keep the authority private so a read-only delivery cannot be promoted by callers.
-struct Authority<'a>(&'a Hosted<'a>, Uuid);
+struct Authority<'a>(&'a Hosted<'a>, Uuid, Option<&'a LificApproval>);
 
 #[async_trait::async_trait]
 impl IntentAuthority for Authority<'_> {
     async fn resolve(&self, id: &str, access: Access) -> Result<VerifiedTask> {
         let host = self.0;
-        let task = host.task(id).await?;
+        let task = host.scoped_task(id, self.2).await?;
         let permission = match access {
             Access::Admit => Permission::Dispatch,
             Access::Lookup => Permission::Lookup,
@@ -237,6 +252,8 @@ impl IntentAuthority for Authority<'_> {
         ensure!(expires > OffsetDateTime::now_utc(), "expired");
         Ok(VerifiedTask {
             delivery: Some(DeliveryBinding {
+                lific_issue: self.2.map(|a| a.issue),
+                lific_profile: self.2.map(|a| (a.project_key.clone(), a.branch.clone())),
                 community: host.scope.community,
                 destination: host.scope.destination,
                 gateway: host.scope.gateway.clone(),
@@ -257,19 +274,30 @@ impl IntentAuthority for Authority<'_> {
     }
 
     async fn authorize_run(&self, id: &str, run: &str) -> Result<()> {
-        self.0.permit(self.1, id, Permission::Lookup).await?;
+        self.read_deadline(id, run).await.map(|_| ())
+    }
+}
+
+impl Authority<'_> {
+    async fn read_deadline(&self, id: &str, run: &str) -> Result<OffsetDateTime> {
+        let lookup = self.0.permit(self.1, id, Permission::Lookup).await?;
         let expires = self
             .0
             .permit(self.1, id, Permission::ReadRun(run.into()))
             .await?;
         self.0.channel().await?;
-        ensure!(expires > OffsetDateTime::now_utc(), "expired");
-        Ok(())
+        let deadline = lookup.min(expires);
+        ensure!(deadline > OffsetDateTime::now_utc(), "expired");
+        Ok(deadline)
     }
 }
 
 #[derive(Clone, serde::Serialize)]
 pub struct DeliveryBinding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) lific_issue: Option<i64>,
+    #[serde(skip)]
+    pub(super) lific_profile: Option<(String, String)>,
     // Preserve the historical hosted task fingerprint for lookup and launch.
     #[serde(skip)]
     pub(super) planning_scope: String,
@@ -305,7 +333,7 @@ impl BuzzIntake<'_> {
         {
             return None;
         }
-        let authority = Authority(host, original.delivery_id);
+        let authority = Authority(host, original.delivery_id, None);
         match delivery {
             Delivery::Original => {
                 self.claim_reviewer(host.scope, handoff_id).await.ok()?;
@@ -323,3 +351,105 @@ pub mod planning;
 mod relay;
 pub mod review;
 pub use relay::reconcile;
+
+/// Trusted host snapshot of a private backlog issue at confirmation. Never
+/// construct from chat arguments. Keep the original snapshot for readback.
+pub struct LificApproval {
+    pub origin: String,
+    pub project_key: String,
+    pub branch: String,
+    pub project: i64,
+    pub issue: i64,
+    pub seq: i64,
+    pub title: String,
+    pub work: String,
+}
+
+impl LificApproval {
+    fn matches(&self, task: &Task) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.origin) else {
+            return false;
+        };
+        url.scheme() == "https"
+            && url.origin().ascii_serialization() == self.origin
+            && self.project > 0
+            && self.issue > 0
+            && self.seq > 0
+            && self.title == task.title
+            && !self.work.trim().is_empty()
+            && task.instructions
+                == format!(
+                    "Lific issue: {} {} {} {}\n{}",
+                    self.origin, self.project, self.issue, self.seq, self.work
+                )
+    }
+}
+
+impl BuzzIntake<'_> {
+    /// In-process only. The hosted adapter supplies the verified snapshot.
+    pub async fn lific(
+        &self,
+        host: &Hosted<'_>,
+        delivery: Delivery,
+        id: &str,
+        a: &LificApproval,
+    ) -> Option<serde_json::Value> {
+        let s = host.scope;
+        if !canonical(id)
+            || s.community.is_nil()
+            || s.destination.is_nil()
+            || !matches!(
+                delivery,
+                Delivery::Original | Delivery::ReplyLost | Delivery::Reconnect
+            )
+        {
+            return None;
+        }
+        let original = host.originals?.find(s, id).await?;
+        if original.scope != *s || original.handoff_id != id || original.delivery_id.is_nil() {
+            return None;
+        }
+        let registry = self.config.load_registry();
+        let profile = registry.targets.get(&s.target)?;
+        if profile.branch != a.branch || profile.project != a.project_key {
+            return None;
+        }
+        let auth = Authority(host, original.delivery_id, Some(a));
+        if delivery == Delivery::Original {
+            self.claim_reviewer(s, id).await.ok()?;
+            self.admit(&auth, id).await.ok()?;
+        }
+        let run = self.lookup(&auth, id).await.ok()??;
+        let row = self.db.read_handle().run_by_id(&run).await.ok()??;
+        if profile.digest() != row.profile_hash
+            || profile.repository != s.repository
+            || row.is_cancelled()
+        {
+            return None;
+        }
+        let mut evidence = serde_json::json!({
+            "owner":s.owner_key,"channel":s.channel,"root":s.root,"repository":s.repository,
+            "branch":profile.branch,"target":s.target,"handoff":id,"run":run,
+            "origin":a.origin,"project":a.project,"issue":a.issue,"seq":a.seq,"stage":row.stage
+        });
+        if row.stage == "pr_open" {
+            let head = row.head.as_ref()?;
+            let url = row.pr_url.as_deref()?;
+            let (repo, number) = order_up_adapters::github::parse_pr_url(url).ok()?;
+            if !repo.eq_ignore_ascii_case(&s.repository)
+                || row.published_head.as_ref() != Some(head)
+                || head.len() != 40
+                || !head.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            evidence["pr"] = format!("https://github.com/{repo}/pull/{number}").into();
+            evidence["head"] = head.to_ascii_lowercase().into();
+        }
+        let deadline = auth.read_deadline(id, &run).await.ok()?;
+        if self.db.read_handle().run_by_id(&run).await.ok()?? != row {
+            return None;
+        }
+        (deadline > OffsetDateTime::now_utc()).then_some(evidence)
+    }
+}

@@ -292,6 +292,7 @@ impl LificClient {
     pub fn new(config: LificConfig) -> AdapterResult<Self> {
         let base_url = validate_endpoint(&config.base_url)?;
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.request_timeout)
             .build()
             .map_err(|err| AdapterError::unavailable(format!("HTTP client setup failed: {err}")))?;

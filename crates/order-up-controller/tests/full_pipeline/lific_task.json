@@ -1,0 +1,10 @@
+{
+    "operation": "order-up.enqueue.lific.v1",
+    "channel": "11111111-1111-4111-8111-111111111111",
+    "root": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner": "operator",
+    "target": "ghost-kitchen",
+    "repository": "voltagecloud/ghost-kitchen",
+    "title": "Document backlog retries",
+    "instructions": "Lific issue: https://lific.example.test 1 1 2\n## Acceptance criteria\n\nExplain why a lost receipt must reuse the same request.\n\nBuzz thread: buzz://message?channel=11111111-1111-4111-8111-111111111111&id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

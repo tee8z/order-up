@@ -2746,6 +2746,15 @@ impl Controller {
             .ok_or_else(|| anyhow!("Missing RPC action"))?;
 
         match action {
+            "lific_status" => self
+                .buzz_intake()
+                .lific_status(
+                    self.deps.runner.as_ref(),
+                    req_str(&request, "root")?,
+                    req_str(&request, "handoff")?,
+                )
+                .await
+                .ok_or_else(|| anyhow!("Lific status unavailable")),
             "snapshot" => self.rpc_snapshot().await,
             "detail" => self.rpc_detail(&request).await,
             "create" => self.rpc_create(&request).await,
@@ -4986,6 +4995,9 @@ impl Controller {
     }
 
     async fn rpc_queue(&self, request: &Value) -> Result<Value> {
+        if std::env::var_os("ORDER_UP_LIFIC_PROJECT_ID").is_some() {
+            bail!("Queue through the signed owner reservation on this dedicated controller");
+        }
         let issue_id = request
             .get("issue_id")
             .and_then(Value::as_i64)

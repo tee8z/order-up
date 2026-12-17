@@ -843,6 +843,16 @@ pub async fn controller_rpc(
         )
             .into_response();
     };
+    // Middleware authenticates this token on loopback POSTs. Refuse a
+    // hosted result if the operator has left token enforcement disabled.
+    if payload["action"] == "lific_status"
+        && state
+            .api_write_token
+            .as_deref()
+            .is_none_or(|v| v.len() < 32)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     state.metrics.inc_writes();
     if let Some(body) = payload.as_object_mut() {
         body.remove("_paseo_thread");
