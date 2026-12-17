@@ -517,6 +517,15 @@ pub fn build_stored_board(
             run.stage.clone()
         };
         let action = attention_action(&run.stage, attempt, max_attempts);
+        let (action, reason) =
+            if action == "retry" && !registry.targets.contains_key(&run.target_id) {
+                (
+                    "open",
+                    format!("Target {} is no longer enrolled. {reason}", run.target_id),
+                )
+            } else {
+                (action, reason)
+            };
         if let Some(bucket) = project_key_of(run, &buckets).and_then(|key| buckets.get_mut(&key)) {
             bucket.needs_you_count += 1;
         }
@@ -649,6 +658,20 @@ mod tests {
         assert_eq!(built.needs_you[0]["issueRef"], "DEMO-1");
         assert_eq!(built.needs_you[0]["action"], "retry");
         assert_eq!(built.needs_you[0]["owner"], "operator");
+
+        let retired = build_stored_board(
+            &runs,
+            &ProjectRegistry::default(),
+            "operator",
+            3,
+            "LAB",
+            now,
+        );
+        assert_eq!(retired.needs_you[0]["action"], "open");
+        assert!(retired.needs_you[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no longer enrolled"));
 
         let serialized = serde_json::to_value(&built).unwrap();
         let reloaded = StoredBoard::from_setting(Some(serialized));

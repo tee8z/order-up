@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { orderUpWorkstream } from "../shared/workstreams.ts";
+
+test("attempt history accepts tracker and direct order references only", () => {
+  for (const issueRef of ["DEMO-1", "B2B-123", "PA-abcdef12", "PA-0f3dcbaa"]) {
+    assert.equal(orderUpWorkstream.input.safeParse({ issueRef }).success, true, issueRef);
+  }
+  for (const issueRef of ["PA-abcd", "PA-abcdef123", "PA-zzzzzzzz", "DEMO-abcdef12", "PA-abcd/123"]) {
+    assert.equal(orderUpWorkstream.input.safeParse({ issueRef }).success, false, issueRef);
+  }
+});
 
 // The plugin parses workstream board and history documents with shared/workstreams.ts.
 const STAGES = ["shaping", "coding", "verifying", "review", "pr", "merged", "live"];

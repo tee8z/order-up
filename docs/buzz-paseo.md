@@ -106,6 +106,7 @@ Include the configured write token when required.
 curl -fsS -H 'X-Order-Up-Local: 1' http://127.0.0.1:8741/api/v1/evals/preflight
 ```
 
+Open **Evals → Run eval** to see the admission check for the selected kind of evaluation.
 A null `review_eval_blocker` means the controller can admit a reviewer request.
 Launch still validates the request and checks provider availability during execution.
 Use `GET /api/v1/evals/catalog` for case IDs and `GET /api/v1/evals/runs/{id}` for saved scores.
@@ -309,7 +310,10 @@ curl -fsS http://127.0.0.1:8741/api/v1/summary
 ## Hand off one task
 
 Use a disposable repository for the first run. This request starts work and can incur model costs.
-Choose one way to start the task. Use the [Paseo prompt](#follow-a-task-from-paseo-to-github) or run this equivalent request from the daemon container.
+On hosts without backlog projects, open **New task**, select an enrolled repository and enter a title and acceptance criteria.
+**Start order** queues work immediately. On hosts with backlog projects, saving a task leaves it in the backlog.
+
+To submit the same order from another interface, use the [Paseo prompt](#follow-a-task-from-paseo-to-github) or run this request from the daemon container.
 
 ```sh
 curl -fsS -H 'Content-Type: application/json' -H 'X-Order-Up-Local: 1' \

@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { kitchenRpc } from "../shared/contracts";
+import { orderUpFlow } from "../shared/flow";
 import {
   builderPulse,
   groupWorkers,
@@ -1371,6 +1372,14 @@ function ManagedRunsPanel({
   const cache = useQueryClient();
   const [scope, setScope] = useState<"active" | "all">("all");
   const [notice, setNotice] = useState("");
+  const readFlow = useRpc(orderUpFlow);
+  const targets = useQuery({
+    queryKey: ["order-up.retry-targets", hostId],
+    queryFn: async () => (await readFlow({})).targets.map(t => t.id),
+    enabled: runsData?.runs.some(r => ["failed", "needs_you", "interrupted"].includes(r.stage)) ?? false,
+    refetchInterval: 30000,
+    retry: false,
+  });
   const schedQuery = useQuery({
     queryKey: ["order-up.schedule", hostId],
     queryFn: () => askSchedule({}),
@@ -1521,7 +1530,8 @@ function ManagedRunsPanel({
           const reviewer = formatProviderModel(run.reviewer_provider, run.reviewer_model);
           const prHref = safeHttpsUrl(run.pr_url);
           const canRetry =
-            ["failed", "needs_you", "interrupted"].includes(run.stage) && run.attempt < 3;
+            ["failed", "needs_you", "interrupted"].includes(run.stage) && run.attempt < 3 &&
+            !targets.isError && targets.data?.includes(run.target_id);
           const canPublish =
             (run.stage === "ready" || run.stage === "publication_attention") && Boolean(run.head);
           return (

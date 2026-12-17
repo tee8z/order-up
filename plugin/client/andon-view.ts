@@ -835,7 +835,7 @@ export function buildAndonBoard(input: {
       const confidence = computeVerificationConfidence({
         agentId: linkedAgent?.id ?? null,
         signal: kindInfo.signal,
-        attempt: item.attempts ?? item.attempt ?? null,
+        attempt: item.attempt ?? null,
         stage: item.stage ?? null,
         action: item.action,
         recentGates,

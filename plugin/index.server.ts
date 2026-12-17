@@ -36,6 +36,7 @@ import {
 import {
   orderUpConsolidationBrief,
   orderUpEvalCatalog,
+  orderUpEvalPreflight,
   orderUpEvalRunDetail,
   orderUpEvalRuns,
   orderUpLaunchEval,
@@ -48,6 +49,7 @@ import {
 import {
   consolidationBriefHandler,
   evalCatalogHandler,
+  evalPreflightHandler,
   evalRunDetailHandler,
   evalRunsHandler,
   fastRunsHandler,
@@ -80,6 +82,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpFleetAnalytics, fleetAnalyticsHandler);
   server.handle(orderUpFleetStream, fleetStreamHandler);
   server.handle(orderUpEvalCatalog, evalCatalogHandler);
+  server.handle(orderUpEvalPreflight, evalPreflightHandler);
   server.handle(orderUpEvalRuns, evalRunsHandler);
   server.handle(orderUpEvalRunDetail, evalRunDetailHandler);
   server.handle(orderUpLaunchEval, launchEvalHandler);
