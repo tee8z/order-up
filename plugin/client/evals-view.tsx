@@ -20,6 +20,8 @@ import {
   type EvalRunRecord,
   type ModelPerformanceRow,
 } from "../shared/ops-api";
+import { orderUpAutonomy } from "../shared/autonomy";
+import { VerifiedAutonomyPanel } from "./autonomy-panel";
 import { ChitDivider, EXCLUSIVE_TINT, EXCLUSIVE_VIOLET, HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
 import { formatObservedTime } from "./plugin-views";
 import { formatProviderModel, normalizedProviderDisplayName } from "./provider-format";
@@ -399,6 +401,7 @@ export function EvalsView({
 }) {
   const askCatalog = useRpc(orderUpEvalCatalog);
   const askRuns = useRpc(orderUpEvalRuns);
+  const askAutonomy = useRpc(orderUpAutonomy);
   const askPerf = useRpc(orderUpModelsPerformance);
   const askProviders = useRpc(orderUpProviders);
   const askSchedule = useRpc(orderUpSchedule);
@@ -452,6 +455,12 @@ export function EvalsView({
   const perfQuery = useQuery({
     queryKey: ["order-up.models.performance", hostId, days, 48],
     queryFn: () => askPerf({ days, hours: 48 }),
+    refetchInterval: 45_000,
+  });
+
+  const autonomyQuery = useQuery({
+    queryKey: ["order-up.autonomy", hostId, days],
+    queryFn: () => askAutonomy({ window_days: days }),
     refetchInterval: 45_000,
   });
 
@@ -1019,6 +1028,11 @@ export function EvalsView({
           c={c}
         />
       </View>
+
+      {/* 00 Verified Autonomy Scorecard */}
+      {autonomyQuery.data?.reachable && (
+        <VerifiedAutonomyPanel report={autonomyQuery.data} c={c} />
+      )}
 
       {/* 01 Unified Model Scorecard */}
       <View style={{ marginBottom: 16 }}>

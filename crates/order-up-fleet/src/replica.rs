@@ -213,6 +213,56 @@ pub(crate) struct ImportedMerge {
     pub merged_at: String,
 }
 
+/// Sanitized allowlisted usage & diff stats projected from `session_usage`
+/// (excludes `efficiency_suggestions`, `efficiency_rating`, and any free text).
+#[derive(Debug, Clone)]
+pub struct SanitizedSessionUsage {
+    pub id: String,
+    pub run_id: String,
+    pub attempt: i64,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub duration_secs: f64,
+    pub files_changed: i64,
+    pub insertions: i64,
+    pub deletions: i64,
+    pub created_at: String,
+    pub repository: String,
+}
+
+/// Sanitized human-intervention marker projected from `order_amendments` or
+/// `pr_owner_feedback` (excludes amendment `detail`/`reason` and PR feedback text).
+#[derive(Debug, Clone)]
+pub struct SanitizedRunIntervention {
+    pub run_id: String,
+    pub kind: String,
+    pub at: String,
+    pub repository: String,
+}
+
+/// Sanitized non-overlapping sandbox duration (seconds) per run projected from
+/// `execution_intervals`.
+#[derive(Debug, Clone)]
+pub struct SanitizedSandboxDuration {
+    pub run_id: String,
+    pub duration_secs: f64,
+    pub repository: String,
+}
+
+/// Sanitized verification/review flags projected from `verification_receipts`
+/// and `buzz_build_reviews` (no commit payloads or reviewer comments).
+#[derive(Debug, Clone)]
+pub struct SanitizedRunVerification {
+    pub run_id: String,
+    pub passed_expeditor: i64,
+    pub review_recorded: i64,
+    pub passed_sous_chef: i64,
+    pub repository: String,
+}
+
 /// Complete sanitized extraction of one developer's replicated `runs.sqlite3`.
 #[derive(Debug, Clone)]
 pub struct ReplicaExtract {
@@ -231,6 +281,10 @@ pub struct ReplicaExtract {
     pub eval_runs: Vec<SanitizedEvalRun>,
     pub eval_trials: Vec<SanitizedEvalTrial>,
     pub work_lessons: Vec<SanitizedWorkLesson>,
+    pub session_usage: Vec<SanitizedSessionUsage>,
+    pub run_interventions: Vec<SanitizedRunIntervention>,
+    pub sandbox_durations: Vec<SanitizedSandboxDuration>,
+    pub run_verifications: Vec<SanitizedRunVerification>,
     pub open_flake_issues: BTreeMap<(String, String), String>,
 }
 
@@ -1068,6 +1122,243 @@ async fn extract_from_conn(
         }
     }
 
+    // 12. session_usage (optional table from migration 0012; excludes free-text ratings/suggestions)
+    let mut session_usage = Vec::new();
+    let su_cols = table_columns(conn, "session_usage").await?;
+    if su_cols.contains("id")
+        && su_cols.contains("run_id")
+        && su_cols.contains("role")
+        && su_cols.contains("provider")
+        && su_cols.contains("model")
+    {
+        let sql = format!(
+            "SELECT id, run_id, {attempt}, role, provider, model, \
+                    {total_tokens}, CAST({cost_usd} AS REAL) AS cost_usd, \
+                    CAST({duration_secs} AS REAL) AS duration_secs, \
+                    {files_changed}, {insertions}, {deletions}, {created_at} \
+             FROM session_usage",
+            attempt = col_expr(&su_cols, "attempt", "1"),
+            total_tokens = col_expr(&su_cols, "total_tokens", "0"),
+            cost_usd = if su_cols.contains("cost_usd") {
+                "cost_usd"
+            } else {
+                "0.0"
+            },
+            duration_secs = if su_cols.contains("duration_secs") {
+                "duration_secs"
+            } else {
+                "0.0"
+            },
+            files_changed = col_expr(&su_cols, "files_changed", "0"),
+            insertions = col_expr(&su_cols, "insertions", "0"),
+            deletions = col_expr(&su_cols, "deletions", "0"),
+            created_at = col_expr(&su_cols, "created_at", "''"),
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let run_id: String = row.try_get("run_id")?;
+            let Some(repo) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            session_usage.push(SanitizedSessionUsage {
+                id: sanitize_inline(&row.try_get::<String, _>("id")?, 160),
+                run_id,
+                attempt: row.try_get::<i64, _>("attempt")?.max(1),
+                role: sanitize_inline(&row.try_get::<String, _>("role")?, 32),
+                provider: sanitize_inline(&row.try_get::<String, _>("provider")?, 128),
+                model: sanitize_inline(&row.try_get::<String, _>("model")?, 160),
+                total_tokens: row.try_get::<i64, _>("total_tokens")?.max(0),
+                cost_usd: row.try_get::<f64, _>("cost_usd").unwrap_or(0.0).max(0.0),
+                duration_secs: row
+                    .try_get::<f64, _>("duration_secs")
+                    .unwrap_or(0.0)
+                    .max(0.0),
+                files_changed: row.try_get::<i64, _>("files_changed")?.max(0),
+                insertions: row.try_get::<i64, _>("insertions")?.max(0),
+                deletions: row.try_get::<i64, _>("deletions")?.max(0),
+                created_at: row.try_get("created_at")?,
+                repository: repo.clone(),
+            });
+        }
+    }
+
+    // 13. run_interventions (allowlisted markers from order_amendments and pr_owner_feedback)
+    let mut run_interventions = Vec::new();
+    let oa_cols = table_columns(conn, "order_amendments").await?;
+    if oa_cols.contains("order_id") && oa_cols.contains("action") {
+        let mut order_to_runs: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for run in &runs {
+            if let (Some(oid), Some(repo)) = (
+                run.order_id.as_deref().filter(|s| !s.is_empty()),
+                run.repository.as_deref(),
+            ) {
+                order_to_runs
+                    .entry(oid)
+                    .or_default()
+                    .push((run.id.as_str(), repo));
+            }
+        }
+        if !order_to_runs.is_empty() {
+            let at_expr = col_expr(&oa_cols, "at", "''");
+            let sql = format!(
+                "SELECT order_id, action, {at_expr} AS at FROM order_amendments \
+                 WHERE action IN ('add', 'skip', 'reorder', 'change_kind', 'split', 'abandon_split')"
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&mut *conn)
+                .await?;
+            for row in rows {
+                let order_id: String = row.try_get("order_id")?;
+                let at: String = row.try_get("at")?;
+                if let Some(linked) = order_to_runs.get(order_id.as_str()) {
+                    for (rid, repo) in linked {
+                        run_interventions.push(SanitizedRunIntervention {
+                            run_id: (*rid).to_owned(),
+                            kind: "amendment".to_owned(),
+                            at: at.clone(),
+                            repository: (*repo).to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let fb_cols = table_columns(conn, "pr_owner_feedback").await?;
+    if fb_cols.contains("run_id") {
+        let obs_expr = col_expr(&fb_cols, "observed", "''");
+        let sql = format!("SELECT DISTINCT run_id, {obs_expr} AS observed FROM pr_owner_feedback");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let run_id: String = row.try_get("run_id")?;
+            let Some(repo) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            run_interventions.push(SanitizedRunIntervention {
+                run_id,
+                kind: "owner_feedback".to_owned(),
+                at: row.try_get("observed")?,
+                repository: repo.clone(),
+            });
+        }
+    }
+
+    // 14. sandbox_durations (merged non-overlapping execution_intervals per run)
+    let mut sandbox_durations = Vec::new();
+    let ei_cols = table_columns(conn, "execution_intervals").await?;
+    if ei_cols.contains("run_id")
+        && ei_cols.contains("started_at_ns")
+        && ei_cols.contains("last_observed_at_ns")
+        && ei_cols.contains("kind")
+    {
+        let finished_expr = col_expr(&ei_cols, "finished_at_ns", "NULL");
+        let sql = format!(
+            "SELECT run_id, started_at_ns, {finished_expr} AS finished_at_ns, last_observed_at_ns \
+             FROM execution_intervals \
+             WHERE run_id IS NOT NULL \
+               AND kind IN ('coding', 'verify', 'review', 'run', 'setup', 'provision')"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut *conn)
+            .await?;
+        let mut by_run_spans: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+        for row in rows {
+            let Ok(Some(run_id)) = row.try_get::<Option<String>, _>("run_id") else {
+                continue;
+            };
+            if !run_repo_map.contains_key(&run_id) {
+                continue;
+            }
+            let started: i64 = row.try_get("started_at_ns")?;
+            let finished: Option<i64> = row.try_get("finished_at_ns")?;
+            let last_obs: i64 = row.try_get("last_observed_at_ns")?;
+            let end = finished.unwrap_or(last_obs);
+            if started > 0 && end > started {
+                by_run_spans.entry(run_id).or_default().push((started, end));
+            }
+        }
+        for (run_id, mut spans) in by_run_spans {
+            let Some(repo) = run_repo_map.get(&run_id) else {
+                continue;
+            };
+            spans.sort_unstable();
+            let mut total_ns: i128 = 0;
+            let (mut cur_s, mut cur_e) = spans[0];
+            for (s, e) in spans.into_iter().skip(1) {
+                if s <= cur_e {
+                    if e > cur_e {
+                        cur_e = e;
+                    }
+                } else {
+                    total_ns += i128::from(cur_e - cur_s);
+                    cur_s = s;
+                    cur_e = e;
+                }
+            }
+            total_ns += i128::from(cur_e - cur_s);
+            let secs = (total_ns as f64) / 1_000_000_000.0;
+            if secs.is_finite() && secs > 0.0 {
+                sandbox_durations.push(SanitizedSandboxDuration {
+                    run_id,
+                    duration_secs: secs,
+                    repository: repo.clone(),
+                });
+            }
+        }
+    }
+
+    // 15. run_verifications (receipt & buzz review booleans, zero raw payloads)
+    let mut ver_flags: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
+    let vr_cols = table_columns(conn, "verification_receipts").await?;
+    if vr_cols.contains("run_id") {
+        let rows = sqlx::query(
+            "SELECT DISTINCT run_id FROM verification_receipts WHERE run_id IS NOT NULL",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in rows {
+            if let Ok(Some(run_id)) = row.try_get::<Option<String>, _>("run_id") {
+                if run_repo_map.contains_key(&run_id) {
+                    ver_flags.entry(run_id).or_default().0 = true;
+                }
+            }
+        }
+    }
+    let br_cols = table_columns(conn, "buzz_build_reviews").await?;
+    if br_cols.contains("run_id") && br_cols.contains("approved") {
+        let rows = sqlx::query("SELECT run_id, approved FROM buzz_build_reviews")
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let run_id: String = row.try_get("run_id")?;
+            let approved: i64 = row.try_get("approved")?;
+            if run_repo_map.contains_key(&run_id) {
+                let entry = ver_flags.entry(run_id).or_default();
+                entry.1 = true;
+                if approved == 1 {
+                    entry.2 = true;
+                }
+            }
+        }
+    }
+    let run_verifications: Vec<SanitizedRunVerification> = ver_flags
+        .into_iter()
+        .filter_map(|(run_id, (exp, rev, sc))| {
+            let repo = run_repo_map.get(&run_id)?.clone();
+            Some(SanitizedRunVerification {
+                run_id,
+                passed_expeditor: i64::from(exp),
+                review_recorded: i64::from(rev),
+                passed_sous_chef: i64::from(sc),
+                repository: repo,
+            })
+        })
+        .collect();
+
     let timeline = crate::timeline::extract(conn, source, &run_repo_map).await?;
     Ok(ReplicaExtract {
         timeline,
@@ -1085,6 +1376,10 @@ async fn extract_from_conn(
         eval_runs,
         eval_trials,
         work_lessons,
+        session_usage,
+        run_interventions,
+        sandbox_durations,
+        run_verifications,
         open_flake_issues,
     })
 }

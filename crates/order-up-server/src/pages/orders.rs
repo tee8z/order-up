@@ -22,6 +22,58 @@ use crate::pages::{
 };
 use crate::state::AppState;
 
+pub(crate) fn autonomy_stat_item(
+    autonomy: Option<&order_up_core::autonomy::VerifiedAutonomyReport>,
+) -> StatItem<'static> {
+    let Some(report) = autonomy else {
+        return StatItem {
+            label: "Verified autonomy (30d)",
+            value: "—".to_owned(),
+            sub: Some("no terminal runs yet".to_owned()),
+            class: "",
+        };
+    };
+    let m = &report.overall;
+    let value = m
+        .verified_autonomy_score
+        .map(|s| format!("{:.0}%", s * 100.0))
+        .unwrap_or_else(|| "—".to_owned());
+    let sub = if m.verified_merged_runs > 0 {
+        let fpy = m
+            .first_pass_yield
+            .map(|v| format!("{:.0}%", v * 100.0))
+            .unwrap_or_else(|| "—".to_owned());
+        let unassisted = m
+            .unassisted_rate
+            .map(|v| format!("{:.0}%", v * 100.0))
+            .unwrap_or_else(|| "—".to_owned());
+        let loc_eff = m
+            .verified_loc_per_sandbox_minute
+            .map(|v| format!(" · {v:.1} LOC/sb-min"))
+            .unwrap_or_default();
+        format!(
+            "{}/{} verified · yield {fpy} · unassisted {unassisted}{loc_eff}",
+            m.verified_merged_runs, m.terminal_runs
+        )
+    } else if m.terminal_runs > 0 {
+        format!("0/{} verified merged", m.terminal_runs)
+    } else {
+        "no terminal runs in 30d".to_owned()
+    };
+    let class = match m.verified_autonomy_score {
+        Some(s) if s >= 0.70 => "ok",
+        Some(s) if s >= 0.40 => "warn",
+        Some(_) => "bad",
+        None => "",
+    };
+    StatItem {
+        label: "Verified autonomy (30d)",
+        value,
+        sub: Some(sub),
+        class,
+    }
+}
+
 /// `GET /` — orders overview page (or partial fragment if `HX-Request: true`).
 pub async fn page(_actor: Actor, State(state): State<AppState>, headers: HeaderMap) -> Response {
     match build_fragment(&state).await {
@@ -71,30 +123,35 @@ pub async fn fragment(_actor: Actor, State(state): State<AppState>) -> Response 
 pub(crate) async fn build_fragment(state: &AppState) -> order_up_core::Result<Markup> {
     let now = state.now();
     let now_unix = now.unix_timestamp() as f64;
-    let (overview_res, orders_res, board) = tokio::join!(
+    let (overview_res, orders_res, board, autonomy_res) = tokio::join!(
         state.db.runs_overview(now_unix),
         state.db.list_orders(Some(OrderState::Open)),
         state.order_up_board(),
+        crate::api::compute_verified_autonomy_report(state, 30, None),
     );
     let overview = overview_res?;
     let open_orders = orders_res?;
+    let autonomy = autonomy_res.ok();
     let server_id = state.paseo_server_id();
     Ok(render_orders_board(
         super::git_queue::panel(state, None).await,
         &overview,
         &open_orders,
         &board,
+        autonomy.as_ref(),
         now,
         state.paseo_url.as_deref(),
         server_id.as_deref(),
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_orders_board(
     git_queue: Markup,
     overview: &OrderRunsOverview,
     open_orders: &[OrderSummary],
     board: &Board,
+    autonomy: Option<&order_up_core::autonomy::VerifiedAutonomyReport>,
     now: OffsetDateTime,
     paseo_url: Option<&str>,
     server_id: Option<&str>,
@@ -211,6 +268,7 @@ fn render_orders_board(
                 ""
             },
         },
+        autonomy_stat_item(autonomy),
     ];
 
     html! {

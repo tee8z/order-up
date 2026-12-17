@@ -23,6 +23,10 @@ import {
   type ProvidersSnapshotResult,
   type ScheduleSnapshotResult,
 } from "../shared/ops-api";
+import {
+  verifiedAutonomyResultSchema,
+  type VerifiedAutonomyResult,
+} from "../shared/autonomy";
 import { builderWatcherState, type BuilderWatcherState } from "../shared/contracts";
 import { extractErrorMessage, orderUpGet, orderUpPost } from "./order-up-http";
 
@@ -526,10 +530,77 @@ export async function readEvalPreflight(env: NodeJS.ProcessEnv = process.env) {
 }
 export const evalPreflightHandler = () => readEvalPreflight();
 
+const EMPTY_AUTONOMY_METRICS = {
+  terminal_runs: 0,
+  cancelled_runs: 0,
+  verified_merged_runs: 0,
+  unverified_merged_runs: 0,
+  first_pass_merged_runs: 0,
+  assisted_verified_runs: 0,
+  total_retry_cycles: 0,
+  verified_files_changed: 0,
+  verified_insertions: 0,
+  verified_deletions: 0,
+  verified_loc: 0,
+  runs_with_loc: 0,
+  total_tokens: 0,
+  total_cost_usd: 0,
+  total_sandbox_minutes: 0,
+  runs_with_sandbox_time: 0,
+};
+
+export async function readVerifiedAutonomy(
+  input: { window_days?: number; target?: string } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<VerifiedAutonomyResult> {
+  const days = Math.min(365, Math.max(1, input.window_days ?? 30));
+  const params = new URLSearchParams({ window_days: String(days) });
+  if (input.target?.trim()) params.set("target", input.target.trim());
+  const res = await getJson(`/api/v1/autonomy?${params.toString()}`, 8_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      schema_version: 1,
+      observed_at: "",
+      window_days: days,
+      target_filter: input.target ?? null,
+      repository_filter: null,
+      overall: EMPTY_AUTONOMY_METRICS,
+      by_repository: [],
+      by_line_cook_family: [],
+      by_pairing: [],
+    };
+  }
+  const parsed = verifiedAutonomyResultSchema.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected autonomy payload from order-up-server.",
+      schema_version: 1,
+      observed_at: "",
+      window_days: days,
+      target_filter: input.target ?? null,
+      repository_filter: null,
+      overall: EMPTY_AUTONOMY_METRICS,
+      by_repository: [],
+      by_line_cook_family: [],
+      by_pairing: [],
+    };
+  }
+  return parsed.data;
+}
+
 export const evalCatalogHandler = () => readEvalCatalog();
 export const evalRunsHandler = (input: { kind?: EvalKind; limit?: number } = {}) => readEvalRuns(input);
 export const evalRunDetailHandler = (input: { id: string }) => readEvalRunDetail(input);
 export const launchEvalHandler = (input: Record<string, unknown>) => launchEvalRun(input);
+export const verifiedAutonomyHandler = (input: { window_days?: number; target?: string } = {}) =>
+  readVerifiedAutonomy(input);
 export const modelsPerformanceHandler = (input: { days?: number; hours?: number } = {}) =>
   readModelsPerformance(input);
 export const scheduleSnapshotHandler = () => readScheduleSnapshot();

@@ -199,6 +199,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/evals/runs", get(api::evals_runs))
         .route("/api/v1/evals/runs/{id}", get(api::eval_run_detail))
         .route("/api/v1/evals/run", post(api::launch_eval_run))
+        .route("/api/v1/autonomy", get(api::autonomy))
         .route("/api/v1/models/performance", get(api::models_performance))
         .route("/api/v1/schedule", get(api::schedule_snapshot))
         .route("/api/v1/providers", get(api::providers))

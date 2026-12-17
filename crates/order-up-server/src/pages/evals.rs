@@ -16,7 +16,7 @@ use order_up_webkit::NavItem;
 use serde::Deserialize;
 
 use crate::actor::Actor;
-use crate::api::compute_model_performance_report;
+use crate::api::{compute_model_performance_report, compute_verified_autonomy_report};
 use crate::pages::{encode_segment, render_error, render_view};
 use crate::state::AppState;
 
@@ -105,9 +105,186 @@ struct ReviewEvalDefaults {
     challenger_model: String,
 }
 
+fn fmt_unit_pct(rate: Option<f64>) -> String {
+    rate.map(|v| format!("{:.0}%", v * 100.0))
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn fmt_ratio2(val: Option<f64>) -> String {
+    val.map(|v| format!("{v:.2}"))
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn render_verified_autonomy_section(
+    autonomy: &order_up_core::autonomy::VerifiedAutonomyReport,
+) -> Markup {
+    let m = &autonomy.overall;
+    let autonomy_stats = [
+        StatItem {
+            label: "Verified autonomy",
+            value: fmt_unit_pct(m.verified_autonomy_score),
+            sub: Some(format!(
+                "{}/{} verified merged ({} unverified, {} cancelled)",
+                m.verified_merged_runs, m.terminal_runs, m.unverified_merged_runs, m.cancelled_runs
+            )),
+            class: match m.verified_autonomy_score {
+                Some(s) if s >= 0.70 => "ok",
+                Some(s) if s >= 0.40 => "warn",
+                Some(_) => "bad",
+                None => "",
+            },
+        },
+        StatItem {
+            label: "First-pass yield",
+            value: fmt_unit_pct(m.first_pass_yield),
+            sub: Some(format!(
+                "{} first-pass merges · mean 1/retries",
+                m.first_pass_merged_runs
+            )),
+            class: "",
+        },
+        StatItem {
+            label: "Unassisted rate",
+            value: fmt_unit_pct(m.unassisted_rate),
+            sub: Some(format!(
+                "{} verified runs needed Calls / redirects",
+                m.assisted_verified_runs
+            )),
+            class: "",
+        },
+        StatItem {
+            label: "Fleet efficiency",
+            value: m
+                .verified_loc_per_sandbox_minute
+                .map(|v| format!("{v:.1} LOC/min"))
+                .unwrap_or_else(|| "—".to_owned()),
+            sub: Some(format!(
+                "{} verified LOC · {} LOC/1k tok",
+                m.verified_loc,
+                fmt_ratio2(m.verified_loc_per_1k_tokens)
+            )),
+            class: "",
+        },
+    ];
+
+    html! {
+        section class="panel section" id="verified-autonomy" {
+            h2 { "00 · Fleet Verified Autonomy (" (autonomy.window_days) "d)" }
+            p class="muted small" {
+                "Verification-gated autonomy = Verified Merge Rate × First-Pass Yield (1/retries) × Unassisted Rate (1 − Call Rate). "
+                "LOC uses each merged run's final Line Cook diff; tokens and sandbox-minutes sum all attempts and review rounds."
+            }
+            (stat_strip(&autonomy_stats))
+
+            @if !autonomy.by_repository.is_empty() {
+                h3 class="section-title" { "By repository" }
+                div class="table-wrap" {
+                    table class="data" {
+                        thead {
+                            tr {
+                                th { "Repository" }
+                                th { "Verified / Terminal" }
+                                th { "Verified LOC" }
+                                th { "First-Pass Yield" }
+                                th { "Unassisted" }
+                                th { "LOC / sb-min" }
+                                th { "LOC / 1k tok" }
+                                th { "Autonomy score" }
+                            }
+                        }
+                        tbody {
+                            @for row in &autonomy.by_repository {
+                                tr {
+                                    td {
+                                        strong { (row.repository) }
+                                        br;
+                                        span class="mono small muted" { (row.target_id) }
+                                    }
+                                    td class="nowrap" {
+                                        (row.metrics.verified_merged_runs) "/" (row.metrics.terminal_runs)
+                                    }
+                                    td class="nowrap" { (row.metrics.verified_loc) }
+                                    td class="nowrap" { (fmt_unit_pct(row.metrics.first_pass_yield)) }
+                                    td class="nowrap" { (fmt_unit_pct(row.metrics.unassisted_rate)) }
+                                    td class="nowrap" { (fmt_ratio2(row.metrics.verified_loc_per_sandbox_minute)) }
+                                    td class="nowrap" { (fmt_ratio2(row.metrics.verified_loc_per_1k_tokens)) }
+                                    td class="nowrap" {
+                                        strong { (fmt_unit_pct(row.metrics.verified_autonomy_score)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            @if !autonomy.by_pairing.is_empty() {
+                h3 class="section-title" { "Line Cook × Sous Chef pairing matrix" }
+                div class="table-wrap" {
+                    table class="data" {
+                        thead {
+                            tr {
+                                th { "Line Cook" }
+                                th { "Sous Chef" }
+                                th { "Topology" }
+                                th { "Verified / Terminal" }
+                                th { "First-Pass Merge %" }
+                                th { "First-Pass Yield" }
+                                th { "Unassisted" }
+                                th { "Autonomy score" }
+                            }
+                        }
+                        tbody {
+                            @for row in &autonomy.by_pairing {
+                                tr {
+                                    td {
+                                        strong { (row.line_cook_family) }
+                                        br;
+                                        span class="mono small" { (row.line_cook_model) }
+                                    }
+                                    td {
+                                        @if let Some(ref fam) = row.sous_chef_family {
+                                            strong { (fam) }
+                                            @if let Some(ref model) = row.sous_chef_model {
+                                                br;
+                                                span class="mono small" { (model) }
+                                            }
+                                        } @else {
+                                            span class="muted" { "no review" }
+                                        }
+                                    }
+                                    td class="nowrap" {
+                                        @if row.cross_model {
+                                            (signal_chip(Tone::Done, "cross-model"))
+                                        } @else if row.sous_chef_family.is_some() {
+                                            (signal_chip(Tone::Waiting, "same-family"))
+                                        } @else {
+                                            (signal_chip(Tone::Idle, "unreviewed"))
+                                        }
+                                    }
+                                    td class="nowrap" {
+                                        (row.metrics.verified_merged_runs) "/" (row.metrics.terminal_runs)
+                                    }
+                                    td class="nowrap" { (fmt_unit_pct(row.metrics.first_pass_merge_rate)) }
+                                    td class="nowrap" { (fmt_unit_pct(row.metrics.first_pass_yield)) }
+                                    td class="nowrap" { (fmt_unit_pct(row.metrics.unassisted_rate)) }
+                                    td class="nowrap" {
+                                        strong { (fmt_unit_pct(row.metrics.verified_autonomy_score)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_evals_page(
     report: &ModelPerformanceReport,
+    autonomy: &order_up_core::autonomy::VerifiedAutonomyReport,
     catalog: &EvalCatalogResponse,
     summary: &EvalRunSummary,
     runs: &[EvalRunRecord],
@@ -199,6 +376,8 @@ fn render_evals_page(
         }
 
         (stat_strip(&stats))
+
+        (render_verified_autonomy_section(autonomy))
 
         @if can_launch {
             section class="panel section" {
@@ -720,10 +899,20 @@ pub async fn page(
         benchmark_suites: order_up_controller::benchmark::discover_catalog(&search_dirs, None),
     };
 
-    let (perf_res, runs_res) = tokio::join!(
+    let (perf_res, runs_res, autonomy_res) = tokio::join!(
         compute_model_performance_report(&state, window_days, 48),
         state.db.list_eval_runs(kind_filter, 50),
+        compute_verified_autonomy_report(&state, window_days, None),
     );
+    let autonomy = autonomy_res.unwrap_or_else(|_| {
+        order_up_core::autonomy::build_verified_autonomy_report(
+            &[],
+            order_up_core::format_utc_seconds(state.now()),
+            window_days,
+            None,
+            None,
+        )
+    });
     let report = match perf_res {
         Ok(r) => r,
         Err(err) => {
@@ -794,6 +983,7 @@ pub async fn page(
     }
     let body = render_evals_page(
         &report,
+        &autonomy,
         &catalog,
         &summary,
         &runs,

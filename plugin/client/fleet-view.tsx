@@ -20,6 +20,7 @@ import {
   type FleetReplicaStatus,
   type FleetSnapshot,
 } from "../shared/fleet";
+import { VerifiedAutonomyPanel } from "./autonomy-panel";
 import { runStageLabel } from "./board-view";
 import { FleetDeliveryView } from "./fleet-delivery-view";
 import { fleetCoverage, fleetDay, type FleetDay } from "./fleet-today";
@@ -578,6 +579,13 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                 ))}
               </View>
             )}
+
+            {/* Fleet Verified Autonomy */}
+            <VerifiedAutonomyPanel
+              report={analytics.data.autonomy}
+              headingPrefix="FLEET AUTONOMY"
+              c={c}
+            />
 
             {/* Fleet Evals & Cross-Host Model Scorecard */}
             <View
