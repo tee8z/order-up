@@ -48,6 +48,9 @@ struct RecordingPaseo {
     bg_workspaces: Mutex<HashMap<Uuid, String>>,
     launched_coders: Mutex<Vec<(Uuid, Option<String>)>>,
     launched_reviews: Mutex<Vec<(Uuid, Option<String>)>>,
+    launched_review_details: Mutex<Vec<(String, Option<String>)>>,
+    review_inventory_entries: Mutex<Vec<ReviewInventoryEntry>>,
+    find_coder_matches: Mutex<HashMap<(Uuid, Uuid), Uuid>>,
     fail_bg_workspace: Mutex<bool>,
     transcripts: Mutex<HashMap<Uuid, Vec<Value>>>,
 }
@@ -135,15 +138,25 @@ impl Paseo for RecordingPaseo {
         Ok(vec![run_id.to_string()])
     }
     async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
-        Ok(Vec::new())
+        Ok(self.review_inventory_entries.lock().unwrap().clone())
     }
     async fn review_sessions(&self, _run_id: Uuid, _session: Uuid) -> AdapterResult<Vec<String>> {
         Ok(Vec::new())
     }
-    async fn find_coder(
-        &self,
-        _query: &FindSessionQuery,
-    ) -> AdapterResult<Option<ObservedSession>> {
+    async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
+        if let Some(&agent_id) = self
+            .find_coder_matches
+            .lock()
+            .unwrap()
+            .get(&(query.run_id, query.session))
+        {
+            return Ok(Some(ObservedSession::Found {
+                id: agent_id,
+                status: "running".to_owned(),
+                recovered_verdict: None,
+                remote_candidate: None,
+            }));
+        }
         Ok(None)
     }
     async fn observe_review(
@@ -177,6 +190,26 @@ impl Paseo for RecordingPaseo {
             .lock()
             .unwrap()
             .push((req.run_id, req.workspace_id.clone()));
+        self.launched_review_details
+            .lock()
+            .unwrap()
+            .push((req.role.clone(), req.workspace_id.clone()));
+        let agent_id = Uuid::new_v4();
+        self.review_inventory_entries
+            .lock()
+            .unwrap()
+            .push(ReviewInventoryEntry {
+                id: agent_id.to_string(),
+                run_id: Some(req.run_id.to_string()),
+                session: Some(req.session.to_string()),
+            });
+        if req.role.starts_with("review_specialist:") {
+            return Ok(json!({
+                "verdict": "pass",
+                "summary": "Specialist review passed.",
+                "findings": []
+            }));
+        }
         Ok(json!({
             "verdict": "pass",
             "findings": [],
@@ -773,6 +806,314 @@ async fn acceptance_all_six_paseo_thread_exercises() {
         .unwrap()
         .unwrap();
     assert!(snap1_unavail.binding.parent_unavailable);
+
+    drop(controller);
+    drop(db);
+    drop(writer);
+}
+
+#[tokio::test]
+async fn acceptance_crash_restart_adoption_and_specialist_workspace_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let paseo = Arc::new(RecordingPaseo::default());
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+    let projects_file = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_file,
+        r#"
+version = 2
+
+[targets.ghost-kitchen]
+name = "Ghost Kitchen"
+project = "BUZZ"
+repository = "voltagecloud/ghost-kitchen"
+branch = "main"
+deployment = "Remote Buzz agent + GitHub PR."
+"#,
+    )
+    .unwrap();
+
+    let state_dir = tmp.path().join("state");
+    let mut cfg: ControllerConfig = serde_json::from_value(json!({
+        "state": state_dir,
+        "runtime": "remote",
+        "owner": "tee8z",
+        "projects_file": projects_file,
+        "remote_paseo_cwd": "/home/paseo/assistant",
+        "review_fanout": {
+            "enabled": true,
+            "min_changed_files": 0,
+            "max_specialists": 4
+        }
+    }))
+    .unwrap();
+    cfg.github_write_enabled = false;
+    let mut deps = ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+    deps.paseo = paseo.clone();
+    deps.enforce_signing = false;
+    deps.enforce_secret_scan = false;
+    let controller = Controller::new(deps);
+
+    let shared_ws = "wks_dev_shared";
+    let chat_1 = Uuid::new_v4();
+    paseo.register_chat(chat_1, shared_ws, false);
+
+    // -------------------------------------------------------------------------
+    // Part A: Pre-launch crash-restart adoption in `step_queued_to_coding`.
+    // -------------------------------------------------------------------------
+    let o1 = controller
+        .verify_live_paseo_origin(VerifiedPaseoOrigin {
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            conversation_agent_id: chat_1.to_string(),
+            workspace_id: Some(shared_ws.into()),
+            submission_id: "sub-crash-adopt-001".into(),
+        })
+        .await
+        .unwrap();
+    let r1 = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Crash restart adoption test",
+            "Verify live coding session is adopted without launching a duplicate.",
+            &o1,
+        ))
+        .await
+        .unwrap();
+    let run1 = r1["run_id"].as_str().unwrap().to_owned();
+    let run1_uuid = Uuid::parse_str(&run1).unwrap();
+    let existing_session = Uuid::new_v4();
+    let live_worker = Uuid::new_v4();
+    let bg_ws = format!("wks_bg_{}", &run1[..8]);
+    paseo
+        .bg_workspaces
+        .lock()
+        .unwrap()
+        .insert(run1_uuid, bg_ws.clone());
+    db.save_run_background_workspace(run1.clone(), bg_ws.clone(), "/home/paseo/assistant".into())
+        .await
+        .unwrap();
+
+    // Simulate a crash mid-`preparing` right after `begin_coding_assignment` and
+    // `paseo.launch_coder`, before `mark_coding_started` ran.
+    let work_dir = state_dir.join("work").join(&run1).join("1");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let sentinel = work_dir.join("in-progress.txt");
+    std::fs::write(&sentinel, "keep-me").unwrap();
+    db.record_run_event(RecordRunEventRequest {
+        run_id: run1.clone(),
+        stage: "preparing".into(),
+        summary: "Preparing checkout.".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: run1.clone(),
+        attempt: 1,
+        session: existing_session.to_string(),
+        base: "1".repeat(40),
+        bundle: tmp
+            .path()
+            .join("base.bundle")
+            .to_string_lossy()
+            .into_owned(),
+        provider: "codex".into(),
+        model: "gpt-6.2-astra".into(),
+        preferences_json: "{}".into(),
+        deadline_unix: 1_900_000_000.0,
+        agent_id: None,
+        coder_family: Some("openai".into()),
+    })
+    .await
+    .unwrap();
+    paseo
+        .find_coder_matches
+        .lock()
+        .unwrap()
+        .insert((run1_uuid, existing_session), live_worker);
+
+    // Startup recovery moves `preparing` + `coding_sessions` back to `queued`
+    // without stopping the live Paseo worker.
+    let recovery = controller.startup_recover().await.unwrap();
+    assert_eq!(recovery.moved_to_queued_adoption, vec![run1.clone()]);
+    assert!(paseo.stopped_runs.lock().unwrap().is_empty());
+
+    let run1_row = db.read_handle().run_by_id(&run1).await.unwrap().unwrap();
+    assert_eq!(run1_row.stage, "queued");
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    controller
+        .pipeline_context()
+        .step_run(&run1_row, cancel.clone())
+        .await
+        .unwrap();
+
+    // Worker was adopted directly into `coding`, zero new coder launches, checkout preserved.
+    let adopted_row = db.read_handle().run_by_id(&run1).await.unwrap().unwrap();
+    assert_eq!(adopted_row.stage, "coding");
+    assert!(
+        paseo.launched_coders.lock().unwrap().is_empty(),
+        "adoption must not launch a duplicate coding worker"
+    );
+    assert!(
+        sentinel.is_file(),
+        "adoption must not wipe existing checkout"
+    );
+    let adopted_cs = db.coding_session(&run1, 1).await.unwrap().unwrap();
+    assert_eq!(
+        adopted_cs.agent_id.as_deref(),
+        Some(live_worker.to_string().as_str())
+    );
+    let sessions1 = db.read_handle().run_worker_sessions(&run1).await.unwrap();
+    assert!(sessions1.iter().any(|s| {
+        s.role == "implement"
+            && s.agent_id.as_deref() == Some(live_worker.to_string().as_str())
+            && s.workspace_id.as_deref() == Some(bg_ws.as_str())
+            && s.status == "running"
+    }));
+
+    // -------------------------------------------------------------------------
+    // Part B: Specialist review fanout reuses run's single background workspace
+    //         and records each specialist in `run_worker_sessions`.
+    // -------------------------------------------------------------------------
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&work_dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(work_dir.join("README.md"), "base\n").unwrap();
+    run_git(&["add", "--all"]);
+    run_git(&["commit", "--quiet", "-m", "base"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    std::fs::create_dir_all(work_dir.join("src")).unwrap();
+    std::fs::create_dir_all(work_dir.join("migrations")).unwrap();
+    std::fs::write(work_dir.join("src/auth.rs"), "pub fn check_token() {}\n").unwrap();
+    std::fs::write(
+        work_dir.join("migrations/0001_init.sql"),
+        "CREATE TABLE t(id INT);\n",
+    )
+    .unwrap();
+    run_git(&["add", "--all"]);
+    run_git(&["commit", "--quiet", "-m", "add auth and migration"]);
+    let head_sha = run_git(&["rev-parse", "HEAD"]);
+    let tree_sha = run_git(&["rev-parse", "HEAD^{tree}"]);
+
+    db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run1.clone(),
+        base: Some(base_sha.clone()),
+        head: Some(head_sha.clone()),
+        tree: Some(tree_sha.clone()),
+        stage_hash: Some("stage-hash-1".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let updated_row = db.read_handle().run_by_id(&run1).await.unwrap().unwrap();
+    let pass_identity = json!({
+        "base": base_sha,
+        "fingerprint": updated_row.fingerprint,
+        "profile_hash": updated_row.profile_hash,
+        "stage_hash": updated_row.stage_hash,
+        "target_id": updated_row.target_id,
+        "tree": tree_sha,
+    });
+    db.record_round(order_up_db::RecordRoundRequest {
+        run_id: run1.clone(),
+        attempt: 1,
+        round: 1,
+        kind: "full".into(),
+        head: Some(head_sha.clone()),
+        started: "2026-12-17T00:00:00Z".into(),
+        finished: Some("2026-12-17T00:01:00Z".into()),
+        outcome: Some("pass".into()),
+        detail: Some(pass_identity.to_string()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    db.record_run_event(RecordRunEventRequest {
+        run_id: run1.clone(),
+        stage: "review_queued".into(),
+        summary: "Verification passed; queued for independent review.".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let review_row = db.read_handle().run_by_id(&run1).await.unwrap().unwrap();
+    controller
+        .pipeline_context()
+        .step_run(&review_row, cancel)
+        .await
+        .unwrap();
+
+    let review_calls = paseo.launched_review_details.lock().unwrap().clone();
+    assert!(
+        review_calls.iter().any(|(role, _)| role == "review"),
+        "expected primary review call: {review_calls:?}"
+    );
+    assert!(
+        review_calls
+            .iter()
+            .any(|(role, _)| role == "review_specialist:security"),
+        "expected security specialist call: {review_calls:?}"
+    );
+    assert!(
+        review_calls
+            .iter()
+            .any(|(role, _)| role == "review_specialist:migrations"),
+        "expected migrations specialist call: {review_calls:?}"
+    );
+    assert!(
+        review_calls
+            .iter()
+            .all(|(_, ws)| ws.as_deref() == Some(bg_ws.as_str())),
+        "all primary & specialist reviewers must share the run's single background workspace {bg_ws}: {review_calls:?}"
+    );
+
+    let sessions_after = db.read_handle().run_worker_sessions(&run1).await.unwrap();
+    for expected_role in [
+        "review",
+        "review_specialist:security",
+        "review_specialist:migrations",
+    ] {
+        assert!(
+            sessions_after.iter().any(|s| {
+                s.role == expected_role
+                    && s.status == "done"
+                    && s.agent_id.is_some()
+                    && s.workspace_id.as_deref() == Some(bg_ws.as_str())
+            }),
+            "expected completed worker session for {expected_role} in {sessions_after:?}"
+        );
+    }
 
     drop(controller);
     drop(db);

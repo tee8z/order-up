@@ -9,8 +9,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::paseo::{LaunchStructuredTurnRequest, Paseo};
 use order_up_core::model::RunRow;
 use order_up_db::{
-    OrderUpWriteDb, RecordRoundRequest, ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest,
-    RoundRow,
+    OrderUpWriteDb, RecordRoundRequest, RecordWorkerSessionRequest, ReserveAdvisorRoundOutcome,
+    ReserveAdvisorRoundRequest, RoundRow,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -792,6 +792,44 @@ pub async fn advisor_budget_for_run(
 /// (matching `order-up-cook-launch` read-only mount validation), completes all fallible
 /// setup before reserving advisor budget in SQLite, and archives ephemeral Paseo agents,
 /// workspaces, and projects on both success and failure.
+/// Resolve or create the single controller-owned background workspace for `run`
+/// when running in remote mode or attached to a managed Paseo thread binding.
+pub(crate) async fn ensure_run_background_workspace_for_binding(
+    db: &OrderUpWriteDb,
+    paseo: &dyn Paseo,
+    is_remote_runtime: bool,
+    run: &RunRow,
+    run_uuid: Uuid,
+    cwd: &Path,
+) -> Result<Option<String>> {
+    let binding = db
+        .read_handle()
+        .paseo_binding_for_run(&run.id)
+        .await
+        .ok()
+        .flatten();
+    let needs_bg = is_remote_runtime || binding.as_ref().is_some_and(|b| b.mode == "managed");
+    if !needs_bg {
+        return Ok(None);
+    }
+    let saved_ws = binding
+        .as_ref()
+        .and_then(|b| b.background_workspace_id.as_deref());
+    let (ws_id, ws_cwd) = paseo
+        .ensure_run_background_workspace(run_uuid, cwd, saved_ws)
+        .await?;
+    if binding.is_some() {
+        let _ = db
+            .save_run_background_workspace(
+                run.id.clone(),
+                ws_id.clone(),
+                ws_cwd.to_string_lossy().into_owned(),
+            )
+            .await;
+    }
+    Ok(Some(ws_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn consult_advisor_for_run(
     db: &OrderUpWriteDb,
@@ -802,6 +840,7 @@ pub async fn consult_advisor_for_run(
     run: &RunRow,
     source_checkout: &Path,
     req: &ConsultAdvisorRequest,
+    background_workspace_id: Option<&str>,
 ) -> Result<ConsultAdvisorResponse> {
     ensure_active_run_for_advisor(run)?;
     ensure!(
@@ -930,6 +969,21 @@ pub async fn consult_advisor_for_run(
         }
     };
 
+    let workspace_id = background_workspace_id.map(ToOwned::to_owned);
+    let _ = db
+        .record_worker_session(RecordWorkerSessionRequest {
+            run_id: run.id.clone(),
+            attempt: run.attempt,
+            role: "advisor".to_owned(),
+            session_uuid: session_uuid.to_string(),
+            agent_id: None,
+            workspace_id: workspace_id.clone(),
+            provider: advisor.provider.clone(),
+            model: advisor.model.clone(),
+            status: "running".to_owned(),
+            outcome: None,
+        })
+        .await;
     let start = Instant::now();
     let turn_res = paseo
         .launch_structured_turn(&LaunchStructuredTurnRequest {
@@ -951,7 +1005,7 @@ pub async fn consult_advisor_for_run(
                 ),
                 ("order-up.target".into(), run.target_id.clone()),
             ],
-            workspace_id: None,
+            workspace_id: workspace_id.clone(),
         })
         .await;
     let elapsed_ms = start.elapsed().as_millis();
@@ -960,12 +1014,27 @@ pub async fn consult_advisor_for_run(
     let turn = match turn_res {
         Ok(t) => t,
         Err(err) => {
+            let _ = db
+                .record_worker_session(RecordWorkerSessionRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    role: "advisor".to_owned(),
+                    session_uuid: session_uuid.to_string(),
+                    agent_id: None,
+                    workspace_id: workspace_id.clone(),
+                    provider: advisor.provider.clone(),
+                    model: advisor.model.clone(),
+                    status: "failed".to_owned(),
+                    outcome: Some("error".to_owned()),
+                })
+                .await;
             cleanup_auxiliary_paseo_resources(
                 paseo,
                 run_uuid,
                 session_uuid,
                 None,
                 review_checkout.repo(),
+                background_workspace_id,
             )
             .await;
             let err_detail = serde_json::to_string(&json!({
@@ -988,6 +1057,20 @@ pub async fn consult_advisor_for_run(
         }
     };
 
+    let _ = db
+        .record_worker_session(RecordWorkerSessionRequest {
+            run_id: run.id.clone(),
+            attempt: run.attempt,
+            role: "advisor".to_owned(),
+            session_uuid: session_uuid.to_string(),
+            agent_id: turn.agent_id.map(|id| id.to_string()),
+            workspace_id,
+            provider: advisor.provider.clone(),
+            model: advisor.model.clone(),
+            status: "done".to_owned(),
+            outcome: Some("advised".to_owned()),
+        })
+        .await;
     let tokens = if let Some(agent_id) = turn.agent_id {
         paseo
             .agent_logs(agent_id, 100)
@@ -1004,6 +1087,7 @@ pub async fn consult_advisor_for_run(
         session_uuid,
         turn.agent_id,
         review_checkout.repo(),
+        background_workspace_id,
     )
     .await;
 
@@ -1100,6 +1184,7 @@ pub async fn run_pre_coding_recon(
     run: &RunRow,
     base: &str,
     checkout_cwd: &Path,
+    background_workspace_id: Option<&str>,
 ) -> Option<String> {
     let task_kind = run_task_kind(run.task_spec.as_deref());
     if !agent_policy.recon_enabled_for(&run.target_id, task_kind.as_deref()) {
@@ -1198,6 +1283,21 @@ pub async fn run_pre_coding_recon(
         clip_chars(&run.title, 240),
         clip_chars(&run.instructions, MAX_INSTRUCTIONS_CHARS),
     );
+    let workspace_id = background_workspace_id.map(ToOwned::to_owned);
+    let _ = db
+        .record_worker_session(RecordWorkerSessionRequest {
+            run_id: run.id.clone(),
+            attempt: run.attempt,
+            role: "recon".to_owned(),
+            session_uuid: session_uuid.to_string(),
+            agent_id: None,
+            workspace_id: workspace_id.clone(),
+            provider: recon_actor.provider.clone(),
+            model: recon_actor.model.clone(),
+            status: "running".to_owned(),
+            outcome: None,
+        })
+        .await;
     let turn = match paseo
         .launch_structured_turn(&LaunchStructuredTurnRequest {
             run_id: run_uuid,
@@ -1212,24 +1312,53 @@ pub async fn run_pre_coding_recon(
             schema_path,
             wait_timeout: "4m".to_owned(),
             extra_labels: vec![("order-up.target".into(), run.target_id.clone())],
-            workspace_id: None,
+            workspace_id: workspace_id.clone(),
         })
         .await
     {
         Ok(t) => t,
         Err(err) => {
+            let _ = db
+                .record_worker_session(RecordWorkerSessionRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    role: "recon".to_owned(),
+                    session_uuid: session_uuid.to_string(),
+                    agent_id: None,
+                    workspace_id,
+                    provider: recon_actor.provider.clone(),
+                    model: recon_actor.model.clone(),
+                    status: "failed".to_owned(),
+                    outcome: Some("error".to_owned()),
+                })
+                .await;
             cleanup_auxiliary_paseo_resources(
                 paseo,
                 run_uuid,
                 session_uuid,
                 None,
                 review_checkout.repo(),
+                background_workspace_id,
             )
             .await;
             tracing::warn!(run_id = %run.id, error = %err, "pre-coding recon turn failed; continuing without recon brief");
             return None;
         }
     };
+    let _ = db
+        .record_worker_session(RecordWorkerSessionRequest {
+            run_id: run.id.clone(),
+            attempt: run.attempt,
+            role: "recon".to_owned(),
+            session_uuid: session_uuid.to_string(),
+            agent_id: turn.agent_id.map(|id| id.to_string()),
+            workspace_id,
+            provider: recon_actor.provider.clone(),
+            model: recon_actor.model.clone(),
+            status: "done".to_owned(),
+            outcome: Some("ok".to_owned()),
+        })
+        .await;
     let elapsed_ms = start.elapsed().as_millis();
     let tokens = if let Some(agent_id) = turn.agent_id {
         paseo
@@ -1247,6 +1376,7 @@ pub async fn run_pre_coding_recon(
         session_uuid,
         turn.agent_id,
         review_checkout.repo(),
+        background_workspace_id,
     )
     .await;
 
@@ -1430,6 +1560,7 @@ pub(crate) async fn cleanup_auxiliary_paseo_resources(
     session_uuid: Uuid,
     known_agent: Option<Uuid>,
     checkout_dir: &Path,
+    preserve_workspace_id: Option<&str>,
 ) {
     let mut agent_ids: BTreeSet<Uuid> = BTreeSet::new();
     if let Some(id) = known_agent {
@@ -1452,6 +1583,9 @@ pub(crate) async fn cleanup_auxiliary_paseo_resources(
     if let Ok(ws_ids) = paseo.workspaces_for_cwd(&canonical).await {
         let unique: BTreeSet<String> = ws_ids.into_iter().collect();
         for ws in unique {
+            if preserve_workspace_id == Some(ws.as_str()) {
+                continue;
+            }
             let _ = paseo.archive_workspace(&ws).await;
         }
     }
@@ -1564,7 +1698,9 @@ mod tests {
         struct MockAdvisorPaseo {
             fail_next: Mutex<bool>,
             archived: Arc<Mutex<Vec<Uuid>>>,
+            archived_workspaces: Arc<Mutex<Vec<String>>>,
             calls: Mutex<Vec<String>>,
+            seen_workspaces: Mutex<Vec<Option<String>>>,
         }
 
         #[async_trait]
@@ -1659,6 +1795,10 @@ mod tests {
                     .filter_map(|c| c.to_str())
                     .collect();
                 self.calls.lock().unwrap().push(req.role.clone());
+                self.seen_workspaces
+                    .lock()
+                    .unwrap()
+                    .push(req.workspace_id.clone());
                 assert_eq!(parts[0], req.session.hyphenated().to_string());
                 assert_eq!(parts[1], "review");
                 assert!(parts[2] == "1" || parts[2] == "2", "attempt={}", parts[2]);
@@ -1691,6 +1831,16 @@ mod tests {
             }
             async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
                 self.archived.lock().unwrap().push(agent_id);
+                Ok(())
+            }
+            async fn workspaces_for_cwd(&self, _cwd: &Path) -> AdapterResult<Vec<String>> {
+                Ok(vec!["ws-run-bg".into(), "ws-temp-aux".into()])
+            }
+            async fn archive_workspace(&self, workspace_id: &str) -> AdapterResult<()> {
+                self.archived_workspaces
+                    .lock()
+                    .unwrap()
+                    .push(workspace_id.to_owned());
                 Ok(())
             }
         }
@@ -1793,10 +1943,13 @@ mod tests {
         let cooldowns = BTreeSet::new();
         let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
         let archived = Arc::new(Mutex::new(Vec::new()));
+        let archived_workspaces = Arc::new(Mutex::new(Vec::new()));
         let paseo = MockAdvisorPaseo {
             fail_next: Mutex::new(true),
             archived: archived.clone(),
+            archived_workspaces: archived_workspaces.clone(),
             calls: Mutex::new(Vec::new()),
+            seen_workspaces: Mutex::new(Vec::new()),
         };
 
         // Initialize a real 1-commit git checkout so isolated `review`-role cloning is tested.
@@ -1834,7 +1987,15 @@ mod tests {
         // Pre-coding recon brief succeeds and records a durable `recon` round.
         let base_sha = "1".repeat(40);
         let brief = run_pre_coding_recon(
-            &db, &paseo, &policy, &avail, &cooldowns, &run, &base_sha, &repo_dir,
+            &db,
+            &paseo,
+            &policy,
+            &avail,
+            &cooldowns,
+            &run,
+            &base_sha,
+            &repo_dir,
+            Some("ws-run-bg"),
         )
         .await
         .expect("recon brief");
@@ -1854,6 +2015,7 @@ mod tests {
             &run_att2,
             &base_sha,
             &tmp.path().join("unused-when-replayed"),
+            Some("ws-run-bg"),
         )
         .await
         .expect("replayed recon brief");
@@ -1879,6 +2041,7 @@ mod tests {
             &run_att2,
             &new_base_sha,
             &repo_dir,
+            Some("ws-run-bg"),
         )
         .await
         .expect("fresh recon brief after base change");
@@ -1906,6 +2069,7 @@ mod tests {
             &run,
             &tmp.path().join("nonexistent"),
             &req,
+            Some("ws-run-bg"),
         )
         .await
         .unwrap_err()
@@ -1925,7 +2089,15 @@ mod tests {
 
         // Transient error does not burn budget.
         assert!(consult_advisor_for_run(
-            &db, &paseo, &policy, &avail, &cooldowns, &run, &repo_dir, &req
+            &db,
+            &paseo,
+            &policy,
+            &avail,
+            &cooldowns,
+            &run,
+            &repo_dir,
+            &req,
+            Some("ws-run-bg"),
         )
         .await
         .is_err());
@@ -1935,7 +2107,15 @@ mod tests {
 
         // Two succeeding calls consume the budget of 2.
         let r1 = consult_advisor_for_run(
-            &db, &paseo, &policy, &avail, &cooldowns, &run, &repo_dir, &req,
+            &db,
+            &paseo,
+            &policy,
+            &avail,
+            &cooldowns,
+            &run,
+            &repo_dir,
+            &req,
+            Some("ws-run-bg"),
         )
         .await
         .unwrap();
@@ -1947,7 +2127,15 @@ mod tests {
         assert_eq!(r1.tokens.as_ref().unwrap().total_tokens, 390);
 
         let r2 = consult_advisor_for_run(
-            &db, &paseo, &policy, &avail, &cooldowns, &run, &repo_dir, &req,
+            &db,
+            &paseo,
+            &policy,
+            &avail,
+            &cooldowns,
+            &run,
+            &repo_dir,
+            &req,
+            Some("ws-run-bg"),
         )
         .await
         .unwrap();
@@ -1956,12 +2144,63 @@ mod tests {
 
         // Third call is rejected fail-closed by atomic budget enforcement.
         let err = consult_advisor_for_run(
-            &db, &paseo, &policy, &avail, &cooldowns, &run, &repo_dir, &req,
+            &db,
+            &paseo,
+            &policy,
+            &avail,
+            &cooldowns,
+            &run,
+            &repo_dir,
+            &req,
+            Some("ws-run-bg"),
         )
         .await
         .unwrap_err()
         .to_string();
         assert!(err.contains("budget exhausted"), "unexpected: {err}");
+
+        // Every recon and advisor turn reused the shared run background workspace,
+        // recorded a worker session for View attempts, and cleanup preserved it.
+        let seen_ws = paseo.seen_workspaces.lock().unwrap().clone();
+        assert!(!seen_ws.is_empty());
+        assert!(
+            seen_ws.iter().all(|ws| ws.as_deref() == Some("ws-run-bg")),
+            "expected all recon/advisor turns to share ws-run-bg, got {seen_ws:?}"
+        );
+        let archived_ws = archived_workspaces.lock().unwrap().clone();
+        assert!(
+            !archived_ws.iter().any(|ws| ws == "ws-run-bg"),
+            "cleanup must preserve the run's shared background workspace: {archived_ws:?}"
+        );
+        assert!(
+            archived_ws.iter().any(|ws| ws == "ws-temp-aux"),
+            "cleanup should still archive unrelated auxiliary workspaces: {archived_ws:?}"
+        );
+        let sessions = db.read_handle().run_worker_sessions(&run_id).await.unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|s| s.role == "recon" && s.status == "done")
+                .count(),
+            2
+        );
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|s| s.role == "advisor" && s.status == "done")
+                .count(),
+            2
+        );
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|s| s.role == "advisor" && s.status == "failed")
+                .count(),
+            1
+        );
+        assert!(sessions
+            .iter()
+            .all(|s| s.workspace_id.as_deref() == Some("ws-run-bg")));
 
         // Prior advisor rounds format cleanly for the next coding attempt.
         let rounds = db.rounds_for_run_kind(&run_id, "advisor").await.unwrap();
