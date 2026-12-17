@@ -61,7 +61,9 @@ Put the check key at the end of the same line.
 Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
 Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and stage/criterion key.
 For `test/<exact_test_name>`, use an exact Rust libtest path (`foo` or `mod::foo`, up to 128 ASCII identifier characters).
-On local verifiers for Rust workspaces with tracked root `Cargo.toml` and `Cargo.lock`, Order Up runs up to 16 unique named tests after verification stages pass, confirming via Cargo/libtest that each name resolves to exactly one non-ignored test and passes.
+Named tests require a Rust workspace with tracked `Cargo.toml` and `Cargo.lock` files at its root.
+After the verification stages pass, the local verifier runs up to 16 unique named tests.
+Cargo and libtest must confirm that each name matches exactly one test, which must run and pass.
 Missing, ignored, ambiguous, or failing named tests fail the `acceptance-tests` verification stage.
 On remote CI, `test/<exact_test_name>` does not run locally and reports `NO_EVIDENCE`.
 The PR shows up to 64 IDs with the recorded check result for the verified commit.
