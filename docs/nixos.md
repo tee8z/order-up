@@ -101,13 +101,32 @@ space you could recover. If `busy` is true, a check or browser review holds the
 workspace lock. The report is partial. Try again when the verifier is idle.
 
 To remove eligible caches, run `order-up-verifier cache-gc 24 --apply`.
-This checks eligibility again and reports `estimated_removed_bytes`.
+Pass `--retire-hours 48` (must be at least the cache threshold) to also retire
+completely idle checkouts and remove empty run directories once every entry in
+the checkout has aged past the retirement threshold.
+This checks eligibility again and reports `estimated_removed_bytes` and
+`estimated_retired_bytes`.
 Estimates count allocated blocks in single-link files. Check filesystem free
 space to confirm actual savings. The command does not schedule future runs.
 
-Only Cargo-tagged top-level `target/debug` and `target/release` profiles in verifier
-clones qualify. The command removes `deps`, `build`, `incremental` and `.fingerprint`
-after the profile directory and all candidate files have aged past the threshold.
+Cargo-tagged `target/debug`, `target/release`, cross-target triple profiles
+(`target/<triple>/{debug,release}`), and auxiliary Cargo build directories
+(`target/fuzz`, `target/mutants`, `target/llvm-cov-target`, `target/nextest`)
+in verifier clones (including `-shardN` worktrees) qualify. For standard and
+triple profiles, the command removes `deps`, `build`, `incremental`,
+`.fingerprint` and `examples` after the profile directory and all candidate
+files have aged past the threshold.
 It skips tracked targets, locked builds and cache trees containing symlinks.
-Checkouts, top-level binaries, reports, shared compiler caches and worktree trash
-remain in place. The next build may need to recompile dependencies.
+Checkouts (unless retired via `--retire-hours`), top-level binaries, reports,
+shared compiler caches and worktree trash remain in place.
+
+To inspect total workspace disk allocation without deleting anything, run:
+
+```sh
+order-up-verifier storage-inventory 24
+```
+
+This read-only, bounded inventory reports aggregate allocated bytes across
+`checkout_files_bytes`, `git_objects_bytes`, `retained_cargo_bytes`,
+`prunable_cargo_bytes` and `remaining_bytes` without following symlinks,
+crossing mount points, double-counting hard links or logging private paths.
