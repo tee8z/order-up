@@ -2160,6 +2160,53 @@ pub(crate) async fn compute_model_performance_report(
     })
 }
 
+/// Query parameters for `GET /api/v1/autonomy`.
+#[derive(Debug, Deserialize, Default)]
+pub struct AutonomyQuery {
+    pub window_days: Option<i64>,
+    pub days: Option<i64>,
+    pub target: Option<String>,
+}
+
+/// Builds the `target_id -> repository` map from the live `ProjectRegistry`.
+pub(crate) fn target_repository_map(
+    state: &AppState,
+) -> std::collections::BTreeMap<String, String> {
+    state
+        .load_registry()
+        .targets
+        .into_iter()
+        .map(|(id, profile)| (id, profile.repository))
+        .collect()
+}
+
+/// Computes the Verified Autonomy report for `order-up-server` handlers and SSR pages.
+pub(crate) async fn compute_verified_autonomy_report(
+    state: &AppState,
+    window_days: i64,
+    target_filter: Option<&str>,
+) -> order_up_core::Result<order_up_core::autonomy::VerifiedAutonomyReport> {
+    let target_repos = target_repository_map(state);
+    state
+        .db
+        .verified_autonomy(&target_repos, window_days, target_filter, state.now())
+        .await
+}
+
+/// `GET /api/v1/autonomy` — Fleet-adapted Verified Autonomy eval scorecard
+/// broken down by repository, Line Cook model family, and Line Cook × Sous Chef pairing.
+pub async fn autonomy(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<AutonomyQuery>,
+) -> Response {
+    let window_days = query.window_days.or(query.days).unwrap_or(30).clamp(1, 365);
+    match compute_verified_autonomy_report(&state, window_days, query.target.as_deref()).await {
+        Ok(report) => json_ok(report),
+        Err(err) => api_error(&state, err),
+    }
+}
+
 /// `GET /api/v1/models/performance` — unified per-model & per-topology scorecard
 /// combining live coding/review/advisor/recon SQLite telemetry, builder gate stats,
 /// and latest persisted eval/benchmark scores.

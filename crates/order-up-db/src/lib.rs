@@ -13,6 +13,7 @@
 //! - [`migrations`] embeds reversible `sqlx::migrate!` SQL migrations and the
 //!   offline `order-up migrate` administration & baseline adoption CLI.
 
+pub mod autonomy;
 pub mod builder;
 pub mod buzz_builds;
 pub mod buzz_intents;

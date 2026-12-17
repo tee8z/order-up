@@ -464,6 +464,8 @@ pub struct FleetAnalytics {
     pub lessons_summary: FleetLessonsSummary,
     #[serde(default)]
     pub top_repeat_rules: Vec<FleetRepeatRuleStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<crate::autonomy::VerifiedAutonomyReport>,
 }
 
 impl FleetAnalytics {

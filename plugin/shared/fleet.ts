@@ -2,6 +2,7 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { landQueueState, safeHttpsUrl } from "./land-queue";
 import { testHealthCounts, testHealthStatus } from "./test-health";
+import { verifiedAutonomyReportSchema } from "./autonomy";
 
 // Cover a 25-hour local day plus an hour of slack on both transports.
 export const FLEET_TODAY_HOURS = 26;
@@ -368,6 +369,7 @@ export const fleetAnalyticsSchema = z.object({
     by_source_kind: {},
   })),
   top_repeat_rules: z.array(fleetRepeatRuleStatSchema).default([]),
+  autonomy: verifiedAutonomyReportSchema.nullable().optional(),
 });
 
 export const orderUpFleetDigest = defineRpc({

@@ -60,6 +60,8 @@ pub async fn ready(_actor: Actor, State(state): State<AppState>) -> Response {
 /// telemetry, DB readiness, runs, and builder gate.
 pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
     let now_unix = state.now().unix_timestamp() as f64;
+    let target_repos = crate::api::target_repository_map(&state);
+    let now = state.now();
     let (
         db_ok,
         overview,
@@ -71,6 +73,7 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
         nightly_state,
         phase_summary,
         loop_guard_summary,
+        autonomy_report,
     ) = tokio::join!(
         state.db.is_ready(),
         state.db.runs_overview(now_unix),
@@ -84,6 +87,7 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
         state.db.nightly_sweep_state(),
         state.db.summarize_phase_telemetry(None),
         state.db.summarize_loop_guard_events(),
+        state.db.verified_autonomy(&target_repos, 30, None, now),
     );
     let (active_runs, needs_call_runs, closed_runs) = match overview {
         Ok(o) => (o.active_count, o.needs_call_count, o.closed_count),
@@ -279,6 +283,9 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
     if let Some(ref remote) = board.remote {
         append_remote_cluster_metrics(&mut body, remote);
     }
+    if let Ok(ref report) = autonomy_report {
+        append_autonomy_metrics(&mut body, report);
+    }
     append_nightly_target_metrics(&mut body, &nightly_state);
     if let Some(status) = state.metrics.replication.snapshot(now_unix as i64) {
         body.push_str(&crate::replication::prometheus(&status));
@@ -372,6 +379,113 @@ fn append_remote_cluster_metrics(
              # TYPE order_up_cluster_memory_quota_mib gauge\n\
              order_up_cluster_memory_quota_mib {v}\n"
         ));
+    }
+}
+
+fn append_autonomy_metrics(
+    body: &mut String,
+    report: &order_up_core::autonomy::VerifiedAutonomyReport,
+) {
+    let m = &report.overall;
+    body.push_str(&format!(
+        "# HELP order_up_autonomy_verified_merged_runs Verified merged runs in the rolling 30d window.\n\
+         # TYPE order_up_autonomy_verified_merged_runs gauge\n\
+         order_up_autonomy_verified_merged_runs {}\n\
+         # HELP order_up_autonomy_verified_loc_total Verified changed LOC (insertions + deletions, final attempt) in the rolling 30d window.\n\
+         # TYPE order_up_autonomy_verified_loc_total gauge\n\
+         order_up_autonomy_verified_loc_total {}\n",
+        m.verified_merged_runs, m.verified_loc,
+    ));
+    if let Some(score) = m.verified_autonomy_score {
+        body.push_str(&format!(
+            "# HELP order_up_autonomy_score Composite Verified Autonomy score (verified_merge_rate * first_pass_yield * unassisted_rate) over 30d.\n\
+             # TYPE order_up_autonomy_score gauge\n\
+             order_up_autonomy_score {score:.4}\n"
+        ));
+    }
+    if let Some(fpy) = m.first_pass_yield {
+        body.push_str(&format!(
+            "# HELP order_up_autonomy_first_pass_yield Mean 1/retry_count across verified merged runs over 30d.\n\
+             # TYPE order_up_autonomy_first_pass_yield gauge\n\
+             order_up_autonomy_first_pass_yield {fpy:.4}\n"
+        ));
+    }
+    if let Some(ur) = m.unassisted_rate {
+        body.push_str(&format!(
+            "# HELP order_up_autonomy_unassisted_rate Fraction of verified merged runs landing without human Calls or manual redirects over 30d.\n\
+             # TYPE order_up_autonomy_unassisted_rate gauge\n\
+             order_up_autonomy_unassisted_rate {ur:.4}\n"
+        ));
+    }
+    if let Some(loc_min) = m.verified_loc_per_sandbox_minute {
+        body.push_str(&format!(
+            "# HELP order_up_autonomy_verified_loc_per_sandbox_minute Verified changed LOC per sandbox-minute over 30d.\n\
+             # TYPE order_up_autonomy_verified_loc_per_sandbox_minute gauge\n\
+             order_up_autonomy_verified_loc_per_sandbox_minute {loc_min:.2}\n"
+        ));
+    }
+    if let Some(loc_tok) = m.verified_loc_per_1k_tokens {
+        body.push_str(&format!(
+            "# HELP order_up_autonomy_verified_loc_per_1k_tokens Verified changed LOC per 1,000 tokens over 30d.\n\
+             # TYPE order_up_autonomy_verified_loc_per_1k_tokens gauge\n\
+             order_up_autonomy_verified_loc_per_1k_tokens {loc_tok:.2}\n"
+        ));
+    }
+
+    let scored_targets: Vec<_> = report
+        .by_repository
+        .iter()
+        .filter(|r| r.metrics.verified_autonomy_score.is_some())
+        .collect();
+    if !scored_targets.is_empty() {
+        body.push_str(
+            "# HELP order_up_autonomy_target_score Composite Verified Autonomy score per target over 30d.\n\
+             # TYPE order_up_autonomy_target_score gauge\n",
+        );
+        for row in &scored_targets {
+            let label = escape_prom_label(&row.target_id);
+            if let Some(score) = row.metrics.verified_autonomy_score {
+                body.push_str(&format!(
+                    "order_up_autonomy_target_score{{target=\"{label}\"}} {score:.4}\n"
+                ));
+            }
+        }
+        let with_fpy: Vec<_> = scored_targets
+            .iter()
+            .filter(|r| r.metrics.first_pass_yield.is_some())
+            .collect();
+        if !with_fpy.is_empty() {
+            body.push_str(
+                "# HELP order_up_autonomy_target_first_pass_yield First-pass yield per target over 30d.\n\
+                 # TYPE order_up_autonomy_target_first_pass_yield gauge\n",
+            );
+            for row in &with_fpy {
+                let label = escape_prom_label(&row.target_id);
+                if let Some(fpy) = row.metrics.first_pass_yield {
+                    body.push_str(&format!(
+                        "order_up_autonomy_target_first_pass_yield{{target=\"{label}\"}} {fpy:.4}\n"
+                    ));
+                }
+            }
+        }
+        let with_ur: Vec<_> = scored_targets
+            .iter()
+            .filter(|r| r.metrics.unassisted_rate.is_some())
+            .collect();
+        if !with_ur.is_empty() {
+            body.push_str(
+                "# HELP order_up_autonomy_target_unassisted_rate Unassisted rate per target over 30d.\n\
+                 # TYPE order_up_autonomy_target_unassisted_rate gauge\n",
+            );
+            for row in &with_ur {
+                let label = escape_prom_label(&row.target_id);
+                if let Some(ur) = row.metrics.unassisted_rate {
+                    body.push_str(&format!(
+                        "order_up_autonomy_target_unassisted_rate{{target=\"{label}\"}} {ur:.4}\n"
+                    ));
+                }
+            }
+        }
     }
 }
 

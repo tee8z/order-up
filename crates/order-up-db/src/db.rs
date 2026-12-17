@@ -566,6 +566,27 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Fleet-adapted Verified Autonomy scorecard over terminal runs within `window_days`.
+    pub async fn verified_autonomy(
+        &self,
+        target_repos: &std::collections::BTreeMap<String, String>,
+        window_days: i64,
+        target_filter: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<order_up_core::autonomy::VerifiedAutonomyReport> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::autonomy::verified_autonomy_from_db(
+            snap.conn(),
+            target_repos,
+            window_days,
+            target_filter,
+            now,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
     /// Fast bounded SQLite-only runs snapshot (active first, then newest recent runs)
     /// with coder/reviewer/advisor/recon attribution and lesson counts.
     pub async fn recent_runs_fast(

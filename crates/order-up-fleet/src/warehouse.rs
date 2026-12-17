@@ -569,7 +569,560 @@ impl FleetWarehouse {
             &self.partition_path("work_lessons", &extract.dev_id),
         )?;
 
+        // 12. session_usage (allowlisted numeric/structured fields only)
+        conn.execute_batch(
+            "CREATE TABLE session_usage (
+                id VARCHAR,
+                run_id VARCHAR,
+                attempt BIGINT,
+                role VARCHAR,
+                provider VARCHAR,
+                model VARCHAR,
+                total_tokens BIGINT,
+                cost_usd DOUBLE,
+                duration_secs DOUBLE,
+                files_changed BIGINT,
+                insertions BIGINT,
+                deletions BIGINT,
+                created_at VARCHAR,
+                repository VARCHAR
+            );",
+        )?;
+        {
+            let mut app = conn.appender("session_usage")?;
+            for su in &extract.session_usage {
+                app.append_row(params![
+                    su.id,
+                    su.run_id,
+                    su.attempt,
+                    su.role,
+                    su.provider,
+                    su.model,
+                    su.total_tokens,
+                    su.cost_usd,
+                    su.duration_secs,
+                    su.files_changed,
+                    su.insertions,
+                    su.deletions,
+                    su.created_at,
+                    su.repository,
+                ])?;
+            }
+        }
+        write_parquet_atomic(
+            &conn,
+            "session_usage",
+            &self.partition_path("session_usage", &extract.dev_id),
+        )?;
+
+        // 13. run_interventions
+        conn.execute_batch(
+            "CREATE TABLE run_interventions (
+                run_id VARCHAR,
+                kind VARCHAR,
+                occurred_at VARCHAR,
+                repository VARCHAR
+            );",
+        )?;
+        {
+            let mut app = conn.appender("run_interventions")?;
+            for iv in &extract.run_interventions {
+                app.append_row(params![iv.run_id, iv.kind, iv.at, iv.repository])?;
+            }
+        }
+        write_parquet_atomic(
+            &conn,
+            "run_interventions",
+            &self.partition_path("run_interventions", &extract.dev_id),
+        )?;
+
+        // 14. sandbox_durations
+        conn.execute_batch(
+            "CREATE TABLE sandbox_durations (
+                run_id VARCHAR,
+                duration_secs DOUBLE,
+                repository VARCHAR
+            );",
+        )?;
+        {
+            let mut app = conn.appender("sandbox_durations")?;
+            for sd in &extract.sandbox_durations {
+                app.append_row(params![sd.run_id, sd.duration_secs, sd.repository])?;
+            }
+        }
+        write_parquet_atomic(
+            &conn,
+            "sandbox_durations",
+            &self.partition_path("sandbox_durations", &extract.dev_id),
+        )?;
+
+        // 15. run_verifications
+        conn.execute_batch(
+            "CREATE TABLE run_verifications (
+                run_id VARCHAR,
+                passed_expeditor BIGINT,
+                review_recorded BIGINT,
+                passed_sous_chef BIGINT,
+                repository VARCHAR
+            );",
+        )?;
+        {
+            let mut app = conn.appender("run_verifications")?;
+            for rv in &extract.run_verifications {
+                app.append_row(params![
+                    rv.run_id,
+                    rv.passed_expeditor,
+                    rv.review_recorded,
+                    rv.passed_sous_chef,
+                    rv.repository,
+                ])?;
+            }
+        }
+        write_parquet_atomic(
+            &conn,
+            "run_verifications",
+            &self.partition_path("run_verifications", &extract.dev_id),
+        )?;
+
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn autonomy_metrics(
+        &self,
+        conn: &Connection,
+        sources: &BTreeMap<String, SourceAccess>,
+        repos: &[String],
+        developer: Option<&str>,
+        cutoff: &str,
+        window_days: i64,
+        repository_filter: Option<String>,
+        now: OffsetDateTime,
+    ) -> Result<order_up_core::autonomy::VerifiedAutonomyReport> {
+        use order_up_core::autonomy::{build_verified_autonomy_report, RunAutonomyInput};
+
+        let observed_at = format_utc_seconds(now);
+        let Some(run_files) = self.table_files("runs", sources) else {
+            return Ok(build_verified_autonomy_report(
+                &[],
+                observed_at,
+                window_days,
+                None,
+                repository_filter,
+            ));
+        };
+
+        let in_placeholders = vec!["?"; repos.len()].join(", ");
+        let dev_clause = if developer.is_some() {
+            "AND dev = ?"
+        } else {
+            ""
+        };
+        let mut base_binds: Vec<String> = repos.to_vec();
+        if let Some(dev) = developer {
+            base_binds.push(dev.to_owned());
+        }
+
+        // Scoped by `(dev, lower_repo, run_id)` so overlapping run IDs across developers never collide.
+        #[derive(Default)]
+        struct FleetRunAcc {
+            target_id: String,
+            repository: String,
+            stage: String,
+            attempt: i64,
+            merged: bool,
+            passed_expeditor: bool,
+            failed_expeditor_rounds: u64,
+            review_recorded: bool,
+            passed_sous_chef: bool,
+            revision_review_rounds: u64,
+            assisted: bool,
+            line_cook_provider: Option<String>,
+            line_cook_model: Option<String>,
+            line_cook_family: Option<String>,
+            sous_chef_provider: Option<String>,
+            sous_chef_model: Option<String>,
+            latest_impl_key: Option<(i64, String, String)>,
+            files_changed: Option<u64>,
+            insertions: Option<u64>,
+            deletions: Option<u64>,
+            total_tokens: u64,
+            total_cost_usd: f64,
+            session_duration_secs: f64,
+            sandbox_duration_secs: f64,
+        }
+
+        let mut runs_map: BTreeMap<(String, String, String), FleetRunAcc> = BTreeMap::new();
+        {
+            let mut binds = base_binds.clone();
+            binds.push(cutoff.to_owned());
+            let sql = format!(
+                "SELECT dev, id, target_id, repository, stage, attempt
+                 FROM read_parquet({run_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}
+                   AND try_cast(updated AS TIMESTAMPTZ) >= try_cast(? AS TIMESTAMPTZ)
+                   AND stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let dev: String = row.get(0)?;
+                let id: String = row.get(1)?;
+                let target_id: String = row.get(2)?;
+                let repository: String = row.get(3)?;
+                let stage: String = row.get(4)?;
+                let attempt: i64 = row.get::<_, i64>(5).unwrap_or(1).max(1);
+                let merged = matches!(stage.as_str(), "merged" | "done");
+                let key = (dev, repository.to_ascii_lowercase(), id);
+                runs_map.insert(
+                    key,
+                    FleetRunAcc {
+                        target_id,
+                        repository,
+                        stage,
+                        attempt,
+                        merged,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        if runs_map.is_empty() {
+            return Ok(build_verified_autonomy_report(
+                &[],
+                observed_at,
+                window_days,
+                None,
+                repository_filter,
+            ));
+        }
+
+        // Transitions: merged + historical human Calls (`needs_you`, `ready`, `publication_attention`).
+        if let Some(tr_files) = self.table_files("run_transitions", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id, stage
+                 FROM read_parquet({tr_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let stage: String = row.get(3)?;
+                if let Some(acc) = runs_map.get_mut(&key) {
+                    if stage == "merged" {
+                        acc.merged = true;
+                    }
+                    if matches!(
+                        stage.as_str(),
+                        "needs_you" | "ready" | "publication_attention"
+                    ) {
+                        acc.assisted = true;
+                    }
+                }
+            }
+        }
+
+        // Land queue merged evidence.
+        if let Some(lq_files) = self.table_files("land_queue", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id
+                 FROM read_parquet({lq_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND run_id IS NOT NULL
+                   AND state = 'merged'
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                if let Some(acc) = runs_map.get_mut(&key) {
+                    acc.merged = true;
+                }
+            }
+        }
+
+        // Human interventions (`order_amendments` / `pr_owner_feedback`).
+        if let Some(iv_files) = self.table_files("run_interventions", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id
+                 FROM read_parquet({iv_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                if let Some(acc) = runs_map.get_mut(&key) {
+                    acc.assisted = true;
+                }
+            }
+        }
+
+        // Coding sessions -> Line Cook model/family.
+        if let Some(cs_files) = self.table_files("coding_sessions", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id, attempt, provider, model, coder_family
+                 FROM read_parquet({cs_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}
+                 ORDER BY attempt ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let provider: String = row.get(4)?;
+                let model: String = row.get(5)?;
+                let family: Option<String> = row.get(6)?;
+                if let Some(acc) = runs_map.get_mut(&key) {
+                    if !provider.trim().is_empty() && !model.trim().is_empty() {
+                        acc.line_cook_provider = Some(provider);
+                        acc.line_cook_model = Some(model);
+                        if family.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                            acc.line_cook_family = family;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rounds -> Expeditor pass/fail & Sous Chef review verdicts.
+        if let Some(rd_files) = self.table_files("rounds", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id, kind, outcome, reviewer_provider
+                 FROM read_parquet({rd_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}
+                   AND kind IN ('full', 'quick', 'review', 'second_review')
+                 ORDER BY attempt ASC, round ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let kind: String = row.get(3)?;
+                let outcome: Option<String> = row.get(4)?;
+                let rev_provider: Option<String> = row.get(5)?;
+                let Some(acc) = runs_map.get_mut(&key) else {
+                    continue;
+                };
+                match kind.as_str() {
+                    "full" => match outcome.as_deref() {
+                        Some("pass" | "passed") => acc.passed_expeditor = true,
+                        Some("fail" | "failed" | "error") => {
+                            acc.failed_expeditor_rounds =
+                                acc.failed_expeditor_rounds.saturating_add(1);
+                        }
+                        _ => {}
+                    },
+                    "quick" => {
+                        if matches!(outcome.as_deref(), Some("fail" | "failed")) {
+                            acc.failed_expeditor_rounds =
+                                acc.failed_expeditor_rounds.saturating_add(1);
+                        }
+                    }
+                    "review" | "second_review" => {
+                        acc.review_recorded = true;
+                        if let Some(p) = opt_non_empty(rev_provider) {
+                            acc.sous_chef_provider.get_or_insert(p);
+                        }
+                        match outcome.as_deref() {
+                            Some("pass" | "passed" | "approve" | "approved") => {
+                                acc.passed_sous_chef = true;
+                            }
+                            Some(
+                                "changes" | "revise" | "escalate" | "hold" | "needs_owner"
+                                | "needs_you" | "reject" | "rejected",
+                            ) => {
+                                acc.revision_review_rounds =
+                                    acc.revision_review_rounds.saturating_add(1);
+                                if matches!(
+                                    outcome.as_deref(),
+                                    Some("escalate" | "needs_owner" | "needs_you")
+                                ) {
+                                    acc.assisted = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Verification receipts & Buzz build review booleans.
+        if let Some(rv_files) = self.table_files("run_verifications", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id, passed_expeditor, review_recorded, passed_sous_chef
+                 FROM read_parquet({rv_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                if let Some(acc) = runs_map.get_mut(&key) {
+                    if row.get::<_, i64>(3).unwrap_or(0) != 0 {
+                        acc.passed_expeditor = true;
+                    }
+                    if row.get::<_, i64>(4).unwrap_or(0) != 0 {
+                        acc.review_recorded = true;
+                    }
+                    if row.get::<_, i64>(5).unwrap_or(0) != 0 {
+                        acc.passed_sous_chef = true;
+                    }
+                }
+            }
+        }
+
+        // Session usage: final `implement` attempt LOC + total tokens/cost/duration + Sous Chef model.
+        if let Some(su_files) = self.table_files("session_usage", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id, id, attempt, role, provider, model,
+                        total_tokens, cost_usd, duration_secs, files_changed, insertions, deletions, created_at
+                 FROM read_parquet({su_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}
+                 ORDER BY attempt ASC, created_at ASC, id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let Some(acc) = runs_map.get_mut(&key) else {
+                    continue;
+                };
+                let id: String = row.get(3)?;
+                let attempt: i64 = row.get::<_, i64>(4).unwrap_or(1).max(1);
+                let role: String = row.get(5)?;
+                let provider: String = row.get(6)?;
+                let model: String = row.get(7)?;
+                let tokens = row.get::<_, i64>(8).unwrap_or(0).max(0) as u64;
+                let cost = row.get::<_, f64>(9).unwrap_or(0.0);
+                let dur = row.get::<_, f64>(10).unwrap_or(0.0);
+                let files = row.get::<_, i64>(11).unwrap_or(0).max(0) as u64;
+                let ins = row.get::<_, i64>(12).unwrap_or(0).max(0) as u64;
+                let del = row.get::<_, i64>(13).unwrap_or(0).max(0) as u64;
+                let created_at: String = row.get(14)?;
+
+                acc.total_tokens = acc.total_tokens.saturating_add(tokens);
+                if cost.is_finite() && cost > 0.0 {
+                    acc.total_cost_usd += cost;
+                }
+                if dur.is_finite() && dur > 0.0 {
+                    acc.session_duration_secs += dur;
+                }
+                if role == "implement" {
+                    if !provider.trim().is_empty() && !model.trim().is_empty() {
+                        acc.line_cook_provider.get_or_insert(provider);
+                        acc.line_cook_model.get_or_insert(model);
+                    }
+                    let impl_key = (attempt, created_at, id);
+                    if acc
+                        .latest_impl_key
+                        .as_ref()
+                        .is_none_or(|existing| impl_key >= *existing)
+                    {
+                        acc.latest_impl_key = Some(impl_key);
+                        acc.files_changed = Some(files);
+                        acc.insertions = Some(ins);
+                        acc.deletions = Some(del);
+                    }
+                } else if matches!(role.as_str(), "review" | "second-review")
+                    && !provider.trim().is_empty()
+                    && !model.trim().is_empty()
+                {
+                    acc.sous_chef_provider = Some(provider);
+                    acc.sous_chef_model = Some(model);
+                }
+            }
+        }
+
+        // Sandbox durations from `execution_intervals`.
+        if let Some(sd_files) = self.table_files("sandbox_durations", sources) {
+            let sql = format!(
+                "SELECT dev, lower(repository), run_id, duration_secs
+                 FROM read_parquet({sd_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
+                 WHERE repository IS NOT NULL
+                   AND lower(repository) IN ({in_placeholders})
+                   {dev_clause}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(base_binds.iter()))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let dur = row.get::<_, f64>(3).unwrap_or(0.0);
+                if dur.is_finite() && dur > 0.0 {
+                    if let Some(acc) = runs_map.get_mut(&key) {
+                        acc.sandbox_duration_secs += dur;
+                    }
+                }
+            }
+        }
+
+        let inputs: Vec<RunAutonomyInput> = runs_map
+            .into_values()
+            .map(|acc| {
+                let retry_count = (acc.attempt.max(1) as u64).max(
+                    1u64.saturating_add(acc.failed_expeditor_rounds)
+                        .saturating_add(acc.revision_review_rounds),
+                );
+                let sandbox_minutes = if acc.sandbox_duration_secs > 0.0 {
+                    Some(acc.sandbox_duration_secs / 60.0)
+                } else if acc.session_duration_secs > 0.0 {
+                    Some(acc.session_duration_secs / 60.0)
+                } else {
+                    None
+                };
+                RunAutonomyInput {
+                    target_id: acc.target_id,
+                    repository: acc.repository,
+                    stage: acc.stage,
+                    merged: acc.merged,
+                    passed_expeditor: acc.passed_expeditor,
+                    review_recorded: acc.review_recorded,
+                    passed_sous_chef: acc.passed_sous_chef,
+                    retry_count,
+                    assisted: acc.assisted,
+                    files_changed: acc.files_changed,
+                    insertions: acc.insertions,
+                    deletions: acc.deletions,
+                    total_tokens: acc.total_tokens,
+                    total_cost_usd: acc.total_cost_usd,
+                    sandbox_minutes,
+                    line_cook_provider: acc.line_cook_provider,
+                    line_cook_model: acc.line_cook_model,
+                    line_cook_family: acc.line_cook_family,
+                    sous_chef_provider: acc.sous_chef_provider,
+                    sous_chef_model: acc.sous_chef_model,
+                    sous_chef_family: None,
+                }
+            })
+            .collect();
+
+        Ok(build_verified_autonomy_report(
+            &inputs,
+            observed_at,
+            window_days,
+            None,
+            repository_filter,
+        ))
     }
 
     fn recovery_metrics(
@@ -687,6 +1240,7 @@ impl FleetWarehouse {
             recent_eval_runs: Vec::new(),
             lessons_summary: FleetLessonsSummary::default(),
             top_repeat_rules: Vec::new(),
+            autonomy: None,
         };
 
         if effective_repos.is_empty() || sources.is_empty() {
@@ -1596,6 +2150,17 @@ impl FleetWarehouse {
             &cutoff_iso,
             now,
         )?;
+        let autonomy_window_days = i64::from(window.hours().div_ceil(24)).max(1);
+        let autonomy = Some(self.autonomy_metrics(
+            &conn,
+            sources,
+            &effective_repos,
+            normalized_dev_filter.as_deref(),
+            &cutoff_iso,
+            autonomy_window_days.max(1),
+            normalized_repo_filter.clone(),
+            now,
+        )?);
         Ok(FleetAnalytics {
             recovery,
             schema_version: FLEET_SCHEMA_VERSION,
@@ -1616,6 +2181,7 @@ impl FleetWarehouse {
             recent_eval_runs,
             lessons_summary,
             top_repeat_rules,
+            autonomy,
         })
     }
 }

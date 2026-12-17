@@ -33,6 +33,7 @@ import {
   fleetDigestHandler,
   fleetStreamHandler,
 } from "./server/fleet";
+import { orderUpAutonomy } from "./shared/autonomy";
 import {
   orderUpConsolidationBrief,
   orderUpEvalCatalog,
@@ -58,6 +59,7 @@ import {
   modelsPerformanceHandler,
   providersSnapshotHandler,
   scheduleSnapshotHandler,
+  verifiedAutonomyHandler,
 } from "./server/ops-api";
 export default function contribute(server: PluginServerContext) {
   server.handle(kitchenRpc, request);
@@ -86,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpEvalRuns, evalRunsHandler);
   server.handle(orderUpEvalRunDetail, evalRunDetailHandler);
   server.handle(orderUpLaunchEval, launchEvalHandler);
+  server.handle(orderUpAutonomy, verifiedAutonomyHandler);
   server.handle(orderUpModelsPerformance, modelsPerformanceHandler);
   server.handle(orderUpSchedule, scheduleSnapshotHandler);
   server.handle(orderUpRuns, fastRunsHandler);

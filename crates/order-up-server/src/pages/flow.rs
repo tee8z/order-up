@@ -63,16 +63,18 @@ pub(crate) async fn build_flow_markup(
     let now = state.now();
     let registry = state.load_registry();
     let now_unix = now.unix_timestamp() as f64;
-    let (map_res, orders_res, overview_res) = tokio::join!(
+    let (map_res, orders_res, overview_res, autonomy_res) = tokio::join!(
         state
             .db
             .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
         state.db.list_orders(Some(OrderState::Open)),
         state.db.runs_overview(now_unix),
+        crate::api::compute_verified_autonomy_report(state, 30, selected_target),
     );
     let map = map_res?;
     let open_orders = orders_res.unwrap_or_default();
     let runs = overview_res.map(|o| o.runs).unwrap_or_default();
+    let autonomy = autonomy_res.ok();
     let open_by_target = count_open_orders_by_target(&open_orders, &runs, selected_kind);
     let order_by_issue: HashMap<&str, &str> = open_orders
         .iter()
@@ -87,6 +89,7 @@ pub(crate) async fn build_flow_markup(
         &map,
         &open_by_target,
         &order_by_issue,
+        autonomy.as_ref(),
         now,
         selected_target,
         selected_kind,
@@ -124,12 +127,13 @@ async fn render_flow(
     let now = state.now();
     let now_unix = now.unix_timestamp() as f64;
     let registry = state.load_registry();
-    let (map_res, orders_res, overview_res) = tokio::join!(
+    let (map_res, orders_res, overview_res, autonomy_res) = tokio::join!(
         state
             .db
             .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
         state.db.list_orders(Some(OrderState::Open)),
         state.db.runs_overview(now_unix),
+        crate::api::compute_verified_autonomy_report(state, 30, selected_target),
     );
     let map = match map_res {
         Ok(m) => m,
@@ -147,6 +151,7 @@ async fn render_flow(
     };
     let open_orders = orders_res.unwrap_or_default();
     let runs = overview_res.map(|o| o.runs).unwrap_or_default();
+    let autonomy = autonomy_res.ok();
     let open_by_target = count_open_orders_by_target(&open_orders, &runs, selected_kind);
     let order_by_issue: HashMap<&str, &str> = open_orders
         .iter()
@@ -165,6 +170,7 @@ async fn render_flow(
         &map,
         &open_by_target,
         &order_by_issue,
+        autonomy.as_ref(),
         now,
         selected_target,
         selected_kind,
@@ -200,11 +206,13 @@ fn count_open_orders_by_target(
     counts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_flow_fragment(
     git_queue: Markup,
     map: &FlowMap,
     open_by_target: &HashMap<String, usize>,
     order_by_issue: &HashMap<&str, &str>,
+    autonomy: Option<&order_up_core::autonomy::VerifiedAutonomyReport>,
     now: OffsetDateTime,
     selected_target: Option<&str>,
     selected_kind: Option<&str>,
@@ -297,6 +305,7 @@ fn render_flow_fragment(
                 ""
             },
         },
+        super::orders::autonomy_stat_item(autonomy),
     ];
 
     let sse_url = poll_url.replacen("/fragments/flow", "/events/flow", 1);

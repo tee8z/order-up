@@ -1,0 +1,756 @@
+//! Fleet-adapted "Verified Autonomy" evaluation metrics for Order Up.
+//!
+//! A raw Bob Factor (`Code Ratio * Tasks`) saturates in an autonomous coding fleet:
+//! Line Cook writes ~100% of every patch by default (`CR ≈ 1.0`), raw turn/task counts
+//! reward rework loops rather than penalizing them, and human escalations (`Calls` or
+//! manual route redirects) are ignored.
+//!
+//! This module defines the verification-gated alternative shared across local SQLite
+//! analytics (`order-up-db`), HTTP/SSR/Prometheus views (`order-up-server`), and
+//! multi-developer Parquet/DuckDB rollups (`order-up-fleet`):
+//!
+//! - **Verified Output**: Merged runs and verified changed LOC (`insertions + deletions`
+//!   from each run's final `implement` attempt, avoiding double-counting across retries)
+//!   backed by passing Expeditor verification and (when configured) Sous Chef review.
+//! - **First-Pass Yield**: Mean `1 / retry_count` across verified runs, alongside
+//!   `first_pass_merge_rate` (verified merges with `retry_count == 1`).
+//! - **Unassisted Rate**: `1 - call_rate`, penalizing runs that ever required human
+//!   Calls (`needs_you`, `ready`, `publication_attention`), manual route amendments,
+//!   or owner PR feedback.
+//! - **Fleet Efficiency**: `verified_loc_per_sandbox_minute`, `verified_loc_per_1k_tokens`,
+//!   and `verified_loc_per_usd`, summing resource spend across *all* attempts and roles.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Schema version for [`VerifiedAutonomyReport`].
+pub const VERIFIED_AUTONOMY_SCHEMA_VERSION: u32 = 1;
+
+/// Normalized vendor model family for a `(provider, model)` pair, honoring an
+/// explicitly recorded `stored_family` (for example `coding_sessions.coder_family`)
+/// when present.
+pub fn infer_model_family(provider: &str, model: &str, stored_family: Option<&str>) -> String {
+    if let Some(fam) = stored_family.map(str::trim).filter(|s| !s.is_empty()) {
+        return fam.to_ascii_lowercase();
+    }
+
+    let raw_model = model.trim().to_ascii_lowercase();
+    let raw_provider = provider.trim().to_ascii_lowercase();
+    let base_provider = raw_provider
+        .strip_prefix("kitchen-")
+        .or_else(|| raw_provider.strip_prefix("factory-"))
+        .or_else(|| raw_provider.strip_prefix("shipyard-"))
+        .unwrap_or(&raw_provider);
+
+    // Fixed-vendor CLI providers.
+    match base_provider {
+        "codex" | "openai" => return "openai".to_owned(),
+        "claude" | "anthropic" => return "anthropic".to_owned(),
+        "gemini" | "google" => return "google".to_owned(),
+        _ => {}
+    }
+
+    // Catalog slugs (`openrouter/google/gemini-pro` or `anthropic/claude-opus-4`).
+    let parts: Vec<&str> = raw_model.split('/').filter(|p| !p.is_empty()).collect();
+    let (vendor_hint, leaf_model) = match parts.as_slice() {
+        [_, vendor, leaf, ..] => (Some(*vendor), *leaf),
+        [vendor, leaf] => (Some(*vendor), *leaf),
+        [leaf] => (None, *leaf),
+        [] => (None, ""),
+    };
+
+    if let Some(v) = vendor_hint {
+        match v {
+            "anthropic" | "claude" => return "anthropic".to_owned(),
+            "openai" | "codex" => return "openai".to_owned(),
+            "google" | "gemini" => return "google".to_owned(),
+            other => return other.to_owned(),
+        }
+    }
+
+    if leaf_model.starts_with("claude") {
+        return "anthropic".to_owned();
+    }
+    if leaf_model.starts_with("gpt")
+        || leaf_model.starts_with("o1")
+        || leaf_model.starts_with("o3")
+        || leaf_model.starts_with("o4")
+        || leaf_model.starts_with("codex")
+    {
+        return "openai".to_owned();
+    }
+    if leaf_model.starts_with("gemini") {
+        return "google".to_owned();
+    }
+    if leaf_model.starts_with("deepseek") {
+        return "deepseek".to_owned();
+    }
+    if leaf_model.starts_with("llama") {
+        return "meta".to_owned();
+    }
+    if leaf_model.starts_with("grok") {
+        return "x-ai".to_owned();
+    }
+
+    if !base_provider.is_empty() {
+        base_provider.to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// One terminal run's distilled observations used to accumulate Verified Autonomy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunAutonomyInput {
+    pub target_id: String,
+    pub repository: String,
+    /// Terminal stage (`merged`, `done`, `closed`, `failed`, `interrupted`, `cancelled`).
+    pub stage: String,
+    /// Whether the run landed (stage is `merged`/`done`, or recorded merged via transitions/land queue).
+    pub merged: bool,
+    /// Whether the run passed Expeditor verification (`rounds.kind = 'full', outcome = 'pass'`
+    /// or a recorded verification receipt).
+    pub passed_expeditor: bool,
+    /// Whether a Sous Chef review stage occurred (or `buzz_build_reviews` exists) for this run.
+    pub review_recorded: bool,
+    /// Whether Sous Chef review approved the candidate (always true when `review_recorded == false`
+    /// only if no review was configured; callers should pass actual approval state).
+    pub passed_sous_chef: bool,
+    /// Total attempt/bounce cycles (`>= 1`). `1` means first-pass with zero rework loops.
+    pub retry_count: u64,
+    /// Whether the run ever required human intervention (`needs_you`/`ready`/`publication_attention`,
+    /// `order_amendments`, or `pr_owner_feedback`).
+    pub assisted: bool,
+    /// Final `implement` attempt's diff stats (cumulative against base, never summed across retries).
+    pub files_changed: Option<u64>,
+    pub insertions: Option<u64>,
+    pub deletions: Option<u64>,
+    /// Resource consumption summed across *all* attempts and roles for this run.
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+    /// Non-overlapping sandbox/execution duration in minutes (`None` if unobserved).
+    pub sandbox_minutes: Option<f64>,
+    /// Line Cook identity (coding model).
+    pub line_cook_provider: Option<String>,
+    pub line_cook_model: Option<String>,
+    pub line_cook_family: Option<String>,
+    /// Sous Chef identity (reviewing model), if reviewed.
+    pub sous_chef_provider: Option<String>,
+    pub sous_chef_model: Option<String>,
+    pub sous_chef_family: Option<String>,
+}
+
+impl RunAutonomyInput {
+    /// Returns `true` if the run is cancelled (excluded from the `terminal_runs` denominator
+    /// and tracked separately as `cancelled_runs`).
+    pub fn is_cancelled(&self) -> bool {
+        self.stage == "cancelled"
+    }
+
+    /// Returns `true` if the run qualifies as verified merged output:
+    /// merged + passed Expeditor verification + (if review was recorded, Sous Chef approved).
+    pub fn is_verified_merged(&self) -> bool {
+        self.merged && self.passed_expeditor && (!self.review_recorded || self.passed_sous_chef)
+    }
+
+    /// Returns verified changed LOC (`insertions + deletions`) when diff stats are present.
+    pub fn loc_changed(&self) -> Option<u64> {
+        match (self.insertions, self.deletions) {
+            (Some(ins), Some(del)) => Some(ins.saturating_add(del)),
+            (Some(ins), None) => Some(ins),
+            (None, Some(del)) => Some(del),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Verification-gated autonomy scorecard and efficiency ratios with explicit denominators.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedAutonomyMetrics {
+    /// Non-cancelled terminal runs in the window (denominator for `verified_merge_rate`).
+    pub terminal_runs: u64,
+    /// Cancelled runs in the window (reported separately, excluded from `terminal_runs`).
+    pub cancelled_runs: u64,
+    /// Merged runs backed by passing Expeditor checks and approving Sous Chef review (when run).
+    pub verified_merged_runs: u64,
+    /// Merged runs missing verification or review evidence (never inflate verified output).
+    pub unverified_merged_runs: u64,
+    /// Verified merged runs that landed on the first attempt with zero rework loops (`retry_count == 1`).
+    pub first_pass_merged_runs: u64,
+    /// Verified merged runs that required human intervention (`Calls`, route amendments, or owner PR feedback).
+    pub assisted_verified_runs: u64,
+    /// Total retry/rework cycles across verified merged runs.
+    pub total_retry_cycles: u64,
+    /// Verified files changed across verified merged runs with diff stats.
+    pub verified_files_changed: u64,
+    /// Verified inserted lines (final `implement` attempt per verified run).
+    pub verified_insertions: u64,
+    /// Verified deleted lines (final `implement` attempt per verified run).
+    pub verified_deletions: u64,
+    /// Verified changed LOC (`verified_insertions + verified_deletions`).
+    pub verified_loc: u64,
+    /// Number of verified merged runs that recorded diff LOC stats.
+    pub runs_with_loc: u64,
+    /// Total tokens spent across all attempts and roles for all non-cancelled runs in scope.
+    pub total_tokens: u64,
+    /// Total USD cost across all attempts and roles for all non-cancelled runs in scope.
+    pub total_cost_usd: f64,
+    /// Total sandbox/execution minutes across all non-cancelled runs in scope.
+    pub total_sandbox_minutes: f64,
+    /// Number of non-cancelled runs with observed sandbox/execution time.
+    pub runs_with_sandbox_time: u64,
+    /// `verified_merged_runs / terminal_runs` (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_merge_rate: Option<f64>,
+    /// `first_pass_merged_runs / verified_merged_runs` (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_pass_merge_rate: Option<f64>,
+    /// Mean `1 / retry_count` across verified merged runs (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_pass_yield: Option<f64>,
+    /// `assisted_verified_runs / verified_merged_runs` (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_rate: Option<f64>,
+    /// `1 - call_rate` (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unassisted_rate: Option<f64>,
+    /// Composite Verified Autonomy score:
+    /// `verified_merge_rate * first_pass_yield * unassisted_rate` (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_autonomy_score: Option<f64>,
+    /// `verified_loc / total_sandbox_minutes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_loc_per_sandbox_minute: Option<f64>,
+    /// `verified_loc / (total_tokens / 1000.0)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_loc_per_1k_tokens: Option<f64>,
+    /// `verified_loc / total_cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_loc_per_usd: Option<f64>,
+}
+
+/// Verified Autonomy metrics grouped by target / repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepoAutonomyRow {
+    pub target_id: String,
+    pub repository: String,
+    pub metrics: VerifiedAutonomyMetrics,
+}
+
+/// Verified Autonomy metrics grouped by Line Cook model family.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelFamilyAutonomyRow {
+    pub family: String,
+    pub metrics: VerifiedAutonomyMetrics,
+}
+
+/// Verified Autonomy metrics grouped by Line Cook × Sous Chef pairing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPairingAutonomyRow {
+    pub line_cook_provider: String,
+    pub line_cook_model: String,
+    pub line_cook_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sous_chef_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sous_chef_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sous_chef_family: Option<String>,
+    /// `true` when both Line Cook and Sous Chef are recorded and belong to distinct model families.
+    pub cross_model: bool,
+    pub metrics: VerifiedAutonomyMetrics,
+}
+
+/// Complete Verified Autonomy analytics report returned by `/api/v1/autonomy`
+/// and embedded in `FleetAnalytics.autonomy`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedAutonomyReport {
+    pub schema_version: u32,
+    pub observed_at: String,
+    pub window_days: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_filter: Option<String>,
+    pub overall: VerifiedAutonomyMetrics,
+    pub by_repository: Vec<RepoAutonomyRow>,
+    pub by_line_cook_family: Vec<ModelFamilyAutonomyRow>,
+    pub by_pairing: Vec<ModelPairingAutonomyRow>,
+}
+
+/// Streaming accumulator for one [`VerifiedAutonomyMetrics`] bucket.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedAutonomyAccumulator {
+    terminal_runs: u64,
+    cancelled_runs: u64,
+    verified_merged_runs: u64,
+    unverified_merged_runs: u64,
+    first_pass_merged_runs: u64,
+    assisted_verified_runs: u64,
+    total_retry_cycles: u64,
+    reciprocal_retry_sum: f64,
+    verified_files_changed: u64,
+    verified_insertions: u64,
+    verified_deletions: u64,
+    verified_loc: u64,
+    runs_with_loc: u64,
+    total_tokens: u64,
+    total_cost_usd: f64,
+    total_sandbox_minutes: f64,
+    runs_with_sandbox_time: u64,
+}
+
+impl VerifiedAutonomyAccumulator {
+    /// Incorporates one terminal run into this bucket.
+    pub fn push(&mut self, run: &RunAutonomyInput) {
+        if run.is_cancelled() {
+            self.cancelled_runs = self.cancelled_runs.saturating_add(1);
+            return;
+        }
+
+        self.terminal_runs = self.terminal_runs.saturating_add(1);
+        self.total_tokens = self.total_tokens.saturating_add(run.total_tokens);
+        if run.total_cost_usd.is_finite() && run.total_cost_usd > 0.0 {
+            self.total_cost_usd += run.total_cost_usd;
+        }
+        if let Some(mins) = run.sandbox_minutes.filter(|m| m.is_finite() && *m > 0.0) {
+            self.total_sandbox_minutes += mins;
+            self.runs_with_sandbox_time = self.runs_with_sandbox_time.saturating_add(1);
+        }
+
+        if run.is_verified_merged() {
+            let retries = run.retry_count.max(1);
+            self.verified_merged_runs = self.verified_merged_runs.saturating_add(1);
+            self.total_retry_cycles = self.total_retry_cycles.saturating_add(retries);
+            self.reciprocal_retry_sum += 1.0 / (retries as f64);
+            if retries == 1 {
+                self.first_pass_merged_runs = self.first_pass_merged_runs.saturating_add(1);
+            }
+            if run.assisted {
+                self.assisted_verified_runs = self.assisted_verified_runs.saturating_add(1);
+            }
+            if let Some(loc) = run.loc_changed() {
+                self.runs_with_loc = self.runs_with_loc.saturating_add(1);
+                self.verified_files_changed = self
+                    .verified_files_changed
+                    .saturating_add(run.files_changed.unwrap_or(0));
+                self.verified_insertions = self
+                    .verified_insertions
+                    .saturating_add(run.insertions.unwrap_or(0));
+                self.verified_deletions = self
+                    .verified_deletions
+                    .saturating_add(run.deletions.unwrap_or(0));
+                self.verified_loc = self.verified_loc.saturating_add(loc);
+            }
+        } else if run.merged {
+            self.unverified_merged_runs = self.unverified_merged_runs.saturating_add(1);
+        }
+    }
+
+    /// Finalizes all derived ratios using deterministic rounding (4 decimal places for
+    /// unit-interval rates, 2 decimal places for efficiency ratios).
+    pub fn finish(&self) -> VerifiedAutonomyMetrics {
+        let verified_merge_rate = if self.terminal_runs > 0 {
+            Some(round4(
+                self.verified_merged_runs as f64 / self.terminal_runs as f64,
+            ))
+        } else {
+            None
+        };
+
+        let (first_pass_merge_rate, first_pass_yield, call_rate, unassisted_rate) =
+            if self.verified_merged_runs > 0 {
+                let denom = self.verified_merged_runs as f64;
+                let fpmr = round4(self.first_pass_merged_runs as f64 / denom);
+                let fpy = round4(self.reciprocal_retry_sum / denom);
+                let cr = round4(self.assisted_verified_runs as f64 / denom);
+                let ur = round4((1.0 - (self.assisted_verified_runs as f64 / denom)).max(0.0));
+                (Some(fpmr), Some(fpy), Some(cr), Some(ur))
+            } else {
+                (None, None, None, None)
+            };
+
+        let verified_autonomy_score = match (verified_merge_rate, first_pass_yield, unassisted_rate)
+        {
+            (Some(vmr), Some(fpy), Some(ur)) => Some(round4((vmr * fpy * ur).clamp(0.0, 1.0))),
+            (Some(_), None, None) if self.terminal_runs > 0 => Some(0.0),
+            _ => None,
+        };
+
+        let verified_loc_per_sandbox_minute =
+            if self.runs_with_loc > 0 && self.total_sandbox_minutes > 0.0 {
+                Some(round2(
+                    self.verified_loc as f64 / self.total_sandbox_minutes,
+                ))
+            } else {
+                None
+            };
+        let verified_loc_per_1k_tokens = if self.runs_with_loc > 0 && self.total_tokens > 0 {
+            Some(round2(
+                self.verified_loc as f64 / (self.total_tokens as f64 / 1000.0),
+            ))
+        } else {
+            None
+        };
+        let verified_loc_per_usd = if self.runs_with_loc > 0 && self.total_cost_usd > 0.0 {
+            Some(round2(self.verified_loc as f64 / self.total_cost_usd))
+        } else {
+            None
+        };
+
+        VerifiedAutonomyMetrics {
+            terminal_runs: self.terminal_runs,
+            cancelled_runs: self.cancelled_runs,
+            verified_merged_runs: self.verified_merged_runs,
+            unverified_merged_runs: self.unverified_merged_runs,
+            first_pass_merged_runs: self.first_pass_merged_runs,
+            assisted_verified_runs: self.assisted_verified_runs,
+            total_retry_cycles: self.total_retry_cycles,
+            verified_files_changed: self.verified_files_changed,
+            verified_insertions: self.verified_insertions,
+            verified_deletions: self.verified_deletions,
+            verified_loc: self.verified_loc,
+            runs_with_loc: self.runs_with_loc,
+            total_tokens: self.total_tokens,
+            total_cost_usd: round4(self.total_cost_usd),
+            total_sandbox_minutes: round2(self.total_sandbox_minutes),
+            runs_with_sandbox_time: self.runs_with_sandbox_time,
+            verified_merge_rate,
+            first_pass_merge_rate,
+            first_pass_yield,
+            call_rate,
+            unassisted_rate,
+            verified_autonomy_score,
+            verified_loc_per_sandbox_minute,
+            verified_loc_per_1k_tokens,
+            verified_loc_per_usd,
+        }
+    }
+}
+
+type PairingKey = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Builds a complete [`VerifiedAutonomyReport`] from normalized run inputs.
+pub fn build_verified_autonomy_report(
+    runs: &[RunAutonomyInput],
+    observed_at: String,
+    window_days: i64,
+    target_filter: Option<String>,
+    repository_filter: Option<String>,
+) -> VerifiedAutonomyReport {
+    let mut overall = VerifiedAutonomyAccumulator::default();
+    let mut by_repo: BTreeMap<(String, String), VerifiedAutonomyAccumulator> = BTreeMap::new();
+    let mut by_family: BTreeMap<String, VerifiedAutonomyAccumulator> = BTreeMap::new();
+    let mut by_pairing: BTreeMap<PairingKey, VerifiedAutonomyAccumulator> = BTreeMap::new();
+
+    for run in runs {
+        overall.push(run);
+        by_repo
+            .entry((run.target_id.clone(), run.repository.clone()))
+            .or_default()
+            .push(run);
+
+        if let (Some(lc_provider), Some(lc_model)) = (
+            run.line_cook_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            run.line_cook_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let lc_family =
+                infer_model_family(lc_provider, lc_model, run.line_cook_family.as_deref());
+            by_family.entry(lc_family.clone()).or_default().push(run);
+
+            let sc_provider = run
+                .sous_chef_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let sc_model = run
+                .sous_chef_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let sc_family = match (sc_provider.as_deref(), sc_model.as_deref()) {
+                (Some(p), Some(m)) => {
+                    Some(infer_model_family(p, m, run.sous_chef_family.as_deref()))
+                }
+                (Some(p), None) => Some(infer_model_family(p, "", run.sous_chef_family.as_deref())),
+                _ => run
+                    .sous_chef_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase),
+            };
+
+            let key: PairingKey = (
+                lc_provider.to_owned(),
+                lc_model.to_owned(),
+                lc_family,
+                sc_provider,
+                sc_model,
+                sc_family,
+            );
+            by_pairing.entry(key).or_default().push(run);
+        }
+    }
+
+    let mut by_repository: Vec<RepoAutonomyRow> = by_repo
+        .into_iter()
+        .map(|((target_id, repository), acc)| RepoAutonomyRow {
+            target_id,
+            repository,
+            metrics: acc.finish(),
+        })
+        .collect();
+    by_repository.sort_by(|a, b| {
+        b.metrics
+            .verified_merged_runs
+            .cmp(&a.metrics.verified_merged_runs)
+            .then_with(|| b.metrics.terminal_runs.cmp(&a.metrics.terminal_runs))
+            .then_with(|| a.repository.cmp(&b.repository))
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+
+    let mut by_line_cook_family: Vec<ModelFamilyAutonomyRow> = by_family
+        .into_iter()
+        .map(|(family, acc)| ModelFamilyAutonomyRow {
+            family,
+            metrics: acc.finish(),
+        })
+        .collect();
+    by_line_cook_family.sort_by(|a, b| {
+        b.metrics
+            .verified_merged_runs
+            .cmp(&a.metrics.verified_merged_runs)
+            .then_with(|| a.family.cmp(&b.family))
+    });
+
+    let mut by_pairing_rows: Vec<ModelPairingAutonomyRow> = by_pairing
+        .into_iter()
+        .map(
+            |(
+                (
+                    line_cook_provider,
+                    line_cook_model,
+                    line_cook_family,
+                    sous_chef_provider,
+                    sous_chef_model,
+                    sous_chef_family,
+                ),
+                acc,
+            )| {
+                let cross_model = sous_chef_family
+                    .as_deref()
+                    .is_some_and(|sc| !sc.is_empty() && sc != line_cook_family);
+                ModelPairingAutonomyRow {
+                    line_cook_provider,
+                    line_cook_model,
+                    line_cook_family,
+                    sous_chef_provider,
+                    sous_chef_model,
+                    sous_chef_family,
+                    cross_model,
+                    metrics: acc.finish(),
+                }
+            },
+        )
+        .collect();
+    by_pairing_rows.sort_by(|a, b| {
+        b.metrics
+            .verified_merged_runs
+            .cmp(&a.metrics.verified_merged_runs)
+            .then_with(|| b.metrics.terminal_runs.cmp(&a.metrics.terminal_runs))
+            .then_with(|| a.line_cook_family.cmp(&b.line_cook_family))
+            .then_with(|| a.line_cook_model.cmp(&b.line_cook_model))
+            .then_with(|| a.sous_chef_model.cmp(&b.sous_chef_model))
+    });
+
+    VerifiedAutonomyReport {
+        schema_version: VERIFIED_AUTONOMY_SCHEMA_VERSION,
+        observed_at,
+        window_days,
+        target_filter,
+        repository_filter,
+        overall: overall.finish(),
+        by_repository,
+        by_line_cook_family,
+        by_pairing: by_pairing_rows,
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn round4(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_run() -> RunAutonomyInput {
+        RunAutonomyInput {
+            target_id: "order-up".into(),
+            repository: "tee8z/order-up".into(),
+            stage: "merged".into(),
+            merged: true,
+            passed_expeditor: true,
+            review_recorded: true,
+            passed_sous_chef: true,
+            retry_count: 1,
+            assisted: false,
+            files_changed: Some(3),
+            insertions: Some(80),
+            deletions: Some(20),
+            total_tokens: 50_000,
+            total_cost_usd: 0.50,
+            sandbox_minutes: Some(5.0),
+            line_cook_provider: Some("kitchen-claude".into()),
+            line_cook_model: Some("claude-opus-5-5".into()),
+            line_cook_family: None,
+            sous_chef_provider: Some("kitchen-codex".into()),
+            sous_chef_model: Some("gpt-5.3-codex".into()),
+            sous_chef_family: None,
+        }
+    }
+
+    #[test]
+    fn infer_model_family_handles_providers_and_catalog_slugs() {
+        assert_eq!(
+            infer_model_family("kitchen-claude", "claude-opus-5-5", None),
+            "anthropic"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-codex", "gpt-5.3-codex", None),
+            "openai"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-antigravity", "gemini-4-neon", None),
+            "google"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-openrouter", "openrouter/google/gemini-pro", None),
+            "google"
+        );
+        assert_eq!(
+            infer_model_family("custom", "any", Some("OpenAI")),
+            "openai"
+        );
+    }
+
+    #[test]
+    fn perfect_first_pass_unassisted_run_scores_one() {
+        let report = build_verified_autonomy_report(
+            &[sample_run()],
+            "2026-12-17T12:00:00+00:00".into(),
+            30,
+            None,
+            None,
+        );
+        let m = &report.overall;
+        assert_eq!(m.terminal_runs, 1);
+        assert_eq!(m.verified_merged_runs, 1);
+        assert_eq!(m.first_pass_merged_runs, 1);
+        assert_eq!(m.assisted_verified_runs, 0);
+        assert_eq!(m.verified_loc, 100);
+        assert_eq!(m.verified_merge_rate, Some(1.0));
+        assert_eq!(m.first_pass_yield, Some(1.0));
+        assert_eq!(m.unassisted_rate, Some(1.0));
+        assert_eq!(m.verified_autonomy_score, Some(1.0));
+        assert_eq!(m.verified_loc_per_sandbox_minute, Some(20.0));
+        assert_eq!(m.verified_loc_per_1k_tokens, Some(2.0));
+        assert_eq!(m.verified_loc_per_usd, Some(200.0));
+
+        assert_eq!(report.by_pairing.len(), 1);
+        assert!(report.by_pairing[0].cross_model);
+        assert_eq!(report.by_pairing[0].line_cook_family, "anthropic");
+        assert_eq!(
+            report.by_pairing[0].sous_chef_family.as_deref(),
+            Some("openai")
+        );
+    }
+
+    #[test]
+    fn retries_calls_failed_and_unverified_merges_penalize_score_while_cancelled_excluded() {
+        let r1 = sample_run(); // verified, 1st pass, unassisted -> yield 1.0
+        let mut r2 = sample_run(); // verified, 2 retries, assisted -> yield 0.5
+        r2.retry_count = 2;
+        r2.assisted = true;
+        r2.insertions = Some(40);
+        r2.deletions = Some(10);
+        r2.total_tokens = 100_000;
+        r2.sandbox_minutes = Some(10.0);
+
+        let mut r3 = sample_run(); // merged WITHOUT expeditor pass -> unverified
+        r3.passed_expeditor = false;
+        r3.insertions = Some(500);
+
+        let mut r4 = sample_run(); // failed terminal run
+        r4.stage = "failed".into();
+        r4.merged = false;
+        r4.passed_expeditor = false;
+
+        let mut r5 = sample_run(); // cancelled -> excluded from terminal_runs
+        r5.stage = "cancelled".into();
+        r5.merged = false;
+
+        let report = build_verified_autonomy_report(
+            &[r1, r2, r3, r4, r5],
+            "2026-12-17T12:00:00+00:00".into(),
+            30,
+            None,
+            None,
+        );
+        let m = &report.overall;
+        assert_eq!(m.terminal_runs, 4);
+        assert_eq!(m.cancelled_runs, 1);
+        assert_eq!(m.verified_merged_runs, 2);
+        assert_eq!(m.unverified_merged_runs, 1);
+        assert_eq!(m.first_pass_merged_runs, 1);
+        assert_eq!(m.assisted_verified_runs, 1);
+        // Only verified runs contribute LOC (100 + 50 = 150, excluding r3's unverified 500)
+        assert_eq!(m.verified_loc, 150);
+        assert_eq!(m.verified_merge_rate, Some(0.5)); // 2 / 4
+        assert_eq!(m.first_pass_yield, Some(0.75)); // (1.0 + 0.5) / 2
+        assert_eq!(m.unassisted_rate, Some(0.5)); // 1 - (1 / 2)
+        assert_eq!(m.verified_autonomy_score, Some(0.1875)); // 0.5 * 0.75 * 0.5
+                                                             // Total tokens includes failed + unverified runs (50k + 100k + 50k + 50k = 250k)
+        assert_eq!(m.total_tokens, 250_000);
+        assert_eq!(m.verified_loc_per_1k_tokens, Some(0.6)); // 150 / 250
+    }
+
+    #[test]
+    fn empty_window_returns_none_ratios() {
+        let report =
+            build_verified_autonomy_report(&[], "2026-12-17T12:00:00+00:00".into(), 30, None, None);
+        assert_eq!(report.overall.terminal_runs, 0);
+        assert_eq!(report.overall.verified_autonomy_score, None);
+        assert_eq!(report.overall.first_pass_yield, None);
+        assert_eq!(report.overall.unassisted_rate, None);
+    }
+}
