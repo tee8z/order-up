@@ -453,6 +453,7 @@ enum CoderBehavior {
 }
 
 struct MockPaseo {
+    requested_reports: Mutex<Vec<Uuid>>,
     behavior: CoderBehavior,
     launched: Mutex<BTreeMap<Uuid, (Uuid, PathBuf)>>,
     review_providers: Mutex<Vec<String>>,
@@ -478,6 +479,7 @@ impl MockPaseo {
     fn new(behavior: CoderBehavior) -> Self {
         Self {
             behavior,
+            requested_reports: Mutex::new(Vec::new()),
             launched: Mutex::new(BTreeMap::new()),
             review_providers: Mutex::new(Vec::new()),
             review_prompts: Mutex::new(Vec::new()),
@@ -624,6 +626,11 @@ impl Paseo for MockPaseo {
             agent_id: Some(agent_id.to_string()),
             items,
         })
+    }
+
+    async fn request_coder_result(&self, id: Uuid) -> AdapterResult<bool> {
+        self.requested_reports.lock().unwrap().push(id);
+        Ok(true)
     }
 
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
@@ -9287,6 +9294,146 @@ async fn buzz_config_synthesizes_agent_policy_and_wires_relay_and_notify() {
 
     writer_cancel.cancel();
     let _ = writer_handle.await;
+}
+
+#[tokio::test]
+async fn hosted_idle_progress_requests_one_report_then_verifies_the_original_branch() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/report",
+        Some(&base),
+        "src/new.rs",
+        "pub fn mul(a:i32,b:i32)->i32 { a*b }",
+        "feat: remote multiplier",
+    );
+    let candidate = order_up_adapters::paseo::RemoteCandidateRef {
+        head: head.clone(),
+        branch: "feat/report".into(),
+        pr_url: Some("https://github.com/example/demo/pull/77".into()),
+    };
+    *h.github.head_sha.lock().unwrap() = head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() = Some(candidate.clone());
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action":"enqueue_run","target_id":"demo","title":"Request a report",
+            "instructions":"Add a multiplication helper and verify the change."
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "coding", 3).await;
+    assert_eq!(stage, "coding", "{summary}");
+    let session = h.db.coding_session(id, 1).await.unwrap().unwrap();
+    let agent_id = Uuid::parse_str(session.agent_id.as_deref().unwrap()).unwrap();
+    *h.paseo.remote_candidate.lock().unwrap() = None;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![
+        json!({"type":"tool_call","name":"execute","status":"ok"}),
+        json!({"type":"assistant_message","text":"Waiting on CI."}),
+    ];
+    for _ in 0..2 {
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(row.stage, "coding", "{}", row.summary);
+        h.controller
+            .pipeline_context()
+            .step_run(&row, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(*h.paseo.requested_reports.lock().unwrap(), [agent_id]);
+    assert_eq!(h.paseo.coder_prompts.lock().unwrap().len(), 1);
+    *h.paseo.remote_candidate.lock().unwrap() = Some(candidate);
+    let (stage, summary) = run_until_stage(&h, id, "verification_queued", 2).await;
+    assert_eq!(stage, "verification_queued", "{summary}");
+    let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.attempt, 1);
+    assert_eq!(row.head.as_deref(), Some(head.as_str()));
+    assert_eq!(*h.paseo.requested_reports.lock().unwrap(), [agent_id]);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn hosted_report_requests_skip_unstarted_held_and_expired_requests() {
+    for case in ["no work", "held", "already requested"] {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            1,
+            0,
+            |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+        )
+        .await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action":"enqueue_run","target_id":"demo","title":"An incomplete turn",
+                "instructions":"Add a multiplication helper and verify the change."
+            }))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let (stage, summary) = run_until_stage(&h, id, "coding", 3).await;
+        assert_eq!(stage, "coding", "{summary}");
+        if case != "no work" {
+            *h.paseo.agent_log_items.lock().unwrap() =
+                vec![json!({"type":"tool_call","name":"execute","status":"ok"})];
+        }
+        if case == "held" {
+            h.db.set_setting("execution_hold".into(), json!({"enabled":true}))
+                .await
+                .unwrap();
+        }
+        if case == "already requested" {
+            h.db.append_attempt_events(
+                id.into(),
+                1,
+                vec![order_up_db::harness::RecordAttemptEventRequest {
+                    ts: Some("2000-01-01T00:00:00Z".into()),
+                    source: "controller".into(),
+                    kind: "note".into(),
+                    tool_name: None,
+                    target: None,
+                    status: None,
+                    summary: "Requested report".into(),
+                    digest: None,
+                    source_event_id: "controller:request-coder-result".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        }
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        h.controller
+            .pipeline_context()
+            .step_run(&row, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            h.paseo.requested_reports.lock().unwrap().is_empty(),
+            "{case}"
+        );
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(row.stage, "needs_you", "{case}");
+        assert!(
+            row.summary.contains("order-up-result"),
+            "{case}: {}",
+            row.summary
+        );
+        close_writer(h.writer).await;
+    }
 }
 
 #[tokio::test]

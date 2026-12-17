@@ -2232,9 +2232,82 @@ impl PipelineContext {
         Ok(())
     }
 
+    /// A hosted worker can return a progress-only turn while a build continues.
+    /// Ask for the existing result once. Never infer a candidate from progress text.
+    async fn request_missing_result(
+        &self,
+        run: &RunRow,
+        session: &order_up_db::CodingSessionRow,
+        agent_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        const KEY: &str = "controller:request-coder-result";
+        let events = self
+            .db
+            .list_attempt_events(&run.id, Some(run.attempt), 200)
+            .await?;
+        if let Some(sent) = events.iter().find(|e| e.source_event_id == KEY) {
+            // The daemon can still report idle briefly after accepting a queued turn.
+            let stamp = time::OffsetDateTime::parse(
+                &sent.ts,
+                &time::format_description::well_known::Rfc3339,
+            )?;
+            return Ok(self.db.now() - stamp < time::Duration::seconds(60));
+        }
+        // A declined launch (for example a busy account) needs a different remedy.
+        if !events
+            .iter()
+            .any(|e| e.kind == "tool_call" && e.status.as_deref() == Some("ok"))
+            || run.is_cancelled()
+            || cancel.is_cancelled()
+            || self.db.now().unix_timestamp() as f64 >= session.deadline
+            || self
+                .db
+                .setting_value("execution_hold")
+                .await?
+                .is_some_and(|v| v["enabled"] == true)
+            || !self.buzz_execution_allowed(run).await?
+        {
+            return Ok(false);
+        }
+        // Commit the idempotency key before any network call. It is unique per
+        // run and attempt, even across concurrent polls and controller restarts.
+        let claimed = self
+            .db
+            .append_attempt_events(
+                run.id.clone(),
+                run.attempt,
+                vec![RecordAttemptEventRequest {
+                    ts: None,
+                    source: "controller".into(),
+                    kind: "note".into(),
+                    tool_name: None,
+                    target: Some(session.provider.clone()),
+                    status: None,
+                    summary: "Requesting the missing final report from the same coding session."
+                        .into(),
+                    digest: None,
+                    source_event_id: KEY.into(),
+                }],
+            )
+            .await?;
+        if claimed == 0 {
+            return Ok(false);
+        }
+        let current = self.db.read_handle().run_by_id(&run.id).await?;
+        if cancel.is_cancelled()
+            || !current.is_some_and(|r| {
+                r.stage == "coding" && r.attempt == run.attempt && !r.is_cancelled()
+            })
+        {
+            return Ok(false);
+        }
+        Ok(self.paseo.request_coder_result(agent_id).await?)
+    }
+
     /// Observe an active coding session; when `idle`, package, scan, integrity-check,
     /// sign commit, stage candidate bundle, and enqueue `verification_queued`.
-    async fn step_observe_coder(&self, run: &RunRow, _cancel: CancellationToken) -> Result<()> {
+    async fn step_observe_coder(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
         let session = self
             .db
             .coding_session(&run.id, run.attempt)
@@ -2257,6 +2330,7 @@ impl PipelineContext {
             })
             .await?;
 
+        let matched_labels = observed.is_some();
         // Support sessions adopted via `attach_session` (kicked off by the Paseo PA
         // via `create_agent` without OrderUp's launch labels).
         if observed.is_none() {
@@ -2476,6 +2550,21 @@ impl PipelineContext {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(run.id.clone(), run.attempt));
         self.ingest_coder_attempt_events(run, agent_id, true).await;
+        if remote_candidate.is_none()
+            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+            && self.config.buzz.is_none()
+            && matched_labels
+            && session
+                .agent_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(agent_id)
+            && self
+                .request_missing_result(run, &session, agent_id, &cancel)
+                .await?
+        {
+            return Ok(());
+        }
         let coder_telemetry = self.paseo.capture_session_telemetry(agent_id).await.ok();
 
         // Coder finished -> package changes in `repo`.

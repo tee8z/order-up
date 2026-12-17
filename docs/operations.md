@@ -22,6 +22,13 @@ To limit draft publication across enrolled repositories, set a positive `limits.
 Omit either option to disable its check. Flow represents an unlimited count as `9007199254740991`, JavaScript’s largest safe integer.
 The controller treats this value and larger legacy values as unlimited.
 
+## Missing hosted coding reports
+
+A worker can finish its turn with a progress update while its tests continue.
+If the worker completed a tool call, Order Up can request the report once from the same idle Paseo session.
+This keeps the original attempt, deadline and verification checks. It never takes a commit from a progress message.
+An idle session gets up to a minute to pick up that request. A missing result still requires attention.
+
 ## Accept signed Buzz requests
 
 Dispatch is off by default. Leave `ORDER_UP_DISPATCH_SCOPE` unset to keep it off.

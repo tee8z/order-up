@@ -1684,6 +1684,11 @@ pub trait Paseo: Send + Sync {
 
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid>;
 
+    /// Ask an existing hosted session for its missing handoff, without relaunching work.
+    async fn request_coder_result(&self, _agent_id: Uuid) -> AdapterResult<bool> {
+        Ok(false)
+    }
+
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value>;
 
     async fn launch_builder_watcher(
@@ -2449,10 +2454,42 @@ impl Paseo for PaseoCliClient {
         })
     }
 
+    async fn request_coder_result(&self, agent_id: Uuid) -> AdapterResult<bool> {
+        if !self.config.remote_mode {
+            return Ok(false);
+        }
+        let detail = self.inspect_agent(agent_id).await?;
+        if detail.id != agent_id.to_string()
+            || detail.archived
+            || detail.effective_status() != "idle"
+        {
+            return Ok(false);
+        }
+        self.invoke(
+            vec![
+                "send".into(),
+                agent_id.to_string(),
+                "Order Up did not receive a final report. Report only the work already completed. \
+                 Do not run tools, edit, push, merge, deploy, or start more work. \
+                 If your signed branch and draft PR are ready for independent checks, return the \
+                 exact pushed branch, full 40-hex head and draft PR URL in the original fenced `order-up-result` JSON block with status done. \
+                 State any pending checks separately. Otherwise return a fenced `order-up-result` JSON block with status error and a concise reason. \
+                 Never guess a ref or report an incomplete change as done.".into(),
+                "--behavior".into(),
+                "queue".into(),
+                "--no-wait".into(),
+            ],
+            self.config.timeout,
+        ).await?;
+        Ok(true)
+    }
+
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
         let prompt = if self.config.remote_mode {
             format!(
                 "{}\n\n\
+                 Ending the turn ends this coding attempt. Do not end with a progress update or wait for a background notification. \
+                 Finish required local checks in this turn. Report pending external CI separately. Order Up verifies it independently.\n\
                  When finished, push your signed branch to origin, open a draft PR (do not merge), and end your reply with a fenced `{fence}` JSON block:\n\
                  ```{fence}\n\
                  {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<draft-pr-url>\"}}\n\
