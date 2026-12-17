@@ -10,6 +10,19 @@ Start with the ticket identifier. A run waiting for a decision, a run waiting fo
 | A check fails across runs | **Health** and event history | Compare the stage, commit and failure details. |
 | Several hosts appear idle | [Fleet](fleet.md) | Check replica freshness before interpreting activity. |
 
+## Check hosted worker pickup
+
+Open the run in **Order Up** and compare the current attempt with its Paseo thread.
+The coding stage starts when Paseo accepts the session. Check for worker activity or a subscription refusal in the thread.
+If a retry reports a missing result, inspect the previous attempt for the original blocker.
+
+For a provisioning wait, compare **Builder** with pending pods and namespace quotas.
+Suspended sandboxes without pods and retained terminal pods do not count as active workers.
+The controller still counts draining pods and enforces Kubernetes quotas.
+
+Automatic assignment prefers another eligible Paseo Buzz worker when the first choice already has a coding assignment.
+An explicit coder pin takes precedence. Different workers can share a subscription, so the worker manager still enforces account limits.
+
 ## Read the example dashboard
 
 In the [sample Orders dashboard](../README.md#what-order-up-does), DEMO-228 needs an owner to choose a retention period.

@@ -9235,6 +9235,68 @@ async fn buzz_config_synthesizes_agent_policy_and_wires_relay_and_notify() {
 }
 
 #[tokio::test]
+async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |config| {
+            config.runtime = order_up_core::config::RuntimeMode::Remote;
+            let path = config.state.join("agents.json");
+            std::fs::write(
+                &path,
+                r#"[{"id":"claude","label":"First"},{"id":"codex","label":"Second"}]"#,
+            )
+            .unwrap();
+            config.buzz_agents_file = Some(path);
+        },
+    )
+    .await;
+    let mut runs = Vec::new();
+    for title in ["First task", "Second task"] {
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action": "enqueue_run", "target_id": "demo", "title": title,
+                "instructions": "Add a pure multiplication helper with unit tests."
+            }))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        runs.push(h.db.read_handle().run_by_id(id).await.unwrap().unwrap());
+    }
+    let a = h.controller.pipeline_context();
+    let b = h.controller.pipeline_context();
+    let (first, second) = tokio::join!(
+        a.step_run(&runs[0], CancellationToken::new()),
+        b.step_run(&runs[1], CancellationToken::new())
+    );
+    first.unwrap();
+    second.unwrap();
+    let mut providers = BTreeSet::new();
+    for run in runs {
+        let row =
+            h.db.read_handle()
+                .run_by_id(&run.id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(row.stage, "coding", "{}", row.summary);
+        let session =
+            h.db.coding_session(&run.id, run.attempt)
+                .await
+                .unwrap()
+                .unwrap();
+        providers.insert(session.provider);
+    }
+    assert_eq!(providers, BTreeSet::from(["claude".into(), "codex".into()]));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn trackerless_pa_enqueue_and_attach_session_work_without_lific() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
 
@@ -9478,6 +9540,7 @@ async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
                     channel_id: None,
                     thread_root: None,
                     agent_pubkey: None,
+                    operating_mode: Some("Running".into()),
                     lifecycle: Some("running".into()),
                     ended_reason: None,
                     checkpoint: None,
