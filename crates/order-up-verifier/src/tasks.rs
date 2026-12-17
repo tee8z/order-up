@@ -1,7 +1,7 @@
 //! Task definitions, Rust maintenance task validation, and deterministic cargo-task runner.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
+use order_up_adapters::verifier::{is_valid_acceptance_test_name, MAX_ACCEPTANCE_TESTS};
 use order_up_controller::integrity::parse_git_diff_raw_z;
 use order_up_controller::stages::{plan_from_repo, plan_from_repo_with_fallback};
 use regex::Regex;
@@ -30,6 +31,18 @@ pub const REQUIRED_VERIFICATION_PILLARS: &[&str] =
     &["launch", "doctor", "drive", "evidence", "cleanup"];
 pub const REPETITIONS: usize = 20;
 pub const MAX_LOCK: usize = 4 * 1024 * 1024;
+/// Largest single line accepted from an exact-libtest run. libtest's own status and
+/// summary lines are far below this; a captured failure block can be arbitrarily long,
+/// so an unterminated line past this bound terminates the child instead of growing the
+/// verifier's heap until the OOM killer decides the outcome.
+pub const MAX_WITNESS_LINE_BYTES: usize = 64 * 1024;
+/// Total bytes accepted from one exact-libtest run, for the same reason.
+pub const MAX_WITNESS_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Total bytes accepted from `--list --format terse`.
+pub const MAX_WITNESS_LIST_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on the untracked-path listing used to detect planted witness source. A witness
+/// can create arbitrarily many files, so this enumeration is bounded and fails closed.
+pub const MAX_UNTRACKED_LIST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CODING_MINUTES: i64 = 45;
 
 fn crate_re() -> &'static Regex {
@@ -574,22 +587,27 @@ fn reject_custom_test_harnesses() -> Result<()> {
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("cargo metadata missing packages array"))?;
     for pkg in packages {
-        let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
-            continue;
-        };
+        let manifest_path = pkg
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("cargo metadata package missing manifest_path"))?;
         let raw = std::fs::read_to_string(manifest_path)
             .with_context(|| format!("read workspace manifest {manifest_path}"))?;
         let parsed: toml::Value = toml::from_str(&raw)?;
-        for section in ["test", "bin", "example"] {
+        for section in ["test", "bin", "example", "bench"] {
             if let Some(arr) = parsed.get(section).and_then(toml::Value::as_array) {
                 for item in arr {
-                    if item.get("harness").and_then(toml::Value::as_bool) == Some(false) {
+                    let custom_harness =
+                        item.get("harness").and_then(toml::Value::as_bool) == Some(false);
+                    let bench_runs_under_tests = section != "bench"
+                        || item.get("test").and_then(toml::Value::as_bool) == Some(true);
+                    if custom_harness && bench_runs_under_tests {
                         let target_name = item
                             .get("name")
                             .and_then(toml::Value::as_str)
                             .unwrap_or("<unnamed>");
                         bail!(
-                            "Refusing regression-proof on workspace with custom test harness (`harness = false` on {section} `{target_name}`)."
+                            "Refusing exact libtest check on workspace with custom test harness (`harness = false` on {section} `{target_name}`)."
                         );
                     }
                 }
@@ -602,7 +620,7 @@ fn reject_custom_test_harnesses() -> Result<()> {
             .and_then(toml::Value::as_bool)
             == Some(false)
         {
-            bail!("Refusing regression-proof on workspace with custom lib test harness (`harness = false`).");
+            bail!("Refusing exact libtest check on workspace with custom lib test harness (`harness = false`).");
         }
     }
     Ok(())
@@ -617,7 +635,6 @@ pub fn regression_proof_test(
     data_dir: &Path,
 ) -> Result<()> {
     ensure!(test_re().is_match(test_name), "Invalid exact test name");
-    reject_custom_test_harnesses()?;
     let definition = load_implementation(data_dir, REGRESSION_FIX)?;
     let base_argv: Vec<String> = definition
         .argv
@@ -630,17 +647,118 @@ pub fn regression_proof_test(
             }
         })
         .collect();
+    let label = match expect {
+        RegressionExpect::Fail => "Regression proof baseline (expect FAIL)",
+        RegressionExpect::Pass => "Regression proof candidate (expect PASS)",
+    };
+    run_exact_libtest(
+        test_name,
+        expect,
+        &base_argv,
+        label,
+        "Baseline/candidate",
+        "Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) that compiles against the baseline commit.",
+    )
+}
+
+/// Executes one named acceptance witness test (`[check:test/<name>]`) using the
+/// standard Cargo/libtest harness and proves that exactly one non-ignored test
+/// matched and passed.
+pub fn acceptance_test(test_name: &str) -> Result<()> {
+    ensure!(
+        is_valid_acceptance_test_name(test_name),
+        "Invalid exact acceptance test name"
+    );
+    let base_argv = vec![
+        "cargo".to_owned(),
+        "test".to_owned(),
+        "--workspace".to_owned(),
+        "--locked".to_owned(),
+        "--tests".to_owned(),
+        test_name.to_owned(),
+        "--".to_owned(),
+        "--exact".to_owned(),
+    ];
+    run_exact_libtest(
+        test_name,
+        RegressionExpect::Pass,
+        &base_argv,
+        "Acceptance test witness",
+        "Candidate",
+        "Ensure the exact Rust test exists in the workspace, is not #[ignore], and is unambiguous across workspace test targets.",
+    )
+}
+
+/// Reads one newline-terminated line into `line`, failing instead of growing past
+/// `limit` bytes. Returns `Ok(None)` at end of stream.
+///
+/// A read that fills the bound without reaching a newline is an overflow: the caller
+/// must terminate the producer rather than keep reading or judge truncated output.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> Result<Option<usize>> {
+    line.clear();
+    let n = (&mut *reader).take(limit as u64).read_until(b'\n', line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        n < limit || line.ends_with(b"\n"),
+        "a single output line exceeded the {limit} byte bound"
+    );
+    Ok(Some(n))
+}
+
+/// Reads at most `limit` bytes from `src`, failing instead of growing without bound.
+fn read_bounded<R: std::io::Read>(src: R, limit: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut limited = src.take(limit as u64 + 1);
+    limited.read_to_end(&mut buf)?;
+    ensure!(buf.len() <= limit, "output exceeded the {limit} byte bound");
+    Ok(buf)
+}
+
+fn run_exact_libtest(
+    test_name: &str,
+    expect: RegressionExpect,
+    base_argv: &[String],
+    label: &str,
+    subject: &str,
+    missing_hint: &str,
+) -> Result<()> {
+    reject_custom_test_harnesses()?;
 
     // 1. Verify the exact test is registered by the standard libtest harness
     //    via `--list --format terse` before executing it.
-    let mut list_argv = base_argv.clone();
+    let mut list_argv = base_argv.to_vec();
     list_argv.extend([
         "--list".to_owned(),
         "--format".to_owned(),
         "terse".to_owned(),
     ]);
-    let list_out = Command::new(&list_argv[0]).args(&list_argv[1..]).output()?;
-    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    let mut list_child = Command::new(&list_argv[0])
+        .args(&list_argv[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let list_pipe = list_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing stdout pipe"))?;
+    let list_stdout = match read_bounded(list_pipe, MAX_WITNESS_LIST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = list_child.kill();
+            let _ = list_child.wait();
+            return Err(err.context(format!(
+                "{subject} produced oversized `--list` output for exact libtest `{test_name}`"
+            )));
+        }
+    };
+    let list_status = list_child.wait()?;
+    let list_stdout = String::from_utf8_lossy(&list_stdout);
     let expected_list_entry = format!("{test_name}: test");
     let listed_matches = list_stdout
         .lines()
@@ -648,33 +766,28 @@ pub fn regression_proof_test(
         .filter(|&l| l == expected_list_entry)
         .count();
     ensure!(
-        list_out.status.success() && listed_matches == 1,
-        "Baseline/candidate did not compile and register exact libtest `{test_name}` \
-         (listed={listed_matches}, exit={}). \
-         Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) \
-         that compiles against the baseline commit.",
-        list_out.status
+        list_status.success() && listed_matches == 1,
+        "{subject} did not compile and register exact libtest `{test_name}` \
+         (listed={listed_matches}, exit={list_status}). {missing_hint}"
     );
 
     // 2. Execute the exact test once (captured stdout, no `--nocapture`) and
     //    parse only libtest's top-level status/summary lines (ignoring failure
     //    stdout blocks so test print statements cannot spoof verdicts).
-    let mut argv = base_argv;
+    let mut argv = base_argv.to_vec();
     argv.extend([
         "--test-threads=1".to_owned(),
         "--format".to_owned(),
         "pretty".to_owned(),
     ]);
     let pass_line = format!("test {test_name} ... ok");
+    let pass_panic_line = format!("test {test_name} - should panic ... ok");
     let fail_line = format!("test {test_name} ... FAILED");
+    let fail_panic_line = format!("test {test_name} - should panic ... FAILED");
     let pass_summary_prefix = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;";
     let fail_summary_prefix = "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;";
 
-    let label = match expect {
-        RegressionExpect::Fail => "baseline (expect FAIL)",
-        RegressionExpect::Pass => "candidate (expect PASS)",
-    };
-    println!("Regression proof {label}: {test_name}");
+    println!("{label}: {test_name}");
     let _ = std::io::stdout().flush();
 
     let mut child = Command::new(&argv[0])
@@ -692,11 +805,33 @@ pub fn regression_proof_test(
     let mut pass_summary_count = 0usize;
     let mut fail_summary_count = 0usize;
     let mut in_failures_block = false;
+    let mut in_stdout_block = false;
+    let mut total_bytes = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
+        // Bound the output so one very long captured line, or an endless stream of
+        // them, cannot exhaust the verifier before the outcome is recorded. On
+        // overflow the child is terminated and reaped and the stage errors; it never
+        // reports a verdict from truncated output.
+        let n = match read_bounded_line(&mut reader, &mut line, MAX_WITNESS_LINE_BYTES) {
+            Ok(Some(n)) => n,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.context(format!(
+                    "Exact test `{test_name}` produced oversized output; terminated before \
+                     recording an outcome."
+                )));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > MAX_WITNESS_OUTPUT_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "Exact test `{test_name}` produced more than {MAX_WITNESS_OUTPUT_BYTES} bytes \
+                 of output; terminated before recording an outcome."
+            );
         }
         let _ = std::io::stdout().write_all(&line);
         let stripped = std::str::from_utf8(&line)
@@ -704,9 +839,15 @@ pub fn regression_proof_test(
             .trim_end_matches(['\r', '\n']);
         if stripped == "failures:" {
             in_failures_block = true;
+            in_stdout_block = false;
             continue;
         }
-        if stripped.starts_with("test result: ") {
+        if in_failures_block && stripped.starts_with("---- ") && stripped.ends_with(" stdout ----")
+        {
+            in_stdout_block = true;
+            continue;
+        }
+        if !in_stdout_block && stripped.starts_with("test result: ") {
             in_failures_block = false;
             if stripped.starts_with(pass_summary_prefix) {
                 pass_summary_count += 1;
@@ -716,9 +857,9 @@ pub fn regression_proof_test(
             continue;
         }
         if !in_failures_block {
-            if stripped == pass_line {
+            if stripped == pass_line || stripped == pass_panic_line {
                 ok_count += 1;
-            } else if stripped == fail_line {
+            } else if stripped == fail_line || stripped == fail_panic_line {
                 failed_count += 1;
             }
         }
@@ -735,9 +876,7 @@ pub fn regression_proof_test(
             ensure!(
                 !status.success() && failed_count == 1 && fail_summary_count == 1,
                 "Baseline did not compile and fail exact test `{test_name}` \
-                 (failed={failed_count}, fail_summaries={fail_summary_count}, passed={ok_count}, exit={status}). \
-                 Place new regression tests in a dedicated test file (`tests/*.rs`, `*_tests.rs`, `*_test.rs`, or `tests.rs`) \
-                 that compiles against the baseline commit."
+                 (failed={failed_count}, fail_summaries={fail_summary_count}, passed={ok_count}, exit={status}). {missing_hint}"
             );
         }
         RegressionExpect::Pass => {
@@ -747,12 +886,413 @@ pub fn regression_proof_test(
                     && pass_summary_count == 1
                     && failed_count == 0
                     && fail_summary_count == 0,
-                "Candidate did not execute and pass exact regression test `{test_name}` \
+                "Candidate did not execute and pass exact test `{test_name}` \
                  (passed={ok_count}, pass_summaries={pass_summary_count}, failed={failed_count}, exit={status})."
             );
         }
     }
     Ok(())
+}
+
+/// Runs named exact-libtest acceptance witnesses (`[check:test/<name>]`) in a
+/// fresh detached worktree at `head` (so untracked files or dirty state from
+/// earlier verification stages cannot spoof tests) with any Nix devShell
+/// resolved strictly from a clean detached `base` worktree.
+///
+/// # Trust boundary
+///
+/// A `pass` row means the name resolved to exactly one non-ignored test under the
+/// standard libtest harness and that libtest reported it as the single passing test of
+/// its run. That holds against an absent, renamed, ignored, duplicated or failing test.
+///
+/// All witnesses of one run share this checkout and build directory, so after each
+/// witness the checkout is re-checked against the signed commit: a moved `HEAD`, a
+/// modified tracked file, or a new untracked path Cargo could compile fails the stage
+/// and names the test that left it. Ignored files are included deliberately, since
+/// `.gitignore` is tracked and excluding them would let a candidate ignore `tests/` and
+/// plant freely.
+///
+/// That re-check is hygiene, not isolation. It catches a witness that mutates the
+/// checkout naively, which is what an honest candidate's bug looks like. It is not a
+/// boundary against a candidate written to defeat it: witnesses run unsandboxed with
+/// write access to the checkout, to its Git metadata and index, to the parent temporary
+/// directory, and to the shared Cargo target directory, and each of those reaches the
+/// next witness's build without producing a modified tracked file or an untracked path
+/// this check would see.
+///
+/// Nor is the verdict itself covered: it is parsed from the test process's own stdout,
+/// which a registered test can write directly before exiting successfully, never
+/// reaching the assertion that follows. Running witnesses under a real sandbox and
+/// taking the verdict from a trusted execution boundary instead of the candidate's
+/// stdout are the changes that would close these paths, so a `pass` row must not be
+/// read as proof against an adversarial candidate.
+pub fn run_acceptance_tests_in_repo(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    tests: &[String],
+    env: &BTreeMap<String, String>,
+    scratch: &Path,
+    jobs: i64,
+) -> std::result::Result<BTreeMap<String, String>, (BTreeMap<String, String>, StageRunError)> {
+    let mut outcomes: BTreeMap<String, String> = BTreeMap::new();
+    if tests.is_empty() {
+        return Ok(outcomes);
+    }
+    if tests.len() > MAX_ACCEPTANCE_TESTS || !tests.iter().all(|t| is_valid_acceptance_test_name(t))
+    {
+        return Err((
+            outcomes,
+            StageRunError::Internal(anyhow!("Invalid acceptance_tests list")),
+        ));
+    }
+
+    let git_out_in = |dir: &Path, args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(dir)
+            .args(args)
+            .env_clear()
+            .envs(env)
+            .output()?;
+        ensure!(out.status.success(), "git {:?} failed", args);
+        Ok(out.stdout)
+    };
+
+    let tmp = TempBuilder::new()
+        .prefix("acceptance-tests-")
+        .tempdir_in(scratch)
+        .map_err(|e| (outcomes.clone(), StageRunError::Internal(anyhow!(e))))?;
+    let original = tmp.path().join("base");
+    let candidate = tmp.path().join("candidate");
+
+    let cleanup = || {
+        let _ = git_out_in(
+            repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &candidate.to_string_lossy(),
+            ],
+        );
+        let _ = git_out_in(
+            repo,
+            &["worktree", "remove", "--force", &original.to_string_lossy()],
+        );
+        let _ = git_out_in(repo, &["worktree", "prune"]);
+    };
+
+    if let Err(e) = git_out_in(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &original.to_string_lossy(),
+            base,
+        ],
+    ) {
+        cleanup();
+        return Err((outcomes, StageRunError::Internal(e)));
+    }
+    if let Err(e) = git_out_in(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &candidate.to_string_lossy(),
+            head,
+        ],
+    ) {
+        cleanup();
+        return Err((outcomes, StageRunError::Internal(e)));
+    }
+
+    let Ok(cand_lock) = lockfile(&candidate, ".") else {
+        cleanup();
+        return Err((
+            outcomes,
+            StageRunError::CommandFailed(
+                "Named acceptance tests (`[check:test/<name>]`) require a Cargo workspace with tracked root `Cargo.toml` and `Cargo.lock`."
+                    .to_owned(),
+            ),
+        ));
+    };
+    if git_out_in(
+        &candidate,
+        &["ls-files", "--error-unmatch", "--", "Cargo.lock"],
+    )
+    .is_err()
+        || git_out_in(
+            &candidate,
+            &["ls-files", "--error-unmatch", "--", "Cargo.toml"],
+        )
+        .is_err()
+    {
+        cleanup();
+        return Err((
+            outcomes,
+            StageRunError::CommandFailed(
+                "Named acceptance tests (`[check:test/<name>]`) require tracked root `Cargo.toml` and `Cargo.lock`."
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    // Resolve any Nix development shell strictly from the clean detached `base`
+    // worktree and fail closed if the candidate changed, removed, or introduced it.
+    let base_shell_res = lockfile(&original, ".").and_then(|bl| locked_shell(&original, &bl));
+    let nix_shell: Option<PathBuf> = match base_shell_res {
+        Ok(base_selected) => {
+            let cand_selected = match locked_shell(&candidate, &cand_lock) {
+                Ok(sel) => sel,
+                Err(_) => {
+                    cleanup();
+                    return Err((
+                        outcomes,
+                        StageRunError::Internal(anyhow!(
+                            "The candidate removed or broke the locked Nix development shell."
+                        )),
+                    ));
+                }
+            };
+            let flake_nix_rel = base_selected.join("flake.nix");
+            let flake_lock_rel = base_selected.join("flake.lock");
+            let diff_shell = match git_out_in(
+                repo,
+                &[
+                    "diff",
+                    "--name-only",
+                    base,
+                    head,
+                    "--",
+                    &flake_nix_rel.to_string_lossy(),
+                    &flake_lock_rel.to_string_lossy(),
+                ],
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    cleanup();
+                    return Err((outcomes, StageRunError::Internal(e)));
+                }
+            };
+            if cand_selected != base_selected || !diff_shell.is_empty() {
+                cleanup();
+                return Err((
+                    outcomes,
+                    StageRunError::Internal(anyhow!(
+                        "The candidate changed the selected Nix development shell."
+                    )),
+                ));
+            }
+            Some(original.join(&base_selected))
+        }
+        Err(_) => {
+            if locked_shell(&candidate, &cand_lock).is_ok() {
+                cleanup();
+                return Err((
+                    outcomes,
+                    StageRunError::Internal(anyhow!(
+                        "The candidate introduced a Nix development shell."
+                    )),
+                ));
+            }
+            None
+        }
+    };
+
+    let mut cand_env = env.clone();
+    cand_env.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        tmp.path().join("target").to_string_lossy().into_owned(),
+    );
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            cleanup();
+            return Err((outcomes, StageRunError::Internal(anyhow!(e))));
+        }
+    };
+
+    // Witnesses share one writable checkout, so a passing earlier test can leave behind
+    // the source of a later requested name and the next Cargo invocation will discover
+    // and run it. Compare the set of untracked compilable paths against this baseline
+    // after every witness and fail the stage the moment one appears. Ignored files are
+    // deliberately included: `.gitignore` is tracked, so excluding them would let a
+    // candidate ignore `tests/` and plant freely. Pre-existing untracked sources are
+    // whitelisted by the baseline rather than rejected outright.
+    let untracked_sources = |dir: &Path| -> Result<BTreeSet<String>> {
+        // Buffering the whole listing would hand a witness an easy memory exhaustion: it
+        // controls how many files exist. Stream it under a hard bound and fail closed,
+        // because an unenumerable checkout cannot be shown to be free of planted source.
+        let mut child = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(dir)
+            .args(["ls-files", "--others", "-z"])
+            .env_clear()
+            .envs(env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("git ls-files --others produced no stdout pipe"))?;
+        let out = match read_bounded(pipe, MAX_UNTRACKED_LIST_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.context(format!(
+                    "The candidate checkout holds more than {MAX_UNTRACKED_LIST_BYTES} bytes \
+                     of untracked path names, so planted witness source cannot be ruled out"
+                )));
+            }
+        };
+        let status = child.wait()?;
+        ensure!(status.success(), "git ls-files --others failed");
+        Ok(String::from_utf8_lossy(&out)
+            .split('\0')
+            .filter(|path| !path.is_empty() && is_compilable_source_path(path))
+            .map(ToOwned::to_owned)
+            .collect())
+    };
+    let baseline_sources = match untracked_sources(&candidate) {
+        Ok(paths) => paths,
+        Err(err) => {
+            cleanup();
+            return Err((outcomes, StageRunError::Internal(err)));
+        }
+    };
+    // The signed source must look identical before each witness runs, so contamination
+    // is caught at the witness that caused it rather than after the whole set has run.
+    let checkout_unchanged = |dir: &Path| -> Result<()> {
+        let rev = String::from_utf8_lossy(&git_out_in(dir, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        ensure!(
+            rev == head,
+            "Acceptance test moved the signed source commit."
+        );
+        let tracked = git_out_in(dir, &["status", "--porcelain", "--untracked-files=no"])?;
+        ensure!(
+            tracked.is_empty(),
+            "Acceptance test modified tracked source in the candidate checkout."
+        );
+        let after = untracked_sources(dir)?;
+        let planted: Vec<&str> = after
+            .difference(&baseline_sources)
+            .map(String::as_str)
+            .collect();
+        ensure!(
+            planted.is_empty(),
+            "Acceptance test left untracked source in the candidate checkout ({}), which a \
+             later witness could compile as its own test. Acceptance test witnesses must not \
+             write compilable source.",
+            planted.join(", ")
+        );
+        Ok(())
+    };
+
+    for test_name in tests {
+        let argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "acceptance-test".to_owned(),
+            test_name.clone(),
+        ];
+        let mut node = match match nix_shell.as_deref() {
+            Some(shell) => dev_command(&candidate, &cand_lock, shell, &argv),
+            None => direct_command(&candidate, &cand_lock, &argv),
+        } {
+            Ok(n) => n,
+            Err(e) => {
+                cleanup();
+                return Err((outcomes, StageRunError::Internal(e)));
+            }
+        };
+        if let Some(obj) = node.as_object_mut() {
+            obj.insert(
+                "name".into(),
+                Value::String(format!("Acceptance test `{test_name}`")),
+            );
+        }
+        match run_shards(&node, &candidate, &cand_env, 1, jobs, None) {
+            Ok(()) => {
+                // The hygiene re-check decides the row, so it runs before the row is
+                // written: a witness that left the checkout changed must not be
+                // reported as `pass` in the failure control record.
+                match checkout_unchanged(&candidate) {
+                    Ok(()) => {
+                        outcomes.insert(test_name.clone(), "pass".to_owned());
+                    }
+                    Err(err) => {
+                        outcomes.insert(test_name.clone(), "fail".to_owned());
+                        cleanup();
+                        return Err((
+                            outcomes,
+                            StageRunError::CommandFailed(format!(
+                                "Exact test `{test_name}` contaminated the candidate checkout: {err}"
+                            )),
+                        ));
+                    }
+                }
+            }
+            Err(StageRunError::CommandFailed(msg)) => {
+                outcomes.insert(test_name.clone(), "fail".to_owned());
+                cleanup();
+                return Err((outcomes, StageRunError::CommandFailed(msg)));
+            }
+            Err(StageRunError::Internal(err)) => {
+                cleanup();
+                return Err((outcomes, StageRunError::Internal(err)));
+            }
+        }
+    }
+
+    let clean_check = (|| -> Result<()> {
+        let rev_after = String::from_utf8_lossy(&git_out_in(&candidate, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        let diff_after = git_out_in(
+            &candidate,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )?;
+        ensure!(
+            rev_after == head && diff_after.is_empty(),
+            "Acceptance test changed the signed source."
+        );
+        Ok(())
+    })();
+    cleanup();
+    if let Err(err) = clean_check {
+        return Err((outcomes, StageRunError::Internal(err)));
+    }
+
+    Ok(outcomes)
+}
+
+/// Whether an untracked path left in the candidate checkout is source a later Cargo
+/// invocation could compile.
+///
+/// This is the most direct route by which one acceptance test witness could supply a
+/// later witness's missing test: automatic target discovery picks up a new
+/// `tests/<name>.rs`, and a new or rewritten manifest can declare targets outright.
+/// Artifacts that Cargo never compiles — logs, fixtures, coverage output — are not
+/// source and do not qualify. It is not the only route; see the trust boundary on
+/// [`run_acceptance_tests_in_repo`].
+pub fn is_compilable_source_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+    path.ends_with(".rs")
+        || path == "Cargo.toml"
+        || path.ends_with("/Cargo.toml")
+        || path == "build.rs"
+        || path.ends_with("/build.rs")
 }
 
 /// Returns true iff `path` is a safe dedicated test/fixture path relative to
@@ -1979,5 +2519,98 @@ mod tests {
                 assert_eq!(task.max_minutes, 30);
             }
         }
+    }
+    #[test]
+    fn only_compilable_untracked_paths_count_as_planted_witness_source() {
+        for path in [
+            "tests/generated.rs",
+            "tests/helpers/mod.rs",
+            "src/lib.rs",
+            "benches/bench.rs",
+            "examples/demo.rs",
+            "Cargo.toml",
+            "crates/inner/Cargo.toml",
+            "build.rs",
+            "crates/inner/build.rs",
+        ] {
+            assert!(
+                is_compilable_source_path(path),
+                "`{path}` is source a later witness could compile"
+            );
+        }
+        for path in [
+            "",
+            "/",
+            "target/debug/deps/x.rlib",
+            "notes.txt",
+            "fixtures/case.json",
+            "Cargo.lock",
+            "docs/rs",
+            "tests/fixture.rs.bak",
+            "coverage/lcov.info",
+            "CargoXtoml",
+        ] {
+            assert!(
+                !is_compilable_source_path(path),
+                "`{path}` is not compilable source"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_reads_reject_oversized_witness_output_instead_of_buffering_it() {
+        use std::io::Cursor;
+
+        // A terminated line at the bound is accepted whole.
+        let mut line = Vec::new();
+        let mut exact = Cursor::new({
+            let mut v = vec![b'x'; 15];
+            v.push(b'\n');
+            v
+        });
+        assert_eq!(
+            read_bounded_line(&mut exact, &mut line, 16).expect("at the bound"),
+            Some(16)
+        );
+        assert_eq!(line.len(), 16);
+
+        // An unterminated line that fills the bound is an overflow, not a short line.
+        let mut over = Cursor::new(vec![b'x'; 64]);
+        let err = read_bounded_line(&mut over, &mut line, 16).expect_err("over the bound");
+        assert!(
+            err.to_string().contains("exceeded the 16 byte bound"),
+            "unexpected error: {err}"
+        );
+
+        // End of stream is distinguishable from an empty line.
+        let mut empty = Cursor::new(Vec::new());
+        assert_eq!(
+            read_bounded_line(&mut empty, &mut line, 16).expect("eof"),
+            None
+        );
+
+        // Successive reads keep the bound per line.
+        let mut lines = Cursor::new(b"a\nb\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut lines, &mut line, 16).expect("first"),
+            Some(2)
+        );
+        assert_eq!(line, b"a\n");
+        assert_eq!(
+            read_bounded_line(&mut lines, &mut line, 16).expect("second"),
+            Some(2)
+        );
+        assert_eq!(line, b"b\n");
+
+        // The whole-stream reader refuses one byte past its bound rather than truncating.
+        assert_eq!(
+            read_bounded(Cursor::new(vec![b'y'; 16]), 16).expect("at the bound"),
+            vec![b'y'; 16]
+        );
+        let err = read_bounded(Cursor::new(vec![b'y'; 17]), 16).expect_err("over the bound");
+        assert!(
+            err.to_string().contains("exceeded the 16 byte bound"),
+            "unexpected error: {err}"
+        );
     }
 }

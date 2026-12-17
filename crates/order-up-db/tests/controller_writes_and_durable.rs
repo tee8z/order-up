@@ -2507,6 +2507,111 @@ async fn verifier_deferral_rolls_back_deadline_when_stage_change_fails() {
 }
 
 #[tokio::test]
+async fn pr_evidence_records_at_generation_isolates_one_verifier_execution() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("evidence-generation.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+
+    let head = "f".repeat(40);
+    let run = db
+        .insert_run(InsertRunRequest {
+            run_id: Some("run-evidence-generation".to_owned()),
+            issue_id: 294,
+            identifier: "LAB-294".to_owned(),
+            title: "Scope replayed evidence to its generation".to_owned(),
+            instructions: "Replay must not read a later execution's verdict".to_owned(),
+            fingerprint: "fp-294".to_owned(),
+            target_id: "order-up".to_owned(),
+            profile_hash: "ph-294".to_owned(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "checking".to_owned(),
+            initial_summary: "checking".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let gen1_result = format!(
+        r#"{{"phase":"verification","head":"{head}","passed":true,"failed_stage":null,"acceptance_tests":{{"math::mul_works":"pass"}}}}"#
+    );
+    let gen2_result = format!(
+        r#"{{"phase":"verification","head":"{head}","passed":false,"failed_stage":"unit"}}"#
+    );
+
+    for (generation, result) in [(1i64, &gen1_result), (2i64, &gen2_result)] {
+        db.record_verifier_execution(RecordVerifierExecutionRequest {
+            run_id: run.run_id.clone(),
+            attempt: 1,
+            generation,
+            identity: format!(r#"{{"head":"{head}","generation":{generation}}}"#),
+            inputs_json: format!(r#"{{"generation":{generation}}}"#),
+        })
+        .await
+        .unwrap();
+        db.record_verifier_result(run.run_id.clone(), 1, generation, result.clone())
+            .await
+            .unwrap();
+    }
+
+    // Unscoped reads are for rendering and take the newest generation.
+    let latest = db.pr_evidence_records(&run.run_id, 1, &head).await.unwrap();
+    assert_eq!(
+        latest.verifier_result.as_deref(),
+        Some(gen2_result.as_str())
+    );
+    assert_eq!(
+        latest.verifier_inputs.as_deref(),
+        Some(r#"{"generation":2}"#)
+    );
+
+    // A generation-scoped read authorizes a replay, so it must see only that execution:
+    // generation 1 must not be shadowed by generation 2's later failing verdict.
+    let scoped1 = db
+        .pr_evidence_records_at_generation(&run.run_id, 1, &head, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped1.verifier_result.as_deref(),
+        Some(gen1_result.as_str())
+    );
+    assert_eq!(
+        scoped1.verifier_inputs.as_deref(),
+        Some(r#"{"generation":1}"#)
+    );
+
+    let scoped2 = db
+        .pr_evidence_records_at_generation(&run.run_id, 1, &head, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped2.verifier_result.as_deref(),
+        Some(gen2_result.as_str())
+    );
+
+    // A generation that never ran yields no evidence rather than the newest one.
+    let scoped3 = db
+        .pr_evidence_records_at_generation(&run.run_id, 1, &head, 3)
+        .await
+        .unwrap();
+    assert!(scoped3.verifier_result.is_none());
+    assert!(scoped3.verifier_inputs.is_none());
+
+    // A different head is never satisfied by this head's evidence.
+    let other_head = "a".repeat(40);
+    let scoped_other = db
+        .pr_evidence_records_at_generation(&run.run_id, 1, &other_head, 1)
+        .await
+        .unwrap();
+    assert!(scoped_other.verifier_result.is_none());
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
 async fn verifier_results_and_executions_refuse_terminal_state_regression() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("verifier-guard.sqlite3");

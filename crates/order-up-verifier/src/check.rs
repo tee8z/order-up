@@ -1,6 +1,6 @@
 //! Credential-free isolated verifier (`order-up-expo`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use order_up_adapters::command::TokioCommandRunner;
+use order_up_adapters::verifier::{
+    is_valid_acceptance_test_name, ACCEPTANCE_TESTS_STAGE_NAME, MAX_ACCEPTANCE_TESTS,
+};
 use order_up_controller::dead_dep_items::{
     scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git, DeadDependencyItem,
 };
@@ -116,6 +119,7 @@ pub struct StageFailure {
     pub message: String,
     pub browser: Option<BTreeMap<String, i64>>,
     pub browser_error: Option<UnavailableKind>,
+    pub acceptance_tests: Option<BTreeMap<String, String>>,
     pub phase_durations_ms: BTreeMap<String, u64>,
     pub skipped_phases: Vec<String>,
 }
@@ -799,6 +803,30 @@ fn default_tier_for_stage(stage: &Value) -> &'static str {
     "full"
 }
 
+fn parse_acceptance_tests(value: &Value) -> Result<Vec<String>> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid acceptance_tests: expected array of exact test names"))?;
+    ensure!(
+        arr.len() <= MAX_ACCEPTANCE_TESTS,
+        "Invalid acceptance_tests: exceeds max {MAX_ACCEPTANCE_TESTS}"
+    );
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .filter(|s| is_valid_acceptance_test_name(s))
+            .ok_or_else(|| anyhow!("Invalid acceptance_tests entry"))?;
+        ensure!(
+            seen.insert(s.to_owned()),
+            "Duplicate acceptance_tests entry `{s}`"
+        );
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
 fn parse_expected_stages(value: &Value) -> Result<Vec<String>> {
     let arr = value
         .as_array()
@@ -963,6 +991,20 @@ pub async fn verify_request(
                 "Only a candidate phase may select one stage"
             );
             Some(s)
+        }
+    };
+
+    let acceptance_tests: Vec<String> = match request.get("acceptance_tests") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let parsed = parse_acceptance_tests(v)?;
+            if !parsed.is_empty() {
+                ensure!(
+                    phase == "verification" && req_stage.is_none() && part.is_none(),
+                    "acceptance_tests are only supported for unphased candidate verification"
+                );
+            }
+            parsed
         }
     };
 
@@ -1309,6 +1351,7 @@ pub async fn verify_request(
                     message: msg,
                     browser: None,
                     browser_error: None,
+                    acceptance_tests: None,
                     phase_durations_ms: BTreeMap::new(),
                     skipped_phases: Vec::new(),
                 }));
@@ -1361,6 +1404,7 @@ pub async fn verify_request(
                     message: msg,
                     browser: None,
                     browser_error: None,
+                    acceptance_tests: None,
                     phase_durations_ms: BTreeMap::new(),
                     skipped_phases: Vec::new(),
                 }));
@@ -1584,6 +1628,7 @@ pub async fn verify_request(
                                 message: summary,
                                 browser: None,
                                 browser_error: None,
+                                acceptance_tests: None,
                                 phase_durations_ms,
                                 skipped_phases,
                             }));
@@ -1612,6 +1657,7 @@ pub async fn verify_request(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            acceptance_tests: None,
                             phase_durations_ms,
                             skipped_phases,
                         }));
@@ -1691,6 +1737,7 @@ pub async fn verify_request(
                             message: msg,
                             browser: observations,
                             browser_error: None,
+                            acceptance_tests: None,
                             phase_durations_ms,
                             skipped_phases,
                         }));
@@ -1714,6 +1761,7 @@ pub async fn verify_request(
                         message: msg,
                         browser: None,
                         browser_error: Some(unavail.kind),
+                        acceptance_tests: None,
                         phase_durations_ms,
                         skipped_phases,
                     }));
@@ -1751,6 +1799,7 @@ pub async fn verify_request(
                         message: msg,
                         browser: observations,
                         browser_error: None,
+                        acceptance_tests: None,
                         phase_durations_ms,
                         skipped_phases,
                     }));
@@ -1772,6 +1821,62 @@ pub async fn verify_request(
             .is_empty(),
         "Gate changed tracked source"
     );
+
+    let mut acceptance_test_outcomes: BTreeMap<String, String> = BTreeMap::new();
+    if !acceptance_tests.is_empty() {
+        check_stopping()?;
+        let offset = position();
+        let started = Instant::now();
+        println!(
+            "CHECK {} ({} named test(s))",
+            ACCEPTANCE_TESTS_STAGE_NAME,
+            acceptance_tests.len()
+        );
+        let _ = std::io::stdout().flush();
+        match tasks::run_acceptance_tests_in_repo(
+            &work,
+            base,
+            &actual,
+            &acceptance_tests,
+            &environment,
+            work.parent().unwrap_or(workspace),
+            jobs,
+        ) {
+            Ok(outcomes) => {
+                acceptance_test_outcomes = outcomes;
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                phase_durations_ms.insert(ACCEPTANCE_TESTS_STAGE_NAME.to_owned(), elapsed_ms);
+            }
+            Err((outcomes, StageRunError::CommandFailed(msg))) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                phase_durations_ms.insert(ACCEPTANCE_TESTS_STAGE_NAME.to_owned(), elapsed_ms);
+                println!("{msg}");
+                let _ = std::io::stdout().flush();
+                return Ok(VerifyOutcome::StageFailed(StageFailure {
+                    stage: ACCEPTANCE_TESTS_STAGE_NAME.to_owned(),
+                    start: offset,
+                    end: position(),
+                    message: msg,
+                    browser: None,
+                    browser_error: None,
+                    acceptance_tests: (!outcomes.is_empty()).then_some(outcomes),
+                    phase_durations_ms,
+                    skipped_phases,
+                }));
+            }
+            Err((_, StageRunError::Internal(err))) => return Err(err),
+        }
+        ensure!(
+            git_text(&["rev-parse", "HEAD"])?.trim() == actual,
+            "Gate changed HEAD"
+        );
+        ensure!(
+            git_text(&["status", "--porcelain", "--untracked-files=no"])?
+                .trim()
+                .is_empty(),
+            "Gate changed tracked source"
+        );
+    }
 
     let observed = if confirm_deployed {
         Some(deployment_receipt(target_id, &actual, &data_dir.join("monitoring.toml")).await?)
@@ -1836,6 +1941,12 @@ pub async fn verify_request(
         extra.insert("browser".into(), serde_json::to_value(obs)?);
         extra.insert("browser_checkout".into(), Value::String(checkout_name));
     }
+    if !acceptance_test_outcomes.is_empty() {
+        extra.insert(
+            "acceptance_tests".into(),
+            serde_json::to_value(&acceptance_test_outcomes)?,
+        );
+    }
     Ok(VerifyOutcome::Passed(extra))
 }
 
@@ -1858,6 +1969,7 @@ async fn dispatch_main(
                     "verification-result" => Some(serde_json::json!({"control": 1})),
                     "verification-replay" => Some(serde_json::json!({"replay": 1})),
                     "regression-proof" => Some(serde_json::json!({"regression_proof": 1})),
+                    "acceptance-tests" => Some(serde_json::json!({"acceptance_tests": 1})),
                     "bootstrap-verify" => Some(serde_json::json!({"bootstrap_verify": 1})),
                     "stage-manifests" => Some(serde_json::json!({
                         "manifests": [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST]
@@ -2007,6 +2119,11 @@ pub async fn run_check_cli(inputs: &Path, workspace: &Path, data_dir: &Path) -> 
                     "browser_error".into(),
                     Value::String(kind.as_str().to_owned()),
                 );
+            }
+            if let Some(tests) = failure.acceptance_tests {
+                if let Ok(val) = serde_json::to_value(tests) {
+                    outcome.insert("acceptance_tests".into(), val);
+                }
             }
             if !failure.phase_durations_ms.is_empty() {
                 if let Ok(val) = serde_json::to_value(&failure.phase_durations_ms) {

@@ -684,6 +684,7 @@ mod tests {
                     skipped_phases: Vec::new(),
                     regression_proof: None,
                     bootstrap_verify: None,
+                    acceptance_tests: BTreeMap::new(),
                 }))),
                 StubMode::Error => Err(AdapterError::unavailable("verifier daemon restarting")),
             }

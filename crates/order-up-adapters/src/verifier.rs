@@ -55,6 +55,29 @@ pub const BROWSER_STAGE_NAME: &str = "order-up-ui-acceptance";
 /// Synthetic stage key emitted by `order-up-verifier` when `[scope].dead_dependency_items`
 /// (or `dead_dependency_items_scheduled`) fails (`LAB-172`).
 pub const DEAD_DEPENDENCY_ITEMS_STAGE_NAME: &str = "dead-dependency-items";
+/// Synthetic stage key emitted by `order-up-verifier` when named acceptance tests
+/// (`[check:test/<exact_test_name>]`) fail or do not match an exact libtest entry.
+pub const ACCEPTANCE_TESTS_STAGE_NAME: &str = "acceptance-tests";
+/// Maximum unique named acceptance tests executed per verification run.
+pub const MAX_ACCEPTANCE_TESTS: usize = 16;
+/// Maximum ASCII length of a single exact Rust libtest path in `[check:test/<name>]`.
+pub const MAX_ACCEPTANCE_TEST_NAME_LEN: usize = 128;
+
+/// Returns true iff `name` is a bounded exact Rust libtest identifier path
+/// (`^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$`).
+pub fn is_valid_acceptance_test_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_ACCEPTANCE_TEST_NAME_LEN {
+        return false;
+    }
+    name.split("::").all(|segment| {
+        let mut bytes = segment.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
 
 const SYSTEMD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SYSTEMCTL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -507,6 +530,8 @@ pub struct VerificationEvidence {
     pub regression_proof: Option<RegressionProofEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_verify: Option<BootstrapVerifyEvidence>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acceptance_tests: BTreeMap<String, String>,
 }
 
 /// Outcome of one verifier execution.
@@ -624,6 +649,87 @@ pub fn read_diagnostic_tail(
     }
 }
 
+/// A `serde_json::Value` that fails to deserialize when any JSON object repeats a key.
+///
+/// Privileged verifier records are evidence, so a duplicate field is never a harmless
+/// last-write-wins: it is two conflicting claims, and silently keeping one of them
+/// would let a failing witness be masked by a second passing entry for the same name.
+struct UniqueKeyValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeyValue {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(UniqueKeyValueVisitor)
+    }
+}
+
+struct UniqueKeyValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeyValueVisitor {
+    type Value = UniqueKeyValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON whose objects have unique keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Bool(v)))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Number(v.into())))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Number(v.into())))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(|n| UniqueKeyValue(Value::Number(n)))
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::String(v.to_owned())))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::String(v)))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueKeyValue(Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        Deserialize::deserialize(de)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut acc: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(UniqueKeyValue(item)) = acc.next_element::<UniqueKeyValue>()? {
+            items.push(item);
+        }
+        Ok(UniqueKeyValue(Value::Array(items)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut acc: A) -> Result<Self::Value, A::Error> {
+        let mut map = serde_json::Map::new();
+        while let Some((key, UniqueKeyValue(value))) = acc.next_entry::<String, UniqueKeyValue>()? {
+            if map.insert(key.clone(), value).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate object key `{key}`"
+                )));
+            }
+        }
+        Ok(UniqueKeyValue(Value::Object(map)))
+    }
+}
+
 /// Validate a bounded verifier control record against the request and exit code
 /// (`verification_result.py::read`).
 pub fn parse_control_record(
@@ -639,8 +745,12 @@ pub fn parse_control_record(
             "Missing or oversized verifier result",
         ));
     }
-    let parsed: Value = serde_json::from_slice(raw)
-        .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?;
+    // `serde_json::Value` keeps only the last of duplicate object keys, so a record
+    // could carry `{"a":"fail","a":"pass"}` and present only the passing row to every
+    // check below. Parse with a visitor that rejects a repeated key at any depth.
+    let parsed: Value = serde_json::from_slice::<UniqueKeyValue>(raw)
+        .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?
+        .0;
     let obj = parsed.as_object().ok_or_else(|| {
         AdapterError::malformed("Verifier result does not match the request or exit status")
     })?;
@@ -667,6 +777,34 @@ pub fn parse_control_record(
             ));
         }
     };
+    let requested_acceptance_tests: Vec<String> = match request.payload.get("acceptance_tests") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) if arr.len() <= MAX_ACCEPTANCE_TESTS => {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| is_valid_acceptance_test_name(s))
+                    .ok_or_else(|| {
+                        AdapterError::malformed("Invalid acceptance_tests in verifier request")
+                    })?;
+                if !seen.insert(s) {
+                    return Err(AdapterError::malformed(
+                        "Duplicate acceptance_tests in verifier request",
+                    ));
+                }
+                out.push(s.to_owned());
+            }
+            out
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid acceptance_tests in verifier request",
+            ));
+        }
+    };
+
     if exit_code == 0 {
         if failed_stage.is_some() {
             return Err(AdapterError::malformed(
@@ -685,7 +823,15 @@ pub fn parse_control_record(
             && stage_unset
             && ((request.phase == "verification" && request.part.is_none_or(|p| p == 0))
                 || (request.phase == "scheduled" && only_unset && request.part.is_none()));
-        if !request.expected_stages.contains(stage) && !allowed_dead_dep_stage {
+        let allowed_acceptance_tests_stage = stage == ACCEPTANCE_TESTS_STAGE_NAME
+            && stage_unset
+            && request.phase == "verification"
+            && request.part.is_none()
+            && !requested_acceptance_tests.is_empty();
+        if !request.expected_stages.contains(stage)
+            && !allowed_dead_dep_stage
+            && !allowed_acceptance_tests_stage
+        {
             return Err(AdapterError::malformed(
                 "Unexpected stage in verifier result",
             ));
@@ -1076,6 +1222,73 @@ pub fn parse_control_record(
         None
     };
 
+    let acceptance_tests: BTreeMap<String, String> = match obj.get("acceptance_tests") {
+        None | Some(Value::Null) => {
+            if exit_code == 0 && !requested_acceptance_tests.is_empty() {
+                return Err(AdapterError::malformed(
+                    "Missing acceptance_tests in verifier result",
+                ));
+            }
+            BTreeMap::new()
+        }
+        Some(Value::Object(map)) if map.len() <= MAX_ACCEPTANCE_TESTS => {
+            let stage_unset = request.payload.get("stage").is_none_or(Value::is_null);
+            let allowed_on_exit =
+                exit_code == 0 || failed_stage.as_deref() == Some(ACCEPTANCE_TESTS_STAGE_NAME);
+            if request.phase != "verification"
+                || request.part.is_some()
+                || !stage_unset
+                || !allowed_on_exit
+                || requested_acceptance_tests.is_empty()
+            {
+                return Err(AdapterError::malformed(
+                    "Unexpected acceptance_tests in verifier result",
+                ));
+            }
+            let requested_set: BTreeSet<&str> = requested_acceptance_tests
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let Some(outcome) = v.as_str() else {
+                    return Err(AdapterError::malformed(
+                        "Invalid acceptance_tests in verifier result",
+                    ));
+                };
+                if !is_valid_acceptance_test_name(k)
+                    || !requested_set.contains(k.as_str())
+                    || !matches!(outcome, "pass" | "fail")
+                {
+                    return Err(AdapterError::malformed(
+                        "Invalid acceptance_tests in verifier result",
+                    ));
+                }
+                if exit_code == 0 && outcome != "pass" {
+                    return Err(AdapterError::malformed(
+                        "Invalid acceptance_tests in verifier result",
+                    ));
+                }
+                out.insert(k.clone(), outcome.to_owned());
+            }
+            if exit_code == 0
+                && !requested_acceptance_tests
+                    .iter()
+                    .all(|name| out.get(name).map(String::as_str) == Some("pass"))
+            {
+                return Err(AdapterError::malformed(
+                    "Incomplete acceptance_tests in verifier result",
+                ));
+            }
+            out
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid acceptance_tests in verifier result",
+            ));
+        }
+    };
+
     Ok(VerificationEvidence {
         head: request.head.clone(),
         phase: request.phase.clone(),
@@ -1093,6 +1306,7 @@ pub fn parse_control_record(
         skipped_phases,
         regression_proof,
         bootstrap_verify,
+        acceptance_tests,
     })
 }
 
@@ -1554,6 +1768,7 @@ impl RemoteCiVerifier {
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            acceptance_tests: BTreeMap::new(),
         }))
     }
 
@@ -1579,6 +1794,7 @@ impl RemoteCiVerifier {
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            acceptance_tests: BTreeMap::new(),
         })
     }
 
@@ -3859,6 +4075,254 @@ esac
                 STAGE_FAILED_EXIT_CODE,
             ),
             Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_control_record_validates_acceptance_tests_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("acceptance.log");
+        let log_body = b"acceptance test failed\n";
+        std::fs::write(&log_path, log_body).unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+
+        let head = "a".repeat(40);
+        let mut req = VerifierRequest {
+            head: head.clone(),
+            phase: "verification".to_owned(),
+            target_id: None,
+            expected_stages: vec!["unit".to_owned()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload: serde_json::Map::new(),
+        };
+        req.payload.insert(
+            "acceptance_tests".into(),
+            json!(["math::mul_works", "save_persists"]),
+        );
+
+        let pass_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "failed_stage": null,
+            "acceptance_tests": {
+                "math::mul_works": "pass",
+                "save_persists": "pass"
+            }
+        })
+        .to_string();
+        let ev = parse_control_record(
+            pass_rec.as_bytes(),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            ev.acceptance_tests,
+            BTreeMap::from([
+                ("math::mul_works".to_owned(), "pass".to_owned()),
+                ("save_persists".to_owned(), "pass".to_owned()),
+            ])
+        );
+
+        // Missing or incomplete acceptance_tests on exit 0 must fail closed.
+        for bad in [
+            json!({
+                "head": head,
+                "phase": "verification",
+                "passed": true,
+                "failed_stage": null
+            }),
+            json!({
+                "head": head,
+                "phase": "verification",
+                "passed": true,
+                "failed_stage": null,
+                "acceptance_tests": { "math::mul_works": "pass" }
+            }),
+            json!({
+                "head": head,
+                "phase": "verification",
+                "passed": true,
+                "failed_stage": null,
+                "acceptance_tests": {
+                    "math::mul_works": "pass",
+                    "save_persists": "fail"
+                }
+            }),
+            json!({
+                "head": head,
+                "phase": "verification",
+                "passed": true,
+                "failed_stage": null,
+                "acceptance_tests": {
+                    "math::mul_works": "pass",
+                    "save_persists": "pass",
+                    "unrequested_test": "pass"
+                }
+            }),
+        ] {
+            let raw = bad.to_string();
+            assert!(
+                matches!(
+                    parse_control_record(
+                        raw.as_bytes(),
+                        &mut log_file,
+                        0,
+                        log_body.len() as u64,
+                        &req,
+                        0,
+                    ),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected rejection for {raw}"
+            );
+        }
+
+        // Conflicting duplicate evidence must be rejected outright, not collapsed to the
+        // last value. Built from raw bytes because `json!` and `serde_json::Value` both
+        // drop the earlier entry before `parse_control_record` could ever see it.
+        let prefix = r#"{"head":""#.to_owned() + &head + r#"","phase":"verification","#;
+        for raw in [
+            // A duplicate witness name: "fail" then "pass" for the same test.
+            prefix.clone()
+                + r#""passed":true,"failed_stage":null,"acceptance_tests":{"math::mul_works":"fail","math::mul_works":"pass","save_persists":"pass"}}"#,
+            // A duplicate evidence field.
+            prefix.clone()
+                + r#""passed":true,"failed_stage":null,"acceptance_tests":{"math::mul_works":"pass","save_persists":"pass"},"acceptance_tests":{"math::mul_works":"pass","save_persists":"pass"}}"#,
+            // A duplicate top-level verdict.
+            prefix.clone()
+                + r#""passed":false,"passed":true,"failed_stage":null,"acceptance_tests":{"math::mul_works":"pass","save_persists":"pass"}}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_control_record(
+                        raw.as_bytes(),
+                        &mut log_file,
+                        0,
+                        log_body.len() as u64,
+                        &req,
+                        0,
+                    ),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected duplicate-key rejection for {raw}"
+            );
+        }
+
+        // Synthetic `acceptance-tests` failure stage is allowed when requested.
+        let fail_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": false,
+            "failed_stage": ACCEPTANCE_TESTS_STAGE_NAME,
+            "output_start": 0,
+            "output_end": log_body.len(),
+            "acceptance_tests": {
+                "math::mul_works": "pass",
+                "save_persists": "fail"
+            }
+        })
+        .to_string();
+        let failed = parse_control_record(
+            fail_rec.as_bytes(),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req,
+            STAGE_FAILED_EXIT_CODE,
+        )
+        .unwrap();
+        assert_eq!(
+            failed.failed_stage.as_deref(),
+            Some(ACCEPTANCE_TESTS_STAGE_NAME)
+        );
+        assert_eq!(
+            failed
+                .acceptance_tests
+                .get("save_persists")
+                .map(String::as_str),
+            Some("fail")
+        );
+
+        // Unrequested `acceptance-tests` failure stage must be rejected.
+        let mut req_none = req.clone();
+        req_none.payload.remove("acceptance_tests");
+        assert!(matches!(
+            parse_control_record(
+                fail_rec.as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_none,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // Duplicate entries in requested `acceptance_tests` must be rejected.
+        let mut req_dup = req.clone();
+        req_dup.payload.insert(
+            "acceptance_tests".into(),
+            json!(["math::mul_works", "math::mul_works"]),
+        );
+        assert!(matches!(
+            parse_control_record(
+                pass_rec.as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req_dup,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // `acceptance_tests` map on a non-`acceptance-tests` failed_stage must be rejected.
+        let fail_unit_with_tests = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": false,
+            "failed_stage": "unit",
+            "output_start": 0,
+            "output_end": log_body.len(),
+            "acceptance_tests": { "math::mul_works": "pass" }
+        })
+        .to_string();
+        assert!(matches!(
+            parse_control_record(
+                fail_unit_with_tests.as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn acceptance_test_name_validation_matches_rust_libtest_paths() {
+        assert!(is_valid_acceptance_test_name("mul_works"));
+        assert!(is_valid_acceptance_test_name("math::tests::mul_works_2"));
+        assert!(is_valid_acceptance_test_name("_private::test_a"));
+        assert!(!is_valid_acceptance_test_name(""));
+        assert!(!is_valid_acceptance_test_name("123bad"));
+        assert!(!is_valid_acceptance_test_name("a::"));
+        assert!(!is_valid_acceptance_test_name("::a"));
+        assert!(!is_valid_acceptance_test_name("a:b"));
+        assert!(!is_valid_acceptance_test_name("a-b"));
+        assert!(!is_valid_acceptance_test_name("a b"));
+        assert!(!is_valid_acceptance_test_name(
+            &"a".repeat(MAX_ACCEPTANCE_TEST_NAME_LEN + 1)
         ));
     }
 }

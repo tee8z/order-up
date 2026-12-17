@@ -53,17 +53,67 @@ Put the check key at the end of the same line.
 
 ```text
 [AC-mul] Multiply two integers correctly [check:verification/unit]
+[AC-exact] Multiply two integers with an exact unit test [check:test/math::mul_works]
 [AC-save] Display the saved value after reload [check:browser/save]
 [AC-docs] Document the change
 ```
 
-Use `quick/<stage>`, `verification/<stage>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
-Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and check key.
+Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
+Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and stage/criterion key.
+For `test/<exact_test_name>`, use an exact Rust libtest path (`foo` or `mod::foo`, up to 128 ASCII identifier characters).
+Named tests require a Rust workspace with tracked `Cargo.toml` and `Cargo.lock` files at its root.
+After the verification stages pass, the local verifier runs up to 16 unique named tests.
+Cargo and libtest must confirm that each name matches exactly one test, which must run and pass.
+Missing, ignored, ambiguous, or failing named tests fail the `acceptance-tests` verification stage.
+On remote CI, `test/<exact_test_name>` does not run locally and reports `NO_EVIDENCE`.
 The PR shows up to 64 IDs with the recorded check result for the verified commit.
 Local stages inherit their round result. Skipped stages show `NOT_RUN`.
 Missing records show `NO_EVIDENCE`. Missing links show `UNMAPPED`.
 The controller omits private task prose. Reviewers still assess whether each check exercises its criterion.
 Existing tasks without links get a manual coverage reminder. Publication rules stay unchanged.
+
+### What a named test witness proves
+
+A `PASS` row for `test/<exact_test_name>` states that, in a detached worktree at the
+candidate head, the name resolved to exactly one non-ignored test under the standard
+libtest harness, and that libtest reported it as the single passing test of that run.
+That is evidence against an absent, renamed, ignored, duplicated or failing test.
+
+All of a run's witnesses share one writable checkout and build directory. After each
+witness, Order Up re-checks that the checkout still matches the signed commit: a moved
+`HEAD`, a modified tracked file, or a new untracked path Cargo could compile — a
+`tests/<name>.rs`, a manifest, a `build.rs` — fails the stage and names the test that
+left it. Ignored files count, because `.gitignore` is itself tracked.
+
+That re-check is hygiene, not isolation, and it is worth being precise about which one.
+It catches a witness that mutates the checkout naively — the shape an honest candidate's
+bug takes. It is not a boundary against a candidate written to defeat it, because
+witnesses run unsandboxed and hold write access to more than the paths it inspects:
+
+- The shared Cargo target directory. A witness can replace the compiled test binary in
+  `deps/` at its own `current_exe()` path; the next witness's build sees a fresh
+  fingerprint, skips `rustc`, and runs whatever is there. No recompilation, and nothing
+  in the checkout changes.
+- The checkout's Git metadata. `update-index --assume-unchanged` (or `--skip-worktree`)
+  on a tracked test file, or repointing the worktree's gitdir at a decoy, leaves `HEAD`,
+  `status` and the untracked listing all clean while Cargo builds the edited tree.
+- Paths `git ls-files --others` does not descend into or follow — a nested `.git` inside
+  `tests/<name>/`, or a `tests/<name>` symlink into the parent temporary directory —
+  both of which Cargo still discovers and compiles.
+- Configuration Cargo reads from outside the checkout. A `.cargo/config.toml` in the
+  parent directory can set a target `runner` or an `rustc-wrapper` that fabricates the
+  listing and the result without any test existing at all.
+- A tracked `build.rs` generating a test from a fixture an earlier witness wrote, which
+  the source filter does not read as source.
+
+Only the last of these needs the candidate's tracked code to cooperate.
+
+The verdict itself is likewise uncovered: it is read from the test process's own standard
+output, which a registered test can write directly before exiting successfully, without
+the assertion that follows ever running. Closing these paths means running witnesses
+under a real sandbox and taking the verdict from a trusted execution boundary. Until
+then, treat a witness as a coverage check on an honest candidate, not as a sandbox: a
+reviewer still reads the test.
 
 ## Recover a sandbox verification
 
@@ -104,3 +154,26 @@ Each `/builder/api/events` event replaces the first page. The server budgets
 256 KiB including UTF-8 framing. Reconnect with `Last-Event-ID` to skip an
 unchanged page. On HTTP 410 fetch a snapshot and reconnect without a cursor.
 If the stream fails, the plugin polls snapshots until it can reconnect.
+
+## Check diff-scoped mutation coverage
+
+Each local verification stage receives `KITCHEN_BASE` (the frozen base commit) and `KITCHEN_DIFF` (a read-only unified diff relative to `cwd` between base and candidate).
+For high-risk Rust crates or modules, you can opt into a diff-scoped `cargo-mutants` stage in `.order-up.toml` so mutations only run against changed lines:
+
+```toml
+[stages.mutants-diff]
+name = "Diff-scoped mutation check"
+trigger = ["verification"]
+paths = ["crates/core/src/**"]
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 8
+argv = [
+  "sh", "-c",
+  "set -eu; test -s \"${KITCHEN_DIFF:-}\" || exit 0; out=\"$(mktemp -d)\"; trap 'rm -rf \"$out\"' EXIT; env -u CARGO_TARGET_DIR cargo mutants -p my-core --in-diff \"$KITCHEN_DIFF\" --jobs \"${CARGO_BUILD_JOBS:-2}\" --output \"$out\""
+]
+```
+
+Ensure `cargo-mutants` is available in the stage's environment (or wrap the command with `nix develop --no-update-lock-file --command`).
+Keep `paths` and `-p` scoped to critical crates, or use `trigger = ["extended"]` to run diff-scoped mutations outside routine PR verification.
+Updating `.order-up.toml` requires a separately reviewed CI policy PR; see [Land a reviewed CI policy update](operations.md#land-a-reviewed-ci-policy-update).

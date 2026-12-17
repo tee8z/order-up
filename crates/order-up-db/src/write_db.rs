@@ -1559,7 +1559,22 @@ impl OrderUpWriteDb {
         head: &str,
     ) -> order_up_core::Result<crate::controller_store::PrEvidenceRecords> {
         self.controller
-            .pr_evidence_records(self.db.readers(), run_id, attempt, head)
+            .pr_evidence_records(self.db.readers(), run_id, attempt, head, None)
+            .await
+    }
+
+    /// Like [`Self::pr_evidence_records`], but restricted to one verifier execution
+    /// generation. Use this when the result authorizes an action rather than a
+    /// rendering, so a later generation's evidence cannot stand in for this one.
+    pub async fn pr_evidence_records_at_generation(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+        generation: i64,
+    ) -> order_up_core::Result<crate::controller_store::PrEvidenceRecords> {
+        self.controller
+            .pr_evidence_records(self.db.readers(), run_id, attempt, head, Some(generation))
             .await
     }
 
