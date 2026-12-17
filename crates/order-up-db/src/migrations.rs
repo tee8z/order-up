@@ -1430,7 +1430,10 @@ mod tests {
             .collect();
         assert_eq!(
             ups,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25]
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25,
+                26
+            ]
         );
         for v in ups {
             assert!(reversible(v), "migration {v} must have a .down.sql");

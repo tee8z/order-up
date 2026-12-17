@@ -105,6 +105,19 @@ impl AppState {
                     rows: None,
                     detail: p.utilization_unavailable,
                 });
+                sources.push(SourceStatus {
+                    name: "worker_job_observations",
+                    status: if p.worker_job_observations.observations > 0 {
+                        "ok"
+                    } else {
+                        "empty"
+                    },
+                    rows: Some(p.worker_job_observations.observations),
+                    detail: p
+                        .worker_job_observations
+                        .truncated
+                        .then_some("job observation scan truncated"),
+                });
                 Some(p)
             }
             Err(error) => {

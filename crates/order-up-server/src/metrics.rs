@@ -74,6 +74,7 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
         phase_summary,
         loop_guard_summary,
         autonomy_report,
+        job_obs_totals,
     ) = tokio::join!(
         state.db.is_ready(),
         state.db.runs_overview(now_unix),
@@ -88,6 +89,7 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
         state.db.summarize_phase_telemetry(None),
         state.db.summarize_loop_guard_events(),
         state.db.verified_autonomy(&target_repos, 30, None, now),
+        order_up_db::controller_events::summarize_job_observation_totals(state.db.readers()),
     );
     let (active_runs, needs_call_runs, closed_runs) = match overview {
         Ok(o) => (o.active_count, o.needs_call_count, o.closed_count),
@@ -283,6 +285,9 @@ pub async fn metrics(_actor: Actor, State(state): State<AppState>) -> Response {
     if let Some(ref remote) = board.remote {
         append_remote_cluster_metrics(&mut body, remote);
     }
+    if let Ok(ref totals) = job_obs_totals {
+        append_worker_job_observation_metrics(&mut body, totals);
+    }
     if let Ok(ref report) = autonomy_report {
         append_autonomy_metrics(&mut body, report);
     }
@@ -379,6 +384,68 @@ fn append_remote_cluster_metrics(
              # TYPE order_up_cluster_memory_quota_mib gauge\n\
              order_up_cluster_memory_quota_mib {v}\n"
         ));
+    }
+}
+
+fn append_worker_job_observation_metrics(
+    body: &mut String,
+    totals: &order_up_db::controller_events::JobObservationTotals,
+) {
+    body.push_str(&format!(
+        "# HELP order_up_worker_job_observations_total Untrusted agent-reported worker job observations recorded by kind.\n\
+         # TYPE order_up_worker_job_observations_total counter\n\
+         order_up_worker_job_observations_total{{kind=\"heavy_gate_admission\"}} {}\n\
+         order_up_worker_job_observations_total{{kind=\"runner_result\"}} {}\n\
+         order_up_worker_job_observations_total{{kind=\"work_split\"}} {}\n\
+         # HELP order_up_worker_heavy_gate_admissions_total Worker heavy-gate admission observations by outcome.\n\
+         # TYPE order_up_worker_heavy_gate_admissions_total counter\n\
+         order_up_worker_heavy_gate_admissions_total{{outcome=\"admitted\"}} {}\n\
+         order_up_worker_heavy_gate_admissions_total{{outcome=\"timed_out\"}} {}\n\
+         order_up_worker_heavy_gate_admissions_total{{outcome=\"denied\"}} {}\n\
+         # HELP order_up_worker_heavy_gate_wait_ms_total Total worker heavy-gate queue wait time in milliseconds.\n\
+         # TYPE order_up_worker_heavy_gate_wait_ms_total counter\n\
+         order_up_worker_heavy_gate_wait_ms_total {}\n\
+         # HELP order_up_worker_work_split_ms_total Total worker time split across observed, managed, and idle buckets in milliseconds (distinct from runner durations).\n\
+         # TYPE order_up_worker_work_split_ms_total counter\n\
+         order_up_worker_work_split_ms_total{{bucket=\"observed\"}} {}\n\
+         order_up_worker_work_split_ms_total{{bucket=\"managed\"}} {}\n\
+         order_up_worker_work_split_ms_total{{bucket=\"idle\"}} {}\n",
+        totals.heavy_gate_total(),
+        totals.runner_results_total,
+        totals.work_split_samples,
+        totals.heavy_gate_admitted,
+        totals.heavy_gate_timed_out,
+        totals.heavy_gate_denied,
+        totals.heavy_gate_wait_ms,
+        totals.work_split_observed_ms,
+        totals.work_split_managed_ms,
+        totals.work_split_idle_ms,
+    ));
+    if !totals.runners.is_empty() {
+        body.push_str(
+            "# HELP order_up_worker_runner_results_total Untrusted worker runner results by runner and outcome.\n\
+             # TYPE order_up_worker_runner_results_total counter\n",
+        );
+        for row in &totals.runners {
+            let runner = escape_prom_label(&row.runner);
+            let outcome = escape_prom_label(&row.outcome);
+            body.push_str(&format!(
+                "order_up_worker_runner_results_total{{runner=\"{runner}\",outcome=\"{outcome}\"}} {}\n",
+                row.count
+            ));
+        }
+        body.push_str(
+            "# HELP order_up_worker_runner_duration_ms_total Untrusted worker runner execution duration in milliseconds by runner and outcome.\n\
+             # TYPE order_up_worker_runner_duration_ms_total counter\n",
+        );
+        for row in &totals.runners {
+            let runner = escape_prom_label(&row.runner);
+            let outcome = escape_prom_label(&row.outcome);
+            body.push_str(&format!(
+                "order_up_worker_runner_duration_ms_total{{runner=\"{runner}\",outcome=\"{outcome}\"}} {}\n",
+                row.duration_ms
+            ));
+        }
     }
 }
 
@@ -578,6 +645,69 @@ mod tests {
         assert!(
             out.contains(
                 "order_up_nightly_last_run_timestamp_seconds{target=\"bad\\\"line\\n\\\\target\"} 1765550123\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn append_worker_job_observation_metrics_renders_totals_and_escapes_runner_labels() {
+        let totals = order_up_db::controller_events::JobObservationTotals {
+            heavy_gate_admitted: 3,
+            heavy_gate_timed_out: 1,
+            heavy_gate_denied: 0,
+            heavy_gate_wait_ms: 420,
+            work_split_samples: 2,
+            work_split_observed_ms: 100,
+            work_split_managed_ms: 900,
+            work_split_idle_ms: 50,
+            runner_results_total: 3,
+            runners: vec![
+                order_up_db::controller_events::RunnerOutcomeTotal {
+                    runner: "heavy".into(),
+                    outcome: "failed".into(),
+                    count: 2,
+                    duration_ms: 900,
+                },
+                order_up_db::controller_events::RunnerOutcomeTotal {
+                    runner: "bad\"line\n\\runner".into(),
+                    outcome: "passed".into(),
+                    count: 1,
+                    duration_ms: 50,
+                },
+            ],
+        };
+        let mut out = String::new();
+        append_worker_job_observation_metrics(&mut out, &totals);
+        assert!(
+            out.contains(
+                "order_up_worker_job_observations_total{kind=\"heavy_gate_admission\"} 4\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("order_up_worker_heavy_gate_wait_ms_total 420\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("order_up_worker_work_split_ms_total{bucket=\"managed\"} 900\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "order_up_worker_runner_results_total{runner=\"heavy\",outcome=\"failed\"} 2\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "order_up_worker_runner_duration_ms_total{runner=\"heavy\",outcome=\"failed\"} 900\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "order_up_worker_runner_results_total{runner=\"bad\\\"line\\n\\\\runner\",outcome=\"passed\"} 1\n"
             ),
             "{out}"
         );
