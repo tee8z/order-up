@@ -188,6 +188,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/events", post(api::ingest_controller_events))
         .route("/api/v1/events/tokens", post(api::mint_observer_token))
+        .route("/api/v1/job-events", post(api::ingest_job_events))
         .route("/api/v1/job-events/bind-thread", post(api::bind_job_thread))
         .route("/api/v1/intervals", get(api::query_intervals))
         .route("/api/v1/tests", get(api::tests_health))
@@ -350,17 +351,7 @@ async fn write_security_guard(
         && *request.method() == Method::POST
         && headers.contains_key(header::AUTHORIZATION)
     {
-        let token = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| {
-                let (scheme, rest) = raw.split_once(' ')?;
-                scheme
-                    .eq_ignore_ascii_case("bearer")
-                    .then(|| rest.trim())
-                    .filter(|t| !t.is_empty())
-            });
-        let Some(token) = token else {
+        let Some(token) = extract_bearer_token(headers) else {
             state.metrics.inc_rejected_csrf();
             return (
                 StatusCode::FORBIDDEN,
@@ -380,6 +371,43 @@ async fn write_security_guard(
             Ok(None) => {
                 state.metrics.inc_rejected_csrf();
                 return (StatusCode::FORBIDDEN, "unknown or revoked observer token\n")
+                    .into_response();
+            }
+            Err(_) => {
+                state.metrics.inc_errors();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to verify observer token\n",
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if path == "/api/v1/job-events" && *request.method() == Method::POST {
+        let Some(token) = extract_bearer_token(headers) else {
+            state.metrics.inc_rejected_csrf();
+            return (
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid Authorization bearer header for job events\n",
+            )
+                .into_response();
+        };
+        match order_up_db::controller_events::resolve_observer_token(state.db.readers(), token)
+            .await
+        {
+            Ok(Some(scope)) => {
+                request
+                    .extensions_mut()
+                    .insert(VerifiedObserverScope(scope));
+                return next.run(request).await;
+            }
+            Ok(None) => {
+                state.metrics.inc_rejected_csrf();
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "unknown or revoked observer token\n",
+                )
                     .into_response();
             }
             Err(_) => {
@@ -417,6 +445,19 @@ async fn write_security_guard(
     }
 
     next.run(request).await
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let (scheme, rest) = raw.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then(|| rest.trim())
+                .filter(|t| !t.is_empty())
+        })
 }
 
 /// Loopback-only + non-simple header (+ optional runtime token) guard for `/api/v1/*` writes.

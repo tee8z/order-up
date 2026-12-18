@@ -15,7 +15,7 @@ use order_up_core::OrderUpError;
 use order_up_db::OrderLookup;
 use serde::{Deserialize, Serialize};
 
-use crate::actor::{Actor, EventCaller};
+use crate::actor::{Actor, EventCaller, VerifiedObserverScope};
 use crate::signals::collect_signals;
 use crate::state::AppState;
 
@@ -2755,6 +2755,343 @@ pub async fn mint_observer_token(
         .await
     {
         Ok(minted) => json_ok(minted),
+        Err(err) => api_write_error(&state, &err),
+    }
+}
+
+const MAX_DIRECT_JOB_EVENTS_BATCH: usize = 256;
+const MAX_DIRECT_SCOPE_FIELD_CHARS: usize = 256;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectJobEventsBatch {
+    events: Vec<DirectJobEventItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectJobEventItem {
+    scope: DirectJobEventScope,
+    seq: u64,
+    #[serde(default)]
+    kind: Option<String>,
+    payload: serde_json::Value,
+    #[serde(default)]
+    observed_at: Option<DirectObservedAt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectJobEventScope {
+    kitchen: String,
+    run: String,
+    session: String,
+    attempt: DirectAttemptId,
+    #[serde(default)]
+    repository: Option<String>,
+    project: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DirectAttemptId {
+    Number(i64),
+    Text(String),
+}
+
+impl DirectAttemptId {
+    fn parse(&self) -> Result<(String, Option<i64>), order_up_db::controller_events::EventError> {
+        use order_up_db::controller_events::EventError;
+        match self {
+            Self::Number(n) => {
+                if *n < 0 {
+                    return Err(EventError::Invalid("scope.attempt must be >= 0".to_owned()));
+                }
+                Ok((n.to_string(), Some(*n)))
+            }
+            Self::Text(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > MAX_DIRECT_SCOPE_FIELD_CHARS
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(EventError::Invalid(
+                        "scope.attempt must be a non-empty printable string".to_owned(),
+                    ));
+                }
+                let numeric = match trimmed.parse::<i64>() {
+                    Ok(n) if n < 0 => {
+                        return Err(EventError::Invalid("scope.attempt must be >= 0".to_owned()));
+                    }
+                    Ok(n) => Some(n),
+                    Err(_) => None,
+                };
+                Ok((trimmed.to_owned(), numeric))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DirectObservedAt {
+    EpochSeconds(i64),
+    Rfc3339(String),
+}
+
+impl DirectObservedAt {
+    fn to_unix_ns(&self) -> Result<i64, order_up_db::controller_events::EventError> {
+        use order_up_db::controller_events::EventError;
+        match self {
+            Self::EpochSeconds(secs) => {
+                if *secs <= 0 {
+                    return Err(EventError::Invalid(
+                        "observed_at epoch seconds must be positive".to_owned(),
+                    ));
+                }
+                secs.checked_mul(1_000_000_000)
+                    .ok_or_else(|| EventError::Invalid("observed_at timestamp overflow".to_owned()))
+            }
+            Self::Rfc3339(raw) => {
+                let parsed = time::OffsetDateTime::parse(
+                    raw.trim(),
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .map_err(|err| {
+                    EventError::Invalid(format!("invalid observed_at RFC3339 timestamp: {err}"))
+                })?;
+                let nanos = parsed.unix_timestamp_nanos();
+                if nanos <= 0 || nanos > i64::MAX as i128 {
+                    return Err(EventError::Invalid(
+                        "observed_at timestamp out of range".to_owned(),
+                    ));
+                }
+                Ok(nanos as i64)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DirectJobEventsAck {
+    ok: bool,
+    accepted: usize,
+    deduplicated: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    conflicts: usize,
+    acked_seqs: Vec<u64>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn validate_direct_scope_str(
+    raw: &str,
+    field: &str,
+) -> Result<String, order_up_db::controller_events::EventError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_DIRECT_SCOPE_FIELD_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(order_up_db::controller_events::EventError::Invalid(
+            format!("{field} must be a non-empty printable string"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// `POST /api/v1/job-events` — direct scoped HTTP ingestion of `job_observation`
+/// batches from in-cluster `buzz-acp` sandboxes (eliminates the `buzz-job-receiver`
+/// relay sidecar).
+pub async fn ingest_job_events(
+    VerifiedObserverScope(scope): VerifiedObserverScope,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    use order_up_db::controller_events::{AckStatus, EventError, SCHEMA_VERSION};
+
+    let Some(writer) = state.writer.as_ref() else {
+        return read_only_api_response();
+    };
+    let batch: DirectJobEventsBatch = match serde_json::from_slice(&body) {
+        Ok(batch) => batch,
+        Err(err) => return event_error_response(EventError::Malformed(err.to_string())),
+    };
+    if batch.events.is_empty() {
+        return event_error_response(EventError::Invalid("the batch has no events".to_owned()));
+    }
+    if batch.events.len() > MAX_DIRECT_JOB_EVENTS_BATCH {
+        return event_error_response(EventError::TooLarge(format!(
+            "{} events exceed the {MAX_DIRECT_JOB_EVENTS_BATCH}-event cap",
+            batch.events.len()
+        )));
+    }
+
+    let fallback_now_ns = state
+        .now()
+        .unix_timestamp_nanos()
+        .clamp(1, i64::MAX as i128) as i64;
+    let mut envelopes = Vec::with_capacity(batch.events.len());
+    let mut seqs = Vec::with_capacity(batch.events.len());
+
+    for item in batch.events {
+        let kitchen = match validate_direct_scope_str(&item.scope.kitchen, "scope.kitchen") {
+            Ok(v) => v,
+            Err(err) => return event_error_response(err),
+        };
+        let run_id = match validate_direct_scope_str(&item.scope.run, "scope.run") {
+            Ok(v) => v,
+            Err(err) => return event_error_response(err),
+        };
+        if let Err(err) = validate_direct_scope_str(&item.scope.session, "scope.session") {
+            return event_error_response(err);
+        }
+        if let Err(err) = validate_direct_scope_str(&item.scope.project, "scope.project") {
+            return event_error_response(err);
+        }
+        let (attempt_key, attempt_num) = match item.scope.attempt.parse() {
+            Ok(v) => v,
+            Err(err) => return event_error_response(err),
+        };
+        let repo = match item
+            .scope
+            .repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => match scope
+                .repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(scoped_repo) => scoped_repo.to_owned(),
+                None => {
+                    return event_error_response(EventError::Invalid(
+                        "scope.repository is required".to_owned(),
+                    ));
+                }
+            },
+        };
+        let source_time_ns = match &item.observed_at {
+            Some(ts) => match ts.to_unix_ns() {
+                Ok(ns) => ns,
+                Err(err) => return event_error_response(err),
+            },
+            None => fallback_now_ns,
+        };
+        let mut obs_map = match item.payload {
+            serde_json::Value::Object(map) => map,
+            _ => {
+                return event_error_response(EventError::Invalid(
+                    "job event payload must be a JSON object".to_owned(),
+                ));
+            }
+        };
+        if let Some(kind) = item
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match obs_map.get("kind").and_then(serde_json::Value::as_str) {
+                Some(existing) if existing != kind => {
+                    return event_error_response(EventError::Invalid(format!(
+                        "job event kind `{kind}` disagrees with payload.kind `{existing}`"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    obs_map.insert(
+                        "kind".to_owned(),
+                        serde_json::Value::String(kind.to_owned()),
+                    );
+                }
+            }
+        }
+        if obs_map
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return event_error_response(EventError::Invalid(
+                "job event kind is required".to_owned(),
+            ));
+        }
+
+        let source_event_id = format!("job-event:{run_id}:{attempt_key}:{}", item.seq);
+        let mut envelope = serde_json::Map::new();
+        envelope.insert(
+            "schema_version".to_owned(),
+            serde_json::json!(SCHEMA_VERSION),
+        );
+        envelope.insert("observer".to_owned(), serde_json::json!("gate"));
+        envelope.insert("kind".to_owned(), serde_json::json!("point"));
+        envelope.insert(
+            "source_event_id".to_owned(),
+            serde_json::Value::String(source_event_id),
+        );
+        envelope.insert("kitchen_id".to_owned(), serde_json::Value::String(kitchen));
+        envelope.insert("repo".to_owned(), serde_json::Value::String(repo));
+        envelope.insert("run_id".to_owned(), serde_json::Value::String(run_id));
+        if let Some(attempt) = attempt_num {
+            envelope.insert("attempt".to_owned(), serde_json::json!(attempt));
+        }
+        envelope.insert(
+            "source_time_ns".to_owned(),
+            serde_json::json!(source_time_ns),
+        );
+        envelope.insert(
+            "payload".to_owned(),
+            serde_json::json!({
+                "job_observation": serde_json::Value::Object(obs_map),
+            }),
+        );
+        envelopes.push(serde_json::Value::Object(envelope));
+        seqs.push(item.seq);
+    }
+
+    let encoded = match serde_json::to_vec(&envelopes) {
+        Ok(bytes) => bytes,
+        Err(err) => return event_error_response(EventError::Malformed(err.to_string())),
+    };
+    let events = match order_up_db::controller_events::decode_batch(&encoded) {
+        Ok(events) => events,
+        Err(err) => return event_error_response(err),
+    };
+    for event in &events {
+        if let Err(err) = event.authorize(&scope) {
+            return event_error_response(err);
+        }
+    }
+
+    state.metrics.inc_writes();
+    match writer
+        .ingest_controller_events(scope.kitchen_id, events)
+        .await
+    {
+        Ok(ack) => {
+            let mut acked_seqs = Vec::with_capacity(ack.events.len());
+            for (seq, event_ack) in seqs.into_iter().zip(ack.events.iter()) {
+                if matches!(event_ack.status, AckStatus::Accepted | AckStatus::Duplicate)
+                    && event_ack.job_observation_stored
+                    && !acked_seqs.contains(&seq)
+                {
+                    acked_seqs.push(seq);
+                }
+            }
+            json_ok(DirectJobEventsAck {
+                ok: true,
+                accepted: ack.accepted,
+                deduplicated: ack.duplicates,
+                conflicts: ack.conflicts,
+                acked_seqs,
+            })
+        }
         Err(err) => api_write_error(&state, &err),
     }
 }

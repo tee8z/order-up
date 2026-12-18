@@ -13,13 +13,17 @@
 //! never receives the job-controller signing key or signed grant tag.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use order_up_adapters::buzz::{bind_job_events, BuzzJobEventsConfig, JobBindInput};
+use order_up_adapters::buzz::{
+    bind_job_events, BuzzJobEventsConfig, DirectSandboxManagerClient,
+    HttpDirectSandboxManagerClient, JobBindInput,
+};
 use order_up_adapters::command::CommandRunner;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{expand_tilde, BuzzPaseoAgentEntry, ControllerConfig};
@@ -210,7 +214,45 @@ pub fn expand_job_events_config(cfg: &BuzzJobEventsConfig) -> BuzzJobEventsConfi
     out.receiver_cli_path = expand_tilde(&cfg.receiver_cli_path);
     out.state_dir = expand_tilde(&cfg.state_dir);
     out.key_file = expand_tilde(&cfg.key_file);
+    out.sandbox_manager_token_file = cfg.sandbox_manager_token_file.as_deref().map(expand_tilde);
     out
+}
+
+/// Build an HTTP [`DirectSandboxManagerClient`] if `sandbox_manager_url` is configured.
+pub fn build_direct_sandbox_manager_client(
+    cfg: &BuzzJobEventsConfig,
+) -> Result<Option<Arc<dyn DirectSandboxManagerClient>>> {
+    let expanded = expand_job_events_config(cfg);
+    if !expanded.uses_direct_sandbox_manager() {
+        return Ok(None);
+    }
+    expanded.validate()?;
+    let url = expanded
+        .sandbox_manager_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("sandbox_manager_url missing"))?;
+    let token_file = expanded
+        .sandbox_manager_token_file
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("sandbox_manager_token_file missing"))?;
+    let client = HttpDirectSandboxManagerClient::new(url, token_file, expanded.bind_timeout())?;
+    Ok(Some(Arc::new(client)))
+}
+
+/// Compute a 64-hex `thread_root` for a direct sandbox manager job launch: reuses a
+/// valid 64-hex resume root when recovering the same Buzz thread, otherwise hashes
+/// `(run_id, attempt, session_uuid)` deterministically.
+pub fn direct_job_thread_root(
+    run_id: &str,
+    attempt: i64,
+    session_uuid: Uuid,
+    resume_root: Option<&str>,
+) -> String {
+    if let Some(root) = resume_root.map(str::trim).filter(|r| is_hex64(r)) {
+        return root.to_owned();
+    }
+    let preimage = format!("order-up-direct-job:{run_id}:{attempt}:{session_uuid}");
+    hex::encode(Sha256::digest(preimage.as_bytes()))
 }
 
 /// Resolve `(agent_pubkey, channel_id)` for a hosted `paseo-daemon` provider ID
@@ -381,6 +423,10 @@ mod tests {
             lifetime_secs: 3600,
             isolated: true,
             timeout_secs: 60,
+            sandbox_manager_url: None,
+            sandbox_manager_token_file: None,
+            ingest_url: None,
+            developer: None,
         }
     }
 
