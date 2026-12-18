@@ -430,7 +430,7 @@ sequenceDiagram
         Chef->>Cook: Start Sous Chef session
         Cook-->>Chef: Return verdict
         opt Approved for publication
-            Chef->>GH: Open draft PR at verified commit
+            Chef->>GH: Publish PR (promote ready unless auto_open_pr = false)
         end
     end
 ```
@@ -440,10 +440,12 @@ See [provider policy](../kitchen/agents.toml), [review criteria](../kitchen/revi
 
 ## Merge through The Pass
 
-Set `land` and `merge` per target in the trusted [projects registry](order-up.md).
-The defaults are `land = "forge"` and `merge = "manual"`.
+Set `land`, `merge`, `auto_open_pr`, and optional `[targets.<id>.merge.auto_bounds]` per target in the trusted [projects registry](order-up.md).
+The defaults are `land = "forge"`, `merge = "manual"`, and `auto_open_pr = true`.
 Choose `land = "fast-forward"` for a signed Git push. Set `remote` to use plain Git without pull requests.
-Choose `merge = "review"` for automatic admission after independent review, or `merge = "approval"` and list the allowed `approvers`.
+Choose `merge = "review"` for immediate post-publish enrollment after independent review, or `merge = "approval"` and list the allowed `approvers`.
+Add `[targets.<id>.merge.auto_bounds]` with `enabled = true` to enforce all ten fail-closed auto-merge guardrails at enrollment and pre-merge.
+Omit `auto_bounds` to remain unrestricted under branch protection.
 A new head needs a new review and approval. Inspect **Calls** if signing or the remote ref check fails.
 
 The following instructions use the optional GitHub pull request integration.
@@ -481,11 +483,13 @@ Keep the previous binary and database backup together.
 Prefer the [hosted setup](buzz-paseo.md) for Paseo providers. For direct Buzz CLI delivery, add a `buzz` block instead.
 Replace the sample channel and public keys. Give each agent its own model family.
 
-For rotating read-only GitHub API access, set `GITHUB_READ_TOKEN_FILE` to the absolute path of a mounted installation token.
-Keep `github_write_enabled` off. An external issuer must replace the file atomically before expiry.
-The remote client reopens the file on every request. A missing or invalid file stops the request without falling back to environment credentials.
-Git checkouts still use their own credential helper. Keep the app's private key outside the controller.
-To rehearse landing on a hosted controller without merging, see [hosted Land Queue dry-run](hosted-land-dry-run.md).
+For rotating GitHub API access, configure mounted installation token files that an external issuer replaces atomically before expiry:
+
+- Keep `github_write_enabled` off and set `GITHUB_READ_TOKEN_FILE` to an absolute path for strictly read-only API access.
+- When `github_write_enabled` is `true`, set `GITHUB_WRITE_TOKEN_FILE` for write requests (`update_pr_body`, `mark_pr_ready`, commit statuses, merges). When `GITHUB_WRITE_TOKEN_FILE` is unset, `HttpGitHubConfig` falls back to `GITHUB_TOKEN_FILE`, then `GITHUB_READ_TOKEN_FILE`.
+- The remote client reopens each token file on every request. A missing or invalid file stops the request without falling back to environment credentials.
+- Git checkouts still use their own credential helper. Keep the app's private key outside the controller.
+- To rehearse landing on a hosted controller without merging, see [hosted Land Queue dry-run](hosted-land-dry-run.md).
 
 ```json
 {

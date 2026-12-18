@@ -10,7 +10,7 @@ Agents never inherit another agent's full conversation log. Each handoff passes 
 
 | Handoff | What crosses the boundary | Bound / reuse |
 | --- | --- | --- |
-| Pre-coding recon brief | Relevant files, step plan and `split_recommended` blast-radius flag | Cached and replayed on retry while the base commit and task fingerprint match |
+| Pre-coding recon brief | Relevant files, step plan and `split_recommended` blast-radius flag | Cached and replayed on retry while the base commit and task fingerprint match; under `[recon_policy]`, small attempt-1 tasks (< 600 trimmed chars) skip recon by default (`run_on_small_first_attempt = false`) |
 | [Advisor packet](../crates/order-up-controller/src/advisor.rs) | Checkpoint, task instructions, resolved owner decisions, failing stage, clipped error tail, prior failed attempt signatures and clipped diff | Fixed character caps per field; raw transcripts are excluded |
 | [Recovery checkpoint brief](../crates/order-up-controller/src/checkpoints.rs) | Trigger, restored file count and Git tree SHA, prior diffstat, last failure, completed steps and loop-break guidance | Strictly size-bounded so a retry starts from verified work instead of zero |
 | Review revision context | Prior attempt, commit/base SHAs, `decisions_honored` flag and structured findings | Only validated findings return to the coding agent |
@@ -60,7 +60,7 @@ The [independent review schema](../kitchen/review-schema.json) requires machine-
 
 Those typed fields drive the rest of the pipeline:
 
-- `verdict` (`pass`, `changes` or `escalate`) decides whether the change moves to draft, returns to the coder or escalates to **Calls**.
+- `verdict` (`pass`, `changes` or `escalate`) decides whether the change advances to publication, returns to the coder, or escalates to **Calls**. When `auto_open_pr` is `true`, passing runs enter `publish_queued` and promote to Open; when `false`, they pause at `ready`.
 - `test_integrity` flags weakened assertions or hardcoded special cases even when checks pass.
 - `rule_ref`, `repeat_violation` and `deterministic_check_candidate` feed [self-correction and regression-check proposals](self-correction.md).
 - `assumptions` are compared side-by-side with the coder's own disclosures in [independent review](review.md).

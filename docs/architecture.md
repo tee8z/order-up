@@ -22,19 +22,25 @@ flowchart TD
 The [local demo](../README.md#try-it-locally) reads from SQLite. Enable the controller to assign tickets, run checks and open pull requests.
 
 The [NixOS guide](nixos.md) sets up the accounts and services on a builder.
-The controller starts coding and review sessions through Paseo.
+The controller starts coding and review sessions through Paseo, dispatching stage changes immediately via `tokio::sync::Notify`.
 The Expeditor runs the repository's [verification stages](operations.md#define-checks) under a separate account.
-After verification and independent review, the controller can publish the draft pull request.
+After verification and independent review, `auto_open_pr` (default `true`) updates PR evidence (`update_pr_body`) and promotes the PR to ready for review (`mark_pr_ready`).
+Set `auto_open_pr = false` to pause at `stage = "ready"` and publish drafts only.
 
 ## Hosted agents
 
-In the [Buzz and Paseo setup](buzz-paseo.md), each developer gets a controller alongside their Paseo daemon.
-The assistant submits a task over HTTP. The controller uses the Paseo CLI to start a session with a Buzz provider.
-The Buzz ACP bridge carries messages between the Paseo daemon and the Buzz relay. The relay delivers them to the sandbox.
+In the [Buzz and Paseo setup](buzz-paseo.md), each developer runs a controller alongside their Paseo daemon.
+The assistant submits a task over HTTP, waking `Controller::serve_with_lock` through `Notify`.
+With direct job events (`sandbox_manager_url`, `sandbox_manager_token_file`, `ingest_url`), the controller starts sandboxes via `POST /v1/jobs/start` and ingests scoped telemetry directly on `POST /api/v1/job-events`, bypassing `buzz-job-receiver`.
+Without `sandbox_manager_url`, the controller falls back to the Buzz ACP bridge and relay bind path.
 
-The coding agent opens a draft pull request before verification.
-Order Up checks the exact commit on GitHub, then asks a different model family to review the change.
+The coding agent pushes a branch and opens a draft PR.
+In remote `ForgeCi` mode, Order Up polls GitHub checks and runs cross-family review in parallel on the exact immutable `head` SHA.
+Polling uses a 10s grace period and backs off from 3s to 10s after 60s.
+The run advances only when both pass on identical `(run, attempt, head, tree)`.
 Keep `remote_ci_require_checks` enabled so missing checks fail verification.
+When `github_write_enabled` is `true`, `HttpGitHubConfig` uses `GITHUB_WRITE_TOKEN_FILE`, falling back to `GITHUB_TOKEN_FILE` or `GITHUB_READ_TOKEN_FILE`.
+`mark_pr_ready` opens the PR, and `merge = "review"` targets immediately enroll in the Land Queue under any configured `[targets.<id>.merge.auto_bounds]`.
 
 ## Visibility across controllers
 
