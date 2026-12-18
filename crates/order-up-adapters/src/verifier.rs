@@ -1675,8 +1675,14 @@ impl Verifier for KitchenCheckRunner {
 /// Polling settings for [`RemoteCiVerifier`].
 #[derive(Debug, Clone)]
 pub struct RemoteCiVerifierConfig {
-    /// Interval between GitHub check polls.
+    /// Initial interval between GitHub check polls before `backoff_after` elapses.
     pub poll_interval: Duration,
+    /// Slower poll interval used once elapsed verification wait reaches `backoff_after`.
+    /// If lower than `poll_interval`, `poll_interval` is preserved.
+    pub backoff_poll_interval: Duration,
+    /// Elapsed wait duration after which polling backs off from `poll_interval`
+    /// to `backoff_poll_interval`.
+    pub backoff_after: Duration,
     /// How long to wait for GitHub Actions / check suites to register after a push
     /// before treating an empty check list as final.
     pub initial_grace_period: Duration,
@@ -1693,11 +1699,26 @@ pub struct RemoteCiVerifierConfig {
     pub fail_fast: bool,
 }
 
+impl RemoteCiVerifierConfig {
+    /// Compute the active poll interval for a verification wait that has been
+    /// running for `elapsed`.
+    pub fn effective_poll_interval(&self, elapsed: Duration) -> Duration {
+        let initial = self.poll_interval.max(Duration::from_millis(10));
+        if elapsed >= self.backoff_after {
+            self.backoff_poll_interval.max(initial)
+        } else {
+            initial
+        }
+    }
+}
+
 impl Default for RemoteCiVerifierConfig {
     fn default() -> Self {
         Self {
-            poll_interval: Duration::from_secs(10),
-            initial_grace_period: Duration::from_secs(30),
+            poll_interval: Duration::from_secs(3),
+            backoff_poll_interval: Duration::from_secs(10),
+            backoff_after: Duration::from_secs(60),
+            initial_grace_period: Duration::from_secs(10),
             require_checks: false,
             required_actions_check: None,
             fail_fast: true,
@@ -1884,16 +1905,16 @@ impl Verifier for RemoteCiVerifier {
             };
 
         let started = Instant::now();
-        let poll_interval = self.config.poll_interval.max(Duration::from_millis(10));
         let mut last_status_line = String::new();
 
         loop {
+            let elapsed = started.elapsed();
             if cancel.is_cancelled() {
                 return Err(AdapterError::Cancelled {
                     operation: format!("remote CI verification ({repository}@{})", request.head),
                 });
             }
-            if started.elapsed() >= limits.timeout {
+            if elapsed >= limits.timeout {
                 return Err(AdapterError::Timeout {
                     operation: format!("remote CI verification ({repository}@{})", request.head),
                     timeout: limits.timeout,
@@ -1907,7 +1928,8 @@ impl Verifier for RemoteCiVerifier {
                         log_path,
                         &format!("Transient GitHub CI poll error (retrying): {err}"),
                     );
-                    let remaining = limits.timeout.saturating_sub(started.elapsed());
+                    let elapsed = started.elapsed();
+                    let remaining = limits.timeout.saturating_sub(elapsed);
                     if remaining.is_zero() {
                         return Err(AdapterError::Timeout {
                             operation: format!(
@@ -1917,6 +1939,7 @@ impl Verifier for RemoteCiVerifier {
                             timeout: limits.timeout,
                         });
                     }
+                    let poll_interval = self.config.effective_poll_interval(elapsed);
                     let backoff = match err {
                         AdapterError::Unavailable {
                             retry_after: Some(ra),
@@ -2033,14 +2056,15 @@ impl Verifier for RemoteCiVerifier {
                 }
             }
 
-            let remaining = limits.timeout.saturating_sub(started.elapsed());
+            let elapsed = started.elapsed();
+            let remaining = limits.timeout.saturating_sub(elapsed);
             if remaining.is_zero() {
                 return Err(AdapterError::Timeout {
                     operation: format!("remote CI verification ({repository}@{})", request.head),
                     timeout: limits.timeout,
                 });
             }
-            let sleep_for = poll_interval.min(remaining);
+            let sleep_for = self.config.effective_poll_interval(elapsed).min(remaining);
             tokio::select! {
                 _ = cancel.cancelled() => {
                     return Err(AdapterError::Cancelled {
@@ -2808,6 +2832,7 @@ mod remote_ci_tests {
                 require_checks: true,
                 required_actions_check: None,
                 fail_fast: true,
+                ..Default::default()
             },
         );
         let dir = tempfile::tempdir().unwrap();
@@ -2854,6 +2879,7 @@ mod remote_ci_tests {
                 require_checks: true,
                 required_actions_check: None,
                 fail_fast: true,
+                ..Default::default()
             },
         );
         let dir = tempfile::tempdir().unwrap();
@@ -2890,6 +2916,7 @@ mod remote_ci_tests {
                 require_checks: false,
                 required_actions_check: None,
                 fail_fast: true,
+                ..Default::default()
             },
         );
         let out = permissive
@@ -2911,6 +2938,7 @@ mod remote_ci_tests {
                 require_checks: true,
                 required_actions_check: None,
                 fail_fast: true,
+                ..Default::default()
             },
         );
         let out_strict = strict
@@ -2938,6 +2966,7 @@ mod remote_ci_tests {
                 require_checks: true,
                 required_actions_check: None,
                 fail_fast: true,
+                ..Default::default()
             },
         );
         let cancel = CancellationToken::new();
@@ -2956,6 +2985,98 @@ mod remote_ci_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AdapterError::Cancelled { .. }));
+    }
+
+    #[test]
+    fn remote_ci_verifier_config_defaults_and_backoff_schedule() {
+        let cfg = RemoteCiVerifierConfig::default();
+        assert_eq!(cfg.initial_grace_period, Duration::from_secs(10));
+        assert_eq!(cfg.poll_interval, Duration::from_secs(3));
+        assert_eq!(cfg.backoff_poll_interval, Duration::from_secs(10));
+        assert_eq!(cfg.backoff_after, Duration::from_secs(60));
+        assert_eq!(
+            cfg.effective_poll_interval(Duration::from_secs(0)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            cfg.effective_poll_interval(Duration::from_secs(59)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            cfg.effective_poll_interval(Duration::from_secs(60)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            cfg.effective_poll_interval(Duration::from_secs(180)),
+            Duration::from_secs(10)
+        );
+
+        // Explicit slower poll_interval override is preserved even after backoff_after.
+        let slower = RemoteCiVerifierConfig {
+            poll_interval: Duration::from_secs(20),
+            ..Default::default()
+        };
+        assert_eq!(
+            slower.effective_poll_interval(Duration::from_secs(0)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            slower.effective_poll_interval(Duration::from_secs(120)),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_ci_verifier_applies_backoff_poll_interval_after_threshold() {
+        let gh = Arc::new(ScriptedGitHub::new(vec![
+            Ok(CommitChecksReport {
+                actions_runs: Default::default(),
+                passed: vec![],
+                pending: vec!["ci".into()],
+                failed: vec![],
+            }),
+            Ok(CommitChecksReport {
+                actions_runs: Default::default(),
+                passed: vec![],
+                pending: vec!["ci".into()],
+                failed: vec![],
+            }),
+            Ok(CommitChecksReport {
+                actions_runs: Default::default(),
+                passed: vec!["ci".into()],
+                pending: vec![],
+                failed: vec![],
+            }),
+        ]));
+        let verifier = RemoteCiVerifier::with_github(
+            gh,
+            RemoteCiVerifierConfig {
+                poll_interval: Duration::from_millis(15),
+                backoff_poll_interval: Duration::from_millis(80),
+                backoff_after: Duration::from_millis(10),
+                initial_grace_period: Duration::from_millis(10),
+                require_checks: true,
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let out = verifier
+            .run(
+                &make_req("verification"),
+                &dir.path().join("backoff.log"),
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out, VerificationOutcome::Passed(Some(_))));
+        // First sleep ~15ms, then elapsed >= 10ms so second sleep backs off to ~80ms.
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "expected backoff poll interval to apply, elapsed={:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
