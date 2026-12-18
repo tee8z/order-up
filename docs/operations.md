@@ -22,6 +22,13 @@ To limit draft publication across enrolled repositories, set a positive `limits.
 Omit either option to disable its check. Flow represents an unlimited count as `9007199254740991`, JavaScript’s largest safe integer.
 The controller treats this value and larger legacy values as unlimited.
 
+## Hosted shell loop detection
+
+Paseo sometimes reports only an MCP tool name such as `mcp.buzz-dev-mcp.shell` in an
+`execute` event. Different commands then share the same digest. The controller
+excludes these labels from identical-call detection. Repeated errors, visible
+commands and the coding deadline still have their usual checks.
+
 ## Missing hosted coding reports
 
 A worker can finish its turn with a progress update while its tests continue.

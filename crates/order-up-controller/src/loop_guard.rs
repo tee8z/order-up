@@ -429,6 +429,23 @@ fn detect_edit_fail_oscillation(
         })
 }
 
+fn is_mcp_tool_label(target: &str) -> bool {
+    let Some((server, tool)) = target
+        .trim()
+        .strip_prefix("mcp.")
+        .and_then(|s| s.split_once('.'))
+    else {
+        return false;
+    };
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    identifier(server) && identifier(tool)
+}
+
 fn detect_identical_tool_loop(
     events: &[&AttemptEventRow],
     policy: &LoopGuardPolicy,
@@ -459,6 +476,12 @@ fn detect_identical_tool_loop(
             .as_deref()
             .map(normalize_loop_text)
             .unwrap_or_default();
+        // Hosted MCP may expose only a tool name in detail.command. Paseo
+        // hashes that same label and status for every successful invocation,
+        // so the digest cannot establish that the arguments repeated.
+        if tool == "execute" && ev.target.as_deref().is_some_and(is_mcp_tool_label) {
+            continue;
+        }
         let payload_key = ev
             .digest
             .as_deref()
@@ -700,6 +723,36 @@ mod tests {
         assert_eq!(det.tool_name.as_deref(), Some("bash"));
         assert!(det.signature.starts_with("err:bash:"));
         assert!(det.recovery_error_note().contains("Pivot guidance:"));
+    }
+
+    #[test]
+    fn hosted_shell_tool_labels_do_not_prove_identical_commands() {
+        let policy = LoopGuardPolicy::default();
+        let calls = |target: &str, status: &str| {
+            (1..=10)
+                .map(|seq| {
+                    ev(
+                        seq,
+                        "paseo_tool",
+                        "tool_call",
+                        Some("execute"),
+                        Some(target),
+                        Some(status),
+                        &format!("execute({target}) -> {status}"),
+                        Some("same-digest"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let opaque = "mcp.buzz-dev-mcp.shell";
+        assert!(detect_coder_loop(&calls(opaque, "ok"), &policy).is_none());
+        assert!(detect_coder_loop(&calls(opaque, "running"), &policy).is_none());
+        for command in ["cargo test", "mcp.buzz-dev-mcp.shell --help"] {
+            let detected = detect_coder_loop(&calls(command, "ok"), &policy).unwrap();
+            assert_eq!(detected.kind, LoopKind::IdenticalToolLoop);
+        }
+        let failures = detect_coder_loop(&calls(opaque, "fail"), &policy).unwrap();
+        assert_eq!(failures.kind, LoopKind::RepeatedToolError);
     }
 
     #[test]
