@@ -314,6 +314,11 @@ pub trait ClusterCapacitySource: Send + Sync {
 /// checkpoint/tombstone state).
 #[async_trait]
 pub trait SandboxControl: Send + Sync {
+    /// Placement hint only. The manager decides which accounts are available.
+    async fn claude_runner_active(&self) -> AdapterResult<bool> {
+        Ok(false)
+    }
+
     async fn stop_sandbox(&self, sandbox_name: &str) -> AdapterResult<()>;
 
     async fn cancel_worker_claim(&self, claim_name: &str) -> AdapterResult<()>;
@@ -708,6 +713,12 @@ impl ClusterCapacitySource for KubernetesClusterClient {
 
 #[async_trait]
 impl SandboxControl for KubernetesClusterClient {
+    async fn claude_runner_active(&self) -> AdapterResult<bool> {
+        let path = format!("api/v1/namespaces/{}/pods", self.namespace);
+        let pods = self.get_list_items(&path).await?;
+        Ok(pods.iter().any(holds_claude_account))
+    }
+
     async fn stop_sandbox(&self, sandbox_name: &str) -> AdapterResult<()> {
         validate_k8s_dns_label(sandbox_name, "sandbox_name")?;
         let path = format!(
@@ -1246,6 +1257,14 @@ fn validate_worker_task_id(task_id: &str) -> AdapterResult<()> {
 
 fn terminal_pod_phase(phase: Option<&str>) -> bool {
     matches!(phase, Some("Succeeded" | "Failed"))
+}
+
+fn holds_claude_account(pod: &Value) -> bool {
+    live_pod(pod)
+        && pod
+            .pointer("/metadata/labels/buzz.voltage.cloud~1claude-account")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
 }
 
 fn live_pod(pod: &Value) -> bool {
@@ -2665,6 +2684,18 @@ mod tests {
 
     fn sandbox(name: &str, created: i64) -> Value {
         json!({ "metadata": { "name": name, "creationTimestamp": ts(created) } })
+    }
+
+    #[test]
+    fn only_live_claude_runners_hold_a_subscription() {
+        let mut pod = running_pod("example");
+        assert!(!holds_claude_account(&pod));
+        pod["metadata"]["labels"] = json!({"buzz.voltage.cloud/claude-account":"opaque"});
+        assert!(holds_claude_account(&pod));
+        for phase in ["Pending", "Succeeded", "Failed"] {
+            pod["status"]["phase"] = json!(phase);
+            assert_eq!(holds_claude_account(&pod), phase == "Pending");
+        }
     }
 
     fn running_pod(owner: &str) -> Value {

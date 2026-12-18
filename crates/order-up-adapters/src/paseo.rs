@@ -1827,6 +1827,17 @@ pub fn extract_needs_owner_question(items: &[Value]) -> Option<String> {
     None
 }
 
+/// A refusal can include transport tool calls. Treat only a sole, exact
+/// assistant notice as a declined launch, never a quote or later answer.
+fn declined_subscription(items: &[Value]) -> bool {
+    let mut messages = items
+        .iter()
+        .filter(|item| item["type"] == "assistant_message");
+    messages.next().and_then(|item| item["text"].as_str()).map(str::trim)
+        == Some("I did not start: Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker.")
+        && messages.next().is_none()
+}
+
 /// Parse remote coding output (`order-up-result` fenced JSON) from Paseo
 /// `assistant_message` timeline items (e.g. a Buzz ACP provider session).
 pub fn parse_remote_coder_from_logs(items: &[Value]) -> crate::buzz::CoderThreadState {
@@ -2482,6 +2493,9 @@ impl Paseo for PaseoCliClient {
                 crate::buzz::CoderThreadState::Error(_) => {
                     status = "error".to_owned();
                 }
+                crate::buzz::CoderThreadState::Running if declined_subscription(&logs.items) => {
+                    status = "subscription_busy".to_owned();
+                }
                 crate::buzz::CoderThreadState::Running => {}
             }
         }
@@ -2511,6 +2525,9 @@ impl Paseo for PaseoCliClient {
                 crate::buzz::CoderThreadState::NeedsInput(_) => {}
                 crate::buzz::CoderThreadState::Error(_) => {
                     status = "error".to_owned();
+                }
+                crate::buzz::CoderThreadState::Running if declined_subscription(&logs.items) => {
+                    status = "subscription_busy".to_owned();
                 }
                 crate::buzz::CoderThreadState::Running => {}
             }
@@ -3399,6 +3416,24 @@ mod remote_paseo_tests {
         let local = PaseoConfig::new("/tmp/paseo");
         assert!(!local.remote_mode);
         assert_eq!(local.cli_path, Path::new(DEFAULT_PASEO_CLI));
+    }
+
+    #[test]
+    fn exact_busy_receipt_is_distinct_from_an_answer_or_a_quote() {
+        let busy = "I did not start: Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker.";
+        let receipt = json!({"type":"assistant_message","text":busy});
+        let tool = json!({"type":"tool_call","name":"progress"});
+        assert!(declined_subscription(&[tool, receipt.clone()]));
+        assert!(!declined_subscription(&[
+            json!({"type":"user_message","text":busy})
+        ]));
+        assert!(!declined_subscription(&[
+            json!({"type":"assistant_message","text":format!("quoted {busy}")})
+        ]));
+        assert!(!declined_subscription(&[
+            receipt,
+            json!({"type":"assistant_message","text":"started"})
+        ]));
     }
 
     #[test]
