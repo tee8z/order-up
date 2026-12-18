@@ -27,39 +27,70 @@ flowchart TD
     Bridge <-->|Thread messages| Buzz["Buzz relay"]
     Buzz <-->|Tasks and replies| Agents["Buzz agent sandboxes"]
     Agents -->|Coding agent pushes branch and opens draft| GH["GitHub"]
-    Controller -->|Read branch, pull request and checks| GH
+    Controller -->|Checks, review evidence, mark_pr_ready, merge| GH
 ```
 
-Keep the controller API on the pod's loopback interface. Only the Paseo daemon needs to reach it.
+Keep local write endpoints restricted to the pod's loopback interface.
+When direct HTTP job events are enabled, expose `POST /api/v1/job-events` only on the internal cluster service; bearer-token authentication (`VerifiedObserverScope`) guards that route.
 Give each developer a separate persistent volume so the run history survives pod replacement.
 For a read-only view across developers, [connect Fleet](fleet.md) to replicas of those databases.
 
 ## How Order Up controls Buzz agents
 
-**Task intake.** The Paseo assistant submits your task to Order Up over the pod's local HTTP API.
-The plugin uses the same API to show run status.
+**Task intake and wakeups.** The Paseo assistant submits tasks over the pod's local HTTP API (`POST /api/v1/runs` or `POST /api/v1/rpc`).
+State-changing RPCs and `StepSupervisor` worker completions notify `Controller::serve_with_lock` through `tokio::sync::Notify`.
+The controller dispatches newly enqueued runs and stage transitions immediately instead of waiting for `tick_seconds`.
 
-**Agent control.** Order Up calls back into the same Paseo daemon through the Paseo CLI.
-It runs `paseo run` with the selected Buzz provider to start a coding or review session.
-The daemon launches `buzz acp-bridge`, which translates Agent Client Protocol (ACP) requests into Buzz thread messages.
-The sandbox manager starts or resumes a sandbox for the thread.
+**Pre-coding recon gating.** Under `[recon_policy]` in `agents.toml`, `run_on_small_first_attempt` defaults to `false` and `min_first_attempt_instructions_chars` defaults to `600`.
+Small first-attempt tasks skip pre-coding recon by default.
+Retries (`attempt > 1`), tasks with at least 600 trimmed instruction characters, and opt-in policies (`run_on_small_first_attempt = true`) still run recon.
 
-**Results.** Agent replies travel back through the Buzz relay and bridge to the Paseo daemon.
-Order Up uses `paseo agent inspect` to check session state. It reads commit checks separately from GitHub.
+**Direct job start and telemetry.** When `job_events.sandbox_manager_url`, `job_events.sandbox_manager_token_file`, and `job_events.ingest_url` are set, Order Up starts coding sandboxes through `POST /v1/jobs/start` and stops failed launches through `POST /v1/jobs/stop`.
+Sandboxes post structured observations directly to `POST /api/v1/job-events` using a per-launch `VerifiedObserverScope` bearer token.
+This direct path eliminates `<!-- order-up-bind -->` markers, `/api/v1/job-events/bind-thread`, `buzz-job-receiver bind`, and the in-cluster `buzz-job-receiver serve` sidecar.
+When `sandbox_manager_url` is omitted, Order Up keeps the legacy bind and relay fallback.
 
+**Direct delivery flow.**
+
+```mermaid
+flowchart LR
+    Enqueue["enqueue_run / RPC"] --> Wake["Controller Notify wakeup"]
+    Wake --> Start["POST /v1/jobs/start"]
+    Start --> Sandbox["Buzz coding sandbox"]
+    Sandbox -->|"Bearer token · dedup job-event:run:attempt:seq"| Events["POST /api/v1/job-events"]
+    Sandbox -->|"Push & draft PR on head SHA"| Join{"Parallel on exact head SHA"}
+    Join -->|"10s grace · 3s -> 10s poll"| CI["Remote ForgeCi checks"]
+    Join -->|"Cross-family model"| Review["Independent review"]
+    CI -->|"Fail -> cancel & stop review"| Retry["Coder retry"]
+    Review -->|"Changes -> cancel CI poll"| Retry
+    CI -->|"Pass"| Gate{"Fail-closed join"}
+    Review -->|"Pass"| Gate
+    Gate -->|"auto_open_pr = true"| Ready["update_pr_body + mark_pr_ready"]
+    Gate -->|"auto_open_pr = false"| Pause["stage = ready (draft)"]
+    Ready -->|"merge = review"| Queue["LandQueue + auto_bounds"]
+    Queue -->|"All bounds pass"| Merge["merge_pr (or DryRunGitHub)"]
+    Queue -->|"Bound exceeded"| Human["Stay Open for human merge"]
+```
+
+**Agent session bridge.** Order Up launches coding and review prompts through the Paseo CLI (`paseo run`) against the local Paseo daemon.
+The daemon runs `buzz acp-bridge`, which carries Agent Client Protocol (ACP) turns over the Buzz relay to the sandbox.
 This path uses [Paseo providers](#configure-the-controller). The optional [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz) bypasses Paseo for agent communication.
 
 ## Follow a task from Paseo to GitHub
 
 After [setup](#package-the-image), try this request in Paseo using the `demo` target from this guide.
 
-> Hand this task to Order Up for target `demo`. Add local setup steps to README.md and open a draft pull request.
+> Hand this task to Order Up for target `demo`. Add local setup steps to README.md and open a pull request.
 
-1. **Hand off the task.** The assistant calls `order_up_write` with `enqueue_run`. Order Up records a run without requiring a tracker issue.
-2. **Open the draft.** Order Up starts a coding session through Paseo. The Buzz coding agent edits the README, pushes a branch, and opens a draft pull request (PR).
-3. **Check the commit.** Order Up reads GitHub checks for the exact commit the agent pushed. With this configuration, missing checks fail verification after the grace period.
-4. **Review the change.** After checks pass, Order Up starts a separate Paseo session with a reviewer from another model family. If the reviewer requests fixes, the coding agent revises the branch and Order Up checks the new commit.
-5. **Inspect the result.** Open **Builder** in the [Paseo plugin](../plugin/OVERVIEW.md) to follow the run. Open the draft on GitHub to inspect the diff and checks.
+1. **Hand off the task.** The assistant calls `order_up_write` with `enqueue_run`. The RPC wakes `Controller::serve_with_lock` via `Notify` without requiring a tracker issue.
+2. **Start the coding sandbox.** Order Up skips recon on short first attempts. When direct job events are enabled, it calls `POST /v1/jobs/start` before launching the coding session. The Buzz agent edits the repository, pushes a branch, and opens a draft PR.
+3. **Verify and review in parallel.** On standard remote `ForgeCi` runs, Order Up polls GitHub checks and runs cross-family review concurrently on the exact `head` SHA.
+   - `RemoteCiVerifierConfig` waits 10 seconds (`initial_grace_period`) before failing on empty checks. It polls every 3 seconds and backs off to 10 seconds after 60 seconds.
+   - Both CI and independent review must pass on identical `(run, attempt, head, tree)` before advancing.
+   - If CI fails, Order Up cancels and stops any in-flight review session. Completed review findings stay recorded on a late CI failure.
+   - If the reviewer requests changes, Order Up cancels CI polling immediately and returns the run to the coder.
+4. **Promote to Open and enroll in The Pass.** When `auto_open_pr` and `github_write_enabled` are both `true`, the controller updates the PR body via `update_pr_body`. It promotes the draft via `mark_pr_ready` (GraphQL `markPullRequestReadyForReview` guarded by `OPEN` state and `expected_head_sha`) and moves to `pr_open`. Targets with `merge = "review"` immediately run `auto_enroll_open_pr` into the Land Queue under any enabled `[targets.<id>.merge.auto_bounds]`.
+5. **Inspect the result.** Open **Builder** in the [Paseo plugin](../plugin/OVERVIEW.md) to follow the run. Open the PR on GitHub to inspect the diff, checks, and evidence.
 
 If a Buzz agent is already working on the change, ask the assistant to [attach that session](#hand-off-one-task).
 Order Up can follow the existing session without starting a second coding agent.
@@ -169,10 +200,47 @@ The remote worker controls its permissions. A review role alone does not enforce
 
 Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz).
 
-### Route hosted job events through a workspace
+### Direct sandbox-manager job start and HTTP job events
 
-For hosted `job_events`, select an active private workspace with `buzz paseo workspace list --owner <owner-pubkey>`.
-Check that the owner, gateway and workers can all post there. Copy the directory and channel UUID from the signed listing into the controller config.
+To eliminate the in-cluster `buzz-job-receiver` sidecar and relay bind round-trips, configure `job_events` with `sandbox_manager_url`, `sandbox_manager_token_file`, and `ingest_url`.
+
+```json
+{
+  "job_events": {
+    "sandbox_manager_url": "http://buzz-sandbox-manager.example.svc.cluster.local:8081",
+    "sandbox_manager_token_file": "/var/run/secrets/buzz/sandbox-manager-token",
+    "ingest_url": "http://order-up-server.example.svc.cluster.local:8741/api/v1/job-events",
+    "developer": "alice",
+    "isolated": true
+  }
+}
+```
+
+| Field | Required | Behavior |
+| --- | --- | --- |
+| `sandbox_manager_url` | Yes (for direct mode) | Base `http://` or `https://` URL of `buzz-sandbox-manager`. Enables direct `POST /v1/jobs/start` and `POST /v1/jobs/stop`. |
+| `sandbox_manager_token_file` | Yes (for direct mode) | Path to a rotating bearer token file reread on every manager call. |
+| `ingest_url` | Yes (for direct mode) | Direct `POST /api/v1/job-events` endpoint URL sent to the sandbox. |
+| `developer` | No | Developer identifier sent to `POST /v1/jobs/start`. Defaults to `owner`. |
+| `isolated` | No | Defaults to `true`. Instructs isolated sandboxes to use `buzz-job-git`. |
+
+When `sandbox_manager_url` is set, Order Up executes this direct flow:
+
+1. Before launching the coding session, Order Up mints a per-launch `Observer::Gate` bearer token scoped to the target repository and run.
+2. Order Up posts `DirectJobStartRequest` to `POST /v1/jobs/start` with the scope, `ingest_url`, and minted `ingest_token`.
+3. Order Up sets `allow_open_revision = true` only when revising an existing controller-owned PR on an `order-up/*` branch. Initial draft creation always sends `allow_open_revision = false`.
+4. If launching the coding session fails, Order Up calls `POST /v1/jobs/stop` to tear down the sandbox.
+5. The sandbox posts batches of up to 256 `job_observation` events to `POST /api/v1/job-events` with `Authorization: Bearer <token>`.
+6. `order-up-server` resolves the bearer token into `VerifiedObserverScope`, enforces scope authorization, and deduplicates events on `job-event:<run>:<attempt>:<seq>`.
+
+This direct path bypasses `<!-- order-up-bind -->` prompt markers, `POST /api/v1/job-events/bind-thread`, `buzz-job-receiver bind`, and the `buzz-job-receiver serve` sidecar.
+When `sandbox_manager_url` is omitted, Order Up preserves the legacy bind and relay workflow below.
+
+### Legacy workspace bind fallback
+
+When `job_events` is enabled without `sandbox_manager_url`, Order Up falls back to `<!-- order-up-bind -->` markers, `/api/v1/job-events/bind-thread`, and `buzz-job-receiver`.
+For that legacy path, select an active private workspace with `buzz paseo workspace list --owner <owner-pubkey>`.
+Check that the owner, gateway, and workers can all post there, then copy the directory and channel UUID from the signed listing into `config.json`.
 
 ```json
 {
@@ -185,21 +253,24 @@ Check that the owner, gateway and workers can all post there. Copy the directory
 ```
 
 Order Up reserves the channel for the configured daemon working directory and the public key for the selected provider.
-The bridge checks the current workspace and membership before posting. A changed channel fails the bind. Verify the new route before updating the pin.
+The bridge checks the current workspace and membership before posting; a changed channel fails the bind.
 This works with separate homes and requires no gateway signing key in Order Up.
-
-The workspace overrides any legacy provider channel. Outside a workspace, omit the pin and use a provider with a default channel.
-A missing or mismatched workspace pin blocks a workspace launch. Shared channel directories are unsupported for job events.
+The workspace overrides any legacy provider channel.
+A missing or mismatched workspace pin blocks a workspace launch, and shared channel directories are unsupported for job events.
 
 ### GitHub access
 
 | Component | Access for this workflow |
 | --- | --- |
-| Order Up controller | Keep `github_write_enabled` off. Use [a rotating token file](operations.md#remote-paseo-daemon-mode-buzz) or `GITHUB_READ_TOKEN` with read access to contents, pull requests, checks and commit statuses. Configure Git credentials separately for private checkouts. |
-| Buzz coding sandbox | Give the agent separate credentials scoped to the target repository so it can push a branch and open a draft PR. |
+| Order Up controller (`github_write_enabled = false`) | Strictly read-only; `HttpGitHubClient` refuses all writes locally without sending HTTP requests. Supply `GITHUB_READ_TOKEN_FILE` (reopened per request) or `GITHUB_READ_TOKEN` with read access to contents, PRs, checks, and commit statuses. |
+| Order Up controller (`github_write_enabled = true`) | Enables PR body evidence updates (`update_pr_body`), draft promotion (`mark_pr_ready`), commit statuses, and Land Queue merges. Supply `GITHUB_WRITE_TOKEN_FILE` (reopened per write request); when unset, Order Up falls back to `GITHUB_TOKEN_FILE`, then `GITHUB_READ_TOKEN_FILE`. |
+| Buzz coding sandbox | Give the agent separate repository-scoped credentials so it can push a branch and open a draft PR. |
+
+For per-target `auto_open_pr` and `[targets.<id>.merge.auto_bounds]` examples (unrestricted `order-up` and bounded `backend`), see [The Pass and automatic landing policy](order-up.md#ready-to-copy-target-examples).
 
 For the default `remote_verifier = "forge-ci"`, keep `remote_ci_require_checks` enabled.
 If both check settings are omitted, verification can pass when GitHub reports no checks.
+`RemoteCiVerifierConfig` uses a 10-second `initial_grace_period` and polls every 3 seconds initially, backing off to 10 seconds after 60 seconds.
 
 The example requires the GitHub Actions job `CI Result`. Omit `remote_ci_required_actions_check` for repositories without a required Actions job.
 Use the exact job name and keep it unique across workflows.
@@ -351,7 +422,7 @@ curl -fsS -H 'Content-Type: application/json' -H 'X-Order-Up-Local: 1' \
 For either operation, pass the JSON body as the `text` argument to `order_up_write`.
 For `attach_session`, add `agent_id` (Paseo agent UUID) and `provider` (registered provider ID) to the example body.
 
-Find the run in Paseo and open its draft PR. Confirm GitHub checks cover the exact commit and a different model family reviews it. Verify that a restart preserves the run.
+Find the run in Paseo and open its pull request. Confirm GitHub checks and independent cross-family review cover the exact commit, and verify that a restart preserves the run.
 
 ## Troubleshoot a stalled run
 

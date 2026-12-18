@@ -19,9 +19,19 @@ With the setting on, the Land Queue talks to GitHub through a guard. Reads pass 
 | Operation | Dry-run result |
 | --- | --- |
 | Inspect PR, list checks, read reviews | Passes through to GitHub. |
-| Commit status, PR comment | Suppressed and recorded. Reports success. |
-| PR creation, retargeting a PR base | Suppressed, recorded and refused. |
+| Commit status, PR comment, `update_pr_body` | Suppressed and recorded. Reports success. |
+| PR creation, retargeting a PR base, `mark_pr_ready` | Suppressed, recorded, and refused with `DRY_RUN_SIMULATED`. |
 | Merge | Checked, recorded at most once, then always refused. |
+
+### Shadow-testing `[targets.<id>.merge.auto_bounds]`
+
+`land_dry_run` wraps only the Land Queue's GitHub client (`DryRunGitHub`).
+It works with immediate post-publish Land Queue auto-enrollment (`merge = "review"`) and per-repo `[targets.<id>.merge.auto_bounds]`.
+Configure a target such as `backend` with `[targets.backend.merge.auto_bounds]` enabled in `projects.toml` (see [Ready-to-copy target examples](order-up.md#ready-to-copy-target-examples)) alongside `"land_dry_run": true` in `config.json`.
+The controller evaluates all ten fail-closed bounds at enrollment and before `merge_pr` (`verify_land_policy_for_merge`).
+It records the structured human-merge reason for non-qualifying PRs and logs `SimulatedLanding` for qualifying PRs without merging.
+Keep `"github_write_enabled": false` for a strictly read-only proof.
+Set `"github_write_enabled": true` only if you want `step_publish` to promote drafts to Open while `DryRunGitHub` still blocks every Land Queue merge.
 
 A merge is checked against what GitHub would enforce. It is refused when any
 of these hold:

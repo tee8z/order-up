@@ -42,9 +42,12 @@ Look for verification, regression proof, browser acceptance, test integrity and 
 - **FAIL** identifies a failed check. Inspect the corresponding stage before retrying.
 - **`NOT_RUN`** means the report has no conclusive result for this check. Read **Limitations** before deciding whether coverage is sufficient.
 
-In the [hosted workflow](buzz-paseo.md), the sandbox opens the draft first.
-Check the exact commit on GitHub and keep `remote_ci_require_checks` enabled.
-Before merging, [The Pass](delivery.md) checks the candidate against the current base.
+In the [hosted workflow](buzz-paseo.md), the sandbox pushes a branch and opens a draft PR first.
+In `ForgeCi` mode, Order Up checks GitHub CI and runs independent cross-family review in parallel on the exact immutable commit.
+`RemoteCiVerifierConfig` uses a 10-second `initial_grace_period`, polling every 3 seconds and backing off to 10 seconds after 60 seconds.
+The run advances only when both pass on identical `(run, attempt, head, tree)`.
+Keep `remote_ci_require_checks` enabled so missing checks fail verification.
+Before merging, [The Pass](delivery.md) rechecks the candidate against the current base and any enabled `[targets.<id>.merge.auto_bounds]`.
 
 ## Trace task criteria to checks
 
