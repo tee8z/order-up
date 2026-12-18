@@ -26,7 +26,8 @@ The controller treats this value and larger legacy values as unlimited.
 
 Paseo sometimes reports only an MCP tool name such as `mcp.buzz-dev-mcp.shell` in an
 `execute` event. Different commands then share the same digest. The controller
-excludes these labels from identical-call detection. Repeated errors, visible
+excludes these labels and Paseo calls with no target from identical-call detection.
+The adapter cannot distinguish their arguments from a status such as `other -> ok`. Repeated errors, visible
 commands and the coding deadline still have their usual checks.
 
 ## Hosted coding timeouts

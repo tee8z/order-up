@@ -476,6 +476,12 @@ fn detect_identical_tool_loop(
             .as_deref()
             .map(normalize_loop_text)
             .unwrap_or_default();
+        // The Paseo adapter hashes the name, target, status and error.
+        // Without a target, unrelated successful calls collapse to the
+        // same digest (for example, "other -> ok"). Errors are checked above.
+        if ev.source == "paseo_tool" && norm_target.is_empty() {
+            continue;
+        }
         // Hosted MCP may expose only a tool name in detail.command. Paseo
         // hashes that same label and status for every successful invocation,
         // so the digest cannot establish that the arguments repeated.
@@ -723,6 +729,43 @@ mod tests {
         assert_eq!(det.tool_name.as_deref(), Some("bash"));
         assert!(det.signature.starts_with("err:bash:"));
         assert!(det.recovery_error_note().contains("Pivot guidance:"));
+    }
+
+    #[test]
+    fn paseo_status_without_arguments_cannot_prove_identical_calls() {
+        let policy = LoopGuardPolicy::default();
+        let calls = |tool: &str, target: Option<&str>, status: &str| {
+            (1..=9)
+                .map(|seq| {
+                    ev(
+                        seq,
+                        "paseo_tool",
+                        "tool_call",
+                        Some(tool),
+                        target,
+                        Some(status),
+                        &format!("{tool} -> {status}"),
+                        Some("status-only"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for tool in ["other", "unknown", "execute"] {
+            assert!(detect_coder_loop(&calls(tool, None, "ok"), &policy).is_none());
+            assert!(detect_coder_loop(&calls(tool, Some("  "), "running"), &policy).is_none());
+            assert_eq!(
+                detect_coder_loop(&calls(tool, None, "fail"), &policy)
+                    .unwrap()
+                    .kind,
+                LoopKind::RepeatedToolError
+            );
+        }
+        assert_eq!(
+            detect_coder_loop(&calls("other", Some("cargo test"), "ok"), &policy)
+                .unwrap()
+                .kind,
+            LoopKind::IdenticalToolLoop
+        );
     }
 
     #[test]
