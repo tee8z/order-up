@@ -922,8 +922,9 @@ pub struct WatcherVerdict {
 }
 
 pub fn watcher_verdict_schema() -> Value {
+    // Omit `$schema`: Paseo's AJV validator defaults to draft-07 and rejects
+    // `https://json-schema.org/draft/2020-12/schema` when creating an agent.
     json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
         "required": ["status", "summary", "bottlenecks", "remediations", "proposed_issues", "escalations"],
@@ -2198,6 +2199,19 @@ mod tests {
             validate_remediation(&retry, &snap, &state, &runs, 3, 0, &planned_cd, now),
             RemediationCheck::Reject(_)
         ));
+    }
+
+    #[test]
+    fn watcher_verdict_schema_omits_unsupported_meta_schema() {
+        let schema = watcher_verdict_schema();
+        assert!(
+            schema.get("$schema").is_none(),
+            "Paseo AJV rejects draft/2020-12 $schema meta-URI"
+        );
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema["properties"]["status"].is_object());
+        assert!(schema["properties"]["escalations"].is_object());
     }
 
     #[test]
