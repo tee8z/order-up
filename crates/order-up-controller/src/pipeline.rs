@@ -6249,6 +6249,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
+        // Serialize a queued owner's stop with adoption of an existing draft
+        // just as we do before pushing a new branch.
+        let claim_req = ClaimPublicationRequest {
+            run_id: run.id.clone(),
+            repository: profile.repository.clone(),
+            base_ref: profile.branch.clone(),
+            branch: branch.clone(),
+            head: head.to_owned(),
+        };
+        let claim_draft = || {
+            crate::retry_idempotent_write(|| self.db.claim_publication_durable(claim_req.clone()))
+        };
         let pr_url = if let Some(found) = existing {
             if found.state != PullRequestState::Open {
                 let stage = found.state.as_str().to_ascii_lowercase();
@@ -6271,6 +6283,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     )
                     .await?;
                 return Ok(());
+            }
+            if run.stage == "publish_queued" {
+                claim_draft().await?;
             }
             found.url
         } else {
@@ -6316,16 +6331,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 bail!("Candidate changed after verification. Queue a new run.");
             }
 
-            // Durable WAL claim BEFORE pushing or creating the PR!
-            let claim_req = ClaimPublicationRequest {
-                run_id: run.id.clone(),
-                repository: profile.repository.clone(),
-                base_ref: profile.branch.clone(),
-                branch: branch.clone(),
-                head: head.to_owned(),
-            };
-            crate::retry_idempotent_write(|| self.db.claim_publication_durable(claim_req.clone()))
-                .await?;
+            claim_draft().await?;
             // On `publication_retry`, `claim_publication_durable` hits the cached
             // `Succeeded` receipt from attempt 1 without re-running `apply`. Ensure
             // `runs.stage` transitions to `publishing` before pushing so autodeploy
@@ -6526,19 +6532,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             created_pr_url
         };
 
-        let mut summary = format!(
+        let summary = format!(
             "Draft pull request: {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
         );
-        // Publication may recover a lost create response or adopt a Sandbox draft.
-        // Never retry the draft write just because the optional comment failed.
-        if profile.post_review_comment {
-            if let Err(reason) = self
-                .post_passing_review(run, head, &profile.repository, &pr_url)
-                .await
-            {
-                summary.push_str(&format!("\n\nReview comment not posted. {reason}"));
-            }
-        }
         let complete_req = CompletePublicationRequest {
             run_id: run.id.clone(),
             pr_url,
@@ -6548,6 +6544,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             self.db.complete_publication_durable(complete_req.clone())
         })
         .await?;
+
+        // A crash after GitHub accepts the comment must not replay it on
+        // restart. Finish the durable transition before this optional write.
+        if profile.post_review_comment {
+            if let Err(reason) = self
+                .post_passing_review(run, head, profile, &branch, &complete_req.pr_url)
+                .await
+            {
+                let summary = format!(
+                    "{}\n\nReview comment not posted. {reason}",
+                    complete_req.summary
+                );
+                if let Err(error) = self
+                    .db
+                    .update_waiting_summary(run.id.clone(), run.attempt, "pr_open".into(), summary)
+                    .await
+                {
+                    tracing::warn!(run_id = %run.id, %error, reason, "failed to record missing review comment");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -6555,7 +6572,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         &self,
         run: &RunRow,
         head: &str,
-        repository: &str,
+        profile: &TargetProfile,
+        branch: &str,
         pr_url: &str,
     ) -> Result<(), &'static str> {
         if self.config.runtime == order_up_core::config::RuntimeMode::Remote
@@ -6563,6 +6581,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         {
             return Err("This controller has read-only GitHub access.");
         }
+        let repository = &profile.repository;
         let (repo, number) = order_up_adapters::github::parse_pr_url(pr_url)
             .map_err(|_| "Invalid pull request URL.")?;
         if !repo.eq_ignore_ascii_case(repository) {
@@ -6582,6 +6601,23 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .is_none_or(|provider| provider.trim().is_empty())
         {
             return Err("The review record does not name the reviewer.");
+        }
+        // A URL lookup alone proves neither the source nor the target branch.
+        let live = self
+            .github
+            .inspect_pr_for_landing(repository, number)
+            .await
+            .map_err(|_| "Could not confirm the reviewed draft on GitHub.")?;
+        if live.number != number
+            || !live.url.eq_ignore_ascii_case(pr_url)
+            || live.state != PullRequestState::Open
+            || !live.is_draft
+            || live.is_cross_repository != Some(false)
+            || live.base_ref_name != profile.branch
+            || live.head_ref_name != branch
+            || live.head_ref_oid != head
+        {
+            return Err("The draft no longer matches the reviewed branch and commit.");
         }
         let comment = format_review_pr_comment(head, Some(&detail));
         self.github

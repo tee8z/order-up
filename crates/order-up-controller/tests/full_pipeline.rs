@@ -1250,6 +1250,7 @@ struct MockGitHub {
     pr_state: Mutex<PullRequestState>,
     lose_pr_reply: AtomicBool,
     fail_comment: AtomicBool,
+    cancel_on_view: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
     draft_race: Mutex<Option<DraftRace>>,
     created_prs: Mutex<Vec<String>>,
     created_pr_bodies: Mutex<Vec<String>>,
@@ -1283,6 +1284,7 @@ impl MockGitHub {
             pr_state: Mutex::new(PullRequestState::Open),
             lose_pr_reply: AtomicBool::new(false),
             fail_comment: AtomicBool::new(false),
+            cancel_on_view: Mutex::new(None),
             draft_race: Mutex::new(None),
             created_prs: Mutex::new(Vec::new()),
             created_pr_bodies: Mutex::new(Vec::new()),
@@ -1340,6 +1342,10 @@ impl GitHub for MockGitHub {
     }
 
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
+        let cancel = self.cancel_on_view.lock().unwrap().take();
+        if let Some((db, run_id)) = cancel {
+            db.request_cancel(run_id).await.unwrap();
+        }
         let state = *self.pr_state.lock().unwrap();
         let now = OffsetDateTime::now_utc();
         Ok(PullRequestView {
@@ -1416,6 +1422,13 @@ impl GitHub for MockGitHub {
             );
         }
         let url = format!("https://github.com/{}/pull/42", req.repository);
+        register_open_pr(self, 42, &req.head_branch, "");
+        self.landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&42)
+            .unwrap()
+            .is_draft = true;
         self.created_prs.lock().unwrap().push(url.clone());
         let body = std::fs::read_to_string(&req.body_file).unwrap_or_default();
         self.created_pr_bodies.lock().unwrap().push(body);
@@ -9103,21 +9116,43 @@ async fn remote_runtime_initializes_without_lific_or_sudo_verifier() {
 
 #[tokio::test]
 async fn remote_buzz_candidate_packages_read_only_and_reuses_sandbox_pr() {
-    publish_sandbox_pr(false).await;
+    publish_sandbox_pr(SandboxPublication::Disabled).await;
 }
 
 #[tokio::test]
 async fn reused_sandbox_pr_reports_comment_failure_without_recreating_draft() {
-    publish_sandbox_pr(true).await;
+    publish_sandbox_pr(SandboxPublication::TransportError).await;
 }
 
-async fn publish_sandbox_pr(fail_comment: bool) {
+#[tokio::test]
+async fn owner_stop_during_draft_lookup_blocks_publication_and_comment() {
+    publish_sandbox_pr(SandboxPublication::Cancelled).await;
+}
+
+#[tokio::test]
+async fn existing_sandbox_review_requires_the_expected_base_even_when_the_head_matches() {
+    publish_sandbox_pr(SandboxPublication::WrongBase).await;
+    publish_sandbox_pr(SandboxPublication::Matching).await;
+}
+
+#[derive(PartialEq)]
+enum SandboxPublication {
+    Disabled,
+    TransportError,
+    Cancelled,
+    WrongBase,
+    Matching,
+}
+
+async fn publish_sandbox_pr(case: SandboxPublication) {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
-    if fail_comment {
+    if case != SandboxPublication::Disabled {
         let file = h._tmp.path().join("projects.toml");
         let projects = std::fs::read_to_string(&file).unwrap();
         std::fs::write(file, format!("{projects}\npost_review_comment = true\n")).unwrap();
-        h.github.fail_comment.store(true, Ordering::SeqCst);
+        h.github
+            .fail_comment
+            .store(case == SandboxPublication::TransportError, Ordering::SeqCst);
     }
     let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
     let remote_head = push_file_commit(
@@ -9196,6 +9231,22 @@ fn mul_test() {
         .handle_rpc(json!({"action": "publish", "run_id": run_id, "head": remote_head}))
         .await
         .unwrap();
+    let mut draft = register_open_pr(&h.github, 77, "feat/sandbox-mul", &remote_head);
+    draft.is_draft = true;
+    if case == SandboxPublication::WrongBase {
+        draft.base_ref_name = "other".into();
+    }
+    h.github.landing_prs.lock().unwrap().insert(77, draft);
+    if case == SandboxPublication::Cancelled {
+        *h.github.cancel_on_view.lock().unwrap() = Some((h.db.clone(), run_id.clone()));
+        let (stage, summary) = run_until_stage(&h, &run_id, "cancelled", 8).await;
+        assert_eq!(stage, "cancelled", "{summary}");
+        assert!(h.github.comments.lock().unwrap().is_empty());
+        assert!(h.github.created_prs.lock().unwrap().is_empty());
+        assert!(h.db.publication_claim(&run_id).await.unwrap().is_none());
+        close_writer(h.writer).await;
+        return;
+    }
     let (pub_stage, pub_summary) = run_until_stage(&h, &run_id, "pr_open", 8).await;
     assert_eq!(pub_stage, "pr_open", "summary: {pub_summary}");
     assert!(
@@ -9209,10 +9260,21 @@ fn mul_test() {
             .unwrap()
             .unwrap();
     assert_eq!(published.pr_url.as_deref(), Some(sandbox_pr.as_str()));
-    assert!(h.github.comments.lock().unwrap().is_empty());
+    let comments = h.github.comments.lock().unwrap().clone();
+    assert_eq!(
+        comments.len(),
+        usize::from(case == SandboxPublication::Matching)
+    );
+    if case == SandboxPublication::Matching {
+        assert_eq!(comments[0].0, 77);
+        assert!(comments[0].1.contains(&remote_head));
+    }
     assert_eq!(
         published.summary.contains("Review comment not posted"),
-        fail_comment
+        matches!(
+            case,
+            SandboxPublication::TransportError | SandboxPublication::WrongBase
+        )
     );
     assert!(!published.summary.contains("comment transport failure"));
 
