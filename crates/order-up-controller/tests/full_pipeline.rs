@@ -1249,6 +1249,7 @@ struct MockGitHub {
     open_pr_scans: AtomicUsize,
     pr_state: Mutex<PullRequestState>,
     lose_pr_reply: AtomicBool,
+    fail_comment: AtomicBool,
     draft_race: Mutex<Option<DraftRace>>,
     created_prs: Mutex<Vec<String>>,
     created_pr_bodies: Mutex<Vec<String>>,
@@ -1281,6 +1282,7 @@ impl MockGitHub {
             open_pr_scans: AtomicUsize::new(0),
             pr_state: Mutex::new(PullRequestState::Open),
             lose_pr_reply: AtomicBool::new(false),
+            fail_comment: AtomicBool::new(false),
             draft_race: Mutex::new(None),
             created_prs: Mutex::new(Vec::new()),
             created_pr_bodies: Mutex::new(Vec::new()),
@@ -1638,6 +1640,9 @@ impl GitHub for MockGitHub {
     }
 
     async fn comment_pr(&self, _repository: &str, number: u64, body: &str) -> AdapterResult<()> {
+        if self.fail_comment.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("comment transport failure"));
+        }
         self.comments
             .lock()
             .unwrap()
@@ -9098,7 +9103,22 @@ async fn remote_runtime_initializes_without_lific_or_sudo_verifier() {
 
 #[tokio::test]
 async fn remote_buzz_candidate_packages_read_only_and_reuses_sandbox_pr() {
+    publish_sandbox_pr(false).await;
+}
+
+#[tokio::test]
+async fn reused_sandbox_pr_reports_comment_failure_without_recreating_draft() {
+    publish_sandbox_pr(true).await;
+}
+
+async fn publish_sandbox_pr(fail_comment: bool) {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    if fail_comment {
+        let file = h._tmp.path().join("projects.toml");
+        let projects = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(file, format!("{projects}\npost_review_comment = true\n")).unwrap();
+        h.github.fail_comment.store(true, Ordering::SeqCst);
+    }
     let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
     let remote_head = push_file_commit(
         &h.bare_repo,
@@ -9170,7 +9190,7 @@ fn mul_test() {
         review_prompts[0]
     );
 
-    // Publishing must reuse the Sandbox's pre-opened draft PR read-only (zero create_draft_pr calls).
+    // The Sandbox has already opened a draft. A comment error must not create another.
     let _ = h
         .controller
         .handle_rpc(json!({"action": "publish", "run_id": run_id, "head": remote_head}))
@@ -9189,6 +9209,12 @@ fn mul_test() {
             .unwrap()
             .unwrap();
     assert_eq!(published.pr_url.as_deref(), Some(sandbox_pr.as_str()));
+    assert!(h.github.comments.lock().unwrap().is_empty());
+    assert_eq!(
+        published.summary.contains("Review comment not posted"),
+        fail_comment
+    );
+    assert!(!published.summary.contains("comment transport failure"));
 
     close_writer(h.writer).await;
 }
@@ -15267,6 +15293,11 @@ async fn lifecycle_fault_containment() {
             MockVerifier::new(true)
         };
         let h = setup_harness_custom(CoderBehavior::AddFeatureAndTest, verifier, None).await;
+        if lost_reply {
+            let file = h._tmp.path().join("projects.toml");
+            let projects = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(file, format!("{projects}\npost_review_comment = true\n")).unwrap();
+        }
         h.github.lose_pr_reply.store(lost_reply, Ordering::SeqCst);
         h.tracker
             .issues
@@ -15329,6 +15360,13 @@ async fn lifecycle_fault_containment() {
         let (stage, summary) = run_until_stage(&h, id, "pr_open", 5).await;
         assert_eq!(stage, "pr_open", "{case}: {summary}");
         assert_eq!(h.github.created_prs.lock().unwrap().len(), 1);
+        // Recovering an existing draft must honor the same review policy as creating it.
+        let comments = h.github.comments.lock().unwrap().clone();
+        assert_eq!(comments.len(), usize::from(lost_reply), "{case}");
+        if lost_reply {
+            assert_eq!(comments[0].0, 42);
+            assert!(comments[0].1.contains(run.head.as_deref().unwrap()));
+        }
         let body = h.github.created_pr_bodies.lock().unwrap()[0].clone();
         assert!(
             body.contains("| `AC-mul` | `verification/unit` | PASS |"),

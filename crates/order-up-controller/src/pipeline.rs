@@ -6523,28 +6523,22 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
                 self.require_buzz_review(&run.id, head).await?;
             }
-            if profile.post_review_comment {
-                if let Ok((_, pr_number)) = order_up_adapters::github::parse_pr_url(&created_pr_url)
-                {
-                    let detail = self
-                        .db
-                        .passing_review_detail(&run.id, run.attempt, head)
-                        .await
-                        .ok()
-                        .flatten();
-                    let comment = format_review_pr_comment(head, detail.as_deref());
-                    let _ = self
-                        .github
-                        .comment_pr(&profile.repository, pr_number, &comment)
-                        .await;
-                }
-            }
             created_pr_url
         };
 
-        let summary = format!(
+        let mut summary = format!(
             "Draft pull request: {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
         );
+        // Publication may recover a lost create response or adopt a Sandbox draft.
+        // Never retry the draft write just because the optional comment failed.
+        if profile.post_review_comment {
+            if let Err(reason) = self
+                .post_passing_review(run, head, &profile.repository, &pr_url)
+                .await
+            {
+                summary.push_str(&format!("\n\nReview comment not posted. {reason}"));
+            }
+        }
         let complete_req = CompletePublicationRequest {
             run_id: run.id.clone(),
             pr_url,
@@ -6555,6 +6549,45 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         })
         .await?;
         Ok(())
+    }
+
+    async fn post_passing_review(
+        &self,
+        run: &RunRow,
+        head: &str,
+        repository: &str,
+        pr_url: &str,
+    ) -> Result<(), &'static str> {
+        if self.config.runtime == order_up_core::config::RuntimeMode::Remote
+            && !self.config.github_write_enabled
+        {
+            return Err("This controller has read-only GitHub access.");
+        }
+        let (repo, number) = order_up_adapters::github::parse_pr_url(pr_url)
+            .map_err(|_| "Invalid pull request URL.")?;
+        if !repo.eq_ignore_ascii_case(repository) {
+            return Err("The pull request belongs to another repository.");
+        }
+        let detail = self
+            .db
+            .passing_review_detail(&run.id, run.attempt, head)
+            .await
+            .map_err(|_| "Could not read the review record.")?
+            .ok_or("No passing review for this attempt and commit.")?;
+        let assignment = crate::pairing::original_assignment(&detail);
+        if assignment
+            .as_ref()
+            .and_then(|a| a.pointer("/reviewer/provider"))
+            .and_then(Value::as_str)
+            .is_none_or(|provider| provider.trim().is_empty())
+        {
+            return Err("The review record does not name the reviewer.");
+        }
+        let comment = format_review_pr_comment(head, Some(&detail));
+        self.github
+            .comment_pr(repository, number, &comment)
+            .await
+            .map_err(|_| "Check GitHub for the review before retrying manually.")
     }
 
     fn build_coder_prompt(&self, run: &RunRow, flaky_note: &str, remote_context: &str) -> String {
