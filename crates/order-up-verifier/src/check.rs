@@ -467,46 +467,447 @@ impl Drop for SccacheServerGuard {
     }
 }
 
+/// Trusted WebDAV `sccache` backend configuration passed from the pod template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SccacheWebdavConfig {
+    pub endpoint: String,
+    pub rw_mode: Option<String>,
+    pub ignore_server_io_error: Option<String>,
+}
+
+impl SccacheWebdavConfig {
+    fn from_env() -> Option<Self> {
+        let endpoint = std::env::var("SCCACHE_WEBDAV_ENDPOINT")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())?;
+        let rw_mode = std::env::var("SCCACHE_WEBDAV_RW_MODE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let ignore_server_io_error = std::env::var("SCCACHE_IGNORE_SERVER_IO_ERROR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Some(Self {
+            endpoint,
+            rw_mode,
+            ignore_server_io_error,
+        })
+    }
+}
+
+/// Read-only warm `target/` and `CARGO_HOME` seed directories mounted into a
+/// sandbox pod and copied via reflink into the pod's writable workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeedConfig {
+    pub target_seed_dir: Option<PathBuf>,
+    pub cargo_seed_dir: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    pub cargo_home: Option<PathBuf>,
+    pub require_reflink: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeedOutcome {
+    pub target_seed_used: Option<PathBuf>,
+    pub cargo_seed_used: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    pub cargo_home: Option<PathBuf>,
+}
+
+/// Optional sandbox execution controls injected by trusted pod configuration.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions {
+    pub canonical_work_dir: Option<PathBuf>,
+    pub normalize_mtimes: bool,
+    pub seed: SeedConfig,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+/// Sub-stage workspace preparation timings recorded for verifier telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct VerifyTimings {
+    pub git_checkout_ms: u64,
+    pub mtime_normalize_ms: u64,
+    pub seed_reflink_ms: u64,
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn set_file_mtime_seconds(path: &Path, secs: i64) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("NUL byte in path {}", path.display()))?;
+    let ts = libc::timespec {
+        tv_sec: secs as libc::time_t,
+        tv_nsec: 0,
+    };
+    let times = [ts, ts];
+    // SAFETY: `c_path` is NUL-terminated and `times` is a valid 2-element timespec array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        bail!(
+            "utimensat({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+fn parse_nul_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = std::str::from_utf8(entry)
+            .map_err(|_| anyhow!("Git output contains non-UTF-8 file paths"))?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+/// Normalize mtimes of tracked files unchanged between `base` and `head` to
+/// `base`'s exact commit timestamp (`git log -1 --format=%ct <base>`), while
+/// ensuring files modified in `head` remain strictly newer than `base`.
+///
+/// Paired with a fixed canonical checkout path (`ORDER_UP_CANONICAL_WORK_DIR`),
+/// this lets Cargo reuse `.fingerprint/` entries built by the `main` warmer pod
+/// with zero recompilation of untouched workspace crates.
+pub fn normalize_tracked_mtimes(work: &Path, base: &str, head: &str) -> Result<usize> {
+    use std::os::unix::fs::MetadataExt;
+
+    let ts_out = Command::new("git")
+        .args(["-C"])
+        .arg(work)
+        .args(["log", "-1", "--format=%ct", base])
+        .output()?;
+    ensure!(
+        ts_out.status.success(),
+        "git log -1 --format=%ct {base} failed: {}",
+        String::from_utf8_lossy(&ts_out.stderr).trim()
+    );
+    let base_ts: i64 = String::from_utf8_lossy(&ts_out.stdout)
+        .trim()
+        .parse()
+        .map_err(|err| anyhow!("invalid base commit timestamp for {base}: {err}"))?;
+
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    if base != head {
+        let diff_out = Command::new("git")
+            .args(["-C"])
+            .arg(work)
+            .args(["diff", "--name-only", "--no-renames", "-z", base, head])
+            .output()?;
+        ensure!(
+            diff_out.status.success(),
+            "git diff --name-only -z failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        );
+        for rel in parse_nul_paths_bytes(&diff_out.stdout)? {
+            changed.insert(rel);
+        }
+    }
+
+    let ls_out = Command::new("git")
+        .args(["-C"])
+        .arg(work)
+        .args(["ls-files", "-z"])
+        .output()?;
+    ensure!(
+        ls_out.status.success(),
+        "git ls-files -z failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr).trim()
+    );
+    let tracked = parse_nul_paths_bytes(&ls_out.stdout)?;
+    let mut normalized = 0usize;
+    for rel in tracked {
+        let path = work.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !changed.contains(&rel) {
+            set_file_mtime_seconds(&path, base_ts)?;
+            normalized += 1;
+        } else {
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(base_ts);
+            let floor = now_sec.max(base_ts.saturating_add(2));
+            let cur_sec = meta.mtime();
+            if cur_sec < floor {
+                set_file_mtime_seconds(&path, floor)?;
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// Check whether a copied target seed carries provenance matching `base`.
+/// Looks for `seed-meta.json` (`{"commit": "<sha>"}` or `{"base": "<sha>"}`)
+/// or `seed-base.sha` beside `seed_target`.
+pub fn seed_matches_commit(seed_target: &Path, base: &str) -> bool {
+    let Some(parent) = seed_target.parent() else {
+        return false;
+    };
+    let meta_path = parent.join("seed-meta.json");
+    if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let commit = val
+                .get("commit")
+                .or_else(|| val.get("base"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if commit == Some(base) {
+                return true;
+            }
+        }
+    }
+    let sha_path = parent.join("seed-base.sha");
+    if let Ok(raw) = std::fs::read_to_string(&sha_path) {
+        if raw.trim() == base {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bump mtime of every tracked regular file in `work` to at least `floor_ts`
+/// so Cargo keeps third-party dependency artifacts from a non-exact seed warm
+/// while always recompiling workspace crates against the exact candidate commit.
+pub fn bump_all_tracked_mtimes(work: &Path, floor_ts: i64) -> Result<usize> {
+    let ls_out = Command::new("git")
+        .args(["-C"])
+        .arg(work)
+        .args(["ls-files", "-z"])
+        .output()?;
+    ensure!(
+        ls_out.status.success(),
+        "git ls-files -z failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr).trim()
+    );
+    let mut bumped = 0usize;
+    for rel in parse_nul_paths_bytes(&ls_out.stdout)? {
+        let path = work.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        set_file_mtime_seconds(&path, floor_ts)?;
+        bumped += 1;
+    }
+    Ok(bumped)
+}
+
+/// Select the best warm `target/` directory under `seed_root`: prefers an exact
+/// `Cargo.lock` SHA-256 match (`<seed_root>/<lock_sha256>/target`) and falls
+/// back to `<seed_root>/latest/target`.
+pub fn select_target_seed(work: &Path, seed_root: &Path) -> Result<Option<PathBuf>> {
+    use sha2::{Digest, Sha256};
+
+    let lock_path = work.join("Cargo.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            let bytes = std::fs::read(&lock_path)?;
+            let hash = hex::encode(Sha256::digest(&bytes));
+            let exact = seed_root.join(&hash).join("target");
+            if exact.is_dir() {
+                return Ok(Some(exact));
+            }
+        }
+    }
+    let latest = seed_root.join("latest").join("target");
+    if latest.is_dir() {
+        return Ok(Some(latest));
+    }
+    Ok(None)
+}
+
+/// Copy `src` into `dst` preserving timestamps/mode via `cp -a --reflink=auto`
+/// (or `--reflink=always` when `require_reflink` is set).
+pub fn copy_tree_reflink(src: &Path, dst: &Path, require_reflink: bool) -> Result<()> {
+    ensure!(
+        src.is_dir(),
+        "seed source is not a directory: {}",
+        src.display()
+    );
+    std::fs::create_dir_all(dst)?;
+    let reflink = if require_reflink {
+        "--reflink=always"
+    } else {
+        "--reflink=auto"
+    };
+    let out = Command::new("cp")
+        .args(["-a", reflink])
+        .arg(src.join("."))
+        .arg(dst)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "cp -a {reflink} {} -> {} failed: {}",
+        src.display(),
+        dst.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Apply optional warm `target/` and `CARGO_HOME` seed copies for `work`.
+pub fn apply_seed_config(work: &Path, cfg: &SeedConfig) -> Result<SeedOutcome> {
+    let mut outcome = SeedOutcome::default();
+    if let Some(seed_root) = &cfg.target_seed_dir {
+        if let Some(target_dir) = &cfg.target_dir {
+            if let Some(chosen) = select_target_seed(work, seed_root)? {
+                println!(
+                    "TARGET_SEED {} -> {}",
+                    chosen.display(),
+                    target_dir.display()
+                );
+                let _ = std::io::stdout().flush();
+                copy_tree_reflink(&chosen, target_dir, cfg.require_reflink)?;
+                outcome.target_seed_used = Some(chosen);
+            } else {
+                println!("TARGET_SEED miss (cold build)");
+                let _ = std::io::stdout().flush();
+                std::fs::create_dir_all(target_dir)?;
+            }
+            outcome.target_dir = Some(target_dir.clone());
+        }
+    } else if let Some(target_dir) = &cfg.target_dir {
+        std::fs::create_dir_all(target_dir)?;
+        outcome.target_dir = Some(target_dir.clone());
+    }
+
+    if let Some(cargo_seed) = &cfg.cargo_seed_dir {
+        if cargo_seed.is_dir() {
+            if let Some(cargo_home) = &cfg.cargo_home {
+                println!(
+                    "CARGO_SEED {} -> {}",
+                    cargo_seed.display(),
+                    cargo_home.display()
+                );
+                let _ = std::io::stdout().flush();
+                copy_tree_reflink(cargo_seed, cargo_home, cfg.require_reflink)?;
+                outcome.cargo_seed_used = Some(cargo_seed.clone());
+                outcome.cargo_home = Some(cargo_home.clone());
+            }
+        } else if let Some(cargo_home) = &cfg.cargo_home {
+            outcome.cargo_home = Some(cargo_home.clone());
+        }
+    } else if let Some(cargo_home) = &cfg.cargo_home {
+        outcome.cargo_home = Some(cargo_home.clone());
+    }
+
+    Ok(outcome)
+}
+
 /// Configure an isolated `order-up-expo`-owned `sccache` cache for verifier runs
 /// (including phased parts). Fails closed without setting `RUSTC_WRAPPER` unless
 /// a per-run UDS socket path fits within `UNIX_PATH_MAX` so compiler daemons
 /// always stay inside the current verifier unit's cgroup and shut down on drop.
+///
+/// When `webdav` is provided (from trusted pod template env
+/// `SCCACHE_WEBDAV_ENDPOINT`), preserves WebDAV backend variables alongside
+/// `RUSTC_WRAPPER` and `CARGO_INCREMENTAL=0` instead of a local `SCCACHE_DIR`.
 fn configure_verifier_sccache(
     environment: &mut BTreeMap<String, String>,
     sccache_bin: Option<&str>,
     cache_size: Option<&str>,
     uds_path: Option<PathBuf>,
+    webdav: Option<&SccacheWebdavConfig>,
 ) -> Option<SccacheServerGuard> {
-    let bin = sccache_bin.map(str::trim).filter(|s| !s.is_empty())?;
+    let webdav_cfg = match webdav {
+        Some(cfg) => {
+            let endpoint = cfg.endpoint.trim();
+            if endpoint.is_empty() {
+                None
+            } else if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+                return None;
+            } else {
+                Some(cfg)
+            }
+        }
+        None => None,
+    };
+    let bin = sccache_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| webdav_cfg.map(|_| "sccache"))?;
     let uds = uds_path?;
     let uds_str = uds.to_string_lossy().into_owned();
     if uds_str.is_empty() || uds_str.len() >= 104 {
         return None;
     }
-    let home = environment
-        .get("HOME")
-        .cloned()
-        .unwrap_or_else(|| "/var/lib/paseo-kitchen/checks".to_owned());
-    let cache_root = PathBuf::from(home).join(".cache");
-    let cache_dir = cache_root.join("sccache");
     if let Some(parent) = uds.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return None;
         }
     }
     environment.insert("RUSTC_WRAPPER".into(), bin.to_owned());
-    environment.insert(
-        "SCCACHE_DIR".into(),
-        cache_dir.to_string_lossy().into_owned(),
-    );
-    environment.insert(
-        "SCCACHE_CACHE_SIZE".into(),
-        cache_size
+    environment.insert("CARGO_INCREMENTAL".into(), "0".into());
+    if let Some(cfg) = webdav_cfg {
+        environment.insert(
+            "SCCACHE_WEBDAV_ENDPOINT".into(),
+            cfg.endpoint.trim().to_owned(),
+        );
+        if let Some(mode) = cfg
+            .rw_mode
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_VERIFIER_SCCACHE_SIZE)
-            .to_owned(),
-    );
+        {
+            environment.insert("SCCACHE_WEBDAV_RW_MODE".into(), mode.to_owned());
+        }
+        let ignore_io = cfg
+            .ignore_server_io_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1");
+        environment.insert(
+            "SCCACHE_IGNORE_SERVER_IO_ERROR".into(),
+            ignore_io.to_owned(),
+        );
+        environment.remove("SCCACHE_DIR");
+        environment.remove("SCCACHE_CACHE_SIZE");
+    } else {
+        let home = environment
+            .get("HOME")
+            .cloned()
+            .unwrap_or_else(|| "/var/lib/paseo-kitchen/checks".to_owned());
+        let cache_root = PathBuf::from(home).join(".cache");
+        let cache_dir = cache_root.join("sccache");
+        environment.insert(
+            "SCCACHE_DIR".into(),
+            cache_dir.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            "SCCACHE_CACHE_SIZE".into(),
+            cache_size
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_VERIFIER_SCCACHE_SIZE)
+                .to_owned(),
+        );
+    }
     environment.insert(
         "SCCACHE_IDLE_TIMEOUT".into(),
         DEFAULT_VERIFIER_SCCACHE_IDLE_SECS.to_owned(),
@@ -927,6 +1328,38 @@ pub async fn verify_request(
     workspace: &Path,
     data_dir: &Path,
 ) -> Result<VerifyOutcome> {
+    let (outcome, _) = verify_request_with_options(
+        request,
+        inputs,
+        workspace,
+        data_dir,
+        &VerifyOptions::default(),
+    )
+    .await?;
+    Ok(outcome)
+}
+
+pub async fn verify_request_with_options(
+    request: &Value,
+    inputs: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+    options: &VerifyOptions,
+) -> Result<(VerifyOutcome, VerifyTimings)> {
+    let mut timings = VerifyTimings::default();
+    let outcome =
+        verify_request_inner(request, inputs, workspace, data_dir, options, &mut timings).await?;
+    Ok((outcome, timings))
+}
+
+async fn verify_request_inner(
+    request: &Value,
+    inputs: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+    options: &VerifyOptions,
+    timings: &mut VerifyTimings,
+) -> Result<VerifyOutcome> {
     let target_id = request
         .get("target_id")
         .and_then(Value::as_str)
@@ -1071,12 +1504,16 @@ pub async fn verify_request(
         .filter(|s| hex40_re().is_match(s))
         .ok_or_else(|| anyhow!("Invalid commit"))?;
 
-    let work = candidate_paths::workspace(workspace, request, phase, only)?;
+    let work = match &options.canonical_work_dir {
+        Some(canon) => canon.clone(),
+        None => candidate_paths::workspace(workspace, request, phase, only)?,
+    };
     if part.is_none() || part == Some(0) {
         ensure!(!work.exists(), "Verification workspace already exists");
         if let Some(parent) = work.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let checkout_started = Instant::now();
         let st = Command::new("git")
             .args(["clone", "--no-local"])
             .arg(&bundle)
@@ -1090,6 +1527,7 @@ pub async fn verify_request(
             .args(["checkout", "--detach", head])
             .status()?;
         ensure!(st.success(), "git checkout failed");
+        timings.git_checkout_ms = elapsed_ms(checkout_started);
     } else {
         let meta = std::fs::symlink_metadata(&work)
             .map_err(|_| anyhow!("Missing verification part workspace"))?;
@@ -1112,6 +1550,12 @@ pub async fn verify_request(
     ensure!(actual == head, "Candidate commit mismatch");
     git_text(&["config", "core.hooksPath", "/dev/null"])?;
     git_text(&["merge-base", "--is-ancestor", base, &actual])?;
+
+    if options.normalize_mtimes && (part.is_none() || part == Some(0)) {
+        let mtime_started = Instant::now();
+        normalize_tracked_mtimes(&work, base, &actual)?;
+        timings.mtime_normalize_ms = elapsed_ms(mtime_started);
+    }
 
     let task_kind = request
         .get("task_kind")
@@ -1167,6 +1611,26 @@ pub async fn verify_request(
         bail!("Tracked source changed between verification parts");
     }
 
+    let seed_started = Instant::now();
+    let seed_outcome = apply_seed_config(&work, &options.seed)?;
+    if let Some(ref seed_target) = seed_outcome.target_seed_used {
+        if !seed_matches_commit(seed_target, base) {
+            use std::os::unix::fs::MetadataExt;
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let seed_mtime = std::fs::metadata(seed_target)
+                .map(|m| m.mtime())
+                .unwrap_or(now_sec);
+            let floor = now_sec.max(seed_mtime.saturating_add(2));
+            let _ = bump_all_tracked_mtimes(&work, floor)?;
+        }
+    }
+    if seed_outcome.target_seed_used.is_some() || seed_outcome.cargo_seed_used.is_some() {
+        timings.seed_reflink_ms = elapsed_ms(seed_started);
+    }
+
     let mut environment = BTreeMap::new();
     environment.insert(
         "HOME".into(),
@@ -1179,9 +1643,25 @@ pub async fn verify_request(
     environment.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
     environment.insert("CARGO_INCREMENTAL".into(), "0".into());
     environment.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    for (k, v) in &options.extra_env {
+        environment.insert(k.clone(), v.clone());
+    }
+    if let Some(target_dir) = &seed_outcome.target_dir {
+        environment.insert(
+            "CARGO_TARGET_DIR".into(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(cargo_home) = &seed_outcome.cargo_home {
+        environment.insert(
+            "CARGO_HOME".into(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+    }
     let _sccache_guard = {
         let sccache_bin = std::env::var("ORDER_UP_VERIFIER_SCCACHE").ok();
         let cache_size = std::env::var("ORDER_UP_VERIFIER_SCCACHE_SIZE").ok();
+        let webdav = SccacheWebdavConfig::from_env();
         let home_dir = environment
             .get("HOME")
             .cloned()
@@ -1194,6 +1674,7 @@ pub async fn verify_request(
             sccache_bin.as_deref(),
             cache_size.as_deref(),
             Some(uds),
+            webdav.as_ref(),
         )
     };
 
@@ -2374,6 +2855,7 @@ mod tests {
             Some("/nix/store/demo/bin/sccache"),
             None,
             Some(uds.clone()),
+            None,
         );
         assert!(guard.is_some());
         assert!(tmp.path().join(".cache").is_dir());
@@ -2381,6 +2863,7 @@ mod tests {
             env.get("RUSTC_WRAPPER").map(String::as_str),
             Some("/nix/store/demo/bin/sccache")
         );
+        assert_eq!(env.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
         assert_eq!(
             env.get("SCCACHE_DIR").map(String::as_str),
             Some(tmp.path().join(".cache/sccache").to_string_lossy().as_ref())
@@ -2395,6 +2878,72 @@ mod tests {
         );
         // Prevent Drop from invoking a fake binary path in this unit test.
         std::mem::forget(guard);
+    }
+
+    #[test]
+    fn configure_verifier_sccache_preserves_webdav_and_stage_can_opt_out_for_incremental() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uds = tmp.path().join(".cache").join("ou-scc-webdav.sock");
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+        env.insert("SCCACHE_DIR".into(), "/stale/local".into());
+        let webdav = SccacheWebdavConfig {
+            endpoint: "http://sccache-ro.order-up-ci.svc:8080/".into(),
+            rw_mode: Some("READ_ONLY".into()),
+            ignore_server_io_error: None,
+        };
+        let guard =
+            configure_verifier_sccache(&mut env, None, None, Some(uds.clone()), Some(&webdav));
+        assert!(guard.is_some());
+        assert_eq!(
+            env.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("sccache")
+        );
+        assert_eq!(env.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("SCCACHE_WEBDAV_ENDPOINT").map(String::as_str),
+            Some("http://sccache-ro.order-up-ci.svc:8080/")
+        );
+        assert_eq!(
+            env.get("SCCACHE_WEBDAV_RW_MODE").map(String::as_str),
+            Some("READ_ONLY")
+        );
+        assert_eq!(
+            env.get("SCCACHE_IGNORE_SERVER_IO_ERROR")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("SCCACHE_SERVER_UDS").map(String::as_str),
+            Some(uds.to_string_lossy().as_ref())
+        );
+        assert!(!env.contains_key("SCCACHE_DIR"));
+        assert!(!env.contains_key("SCCACHE_CACHE_SIZE"));
+        std::mem::forget(guard);
+
+        // Stage enabling CARGO_INCREMENTAL=1 opts out of RUSTC_WRAPPER automatically.
+        let inc = apply_stage_env(&env, &json!({ "env": { "CARGO_INCREMENTAL": "1" } }), 4);
+        assert_eq!(inc.get("CARGO_INCREMENTAL").map(String::as_str), Some("1"));
+        assert_eq!(inc.get("RUSTC_WRAPPER").map(String::as_str), Some(""));
+
+        // Invalid WebDAV scheme fails closed.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+        let bad_webdav = SccacheWebdavConfig {
+            endpoint: "file:///tmp/cache".into(),
+            rw_mode: Some("READ_ONLY".into()),
+            ignore_server_io_error: Some("0".into()),
+        };
+        assert!(configure_verifier_sccache(
+            &mut bad_env,
+            Some("sccache"),
+            None,
+            Some(uds),
+            Some(&bad_webdav),
+        )
+        .is_none());
+        assert!(!bad_env.contains_key("RUSTC_WRAPPER"));
+        assert!(!bad_env.contains_key("SCCACHE_WEBDAV_ENDPOINT"));
     }
 
     #[test]
@@ -2433,6 +2982,7 @@ mod tests {
             Some("/nix/store/demo/bin/sccache"),
             None,
             None,
+            None,
         )
         .is_none());
         assert!(!env_missing.contains_key("RUSTC_WRAPPER"));
@@ -2445,10 +2995,188 @@ mod tests {
             Some("/nix/store/demo/bin/sccache"),
             None,
             Some(oversized),
+            None,
         )
         .is_none());
         assert!(!env_long.contains_key("RUSTC_WRAPPER"));
         assert!(!env_long.contains_key("SCCACHE_SERVER_UDS"));
+    }
+
+    #[test]
+    fn normalize_tracked_mtimes_preserves_base_timestamps_and_keeps_edits_newer() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str], date: Option<&str>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.args(["-C"]).arg(&repo).args(args);
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        git(&["init", "-q", "-b", "main"], None);
+        git(&["config", "user.name", "Test"], None);
+        git(&["config", "user.email", "test@example.invalid"], None);
+        git(&["config", "commit.gpgsign", "false"], None);
+
+        std::fs::write(repo.join("unchanged.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("edited.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::os::unix::fs::symlink("unchanged.rs", repo.join("link.rs")).unwrap();
+        git(&["add", "."], None);
+        let base_ts: i64 = 1_700_000_000;
+        git(&["commit", "-qm", "base"], Some("1700000000 +0000"));
+        let base = git(&["rev-parse", "HEAD"], None);
+
+        // Make a PR edit touching only `edited.rs` and adding `added.rs`.
+        std::fs::write(repo.join("edited.rs"), "pub fn b() -> i32 { 42 }\n").unwrap();
+        std::fs::write(repo.join("added.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        git(&["add", "."], None);
+        git(&["commit", "-qm", "pr edit"], Some("1700000000 +0000"));
+        let head = git(&["rev-parse", "HEAD"], None);
+
+        // Simulate a fresh checkout where all files start with a different mtime,
+        // and explicitly pin `edited.rs` to an older timestamp to verify the bump guard.
+        set_file_mtime_seconds(&repo.join("unchanged.rs"), 1_800_000_000).unwrap();
+        set_file_mtime_seconds(&repo.join("edited.rs"), base_ts).unwrap();
+        set_file_mtime_seconds(&repo.join("added.rs"), base_ts - 10).unwrap();
+
+        let normalized = normalize_tracked_mtimes(&repo, &base, &head).unwrap();
+        assert_eq!(
+            normalized, 1,
+            "only unchanged.rs should be pinned to base_ts"
+        );
+
+        let unchanged_meta = std::fs::symlink_metadata(repo.join("unchanged.rs")).unwrap();
+        assert_eq!(unchanged_meta.mtime(), base_ts);
+        assert_eq!(unchanged_meta.mtime_nsec(), 0);
+
+        let edited_meta = std::fs::symlink_metadata(repo.join("edited.rs")).unwrap();
+        assert!(
+            edited_meta.mtime() > base_ts,
+            "edited file must be strictly newer than base_ts"
+        );
+        let added_meta = std::fs::symlink_metadata(repo.join("added.rs")).unwrap();
+        assert!(
+            added_meta.mtime() > base_ts,
+            "added file must be strictly newer than base_ts"
+        );
+
+        // Warmer mode (`base == head`) pins every tracked regular file to base_ts.
+        let warmer_count = normalize_tracked_mtimes(&repo, &base, &base).unwrap();
+        assert_eq!(warmer_count, 3);
+        assert_eq!(
+            std::fs::symlink_metadata(repo.join("edited.rs"))
+                .unwrap()
+                .mtime(),
+            base_ts
+        );
+    }
+
+    #[test]
+    fn target_seed_matches_cargo_lock_hash_falls_back_to_latest_and_copies_dotfiles() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("repo");
+        let seed_root = tmp.path().join("seeds");
+        let cargo_seed = tmp.path().join("cargo-seed");
+        std::fs::create_dir_all(&work).unwrap();
+        let lock_bytes = b"# Cargo.lock fixture\nversion = 4\n";
+        std::fs::write(work.join("Cargo.lock"), lock_bytes).unwrap();
+        let lock_sha = hex::encode(Sha256::digest(lock_bytes));
+
+        // Populate both `<lock_sha>/target` and `latest/target`.
+        let exact_target = seed_root.join(&lock_sha).join("target");
+        let latest_target = seed_root.join("latest").join("target");
+        std::fs::create_dir_all(exact_target.join("debug/.fingerprint/dep")).unwrap();
+        std::fs::create_dir_all(latest_target.join("debug")).unwrap();
+        std::fs::write(exact_target.join(".rustc_info.json"), "exact-seed").unwrap();
+        std::fs::write(
+            exact_target.join("debug/.fingerprint/dep/invoked.timestamp"),
+            "ok",
+        )
+        .unwrap();
+        std::fs::write(latest_target.join(".rustc_info.json"), "latest-seed").unwrap();
+        set_file_mtime_seconds(&exact_target.join(".rustc_info.json"), 1_700_000_123).unwrap();
+
+        std::fs::create_dir_all(cargo_seed.join("registry")).unwrap();
+        std::fs::write(cargo_seed.join("registry/index.txt"), "warm-registry").unwrap();
+
+        assert_eq!(
+            select_target_seed(&work, &seed_root).unwrap(),
+            Some(exact_target.clone())
+        );
+
+        let dst_target = tmp.path().join("work-target");
+        let dst_cargo = tmp.path().join("work-cargo");
+        let outcome = apply_seed_config(
+            &work,
+            &SeedConfig {
+                target_seed_dir: Some(seed_root.clone()),
+                cargo_seed_dir: Some(cargo_seed.clone()),
+                target_dir: Some(dst_target.clone()),
+                cargo_home: Some(dst_cargo.clone()),
+                require_reflink: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.target_seed_used, Some(exact_target));
+        assert_eq!(outcome.cargo_seed_used, Some(cargo_seed));
+        assert_eq!(
+            std::fs::read_to_string(dst_target.join(".rustc_info.json")).unwrap(),
+            "exact-seed"
+        );
+        assert!(dst_target
+            .join("debug/.fingerprint/dep/invoked.timestamp")
+            .is_file());
+        assert_eq!(
+            std::fs::read_to_string(dst_cargo.join("registry/index.txt")).unwrap(),
+            "warm-registry"
+        );
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::symlink_metadata(dst_target.join(".rustc_info.json"))
+                .unwrap()
+                .mtime(),
+            1_700_000_123,
+            "cp -a must preserve seed fingerprint timestamps"
+        );
+
+        // Changing Cargo.lock falls back to `latest/target`.
+        std::fs::write(work.join("Cargo.lock"), b"# different lock\n").unwrap();
+        assert_eq!(
+            select_target_seed(&work, &seed_root).unwrap(),
+            Some(latest_target.clone())
+        );
+        let dst_fallback = tmp.path().join("work-target-fallback");
+        let fb_outcome = apply_seed_config(
+            &work,
+            &SeedConfig {
+                target_seed_dir: Some(seed_root),
+                cargo_seed_dir: None,
+                target_dir: Some(dst_fallback.clone()),
+                cargo_home: None,
+                require_reflink: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(fb_outcome.target_seed_used, Some(latest_target));
+        assert_eq!(
+            std::fs::read_to_string(dst_fallback.join(".rustc_info.json")).unwrap(),
+            "latest-seed"
+        );
     }
 
     #[test]
