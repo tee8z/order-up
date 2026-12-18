@@ -454,6 +454,7 @@ enum CoderBehavior {
 
 struct MockPaseo {
     requested_reports: Mutex<Vec<Uuid>>,
+    replies: Mutex<Vec<(Uuid, String)>>,
     behavior: CoderBehavior,
     launched: Mutex<BTreeMap<Uuid, (Uuid, PathBuf)>>,
     review_providers: Mutex<Vec<String>>,
@@ -480,6 +481,7 @@ impl MockPaseo {
         Self {
             behavior,
             requested_reports: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
             launched: Mutex::new(BTreeMap::new()),
             review_providers: Mutex::new(Vec::new()),
             review_prompts: Mutex::new(Vec::new()),
@@ -629,6 +631,11 @@ impl Paseo for MockPaseo {
             agent_id: Some(agent_id.to_string()),
             items,
         })
+    }
+
+    async fn send_agent(&self, id: Uuid, prompt: &str) -> AdapterResult<()> {
+        self.replies.lock().unwrap().push((id, prompt.to_owned()));
+        Ok(())
     }
 
     async fn request_coder_result(&self, id: Uuid) -> AdapterResult<bool> {
@@ -9369,6 +9376,111 @@ async fn hosted_idle_progress_requests_one_report_then_verifies_the_original_bra
     assert_eq!(row.head.as_deref(), Some(head.as_str()));
     assert_eq!(*h.paseo.requested_reports.lock().unwrap(), [agent_id]);
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn hosted_owner_questions_after_tool_use_do_not_request_a_final_report() {
+    let prompt = "Which format should I use?";
+    for message in [
+        format!("NEEDS_OWNER: {prompt}"),
+        format!(
+            "```order-up-result\n{}\n```",
+            json!({"status":"needs_input", "question":prompt})
+        ),
+    ] {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            1,
+            0,
+            |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+        )
+        .await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action":"enqueue_run","target_id":"demo","title":"Ask the owner",
+                "instructions":"Ask for the expected output format before making changes."
+            }))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let (stage, summary) = run_until_stage(&h, id, "coding", 3).await;
+        assert_eq!(stage, "coding", "{summary}");
+        let session = h.db.coding_session(id, 1).await.unwrap().unwrap();
+        *h.paseo.agent_log_items.lock().unwrap() = vec![
+            json!({"type":"tool_call","name":"execute","status":"ok"}),
+            json!({"type":"assistant_message","text":message}),
+        ];
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        h.controller
+            .pipeline_context()
+            .step_run(&row, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            h.paseo.requested_reports.lock().unwrap().is_empty(),
+            "{message}"
+        );
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(row.stage, "needs_you", "{}", row.summary);
+        let questions = h.db.read_handle().run_questions(id).await.unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].prompt, prompt);
+        assert_eq!(questions[0].attempt, row.attempt);
+        assert_eq!(questions[0].worker_agent_id, session.agent_id);
+        assert_eq!(questions[0].status, "pending");
+
+        let reply = h
+            .controller
+            .handle_rpc(json!({
+                "action":"reply_run_question","run_id":id,"attempt":row.attempt,
+                "question_id":questions[0].question_id,"answer":"Use CSV."
+            }))
+            .await
+            .unwrap();
+        assert_eq!(reply["delivery_mode"], "resumed_worker");
+        {
+            let sent = h.paseo.replies.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0.to_string(), session.agent_id.unwrap());
+            assert!(sent[0].1.contains("Use CSV."));
+        }
+        // The first poll can still see the question. The next sees the owner
+        // reply but no new assistant output yet.
+        for item in [None, Some(json!({"type":"user_message","text":"Use CSV."}))] {
+            if let Some(item) = item {
+                h.paseo.agent_log_items.lock().unwrap().push(item);
+            }
+            let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+            assert_eq!(row.stage, "coding");
+            h.controller
+                .pipeline_context()
+                .step_run(&row, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(h.db.read_handle().run_questions(id).await.unwrap().len(), 1);
+        assert!(h.paseo.requested_reports.lock().unwrap().is_empty());
+        h.paseo
+            .agent_log_items
+            .lock()
+            .unwrap()
+            .push(json!({"type":"assistant_message","text":"NEEDS_OWNER: Include headers?"}));
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        h.controller
+            .pipeline_context()
+            .step_run(&row, CancellationToken::new())
+            .await
+            .unwrap();
+        let questions = h.db.read_handle().run_questions(id).await.unwrap();
+        assert!(questions
+            .iter()
+            .any(|q| q.prompt == "Include headers?" && q.status == "pending"));
+        close_writer(h.writer).await;
+    }
 }
 
 #[tokio::test]

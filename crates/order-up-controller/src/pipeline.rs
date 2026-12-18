@@ -2756,33 +2756,39 @@ impl PipelineContext {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(run.id.clone(), run.attempt));
         self.ingest_coder_attempt_events(run, agent_id, true).await;
-        if remote_candidate.is_none()
-            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
-            && self.config.buzz.is_none()
-            && matched_labels
-            && session
-                .agent_id
-                .as_deref()
-                .and_then(|id| Uuid::parse_str(id).ok())
-                == Some(agent_id)
-            && self
-                .request_missing_result(run, &session, agent_id, &cancel)
-                .await?
-        {
-            return Ok(());
-        }
-        let coder_telemetry = self.paseo.capture_session_telemetry(agent_id).await.ok();
-
-        // Check if the worker ended its turn with an explicit owner question
-        // (`NEEDS_OWNER:` or remote `order-up-result` `status: "needs_input"`)
-        // BEFORE packaging or flagging missing output.
+        // A worker can finish a tool call and then ask for input. A request for a
+        // missing report would send a second turn asking it to fail that attempt.
         if remote_candidate.is_none() {
             if let Ok(logs) = self.paseo.agent_logs(agent_id, 50).await {
-                if let Some(question) =
-                    order_up_adapters::paseo::extract_needs_owner_question(&logs.items)
-                {
-                    let _ = self
+                let turn = logs
+                    .items
+                    .rsplit(|item| item["type"] == "user_message")
+                    .next()
+                    .unwrap_or_default();
+                let question = order_up_adapters::paseo::extract_needs_owner_question(turn);
+                // A queued answer can leave the old idle transcript visible briefly.
+                // Let the same worker resume without replaying a just-answered prompt.
+                if self.config.runtime == order_up_core::config::RuntimeMode::Remote {
+                    let since = format_utc_seconds(self.db.now() - time::Duration::seconds(60));
+                    let worker = agent_id.to_string();
+                    if self
                         .db
+                        .read_handle()
+                        .answered_run_questions(&run.id)
+                        .await?
+                        .iter()
+                        .any(|q| {
+                            q.attempt == run.attempt
+                                && q.worker_agent_id.as_deref() == Some(worker.as_str())
+                                && q.answered_at.as_ref().is_some_and(|at| at > &since)
+                                && question.as_ref().is_none_or(|text| text == &q.prompt)
+                        })
+                    {
+                        return Ok(());
+                    }
+                }
+                if let Some(question) = question {
+                    self.db
                         .create_run_question(order_up_db::CreateRunQuestionRequest {
                             question_id: None,
                             run_id: run.id.clone(),
@@ -2790,7 +2796,7 @@ impl PipelineContext {
                             worker_agent_id: Some(agent_id.to_string()),
                             prompt: question.clone(),
                         })
-                        .await;
+                        .await?;
                     let _ = self
                         .db
                         .update_worker_session_by_agent(
@@ -2816,6 +2822,22 @@ impl PipelineContext {
                 }
             }
         }
+        if remote_candidate.is_none()
+            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+            && self.config.buzz.is_none()
+            && matched_labels
+            && session
+                .agent_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(agent_id)
+            && self
+                .request_missing_result(run, &session, agent_id, &cancel)
+                .await?
+        {
+            return Ok(());
+        }
+        let coder_telemetry = self.paseo.capture_session_telemetry(agent_id).await.ok();
 
         // Coder finished -> package changes in `repo`.
         self.db
