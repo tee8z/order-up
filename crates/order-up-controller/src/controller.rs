@@ -4455,6 +4455,7 @@ impl Controller {
                     "signoff": p.signoff,
                     "merge_method": p.effective_merge_method().as_str(),
                     "post_review_comment": p.post_review_comment,
+                    "auto_open_pr": p.auto_open_pr,
                     "deployment": p.deployment,
                     "stages": [],
                 })

@@ -403,6 +403,29 @@ impl GitHub for DryRunGitHub {
         ))
     }
 
+    async fn mark_pr_ready(
+        &self,
+        repository: &str,
+        number: u64,
+        _expected_head_sha: &str,
+    ) -> AdapterResult<()> {
+        self.suppress("mark_pr_ready", format!("{repository}#{number}"));
+        Err(AdapterError::refused(
+            None,
+            format!("{DRY_RUN_SIMULATED}: marking PR ready is not allowed in dry-run"),
+        ))
+    }
+
+    async fn update_pr_body(
+        &self,
+        repository: &str,
+        number: u64,
+        _body: &str,
+    ) -> AdapterResult<()> {
+        self.suppress("update_pr_body", format!("{repository}#{number}"));
+        Ok(())
+    }
+
     async fn comment_pr(&self, repository: &str, number: u64, _body: &str) -> AdapterResult<()> {
         self.suppress("comment_pr", format!("{repository}#{number}"));
         Ok(())
@@ -540,6 +563,14 @@ mod tests {
             Ok(self.pr.lock().unwrap().clone().unwrap())
         }
         async fn merge_pr(&self, _: &str, _: u64, _: &str, _: PrMergeMethod) -> AdapterResult<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn mark_pr_ready(&self, _: &str, _: u64, _: &str) -> AdapterResult<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn update_pr_body(&self, _: &str, _: u64, _: &str) -> AdapterResult<()> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }

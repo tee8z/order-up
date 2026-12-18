@@ -1292,6 +1292,7 @@ mod tests {
             merge_method: None,
             merge: Default::default(),
             post_review_comment: false,
+            auto_open_pr: true,
             policy_review: None,
             required_actions_checks: None,
         }

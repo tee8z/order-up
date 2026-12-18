@@ -63,6 +63,26 @@ pub(crate) const LANDING_PR_GRAPHQL: &str = r#"query($owner:String!, $name:Strin
   }
 }"#;
 
+pub(crate) const PR_READY_STATE_GRAPHQL: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      id
+      state
+      isDraft
+      headRefOid
+    }
+  }
+}"#;
+
+pub(crate) const MARK_PR_READY_GRAPHQL: &str = r#"mutation($id:ID!) {
+  markPullRequestReadyForReview(input:{ pullRequestId:$id }) {
+    pullRequest {
+      id
+      isDraft
+    }
+  }
+}"#;
+
 /// Terminal or active state of a GitHub pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -545,6 +565,18 @@ pub trait GitHub: Send + Sync {
             "updating a PR base branch is not supported by this GitHub client",
         ))
     }
+
+    /// Promote a draft pull request to ready for review after confirming it is OPEN
+    /// and still points at `expected_head_sha`. No-op if the PR is already non-draft.
+    async fn mark_pr_ready(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<()>;
+
+    /// Replace a pull request's description body with controller-generated evidence.
+    async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()>;
 
     /// Post a concise status/dequeue notice comment on a PR.
     async fn comment_pr(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()>;
@@ -1190,6 +1222,84 @@ pub(crate) fn parse_landing_pr_graphql(
             .map(ToOwned::to_owned),
         checks,
     })
+}
+
+pub(crate) fn validate_expected_head_sha(
+    expected_head_sha: &str,
+    context: &str,
+) -> AdapterResult<()> {
+    if expected_head_sha.len() != 40
+        || !expected_head_sha
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(AdapterError::malformed(format!(
+            "Invalid expected_head_sha for {context}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate PR state and head SHA from [`PR_READY_STATE_GRAPHQL`] before marking ready.
+/// Returns `(node_id, is_draft)`.
+pub(crate) fn parse_pr_ready_state(
+    parsed: &Value,
+    expected_head_sha: &str,
+) -> AdapterResult<(String, bool)> {
+    validate_expected_head_sha(expected_head_sha, "mark PR ready")?;
+    let pr = parsed
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| AdapterError::malformed("Missing pullRequest in GraphQL response"))?;
+    let id = pr
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError::malformed("Missing pull request node id"))?;
+    let state = pr
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::malformed("Missing pull request state"))?;
+    let is_draft = pr
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AdapterError::malformed("Missing pull request isDraft"))?;
+    let head_ref_oid = pr
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError::malformed("Missing pull request headRefOid"))?;
+    if !state.eq_ignore_ascii_case("OPEN") {
+        return Err(AdapterError::conflict(
+            None,
+            format!("Cannot mark pull request ready: state is {state}"),
+        ));
+    }
+    if !head_ref_oid.eq_ignore_ascii_case(expected_head_sha) {
+        return Err(AdapterError::conflict(
+            None,
+            format!(
+                "Cannot mark pull request ready: head SHA changed ({head_ref_oid} != {expected_head_sha})"
+            ),
+        ));
+    }
+    Ok((id.to_owned(), is_draft))
+}
+
+pub(crate) fn verify_mark_pr_ready_response(parsed: &Value) -> AdapterResult<()> {
+    let is_draft = parsed
+        .pointer("/data/markPullRequestReadyForReview/pullRequest/isDraft")
+        .and_then(Value::as_bool);
+    match is_draft {
+        Some(false) => Ok(()),
+        Some(true) => Err(AdapterError::conflict(
+            None,
+            "GitHub reported pull request is still a draft after markPullRequestReadyForReview",
+        )),
+        None => Err(AdapterError::malformed(
+            "Missing markPullRequestReadyForReview pullRequest payload",
+        )),
+    }
 }
 
 /// GitHub adapter backed by the authenticated `gh` CLI subprocess.
@@ -2253,6 +2363,72 @@ impl GitHub for GhCliClient {
                 repository.to_owned(),
                 "--base".into(),
                 base.to_owned(),
+            ],
+            Duration::from_secs(60),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn mark_pr_ready(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<()> {
+        validate_expected_head_sha(expected_head_sha, "mark PR ready")?;
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
+        let state = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    "graphql".into(),
+                    "-f".into(),
+                    format!("query={PR_READY_STATE_GRAPHQL}"),
+                    "-f".into(),
+                    format!("owner={owner}"),
+                    "-f".into(),
+                    format!("name={name}"),
+                    "-F".into(),
+                    format!("number={number}"),
+                ],
+                Duration::from_secs(30),
+                None,
+            )
+            .await?;
+        let (pr_id, is_draft) = parse_pr_ready_state(&state, expected_head_sha)?;
+        if !is_draft {
+            return Ok(());
+        }
+        let mutated = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    "graphql".into(),
+                    "-f".into(),
+                    format!("query={MARK_PR_READY_GRAPHQL}"),
+                    "-f".into(),
+                    format!("id={pr_id}"),
+                ],
+                Duration::from_secs(30),
+                None,
+            )
+            .await?;
+        verify_mark_pr_ready_response(&mutated)
+    }
+
+    async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {
+        self.run_gh_lines(
+            vec![
+                "pr".into(),
+                "edit".into(),
+                number.to_string(),
+                "--repo".into(),
+                repository.to_owned(),
+                "--body".into(),
+                body.to_owned(),
             ],
             Duration::from_secs(60),
         )
