@@ -1247,16 +1247,19 @@ pub async fn run_thread_snapshot(
         .await
         .map_err(db_err)?;
         for row in coding_rows {
+            let attempt = row.try_get("attempt").map_err(db_err)?;
             attempts.push(RunWorkerSession {
                 run_id: run_id.to_owned(),
-                attempt: row.try_get("attempt").map_err(db_err)?,
+                attempt,
                 role: "implement".to_owned(),
                 session_uuid: row.try_get("session").map_err(db_err)?,
                 agent_id: row.try_get("agent_id").map_err(db_err)?,
                 workspace_id: binding.background_workspace_id.clone(),
                 provider: row.try_get("provider").map_err(db_err)?,
                 model: row.try_get("model").map_err(db_err)?,
-                status: if run.stage == "coding" {
+                status: if attempt < run.attempt {
+                    "superseded".to_owned()
+                } else if run.stage == "coding" {
                     "running".to_owned()
                 } else {
                     run.stage.clone()
@@ -1265,6 +1268,20 @@ pub async fn run_thread_snapshot(
                 started: run.created.clone(),
                 finished: None,
             });
+        }
+    }
+
+    // Lost coders can leave an open session even after the run stops or retries.
+    // Correct only the card. Cleanup still needs the original worker record.
+    for session in &mut attempts {
+        if session.role != "implement" || !matches!(session.status.as_str(), "starting" | "running")
+        {
+            continue;
+        }
+        if session.attempt < run.attempt {
+            session.status = "superseded".to_owned();
+        } else if session.attempt == run.attempt && TERMINAL_STAGES.contains(&run.stage.as_str()) {
+            session.status.clone_from(&run.stage);
         }
     }
 
