@@ -26,6 +26,14 @@ pub enum RemoteVerifier {
     Sandbox,
 }
 
+/// Independently pinned route for the hosted ACP bridge's signed workspace lookup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaseoWorkspaceRoute {
+    pub directory: String,
+    pub channel_id: uuid::Uuid,
+}
+
 /// Runtime configuration loaded from `config.json` (`~/.config/paseo-lific-kitchen/config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerConfig {
@@ -145,7 +153,7 @@ pub struct ControllerConfig {
     #[serde(default)]
     pub remote_verifier_template: Option<String>,
     /// Optional path to a `paseo-daemon` Buzz agents JSON file (same array schema as
-    /// `BUZZ_PASEO_AGENTS`: `[{ "id", "label", "agent", "channel" }]`). When omitted,
+    /// `BUZZ_PASEO_AGENTS`: id, label, agent and optional legacy channel). When omitted,
     /// remote mode falls back to `BUZZ_PASEO_AGENTS_FILE` or `BUZZ_PASEO_AGENTS` env.
     #[serde(default)]
     pub buzz_agents_file: Option<PathBuf>,
@@ -156,6 +164,9 @@ pub struct ControllerConfig {
     /// Optional workspace directory passed to remote Paseo Buzz ACP providers (e.g. `~/buzz`).
     #[serde(default)]
     pub remote_paseo_cwd: Option<PathBuf>,
+    /// Expected owner workspace for hosted job events, shared by all enrolled providers.
+    #[serde(default)]
+    pub remote_paseo_workspace: Option<PaseoWorkspaceRoute>,
     /// Optional Kubernetes / remote cluster integration settings (`LAB-109`).
     /// When omitted in `runtime = "remote"`, in-cluster ServiceAccount discovery
     /// (`KUBERNETES_SERVICE_HOST` + `ORDER_UP_K8S_NAMESPACE`) is attempted automatically.

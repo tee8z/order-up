@@ -147,9 +147,9 @@ impl PendingJobBindStore {
         if !is_hex64(&req.agent) {
             return Err(JobBindError::Unauthorized("invalid agent pubkey"));
         }
-        if Uuid::parse_str(req.channel_id.trim()).is_err() {
+        let Ok(req_channel) = Uuid::parse_str(req.channel_id.trim()) else {
             return Err(JobBindError::Unauthorized("invalid channel_id UUID"));
-        }
+        };
         if !is_hex64(&req.thread_root) {
             return Err(JobBindError::Unauthorized("invalid thread_root event id"));
         }
@@ -163,7 +163,8 @@ impl PendingJobBindStore {
                 "unknown, expired, or already-used bind nonce",
             ));
         };
-        if pending.agent_pubkey != req.agent || pending.channel_id != req.channel_id {
+        let pending_channel = Uuid::parse_str(pending.channel_id.trim()).ok();
+        if pending.agent_pubkey != req.agent || pending_channel != Some(req_channel) {
             return Err(JobBindError::Unauthorized(
                 "agent or channel does not match controller launch reservation",
             ));
@@ -219,7 +220,39 @@ pub fn resolve_buzz_paseo_agent(
     provider: &str,
 ) -> Result<(String, String)> {
     let raw = load_buzz_paseo_agents_raw(config)?;
-    resolve_buzz_paseo_agent_from_json(&raw, provider)
+    resolve_buzz_paseo_agent_from_json(&raw, provider, workspace_channel(config)?)
+}
+
+// Split homes need not share a filesystem or HOME. Match the daemon's configured
+// cwd lexically. The bridge independently checks the signed workspace and roster
+// on the relay before calling bind_thread with the actual channel.
+fn workspace_channel(config: &ControllerConfig) -> Result<Option<Uuid>> {
+    use std::path::Component;
+    let route = config.remote_paseo_workspace.as_ref();
+    let Some(cwd) = config.remote_paseo_cwd.as_deref() else {
+        if route.is_some() {
+            bail!("remote_paseo_workspace requires remote_paseo_cwd");
+        }
+        return Ok(None);
+    };
+    if !cwd.is_absolute() || cwd.components().any(|c| c == Component::ParentDir) {
+        bail!("ambiguous remote_paseo_cwd for hosted job events");
+    }
+    let mut components = cwd
+        .components()
+        .skip_while(|c| c.as_os_str() != "workspaces");
+    let directory = components.nth(1);
+    match (directory, route) {
+        (None, None) => Ok(None),
+        (Some(Component::Normal(name)), Some(pin))
+            if name == pin.directory.as_str()
+                && !pin.directory.starts_with('@')
+                && !pin.channel_id.is_nil() =>
+        {
+            Ok(Some(pin.channel_id))
+        }
+        _ => bail!("remote_paseo_cwd must match a pinned private remote_paseo_workspace"),
+    }
 }
 
 fn load_buzz_paseo_agents_raw(config: &ControllerConfig) -> Result<String> {
@@ -247,24 +280,36 @@ fn load_buzz_paseo_agents_raw(config: &ControllerConfig) -> Result<String> {
     bail!("job_events enabled in hosted mode but buzz_agents_file / BUZZ_PASEO_AGENTS is not configured")
 }
 
-fn resolve_buzz_paseo_agent_from_json(raw: &str, provider: &str) -> Result<(String, String)> {
+fn resolve_buzz_paseo_agent_from_json(
+    raw: &str,
+    provider: &str,
+    workspace: Option<Uuid>,
+) -> Result<(String, String)> {
     let entries: Vec<BuzzPaseoAgentEntry> = serde_json::from_str(raw)
         .map_err(|err| anyhow::anyhow!("invalid buzz agents JSON: {err}"))?;
-    let Some(entry) = entries.into_iter().find(|e| e.id == provider) else {
+    let mut matches = entries.into_iter().filter(|e| e.id == provider);
+    let Some(entry) = matches.next() else {
         bail!("job_events enabled but provider `{provider}` is missing from buzz agents list");
     };
+    if matches.next().is_some() {
+        bail!("duplicate buzz provider `{provider}`");
+    }
     if !is_hex64(&entry.agent) {
         bail!("buzz agent `{provider}` has invalid 64-hex pubkey");
     }
-    let Some(channel) = entry
-        .channel
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| Uuid::parse_str(s).is_ok())
-    else {
-        bail!("job_events enabled but buzz agent `{provider}` has no valid channel UUID");
-    };
-    Ok((entry.agent, channel.to_owned()))
+    // A workspace always wins over a legacy provider default, even during migration.
+    let channel = workspace
+        .or_else(|| {
+            Uuid::parse_str(entry.channel.as_deref()?.trim())
+                .ok()
+                .filter(|id| !id.is_nil())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "job_events enabled but buzz agent `{provider}` has no valid channel UUID"
+            )
+        })?;
+    Ok((entry.agent, channel.to_string()))
 }
 
 fn prune_expired(entries: &mut BTreeMap<String, PendingJobBind>, now: Instant) {
@@ -462,9 +507,93 @@ mod tests {
             }
         ])
         .to_string();
-        let (pk, ch) = resolve_buzz_paseo_agent_from_json(&agents_json, "tyr").unwrap();
+        let (pk, ch) = resolve_buzz_paseo_agent_from_json(&agents_json, "tyr", None).unwrap();
         assert_eq!(pk, "a".repeat(64));
         assert_eq!(ch, channel);
-        assert!(resolve_buzz_paseo_agent_from_json(&agents_json, "missing").is_err());
+        assert!(resolve_buzz_paseo_agent_from_json(&agents_json, "missing", None).is_err());
+    }
+
+    #[test]
+    fn workspace_launch_uses_enrolled_key_and_burns_nonce_on_channel_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = dir.path().join("agents.json");
+        let channel = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut cfg: ControllerConfig = serde_json::from_value(serde_json::json!({
+            "owner":"alice", "state":dir.path(), "buzz_agents_file":roster,
+            "remote_paseo_cwd":"/home/paseo/workspaces/dev/src",
+            "remote_paseo_workspace":{"directory":"dev","channel_id":channel}
+        }))
+        .unwrap();
+        let mut agent = serde_json::json!({"id":"worker","label":"Worker","agent":"a".repeat(64)});
+        let write = |agents: &[&serde_json::Value]| {
+            std::fs::write(&roster, serde_json::to_vec(agents).unwrap()).unwrap();
+        };
+        write(&[&agent]);
+        let resolve = |cfg: &ControllerConfig| resolve_buzz_paseo_agent(cfg, "worker");
+        let (key, expected) = resolve(&cfg).unwrap();
+        assert_eq!(key, "a".repeat(64));
+        assert_eq!(expected, channel.to_string());
+        let store = PendingJobBindStore::new();
+        let equiv_request = BindThreadRequest {
+            nonce: store.register(sample_pending(&expected)).unwrap(),
+            agent: key.clone(),
+            channel_id: format!(" {} ", expected.to_ascii_uppercase()),
+            thread_root: "b".repeat(64),
+        };
+        assert_eq!(
+            store
+                .take_verified(&equiv_request, Instant::now())
+                .unwrap()
+                .channel_id,
+            expected
+        );
+        let mut request = BindThreadRequest {
+            nonce: store.register(sample_pending(&expected)).unwrap(),
+            agent: key,
+            channel_id: other.to_string(),
+            thread_root: "b".repeat(64),
+        };
+        assert!(store.take_verified(&request, Instant::now()).is_err());
+        request.channel_id = expected;
+        assert!(store.take_verified(&request, Instant::now()).is_err());
+
+        write(&[&agent, &agent]);
+        assert!(resolve(&cfg).is_err());
+        agent["agent"] = "bad".into();
+        write(&[&agent]);
+        assert!(resolve(&cfg).is_err());
+        agent["agent"] = "a".repeat(64).into();
+        agent["channel"] = other.to_string().into();
+        write(&[&agent]);
+        assert_eq!(resolve(&cfg).unwrap().1, channel.to_string());
+        for path in [
+            "/home/paseo/assistant",
+            "/home/paseo/workspaces/dev2",
+            "/home/paseo/workspaces/dev/../dev2",
+            "workspaces/dev",
+            "dev/src",
+        ] {
+            cfg.remote_paseo_cwd = Some(path.into());
+            assert!(resolve(&cfg).is_err(), "{path}");
+        }
+        cfg.remote_paseo_cwd = None;
+        assert!(resolve(&cfg).is_err());
+        cfg.remote_paseo_cwd = Some("/home/paseo/workspaces/@shared".into());
+        cfg.remote_paseo_workspace.as_mut().unwrap().directory = "@shared".into();
+        assert!(resolve(&cfg).is_err());
+        cfg.remote_paseo_workspace.as_mut().unwrap().directory = "dev".into();
+        cfg.remote_paseo_cwd = Some("/home/paseo/workspaces/dev".into());
+        cfg.remote_paseo_workspace.as_mut().unwrap().channel_id = Uuid::nil();
+        assert!(resolve(&cfg).is_err());
+        cfg.remote_paseo_workspace = None;
+        assert!(resolve(&cfg).is_err());
+        cfg.remote_paseo_cwd = Some("dev/src".into());
+        assert!(resolve(&cfg).is_err());
+        cfg.remote_paseo_cwd = Some("/home/paseo/assistant".into());
+        assert_eq!(resolve(&cfg).unwrap().1, other.to_string());
+        agent.as_object_mut().unwrap().remove("channel");
+        write(&[&agent]);
+        assert!(resolve(&cfg).is_err());
     }
 }

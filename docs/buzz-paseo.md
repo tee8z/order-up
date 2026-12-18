@@ -169,6 +169,28 @@ The remote worker controls its permissions. A review role alone does not enforce
 
 Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz).
 
+### Route hosted job events through a workspace
+
+For hosted `job_events`, select an active private workspace with `buzz paseo workspace list --owner <owner-pubkey>`.
+Check that the owner, gateway and workers can all post there. Copy the directory and channel UUID from the signed listing into the controller config.
+
+```json
+{
+  "remote_paseo_cwd": "/home/paseo/workspaces/dev",
+  "remote_paseo_workspace": {
+    "directory": "dev",
+    "channel_id": "c655fa7e-7ac6-463a-83b3-c6c1b04aeda9"
+  }
+}
+```
+
+Order Up reserves the channel for the configured daemon working directory and the public key for the selected provider.
+The bridge checks the current workspace and membership before posting. A changed channel fails the bind. Verify the new route before updating the pin.
+This works with separate homes and requires no gateway signing key in Order Up.
+
+The workspace overrides any legacy provider channel. Outside a workspace, omit the pin and use a provider with a default channel.
+A missing or mismatched workspace pin blocks a workspace launch. Shared channel directories are unsupported for job events.
+
 ### GitHub access
 
 | Component | Access for this workflow |
