@@ -352,7 +352,15 @@ fi
 "#,
             shell = shell.display()
         );
-        fs::write(&path, script).unwrap();
+        // Write in a child so concurrent forks from the test runner cannot
+        // inherit a writable script descriptor and race exec with ETXTBSY.
+        let status = std::process::Command::new(&shell)
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-mock"])
+            .arg(script)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
