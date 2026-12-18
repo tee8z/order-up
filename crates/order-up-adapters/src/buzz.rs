@@ -137,6 +137,12 @@ impl BuzzJobEventsConfig {
         }
 
         if let Some(ref manager_url) = self.sandbox_manager_url {
+            if self.key_file.as_os_str().is_empty() != self.state_dir.as_os_str().is_empty() {
+                return Err(AdapterError::refused(
+                    None,
+                    "direct grant signing requires both key_file and state_dir",
+                ));
+            }
             if !is_valid_http_url(manager_url) {
                 return Err(AdapterError::refused(
                     None,
@@ -841,13 +847,7 @@ impl DirectSandboxManagerClient for MockDirectSandboxManagerClient {
     }
 }
 
-/// Issue a durable grant and bind the thread via `buzz-job-receiver bind`.
-/// Fails closed if any input is invalid, the subprocess fails, or `{"ok": true}` is missing.
-pub async fn bind_job_events(
-    runner: &dyn CommandRunner,
-    cfg: &BuzzJobEventsConfig,
-    input: &JobBindInput<'_>,
-) -> AdapterResult<()> {
+fn encode_binding(cfg: &BuzzJobEventsConfig, input: &JobBindInput<'_>) -> AdapterResult<Vec<u8>> {
     cfg.validate()?;
     if !is_hex64(input.producer) {
         return Err(AdapterError::refused(
@@ -900,7 +900,7 @@ pub async fn bind_job_events(
         }
     }
 
-    let binding_json = serde_json::to_vec(&json!({
+    serde_json::to_vec(&json!({
         "producer": input.producer,
         "chat_owner": cfg.chat_owner_pubkey,
         "relay": cfg.relay_url,
@@ -917,8 +917,80 @@ pub async fn bind_job_events(
             "project": input.project,
         }
     }))
-    .map_err(|e| AdapterError::malformed(format!("serialize job binding JSON: {e}")))?;
+    .map_err(|e| AdapterError::malformed(format!("serialize job binding JSON: {e}")))
+}
 
+/// Sign the launch scope required by isolated Git without registering a relay
+/// binding. Never include the observer token in the signing subprocess input.
+pub async fn sign_direct_job(
+    runner: &dyn CommandRunner,
+    cfg: &BuzzJobEventsConfig,
+    req: &mut DirectJobStartRequest,
+) -> AdapterResult<()> {
+    #[derive(Deserialize)]
+    struct Issued {
+        owner: String,
+        producer: String,
+        scope: DirectJobScope,
+        grant_tag: Vec<String>,
+    }
+    let scope = &req.job_events.scope;
+    let binding = encode_binding(
+        cfg,
+        &JobBindInput {
+            producer: &req.agent_pubkey,
+            channel_id: &req.channel_id,
+            thread_root: &req.thread_root,
+            repository: req.job_events.repository.as_deref().unwrap_or_default(),
+            attempt_number: scope
+                .attempt
+                .parse()
+                .map_err(|_| AdapterError::refused(None, "invalid direct job attempt"))?,
+            kitchen: &scope.kitchen,
+            run: &scope.run,
+            session: &scope.session,
+            attempt: &scope.attempt,
+            project: &scope.project,
+        },
+    )?;
+    let args = vec![
+        "issue".to_owned(),
+        "--state-dir".to_owned(),
+        cfg.state_dir.to_string_lossy().into_owned(),
+        "--key-file".to_owned(),
+        cfg.key_file.to_string_lossy().into_owned(),
+        "--binding-file".to_owned(),
+        "-".to_owned(),
+        "--lifetime-secs".to_owned(),
+        cfg.lifetime_secs.to_string(),
+    ];
+    let spec = CommandSpec::new(cfg.receiver_cli_path.to_string_lossy().into_owned(), args)
+        .with_stdin(binding)
+        .with_timeout(cfg.bind_timeout());
+    let out = run_checked(runner, spec).await?;
+    let grant: Issued = serde_json::from_slice(&out.stdout)
+        .map_err(|_| AdapterError::malformed("invalid direct job grant"))?;
+    if grant.producer != req.agent_pubkey
+        || grant.scope != *scope
+        || !is_hex64(&grant.owner)
+        || grant.grant_tag.first().map(String::as_str) != Some("scope")
+        || grant.grant_tag.get(1) != Some(&grant.owner)
+    {
+        return Err(AdapterError::refused(None, "unexpected direct job grant"));
+    }
+    req.job_events.owner = Some(grant.owner);
+    req.job_events.grant = Some(grant.grant_tag);
+    Ok(())
+}
+
+/// Issue a durable grant and bind the thread via `buzz-job-receiver bind`.
+/// Fails closed if any input is invalid, the subprocess fails, or `{"ok": true}` is missing.
+pub async fn bind_job_events(
+    runner: &dyn CommandRunner,
+    cfg: &BuzzJobEventsConfig,
+    input: &JobBindInput<'_>,
+) -> AdapterResult<()> {
+    let binding_json = encode_binding(cfg, input)?;
     let mut args = vec![
         "bind".to_owned(),
         "--state-dir".to_owned(),
@@ -2044,6 +2116,41 @@ mod tests {
             _tail_bytes: usize,
         ) -> AdapterResult<crate::command::CommandOutput> {
             self.run(spec).await
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_job_grant_is_bound_to_scope_without_disclosing_ingest_credentials() {
+        let owner = "1".repeat(64);
+        let producer = "a".repeat(64);
+        let cfg: BuzzJobEventsConfig = serde_json::from_value(json!({
+            "sandbox_manager_url":"http://manager:8081","sandbox_manager_token_file":"/run/token",
+            "ingest_url":"http://controller:8741/api/v1/job-events", "key_file":"/run/key",
+            "state_dir":"/data", "namespace":"buzz-agent-test", "relay_url":"wss://relay.example",
+            "chat_owner_pubkey":"2".repeat(64)
+        }))
+        .unwrap();
+        let scope = json!({"kitchen":"k","run":"r","session":"s","attempt":"1","project":"p"});
+        let mut req: DirectJobStartRequest = serde_json::from_value(json!({
+            "developer":"alice","agent_pubkey":producer,"channel_id":Uuid::new_v4().to_string(),
+            "thread_root":"b".repeat(64), "job_events":{"scope":scope,"repository":"test/repo","ingest_token":"observer-secret"}
+        })).unwrap();
+        let mut issued = json!({"owner":owner,"producer":producer,"scope":scope,"grant_tag":["scope",owner,"claims","signature"]});
+        let valid = issued.to_string();
+        issued["scope"]["attempt"] = json!("2");
+        let runner = StubBuzzRunner::new(vec![issued.to_string(), valid]);
+        assert!(sign_direct_job(&runner, &cfg, &mut req).await.is_err());
+        assert!(req.job_events.grant.is_none());
+        sign_direct_job(&runner, &cfg, &mut req).await.unwrap();
+        assert_eq!(req.job_events.owner, Some(owner));
+        assert!(req.job_events.grant.is_some());
+        for (args, stdin) in runner.calls.lock().unwrap().iter() {
+            assert_eq!(args[0], "issue");
+            assert!(!stdin.contains("observer-secret"));
+            assert_eq!(
+                serde_json::from_str::<Value>(stdin).unwrap()["scope"],
+                scope
+            );
         }
     }
 

@@ -2474,7 +2474,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             .as_ref()
                             .map(|r| r.buzz_thread_root.as_str()),
                     );
-                    let start_req = order_up_adapters::buzz::DirectJobStartRequest {
+                    let mut start_req = order_up_adapters::buzz::DirectJobStartRequest {
                         developer: developer.clone(),
                         agent_pubkey: agent_pubkey.clone(),
                         channel_id: channel_id.clone(),
@@ -2501,6 +2501,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         },
                         env: BTreeMap::new(),
                     };
+                    if !je.key_file.as_os_str().is_empty() {
+                        order_up_adapters::buzz::sign_direct_job(
+                            self.runner.as_ref(),
+                            &crate::job_events::expand_job_events_config(je),
+                            &mut start_req,
+                        )
+                        .await
+                        .context("sign direct sandbox job scope")?;
+                    }
                     let started = manager
                         .start_job(&start_req)
                         .await

@@ -237,6 +237,23 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The cluster listener exposes only authenticated job observations. The full
+/// controller API, including token issuance, stays on the loopback router.
+pub fn job_events_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/job-events", post(api::ingest_job_events))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            write_security_guard,
+        ))
+        .layer(middleware::from_fn_with_state(state.clone(), known_host))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            count_requests,
+        ))
+        .with_state(state)
+}
+
 /// Strictly read-only Prometheus and readiness router for an optional
 /// `--metrics-listen` address (for example `0.0.0.0:8743` in Kubernetes).
 ///

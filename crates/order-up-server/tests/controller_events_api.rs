@@ -35,6 +35,15 @@ async fn open_app_with_units(
     tmp_dir: &Path,
     units: Units,
 ) -> (axum::Router, OrderUpWriteDb, Writer) {
+    open_with_router(db_path, tmp_dir, units, router).await
+}
+
+async fn open_with_router(
+    db_path: &Path,
+    tmp_dir: &Path,
+    units: Units,
+    build: fn(AppState) -> axum::Router,
+) -> (axum::Router, OrderUpWriteDb, Writer) {
     let metrics = Arc::new(ServerMetrics::default());
     let (write_db, writer) = OrderUpWriteDb::open(db_path, 32, Some(metrics.clone()))
         .await
@@ -77,7 +86,7 @@ async fn open_app_with_units(
         metrics,
     };
 
-    (router(state), write_db, writer)
+    (build(state), write_db, writer)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -1266,4 +1275,53 @@ async fn direct_job_events_endpoint_authenticates_authorizes_commits_and_dedupli
     assert_eq!(totals.work_split_idle_ms, 30);
 
     close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn job_events_listener_keeps_controls_private() {
+    let tmp = TempDir::new().unwrap();
+    let (app, db, writer) = open_with_router(
+        &tmp.path().join("runs.db"),
+        tmp.path(),
+        Units::Fixed {
+            states: HashMap::new(),
+            memory: HashMap::new(),
+        },
+        order_up_server::router::job_events_router,
+    )
+    .await;
+    assert_eq!(send(&app, get_loopback("/")).await.0, StatusCode::NOT_FOUND);
+    for path in [
+        "/api/v1/rpc",
+        "/api/v1/events/tokens",
+        "/api/v1/job-events/bind-thread",
+    ] {
+        assert_eq!(
+            send(&app, post_owner_json(path, &json!({}))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&app, get_loopback(path)).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let path = "/api/v1/job-events";
+    assert_eq!(
+        send(&app, post_owner_json(path, &json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (host, expected) in [
+        ("unknown.invalid", StatusCode::MISDIRECTED_REQUEST),
+        ("order-up.lab.example", StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            send(&app, post_bearer_json(host, path, "invalid", &json!({})))
+                .await
+                .0,
+            expected
+        );
+    }
+    drop(app);
+    drop(writer);
+    drop(db);
 }
