@@ -5218,15 +5218,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     review_detail: carried_detail,
                                 })
                                 .await;
-                            self.db
-                                .record_run_event(RecordRunEventRequest {
-                                    run_id: run.id.clone(),
-                                    stage: "ready".to_owned(),
-                                    summary: format!(
+                            let auto_open = self.should_auto_open_pr(run, target.as_ref()).await?;
+                            let (next_stage, summary) = if auto_open {
+                                (
+                                    "publish_queued".to_owned(),
+                                    format!(
+                                        "Configured builder checks passed for `{head}` (tree `{tree}`). Independent review carried forward from `{}` (identical patch-id `{}`). Queued automatic pull request publication.",
+                                        &prior_rev.head[..prior_rev.head.len().min(8)],
+                                        &current_id.patch_id[..current_id.patch_id.len().min(12)],
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "ready".to_owned(),
+                                    format!(
                                         "Configured builder checks passed for `{head}` (tree `{tree}`). Independent review carried forward from `{}` (identical patch-id `{}`).",
                                         &prior_rev.head[..prior_rev.head.len().min(8)],
                                         &current_id.patch_id[..current_id.patch_id.len().min(12)],
                                     ),
+                                )
+                            };
+                            self.db
+                                .record_run_event(RecordRunEventRequest {
+                                    run_id: run.id.clone(),
+                                    stage: next_stage,
+                                    summary,
                                     stamp: None,
                                     notice: None,
                                     emit_outbox: true,
@@ -5983,21 +5999,179 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Ok(());
         }
 
+        let auto_open = self.should_auto_open_pr(run, target.as_ref()).await?;
+        let (next_stage, summary) = if auto_open {
+            (
+                "publish_queued".to_owned(),
+                format!(
+                    "Configured builder checks and independent review passed.\n\nCommit: `{head}`\nTree: `{tree}`\n\nQueued automatic pull request publication."
+                ),
+            )
+        } else {
+            (
+                "ready".to_owned(),
+                if target.as_ref().is_some_and(TargetProfile::uses_git_queue) {
+                    format!("Verification and independent review passed for `{head}`. The Pass will apply the enrolled Git merge policy.")
+                } else {
+                    format!(
+                        "Configured builder checks and independent review passed.\n\nCommit: `{head}`\nTree: `{tree}`\n\nCreate a draft pull request from this task when ready."
+                    )
+                },
+            )
+        };
         self.db
             .record_run_event(RecordRunEventRequest {
                 run_id: run.id.clone(),
-                stage: "ready".to_owned(),
-                summary: if target.as_ref().is_some_and(TargetProfile::uses_git_queue) {
-                    format!("Verification and independent review passed for `{head}`. The Pass will apply the enrolled Git merge policy.")
-                } else { format!(
-                    "Configured builder checks and independent review passed.\n\nCommit: `{head}`\nTree: `{tree}`\n\nCreate a draft pull request from this task when ready."
-                )},
+                stage: next_stage,
+                summary,
                 stamp: None,
                 notice: None,
                 emit_outbox: true,
             })
             .await?;
         Ok(())
+    }
+
+    async fn should_auto_open_pr(
+        &self,
+        run: &RunRow,
+        target: Option<&TargetProfile>,
+    ) -> Result<bool> {
+        let Some(profile) = target else {
+            return Ok(false);
+        };
+        if !profile.auto_open_pr || profile.uses_git_queue() {
+            return Ok(false);
+        }
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK) {
+            return Ok(false);
+        }
+        if self.db.buzz_review(&run.id).await?.is_some() {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_run_pr_body(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        head: &str,
+        tree: &str,
+        repo: &std::path::Path,
+        records: &order_up_db::PrEvidenceRecords,
+        evidence_unavailable: bool,
+    ) -> String {
+        let consolidation_note = match run_task_kind(run.task_spec.as_deref()).as_deref() {
+            Some(SKILL_CONSOLIDATE_TASK) => {
+                let count = skill_consolidate_lesson_ids(run.task_spec.as_deref()).len();
+                format!(
+                    "\n\nOrderup skill consolidation maintenance PR covering {count} unconsolidated work lesson(s) for `{}`. Merging this draft PR marks those lessons consolidated.\n\n## Deterministic check promotion candidates\n\nReview the candidate diff and consolidation brief for mechanical rules flagged `deterministic_check_candidate` that should graduate into `order-up-verifier` or repository lints/tests.",
+                    run.target_id
+                )
+            }
+            Some(BOOTSTRAP_VERIFICATION_TASK) => format!(
+                "\n\nOrderup verification bootstrap draft PR for `{}`. Review `.order-up.toml` and `.agents/skills/` carefully and run a manual verification trial before merging — drafted commands are statically validated and never auto-executed or auto-landed.",
+                run.target_id
+            ),
+            _ => String::new(),
+        };
+        let (test_integrity, changed_files, unrun_trigger_stages, stage_matrix_counts) =
+            if let Some(base) = run.base.as_deref().filter(|_| repo.exists()) {
+                let integrity = compare_commits(self.runner.as_ref(), repo, base, head)
+                    .await
+                    .ok();
+                let changed = self
+                    .git
+                    .diff_name_only(repo, base, head)
+                    .await
+                    .ok()
+                    .map(|paths| paths.len());
+                let fallback = self.config.resolve_target_manifest(profile);
+                let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+                let policy_opt = plan_from_repo_with_fallback(
+                    self.runner.as_ref(),
+                    repo,
+                    base,
+                    self.config.types_dir.as_deref(),
+                    fallback_ref,
+                )
+                .await
+                .ok();
+                let unrun = policy_opt
+                    .as_ref()
+                    .map(unrun_manifest_triggers)
+                    .unwrap_or_default();
+                let matrix_counts = policy_opt
+                    .as_ref()
+                    .map(stage_env_matrix_counts)
+                    .unwrap_or_default();
+                (integrity, changed, unrun, matrix_counts)
+            } else {
+                (None, None, BTreeMap::new(), BTreeMap::new())
+            };
+        render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: &run.title,
+                identifier: &run.identifier,
+                head,
+                tree,
+                base: run.base.as_deref(),
+                deployment: &profile.deployment,
+                consolidation_note: &consolidation_note,
+                records,
+                evidence_unavailable,
+                test_integrity: test_integrity.as_ref(),
+                changed_files,
+                unrun_trigger_stages,
+                stage_matrix_counts,
+            },
+            &run.instructions,
+        )
+    }
+
+    async fn promote_pr_ready_if_allowed(
+        &self,
+        repository: &str,
+        pr_number: u64,
+        head: &str,
+        body_to_update: Option<&str>,
+    ) -> Result<bool> {
+        let is_remote_ro = |err: &order_up_adapters::AdapterError| {
+            self.config.runtime == order_up_core::config::RuntimeMode::Remote
+                && !self.config.github_write_enabled
+                && is_github_read_only_err(err)
+        };
+        if let Some(body) = body_to_update {
+            if let Err(err) = self
+                .github
+                .update_pr_body(repository, pr_number, body)
+                .await
+            {
+                if is_remote_ro(&err) {
+                    tracing::warn!(
+                        repository,
+                        pr_number,
+                        "skipping PR body update because remote daemon has github_write_enabled = false"
+                    );
+                    return Ok(false);
+                }
+                return Err(err.into());
+            }
+        }
+        match self.github.mark_pr_ready(repository, pr_number, head).await {
+            Ok(()) => Ok(true),
+            Err(err) if is_remote_ro(&err) => {
+                tracing::warn!(
+                    repository,
+                    pr_number,
+                    "leaving PR in draft because remote daemon has github_write_enabled = false"
+                );
+                Ok(false)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Push a freshly verified & independently reviewed conflict-resolution commit back to
@@ -6261,7 +6435,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let claim_draft = || {
             crate::retry_idempotent_write(|| self.db.claim_publication_durable(claim_req.clone()))
         };
-        let pr_url = if let Some(found) = existing {
+        let is_bootstrap_task =
+            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
+        let auto_promote = profile.auto_open_pr && !named_review && !is_bootstrap_task;
+
+        let (pr_url, promoted_ready) = if let Some(found) = existing {
             if found.state != PullRequestState::Open {
                 let stage = found.state.as_str().to_ascii_lowercase();
                 let pr_url = found.url.clone();
@@ -6287,7 +6465,45 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             if run.stage == "publish_queued" {
                 claim_draft().await?;
             }
-            found.url
+            let mut promoted = false;
+            if auto_promote {
+                let repo = self.run_work_dir(&run.id, run.attempt);
+                let (records, evidence_unavailable) = match self
+                    .db
+                    .pr_evidence_records(&run.id, run.attempt, head)
+                    .await
+                {
+                    Ok(recs) => (recs, false),
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            %err,
+                            "failed to load PR evidence records; marking evidence unavailable in PR body"
+                        );
+                        (Default::default(), true)
+                    }
+                };
+                let body_text = self
+                    .render_run_pr_body(
+                        run,
+                        profile,
+                        head,
+                        tree,
+                        &repo,
+                        &records,
+                        evidence_unavailable,
+                    )
+                    .await;
+                promoted = self
+                    .promote_pr_ready_if_allowed(
+                        &profile.repository,
+                        found.number,
+                        head,
+                        Some(&body_text),
+                    )
+                    .await?;
+            }
+            (found.url, promoted)
         } else {
             if run.stage == "publication_attention" {
                 return Ok(()); // Observe-only until owner retries or abandons.
@@ -6372,8 +6588,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     (Default::default(), true)
                 }
             };
-            let is_bootstrap_task = run_task_kind(run.task_spec.as_deref()).as_deref()
-                == Some(BOOTSTRAP_VERIFICATION_TASK);
             let has_affirmative_base_gate = !evidence_unavailable
                 && records
                     .verifier_inputs
@@ -6415,72 +6629,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             if let Some(parent) = body_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let consolidation_note = match run_task_kind(run.task_spec.as_deref()).as_deref() {
-                Some(SKILL_CONSOLIDATE_TASK) => {
-                    let count = skill_consolidate_lesson_ids(run.task_spec.as_deref()).len();
-                    format!(
-                        "\n\nOrderup skill consolidation maintenance PR covering {count} unconsolidated work lesson(s) for `{}`. Merging this draft PR marks those lessons consolidated.\n\n## Deterministic check promotion candidates\n\nReview the candidate diff and consolidation brief for mechanical rules flagged `deterministic_check_candidate` that should graduate into `order-up-verifier` or repository lints/tests.",
-                        run.target_id
-                    )
-                }
-                Some(BOOTSTRAP_VERIFICATION_TASK) => format!(
-                    "\n\nOrderup verification bootstrap draft PR for `{}`. Review `.order-up.toml` and `.agents/skills/` carefully and run a manual verification trial before merging — drafted commands are statically validated and never auto-executed or auto-landed.",
-                    run.target_id
-                ),
-                _ => String::new(),
-            };
-            let (test_integrity, changed_files, unrun_trigger_stages, stage_matrix_counts) =
-                if let Some(base) = run.base.as_deref() {
-                    let integrity = compare_commits(self.runner.as_ref(), &repo, base, head)
-                        .await
-                        .ok();
-                    let changed = self
-                        .git
-                        .diff_name_only(&repo, base, head)
-                        .await
-                        .ok()
-                        .map(|paths| paths.len());
-                    let fallback = self.config.resolve_target_manifest(profile);
-                    let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
-                    let policy_opt = plan_from_repo_with_fallback(
-                        self.runner.as_ref(),
-                        &repo,
-                        base,
-                        self.config.types_dir.as_deref(),
-                        fallback_ref,
-                    )
-                    .await
-                    .ok();
-                    let unrun = policy_opt
-                        .as_ref()
-                        .map(unrun_manifest_triggers)
-                        .unwrap_or_default();
-                    let matrix_counts = policy_opt
-                        .as_ref()
-                        .map(stage_env_matrix_counts)
-                        .unwrap_or_default();
-                    (integrity, changed, unrun, matrix_counts)
-                } else {
-                    (None, None, BTreeMap::new(), BTreeMap::new())
-                };
-            let body_text = render_pr_body_with_criteria(
-                &PrBodyInput {
-                    title: &run.title,
-                    identifier: &run.identifier,
+            let body_text = self
+                .render_run_pr_body(
+                    run,
+                    profile,
                     head,
                     tree,
-                    base: run.base.as_deref(),
-                    deployment: &profile.deployment,
-                    consolidation_note: &consolidation_note,
-                    records: &records,
+                    &repo,
+                    &records,
                     evidence_unavailable,
-                    test_integrity: test_integrity.as_ref(),
-                    changed_files,
-                    unrun_trigger_stages,
-                    stage_matrix_counts,
-                },
-                &run.instructions,
-            );
+                )
+                .await;
             std::fs::write(&body_path, body_text)?;
 
             // The draft API takes a branch name. A successful push does not
@@ -6529,12 +6688,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
                 self.require_buzz_review(&run.id, head).await?;
             }
-            created_pr_url
+            let parsed_number = order_up_adapters::github::parse_pr_url(&created_pr_url)
+                .ok()
+                .map(|(_, num)| num);
+            let promoted = if auto_promote {
+                if let Some(pr_number) = parsed_number {
+                    self.promote_pr_ready_if_allowed(&profile.repository, pr_number, head, None)
+                        .await?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (created_pr_url, promoted)
         };
 
-        let summary = format!(
-            "Draft pull request: {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
-        );
+        let summary = if promoted_ready {
+            format!(
+                "Pull request open (ready for review): {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
+            )
+        } else {
+            format!(
+                "Draft pull request: {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
+            )
+        };
         let complete_req = CompletePublicationRequest {
             run_id: run.id.clone(),
             pr_url,

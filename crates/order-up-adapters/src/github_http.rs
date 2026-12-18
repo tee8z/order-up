@@ -20,13 +20,14 @@ use url::Url;
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::github::{
     classify_ci_billing, classify_ci_runner_image, extract_step_test_names, install_step_regex,
-    parse_commit_checks, parse_landing_pr_graphql, parse_pr_url, parse_rfc3339_utc,
-    reduce_owner_reviews, test_step_regex, validate_pr_lifecycle, BranchPrMatch, CheckRunSummary,
+    parse_commit_checks, parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_url,
+    parse_rfc3339_utc, reduce_owner_reviews, test_step_regex, validate_expected_head_sha,
+    validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
     CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
     LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
     PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview, RequiredCiReport,
     TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES,
-    REQUIRED_CHECKS_GRAPHQL,
+    MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -43,8 +44,10 @@ pub struct HttpGitHubConfig {
     pub graphql_url: Option<String>,
     /// Optional Bearer token (`GITHUB_READ_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`).
     pub token: Option<String>,
-    /// Read-only API credential reopened on each request, including pagination.
+    /// Read API credential reopened on each read request, including pagination.
     pub read_token_file: Option<PathBuf>,
+    /// Write API credential reopened on each write request (when `!read_only`).
+    pub write_token_file: Option<PathBuf>,
     /// Per-request HTTP timeout.
     pub timeout: Duration,
     /// When `true`, refuse all write methods locally without sending HTTP requests.
@@ -58,6 +61,7 @@ impl std::fmt::Debug for HttpGitHubConfig {
             .field("graphql_url", &self.graphql_url)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .field("read_token_file", &self.read_token_file.is_some())
+            .field("write_token_file", &self.write_token_file.is_some())
             .field("timeout", &self.timeout)
             .field("read_only", &self.read_only)
             .finish()
@@ -71,6 +75,7 @@ impl Default for HttpGitHubConfig {
             graphql_url: None,
             token: None,
             read_token_file: None,
+            write_token_file: None,
             timeout: Duration::from_secs(30),
             read_only: false,
         }
@@ -78,7 +83,11 @@ impl Default for HttpGitHubConfig {
 }
 
 impl HttpGitHubConfig {
-    /// A configured `GITHUB_READ_TOKEN_FILE` takes precedence over static credentials.
+    /// Configured token files take precedence over static credentials:
+    /// - `GITHUB_WRITE_TOKEN_FILE` (write requests when writes are enabled)
+    /// - `GITHUB_TOKEN_FILE` (shared projected repo-scoped token file)
+    /// - `GITHUB_READ_TOKEN_FILE` (read requests; also used for writes when
+    ///   `read_only_override == Some(false)` and no explicit write/shared file is set)
     ///
     /// Without a file, use `GITHUB_TOKEN`, `GH_TOKEN`, then `GITHUB_READ_TOKEN`.
     pub fn from_env(read_only_override: Option<bool>) -> Self {
@@ -95,9 +104,17 @@ impl HttpGitHubConfig {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
-        let read_token_file = get("GITHUB_READ_TOKEN_FILE").map(PathBuf::from);
-        let (token, from_read_token) = if read_token_file.is_some() {
-            (None, true)
+        let non_empty_path = |key: &str| get(key).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let explicit_write_file = non_empty_path("GITHUB_WRITE_TOKEN_FILE");
+        let shared_token_file = non_empty_path("GITHUB_TOKEN_FILE");
+        let explicit_read_file = non_empty_path("GITHUB_READ_TOKEN_FILE");
+        let has_token_file = explicit_write_file.is_some()
+            || shared_token_file.is_some()
+            || explicit_read_file.is_some();
+
+        let (token, from_read_token) = if has_token_file {
+            let default_read_only = explicit_write_file.is_none() && shared_token_file.is_none();
+            (None, default_read_only)
         } else if let Some(t) = non_empty("GITHUB_TOKEN") {
             (Some(t), false)
         } else if let Some(t) = non_empty("GH_TOKEN") {
@@ -108,6 +125,18 @@ impl HttpGitHubConfig {
         } else {
             (None, true)
         };
+        let read_only = read_only_override.unwrap_or(from_read_token);
+        let read_token_file = explicit_read_file
+            .clone()
+            .or_else(|| shared_token_file.clone())
+            .or_else(|| explicit_write_file.clone());
+        let write_token_file = if read_only {
+            None
+        } else {
+            explicit_write_file
+                .or(shared_token_file)
+                .or(explicit_read_file)
+        };
         let api_base_url =
             non_empty("GITHUB_API_URL").unwrap_or_else(|| DEFAULT_GITHUB_API_URL.to_owned());
         Self {
@@ -115,8 +144,9 @@ impl HttpGitHubConfig {
             graphql_url: non_empty("GITHUB_GRAPHQL_URL"),
             token,
             read_token_file,
+            write_token_file,
             timeout: Duration::from_secs(30),
-            read_only: read_only_override.unwrap_or(from_read_token),
+            read_only,
         }
     }
 }
@@ -129,6 +159,7 @@ pub struct HttpGitHubClient {
     graphql_url: String,
     token: Option<String>,
     read_token_file: Option<PathBuf>,
+    write_token_file: Option<PathBuf>,
     timeout: Duration,
     read_only: bool,
 }
@@ -136,10 +167,24 @@ pub struct HttpGitHubClient {
 impl HttpGitHubClient {
     pub fn new(config: HttpGitHubConfig) -> AdapterResult<Self> {
         if let Some(path) = &config.read_token_file {
-            if !config.read_only || !path.is_absolute() || config.token.is_some() {
+            if !path.is_absolute() || config.token.is_some() {
                 return Err(AdapterError::refused(
                     None,
-                    "GITHUB_READ_TOKEN_FILE requires an absolute path and a read-only API client with no static API token",
+                    "GITHUB_READ_TOKEN_FILE requires an absolute path and no static API token",
+                ));
+            }
+            if !config.read_only && config.write_token_file.is_none() {
+                return Err(AdapterError::refused(
+                    None,
+                    "GITHUB_READ_TOKEN_FILE requires a read-only API client or an explicit write_token_file",
+                ));
+            }
+        }
+        if let Some(path) = &config.write_token_file {
+            if config.read_only || !path.is_absolute() || config.token.is_some() {
+                return Err(AdapterError::refused(
+                    None,
+                    "GITHUB_WRITE_TOKEN_FILE requires an absolute path, write-enabled API client, and no static API token",
                 ));
             }
         }
@@ -172,6 +217,7 @@ impl HttpGitHubClient {
             graphql_url,
             token: config.token.filter(|t| !t.trim().is_empty()),
             read_token_file: config.read_token_file,
+            write_token_file: config.write_token_file,
             timeout: config.timeout,
             read_only: config.read_only,
         })
@@ -210,8 +256,34 @@ impl HttpGitHubClient {
         body: Option<Value>,
         extra_range: Option<&str>,
     ) -> AdapterResult<Response> {
-        let token = match &self.read_token_file {
-            Some(path) => Some(read_token(path).await?),
+        self.send_request_inner(method, url, body, extra_range, false)
+            .await
+    }
+
+    async fn send_write_request(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+    ) -> AdapterResult<Response> {
+        self.send_request_inner(method, url, body, None, true).await
+    }
+
+    async fn send_request_inner(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+        extra_range: Option<&str>,
+        is_write: bool,
+    ) -> AdapterResult<Response> {
+        let (token_file, label) = if is_write {
+            (&self.write_token_file, "GITHUB_WRITE_TOKEN_FILE")
+        } else {
+            (&self.read_token_file, "GITHUB_READ_TOKEN_FILE")
+        };
+        let token = match token_file {
+            Some(path) => Some(read_token(path, label).await?),
             None => self.token.clone(),
         };
         let resp = self
@@ -226,8 +298,8 @@ impl HttpGitHubClient {
         // A projected token can rotate while a request is in flight. Re-read it once
         // after a 401 and retry only with a different token; never fall back to env.
         if resp.status() == StatusCode::UNAUTHORIZED {
-            if let (Some(path), Some(used)) = (&self.read_token_file, token.as_deref()) {
-                if let Ok(fresh) = read_token(path).await {
+            if let (Some(path), Some(used)) = (token_file, token.as_deref()) {
+                if let Ok(fresh) = read_token(path, label).await {
                     if fresh != used {
                         let retry = self
                             .send_once(method, url, body, extra_range, Some(&fresh))
@@ -347,12 +419,31 @@ impl HttpGitHubClient {
     }
 
     async fn graphql(&self, query: &str, variables: Value) -> AdapterResult<Value> {
+        self.graphql_inner(query, variables, false).await
+    }
+
+    async fn graphql_write(&self, query: &str, variables: Value) -> AdapterResult<Value> {
+        self.graphql_inner(query, variables, true).await
+    }
+
+    async fn graphql_inner(
+        &self,
+        query: &str,
+        variables: Value,
+        is_write: bool,
+    ) -> AdapterResult<Value> {
         let payload = json!({
             "query": query,
             "variables": variables,
         });
         let resp = self
-            .send_request(Method::POST, &self.graphql_url, Some(payload), None)
+            .send_request_inner(
+                Method::POST,
+                &self.graphql_url,
+                Some(payload),
+                None,
+                is_write,
+            )
             .await?;
         let body: Value = resp.json().await.map_err(|e| {
             AdapterError::malformed(format!("invalid GraphQL JSON from GitHub: {e}"))
@@ -732,7 +823,7 @@ impl GitHub for HttpGitHubClient {
         self.require_write("create draft pull request")?;
         let body = std::fs::read_to_string(&req.body_file)?;
         let resp = self
-            .send_request(
+            .send_write_request(
                 Method::POST,
                 &self.endpoint_url(&format!("repos/{}/pulls", req.repository)),
                 Some(json!({
@@ -742,7 +833,6 @@ impl GitHub for HttpGitHubClient {
                     "body": body,
                     "draft": true,
                 })),
-                None,
             )
             .await?;
         let parsed: Value = resp
@@ -767,7 +857,7 @@ impl GitHub for HttpGitHubClient {
         description: &str,
     ) -> AdapterResult<()> {
         self.require_write("set commit status")?;
-        self.send_request(
+        self.send_write_request(
             Method::POST,
             &self.endpoint_url(&format!("repos/{repository}/statuses/{head}")),
             Some(json!({
@@ -775,7 +865,6 @@ impl GitHub for HttpGitHubClient {
                 "context": context,
                 "description": description,
             })),
-            None,
         )
         .await?;
         Ok(())
@@ -1328,23 +1417,14 @@ impl GitHub for HttpGitHubClient {
         method: PrMergeMethod,
     ) -> AdapterResult<()> {
         self.require_write("merge pull request")?;
-        if expected_head_sha.len() != 40
-            || !expected_head_sha
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(AdapterError::malformed(
-                "Invalid expected_head_sha for PR merge",
-            ));
-        }
-        self.send_request(
+        validate_expected_head_sha(expected_head_sha, "PR merge")?;
+        self.send_write_request(
             Method::PUT,
             &self.endpoint_url(&format!("repos/{repository}/pulls/{number}/merge")),
             Some(json!({
                 "sha": expected_head_sha,
                 "merge_method": method.as_api_str(),
             })),
-            None,
         )
         .await?;
         Ok(())
@@ -1378,11 +1458,48 @@ impl GitHub for HttpGitHubClient {
 
     async fn update_pr_base(&self, repository: &str, number: u64, base: &str) -> AdapterResult<()> {
         self.require_write("update pull request base")?;
-        self.send_request(
+        self.send_write_request(
             Method::PATCH,
             &self.endpoint_url(&format!("repos/{repository}/pulls/{number}")),
             Some(json!({ "base": base })),
-            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn mark_pr_ready(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<()> {
+        self.require_write("mark pull request ready for review")?;
+        validate_expected_head_sha(expected_head_sha, "mark PR ready")?;
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
+        let state = self
+            .graphql(
+                PR_READY_STATE_GRAPHQL,
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        let (pr_id, is_draft) = parse_pr_ready_state(&state, expected_head_sha)?;
+        if !is_draft {
+            return Ok(());
+        }
+        let mutated = self
+            .graphql_write(MARK_PR_READY_GRAPHQL, json!({ "id": pr_id }))
+            .await?;
+        verify_mark_pr_ready_response(&mutated)
+    }
+
+    async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {
+        self.require_write("update pull request body")?;
+        self.send_write_request(
+            Method::PATCH,
+            &self.endpoint_url(&format!("repos/{repository}/pulls/{number}")),
+            Some(json!({ "body": body })),
         )
         .await?;
         Ok(())
@@ -1390,11 +1507,10 @@ impl GitHub for HttpGitHubClient {
 
     async fn comment_pr(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {
         self.require_write("comment on pull request")?;
-        self.send_request(
+        self.send_write_request(
             Method::POST,
             &self.endpoint_url(&format!("repos/{repository}/issues/{number}/comments")),
             Some(json!({ "body": body })),
-            None,
         )
         .await?;
         Ok(())
@@ -1421,8 +1537,8 @@ impl GitHub for HttpGitHubClient {
 
 // A projected Secret can be replaced atomically between any two API calls.
 // Never use a stale or ambient token when the projection is unavailable.
-async fn read_token(path: &Path) -> AdapterResult<String> {
-    let unavailable = || AdapterError::unavailable("cannot read GITHUB_READ_TOKEN_FILE");
+async fn read_token(path: &Path, env_label: &str) -> AdapterResult<String> {
+    let unavailable = || AdapterError::unavailable(format!("cannot read {env_label}"));
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1452,7 +1568,7 @@ mod tests {
     use axum::extract::{Path as AxumPath, Query};
     use axum::http::HeaderMap as AxumHeaderMap;
     use axum::response::IntoResponse;
-    use axum::routing::{get, post, put};
+    use axum::routing::{get, patch, post, put};
     use axum::{Json, Router};
     use std::collections::HashMap;
     use tokio::net::TcpListener;
@@ -1797,6 +1913,7 @@ mod tests {
             graphql_url: None,
             token: Some("test-read-token".to_owned()),
             read_token_file: None,
+            write_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: true,
         })
@@ -1863,6 +1980,7 @@ mod tests {
             graphql_url: None,
             token: Some("test-read-token".to_owned()),
             read_token_file: None,
+            write_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: false,
         })
@@ -1955,6 +2073,7 @@ mod tests {
             graphql_url: None,
             token: None,
             read_token_file: None,
+            write_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: true,
         })
@@ -1964,5 +2083,185 @@ mod tests {
         assert_eq!(prs.len(), 2);
         assert_eq!(prs[0].number, 1);
         assert_eq!(prs[1].number, 2);
+    }
+
+    #[tokio::test]
+    async fn mark_pr_ready_and_update_pr_body_enforce_toctou_and_token_routing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let head = "a".repeat(40);
+        let other_head = "b".repeat(40);
+        let is_draft = Arc::new(AtomicBool::new(true));
+        let pr_state = Arc::new(Mutex::new("OPEN".to_owned()));
+        let pr_head = Arc::new(Mutex::new(head.clone()));
+        let mutations = Arc::new(AtomicUsize::new(0));
+        let last_body = Arc::new(Mutex::new(String::new()));
+
+        let is_draft_q = is_draft.clone();
+        let pr_state_q = pr_state.clone();
+        let pr_head_q = pr_head.clone();
+        let mutations_q = mutations.clone();
+        let last_body_p = last_body.clone();
+
+        let app = Router::new()
+            .route(
+                "/graphql",
+                post(move |headers: AxumHeaderMap, Json(payload): Json<Value>| {
+                    let is_draft_q = is_draft_q.clone();
+                    let pr_state_q = pr_state_q.clone();
+                    let pr_head_q = pr_head_q.clone();
+                    let mutations_q = mutations_q.clone();
+                    async move {
+                        let query = payload["query"].as_str().unwrap_or("");
+                        let auth = headers["authorization"].to_str().unwrap_or("");
+                        if query.contains("markPullRequestReadyForReview") {
+                            assert_eq!(auth, "Bearer write-tok");
+                            assert_eq!(payload["variables"]["id"], "PR_kwDO_42");
+                            mutations_q.fetch_add(1, Ordering::SeqCst);
+                            is_draft_q.store(false, Ordering::SeqCst);
+                            return Json(json!({
+                                "data": {
+                                    "markPullRequestReadyForReview": {
+                                        "pullRequest": { "id": "PR_kwDO_42", "isDraft": false }
+                                    }
+                                }
+                            }));
+                        }
+                        assert_eq!(auth, "Bearer read-tok");
+                        Json(json!({
+                            "data": {
+                                "repository": {
+                                    "pullRequest": {
+                                        "id": "PR_kwDO_42",
+                                        "state": *pr_state_q.lock().unwrap(),
+                                        "isDraft": is_draft_q.load(Ordering::SeqCst),
+                                        "headRefOid": *pr_head_q.lock().unwrap(),
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/example/app/pulls/42",
+                patch(move |headers: AxumHeaderMap, Json(payload): Json<Value>| {
+                    let last_body_p = last_body_p.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer write-tok");
+                        *last_body_p.lock().unwrap() =
+                            payload["body"].as_str().unwrap_or("").to_owned();
+                        Json(json!({ "number": 42 }))
+                    }
+                }),
+            );
+
+        let base = spawn_mock_github(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let read_path = dir.path().join("read-token");
+        let write_path = dir.path().join("write-token");
+        std::fs::write(&read_path, "read-tok\n").unwrap();
+        std::fs::write(&write_path, "write-tok\n").unwrap();
+
+        // When read_only_override = Some(true) (github_write_enabled = false), writes are refused
+        // even if GITHUB_WRITE_TOKEN_FILE is configured.
+        let ro_cfg = HttpGitHubConfig::resolve(Some(true), |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(read_path.clone().into_os_string()),
+            "GITHUB_WRITE_TOKEN_FILE" => Some(write_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base.clone().into()),
+            _ => None,
+        });
+        assert!(ro_cfg.read_only);
+        assert!(ro_cfg.write_token_file.is_none());
+        let ro_client = HttpGitHubClient::new(ro_cfg).unwrap();
+        assert!(ro_client
+            .mark_pr_ready("example/app", 42, &head)
+            .await
+            .unwrap_err()
+            .is_refused());
+        assert!(ro_client
+            .update_pr_body("example/app", 42, "evidence")
+            .await
+            .unwrap_err()
+            .is_refused());
+
+        // Separate read & write token files route read GraphQL to read-tok and writes to write-tok.
+        let rw_cfg = HttpGitHubConfig::resolve(Some(false), |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(read_path.clone().into_os_string()),
+            "GITHUB_WRITE_TOKEN_FILE" => Some(write_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base.clone().into()),
+            _ => None,
+        });
+        let rw_client = HttpGitHubClient::new(rw_cfg).unwrap();
+        rw_client
+            .update_pr_body("example/app", 42, "## Verification\nPassed")
+            .await
+            .unwrap();
+        assert_eq!(*last_body.lock().unwrap(), "## Verification\nPassed");
+
+        // TOCTOU: mismatched head SHA fails closed without invoking mutation.
+        let err = rw_client
+            .mark_pr_ready("example/app", 42, &other_head)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("head SHA changed"));
+        assert_eq!(mutations.load(Ordering::SeqCst), 0);
+
+        // Matching OPEN draft PR executes markPullRequestReadyForReview once.
+        rw_client
+            .mark_pr_ready("example/app", 42, &head)
+            .await
+            .unwrap();
+        assert_eq!(mutations.load(Ordering::SeqCst), 1);
+
+        // Already non-draft PR is a no-op (no second mutation).
+        rw_client
+            .mark_pr_ready("example/app", 42, &head)
+            .await
+            .unwrap();
+        assert_eq!(mutations.load(Ordering::SeqCst), 1);
+
+        // Non-OPEN PR fails closed.
+        *pr_state.lock().unwrap() = "CLOSED".to_owned();
+        let err = rw_client
+            .mark_pr_ready("example/app", 42, &head)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("state is CLOSED"));
+
+        // Fallback resolution when github_write_enabled = true (`read_only_override = Some(false)`):
+        // GITHUB_TOKEN_FILE and GITHUB_READ_TOKEN_FILE both populate write_token_file.
+        let shared_cfg = HttpGitHubConfig::resolve(Some(false), |key| match key {
+            "GITHUB_TOKEN_FILE" => Some(write_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base.clone().into()),
+            _ => None,
+        });
+        assert!(!shared_cfg.read_only);
+        assert_eq!(
+            shared_cfg.read_token_file.as_deref(),
+            Some(write_path.as_path())
+        );
+        assert_eq!(
+            shared_cfg.write_token_file.as_deref(),
+            Some(write_path.as_path())
+        );
+        assert!(HttpGitHubClient::new(shared_cfg).is_ok());
+
+        let fallback_cfg = HttpGitHubConfig::resolve(Some(false), |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(read_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base.clone().into()),
+            _ => None,
+        });
+        assert!(!fallback_cfg.read_only);
+        assert_eq!(
+            fallback_cfg.read_token_file.as_deref(),
+            Some(read_path.as_path())
+        );
+        assert_eq!(
+            fallback_cfg.write_token_file.as_deref(),
+            Some(read_path.as_path())
+        );
+        assert!(HttpGitHubClient::new(fallback_cfg).is_ok());
     }
 }

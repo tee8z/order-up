@@ -2379,6 +2379,22 @@ mod remote_ci_tests {
         ) -> AdapterResult<()> {
             unimplemented!()
         }
+        async fn mark_pr_ready(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _expected_head_sha: &str,
+        ) -> AdapterResult<()> {
+            unimplemented!()
+        }
+        async fn update_pr_body(
+            &self,
+            _repository: &str,
+            _number: u64,
+            _body: &str,
+        ) -> AdapterResult<()> {
+            unimplemented!()
+        }
         async fn comment_pr(
             &self,
             _repository: &str,

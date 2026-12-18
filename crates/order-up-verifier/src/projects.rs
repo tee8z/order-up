@@ -29,6 +29,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "max_rebuilds",
     "worker",
     "post_review_comment",
+    "auto_open_pr",
     "policy_review",
     "required_actions_checks",
 ];
@@ -229,6 +230,14 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
             })?;
             if val {
                 obj.insert("post_review_comment".to_owned(), Value::Bool(true));
+            }
+        }
+        if let Some(raw_auto_open) = profile.get("auto_open_pr") {
+            let val = raw_auto_open
+                .as_bool()
+                .ok_or_else(|| anyhow!("Target {key} field auto_open_pr must be a boolean"))?;
+            if !val {
+                obj.insert("auto_open_pr".to_owned(), Value::Bool(false));
             }
         }
         let project = obj["project"].as_str().unwrap();

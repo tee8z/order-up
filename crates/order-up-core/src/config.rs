@@ -372,6 +372,10 @@ impl ActionsCheckGate {
     }
 }
 
+const fn default_auto_open_pr() -> bool {
+    true
+}
+
 /// One enrolled repository entry in `projects.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -399,6 +403,11 @@ pub struct TargetProfile {
     /// Post the passing independent agent review summary as a GitHub PR comment on publication.
     #[serde(default)]
     pub post_review_comment: bool,
+    /// Automatically promote verified + independently reviewed runs straight to an Open
+    /// (ready for review) PR, skipping the legacy manual `stage = "ready"` pause.
+    /// Set `false` to preserve the manual `ready` pause and draft-only publication.
+    #[serde(default = "default_auto_open_pr")]
+    pub auto_open_pr: bool,
     /// Set only in the trusted registry after reviewing both policies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_review: Option<PolicyReview>,
@@ -467,6 +476,9 @@ impl TargetProfile {
         }
         if self.post_review_comment {
             map.insert("post_review_comment", serde_json::Value::Bool(true));
+        }
+        if !self.auto_open_pr {
+            map.insert("auto_open_pr", serde_json::Value::Bool(false));
         }
         if let Some(checks) = &self.required_actions_checks {
             map.insert("required_actions_checks", serde_json::json!(checks));
@@ -797,6 +809,16 @@ post_review_comment = true
         assert!(ext.signoff);
         assert_eq!(ext.effective_merge_method(), MergeMethod::Rebase);
         assert!(ext.post_review_comment);
+        assert!(ext.auto_open_pr);
+
+        let manual =
+            ProjectRegistry::from_toml_str(&format!("{raw}auto_open_pr = false\n")).unwrap();
+        assert!(!manual.targets["ext"].auto_open_pr);
+        assert_ne!(manual.targets["ext"].digest(), ext.digest());
+        let explicit_true =
+            ProjectRegistry::from_toml_str(&format!("{raw}auto_open_pr = true\n")).unwrap();
+        assert!(explicit_true.targets["ext"].auto_open_pr);
+        assert_eq!(explicit_true.targets["ext"].digest(), ext.digest());
 
         // Path traversal and non-toml manifest paths are rejected.
         assert!(!is_valid_manifest_rel_path("../secret.toml"));

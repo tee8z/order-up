@@ -1269,6 +1269,9 @@ struct MockGitHub {
     merge_methods: Mutex<Vec<PrMergeMethod>>,
     comments: Mutex<Vec<(u64, String)>>,
     base_updates: Mutex<Vec<(u64, String)>>,
+    ready_prs: Mutex<Vec<(u64, String)>>,
+    updated_pr_bodies: Mutex<Vec<(u64, String)>>,
+    read_only_writes: AtomicBool,
     set_status_calls: AtomicUsize,
     set_status_fail_calls: Mutex<BTreeSet<usize>>,
     inspect_pr_calls: AtomicUsize,
@@ -1303,6 +1306,9 @@ impl MockGitHub {
             merge_methods: Mutex::new(Vec::new()),
             comments: Mutex::new(Vec::new()),
             base_updates: Mutex::new(Vec::new()),
+            ready_prs: Mutex::new(Vec::new()),
+            updated_pr_bodies: Mutex::new(Vec::new()),
+            read_only_writes: AtomicBool::new(false),
             set_status_calls: AtomicUsize::new(0),
             set_status_fail_calls: Mutex::new(BTreeSet::new()),
             inspect_pr_calls: AtomicUsize::new(0),
@@ -1652,6 +1658,47 @@ impl GitHub for MockGitHub {
         Ok(())
     }
 
+    async fn mark_pr_ready(
+        &self,
+        _repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<()> {
+        if self.read_only_writes.load(Ordering::SeqCst) {
+            return Err(AdapterError::refused(
+                Some(403),
+                "GitHub HTTP client is configured read-only; cannot mark pull request ready for review.",
+            ));
+        }
+        if let Some(pr) = self.landing_prs.lock().unwrap().get_mut(&number) {
+            pr.is_draft = false;
+        }
+        self.ready_prs
+            .lock()
+            .unwrap()
+            .push((number, expected_head_sha.to_owned()));
+        Ok(())
+    }
+
+    async fn update_pr_body(
+        &self,
+        _repository: &str,
+        number: u64,
+        body: &str,
+    ) -> AdapterResult<()> {
+        if self.read_only_writes.load(Ordering::SeqCst) {
+            return Err(AdapterError::refused(
+                Some(403),
+                "GitHub HTTP client is configured read-only; cannot update pull request body.",
+            ));
+        }
+        self.updated_pr_bodies
+            .lock()
+            .unwrap()
+            .push((number, body.to_owned()));
+        Ok(())
+    }
+
     async fn comment_pr(&self, _repository: &str, number: u64, body: &str) -> AdapterResult<()> {
         if self.fail_comment.load(Ordering::SeqCst) {
             return Err(AdapterError::unavailable("comment transport failure"));
@@ -1827,6 +1874,7 @@ repository = "example/demo"
 branch = "main"
 status_context = "kitchen/verification"
 deployment = "Manual merge and rollout."
+auto_open_pr = false
 "#,
     )
     .unwrap();
@@ -2515,19 +2563,9 @@ async fn retry_split_preserves_description_without_conflict_and_publish_failure_
 
     // 2. When `step_publish` starts from `publish_queued`, claims publication, and then fails
     //    during `git push`, `step_run` must land the run in `publication_attention` (never `needs_you`).
-    let demo_registry = order_up_core::config::ProjectRegistry::from_toml_str(
-        r#"version = 2
-
-[targets.demo]
-name = "Demo"
-project = "LAB"
-repository = "example/demo"
-branch = "main"
-status_context = "kitchen/verification"
-deployment = "Manual merge and rollout."
-"#,
-    )
-    .unwrap();
+    let demo_registry =
+        order_up_core::config::ProjectRegistry::from_file(&h._tmp.path().join("projects.toml"))
+            .unwrap();
     let demo_profile_hash = demo_registry.targets["demo"].digest();
     let run =
         h.db.insert_run(InsertRunRequest {
@@ -8959,6 +8997,7 @@ manifest = "manifests/demo.toml"
 signoff = true
 merge_method = "rebase"
 post_review_comment = true
+auto_open_pr = false
 "#,
     )
     .unwrap();
@@ -16593,5 +16632,247 @@ async fn git_queue_approval_is_bound_to_owner_and_reviewed_head() {
         h.db.git_queue().await.unwrap()[0].state.as_str(),
         "cancelled"
     );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn auto_open_pr_default_skips_ready_and_marks_pr_ready() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    // Default projects.toml omits `auto_open_pr`, which defaults to `true`.
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+"#,
+    )
+    .unwrap();
+
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+
+    // Without any manual `publish` RPC, the run skips `ready` and reaches `pr_open`.
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(
+        summary.contains("Pull request open (ready for review):"),
+        "expected open-PR summary, got: {summary}"
+    );
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let head = row.head.as_deref().expect("verified head");
+    assert_eq!(
+        h.github.ready_prs.lock().unwrap().as_slice(),
+        &[(42, head.to_owned())]
+    );
+    // Verify the run never paused in `ready`.
+    let detail =
+        h.db.read_handle()
+            .run_detail(&run_id, &[])
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        detail.transitions.iter().all(|e| e.stage != "ready"),
+        "auto_open_pr=true should skip stage=ready; stages: {:?}",
+        detail
+            .transitions
+            .iter()
+            .map(|e| &e.stage)
+            .collect::<Vec<_>>()
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn auto_open_pr_adopts_sandbox_draft_updates_body_and_marks_ready() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual merge and rollout."
+"#,
+    )
+    .unwrap();
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let remote_head = push_file_commit(
+        &h.bare_repo,
+        "order-up/sandbox-auto-open",
+        Some(&base),
+        "src/lib.rs",
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+#[test]
+fn existing_test() {
+    assert_eq!(add(2, 2), 4);
+}
+
+#[test]
+fn mul_test() {
+    assert_eq!(mul(3, 4), 12);
+}
+"#,
+        "feat: add mul from sandbox for auto-open",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/77".to_owned();
+    *h.github.head_sha.lock().unwrap() = remote_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: remote_head.clone(),
+            branch: "order-up/sandbox-auto-open".to_owned(),
+            pr_url: Some(sandbox_pr.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(summary.contains("Pull request open (ready for review):"));
+    assert!(
+        h.github.created_prs.lock().unwrap().is_empty(),
+        "should adopt sandbox PR without calling create_draft_pr"
+    );
+    let body_updates = h.github.updated_pr_bodies.lock().unwrap().clone();
+    assert_eq!(body_updates.len(), 1);
+    assert_eq!(body_updates[0].0, 77);
+    assert!(
+        body_updates[0].1.contains(&remote_head),
+        "expected PR body to include verified head evidence, got:\n{}",
+        body_updates[0].1
+    );
+    assert_eq!(
+        h.github.ready_prs.lock().unwrap().as_slice(),
+        &[(77, remote_head.clone())]
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn auto_open_pr_remote_read_only_leaves_sandbox_pr_draft() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.github_write_enabled = false;
+        },
+    )
+    .await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual merge and rollout."
+"#,
+    )
+    .unwrap();
+    h.github.read_only_writes.store(true, Ordering::SeqCst);
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let remote_head = push_file_commit(
+        &h.bare_repo,
+        "order-up/sandbox-ro",
+        Some(&base),
+        "src/lib.rs",
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+#[test]
+fn existing_test() {
+    assert_eq!(add(2, 2), 4);
+}
+
+#[test]
+fn mul_test() {
+    assert_eq!(mul(3, 4), 12);
+}
+"#,
+        "feat: add mul read-only remote",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/88".to_owned();
+    *h.github.head_sha.lock().unwrap() = remote_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: remote_head.clone(),
+            branch: "order-up/sandbox-ro".to_owned(),
+            pr_url: Some(sandbox_pr.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(
+        summary.contains("Draft pull request:"),
+        "read-only remote daemon should keep PR draft: {summary}"
+    );
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+
     close_writer(h.writer).await;
 }
