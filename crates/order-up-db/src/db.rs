@@ -1479,6 +1479,34 @@ impl OrderUpReadDb {
         snap.rollback().await;
         res
     }
+
+    pub async fn run_had_human_intervention(
+        &self,
+        run_id: &str,
+        order_id: Option<&str>,
+    ) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .run_had_human_intervention(snap.conn(), run_id, order_id)
+            .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn count_recent_land_merges(
+        &self,
+        repository: &str,
+        since: OffsetDateTime,
+    ) -> Result<usize> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self
+            .store
+            .count_recent_land_merges(snap.conn(), repository, since)
+            .await;
+        snap.rollback().await;
+        res
+    }
 }
 
 struct SnapshotGuard<'a> {

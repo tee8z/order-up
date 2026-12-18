@@ -44,6 +44,23 @@ pub(crate) const LANDING_PR_GRAPHQL: &str = r#"query($owner:String!, $name:Strin
     pullRequest(number:$number) {
       url number state isDraft isCrossRepository headRefName baseRefName headRefOid
       mergeable mergeStateStatus reviewDecision
+      changedFiles additions deletions
+      files(first:100) {
+        nodes { path }
+        pageInfo { hasNextPage }
+      }
+      allCommits: commits(first:100) {
+        totalCount
+        nodes {
+          commit {
+            signature { isValid }
+          }
+        }
+      }
+      reviewThreads(first:100) {
+        totalCount
+        nodes { isResolved }
+      }
       commits(last:1) {
         nodes {
           commit {
@@ -267,6 +284,23 @@ pub struct LandingPrInfo {
     pub merge_state_status: String,
     pub review_decision: Option<String>,
     pub checks: LandingChecksSummary,
+    #[serde(default)]
+    pub changed_files: Option<usize>,
+    #[serde(default)]
+    pub additions: Option<usize>,
+    #[serde(default)]
+    pub deletions: Option<usize>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub files_truncated: bool,
+    /// `Some(true)` only when every commit in the PR reports `signature.isValid == true`
+    /// and the commit list is complete. `None` when not reported by the forge.
+    #[serde(default)]
+    pub all_commits_signed: Option<bool>,
+    /// Unresolved PR review thread count (`Some(0)` means zero unresolved threads).
+    #[serde(default)]
+    pub unresolved_review_threads: Option<usize>,
 }
 
 /// Outcome matched inside Rust cargo test step logs.
@@ -1196,6 +1230,65 @@ pub(crate) fn parse_landing_pr_graphql(
         }
     }
 
+    let changed_files = pr
+        .get("changedFiles")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let additions = pr
+        .get("additions")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let deletions = pr
+        .get("deletions")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let (files, files_truncated) = if let Some(files_obj) = pr.get("files") {
+        let nodes = files_obj
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|n| n.get("path").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let has_next = files_obj
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        (nodes, has_next)
+    } else {
+        (Vec::new(), false)
+    };
+    let all_commits_signed = pr.get("allCommits").map(|ac| {
+        let total = ac.get("totalCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let nodes = ac
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        total > 0
+            && nodes.len() == total
+            && nodes.iter().all(|node| {
+                node.pointer("/commit/signature/isValid")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            })
+    });
+    let unresolved_review_threads = pr.get("reviewThreads").map(|rt| {
+        let total = rt.get("totalCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let nodes = rt
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let unresolved_visible = nodes
+            .iter()
+            .filter(|node| node.get("isResolved").and_then(Value::as_bool) != Some(true))
+            .count();
+        unresolved_visible + total.saturating_sub(nodes.len())
+    });
+
     Ok(LandingPrInfo {
         url,
         number,
@@ -1221,6 +1314,13 @@ pub(crate) fn parse_landing_pr_graphql(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         checks,
+        changed_files,
+        additions,
+        deletions,
+        files,
+        files_truncated,
+        all_commits_signed,
+        unresolved_review_threads,
     })
 }
 

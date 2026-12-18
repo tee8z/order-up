@@ -483,6 +483,13 @@ mod tests {
             merge_state_status: "CLEAN".into(),
             review_decision: Some("APPROVED".into()),
             checks: LandingChecksSummary::default(),
+            changed_files: Some(1),
+            additions: Some(10),
+            deletions: Some(2),
+            files: vec!["src/lib.rs".into()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
         }
     }
 

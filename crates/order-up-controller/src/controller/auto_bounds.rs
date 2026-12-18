@@ -1,0 +1,712 @@
+//! Per-repository bounded auto-merge policy evaluation (`[targets.<id>.merge.auto_bounds]`).
+//!
+//! Enforced identically at BOTH `enroll_pr` (`git_enrollment.rs` / `step_publish`)
+//! and `verify_land_policy_for_merge` right before `merge_pr` (`land_queue.rs`).
+//! Non-qualifying PRs fail closed and remain Open (Ready for review) for human merge
+//! with a crisp structured reason naming the exact bound that triggered.
+
+use std::path::Path;
+
+use order_up_adapters::git::{DiffFileStat, GitOps};
+use order_up_adapters::github::{CommitChecksReport, GitHub, LandingPrInfo};
+use order_up_core::autonomy::infer_model_family;
+use order_up_core::config::TargetProfile;
+use order_up_core::git_queue::AutoMergeBounds;
+use order_up_core::model::RunRow;
+use order_up_db::{CodingSessionRow, OrderUpWriteDb};
+use serde_json::{json, Value};
+
+use crate::config::ControllerConfig;
+use crate::stages::glob_match;
+
+/// Decision returned by [`evaluate_auto_merge_bounds`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AutoMergeDecision {
+    Allowed,
+    HumanMergeRequired { bound: &'static str, reason: String },
+}
+
+impl AutoMergeDecision {
+    pub(crate) fn routed(bound: &'static str, reason: impl Into<String>) -> Self {
+        Self::HumanMergeRequired {
+            bound,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Deterministic inputs to [`evaluate_auto_merge_bounds`] gathered by the trusted controller.
+pub(crate) struct AutoMergeEvalInput<'a> {
+    pub bounds: &'a AutoMergeBounds,
+    pub profile: &'a TargetProfile,
+    pub info: &'a LandingPrInfo,
+    pub review_detail: &'a Value,
+    pub coder_provider: &'a str,
+    pub coder_model: &'a str,
+    pub coder_family: Option<&'a str>,
+    pub diff_stats: Option<&'a [DiffFileStat]>,
+    pub had_human_intervention: bool,
+    pub recent_merges_in_hour: usize,
+    pub main_checks: Option<Result<&'a CommitChecksReport, &'a str>>,
+}
+
+/// Pure, fail-closed evaluator for all 10 [`AutoMergeBounds`] rules.
+pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> AutoMergeDecision {
+    let bounds = input.bounds;
+
+    // 1. Carried review bound.
+    let is_carried = input
+        .review_detail
+        .get("carried_review_from_head")
+        .is_some();
+    if is_carried && !bounds.allow_carried_review {
+        return AutoMergeDecision::routed(
+            "allow_carried_review",
+            "Auto-merge skipped [allow_carried_review]: carried-forward review is not eligible; fresh review on exact head SHA required.",
+        );
+    }
+
+    // 2. Independent cross-family review bound (`infer_model_family(reviewer) != infer_model_family(coder)`).
+    if bounds.require_cross_family_review {
+        let effective_review = effective_review_json(input.review_detail);
+        let rev_provider = effective_review
+            .pointer("/reviewer/provider")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let rev_model = effective_review
+            .pointer("/reviewer/model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let coder_fam =
+            infer_model_family(input.coder_provider, input.coder_model, input.coder_family);
+        let reviewer_fam = infer_model_family(rev_provider, rev_model, None);
+        if coder_fam.is_empty()
+            || coder_fam == "unknown"
+            || reviewer_fam.is_empty()
+            || reviewer_fam == "unknown"
+        {
+            return AutoMergeDecision::routed(
+                "require_cross_family_review",
+                format!(
+                    "Auto-merge skipped [require_cross_family_review]: unable to confirm distinct model families (coder=`{coder_fam}`, reviewer=`{reviewer_fam}`)."
+                ),
+            );
+        }
+        if coder_fam.eq_ignore_ascii_case(&reviewer_fam) {
+            return AutoMergeDecision::routed(
+                "require_cross_family_review",
+                format!(
+                    "Auto-merge skipped [require_cross_family_review]: reviewer family `{reviewer_fam}` matches coder family `{coder_fam}`."
+                ),
+            );
+        }
+    }
+
+    // 3. Diff size (`max_files_changed`, `max_loc_changed`) & `exclude_paths` computed by controller.
+    let (files_changed, loc_changed, changed_paths, paths_complete): (
+        usize,
+        usize,
+        Vec<&str>,
+        bool,
+    ) = if let Some(stats) = input.diff_stats {
+        let loc = stats
+            .iter()
+            .map(|s| s.additions.saturating_add(s.deletions))
+            .fold(0usize, usize::saturating_add);
+        let paths = stats.iter().map(|s| s.path.as_str()).collect();
+        (stats.len(), loc, paths, true)
+    } else {
+        let (Some(files_count), Some(adds), Some(dels)) = (
+            input.info.changed_files,
+            input.info.additions,
+            input.info.deletions,
+        ) else {
+            return AutoMergeDecision::routed(
+                "max_files_changed",
+                "Auto-merge skipped [max_files_changed]: controller could not compute base..head diff stats.",
+            );
+        };
+        let paths: Vec<&str> = input.info.files.iter().map(String::as_str).collect();
+        let complete = !input.info.files_truncated && (files_count == 0 || !paths.is_empty());
+        (files_count, adds.saturating_add(dels), paths, complete)
+    };
+
+    if files_changed > bounds.max_files_changed {
+        return AutoMergeDecision::routed(
+            "max_files_changed",
+            format!(
+                "Auto-merge skipped [max_files_changed]: PR changes {files_changed} files (limit: {}).",
+                bounds.max_files_changed
+            ),
+        );
+    }
+
+    if loc_changed > bounds.max_loc_changed {
+        return AutoMergeDecision::routed(
+            "max_loc_changed",
+            format!(
+                "Auto-merge skipped [max_loc_changed]: PR changes {loc_changed} LOC (limit: {}).",
+                bounds.max_loc_changed
+            ),
+        );
+    }
+
+    if !bounds.exclude_paths.is_empty() {
+        if !paths_complete {
+            return AutoMergeDecision::routed(
+                "exclude_paths",
+                "Auto-merge skipped [exclude_paths]: changed file list is incomplete or truncated; cannot verify excluded paths.",
+            );
+        }
+        for path in &changed_paths {
+            for pat in &bounds.exclude_paths {
+                if glob_match(pat, path) {
+                    return AutoMergeDecision::routed(
+                        "exclude_paths",
+                        format!(
+                            "Auto-merge skipped [exclude_paths]: touches `{path}` (matched `{pat}`)."
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Signed commits bound.
+    if bounds.require_signed_commits && input.info.all_commits_signed != Some(true) {
+        return AutoMergeDecision::routed(
+            "require_signed_commits",
+            "Auto-merge skipped [require_signed_commits]: PR contains unsigned or unverified commits.",
+        );
+    }
+
+    // 5. Unresolved review threads bound.
+    if bounds.require_zero_unresolved_threads {
+        match input.info.unresolved_review_threads {
+            Some(0) => {}
+            Some(n) => {
+                return AutoMergeDecision::routed(
+                    "require_zero_unresolved_threads",
+                    format!(
+                        "Auto-merge skipped [require_zero_unresolved_threads]: PR has {n} unresolved review thread(s)."
+                    ),
+                );
+            }
+            None => {
+                return AutoMergeDecision::routed(
+                    "require_zero_unresolved_threads",
+                    "Auto-merge skipped [require_zero_unresolved_threads]: unresolved review thread status is unavailable.",
+                );
+            }
+        }
+    }
+
+    // 6. Zero human calls (`needs_you` or `order_amendments`) bound.
+    if bounds.require_zero_human_calls && input.had_human_intervention {
+        return AutoMergeDecision::routed(
+            "require_zero_human_calls",
+            "Auto-merge skipped [require_zero_human_calls]: run had human intervention (needs_you or order amendment).",
+        );
+    }
+
+    // 7. Per-repo hourly merge rate limit.
+    if input.recent_merges_in_hour >= bounds.max_merges_per_hour {
+        return AutoMergeDecision::routed(
+            "max_merges_per_hour",
+            format!(
+                "Auto-merge skipped [max_merges_per_hour]: repository reached hourly merge cap ({}/{}).",
+                input.recent_merges_in_hour, bounds.max_merges_per_hour
+            ),
+        );
+    }
+
+    // 8. Circuit breaker: pause when base branch (`main`) CI is red.
+    if bounds.pause_on_main_red {
+        match input.main_checks {
+            Some(Ok(report)) => {
+                let mut red: Vec<&str> = report.failed.iter().map(|f| f.name.as_str()).collect();
+                for (name, run) in &report.actions_runs {
+                    if run.status == "completed"
+                        && matches!(
+                            run.conclusion.as_deref(),
+                            Some(
+                                "failure"
+                                    | "timed_out"
+                                    | "cancelled"
+                                    | "action_required"
+                                    | "startup_failure"
+                            )
+                        )
+                        && !red.contains(&name.as_str())
+                    {
+                        red.push(name.as_str());
+                    }
+                }
+                if !red.is_empty() {
+                    return AutoMergeDecision::routed(
+                        "pause_on_main_red",
+                        format!(
+                            "Auto-merge skipped [pause_on_main_red]: base branch `{}` CI is red ({}).",
+                            input.profile.branch,
+                            red.join(", ")
+                        ),
+                    );
+                }
+            }
+            Some(Err(err)) => {
+                return AutoMergeDecision::routed(
+                    "pause_on_main_red",
+                    format!(
+                        "Auto-merge skipped [pause_on_main_red]: failed to verify base branch `{}` CI status ({err}).",
+                        input.profile.branch
+                    ),
+                );
+            }
+            None => {
+                return AutoMergeDecision::routed(
+                    "pause_on_main_red",
+                    format!(
+                        "Auto-merge skipped [pause_on_main_red]: base branch `{}` CI status unavailable.",
+                        input.profile.branch
+                    ),
+                );
+            }
+        }
+    }
+
+    AutoMergeDecision::Allowed
+}
+
+fn effective_review_json(review_detail: &Value) -> Value {
+    if let Some(raw_prior) = review_detail
+        .get("prior_review_detail")
+        .and_then(Value::as_str)
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_prior) {
+            return parsed;
+        }
+    }
+    review_detail.clone()
+}
+
+pub(crate) fn routed_setting_key(run_id: &str, head: &str) -> String {
+    format!("auto-merge-routed:{run_id}:{head}")
+}
+
+/// Record that a PR was intentionally left Open (Ready for review) for human merge
+/// due to a specific `AutoMergeBounds` rule, without closing or demoting the PR.
+pub(crate) async fn record_human_merge_routing(
+    db: &OrderUpWriteDb,
+    run: &RunRow,
+    head: &str,
+    pr_url: &str,
+    bound: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    db.set_setting(
+        routed_setting_key(&run.id, head),
+        json!({
+            "run_id": run.id,
+            "head": head,
+            "pr_url": pr_url,
+            "bound": bound,
+            "reason": reason,
+        }),
+    )
+    .await?;
+    let _ = db
+        .update_waiting_summary(
+            run.id.clone(),
+            run.attempt,
+            "pr_open".to_owned(),
+            format!(
+                "Pull request open (ready for review): {pr_url}\n\n{reason} PR remains open for human merge."
+            ),
+        )
+        .await;
+    Ok(())
+}
+
+/// Gather live controller-computed inputs and evaluate `AutoMergeBounds` for `(run, head, info)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_auto_merge_bounds_live(
+    config: &ControllerConfig,
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    git: &GitOps,
+    profile: &TargetProfile,
+    run: &RunRow,
+    head: &str,
+    info: &LandingPrInfo,
+    review_detail: &Value,
+    coding: &CodingSessionRow,
+) -> anyhow::Result<AutoMergeDecision> {
+    let Some(bounds) = profile.merge.active_auto_bounds() else {
+        return Ok(AutoMergeDecision::Allowed);
+    };
+
+    let work_dir = config
+        .state
+        .join("work")
+        .join(&run.id)
+        .join(run.attempt.to_string());
+    let diff_stats = compute_controller_diff_stats(git, &work_dir, run.base.as_deref(), head).await;
+
+    let had_human_intervention = if bounds.require_zero_human_calls {
+        db.read_handle()
+            .run_had_human_intervention(&run.id, run.order_id.as_deref())
+            .await?
+    } else {
+        false
+    };
+
+    let recent_merges_in_hour = {
+        let since = db.now() - time::Duration::hours(1);
+        db.read_handle()
+            .count_recent_land_merges(&profile.repository, since)
+            .await?
+    };
+
+    let main_checks_owned = if bounds.pause_on_main_red {
+        Some(
+            github
+                .commit_checks(&profile.repository, &profile.branch)
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    } else {
+        None
+    };
+    let main_checks = main_checks_owned
+        .as_ref()
+        .map(|res| res.as_ref().map_err(String::as_str));
+
+    Ok(evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+        bounds,
+        profile,
+        info,
+        review_detail,
+        coder_provider: &coding.provider,
+        coder_model: &coding.model,
+        coder_family: coding.coder_family.as_deref(),
+        diff_stats: diff_stats.as_deref(),
+        had_human_intervention,
+        recent_merges_in_hour,
+        main_checks,
+    }))
+}
+
+async fn compute_controller_diff_stats(
+    git: &GitOps,
+    work_dir: &Path,
+    base: Option<&str>,
+    head: &str,
+) -> Option<Vec<DiffFileStat>> {
+    let base = base?;
+    if !work_dir.exists() {
+        return None;
+    }
+    git.diff_numstat(work_dir, base, head).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_adapters::github::{FailedCheckDetail, LandingChecksSummary, PullRequestState};
+    use order_up_core::git_queue::MergePolicy;
+
+    fn sample_profile() -> TargetProfile {
+        TargetProfile {
+            name: "Backend".into(),
+            project: "BACK".into(),
+            repository: "acme/backend".into(),
+            branch: "main".into(),
+            status_context: None,
+            deployment: "Manual".into(),
+            manifest: None,
+            signoff: false,
+            merge_method: None,
+            merge: MergePolicy {
+                auto_bounds: Some(AutoMergeBounds {
+                    enabled: true,
+                    ..AutoMergeBounds::default()
+                }),
+                ..MergePolicy::default()
+            },
+            post_review_comment: false,
+            auto_open_pr: true,
+            policy_review: None,
+            required_actions_checks: None,
+        }
+    }
+
+    fn sample_info() -> LandingPrInfo {
+        LandingPrInfo {
+            url: "https://github.com/acme/backend/pull/10".into(),
+            number: 10,
+            state: PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: "order-up/task-1".into(),
+            base_ref_name: "main".into(),
+            head_ref_oid: "a".repeat(40),
+            mergeable: "MERGEABLE".into(),
+            merge_state_status: "CLEAN".into(),
+            review_decision: None,
+            checks: LandingChecksSummary {
+                passed: 1,
+                pending: 0,
+                failed: Vec::new(),
+            },
+            changed_files: Some(2),
+            additions: Some(20),
+            deletions: Some(5),
+            files: vec!["src/lib.rs".into(), "src/util.rs".into()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
+        }
+    }
+
+    fn sample_review() -> Value {
+        json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" },
+        })
+    }
+
+    fn sample_stats() -> Vec<DiffFileStat> {
+        vec![
+            DiffFileStat {
+                path: "src/lib.rs".into(),
+                additions: 20,
+                deletions: 5,
+                is_binary: false,
+            },
+            DiffFileStat {
+                path: "src/util.rs".into(),
+                additions: 10,
+                deletions: 0,
+                is_binary: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn allows_qualifying_pr_and_enforces_every_auto_merge_bound() {
+        let profile = sample_profile();
+        let bounds = profile.merge.active_auto_bounds().unwrap().clone();
+        let info = sample_info();
+        let review = sample_review();
+        let stats = sample_stats();
+        let green = CommitChecksReport {
+            passed: vec!["test".into()],
+            ..Default::default()
+        };
+
+        let base_input = || AutoMergeEvalInput {
+            bounds: &bounds,
+            profile: &profile,
+            info: &info,
+            review_detail: &review,
+            coder_provider: "codex",
+            coder_model: "gpt-5.3-codex",
+            coder_family: Some("openai"),
+            diff_stats: Some(&stats),
+            had_human_intervention: false,
+            recent_merges_in_hour: 0,
+            main_checks: Some(Ok(&green)),
+        };
+
+        assert_eq!(
+            evaluate_auto_merge_bounds(&base_input()),
+            AutoMergeDecision::Allowed
+        );
+
+        // 1. max_files_changed
+        let many_files: Vec<DiffFileStat> = (0..11)
+            .map(|i| DiffFileStat {
+                path: format!("src/f{i}.rs"),
+                additions: 1,
+                deletions: 0,
+                is_binary: false,
+            })
+            .collect();
+        let mut inp = base_input();
+        inp.diff_stats = Some(&many_files);
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "max_files_changed",
+                ..
+            }
+        ));
+
+        // 2. max_loc_changed
+        let big_loc = vec![DiffFileStat {
+            path: "src/lib.rs".into(),
+            additions: 200,
+            deletions: 60,
+            is_binary: false,
+        }];
+        let mut inp = base_input();
+        inp.diff_stats = Some(&big_loc);
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "max_loc_changed",
+                ..
+            }
+        ));
+
+        // 3. exclude_paths
+        for sensitive in [
+            ".github/workflows/ci.yml",
+            ".order-up.toml",
+            "deploy/charts/values.yaml",
+            "migrations/001_init.sql",
+            "docker/Dockerfile.prod",
+            "nix/flake.nix",
+            "crates/app/src/auth/login.rs",
+            "crates/app/src/security/keys.rs",
+            "crates/sdk/src/isolation.rs",
+            "crates/reaper/src/job_binding.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "package.json",
+            "pnpm-lock.yaml",
+            "flake.lock",
+        ] {
+            let touched = vec![DiffFileStat {
+                path: sensitive.into(),
+                additions: 1,
+                deletions: 0,
+                is_binary: false,
+            }];
+            let mut inp = base_input();
+            inp.diff_stats = Some(&touched);
+            assert!(
+                matches!(
+                    evaluate_auto_merge_bounds(&inp),
+                    AutoMergeDecision::HumanMergeRequired {
+                        bound: "exclude_paths",
+                        ..
+                    }
+                ),
+                "expected {sensitive} to be excluded"
+            );
+        }
+
+        // 4. require_cross_family_review
+        let same_family_review = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "openai", "model": "gpt-5.4" },
+        });
+        let mut inp = base_input();
+        inp.review_detail = &same_family_review;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_cross_family_review",
+                ..
+            }
+        ));
+
+        // 5. allow_carried_review = false
+        let carried_review = json!({
+            "role": "review",
+            "carried_review_from_head": "b".repeat(40),
+            "prior_review_detail": serde_json::to_string(&review).unwrap(),
+        });
+        let mut inp = base_input();
+        inp.review_detail = &carried_review;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "allow_carried_review",
+                ..
+            }
+        ));
+
+        // 6. require_signed_commits
+        let mut unsigned_info = sample_info();
+        unsigned_info.all_commits_signed = Some(false);
+        let mut inp = base_input();
+        inp.info = &unsigned_info;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_signed_commits",
+                ..
+            }
+        ));
+
+        // 7. require_zero_unresolved_threads
+        let mut threads_info = sample_info();
+        threads_info.unresolved_review_threads = Some(2);
+        let mut inp = base_input();
+        inp.info = &threads_info;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_zero_unresolved_threads",
+                ..
+            }
+        ));
+
+        // 8. require_zero_human_calls
+        let mut inp = base_input();
+        inp.had_human_intervention = true;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_zero_human_calls",
+                ..
+            }
+        ));
+
+        // 9. max_merges_per_hour
+        let mut inp = base_input();
+        inp.recent_merges_in_hour = 3;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "max_merges_per_hour",
+                ..
+            }
+        ));
+
+        // 10. pause_on_main_red
+        let red = CommitChecksReport {
+            failed: vec![FailedCheckDetail {
+                name: "ci/test".into(),
+                conclusion: "failure".into(),
+                details_url: None,
+                summary: None,
+            }],
+            ..Default::default()
+        };
+        let mut inp = base_input();
+        inp.main_checks = Some(Ok(&red));
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "pause_on_main_red",
+                ..
+            }
+        ));
+
+        // Fail closed when main CI status fetch fails.
+        let mut inp = base_input();
+        inp.main_checks = Some(Err("github 503"));
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "pause_on_main_red",
+                ..
+            }
+        ));
+    }
+}

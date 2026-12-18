@@ -2264,4 +2264,69 @@ mod tests {
         );
         assert!(HttpGitHubClient::new(fallback_cfg).is_ok());
     }
+
+    #[test]
+    fn parse_landing_pr_graphql_extracts_bounds_metadata_and_fails_closed_on_truncation() {
+        let head = "c".repeat(40);
+        let full = json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/acme/backend/pull/5",
+                        "number": 5,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/small",
+                        "baseRefName": "main",
+                        "headRefOid": head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "changedFiles": 2,
+                        "additions": 15,
+                        "deletions": 4,
+                        "files": {
+                            "nodes": [{ "path": "src/a.rs" }, { "path": "src/b.rs" }],
+                            "pageInfo": { "hasNextPage": false }
+                        },
+                        "allCommits": {
+                            "totalCount": 2,
+                            "nodes": [
+                                { "commit": { "signature": { "isValid": true } } },
+                                { "commit": { "signature": { "isValid": true } } }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "totalCount": 1,
+                            "nodes": [{ "isResolved": true }]
+                        },
+                        "commits": { "nodes": [] }
+                    }
+                }
+            }
+        });
+        let info = parse_landing_pr_graphql(&full, 5).unwrap();
+        assert_eq!(info.changed_files, Some(2));
+        assert_eq!(info.additions, Some(15));
+        assert_eq!(info.deletions, Some(4));
+        assert_eq!(info.files, vec!["src/a.rs", "src/b.rs"]);
+        assert!(!info.files_truncated);
+        assert_eq!(info.all_commits_signed, Some(true));
+        assert_eq!(info.unresolved_review_threads, Some(0));
+
+        // Truncated commits or unsigned commit => all_commits_signed == Some(false),
+        // unresolved thread or truncated reviewThreads => unresolved_review_threads > 0.
+        let mut degraded = full.clone();
+        degraded["data"]["repository"]["pullRequest"]["allCommits"]["totalCount"] = json!(3);
+        degraded["data"]["repository"]["pullRequest"]["reviewThreads"] = json!({
+            "totalCount": 3,
+            "nodes": [{ "isResolved": true }, { "isResolved": false }]
+        });
+        degraded["data"]["repository"]["pullRequest"]["files"]["pageInfo"]["hasNextPage"] =
+            json!(true);
+        let degraded_info = parse_landing_pr_graphql(&degraded, 5).unwrap();
+        assert_eq!(degraded_info.all_commits_signed, Some(false));
+        assert_eq!(degraded_info.unresolved_review_threads, Some(2));
+        assert!(degraded_info.files_truncated);
+    }
 }

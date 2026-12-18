@@ -1923,6 +1923,81 @@ impl OrderUpReadStore {
             .collect())
     }
 
+    /// Returns `true` if `run_id` ever entered `needs_you` or its `order_id` has
+    /// any human `order_amendments` row.
+    pub async fn run_had_human_intervention(
+        &self,
+        conn: &mut SqliteConnection,
+        run_id: &str,
+        order_id: Option<&str>,
+    ) -> Result<bool> {
+        let had_needs_you: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM run_transitions WHERE run_id = ? AND stage = 'needs_you')",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if had_needs_you {
+            return Ok(true);
+        }
+        if let Some(oid) = order_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let has_amendments_table: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'order_amendments')",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            if has_amendments_table {
+                let had_amendment: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM order_amendments WHERE order_id = ?)",
+                )
+                .bind(oid)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+                if had_amendment {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Counts `land_queue` rows for `repository` that reached `state = 'merged'` at or after `since`.
+    pub async fn count_recent_land_merges(
+        &self,
+        conn: &mut SqliteConnection,
+        repository: &str,
+        since: time::OffsetDateTime,
+    ) -> Result<usize> {
+        let has_table: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'land_queue')",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if !has_table {
+            return Ok(0);
+        }
+        let stamps: Vec<String> = sqlx::query_scalar(
+            "SELECT updated_at FROM land_queue
+             WHERE lower(repository) = lower(?) AND state = 'merged'",
+        )
+        .bind(repository)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let count = stamps
+            .iter()
+            .filter(|raw| {
+                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                    .is_ok_and(|ts| ts >= since)
+            })
+            .count();
+        Ok(count)
+    }
+
     /// Reads speculative lane rows from `land_speculative_lanes` with optional filters
     /// (returns empty on pre-0006 databases).
     pub async fn list_speculative_lanes(

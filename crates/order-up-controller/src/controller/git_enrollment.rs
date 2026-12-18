@@ -1,10 +1,15 @@
 //! Enrollment for The Pass. Callers identify a ready run and its exact head.
 //! Session identities, decisions, refs and remotes always come from controller data.
 
+use super::auto_bounds::{
+    evaluate_auto_merge_bounds_live, record_human_merge_routing, routed_setting_key,
+    AutoMergeDecision,
+};
 use super::{req_str, Controller};
-use crate::{git_queue, pipeline::PipelineContext};
-use anyhow::{ensure, Context, Result};
-use order_up_adapters::github::{parse_pr_url, PullRequestState};
+use crate::{config::ControllerConfig, git_queue, pipeline::PipelineContext};
+use anyhow::{bail, ensure, Context, Result};
+use order_up_adapters::git::GitOps;
+use order_up_adapters::github::{parse_pr_url, GitHub, LandingPrInfo, PullRequestState};
 use order_up_adapters::paseo::{evaluate_verdict, LaunchReviewRequest};
 use order_up_core::{
     actor::{permits, Actor},
@@ -53,14 +58,25 @@ fn person(owner: &str, profile: &TargetProfile) -> Option<String> {
         .then_some(actor)
 }
 
-fn valid_review(detail: &Value, coder: &str) -> Result<()> {
+fn valid_review(detail: &Value, coder: &str, allow_carried: bool) -> Result<()> {
+    if detail.get("carried_review_from_head").is_some() {
+        ensure!(
+            allow_carried,
+            "A fresh review session is required for this head"
+        );
+        let prior_raw = detail
+            .get("prior_review_detail")
+            .and_then(Value::as_str)
+            .context("Carried review is missing prior_review_detail")?;
+        let prior: Value = serde_json::from_str(prior_raw)?;
+        return valid_review(&prior, coder, false);
+    }
     let session = Uuid::parse_str(req_str(detail, "review_session")?)?;
     ensure!(
         detail["role"] == "review"
             && detail["coder_session"] == coder
             && Uuid::parse_str(coder)? != session
-            && !session.is_nil()
-            && detail.get("carried_review_from_head").is_none(),
+            && !session.is_nil(),
         "A fresh review session is required for this head"
     );
     ensure!(
@@ -139,6 +155,195 @@ pub(crate) async fn verify_land_policy(
     Ok(())
 }
 
+/// Re-verify land policy AND all enabled per-repo `[merge.auto_bounds]` immediately
+/// before `merge_pr` in `land_queue.rs`. Non-qualifying PRs fail closed with a crisp
+/// structured reason explaining which bound routed the PR to human merge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_land_policy_for_merge(
+    config: &ControllerConfig,
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    git: &GitOps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    live_info: &LandingPrInfo,
+) -> Result<()> {
+    verify_land_policy(db, profile, entry).await?;
+    if profile.merge.active_auto_bounds().is_none() {
+        return Ok(());
+    }
+    let id = entry.run_id.as_deref().context(
+        "Auto-merge skipped [require_cross_family_review]: Land Queue entry has no linked Order Up run.",
+    )?;
+    let run = db
+        .read_handle()
+        .run_by_id(id)
+        .await?
+        .context("Auto-merge skipped: linked run removed.")?;
+    let head = &entry.queued_head;
+    let review_raw = db
+        .passing_review_detail(&run.id, run.attempt, head)
+        .await?
+        .context(
+            "Auto-merge skipped [require_cross_family_review]: missing exact-head review detail.",
+        )?;
+    let review_detail: Value = serde_json::from_str(&review_raw)?;
+    let coding = db
+        .coding_session(&run.id, run.attempt)
+        .await?
+        .context("Auto-merge skipped [require_cross_family_review]: missing author session.")?;
+    match evaluate_auto_merge_bounds_live(
+        config,
+        db,
+        github,
+        git,
+        profile,
+        &run,
+        head,
+        live_info,
+        &review_detail,
+        &coding,
+    )
+    .await?
+    {
+        AutoMergeDecision::Allowed => Ok(()),
+        AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+            let _ = record_human_merge_routing(db, &run, head, &entry.pr_url, bound, &reason).await;
+            bail!("{reason}");
+        }
+    }
+}
+
+/// Immediately auto-enroll a newly opened PR into `LandQueue` right after `step_publish`
+/// promotes it from Draft -> Open when `profile.merge.mode != MergeMode::Manual`.
+///
+/// For `MergeMode::Review`, evaluates enabled `AutoMergeBounds` and either enqueues into
+/// `LandQueue` or records the structured human-merge routing reason (leaving the PR Open).
+/// `MergeMode::Approval` is handled asynchronously by `git_tick` after approver sign-off.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn auto_enroll_open_pr(
+    config: &ControllerConfig,
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    git: &GitOps,
+    run: &RunRow,
+    profile: &TargetProfile,
+    head: &str,
+) -> Result<Option<i64>> {
+    if profile.uses_git_queue() || profile.merge.mode != MergeMode::Review {
+        return Ok(None);
+    }
+    let review_receipt = Controller::exact_proof(db, run, profile, head).await?;
+    let branch = run
+        .published_branch
+        .clone()
+        .unwrap_or_else(|| PipelineContext::run_branch_name(run));
+    let request = GitEnqueue {
+        target: run.target_id.clone(),
+        target_ref: profile.branch.clone(),
+        source_ref: branch,
+        source_head: head.to_owned(),
+        enqueued_by: "controller".to_owned(),
+        review_receipt,
+        approval: None,
+    };
+    ensure!(request.permits(profile), "Auto-enrollment policy changed");
+    enroll_pr_with_bounds(config, db, github, git, run, profile, request).await
+}
+
+async fn enroll_pr_with_bounds(
+    config: &ControllerConfig,
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    git: &GitOps,
+    run: &RunRow,
+    profile: &TargetProfile,
+    request: GitEnqueue,
+) -> Result<Option<i64>> {
+    let url = run.pr_url.as_deref().context("Missing PR")?;
+    let (repository, pr_number) = parse_pr_url(url)?;
+    ensure!(
+        repository.eq_ignore_ascii_case(&profile.repository),
+        "PR repository changed"
+    );
+    let info = github
+        .inspect_pr_for_landing(&repository, pr_number)
+        .await?;
+    ensure!(
+        info.url == url
+            && info.state == PullRequestState::Open
+            && !info.is_draft
+            && info.base_ref_name == request.target_ref
+            && info.head_ref_name == request.source_ref
+            && info.head_ref_oid == request.source_head,
+        "PR must be open, ready and match the reviewed head and target"
+    );
+    if profile.merge.active_auto_bounds().is_some() {
+        let review_raw = db
+            .passing_review_detail(&run.id, run.attempt, &request.source_head)
+            .await?
+            .context("Missing exact-head independent review")?;
+        let review_detail: Value = serde_json::from_str(&review_raw)?;
+        let coding = db
+            .coding_session(&run.id, run.attempt)
+            .await?
+            .context("Missing author session")?;
+        match evaluate_auto_merge_bounds_live(
+            config,
+            db,
+            github,
+            git,
+            profile,
+            run,
+            &request.source_head,
+            &info,
+            &review_detail,
+            &coding,
+        )
+        .await?
+        {
+            AutoMergeDecision::Allowed => {}
+            AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+                record_human_merge_routing(
+                    db,
+                    run,
+                    &request.source_head,
+                    &info.url,
+                    bound,
+                    &reason,
+                )
+                .await?;
+                return Ok(None);
+            }
+        }
+    }
+    db.set_setting(
+        pr_receipt_key(run, &request.source_head, &request.enqueued_by),
+        serde_json::to_value(&request)?,
+    )
+    .await?;
+    let outcome = db
+        .enqueue_land_pr(EnqueueLandRequest {
+            repository: profile.repository.clone(),
+            target_id: run.target_id.clone(),
+            pr_number,
+            pr_url: info.url,
+            branch: info.head_ref_name,
+            base_branch: info.base_ref_name,
+            queued_head: info.head_ref_oid,
+            patch_id: None,
+            run_id: Some(run.id.clone()),
+            queued_by: request.enqueued_by,
+            depends_on_pr: None,
+        })
+        .await?;
+    match outcome {
+        EnqueueLandOutcome::Queued(entry) | EnqueueLandOutcome::AlreadyQueued(entry) => {
+            Ok(Some(entry.id))
+        }
+    }
+}
+
 impl Controller {
     pub(super) fn git_target(&self, target: &str) -> Option<TargetProfile> {
         self.deps.config.load_registry().targets.remove(target)
@@ -185,7 +390,11 @@ impl Controller {
             .coding_session(&run.id, run.attempt)
             .await?
             .context("Missing author session")?;
-        valid_review(&detail, &coding.session)?;
+        let allow_carried = profile
+            .merge
+            .active_auto_bounds()
+            .is_some_and(|b| b.allow_carried_review);
+        valid_review(&detail, &coding.session, allow_carried)?;
         Ok(json!({"run_id":run.id,"attempt":run.attempt,"head":head,"profile_hash":run.profile_hash,
             "verification":identity,"detail":detail}).to_string())
     }
@@ -290,7 +499,13 @@ impl Controller {
                 (actor.clone(), Some(decision.to_string()))
             }
         };
-        let branch = PipelineContext::run_branch_name(run);
+        let branch = if profile.uses_git_queue() {
+            PipelineContext::run_branch_name(run)
+        } else {
+            run.published_branch
+                .clone()
+                .unwrap_or_else(|| PipelineContext::run_branch_name(run))
+        };
         let request = GitEnqueue {
             target: run.target_id.clone(),
             target_ref: profile.branch.clone(),
@@ -311,11 +526,19 @@ impl Controller {
         let current_profile = self
             .git_target(&run.target_id)
             .context("Git landing disabled")?;
+        let current_branch = if current_profile.uses_git_queue() {
+            PipelineContext::run_branch_name(&current)
+        } else {
+            current
+                .published_branch
+                .clone()
+                .unwrap_or_else(|| PipelineContext::run_branch_name(&current))
+        };
         ensure!(
             current.attempt == run.attempt
                 && current.pr_url == run.pr_url
                 && request.permits(&current_profile)
-                && PipelineContext::run_branch_name(&current) == branch
+                && current_branch == branch
                 && Self::exact_proof(&self.deps.db, &current, &current_profile, head).await?
                     == request.review_receipt,
             "Authorization changed while waiting"
@@ -325,7 +548,7 @@ impl Controller {
             "Execution is on hold or the builder is reserved"
         );
         if !profile.uses_git_queue() {
-            return self.enroll_pr(run, &profile, request).await.map(Some);
+            return self.enroll_pr(run, &profile, request).await;
         }
         let repo = self.pipeline_context().run_work_dir(&run.id, run.attempt);
         let key = format!("git-publication:{}:{}:{head}", run.id, run.attempt);
@@ -382,61 +605,31 @@ impl Controller {
         run: &RunRow,
         profile: &TargetProfile,
         request: GitEnqueue,
-    ) -> Result<i64> {
-        let url = run.pr_url.as_deref().context("Missing PR")?;
-        let (repository, pr_number) = parse_pr_url(url)?;
-        ensure!(
-            repository.eq_ignore_ascii_case(&profile.repository),
-            "PR repository changed"
-        );
-        let info = self
-            .deps
-            .github
-            .inspect_pr_for_landing(&repository, pr_number)
-            .await?;
-        ensure!(
-            info.url == url
-                && info.state == PullRequestState::Open
-                && !info.is_draft
-                && info.base_ref_name == request.target_ref
-                && info.head_ref_name == request.source_ref
-                && info.head_ref_oid == request.source_head,
-            "PR must be open, ready and match the reviewed head and target"
-        );
-        self.deps
-            .db
-            .set_setting(
-                pr_receipt_key(run, &request.source_head, &request.enqueued_by),
-                serde_json::to_value(&request)?,
-            )
-            .await?;
-        let outcome = self
-            .deps
-            .db
-            .enqueue_land_pr(EnqueueLandRequest {
-                repository: profile.repository.clone(),
-                target_id: run.target_id.clone(),
-                pr_number,
-                pr_url: info.url,
-                branch: info.head_ref_name,
-                base_branch: info.base_ref_name,
-                queued_head: info.head_ref_oid,
-                patch_id: None,
-                run_id: Some(run.id.clone()),
-                queued_by: request.enqueued_by,
-                depends_on_pr: None,
-            })
-            .await?;
-        match outcome {
-            EnqueueLandOutcome::Queued(entry) | EnqueueLandOutcome::AlreadyQueued(entry) => {
-                Ok(entry.id)
-            }
-        }
+    ) -> Result<Option<i64>> {
+        enroll_pr_with_bounds(
+            &self.deps.config,
+            &self.deps.db,
+            self.deps.github.as_ref(),
+            &self.deps.git,
+            run,
+            profile,
+            request,
+        )
+        .await
     }
 
     async fn was_queued(&self, run: &RunRow, profile: &TargetProfile, head: &str) -> Result<bool> {
         if profile.uses_git_queue() {
             return Ok(self.deps.db.git_was_queued(run, head).await?);
+        }
+        if self
+            .deps
+            .db
+            .setting_value(&routed_setting_key(&run.id, head))
+            .await?
+            .is_some()
+        {
+            return Ok(true);
         }
         let (repo, number) = parse_pr_url(run.pr_url.as_deref().context("Missing PR")?)?;
         let entries = self
@@ -616,17 +809,17 @@ mod tests {
                 "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":""},
                 "within_task_scope":true}
         });
-        valid_review(&proof, &author).unwrap();
+        valid_review(&proof, &author, false).unwrap();
         proof["verdict"]["test_integrity"]["weakened"] = json!(true);
-        assert!(valid_review(&proof, &author).is_err());
+        assert!(valid_review(&proof, &author, false).is_err());
         proof["verdict"]["test_integrity"]["weakened"] = json!(false);
         proof["carried_review_from_head"] = json!("other");
-        assert!(valid_review(&proof, &author).is_err());
+        assert!(valid_review(&proof, &author, false).is_err());
         proof
             .as_object_mut()
             .unwrap()
             .remove("carried_review_from_head");
         proof["review_session"] = json!(author);
-        assert!(valid_review(&proof, &author).is_err());
+        assert!(valid_review(&proof, &author, false).is_err());
     }
 }
