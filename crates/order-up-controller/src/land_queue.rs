@@ -4793,6 +4793,9 @@ async fn verify_land_commit_once(
     }
     if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
         payload.insert("repository".into(), json!(profile.repository));
+        if profile.uses_git_queue() && deps.config.sandbox_verification() {
+            payload.insert("enrolled_git_source".into(), json!(true));
+        }
         if let Some(checks) = deps.config.required_actions_checks(profile) {
             payload.insert(
                 "required_actions_checks".into(),
@@ -4800,6 +4803,20 @@ async fn verify_land_commit_once(
             );
         }
     }
+    if deps.config.sandbox_verification() {
+        crate::sandbox::push_verify_ref_to_mirror(
+            deps.runner.as_ref(),
+            &deps.config,
+            profile,
+            work_dir,
+            head,
+        )
+        .await?;
+    }
+
+    let stage_status_github =
+        (!entry.batch && !profile.uses_git_queue() && entry.pr_number.is_some())
+            .then_some((deps.github.as_ref(), profile));
 
     let telemetry_source = if entry.batch {
         order_up_core::land_queue::PhaseTelemetrySource::Batch
@@ -4833,15 +4850,39 @@ async fn verify_land_commit_once(
             payload: payload.clone(),
         };
         let quick_started = Instant::now();
-        match run_verifier_phase(
-            deps.verifier.as_ref(),
-            &quick_req,
-            &log_path,
-            deps.config.verifier_limits(&quick_stages),
-            &watch,
-        )
-        .await
-        {
+        let quick_res = if crate::sandbox::should_run_dag_waves(&deps.config, &quick_stages) {
+            match crate::sandbox::run_dag_waves(crate::sandbox::DagWavesParams {
+                verifier: Arc::clone(&deps.verifier),
+                config: &deps.config,
+                github: stage_status_github,
+                policy: &policy,
+                stages: &quick_stages,
+                base_request: &quick_req,
+                log_path: &log_path,
+                cancel: watch.clone(),
+                artifact_ttl_secs: crate::sandbox::DEFAULT_ARTIFACT_URL_TTL_SECS,
+            })
+            .await
+            {
+                Ok(crate::sandbox::DagWavesOutcome::Passed {
+                    merged_evidence, ..
+                }) => Ok(VerificationOutcome::Passed(Some(merged_evidence))),
+                Ok(crate::sandbox::DagWavesOutcome::StageFailed { evidence, .. }) => {
+                    Ok(VerificationOutcome::StageFailed(evidence))
+                }
+                Err(err) => Err(AdapterError::unavailable(format!("{err:#}"))),
+            }
+        } else {
+            run_verifier_phase(
+                deps.verifier.as_ref(),
+                &quick_req,
+                &log_path,
+                deps.config.verifier_limits(&quick_stages),
+                &watch,
+            )
+            .await
+        };
+        match quick_res {
             Ok(VerificationOutcome::Passed(maybe_ev)) => {
                 let elapsed_ms = quick_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let entries = crate::scope::build_phase_telemetry_requests(
@@ -4926,15 +4967,39 @@ async fn verify_land_commit_once(
         payload,
     };
     let verif_started = Instant::now();
-    match run_verifier_phase(
-        deps.verifier.as_ref(),
-        &verif_req,
-        &log_path,
-        deps.config.verifier_limits(&verif_stages),
-        &watch,
-    )
-    .await
-    {
+    let verif_res = if crate::sandbox::should_run_dag_waves(&deps.config, &verif_stages) {
+        match crate::sandbox::run_dag_waves(crate::sandbox::DagWavesParams {
+            verifier: Arc::clone(&deps.verifier),
+            config: &deps.config,
+            github: stage_status_github,
+            policy: &policy,
+            stages: &verif_stages,
+            base_request: &verif_req,
+            log_path: &log_path,
+            cancel: watch.clone(),
+            artifact_ttl_secs: crate::sandbox::DEFAULT_ARTIFACT_URL_TTL_SECS,
+        })
+        .await
+        {
+            Ok(crate::sandbox::DagWavesOutcome::Passed {
+                merged_evidence, ..
+            }) => Ok(VerificationOutcome::Passed(Some(merged_evidence))),
+            Ok(crate::sandbox::DagWavesOutcome::StageFailed { evidence, .. }) => {
+                Ok(VerificationOutcome::StageFailed(evidence))
+            }
+            Err(err) => Err(AdapterError::unavailable(format!("{err:#}"))),
+        }
+    } else {
+        run_verifier_phase(
+            deps.verifier.as_ref(),
+            &verif_req,
+            &log_path,
+            deps.config.verifier_limits(&verif_stages),
+            &watch,
+        )
+        .await
+    };
+    match verif_res {
         Ok(VerificationOutcome::Passed(maybe_ev)) => {
             if watch.is_cancelled() {
                 Ok(LandVerifyResult::Cancelled)
@@ -6792,12 +6857,25 @@ pub(crate) async fn run_standalone_pr_verify(
     }
     if deps.config.runtime == order_up_core::config::RuntimeMode::Remote {
         payload.insert("repository".into(), json!(profile.repository));
+        if profile.uses_git_queue() && deps.config.sandbox_verification() {
+            payload.insert("enrolled_git_source".into(), json!(true));
+        }
         if let Some(checks) = deps.config.required_actions_checks(profile) {
             payload.insert(
                 "required_actions_checks".into(),
                 serde_json::to_value(checks)?,
             );
         }
+    }
+    if deps.config.sandbox_verification() {
+        crate::sandbox::push_verify_ref_to_mirror(
+            deps.runner.as_ref(),
+            &deps.config,
+            profile,
+            &work_dir,
+            &pr_head,
+        )
+        .await?;
     }
 
     let pr_telemetry_ctx = crate::scope::PhaseTelemetryContext {

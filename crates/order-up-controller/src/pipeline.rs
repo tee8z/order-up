@@ -492,6 +492,25 @@ pub(crate) fn verifier_stage_inputs_digest(
     hex::encode(hasher.finalize())
 }
 
+/// Bind pinned sandbox template digest into stage receipt `extra` inputs when
+/// `remote_verifier = "sandbox"` has a pinned digest in `sandbox_templates`.
+pub(crate) fn stage_receipt_extra(
+    config: &ControllerConfig,
+    stage_spec: Option<&Value>,
+    base_extra: &str,
+) -> String {
+    match config.sandbox_stage_template_digest(stage_spec) {
+        Some((tmpl, digest)) => {
+            if base_extra.is_empty() {
+                format!("sandbox_template={tmpl}@{digest}")
+            } else {
+                format!("{base_extra}\nsandbox_template={tmpl}@{digest}")
+            }
+        }
+        None => base_extra.to_owned(),
+    }
+}
+
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
@@ -530,7 +549,10 @@ pub(crate) async fn sandbox_status(
     if profile.uses_git_queue() || !config.sandbox_verification() || !config.github_write_enabled {
         return;
     }
-    if let Some(context) = profile.effective_status_context() {
+    let rollup_context = profile
+        .effective_status_context()
+        .or_else(|| config.status_per_stage.then_some("order-up/verification"));
+    if let Some(context) = rollup_context {
         let description = match state {
             "success" => "Configured sandbox checks passed",
             "pending" => "Running sandbox checks",
@@ -3910,6 +3932,65 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(committed)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_verification_phase_stages(
+        &self,
+        run: &RunRow,
+        policy: &crate::stages::StagePlan,
+        stages: &[crate::stages::StageEntry],
+        status_profile: Option<&TargetProfile>,
+        request: &VerifierRequest,
+        log: &Path,
+        limits: VerifierLimits,
+        shutdown: &CancellationToken,
+    ) -> Result<VerificationOutcome> {
+        if !crate::sandbox::should_run_dag_waves(&self.config, stages) {
+            return self
+                .run_verification_phase(run, request, log, limits, shutdown)
+                .await;
+        }
+        self.ensure_sandbox_current(run).await?;
+        let token = shutdown.child_token();
+        let github_ctx = status_profile.map(|p| (self.github.as_ref(), p));
+        let dag_fut = crate::sandbox::run_dag_waves(crate::sandbox::DagWavesParams {
+            verifier: Arc::clone(&self.verifier),
+            config: &self.config,
+            github: github_ctx,
+            policy,
+            stages,
+            base_request: request,
+            log_path: log,
+            cancel: token.clone(),
+            artifact_ttl_secs: crate::sandbox::DEFAULT_ARTIFACT_URL_TTL_SECS,
+        });
+        tokio::pin!(dag_fut);
+        let stop = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Err(err) = self.ensure_sandbox_current(run).await {
+                    break err;
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            result = &mut dag_fut => result,
+            err = stop => {
+                token.cancel();
+                let _ = dag_fut.await;
+                return Err(err);
+            }
+        };
+        self.ensure_sandbox_current(run).await?;
+        match outcome? {
+            crate::sandbox::DagWavesOutcome::Passed {
+                merged_evidence, ..
+            } => Ok(VerificationOutcome::Passed(Some(merged_evidence))),
+            crate::sandbox::DagWavesOutcome::StageFailed { evidence, .. } => {
+                Ok(VerificationOutcome::StageFailed(evidence))
+            }
+        }
+    }
+
     /// `verification_queued -> checking -> review_queued` (or parallel verify+review in remote CI mode,
     /// or `done` for branch stage runs).
     async fn step_verify(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
@@ -4091,6 +4172,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
             sandbox_status(&self.config, self.github.as_ref(), profile, head, "pending").await;
         }
+        if self.config.sandbox_verification() {
+            if let Some(profile) = target_profile {
+                crate::sandbox::push_verify_ref_to_mirror(
+                    self.runner.as_ref(),
+                    &self.config,
+                    profile,
+                    &repo,
+                    head,
+                )
+                .await?;
+            }
+        }
         base_payload.insert("run_id".into(), json!(run.id));
         base_payload.insert("base".into(), json!(base));
         base_payload.insert("profile_hash".into(), json!(run.profile_hash));
@@ -4150,6 +4243,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             let quick_digests: Vec<(String, String)> = quick_stages
                 .iter()
                 .map(|(k, spec)| {
+                    let extra = stage_receipt_extra(&self.config, Some(spec), "");
                     (
                         k.clone(),
                         verifier_stage_inputs_digest(
@@ -4160,7 +4254,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             "quick",
                             k,
                             Some(spec),
-                            "",
+                            &extra,
                         ),
                     )
                 })
@@ -4171,6 +4265,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await
                 .unwrap_or_default();
             let quick_replayed = self.config.can_reuse_verification()
+                && quick_stages
+                    .iter()
+                    .all(|(_, spec)| self.config.can_reuse_stage_verification(Some(spec)))
                 && !quick_digests.is_empty()
                 && quick_digests.iter().all(|(k, digest)| {
                     existing_quick.iter().any(|r| {
@@ -4220,8 +4317,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     payload: base_payload.clone(),
                 };
                 let quick_outcome = self
-                    .run_verification_phase(
+                    .run_verification_phase_stages(
                         run,
+                        &policy,
+                        &quick_stages,
+                        status_profile,
                         &quick_req,
                         &log_path,
                         self.config.verifier_limits(&quick_stages),
@@ -4442,6 +4542,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let started_stamp = format_utc_seconds(self.db.now());
         let mut verifier_result = if has_base_verification_gate {
             let mut verif_digests: Vec<(String, String)> = if stages_to_run.is_empty() {
+                let extra = stage_receipt_extra(&self.config, None, "");
                 vec![(
                     "__integrity__".to_owned(),
                     verifier_stage_inputs_digest(
@@ -4452,13 +4553,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         "verification",
                         "__integrity__",
                         None,
-                        "",
+                        &extra,
                     ),
                 )]
             } else {
                 stages_to_run
                     .iter()
                     .map(|(k, spec)| {
+                        let extra = stage_receipt_extra(&self.config, Some(spec), "");
                         (
                             k.clone(),
                             verifier_stage_inputs_digest(
@@ -4469,7 +4571,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 "verification",
                                 k,
                                 Some(spec),
-                                "",
+                                &extra,
                             ),
                         )
                     })
@@ -4497,6 +4599,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .unwrap_or_default();
             // A local stage receipt cannot prove the named GitHub job still passes.
             let mut verif_replayed = self.config.can_reuse_verification()
+                && if stages_to_run.is_empty() {
+                    self.config.can_reuse_stage_verification(None)
+                } else {
+                    stages_to_run
+                        .iter()
+                        .all(|(_, spec)| self.config.can_reuse_stage_verification(Some(spec)))
+                }
                 && !verif_digests.is_empty()
                 && verif_digests.iter().all(|(k, digest)| {
                     existing_verif.iter().any(|r| {
@@ -5090,8 +5199,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
 
                 let outcome = self
-                    .run_verification_phase(
+                    .run_verification_phase_stages(
                         run,
+                        &policy,
+                        &stages_to_run,
+                        status_profile,
                         &req,
                         &log_path,
                         self.config.verifier_limits(&stages_to_run),
@@ -8641,6 +8753,8 @@ mod tests {
                 .iter()
                 .map(|name| (name.clone(), "pass".to_owned()))
                 .collect(),
+            artifact_sha256: None,
+            timings_ms: BTreeMap::new(),
         })
         .expect("serialize evidence");
         assert!(replayed_evidence_confirms_witnesses(

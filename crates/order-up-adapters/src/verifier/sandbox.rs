@@ -21,12 +21,13 @@ use order_up_core::sandbox::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 /// Infrastructure losses tolerated for one verification attempt before it
 /// needs an owner. Capacity deferrals do not count.
@@ -52,6 +53,232 @@ pub struct SandboxTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_url: Option<String>,
     pub request: VerifierRequest,
+}
+
+/// Scoped, HMAC-signed single-use artifact transfer URL descriptor minted by the controller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactUrlDescriptor {
+    pub artifact_name: String,
+    pub key: String,
+    pub url: String,
+    pub expires_at_unix: i64,
+}
+
+/// Pure RFC 2104 HMAC-SHA256 hex digest using `sha2::Sha256`.
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0x36u8; BLOCK_SIZE];
+    let mut o_pad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        i_pad[i] ^= key_block[i];
+        o_pad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_pad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_pad);
+    outer.update(inner_digest);
+    hex::encode(outer.finalize())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_lower_hex_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn validate_artifact_key(key: &str) -> AdapterResult<()> {
+    if key.is_empty()
+        || key.len() > 256
+        || key.starts_with('/')
+        || key.ends_with('/')
+        || key.contains("..")
+        || key.contains("//")
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(AdapterError::refused(
+            None,
+            format!("invalid artifact key `{key}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_artifact_proxy_base_url(base_url: &str) -> AdapterResult<String> {
+    if base_url.is_empty() || base_url.len() > 512 || base_url.chars().any(char::is_control) {
+        return Err(AdapterError::refused(None, "invalid artifact_proxy_url"));
+    }
+    let parsed = Url::parse(base_url)
+        .map_err(|_| AdapterError::refused(None, "invalid artifact_proxy_url"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AdapterError::refused(
+            None,
+            "artifact_proxy_url must be a credential-free http(s) base URL without query or fragment",
+        ));
+    }
+    Ok(base_url.trim_end_matches('/').to_owned())
+}
+
+fn validate_signed_artifact_url(raw: &str, field: &str) -> AdapterResult<()> {
+    if raw.is_empty() || raw.len() > 1024 || raw.chars().any(char::is_control) {
+        return Err(AdapterError::refused(None, format!("invalid {field}")));
+    }
+    let parsed =
+        Url::parse(raw).map_err(|_| AdapterError::refused(None, format!("invalid {field}")))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AdapterError::refused(
+            None,
+            format!("{field} must be a credential-free http(s) URL"),
+        ));
+    }
+    let lower = raw.to_ascii_lowercase();
+    for forbidden in [
+        "awsaccesskeyid",
+        "aws_secret",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "akia",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(AdapterError::refused(
+                None,
+                format!("{field} must not carry raw cloud credentials"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Mint an HMAC-signed single-use artifact PUT URL for Stage A upload.
+pub fn sign_artifact_put_url(
+    base_url: &str,
+    hmac_key: &[u8],
+    artifact_key: &str,
+    expires_at_unix: i64,
+) -> AdapterResult<String> {
+    if hmac_key.is_empty() {
+        return Err(AdapterError::refused(
+            None,
+            "artifact HMAC key must not be empty",
+        ));
+    }
+    let base = validate_artifact_proxy_base_url(base_url)?;
+    validate_artifact_key(artifact_key)?;
+    if expires_at_unix <= 0 {
+        return Err(AdapterError::refused(
+            None,
+            "artifact URL expiry must be positive",
+        ));
+    }
+    let payload = format!("PUT\n{artifact_key}\n{expires_at_unix}");
+    let sig = hmac_sha256_hex(hmac_key, payload.as_bytes());
+    Ok(format!(
+        "{base}/v1/artifacts/{artifact_key}?op=put&exp={expires_at_unix}&sig={sig}"
+    ))
+}
+
+/// Mint an HMAC-signed single-use artifact GET URL pinned to `expected_sha256` for Stage B download.
+pub fn sign_artifact_get_url(
+    base_url: &str,
+    hmac_key: &[u8],
+    artifact_key: &str,
+    expected_sha256: &str,
+    expires_at_unix: i64,
+) -> AdapterResult<String> {
+    if hmac_key.is_empty() {
+        return Err(AdapterError::refused(
+            None,
+            "artifact HMAC key must not be empty",
+        ));
+    }
+    let base = validate_artifact_proxy_base_url(base_url)?;
+    validate_artifact_key(artifact_key)?;
+    if !is_lower_hex_sha256(expected_sha256) {
+        return Err(AdapterError::refused(
+            None,
+            "artifact_get_sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    if expires_at_unix <= 0 {
+        return Err(AdapterError::refused(
+            None,
+            "artifact URL expiry must be positive",
+        ));
+    }
+    let payload = format!("GET\n{artifact_key}\n{expected_sha256}\n{expires_at_unix}");
+    let sig = hmac_sha256_hex(hmac_key, payload.as_bytes());
+    Ok(format!(
+        "{base}/v1/artifacts/{artifact_key}?op=get&sha256={expected_sha256}&exp={expires_at_unix}&sig={sig}"
+    ))
+}
+
+/// Verify an HMAC-signed artifact URL signature in constant time.
+pub fn verify_artifact_signature(
+    hmac_key: &[u8],
+    method: &str,
+    artifact_key: &str,
+    expected_sha256: Option<&str>,
+    expires_at_unix: i64,
+    sig_hex: &str,
+    now_unix: i64,
+) -> bool {
+    if hmac_key.is_empty() || now_unix > expires_at_unix || sig_hex.len() != 64 {
+        return false;
+    }
+    let payload = match (method, expected_sha256) {
+        ("PUT", None) => format!("PUT\n{artifact_key}\n{expires_at_unix}"),
+        ("GET", Some(sha)) if is_lower_hex_sha256(sha) => {
+            format!("GET\n{artifact_key}\n{sha}\n{expires_at_unix}")
+        }
+        _ => return false,
+    };
+    let expected = hmac_sha256_hex(hmac_key, payload.as_bytes());
+    constant_time_eq(expected.as_bytes(), sig_hex.as_bytes())
+}
+
+fn is_valid_stage_key(stage: &str) -> bool {
+    let bytes = stage.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// Kubernetes label values: at most 63 characters, alphanumeric at both ends.
@@ -121,6 +348,54 @@ impl SandboxTask {
                 ))
             }
         };
+        if let Some(tmpl_val) = request.payload.get("sandbox_template") {
+            let tmpl = tmpl_val
+                .as_str()
+                .ok_or_else(|| AdapterError::refused(None, "sandbox_template must be a string"))?;
+            validate_k8s_dns_label(tmpl, "sandbox_template")?;
+        }
+        if let Some(stage_val) = request.payload.get("stage") {
+            let stage = stage_val
+                .as_str()
+                .ok_or_else(|| AdapterError::refused(None, "stage must be a string"))?;
+            if !is_valid_stage_key(stage) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("invalid sandbox verification stage `{stage}`"),
+                ));
+            }
+        }
+        if let Some(put_val) = request.payload.get("artifact_put_url") {
+            let put_url = put_val
+                .as_str()
+                .ok_or_else(|| AdapterError::refused(None, "artifact_put_url must be a string"))?;
+            validate_signed_artifact_url(put_url, "artifact_put_url")?;
+        }
+        let has_get_url = request.payload.contains_key("artifact_get_url");
+        let has_get_sha = request.payload.contains_key("artifact_get_sha256");
+        if has_get_url != has_get_sha {
+            return Err(AdapterError::refused(
+                None,
+                "artifact_get_url and artifact_get_sha256 must be provided together",
+            ));
+        }
+        if let Some(get_val) = request.payload.get("artifact_get_url") {
+            let get_url = get_val
+                .as_str()
+                .ok_or_else(|| AdapterError::refused(None, "artifact_get_url must be a string"))?;
+            validate_signed_artifact_url(get_url, "artifact_get_url")?;
+        }
+        if let Some(sha_val) = request.payload.get("artifact_get_sha256") {
+            let sha = sha_val.as_str().ok_or_else(|| {
+                AdapterError::refused(None, "artifact_get_sha256 must be a string")
+            })?;
+            if !is_lower_hex_sha256(sha) {
+                return Err(AdapterError::refused(
+                    None,
+                    "artifact_get_sha256 must be 64 lowercase hex characters",
+                ));
+            }
+        }
         let mut input = request.clone();
         input.payload.retain(|key, _| {
             matches!(
@@ -132,6 +407,10 @@ impl SandboxTask {
                     | "stage_hash"
                     | "manifest"
                     | "stage"
+                    | "sandbox_template"
+                    | "artifact_put_url"
+                    | "artifact_get_url"
+                    | "artifact_get_sha256"
                     | "tier"
                     | "run_id"
                     | "task_kind"
@@ -139,14 +418,32 @@ impl SandboxTask {
                     | "regression_workspace"
             )
         });
-        // The identity covers run, attempt, gate, revision and policy. The
-        // same verification maps to the same claim names after a restart.
-        let digest = Sha256::digest(json!(input).to_string().as_bytes());
+        // The identity covers run, attempt, gate, stage, template, input artifact digest,
+        // revision and policy. Ephemeral signed artifact URLs (which carry expiry timestamps)
+        // are excluded from the task_id hash so a restarted controller derives the exact same
+        // claim name and adopts/replays cleanly.
+        let mut identity_input = input.clone();
+        identity_input.payload.remove("artifact_put_url");
+        identity_input.payload.remove("artifact_get_url");
+        let digest = Sha256::digest(json!(identity_input).to_string().as_bytes());
         Ok(Self {
             task_id: format!("verify-{}-0", hex::encode(&digest[..12])),
             repository_url,
             request: input,
         })
+    }
+
+    /// Optional per-stage `SandboxTemplate` / `SandboxWarmPool` name requested by this task.
+    pub fn sandbox_template(&self) -> Option<&str> {
+        self.request
+            .payload
+            .get("sandbox_template")
+            .and_then(Value::as_str)
+    }
+
+    /// Optional single-stage key requested by this task.
+    pub fn stage(&self) -> Option<&str> {
+        self.request.payload.get("stage").and_then(Value::as_str)
     }
 
     /// The identity part of the task ID, shared by every dispatch.
@@ -174,7 +471,7 @@ impl SandboxTask {
         let head = &self.request.head[..self.request.head.len().min(12)];
         let attempt = self.request.attempt.unwrap_or_default().to_string();
         let intent = self.prefix().trim_start_matches("verify-");
-        [
+        let mut labels: BTreeMap<String, String> = [
             ("owner", owner),
             ("repo", repo),
             ("head", head),
@@ -185,7 +482,14 @@ impl SandboxTask {
         ]
         .into_iter()
         .map(|(key, value)| (format!("{LABEL_PREFIX}{key}"), label_value(value)))
-        .collect()
+        .collect();
+        if let Some(stage) = self.stage() {
+            labels.insert(format!("{LABEL_PREFIX}stage"), label_value(stage));
+        }
+        if let Some(template) = self.sandbox_template() {
+            labels.insert(format!("{LABEL_PREFIX}template"), label_value(template));
+        }
+        labels
     }
 
     /// Bind the existing control record to this claim and its exact base policy.
@@ -276,6 +580,7 @@ fn task_prefix(id: &str) -> &str {
 pub struct RemoteSandboxVerifier {
     backend: Arc<dyn RemoteExecutionBackend>,
     template: String,
+    allowed_templates: BTreeSet<String>,
     journal: Arc<dyn SandboxJournal>,
     active: Mutex<BTreeMap<String, Weak<Operation>>>,
     cursor: Mutex<String>,
@@ -372,10 +677,51 @@ impl RemoteSandboxVerifier {
         Ok(Self {
             backend,
             template: template.to_owned(),
+            allowed_templates: BTreeSet::new(),
             journal,
             active: Mutex::default(),
             cursor: Mutex::default(),
         })
+    }
+
+    /// Enforce an explicit allowlist of `SandboxTemplate` / `SandboxWarmPool` names.
+    /// When configured, any task requesting a `sandbox_template` outside this set is refused.
+    pub fn with_allowed_templates<I, S>(mut self, templates: I) -> AdapterResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allowed = BTreeSet::new();
+        for raw in templates {
+            let tmpl = raw.into();
+            validate_k8s_dns_label(&tmpl, "sandbox_templates")?;
+            allowed.insert(tmpl);
+        }
+        if !allowed.is_empty() {
+            allowed.insert(self.template.clone());
+        }
+        self.allowed_templates = allowed;
+        Ok(self)
+    }
+
+    fn resolve_template<'a>(&'a self, task: &'a SandboxTask) -> AdapterResult<&'a str> {
+        let tmpl = task.sandbox_template().unwrap_or(self.template.as_str());
+        validate_k8s_dns_label(tmpl, "sandbox_template")?;
+        if tmpl != self.template.as_str() {
+            if tmpl.contains("warmer") {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("sandbox_template `{tmpl}` is restricted to trusted main warmers"),
+                ));
+            }
+            if !self.allowed_templates.contains(tmpl) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("sandbox_template `{tmpl}` is not allowlisted"),
+                ));
+            }
+        }
+        Ok(tmpl)
     }
 
     fn operation(&self, prefix: &str) -> Arc<Operation> {
@@ -392,6 +738,7 @@ impl RemoteSandboxVerifier {
     /// Choose the dispatch for this identity from its durable receipts.
     /// Returns the plan and the number of consecutive capacity deferrals.
     async fn plan(&self, base: &SandboxTask) -> AdapterResult<(Plan, u32)> {
+        let expected_template = self.resolve_template(base)?;
         let prior = self
             .journal
             .dispatches(&format!("{}-", base.prefix()))
@@ -408,7 +755,7 @@ impl RemoteSandboxVerifier {
             // and never reuse their dispatch numbers.
             if !attempt.create.as_ref().is_some_and(|create| {
                 create.namespace == self.backend.verifier_namespace()
-                    && create.template == self.template
+                    && create.template == expected_template
             }) {
                 if result.is_none() {
                     return Err(AdapterError::refused(
@@ -570,6 +917,7 @@ impl RemoteSandboxVerifier {
         deferrals: u32,
     ) -> AdapterResult<VerificationOutcome> {
         let resumed = adopted.is_some();
+        let resolved_template = self.resolve_template(&task)?.to_owned();
         let mut attempt = match adopted {
             Some(attempt) => attempt,
             None => {
@@ -582,7 +930,7 @@ impl RemoteSandboxVerifier {
                     create: Some(SandboxCreate {
                         marker: uuid::Uuid::new_v4(),
                         namespace: self.backend.verifier_namespace().to_owned(),
-                        template: self.template.clone(),
+                        template: resolved_template,
                     }),
                     lease_expires_at_ns: started
                         .saturating_add(limits.timeout.as_nanos().min(i64::MAX as u128) as i64),
@@ -1089,5 +1437,334 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sandbox_task_resolves_per_stage_template_labels_and_artifact_urls() {
+        let key = b"super-secret-hmac-key";
+        let sha = "e".repeat(64);
+        let put_url = sign_artifact_put_url(
+            "http://artifact-proxy.order-up-ci.svc:8080",
+            key,
+            "run1/build/nextest.tar.zst",
+            1_900_000_000,
+        )
+        .unwrap();
+        let get_url = sign_artifact_get_url(
+            "http://artifact-proxy.order-up-ci.svc:8080",
+            key,
+            "run1/build/nextest.tar.zst",
+            &sha,
+            1_900_000_000,
+        )
+        .unwrap();
+        assert!(!put_url.contains("super-secret-hmac-key"));
+        assert!(!get_url.contains("super-secret-hmac-key"));
+
+        let parsed_put = Url::parse(&put_url).unwrap();
+        let put_sig = parsed_put
+            .query_pairs()
+            .find(|(k, _)| k == "sig")
+            .unwrap()
+            .1;
+        assert!(verify_artifact_signature(
+            key,
+            "PUT",
+            "run1/build/nextest.tar.zst",
+            None,
+            1_900_000_000,
+            &put_sig,
+            1_800_000_000,
+        ));
+        assert!(!verify_artifact_signature(
+            key,
+            "PUT",
+            "run1/build/nextest.tar.zst",
+            None,
+            1_900_000_000,
+            &put_sig,
+            1_900_000_001,
+        ));
+
+        let req_a: VerifierRequest = serde_json::from_value(json!({
+            "repository": "example/demo",
+            "head": "a".repeat(40),
+            "base": "b".repeat(40),
+            "stage_hash": "c".repeat(64),
+            "profile_hash": "d".repeat(64),
+            "expected_stages": ["build"],
+            "stage": "build",
+            "sandbox_template": "ci-rust",
+            "artifact_put_url": put_url,
+            "aws_secret_access_key": "must-be-stripped",
+            "attempt": 1,
+            "run_id": "run1"
+        }))
+        .unwrap();
+        let task_a = SandboxTask::new(&req_a).unwrap();
+        assert_eq!(task_a.sandbox_template(), Some("ci-rust"));
+        assert_eq!(task_a.stage(), Some("build"));
+        assert!(!task_a.request.payload.contains_key("aws_secret_access_key"));
+        assert!(task_a.request.payload.contains_key("artifact_put_url"));
+        let labels = task_a.labels();
+        assert_eq!(labels["order-up.dev/stage"], "build");
+        assert_eq!(labels["order-up.dev/template"], "ci-rust");
+
+        // Re-minting with a later expiry produces the EXACT same deterministic task_id.
+        let put_url_later = sign_artifact_put_url(
+            "http://artifact-proxy.order-up-ci.svc:8080",
+            key,
+            "run1/build/nextest.tar.zst",
+            1_900_003_600,
+        )
+        .unwrap();
+        let mut req_a2 = req_a.clone();
+        req_a2
+            .payload
+            .insert("artifact_put_url".into(), json!(put_url_later));
+        assert_eq!(task_a.task_id, SandboxTask::new(&req_a2).unwrap().task_id);
+
+        // Changing stage or sandbox_template changes task_id.
+        let req_b: VerifierRequest = serde_json::from_value(json!({
+            "repository": "example/demo",
+            "head": "a".repeat(40),
+            "base": "b".repeat(40),
+            "stage_hash": "c".repeat(64),
+            "profile_hash": "d".repeat(64),
+            "expected_stages": ["db-tests"],
+            "stage": "db-tests",
+            "sandbox_template": "ci-test-services",
+            "artifact_get_url": get_url,
+            "artifact_get_sha256": sha,
+            "attempt": 1,
+            "run_id": "run1"
+        }))
+        .unwrap();
+        let task_b = SandboxTask::new(&req_b).unwrap();
+        assert_ne!(task_a.task_id, task_b.task_id);
+
+        // Reject missing artifact_get_sha256 or raw credentials in URL.
+        let mut bad_no_sha = req_b.clone();
+        bad_no_sha.payload.remove("artifact_get_sha256");
+        assert!(SandboxTask::new(&bad_no_sha).is_err());
+
+        let mut bad_creds = req_a.clone();
+        bad_creds.payload.insert(
+            "artifact_put_url".into(),
+            json!("https://user:pass@artifact-proxy/v1/artifacts/x"),
+        );
+        assert!(SandboxTask::new(&bad_creds).is_err());
+
+        let mut bad_aws = req_a.clone();
+        bad_aws.payload.insert(
+            "artifact_put_url".into(),
+            json!("https://s3.amazonaws.com/bucket/key?AWSAccessKeyId=AKIA12345"),
+        );
+        assert!(SandboxTask::new(&bad_aws).is_err());
+
+        // Validate control receipt with artifact_sha256 and timings_ms.
+        let receipt = task_a
+            .receipt(json!({
+                "head": task_a.request.head,
+                "phase": task_a.request.phase,
+                "passed": true,
+                "artifact_sha256": "f".repeat(64),
+                "timings_ms": {
+                    "git_fetch_ms": 120,
+                    "git_checkout_ms": 35,
+                    "mtime_normalize_ms": 18,
+                    "seed_reflink_ms": 42,
+                    "artifact_put_ms": 210
+                }
+            }))
+            .to_string();
+        let outcome = task_a
+            .validate(&SandboxResult {
+                exit_code: 0,
+                message: receipt,
+                worker: Some("pod-1".into()),
+                node_name: Some("node-1".into()),
+            })
+            .unwrap();
+        match outcome {
+            VerificationOutcome::Passed(Some(ev)) => {
+                assert_eq!(ev.artifact_sha256.as_deref(), Some("f".repeat(64).as_str()));
+                assert_eq!(ev.timings_ms.get("git_fetch_ms"), Some(&120));
+                assert_eq!(ev.timings_ms.get("seed_reflink_ms"), Some(&42));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_sandbox_verifier_routes_per_stage_template_and_enforces_allowlist() {
+        struct CaptureBackend {
+            seen_templates: Mutex<Vec<String>>,
+            rows: Mutex<Vec<(SandboxAttempt, Option<SandboxCompletion>)>>,
+        }
+
+        #[async_trait]
+        impl SandboxJournal for CaptureBackend {
+            async fn record(
+                &self,
+                attempt: &SandboxAttempt,
+                update: SandboxUpdate,
+            ) -> AdapterResult<()> {
+                let mut rows = self.rows.lock().unwrap();
+                match update {
+                    SandboxUpdate::Intent => rows.push((attempt.clone(), None)),
+                    SandboxUpdate::Claimed | SandboxUpdate::CancelRequested => {
+                        if let Some((a, _)) =
+                            rows.iter_mut().find(|(a, _)| a.task_id == attempt.task_id)
+                        {
+                            *a = attempt.clone();
+                        }
+                    }
+                    SandboxUpdate::Finished(c) => {
+                        if let Some((_, res)) =
+                            rows.iter_mut().find(|(a, _)| a.task_id == attempt.task_id)
+                        {
+                            *res = Some(c);
+                        }
+                    }
+                    SandboxUpdate::Observed { .. } | SandboxUpdate::Released => {}
+                }
+                Ok(())
+            }
+            async fn pending(&self, _: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+                Ok(Vec::new())
+            }
+            async fn dispatches(
+                &self,
+                prefix: &str,
+            ) -> AdapterResult<Vec<(SandboxAttempt, Option<SandboxCompletion>)>> {
+                Ok(self
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(a, _)| a.task_id.starts_with(prefix))
+                    .cloned()
+                    .collect())
+            }
+        }
+
+        #[async_trait]
+        impl RemoteExecutionBackend for CaptureBackend {
+            fn verifier_namespace(&self) -> &str {
+                "order-up-ci"
+            }
+            async fn spawn_worker(&self, _: &WorkerTaskRequest) -> AdapterResult<WorkerTaskHandle> {
+                unreachable!()
+            }
+            async fn worker_status(&self, _: &str) -> AdapterResult<Option<WorkerClaimSummary>> {
+                unreachable!()
+            }
+            async fn cancel_worker(&self, _: &str) -> AdapterResult<()> {
+                unreachable!()
+            }
+            async fn spawn_verifier(
+                &self,
+                create: &SandboxCreate,
+                task: &SandboxTask,
+                _: OffsetDateTime,
+            ) -> AdapterResult<WorkerTaskHandle> {
+                self.seen_templates
+                    .lock()
+                    .unwrap()
+                    .push(create.template.clone());
+                Ok(WorkerTaskHandle {
+                    claim_name: format!("worker-{}", task.task_id),
+                    task_id: task.task_id.clone(),
+                    namespace: create.namespace.clone(),
+                    claim_uid: Some("uid-1".into()),
+                    sandbox_name: Some("sb-1".into()),
+                })
+            }
+            async fn poll_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<SandboxPoll> {
+                let (attempt, _) = self
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(a, _)| a.task_id == handle.task_id)
+                    .unwrap()
+                    .clone();
+                let req: VerifierRequest = serde_json::from_value(attempt.request).unwrap();
+                let mut task = SandboxTask::new(&req).unwrap();
+                task.task_id.clone_from(&attempt.task_id);
+                Ok(SandboxPoll::Finished(SandboxResult {
+                    worker: Some("pod-1".into()),
+                    node_name: Some("node-1".into()),
+                    exit_code: 0,
+                    message: task
+                        .receipt(json!({
+                            "head": req.head,
+                            "phase": req.phase,
+                            "passed": true
+                        }))
+                        .to_string(),
+                }))
+            }
+            async fn cancel_verifier(&self, _: &WorkerTaskHandle) -> AdapterResult<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("sandbox.log");
+        let backend = Arc::new(CaptureBackend {
+            seen_templates: Mutex::new(Vec::new()),
+            rows: Mutex::new(Vec::new()),
+        });
+        let verifier = RemoteSandboxVerifier::new(backend.clone(), "ci-rust", backend.clone())
+            .unwrap()
+            .with_allowed_templates(["ci-rust", "ci-test-services"])
+            .unwrap();
+
+        let allowed_req: VerifierRequest = serde_json::from_value(json!({
+            "repository": "example/demo",
+            "head": "a".repeat(40),
+            "base": "b".repeat(40),
+            "stage_hash": "c".repeat(64),
+            "profile_hash": "d".repeat(64),
+            "expected_stages": ["db"],
+            "stage": "db",
+            "sandbox_template": "ci-test-services",
+            "attempt": 1,
+            "run_id": "run-tmpl"
+        }))
+        .unwrap();
+        let outcome = verifier
+            .run(
+                &allowed_req,
+                &log,
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, VerificationOutcome::Passed(_)));
+        assert_eq!(
+            *backend.seen_templates.lock().unwrap(),
+            vec!["ci-test-services".to_owned()]
+        );
+
+        // Non-allowlisted template must be refused before any claim is created.
+        let mut denied_req = allowed_req.clone();
+        denied_req
+            .payload
+            .insert("sandbox_template".into(), json!("ci-untrusted"));
+        let err = verifier
+            .run(
+                &denied_req,
+                &log,
+                VerifierLimits::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_refused(), "{err:?}");
+        assert_eq!(backend.seen_templates.lock().unwrap().len(), 1);
     }
 }

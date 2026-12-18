@@ -9,6 +9,7 @@
 pub mod advisor;
 pub mod advisor_mcp;
 pub mod benchmark;
+pub mod branch_watcher;
 pub mod builder_watcher;
 pub mod checkpoints;
 mod cluster_metrics;

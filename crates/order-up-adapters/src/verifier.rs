@@ -21,7 +21,11 @@ use crate::github::{CommitChecksReport, GitHub};
 use order_up_core::config::{ActionsCheckGate, RequiredActionsChecks};
 
 mod sandbox;
-pub use sandbox::{RemoteSandboxVerifier, SandboxJournal, SandboxPoll, SandboxResult, SandboxTask};
+pub use sandbox::{
+    hmac_sha256_hex, sign_artifact_get_url, sign_artifact_put_url, verify_artifact_signature,
+    ArtifactUrlDescriptor, RemoteSandboxVerifier, SandboxJournal, SandboxPoll, SandboxResult,
+    SandboxTask,
+};
 
 /// Verifier exit status denoting a clean repository stage failure (as opposed
 /// to verifier infrastructure failure).
@@ -532,6 +536,10 @@ pub struct VerificationEvidence {
     pub bootstrap_verify: Option<BootstrapVerifyEvidence>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub acceptance_tests: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timings_ms: BTreeMap<String, u64>,
 }
 
 /// Outcome of one verifier execution.
@@ -1289,6 +1297,51 @@ pub fn parse_control_record(
         }
     };
 
+    let artifact_sha256 = match obj.get("artifact_sha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s))
+            if s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+        {
+            Some(s.clone())
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid artifact_sha256 in verifier result",
+            ));
+        }
+    };
+
+    let timings_ms = match obj.get("timings_ms") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(map)) if map.len() <= 32 => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if k.is_empty()
+                    || k.len() > 64
+                    || !k
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(AdapterError::malformed(
+                        "Invalid timings_ms key in verifier result",
+                    ));
+                }
+                let ms = v.as_u64().ok_or_else(|| {
+                    AdapterError::malformed("Invalid timings_ms value in verifier result")
+                })?;
+                out.insert(k.clone(), ms);
+            }
+            out
+        }
+        _ => {
+            return Err(AdapterError::malformed(
+                "Invalid timings_ms in verifier result",
+            ));
+        }
+    };
+
     Ok(VerificationEvidence {
         head: request.head.clone(),
         phase: request.phase.clone(),
@@ -1307,6 +1360,8 @@ pub fn parse_control_record(
         regression_proof,
         bootstrap_verify,
         acceptance_tests,
+        artifact_sha256,
+        timings_ms,
     })
 }
 
@@ -1790,6 +1845,8 @@ impl RemoteCiVerifier {
             regression_proof: None,
             bootstrap_verify: None,
             acceptance_tests: BTreeMap::new(),
+            artifact_sha256: None,
+            timings_ms: BTreeMap::new(),
         }))
     }
 
@@ -1816,6 +1873,8 @@ impl RemoteCiVerifier {
             regression_proof: None,
             bootstrap_verify: None,
             acceptance_tests: BTreeMap::new(),
+            artifact_sha256: None,
+            timings_ms: BTreeMap::new(),
         })
     }
 

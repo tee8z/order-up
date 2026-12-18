@@ -913,3 +913,195 @@ async fn pr_fast_forward_leases_head_then_rechecks_base_before_landing_exact_sha
     assert_eq!(run(&f.bare, &["rev-parse", "main^"]), f.base);
     f.stop().await;
 }
+
+impl Fixture {
+    async fn enqueue_branch(
+        &self,
+        branch: &str,
+        file: &str,
+        content: &str,
+        issue_id: i64,
+    ) -> (i64, String) {
+        run(&self.seed, &["checkout", "-b", branch, &self.base]);
+        std::fs::write(self.seed.join(file), content).unwrap();
+        run(&self.seed, &["add", "."]);
+        run(
+            &self.seed,
+            &["commit", "-S", "-m", &format!("feat: {branch}")],
+        );
+        let head = run(&self.seed, &["rev-parse", "HEAD"]);
+        let registry = self.deps.config.load_registry();
+        let profile = &registry.targets["demo"];
+        publish_source(
+            self.deps.runner.as_ref(),
+            profile,
+            &self.seed,
+            branch,
+            &head,
+            RuntimeMode::Local,
+        )
+        .await
+        .unwrap();
+        let run_id = self
+            .deps
+            .db
+            .insert_run(InsertRunRequest {
+                run_id: None,
+                issue_id,
+                identifier: format!("DEMO-{issue_id}"),
+                title: format!("Demo {branch}"),
+                instructions: String::new(),
+                fingerprint: format!("fp-{branch}"),
+                target_id: "demo".into(),
+                profile_hash: profile.digest(),
+                stage_id: "demo".into(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "ready".into(),
+                initial_summary: String::new(),
+            })
+            .await
+            .unwrap()
+            .run_id;
+        self.deps
+            .db
+            .update_run_fields(UpdateRunFieldsRequest {
+                run_id: run_id.clone(),
+                head: Some(head.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let entry = self
+            .deps
+            .db
+            .enqueue_git(GitEnqueue {
+                target: "demo".into(),
+                target_ref: "main".into(),
+                source_ref: branch.into(),
+                source_head: head.clone(),
+                enqueued_by: "controller".into(),
+                approval: None,
+                review_receipt: json!({
+                    "run_id": run_id,
+                    "attempt": 1,
+                    "head": head,
+                    "profile_hash": profile.digest()
+                })
+                .to_string(),
+            })
+            .await
+            .unwrap();
+        (entry.id, head)
+    }
+}
+
+#[tokio::test]
+async fn git_queue_batches_multiple_signed_branches_in_one_verification_pass() {
+    let mut f = Fixture::new(false).await;
+    f.deps.config.land_batch_size = 4;
+    let (_id2, _) = f.enqueue_branch("topic-2", "file2.txt", "two", 44).await;
+    let (_id3, _) = f.enqueue_branch("topic-3", "file3.txt", "three", 45).await;
+
+    tick(&f.deps, CancellationToken::new()).await.unwrap();
+
+    let entries = f.deps.db.git_queue().await.unwrap();
+    assert_eq!(entries.len(), 3);
+    for entry in &entries {
+        assert_eq!(entry.state, State::Merged, "{entry:?}");
+        assert!(
+            entry.receipt.as_deref().unwrap().contains("\"batch\":true"),
+            "{entry:?}"
+        );
+    }
+    // Only ONE verification call ran for all 3 branches!
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 1);
+    let main_files = run(&f.bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(main_files.contains("feature"));
+    assert!(main_files.contains("file2.txt"));
+    assert!(main_files.contains("file3.txt"));
+    // Every commit in base..main must be SSH-signed.
+    let commits = run(&f.bare, &["rev-list", &format!("{}..main", f.base)]);
+    assert_eq!(commits.lines().count(), 3);
+    for sha in commits.lines() {
+        let raw = run(&f.bare, &["cat-file", "commit", sha]);
+        assert!(raw.contains("gpgsig -----BEGIN SSH SIGNATURE-----"));
+    }
+    f.stop().await;
+}
+
+struct FailOnFileVerifier {
+    bare: PathBuf,
+    bad_file: String,
+    calls: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Verifier for FailOnFileVerifier {
+    async fn probe(&self, _: &str) -> AdapterResult<Option<Value>> {
+        Ok(None)
+    }
+    async fn run(
+        &self,
+        req: &VerifierRequest,
+        _: &Path,
+        _: VerifierLimits,
+        _: CancellationToken,
+    ) -> AdapterResult<VerificationOutcome> {
+        self.calls.lock().unwrap().push(req.head.clone());
+        // Inspect the staged bundle for `bad_file`.
+        let bundle = req.payload["bundle"].as_str().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let _ = &self.bare;
+        run(tmp.path(), &["init", "-q"]);
+        run(tmp.path(), &["fetch", bundle, "HEAD"]);
+        let files = run(tmp.path(), &["ls-tree", "-r", "--name-only", "FETCH_HEAD"]);
+        if files.lines().any(|l| l == self.bad_file) {
+            return Ok(VerificationOutcome::StageFailed(
+                serde_json::from_value(json!({
+                    "head": req.head,
+                    "phase": req.phase,
+                    "passed": false,
+                    "failed_stage": "unit",
+                    "tail": "bad_file broke tests"
+                }))
+                .unwrap(),
+            ));
+        }
+        Ok(VerificationOutcome::Passed(None))
+    }
+}
+
+#[tokio::test]
+async fn git_queue_bisects_failing_batch_isolates_culprit_and_lands_good_branches() {
+    let mut f = Fixture::new(false).await;
+    f.deps.config.land_batch_size = 4;
+    let (bad_id, _) = f.enqueue_branch("topic-bad", "bad.txt", "broken", 44).await;
+    let (good_id, _) = f.enqueue_branch("topic-good", "good.txt", "ok", 45).await;
+
+    let verifier = Arc::new(FailOnFileVerifier {
+        bare: f.bare.clone(),
+        bad_file: "bad.txt".into(),
+        calls: Mutex::new(Vec::new()),
+    });
+    f.deps.verifier = verifier.clone();
+
+    tick(&f.deps, CancellationToken::new()).await.unwrap();
+
+    let entries = f.deps.db.git_queue().await.unwrap();
+    assert_eq!(entries.len(), 3);
+    let by_id: std::collections::BTreeMap<i64, &GitQueueEntry> =
+        entries.iter().map(|e| (e.id, e)).collect();
+    assert_eq!(by_id[&entries[0].id].state, State::Merged);
+    assert_eq!(by_id[&bad_id].state, State::Failed);
+    assert_eq!(by_id[&good_id].state, State::Merged);
+
+    let main_files = run(&f.bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(main_files.contains("feature"));
+    assert!(main_files.contains("good.txt"));
+    assert!(!main_files.contains("bad.txt"));
+    f.stop().await;
+}

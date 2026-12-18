@@ -1,7 +1,10 @@
 //! Deployment-owned Git landing policy and durable branch queue state.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
+pub use crate::land_queue::{bisect_batch, CoalesceDecision, MAX_COALESCE_SECS};
 use crate::{OrderUpError, Result};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -358,10 +361,202 @@ pub struct GitQueueEntry {
     pub enqueued_at: String,
 }
 
+/// Select the next batch of consecutive `Queued` plain-Git entries targeting the same
+/// `(target, target_ref)`, capped to `max_batch_size.clamp(1, 4)` (matching `plan_land_batch`).
+pub fn plan_git_batch(entries: &[GitQueueEntry], max_batch_size: usize) -> Vec<usize> {
+    let cap = max_batch_size.clamp(1, 4);
+    let Some(first_idx) = entries
+        .iter()
+        .position(|e| e.state == GitQueueState::Queued)
+    else {
+        return Vec::new();
+    };
+    let first = &entries[first_idx];
+    let mut batch = vec![first_idx];
+    if cap == 1 {
+        return batch;
+    }
+    for (idx, entry) in entries.iter().enumerate().skip(first_idx + 1) {
+        if batch.len() >= cap {
+            break;
+        }
+        if entry.state == GitQueueState::Queued
+            && entry.request.target == first.request.target
+            && entry.request.target_ref == first.request.target_ref
+        {
+            batch.push(idx);
+        }
+    }
+    batch
+}
+
+/// Decide whether to hold a short plain-Git batch so near-simultaneous branch queue adds
+/// can coalesce into a single fast-forward verification chain.
+///
+/// Mirrors [`crate::land_queue::coalesce_decision`]: waits only when `max_batch_size >= 2`,
+/// `window_secs > 0` (clamped to [`MAX_COALESCE_SECS`]), and the planned batch is shorter
+/// than `max_batch_size`. Uses `oldest enqueued_at + window` as a strict starvation bound.
+pub fn git_coalesce_decision(
+    entries: &[GitQueueEntry],
+    max_batch_size: usize,
+    window_secs: u64,
+    now: OffsetDateTime,
+) -> CoalesceDecision {
+    let cap = max_batch_size.clamp(1, 4);
+    let window = window_secs.min(MAX_COALESCE_SECS);
+    if cap < 2 || window == 0 {
+        return CoalesceDecision::Proceed;
+    }
+    let batch = plan_git_batch(entries, cap);
+    if batch.is_empty() || batch.len() >= cap {
+        return CoalesceDecision::Proceed;
+    }
+    let mut oldest: Option<OffsetDateTime> = None;
+    for idx in batch {
+        let Ok(t) = OffsetDateTime::parse(entries[idx].enqueued_at.trim(), &Rfc3339) else {
+            return CoalesceDecision::Proceed;
+        };
+        oldest = Some(oldest.map_or(t, |o| o.min(t)));
+    }
+    let Some(oldest) = oldest else {
+        return CoalesceDecision::Proceed;
+    };
+    let waited = (now - oldest).whole_seconds().max(0) as u64;
+    if waited >= window {
+        CoalesceDecision::Proceed
+    } else {
+        CoalesceDecision::Wait {
+            remaining_secs: window - waited,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn sample_git_entry(
+        id: i64,
+        target: &str,
+        target_ref: &str,
+        state: GitQueueState,
+        ts: &str,
+    ) -> GitQueueEntry {
+        GitQueueEntry {
+            id,
+            request: GitEnqueue {
+                target: target.to_owned(),
+                target_ref: target_ref.to_owned(),
+                source_ref: format!("feat-{id}"),
+                source_head: "a".repeat(40),
+                enqueued_by: "controller".to_owned(),
+                review_receipt: "{}".to_owned(),
+                approval: None,
+            },
+            state,
+            candidate: None,
+            base: None,
+            message: None,
+            receipt: None,
+            rebuilds: 0,
+            enqueued_at: ts.to_owned(),
+        }
+    }
+
+    #[test]
+    fn plan_git_batch_groups_matching_queued_entries_and_caps_at_4() {
+        let entries = vec![
+            sample_git_entry(
+                1,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:00Z",
+            ),
+            sample_git_entry(
+                2,
+                "other",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:01Z",
+            ),
+            sample_git_entry(
+                3,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:02Z",
+            ),
+            sample_git_entry(
+                4,
+                "demo",
+                "release",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:03Z",
+            ),
+            sample_git_entry(
+                5,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:04Z",
+            ),
+            sample_git_entry(
+                6,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:05Z",
+            ),
+            sample_git_entry(
+                7,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:06Z",
+            ),
+        ];
+        assert_eq!(plan_git_batch(&entries, 1), vec![0]);
+        assert_eq!(plan_git_batch(&entries, 3), vec![0, 2, 4]);
+        assert_eq!(plan_git_batch(&entries, 8), vec![0, 2, 4, 5]);
+    }
+
+    #[test]
+    fn git_coalesce_decision_waits_until_window_or_full_batch() {
+        let now = OffsetDateTime::parse("2026-01-01T00:00:20Z", &Rfc3339).unwrap();
+        let entries = vec![
+            sample_git_entry(
+                1,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:00Z",
+            ),
+            sample_git_entry(
+                2,
+                "demo",
+                "main",
+                GitQueueState::Queued,
+                "2026-01-01T00:00:10Z",
+            ),
+        ];
+        assert_eq!(
+            git_coalesce_decision(&entries, 4, 45, now),
+            CoalesceDecision::Wait { remaining_secs: 25 }
+        );
+        // Full batch proceeds immediately.
+        assert_eq!(
+            git_coalesce_decision(&entries, 2, 45, now),
+            CoalesceDecision::Proceed
+        );
+        // Past window proceeds immediately.
+        let later = OffsetDateTime::parse("2026-01-01T00:00:50Z", &Rfc3339).unwrap();
+        assert_eq!(
+            git_coalesce_decision(&entries, 4, 45, later),
+            CoalesceDecision::Proceed
+        );
+    }
 
     proptest! {
         #[test]

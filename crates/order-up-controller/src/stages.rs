@@ -409,6 +409,226 @@ impl StagePlan {
             .filter_map(Value::as_str)
             .any(|t| BRANCH_TRIGGERS.contains(&t))
     }
+
+    /// Partition `selected` stages into topological execution waves according to `depends_on`.
+    /// Every stage in wave `i` has all of its in-selection dependencies in waves `< i`,
+    /// preserving declaration order within each wave. Fails if a cycle exists.
+    pub fn topo_waves(&self, selected: &[StageEntry]) -> Result<Vec<Vec<StageEntry>>> {
+        topo_waves(selected)
+    }
+
+    /// Validate that every stage declaring `sandbox_template` selects a template present in
+    /// the controller's configured `sandbox_templates` allowlist.
+    pub fn validate_sandbox_templates(&self, allowlist: &BTreeMap<String, String>) -> Result<()> {
+        for key in &self.stage_order {
+            if let Some(stage) = self.stages.get(key) {
+                if let Some(tmpl) = stage_sandbox_template(stage) {
+                    ensure!(
+                        is_valid_k8s_dns_label(tmpl),
+                        "Stage `{key}` has invalid sandbox_template `{tmpl}`"
+                    );
+                    ensure!(
+                        allowlist.contains_key(tmpl),
+                        "Stage `{key}` sandbox_template `{tmpl}` is not allowlisted by controller sandbox_templates"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns true iff `name` is a valid Kubernetes DNS label (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`).
+pub fn is_valid_k8s_dns_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Returns true iff `name` matches the artifact name contract `^[a-z0-9][a-z0-9-]{0,31}$`.
+pub fn is_valid_artifact_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Optional per-stage `sandbox_template` name.
+pub fn stage_sandbox_template(stage: &Value) -> Option<&str> {
+    stage.get("sandbox_template").and_then(Value::as_str)
+}
+
+/// Optional per-stage `parallel_sandbox` flag (defaults to `false`).
+pub fn stage_parallel_sandbox(stage: &Value) -> bool {
+    stage
+        .get("parallel_sandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Optional per-stage `depends_on` stage keys.
+pub fn stage_depends_on(stage: &Value) -> Vec<String> {
+    stage
+        .get("depends_on")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Optional per-stage `produces_artifact` identifier.
+pub fn stage_produces_artifact(stage: &Value) -> Option<&str> {
+    stage.get("produces_artifact").and_then(Value::as_str)
+}
+
+/// Optional per-stage `consumes_artifact` identifier.
+pub fn stage_consumes_artifact(stage: &Value) -> Option<&str> {
+    stage.get("consumes_artifact").and_then(Value::as_str)
+}
+
+/// Partition `stages` into deterministic topological execution waves based on `depends_on`.
+///
+/// Dependencies outside `stages` (for example, skipped by path scoping or belonging to another
+/// trigger) do not block scheduling here; manifest-level validation ensures all declared edges
+/// exist and form a DAG.
+pub fn topo_waves(stages: &[StageEntry]) -> Result<Vec<Vec<StageEntry>>> {
+    if stages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let index_by_key: BTreeMap<&str, usize> = stages
+        .iter()
+        .enumerate()
+        .map(|(idx, (k, _))| (k.as_str(), idx))
+        .collect();
+    let n = stages.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, (key, stage)) in stages.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for dep in stage_depends_on(stage) {
+            if dep == *key {
+                bail!("Stage `{key}` cannot depend on itself");
+            }
+            if let Some(&dep_idx) = index_by_key.get(dep.as_str()) {
+                if seen.insert(dep_idx) {
+                    indegree[idx] += 1;
+                    dependents[dep_idx].push(idx);
+                }
+            }
+        }
+    }
+
+    let mut current: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut waves: Vec<Vec<StageEntry>> = Vec::new();
+    let mut scheduled = 0usize;
+    while !current.is_empty() {
+        current.sort_unstable();
+        let mut wave = Vec::with_capacity(current.len());
+        let mut next = Vec::new();
+        for idx in current {
+            scheduled += 1;
+            wave.push(stages[idx].clone());
+            for &child in &dependents[idx] {
+                indegree[child] -= 1;
+                if indegree[child] == 0 {
+                    next.push(child);
+                }
+            }
+        }
+        waves.push(wave);
+        current = next;
+    }
+
+    if scheduled != n {
+        let cycle_nodes: Vec<&str> = (0..n)
+            .filter(|&i| indegree[i] > 0)
+            .map(|i| stages[i].0.as_str())
+            .collect();
+        bail!(
+            "Cyclic stage depends_on DAG detected involving: {}",
+            cycle_nodes.join(", ")
+        );
+    }
+    Ok(waves)
+}
+
+fn validate_stage_dag(stage_order: &[String], stages: &BTreeMap<String, Value>) -> Result<()> {
+    let mut producers: BTreeMap<String, String> = BTreeMap::new();
+    for key in stage_order {
+        let Some(stage) = stages.get(key) else {
+            continue;
+        };
+        for dep in stage_depends_on(stage) {
+            ensure!(
+                stages.contains_key(&dep),
+                "Stage `{key}` depends_on unknown stage `{dep}`"
+            );
+        }
+        if let Some(art) = stage_produces_artifact(stage) {
+            if let Some(prev) = producers.insert(art.to_owned(), key.clone()) {
+                bail!(
+                    "Artifact `{art}` cannot be produced by both stage `{prev}` and stage `{key}`"
+                );
+            }
+        }
+    }
+
+    // Validate acyclicity across the entire resolved stage graph.
+    let entries: Vec<StageEntry> = stage_order
+        .iter()
+        .filter_map(|k| stages.get(k).map(|v| (k.clone(), v.clone())))
+        .collect();
+    let _ = topo_waves(&entries)?;
+
+    // Validate every consumes_artifact references a producer reachable via depends_on.
+    for key in stage_order {
+        let Some(stage) = stages.get(key) else {
+            continue;
+        };
+        if let Some(art) = stage_consumes_artifact(stage) {
+            let producer = producers.get(art).ok_or_else(|| {
+                anyhow!(
+                    "Stage `{key}` consumes_artifact `{art}` which is not produced by any stage"
+                )
+            })?;
+            // BFS over transitive depends_on ancestors of `key`.
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut queue: std::collections::VecDeque<String> =
+                stage_depends_on(stage).into_iter().collect();
+            let mut reachable = false;
+            while let Some(dep) = queue.pop_front() {
+                if dep == *producer {
+                    reachable = true;
+                    break;
+                }
+                if visited.insert(dep.clone()) {
+                    if let Some(dep_stage) = stages.get(&dep) {
+                        for grand in stage_depends_on(dep_stage) {
+                            if !visited.contains(&grand) {
+                                queue.push_back(grand);
+                            }
+                        }
+                    }
+                }
+            }
+            ensure!(
+                reachable,
+                "Stage `{key}` consumes_artifact `{art}` from stage `{producer}`, which must be listed in depends_on"
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Deterministic, non-backtracking path glob matcher supporting `**` (zero or
@@ -990,6 +1210,78 @@ pub fn validate_stage(key: &str, stage: &Value) -> Result<()> {
     if let Some(tiers_val) = obj.get("only_tiers") {
         validate_only_tiers(key, tiers_val)?;
     }
+    if let Some(tmpl_val) = obj.get("sandbox_template") {
+        let tmpl = tmpl_val
+            .as_str()
+            .ok_or_else(|| anyhow!("Stage `{key}` sandbox_template must be a string"))?;
+        ensure!(
+            is_valid_k8s_dns_label(tmpl),
+            "Stage `{key}` sandbox_template `{tmpl}` must be a valid Kubernetes DNS label"
+        );
+    }
+    if let Some(par_val) = obj.get("parallel_sandbox") {
+        ensure!(
+            par_val.is_boolean(),
+            "Stage `{key}` parallel_sandbox must be a boolean"
+        );
+    }
+    if let Some(deps_val) = obj.get("depends_on") {
+        let arr = deps_val
+            .as_array()
+            .filter(|a| a.len() <= MAX_STAGES)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Stage `{key}` depends_on must be a list of at most {MAX_STAGES} stage names"
+                )
+            })?;
+        let mut seen = BTreeSet::new();
+        for item in arr {
+            let dep = item
+                .as_str()
+                .ok_or_else(|| anyhow!("Stage `{key}` depends_on entries must be strings"))?;
+            ensure!(
+                name_regex().is_match(dep),
+                "Stage `{key}` depends_on contains invalid stage name `{dep}`"
+            );
+            ensure!(dep != key, "Stage `{key}` cannot depend on itself");
+            ensure!(
+                seen.insert(dep),
+                "Stage `{key}` depends_on lists `{dep}` more than once"
+            );
+        }
+    }
+    let produces_art = match obj.get("produces_artifact") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow!("Stage `{key}` produces_artifact must be a string"))?;
+            ensure!(
+                is_valid_artifact_name(s),
+                "Stage `{key}` produces_artifact `{s}` must match ^[a-z0-9][a-z0-9-]{{0,31}}$"
+            );
+            Some(s)
+        }
+    };
+    let consumes_art = match obj.get("consumes_artifact") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow!("Stage `{key}` consumes_artifact must be a string"))?;
+            ensure!(
+                is_valid_artifact_name(s),
+                "Stage `{key}` consumes_artifact `{s}` must match ^[a-z0-9][a-z0-9-]{{0,31}}$"
+            );
+            Some(s)
+        }
+    };
+    if let (Some(p), Some(c)) = (produces_art, consumes_art) {
+        ensure!(
+            p != c,
+            "Stage `{key}` cannot both produce and consume artifact `{p}`"
+        );
+    }
     if let Some(env_val) = obj.get("env") {
         validate_stage_env_table(key, "env", env_val)?;
     }
@@ -1504,6 +1796,8 @@ pub fn parse_manifest(
         resolved.len() <= MAX_STAGES,
         "{name} resolves to more than {MAX_STAGES} stages"
     );
+
+    validate_stage_dag(&stage_order, &resolved)?;
 
     let scope = match toml_val.get("scope") {
         Some(s) => {
@@ -2583,5 +2877,148 @@ argv = ["true"]
             err.to_string().contains("dead_dependency_items"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn parses_dag_stage_fields_computes_topo_waves_and_validates_contracts() {
+        let toml = r#"version = 2
+
+[stages.lint]
+name = "Lint"
+trigger = ["verification"]
+argv = ["cargo", "clippy"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
+
+[stages.build]
+name = "Build"
+trigger = ["verification"]
+argv = ["cargo", "nextest", "archive"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
+produces_artifact = "nextest-archive"
+
+[stages.unit]
+name = "Unit tests"
+trigger = ["verification"]
+argv = ["cargo", "nextest", "run"]
+sandbox_template = "ci-test-runner"
+parallel_sandbox = true
+depends_on = ["build"]
+consumes_artifact = "nextest-archive"
+
+[stages.db]
+name = "DB tests"
+trigger = ["verification"]
+argv = ["cargo", "nextest", "run", "-E", "test(db)"]
+sandbox_template = "ci-test-services"
+parallel_sandbox = true
+depends_on = ["build"]
+consumes_artifact = "nextest-archive"
+
+[stages.report]
+name = "Report"
+trigger = ["verification"]
+argv = ["true"]
+depends_on = ["unit", "db"]
+"#;
+        let plan = parse_manifest(Some(toml), None, Some(MANIFEST), None, None).unwrap();
+        let verif = plan.verification_stages().unwrap();
+        let waves = plan.topo_waves(&verif).unwrap();
+        assert_eq!(waves.len(), 3);
+        let wave_keys: Vec<Vec<String>> = waves
+            .iter()
+            .map(|w| w.iter().map(|(k, _)| k.clone()).collect())
+            .collect();
+        assert_eq!(
+            wave_keys,
+            vec![
+                vec!["lint".to_owned(), "build".to_owned()],
+                vec!["unit".to_owned(), "db".to_owned()],
+                vec!["report".to_owned()],
+            ]
+        );
+        assert_eq!(
+            stage_sandbox_template(&plan.stages["db"]),
+            Some("ci-test-services")
+        );
+        assert!(stage_parallel_sandbox(&plan.stages["unit"]));
+        assert_eq!(
+            stage_produces_artifact(&plan.stages["build"]),
+            Some("nextest-archive")
+        );
+        assert_eq!(
+            stage_consumes_artifact(&plan.stages["db"]),
+            Some("nextest-archive")
+        );
+
+        let mut allowlist = BTreeMap::new();
+        allowlist.insert("ci-rust".into(), "sha256:aaa".into());
+        allowlist.insert("ci-test-runner".into(), "sha256:bbb".into());
+        assert!(plan.validate_sandbox_templates(&allowlist).is_err());
+        allowlist.insert("ci-test-services".into(), "sha256:ccc".into());
+        plan.validate_sandbox_templates(&allowlist).unwrap();
+
+        // Reject cycles.
+        let cyclic = r#"version = 2
+[stages.a]
+name = "A"
+trigger = ["verification"]
+argv = ["true"]
+depends_on = ["b"]
+
+[stages.b]
+name = "B"
+trigger = ["verification"]
+argv = ["true"]
+depends_on = ["a"]
+"#;
+        let err = parse_manifest(Some(cyclic), None, Some(MANIFEST), None, None).unwrap_err();
+        assert!(err.to_string().contains("Cyclic"), "{err:#}");
+
+        // Reject missing dependency.
+        let missing_dep = r#"version = 2
+[stages.a]
+name = "A"
+trigger = ["verification"]
+argv = ["true"]
+depends_on = ["ghost"]
+"#;
+        assert!(parse_manifest(Some(missing_dep), None, Some(MANIFEST), None, None).is_err());
+
+        // Reject consumes_artifact without depends_on reaching producer.
+        let missing_art_dep = r#"version = 2
+[stages.a]
+name = "A"
+trigger = ["verification"]
+argv = ["true"]
+produces_artifact = "bundle-1"
+
+[stages.b]
+name = "B"
+trigger = ["verification"]
+argv = ["true"]
+consumes_artifact = "bundle-1"
+"#;
+        assert!(parse_manifest(Some(missing_art_dep), None, Some(MANIFEST), None, None).is_err());
+
+        // Reject invalid artifact name and invalid DNS label.
+        let bad_art = r#"version = 2
+[stages.a]
+name = "A"
+trigger = ["verification"]
+argv = ["true"]
+produces_artifact = "Bad_Name"
+"#;
+        assert!(parse_manifest(Some(bad_art), None, Some(MANIFEST), None, None).is_err());
+
+        let bad_tmpl = r#"version = 2
+[stages.a]
+name = "A"
+trigger = ["verification"]
+argv = ["true"]
+sandbox_template = "-BadTemplate"
+"#;
+        assert!(parse_manifest(Some(bad_tmpl), None, Some(MANIFEST), None, None).is_err());
     }
 }
