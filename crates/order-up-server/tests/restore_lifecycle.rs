@@ -99,7 +99,15 @@ async fn get(port: u16, path: &str) -> Value {
 }
 
 async fn start(root: &Path) -> (Child, Uuid) {
-    let mut child = server(root, SERVER).spawn().unwrap();
+    let (child, port) = listen(server(root, SERVER)).await;
+    let kitchen = get(port, "api/v1/kitchen").await;
+    let id = Uuid::parse_str(kitchen["kitchen_id"].as_str().unwrap()).unwrap();
+    assert_eq!(id.get_version_num(), 4);
+    (child, id)
+}
+
+async fn listen(mut cmd: Command) -> (Child, u16) {
+    let mut child = cmd.spawn().unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let port = timeout(WAIT, async {
         let mut log = String::new();
@@ -119,10 +127,7 @@ async fn start(root: &Path) -> (Child, Uuid) {
     let ready = get(port, "ready").await;
     assert_eq!(ready["ready"], true);
     assert_eq!(ready["mode"], "controller");
-    let kitchen = get(port, "api/v1/kitchen").await;
-    let id = Uuid::parse_str(kitchen["kitchen_id"].as_str().unwrap()).unwrap();
-    assert_eq!(id.get_version_num(), 4);
-    (child, id)
+    (child, port)
 }
 
 async fn terminate(child: Child, state: &Path) {
@@ -212,5 +217,90 @@ exec "$COPY_PROGRAM" "$HOME/source/runs.sqlite3" "$4"
             kitchen.to_string()
         );
         assert!(ControllerLock::acquire(&target).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn projected_api_token_is_required_and_read_once_per_boot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    configure(root, &state);
+    let mut migrate = server(root, &["migrate", "up", "--database"]);
+    migrate.arg(state.join("runs.sqlite3")).arg("--create");
+    run(migrate, 0, "").await;
+    let path = root.join("projected");
+    let first = "a".repeat(32);
+    let next = "b".repeat(32);
+    fs::write(&path, format!("{first}\n")).unwrap();
+    std::os::unix::fs::symlink("projected", root.join("token")).unwrap();
+    let boot = || {
+        let mut cmd = server(root, SERVER);
+        cmd.args(["--api-token-file", "token"]);
+        cmd
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    for expected in [&first, &next] {
+        let (child, port) = listen(boot()).await;
+        fs::write(&path, &next).unwrap();
+        for supplied in [None, Some(&first), Some(&next)] {
+            let mut request = client
+                .post(format!("http://127.0.0.1:{port}/api/v1/rpc"))
+                .header("X-Order-Up-Local", "1")
+                .json(&json!({"action":"lific_status"}));
+            if let Some(token) = supplied {
+                request = request.header("X-Order-Up-Token", token);
+            }
+            let response = request.send().await.unwrap();
+            // No relay is enrolled. An authenticated lookup reaches the controller
+            // and fails there, while the write guard rejects all other callers.
+            if supplied == Some(expected) {
+                assert_eq!(response.status(), 400);
+            } else {
+                assert_eq!(response.status(), 403);
+            }
+        }
+        terminate(child, &state).await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_api_credentials_stop_startup_without_printing_contents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let token = "test-secret-value".repeat(2);
+    let path = root.join("token");
+    for raw in [
+        None,
+        Some("".into()),
+        Some("short".into()),
+        Some(format!("{token} bad")),
+        Some(format!("{token}\n{token}")),
+        Some("x".repeat(4097)),
+    ] {
+        if let Some(raw) = raw {
+            fs::write(&path, raw).unwrap();
+        }
+        let output = timeout(WAIT, server(root, &["--api-token-file", "token"]).output())
+            .await
+            .unwrap()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(err.contains("invalid or unreadable --api-token-file"));
+        assert!(!err.contains(&token));
+    }
+    fs::write(path, &token).unwrap();
+    for args in [
+        ["--api-token", &token, "--api-token-file", "token"],
+        ["--api-token-file", "token", "--api-token", &token],
+        ["--api-token-file", "token", "--api-token-file", "token"],
+    ] {
+        run(server(root, &args), 2, "only one API token").await;
     }
 }

@@ -18,7 +18,7 @@ use crate::{api, fleet, metrics, pages, sse};
 pub const LOCAL_API_HEADER: &str = "x-order-up-local";
 /// Legacy alias accepted during the orderup -> order-up transition.
 pub const LEGACY_ORDERUP_LOCAL_API_HEADER: &str = "x-orderup-local";
-/// Optional local runtime token header verified in constant time when `--api-token` is set.
+/// Optional local runtime token header verified in constant time when an API token is configured.
 pub const LOCAL_API_TOKEN_HEADER: &str = "x-order-up-token";
 /// Legacy token header alias accepted during the orderup -> order-up transition.
 pub const LEGACY_ORDERUP_LOCAL_API_TOKEN_HEADER: &str = "x-orderup-token";

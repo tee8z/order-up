@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 mod restore;
 
 const USAGE: &str = "usage:
-  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN | --api-token-file PATH] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
   order-up-server restore --config FILE --from REPLICA_URL
   order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
@@ -217,6 +217,14 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
                 let parsed = RuntimeMode::parse(&raw)
                     .ok_or_else(|| format!("--runtime {raw}: expected 'local' or 'remote'"))?;
                 runtime_override = Some(parsed);
+            }
+            "--api-token" | "--api-token-file" if api_write_token.is_some() => {
+                return Err("specify only one API token source".to_owned());
+            }
+            "--api-token-file" => {
+                let path = value(&mut args, &arg)?;
+                api_write_token =
+                    Some(read_api_token(&path).ok_or("invalid or unreadable --api-token-file")?);
             }
             "--api-token" => {
                 let raw = value(&mut args, &arg)?;
@@ -1018,6 +1026,30 @@ async fn shutdown_writer<E>(
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))
+}
+
+// Kubernetes projects Secrets through symlinks. Check the opened file and
+// bound the read, allowing one trailing line ending from a provisioner.
+fn read_api_token(path: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(4096 + 3).read_to_string(&mut raw).ok()?;
+    let token = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(&raw);
+    ((32..=4096).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic()))
+        .then(|| token.to_owned())
 }
 
 fn user_app_slice() -> Result<PathBuf, String> {
