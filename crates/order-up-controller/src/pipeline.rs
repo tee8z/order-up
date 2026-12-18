@@ -555,11 +555,16 @@ impl PipelineContext {
                 source_event_id: e.source_event_id,
             })
             .collect();
-        if let Err(err) = self
-            .db
-            .append_attempt_events(run.id.clone(), run.attempt, reqs)
-            .await
-        {
+        let result = if self.is_remote_runtime() && !force {
+            self.db
+                .append_remote_coder_events(run.id.clone(), run.attempt, agent_id.to_string(), reqs)
+                .await
+        } else {
+            self.db
+                .append_attempt_events(run.id.clone(), run.attempt, reqs)
+                .await
+        };
+        if let Err(err) = result {
             tracing::warn!(
                 run_id = %run.id,
                 attempt = run.attempt,
@@ -1835,7 +1840,7 @@ impl PipelineContext {
         }
 
         let session_uuid = Uuid::new_v4();
-        let deadline_unix = now_unix + 45.0 * 60.0;
+        let deadline_unix = now_unix + order_up_db::harness::CODING_WINDOW_SECONDS as f64;
         let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
 

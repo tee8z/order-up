@@ -2688,7 +2688,7 @@ impl Paseo for PaseoCliClient {
             format!(
                 "{prefixed_body}\n\n\
                  Ending the turn ends this coding attempt. Do not end with a progress update or wait for a background notification. \
-                 Finish required local checks in this turn. Report pending external CI separately. Order Up verifies it independently.\n\
+                 Finish required local checks in this turn. Do not poll or wait for external CI. Report pending checks separately and return the result immediately after opening or updating the draft PR. Order Up verifies CI independently.\n\
                  When finished, push your signed branch to origin, open a draft PR (do not merge), and end your reply with a fenced `{fence}` JSON block:\n\
                  ```{fence}\n\
                  {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<draft-pr-url>\"}}\n\

@@ -16,6 +16,9 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// Initial coding window, renewed on successful tool activity for hosted sessions.
+pub const CODING_WINDOW_SECONDS: i64 = 45 * 60;
+
 /// Maximum UTF-8 character length persisted in `attempt_events.summary`.
 pub const MAX_EVENT_SUMMARY_CHARS: usize = 2048;
 /// Maximum UTF-8 character length persisted in `attempt_events.target`.
@@ -235,6 +238,19 @@ pub async fn append_attempt_events(
     events: &[RecordAttemptEventRequest],
     now: OffsetDateTime,
 ) -> Result<usize> {
+    append_coder_events(conn, run_id, attempt, events, now, None).await
+}
+
+// Only a live hosted poll supplies an agent. Terminal snapshots and imports
+// share the event log but must never keep the coding session alive.
+pub(crate) async fn append_coder_events(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    events: &[RecordAttemptEventRequest],
+    now: OffsetDateTime,
+    live_agent: Option<&str>,
+) -> Result<usize> {
     let run_id = run_id.trim();
     if run_id.is_empty() {
         return Err(OrderUpError::InvalidInput(
@@ -261,6 +277,7 @@ pub async fn append_attempt_events(
     let mut next_seq = max_seq.saturating_add(1);
     let default_ts = format_utc_seconds(now);
     let mut inserted = 0usize;
+    let mut latest_progress = None;
 
     for ev in events {
         if !ALLOWED_EVENT_SOURCES.contains(&ev.source.as_str()) {
@@ -294,10 +311,19 @@ pub async fn append_attempt_events(
         let summary = clamp_chars(&ev.summary, MAX_EVENT_SUMMARY_CHARS);
         let digest = clamp_opt(ev.digest.as_deref(), 128);
 
-        let res = sqlx::query(
-            "INSERT OR IGNORE INTO attempt_events
+        // A long call may first arrive as running and later complete with the
+        // same Paseo ID. Accept that transition once, keeping its original seq.
+        let seq: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO attempt_events
              (run_id, attempt, seq, ts, source, kind, tool_name, target, status, summary, digest, source_event_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(run_id, attempt, source_event_id) DO UPDATE SET
+                status = excluded.status, summary = excluded.summary, digest = excluded.digest, ts = excluded.ts
+             WHERE ? AND attempt_events.source = 'paseo_tool' AND excluded.source = 'paseo_tool'
+               AND attempt_events.kind = 'tool_call' AND excluded.kind = 'tool_call'
+               AND attempt_events.status IN ('running', 'pending', 'in_progress')
+               AND excluded.status IN ('ok', 'fail')
+             RETURNING seq",
         )
         .bind(run_id)
         .bind(attempt)
@@ -311,14 +337,45 @@ pub async fn append_attempt_events(
         .bind(&summary)
         .bind(digest)
         .bind(&source_event_id)
-        .execute(&mut *conn)
+        .bind(live_agent.is_some())
+        .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
 
-        if res.rows_affected() > 0 {
+        if seq == Some(next_seq) {
             next_seq = next_seq.saturating_add(1);
             inserted += 1;
         }
+        if live_agent.is_some()
+            && seq.is_some()
+            && ev.source == "paseo_tool"
+            && ev.kind == "tool_call"
+            && ev.status.as_deref() == Some("ok")
+        {
+            // Never let a future timestamp buy more time than the writer clock allows.
+            if let Ok(at) =
+                OffsetDateTime::parse(&ts, &time::format_description::well_known::Rfc3339)
+            {
+                latest_progress = latest_progress.max(Some(at.min(now).unix_timestamp()));
+            }
+        }
+    }
+
+    if let (Some(agent), Some(progress)) = (live_agent, latest_progress) {
+        sqlx::query(
+            "UPDATE coding_sessions SET deadline = MAX(deadline, ?)
+             WHERE run_id = ? AND attempt = ? AND agent_id = ? AND deadline > ?
+               AND EXISTS (SELECT 1 FROM runs WHERE id = coding_sessions.run_id
+                 AND attempt = coding_sessions.attempt AND stage = 'coding' AND cancel = 0)",
+        )
+        .bind((progress + CODING_WINDOW_SECONDS) as f64)
+        .bind(run_id)
+        .bind(attempt)
+        .bind(agent)
+        .bind(now.unix_timestamp() as f64)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
     }
 
     Ok(inserted)

@@ -1568,6 +1568,10 @@ async fn hosted_launch_omits_only_an_unset_mode() {
         .await
         .unwrap();
     let calls = runner.calls();
+    assert!(calls[0]
+        .args
+        .iter()
+        .any(|arg| arg.contains("Do not poll or wait for external CI")));
     assert_eq!(
         &calls[0].args[2..6],
         ["--provider", "helper", "--model", "buzz"]
