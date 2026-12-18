@@ -20,6 +20,7 @@ pub const HEADER_ORIGIN_CONTEXT: &str = "x-order-up-origin-context";
 pub const HEADER_ORIGIN_PROOF: &str = "x-order-up-origin-proof";
 pub const HEADER_SUBMISSION_ID: &str = "x-order-up-submission-id";
 pub const ORIGIN_SECRET_ENV: &str = "ORDER_UP_ORIGIN_SECRET";
+pub const ORIGIN_SECRET_FILE_ENV: &str = "ORDER_UP_ORIGIN_SECRET_FILE";
 pub const ORIGIN_KEY_FILENAME: &str = ".order-up-origin.key";
 
 /// Internal JSON key injected exclusively by `order-up-server` after header and
@@ -116,8 +117,45 @@ pub fn origin_key_path(paseo_home: &Path) -> PathBuf {
 
 /// Load or atomically create the per-daemon shared HMAC secret (mode `0600`)
 /// used by the trusted Paseo plugin and `order-up-server`.
+///
+/// When `ORDER_UP_ORIGIN_SECRET_FILE` is set and non-empty (e.g. a scoped
+/// read-only Kubernetes Secret shared between separate `paseo-daemon` and
+/// `order-up` containers), that file is authoritative and fails closed on
+/// read/validation error rather than generating an unshared local key.
 pub fn load_or_create_origin_secret(paseo_home: &Path) -> std::io::Result<String> {
-    if let Ok(env_secret) = std::env::var(ORIGIN_SECRET_ENV) {
+    let secret_file = std::env::var_os(ORIGIN_SECRET_FILE_ENV).and_then(|v| {
+        let s = v.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    });
+    let env_secret = std::env::var(ORIGIN_SECRET_ENV).ok();
+    load_or_create_origin_secret_with(paseo_home, secret_file.as_deref(), env_secret.as_deref())
+}
+
+pub fn load_or_create_origin_secret_with(
+    paseo_home: &Path,
+    secret_file: Option<&Path>,
+    env_secret: Option<&str>,
+) -> std::io::Result<String> {
+    if let Some(path) = secret_file {
+        let raw = fs::read_to_string(path)?;
+        let trimmed = raw.trim();
+        if trimmed.len() < 32
+            || trimmed.len() > 4096
+            || trimmed.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "configured origin secret file is invalid or too short",
+            ));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(env_secret) = env_secret {
         let trimmed = env_secret.trim();
         if trimmed.len() >= 32 {
             return Ok(trimmed.to_owned());
@@ -493,5 +531,86 @@ mod tests {
                 "expected rejection for body key `{key}`"
             );
         }
+    }
+
+    #[test]
+    fn origin_secret_file_takes_precedence_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paseo_home = dir.path().join("order-up-home");
+        let secret_path = dir.path().join("origin.key");
+        let shared = "9".repeat(64);
+        fs::write(&secret_path, format!("{shared}\n")).unwrap();
+
+        // Reads configured file without creating a local key in paseo_home.
+        let loaded = load_or_create_origin_secret_with(
+            &paseo_home,
+            Some(&secret_path),
+            Some(&"e".repeat(64)),
+        )
+        .unwrap();
+        assert_eq!(loaded, shared);
+        assert!(
+            !origin_key_path(&paseo_home).exists(),
+            "must not auto-create local key when ORDER_UP_ORIGIN_SECRET_FILE is set"
+        );
+
+        // Missing file fails closed (does not fall back to env or local create).
+        let missing = dir.path().join("missing.key");
+        let err =
+            load_or_create_origin_secret_with(&paseo_home, Some(&missing), Some(&"e".repeat(64)))
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!origin_key_path(&paseo_home).exists());
+
+        // Short key fails closed.
+        let short_path = dir.path().join("short.key");
+        fs::write(&short_path, "too-short\n").unwrap();
+        let err =
+            load_or_create_origin_secret_with(&paseo_home, Some(&short_path), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!origin_key_path(&paseo_home).exists());
+
+        // Embedded control character fails closed.
+        let ctrl_path = dir.path().join("ctrl.key");
+        fs::write(
+            &ctrl_path,
+            format!("{}\n{}\n", "a".repeat(32), "b".repeat(32)),
+        )
+        .unwrap();
+        let err =
+            load_or_create_origin_secret_with(&paseo_home, Some(&ctrl_path), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!origin_key_path(&paseo_home).exists());
+
+        // Oversized key (>4096 bytes) fails closed.
+        let big_path = dir.path().join("big.key");
+        fs::write(&big_path, "x".repeat(4097)).unwrap();
+        let err =
+            load_or_create_origin_secret_with(&paseo_home, Some(&big_path), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!origin_key_path(&paseo_home).exists());
+
+        // Kubernetes-style relative symlink projection works.
+        #[cfg(unix)]
+        {
+            let data_dir = dir.path().join("..data");
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::write(data_dir.join("origin.key"), format!("{shared}\n")).unwrap();
+            let projected = dir.path().join("projected-origin.key");
+            std::os::unix::fs::symlink("..data/origin.key", &projected).unwrap();
+            let from_symlink =
+                load_or_create_origin_secret_with(&paseo_home, Some(&projected), None).unwrap();
+            assert_eq!(from_symlink, shared);
+        }
+
+        // Unset secret_file falls back to env_secret, then local key creation.
+        let env_val = "e".repeat(64);
+        assert_eq!(
+            load_or_create_origin_secret_with(&paseo_home, None, Some(&env_val)).unwrap(),
+            env_val
+        );
+        let created = load_or_create_origin_secret_with(&paseo_home, None, None).unwrap();
+        assert_eq!(created.len(), 64);
+        assert!(origin_key_path(&paseo_home).exists());
     }
 }
