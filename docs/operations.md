@@ -11,6 +11,14 @@
 
 The target key in `[targets.demo]` is the `target_id` for API requests. Keep credentials outside the registry.
 
+### Publish the independent review
+
+Set `post_review_comment = true` on a target in both registries before queuing a run to post the reviewer and verified commit on publication.
+This applies to newly created drafts and matching open drafts, including drafts recovered after a lost response.
+The controller needs GitHub comment access. A read-only controller leaves publication to an external writer.
+If the run summary reports a missing comment, check the PR for the reviewed commit before posting manually.
+This setting leaves drafts in their current state.
+
 ## Scheduling limits
 
 Order Up counts starts and open pull requests without limiting either by default.
