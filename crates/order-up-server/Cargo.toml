@@ -13,6 +13,7 @@ axum.workspace = true
 order-up-board = { path = "../order-up-board" }
 hyper.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
 maud.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true

@@ -77,6 +77,17 @@ An unconfirmed claim can delay later requests until the owner withdraws it or it
 To disable dispatch, withdraw execution and read permissions, drain released work and remove the scope.
 Preserve the database. Migration 0015 refuses downgrade after a claim attempt or admission.
 
+### Protect local API writes
+
+For a hosted controller, mount a Secret and start the server with
+`--api-token-file /run/order-up/api/token`. Use 32 to 4096 visible ASCII
+characters without spaces, optionally followed by one LF or CRLF. The server
+reads the file once before starting. Missing, invalid or conflicting token
+sources stop startup. Do not combine the flag with `--api-token`.
+Rotate the file and restart the controller and its trusted client together.
+Only the client needs the token for the `X-Order-Up-Token` header.
+Keep the API on loopback and leave the file out of worker and assistant mounts.
+
 ### Plan one build in a shared thread
 
 Order Up exposes an opt-in [controller interface](../crates/order-up-controller/src/controller/buzz_intake/hosted/planning.rs)
