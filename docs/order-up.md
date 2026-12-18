@@ -260,3 +260,9 @@ Set `LAND_VERIFIER` to an absolute path for your isolated verification dispatche
 It accepts the bundle path, base SHA, and candidate SHA, and returns the exact candidate SHA only on success.
 Read the policy from the base commit and run candidate code without the landing worker's credentials or receipt directory.
 The example requires your own session transport and verification dispatcher.
+
+### Cluster job event listener
+
+Keep the control API on loopback. Pass `--read-write --job-events-listen <pod-ip>:8741 --allow-host <service-dns-name>` to expose only `POST /api/v1/job-events` to the developer's worker namespace. Use that DNS name in `job_events.ingest_url`. The listener uses the same per-run observer authorization as the local endpoint. Restrict it with a NetworkPolicy.
+
+For isolated workers that require signed Git authority, configure both `job_events.key_file` and `job_events.state_dir` alongside the direct settings and the existing chat owner, relay and namespace. The controller calls `buzz-job-receiver issue` locally to sign the exact launch scope before sending it to the manager. This does not start the relay receiver or register a thread binding. Leave both paths unset for HTTP-only workers without a signing requirement.

@@ -11,7 +11,7 @@ use order_up_controller::{Controller, ControllerConfig, ControllerDeps, Controll
 use order_up_core::config::{normalize_host_alias, ProjectRegistry, RuntimeMode};
 use order_up_db::{ForecastReadDb, OrderUpReadDb, OrderUpWriteDb, DEFAULT_WRITE_CAPACITY};
 use order_up_server::http::{serve, DEFAULT_HEADER_READ_TIMEOUT};
-use order_up_server::router::{metrics_router, router};
+use order_up_server::router::{job_events_router, metrics_router, router};
 use order_up_server::state::{AppState, ServerMetrics};
 use sole_writer::{
     OpenOptions as SoleWriterOpenOptions, WriterObserver, DEFAULT_LOCK_WAIT, DEFAULT_QUEUE_WAIT,
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 mod restore;
 
 const USAGE: &str = "usage:
-  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN | --api-token-file PATH] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--job-events-listen ADDR:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN | --api-token-file PATH] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
   order-up-server restore --config FILE --from REPLICA_URL
   order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
@@ -143,6 +143,7 @@ fn bundled_benchmarks() -> std::io::Result<tempfile::TempDir> {
 
 async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
+    let mut job_events_listen: Option<SocketAddr> = None;
     let mut metrics_listen: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut restore_from = None;
@@ -181,6 +182,13 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => listen = value(&mut args, &arg)?,
+            "--job-events-listen" => {
+                job_events_listen = Some(
+                    value(&mut args, &arg)?
+                        .parse()
+                        .map_err(|e| format!("--job-events-listen: {e}"))?,
+                );
+            }
             "--metrics-listen" => metrics_listen = Some(value(&mut args, &arg)?),
             "--db" => db_path = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--restore-from" => restore_from = Some(value(&mut args, &arg)?),
@@ -383,6 +391,15 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             "--listen {listen}: use a loopback address and put the tunnel in front"
         ));
     }
+    let job_events_listener = match job_events_listen {
+        Some(addr) if read_write => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("cannot listen for job events on {addr}: {e}"))?,
+        ),
+        Some(_) => return Err("--job-events-listen requires --read-write".to_owned()),
+        None => None,
+    };
     let metrics_listen = metrics_listen
         .or_else(|| {
             std::env::var("ORDER_UP_METRICS_LISTEN")
@@ -850,6 +867,11 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     let mut exit_err: Option<String> = None;
     let mut writer_handle = writer_handle;
     let mut controller_handle = controller_handle;
+    let job_events_handle = job_events_listener.map(|listener| {
+        let app = job_events_router(state.clone());
+        let stop = app_shutdown.clone();
+        tokio::spawn(serve(listener, app, header_timeout, stop))
+    });
     let metrics_serve_handle = metrics_listener.map(|ml| {
         let m_state = state.clone();
         let m_shutdown = app_shutdown.clone();
@@ -920,6 +942,9 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     // Bounded drain: the pod's grace period also has to cover the Litestream
     // sidecar's shutdown sync, which starts only after this process exits.
     let drain_deadline = tokio::time::Instant::now() + shutdown_grace;
+    if let Some(handle) = job_events_handle {
+        let _ = join_by(handle, drain_deadline).await;
+    }
     if let Some(handle) = metrics_serve_handle {
         let _ = join_by(handle, drain_deadline).await;
     }
