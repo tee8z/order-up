@@ -1271,11 +1271,10 @@ pub async fn run_thread_snapshot(
         }
     }
 
-    // Lost coders can leave an open session even after the run stops or retries.
+    // Any worker can lose its final status when a run stops or retries.
     // Correct only the card. Cleanup still needs the original worker record.
     for session in &mut attempts {
-        if session.role != "implement" || !matches!(session.status.as_str(), "starting" | "running")
-        {
+        if !matches!(session.status.as_str(), "starting" | "running") {
             continue;
         }
         if session.attempt < run.attempt {
