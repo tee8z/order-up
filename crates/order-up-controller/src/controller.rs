@@ -7899,6 +7899,16 @@ impl Controller {
             run.id,
             run.attempt
         );
+        let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
+        let background_workspace_id = crate::advisor::ensure_run_background_workspace_for_binding(
+            &self.deps.db,
+            self.deps.paseo.as_ref(),
+            self.deps.config.runtime == order_up_core::config::RuntimeMode::Remote,
+            &run,
+            run_uuid,
+            &checkout,
+        )
+        .await?;
         crate::advisor::consult_advisor_for_run(
             &self.deps.db,
             self.deps.paseo.as_ref(),
@@ -7908,6 +7918,7 @@ impl Controller {
             &run,
             &checkout,
             &req,
+            background_workspace_id.as_deref(),
         )
         .await
     }

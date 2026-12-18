@@ -2869,6 +2869,7 @@ impl Paseo for PaseoCliClient {
         let review_label = match req.role.as_str() {
             "review" | "second-review" => "structured",
             "review-eval" => "eval",
+            r if r.starts_with("review_specialist:") => "structured",
             _ => {
                 return Err(AdapterError::refused(
                     None,

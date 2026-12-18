@@ -2,7 +2,6 @@ import { createHmac, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
 import {
   defineAgentTool,
   type PluginHookContext,
@@ -11,6 +10,8 @@ import {
   type PluginSubscriptionContext,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
+
+type PaseoApi = PluginHookContext["paseo"];
 import {
   RUN_CARD_KIND,
   RUN_CARD_VERSION,

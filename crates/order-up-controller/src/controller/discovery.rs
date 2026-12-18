@@ -606,6 +606,7 @@ single-line text under 400 bytes each. Omit private data, links, logs and code s
             session,
             turn.as_ref().ok().and_then(|t| t.agent_id),
             repo,
+            None,
         )
         .await;
         let Some(finding) = parse(turn?.payload)? else {

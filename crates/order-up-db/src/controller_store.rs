@@ -649,6 +649,10 @@ pub struct RecoveryOutcome {
     pub moved_to_review_queued: Vec<String>,
     pub moved_to_verification_queued: Vec<String>,
     pub kept_coding_reattach: Vec<String>,
+    /// Run IDs that crashed in `preparing` after writing a `coding_sessions` row and
+    /// were moved back to `queued` so `step_queued_to_coding` can adopt any already-launched
+    /// worker session before starting a new one.
+    pub moved_to_queued_adoption: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1792,6 +1796,38 @@ impl ControllerStore {
                     )
                     .await?;
                     outcome.moved_to_verification_queued.push(run.id);
+                    continue;
+                }
+            }
+            if run.stage == "preparing" {
+                let has_session: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM coding_sessions WHERE run_id = ? AND attempt = ?)",
+                )
+                .bind(&run.id)
+                .bind(run.attempt)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+                if has_session {
+                    let next_stage = if run.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "queued"
+                    };
+                    self.record_run_event(
+                        conn,
+                        &RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: next_stage.to_owned(),
+                            summary: "Controller restarted during coding launch. Checking Paseo for the original worker session before launching again.".to_owned(),
+                            stamp: None,
+                            notice: None,
+                            emit_outbox: false,
+                        },
+                        now,
+                    )
+                    .await?;
+                    outcome.moved_to_queued_adoption.push(run.id);
                     continue;
                 }
             }

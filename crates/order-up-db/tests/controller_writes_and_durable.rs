@@ -180,6 +180,28 @@ async fn startup_recovery_reconciles_all_executing_stages_and_settles_stops() {
         .await
         .unwrap();
 
+    // 4b. Run stuck in `preparing` AFTER recording `coding_sessions` -> moves back to
+    //     `queued` so `step_queued_to_coding` can adopt any already-launched worker.
+    let prep_assigned_run = db
+        .insert_run(sample_run_req(106, "LAB-106", "preparing"))
+        .await
+        .unwrap();
+    db.record_coding_session(RecordCodingSessionRequest {
+        run_id: prep_assigned_run.run_id.clone(),
+        attempt: 1,
+        session: Uuid::new_v4().to_string(),
+        base: "6666666666666666666666666666666666666666".to_owned(),
+        bundle: "/tmp/base-106.bundle".to_owned(),
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: datetime!(2026-12-09 19:00:00 UTC).unix_timestamp() as f64,
+        agent_id: None,
+        coder_family: Some("openai".to_owned()),
+    })
+    .await
+    .unwrap();
+
     // 5. Run stuck in `reviewing` with active review handle -> moves to `review_queued`.
     let rev_run = db
         .insert_run(sample_run_req(105, "LAB-105", "reviewing"))
@@ -252,7 +274,19 @@ async fn startup_recovery_reconciles_all_executing_stages_and_settles_stops() {
         vec![chk_run.run_id.clone()]
     );
     assert_eq!(recovered.kept_coding_reattach, vec![cod_run.run_id.clone()]);
+    assert_eq!(
+        recovered.moved_to_queued_adoption,
+        vec![prep_assigned_run.run_id.clone()]
+    );
     assert_eq!(recovered.interrupted_run_ids, vec![prep_run.run_id.clone()]);
+
+    let prep_assigned_after = db
+        .read_handle()
+        .run_by_id(&prep_assigned_run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prep_assigned_after.stage, "queued");
 
     let pub_after = db
         .read_handle()
