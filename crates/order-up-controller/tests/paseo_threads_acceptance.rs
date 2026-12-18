@@ -1119,3 +1119,75 @@ deployment = "Remote Buzz agent + GitHub PR."
     drop(db);
     drop(writer);
 }
+
+#[tokio::test]
+async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
+    let tmp = TempDir::new().unwrap();
+    let paseo = Arc::new(RecordingPaseo::default());
+    let chat = Uuid::new_v4();
+    paseo.register_chat(chat, "wks_shared", false);
+    let (controller, db, _writer) = setup_controller(&tmp, paseo).await;
+    let origin = controller
+        .verify_live_paseo_origin(VerifiedPaseoOrigin {
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            conversation_agent_id: chat.to_string(),
+            workspace_id: Some("wks_shared".into()),
+            submission_id: "sub-lost-coder".into(),
+        })
+        .await
+        .unwrap();
+    let queued = controller
+        .handle_rpc(bound_enqueue_payload(
+            "Recover a lost coder",
+            "Check the thread after losing contact with a worker.",
+            &origin,
+        ))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let stage = |name: &str| RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: name.into(),
+        summary: "Update worker state".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    };
+    let worker = |attempt| RecordWorkerSessionRequest {
+        run_id: run_id.clone(),
+        attempt,
+        role: "implement".into(),
+        session_uuid: Uuid::new_v4().to_string(),
+        agent_id: Some(Uuid::new_v4().to_string()),
+        workspace_id: None,
+        provider: "codex".into(),
+        model: "test".into(),
+        status: "running".into(),
+        outcome: None,
+    };
+    let read = db.read_handle();
+    let snapshot = || async { read.run_thread_snapshot(&run_id, 0).await.unwrap().unwrap() };
+    db.record_run_event(stage("coding")).await.unwrap();
+    db.record_worker_session(worker(1)).await.unwrap();
+    assert_eq!(snapshot().await.attempts[0].status, "running");
+
+    // Simulate losing the worker before it can report a final outcome.
+    db.record_run_event(stage("needs_you")).await.unwrap();
+    assert_eq!(snapshot().await.attempts[0].status, "needs_you");
+    controller
+        .handle_rpc(json!({"action":"retry", "run_id":run_id}))
+        .await
+        .unwrap();
+    db.record_run_event(stage("coding")).await.unwrap();
+    db.record_worker_session(worker(2)).await.unwrap();
+    let card = snapshot().await;
+    assert_eq!(card.attempts[0].status, "superseded");
+    assert_eq!(card.attempts[1].status, "running");
+    assert!(card.attempts[0].outcome.is_none());
+    assert!(card.attempts[0].finished.is_none());
+    assert_eq!(
+        read.run_worker_sessions(&run_id).await.unwrap()[0].status,
+        "running"
+    );
+}
