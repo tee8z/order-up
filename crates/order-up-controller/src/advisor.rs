@@ -1187,7 +1187,12 @@ pub async fn run_pre_coding_recon(
     background_workspace_id: Option<&str>,
 ) -> Option<String> {
     let task_kind = run_task_kind(run.task_spec.as_deref());
-    if !agent_policy.recon_enabled_for(&run.target_id, task_kind.as_deref()) {
+    if !agent_policy.recon_enabled_for_run(
+        &run.target_id,
+        task_kind.as_deref(),
+        run.attempt,
+        &run.instructions,
+    ) {
         return None;
     }
 
@@ -1936,6 +1941,8 @@ mod tests {
                 enabled: true,
                 targets: vec!["order-up".into()],
                 kinds: vec!["implement".into()],
+                run_on_small_first_attempt: true,
+                ..Default::default()
             }),
         };
 
@@ -1984,8 +1991,38 @@ mod tests {
         run_git(&["add", "--all"]);
         run_git(&["commit", "--quiet", "-m", "init"]);
 
-        // Pre-coding recon brief succeeds and records a durable `recon` round.
+        // Default recon policy (`run_on_small_first_attempt = false`) skips small attempt-1 runs
+        // without launching a Paseo turn.
+        let mut gated_policy = policy.clone();
+        gated_policy
+            .recon_policy
+            .as_mut()
+            .unwrap()
+            .run_on_small_first_attempt = false;
         let base_sha = "1".repeat(40);
+        let skipped = run_pre_coding_recon(
+            &db,
+            &paseo,
+            &gated_policy,
+            &avail,
+            &cooldowns,
+            &run,
+            &base_sha,
+            &repo_dir,
+            Some("ws-run-bg"),
+        )
+        .await;
+        assert!(
+            skipped.is_none(),
+            "small first-attempt run must skip recon by default"
+        );
+        assert!(
+            paseo.calls.lock().unwrap().is_empty(),
+            "gated recon must not launch a Paseo session"
+        );
+
+        // Pre-coding recon brief succeeds when opted in (`run_on_small_first_attempt = true`)
+        // and records a durable `recon` round.
         let brief = run_pre_coding_recon(
             &db,
             &paseo,

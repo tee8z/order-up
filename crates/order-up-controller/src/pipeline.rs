@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -95,6 +97,71 @@ struct ReviewRevisionContext {
     decisions_honored: Option<bool>,
     #[serde(default)]
     findings: Vec<ReviewFinding>,
+}
+
+struct CarriedReviewPlan {
+    carried_detail: String,
+    prior_head: String,
+    patch_id: String,
+    target: Option<TargetProfile>,
+}
+
+struct FreshReviewPlan {
+    owner_decisions: Vec<String>,
+    coding: order_up_db::CodingSessionRow,
+    author: AgentActor,
+    policy: AgentPolicy,
+    reviewer: AgentActor,
+    independence: crate::config::ReviewIndependence,
+    second: Option<(AgentActor, crate::config::ReviewIndependence)>,
+    identity: Option<order_up_core::land_queue::ChangeIdentityRecord>,
+    target: Option<TargetProfile>,
+    review_session: Uuid,
+    started_stamp: String,
+}
+
+enum PreparedReviewPlan {
+    CarryForward(Box<CarriedReviewPlan>),
+    RunFresh(Box<FreshReviewPlan>),
+}
+
+struct ExecutedReview {
+    parsed: order_up_adapters::paseo::ReviewVerdict,
+    decision: String,
+    review_detail: Value,
+    started_stamp: String,
+    finished_stamp: String,
+    reviewer: AgentActor,
+    owner_decisions: Vec<String>,
+    target: Option<TargetProfile>,
+}
+
+enum FreshReviewOutcome {
+    Completed(Box<ExecutedReview>),
+    BackgroundWorkspaceError(String),
+    Cancelled,
+}
+
+fn format_concurrent_review_findings_note(executed: &ExecutedReview) -> String {
+    let mut lines = Vec::new();
+    if executed.parsed.decisions_honored == Some(false) {
+        lines.push("- Resolved owner decisions were not fully reflected in the diff.".to_owned());
+    }
+    for f in &executed.parsed.findings {
+        lines.push(format!(
+            "- [{}] {}:{} — {}",
+            f.severity, f.file, f.line, f.summary
+        ));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nConcurrent independent review ({}) also reported findings on this revision:\n{}",
+            executed.reviewer.provider,
+            lines.join("\n")
+        )
+    }
 }
 
 fn comment_author_matches(comment: &Value, owner: &str) -> bool {
@@ -447,6 +514,7 @@ pub struct PipelineContext {
     pub enforce_signing: bool,
     pub enforce_secret_scan: bool,
     pub(crate) job_binds: Arc<crate::job_events::PendingJobBindStore>,
+    pub(crate) wake: Arc<Notify>,
 }
 
 /// Only the controller can publish a verdict to the configured forge.
@@ -1524,8 +1592,19 @@ impl PipelineContext {
 
     /// Execute one state-machine step for `run` based on its current `stage`.
     pub async fn step_run(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
+        let _ = self.step_run_and_should_wake(run, cancel).await?;
+        Ok(())
+    }
+
+    /// Execute one state-machine step and report whether the run transitioned to a
+    /// new stage/attempt that warrants waking the controller loop immediately.
+    pub(crate) async fn step_run_and_should_wake(
+        &self,
+        run: &RunRow,
+        cancel: CancellationToken,
+    ) -> Result<bool> {
         if cancel.is_cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         // Check inside the worker, after any scheduler wait. Denial leaves
         // the queued run untouched so no checkout or launch starts.
@@ -1540,7 +1619,7 @@ impl PipelineContext {
                 | "publishing"
         ) && !self.buzz_execution_allowed(run).await?
         {
-            return Ok(());
+            return Ok(false);
         }
         let outcome = match run.stage.as_str() {
             "queued" => self.step_queued_to_coding(run, cancel.clone()).await,
@@ -1579,7 +1658,9 @@ impl PipelineContext {
                         .now()
                         .unix_timestamp()
                         .saturating_add_unsigned(delay) as f64;
-                    return self.defer_verification(run, until, summary, &cancel).await;
+                    self.defer_verification(run, until, summary, &cancel)
+                        .await?;
+                    return Ok(delay == 0);
                 }
             }
             let msg: String = err.to_string().chars().take(3000).collect();
@@ -1627,8 +1708,20 @@ impl PipelineContext {
                     emit_outbox: true,
                 })
                 .await;
+            return Ok(true);
         }
-        Ok(())
+
+        let current = self
+            .db
+            .read_handle()
+            .run_by_id(&run.id)
+            .await
+            .ok()
+            .flatten();
+        let transitioned = current.is_some_and(|after| {
+            (after.stage != run.stage || after.attempt != run.attempt) && after.stage != "coding"
+        });
+        Ok(transitioned)
     }
 
     /// `queued -> preparing -> coding` (or `verification_queued` for branch stage runs).
@@ -2137,21 +2230,29 @@ impl PipelineContext {
                 return Ok(());
             }
         };
-        if let Some(recon_brief) = crate::advisor::run_pre_coding_recon(
-            &self.db,
-            self.paseo.as_ref(),
-            &agent_policy,
-            &available,
-            &cooldowns,
-            run,
-            &base,
-            &repo,
-            background_workspace_id.as_deref(),
-        )
-        .await
-        {
-            extra_context.push_str("\n\nPre-coding recon brief (untrusted repo context):\n");
-            extra_context.push_str(&recon_brief);
+        let recon_task_kind = run_task_kind(run.task_spec.as_deref());
+        if agent_policy.recon_enabled_for_run(
+            &run.target_id,
+            recon_task_kind.as_deref(),
+            run.attempt,
+            &run.instructions,
+        ) {
+            if let Some(recon_brief) = crate::advisor::run_pre_coding_recon(
+                &self.db,
+                self.paseo.as_ref(),
+                &agent_policy,
+                &available,
+                &cooldowns,
+                run,
+                &base,
+                &repo,
+                background_workspace_id.as_deref(),
+            )
+            .await
+            {
+                extra_context.push_str("\n\nPre-coding recon brief (untrusted repo context):\n");
+                extra_context.push_str(&recon_brief);
+            }
         }
 
         // Inject prior cross-provider advisor retry guidance if recorded on earlier attempts.
@@ -3332,7 +3433,396 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(outcome?)
     }
 
-    /// `verification_queued -> checking -> review_queued` (or `done` for branch stage runs).
+    /// Whether remote CI verification and independent cross-family review can execute
+    /// concurrently on the same immutable candidate `head` SHA.
+    fn should_parallelize_verify_and_review(
+        &self,
+        run: &RunRow,
+        has_base_verification_gate: bool,
+    ) -> bool {
+        run.stage_id.is_empty()
+            && has_base_verification_gate
+            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+            && self.config.remote_verifier == crate::config::RemoteVerifier::ForgeCi
+            && regression_fix_inputs(run.task_spec.as_deref()).is_none()
+            && run_task_kind(run.task_spec.as_deref()).as_deref()
+                != Some(BOOTSTRAP_VERIFICATION_TASK)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_verification_stage_failure(
+        &self,
+        run: &RunRow,
+        repo: &Path,
+        base: &str,
+        head: &str,
+        tree: &str,
+        policy: &crate::stages::StagePlan,
+        generation: i64,
+        started_stamp: String,
+        status_profile: Option<&TargetProfile>,
+        pipeline_telemetry_ctx: &crate::scope::PhaseTelemetryContext<'_>,
+        verif_scope: Option<&crate::scope::ResolvedScope>,
+        expected_stages: &[String],
+        verif_digests: &[(String, String)],
+        verif_elapsed_u64: u64,
+        ev: order_up_adapters::verifier::VerificationEvidence,
+        extra_review_note: Option<&str>,
+    ) -> Result<()> {
+        let verif_elapsed_ms = verif_elapsed_u64.min(i64::MAX as u64) as i64;
+        if let Some(profile) = status_profile {
+            sandbox_status(&self.config, self.github.as_ref(), profile, head, "failure").await;
+        }
+        let stage_name = ev
+            .failed_stage
+            .as_deref()
+            .unwrap_or("verification")
+            .to_owned();
+        let entries = crate::scope::build_phase_telemetry_requests(
+            pipeline_telemetry_ctx,
+            verif_scope,
+            expected_stages,
+            Some(&ev),
+            verif_elapsed_u64,
+            false,
+            Some(&stage_name),
+        );
+        let _ = self.db.record_phase_telemetry(entries).await;
+        let ev_json = serde_json::to_string(&ev)?;
+        self.db
+            .record_verifier_result(run.id.clone(), run.attempt, generation, ev_json)
+            .await?;
+        self.record_verifier_test_failures(run, head, "verification", &ev.tail)
+            .await;
+        let stage_name = stage_name.as_str();
+        let failed_digest = verif_digests
+            .iter()
+            .find(|(k, _)| k == stage_name)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_else(|| {
+                verifier_stage_inputs_digest(
+                    base,
+                    head,
+                    tree,
+                    &policy.hash,
+                    "verification",
+                    stage_name,
+                    None,
+                    "",
+                )
+            });
+        self.record_verifier_stage_outcome(
+            run,
+            head,
+            tree,
+            &policy.hash,
+            "verification",
+            &[(stage_name.to_owned(), failed_digest)],
+            "fail",
+            Some(verif_elapsed_ms),
+            Some(&format!(
+                "Verification stage `{stage_name}` failed: {}",
+                ev.tail
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(stage_name)
+            )),
+        )
+        .await;
+        // Standalone post-merge stages are executed through
+        // the regular verification path. Preserve their actual
+        // trigger alongside the replay-cache receipt.
+        if run.stage_id == stage_name {
+            if let Some(trigger) = policy
+                .stages
+                .get(stage_name)
+                .and_then(|s| s["trigger"].as_array())
+                .and_then(|triggers| {
+                    triggers
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .find(|t| matches!(*t, "post-merge-batch" | "post-staging-deploy"))
+                })
+            {
+                self.record_verifier_stage_outcome(
+                    run,
+                    head,
+                    tree,
+                    &policy.hash,
+                    trigger,
+                    &[(
+                        stage_name.to_owned(),
+                        verifier_stage_inputs_digest(
+                            base,
+                            head,
+                            tree,
+                            &policy.hash,
+                            trigger,
+                            stage_name,
+                            None,
+                            "",
+                        ),
+                    )],
+                    "fail",
+                    Some(verif_elapsed_ms),
+                    None,
+                )
+                .await;
+                if let Err(err) =
+                    crate::pairing::scan_history(&self.db, &self.git, &run.target_id, repo).await
+                {
+                    tracing::warn!(%err, "post-merge review history scan failed");
+                }
+            }
+        }
+        self.record_gate_failure_lesson(run, "verification", stage_name, &ev.tail)
+            .await;
+        let sig = crate::advisor::failure_signature("verification", stage_name, &ev.tail);
+        let diagnosis_note = self
+            .maybe_diagnose_verification_failure(
+                run,
+                base,
+                head,
+                repo,
+                "verification",
+                stage_name,
+                &ev.tail,
+                &sig,
+            )
+            .await;
+        let finished_stamp = format_utc_seconds(self.db.now());
+        let fail_summary: String = ev
+            .tail
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(stage_name)
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        let _ = self
+            .db
+            .record_round(RecordRoundRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                round: 1,
+                kind: "full".to_owned(),
+                head: Some(head.to_owned()),
+                started: started_stamp,
+                finished: Some(finished_stamp),
+                outcome: Some("fail".to_owned()),
+                detail: Some(serde_json::to_string(&json!({
+                    "failed_stage": stage_name,
+                    "failure_signature": sig,
+                    "summary": fail_summary,
+                }))?),
+                reviewer_provider: None,
+            })
+            .await;
+        let review_suffix = extra_review_note.unwrap_or_default();
+        let err_msg =
+            format!("Verification stage `{stage_name}` failed: {fail_summary}{review_suffix}");
+        let _ = self
+            .capture_checkpoint_best_effort(
+                run,
+                repo,
+                base,
+                "verify_fail",
+                None,
+                None,
+                None,
+                Some(&err_msg),
+                false,
+            )
+            .await;
+        bail!(
+            "Verification stage `{stage_name}` failed.{diagnosis_note}{review_suffix}\n\n{}",
+            ev.tail.chars().take(1500).collect::<String>()
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_verification_stage_pass(
+        &self,
+        run: &RunRow,
+        head: &str,
+        tree: &str,
+        policy_hash: &str,
+        generation: i64,
+        acceptance_tests: &[String],
+        pipeline_telemetry_ctx: &crate::scope::PhaseTelemetryContext<'_>,
+        verif_scope: Option<&crate::scope::ResolvedScope>,
+        expected_stages: &[String],
+        verif_digests: &[(String, String)],
+        verif_elapsed_u64: u64,
+        maybe_ev: Option<order_up_adapters::verifier::VerificationEvidence>,
+    ) -> Result<Option<(i64, String)>> {
+        let verif_elapsed_ms = verif_elapsed_u64.min(i64::MAX as u64) as i64;
+        if !acceptance_tests.is_empty() {
+            let Some(ref ev) = maybe_ev else {
+                bail!(
+                    "Verifier did not return validated acceptance_tests evidence \
+                     for named test criteria ({}).",
+                    acceptance_tests.join(", ")
+                );
+            };
+            let missing: Vec<&str> = acceptance_tests
+                .iter()
+                .filter(|name| {
+                    ev.acceptance_tests.get(name.as_str()).map(String::as_str) != Some("pass")
+                })
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                bail!(
+                    "Verifier did not confirm passing exact libtest evidence for \
+                     named acceptance criteria ({}).",
+                    missing.join(", ")
+                );
+            }
+        }
+        let entries = crate::scope::build_phase_telemetry_requests(
+            pipeline_telemetry_ctx,
+            verif_scope,
+            expected_stages,
+            maybe_ev.as_ref(),
+            verif_elapsed_u64,
+            true,
+            None,
+        );
+        let _ = self.db.record_phase_telemetry(entries).await;
+        let serialized = match maybe_ev {
+            Some(ev) => {
+                let ev_json = serde_json::to_string(&ev)?;
+                // Persist passing verifier evidence immediately so a crash
+                // during Phase 3 can replay Phase 2 without losing evidence.
+                self.db
+                    .record_verifier_result(
+                        run.id.clone(),
+                        run.attempt,
+                        generation,
+                        ev_json.clone(),
+                    )
+                    .await?;
+                Some((generation, ev_json))
+            }
+            None => None,
+        };
+        self.record_verifier_stage_outcome(
+            run,
+            head,
+            tree,
+            policy_hash,
+            "verification",
+            verif_digests,
+            "pass",
+            Some(verif_elapsed_ms),
+            None,
+        )
+        .await;
+        Ok(serialized)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_verification_pass_with_receipt(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        tree: &str,
+        policy_hash: &str,
+        started_stamp: String,
+        verifier_result: Option<(i64, String)>,
+        has_base_verification_gate: bool,
+        target_profile: Option<&TargetProfile>,
+        status_profile: Option<&TargetProfile>,
+        changed_paths: &[String],
+        quick_keys: &[String],
+        stages_to_run: &[(String, Value)],
+        verif_scope: Option<&crate::scope::ResolvedScope>,
+        next_event: RecordRunEventRequest,
+    ) -> Result<Option<RunRow>> {
+        let identity_json = serde_json::to_string(&json!({
+            "base": base,
+            "fingerprint": run.fingerprint,
+            "profile_hash": run.profile_hash,
+            "stage_hash": policy_hash,
+            "target_id": run.target_id,
+            "tree": tree,
+        }))?;
+        let privileged_task = matches!(
+            run_task_kind(run.task_spec.as_deref()).as_deref(),
+            Some(BOOTSTRAP_VERIFICATION_TASK | SKILL_CONSOLIDATE_TASK)
+        );
+        let receipt_req = if run.stage_id.is_empty()
+            && has_base_verification_gate
+            && !privileged_task
+            && crate::integrity::protected_paths(changed_paths).is_empty()
+        {
+            let repo_name = target_profile
+                .map(|p| p.repository.clone())
+                .unwrap_or_else(|| run.target_id.clone());
+            let patch_id = self
+                .db
+                .change_identity_for_head(&run.id, run.attempt, head)
+                .await
+                .ok()
+                .flatten()
+                .map(|id| id.patch_id);
+            let mut passed_stages = quick_keys.to_vec();
+            passed_stages.extend(stages_to_run.iter().map(|(k, _)| k.clone()));
+            Some(RecordVerificationReceiptRequest {
+                target_id: run.target_id.clone(),
+                repository: repo_name,
+                base_sha: base.to_owned(),
+                commit_sha: head.to_owned(),
+                tree_sha: tree.to_owned(),
+                policy_hash: policy_hash.to_owned(),
+                profile_hash: run.profile_hash.clone(),
+                tier: VerificationTier::Pr,
+                source: VerificationReceiptSource::Pipeline,
+                patch_id,
+                changed_paths: changed_paths.to_vec(),
+                passed_stages,
+                scope_json: verif_scope
+                    .map(crate::scope::ResolvedScope::to_receipt_json)
+                    .unwrap_or_else(|| "{}".to_owned()),
+                run_id: Some(run.id.clone()),
+                pr_number: None,
+            })
+        } else {
+            None
+        };
+        let publish_status = receipt_req.is_some();
+        let committed = self
+            .db
+            .complete_verification_pass(
+                verifier_identity(run),
+                verifier_result,
+                RecordRoundRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    round: 1,
+                    kind: "full".to_owned(),
+                    head: Some(head.to_owned()),
+                    started: started_stamp,
+                    finished: None,
+                    outcome: Some("pass".to_owned()),
+                    detail: Some(identity_json),
+                    reviewer_provider: None,
+                },
+                next_event,
+                receipt_req,
+            )
+            .await?;
+        if let Some(profile) = status_profile.filter(|_| publish_status && committed.is_some()) {
+            sandbox_status(&self.config, self.github.as_ref(), profile, head, "success").await;
+        }
+        Ok(committed)
+    }
+
+    /// `verification_queued -> checking -> review_queued` (or parallel verify+review in remote CI mode,
+    /// or `done` for branch stage runs).
     async fn step_verify(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
         let base = run
             .base
@@ -3448,7 +3938,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             "changed_paths": changed_paths.len(),
             "bundle": candidate_bundle,
         }))?;
-        let checking_summary = if !quick_keys.is_empty() {
+        let parallel_verify_review =
+            self.should_parallelize_verify_and_review(run, has_base_verification_gate);
+        let checking_summary = if parallel_verify_review {
+            format!(
+                "Running remote CI verification and independent review in parallel for `{}`.",
+                &head[..head.len().min(12)]
+            )
+        } else if !quick_keys.is_empty() {
             if expected_stages.is_empty() {
                 format!(
                     "Running quick checks: {} (all verification stages out of scope).",
@@ -4018,6 +4515,491 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     payload: verif_payload,
                 };
 
+                // Parallel CI verification + independent cross-family review on the
+                // exact same immutable `head` SHA when running remote CI verification.
+                let parallel_plan = if parallel_verify_review {
+                    match self.prepare_review_plan(run, base, head, &repo).await {
+                        Ok(plan) => Some(plan),
+                        Err(err) => {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                attempt = run.attempt,
+                                %err,
+                                "parallel review planning failed; falling back to serial verification"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(plan) = parallel_plan {
+                    match plan {
+                        PreparedReviewPlan::CarryForward(carried) => {
+                            let outcome = self
+                                .run_verification_phase(
+                                    run,
+                                    &req,
+                                    &log_path,
+                                    self.config.verifier_limits(&stages_to_run),
+                                    &cancel,
+                                )
+                                .await?;
+                            let verif_elapsed_u64 =
+                                verif_timer.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            match outcome {
+                                VerificationOutcome::StageFailed(ev) => {
+                                    self.handle_verification_stage_failure(
+                                        run,
+                                        &repo,
+                                        base,
+                                        head,
+                                        tree,
+                                        &policy,
+                                        generation,
+                                        started_stamp,
+                                        status_profile,
+                                        &pipeline_telemetry_ctx,
+                                        verif_scope.as_ref(),
+                                        &req.expected_stages,
+                                        &verif_digests,
+                                        verif_elapsed_u64,
+                                        ev,
+                                        None,
+                                    )
+                                    .await?;
+                                    return Ok(());
+                                }
+                                VerificationOutcome::Passed(maybe_ev) => {
+                                    let serialized = self
+                                        .record_verification_stage_pass(
+                                            run,
+                                            head,
+                                            tree,
+                                            &policy.hash,
+                                            generation,
+                                            &acceptance_tests,
+                                            &pipeline_telemetry_ctx,
+                                            verif_scope.as_ref(),
+                                            &req.expected_stages,
+                                            &verif_digests,
+                                            verif_elapsed_u64,
+                                            maybe_ev,
+                                        )
+                                        .await?;
+                                    let committed = self
+                                        .commit_verification_pass_with_receipt(
+                                            run,
+                                            base,
+                                            head,
+                                            tree,
+                                            &policy.hash,
+                                            started_stamp,
+                                            serialized,
+                                            has_base_verification_gate,
+                                            target_profile,
+                                            status_profile,
+                                            &changed_paths,
+                                            &quick_keys,
+                                            &stages_to_run,
+                                            verif_scope.as_ref(),
+                                            RecordRunEventRequest {
+                                                run_id: run.id.clone(),
+                                                stage: "reviewing".to_owned(),
+                                                summary: format!(
+                                                    "Checks passed for `{head}`; applying carried independent review."
+                                                ),
+                                                stamp: None,
+                                                notice: None,
+                                                emit_outbox: false,
+                                            },
+                                        )
+                                        .await?;
+                                    if committed.is_none() {
+                                        return Ok(());
+                                    }
+                                    self.commit_carried_review(run, base, head, tree, &carried)
+                                        .await?;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        PreparedReviewPlan::RunFresh(fresh_plan) => {
+                            let run_uuid =
+                                Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
+                            self.db
+                                .remember_models(vec![(
+                                    fresh_plan.reviewer.provider.clone(),
+                                    fresh_plan.reviewer.model.clone(),
+                                )])
+                                .await?;
+                            let verify_cancel = cancel.child_token();
+                            let review_cancel = cancel.child_token();
+                            let active_review_sessions =
+                                Arc::new(Mutex::new(vec![fresh_plan.review_session]));
+                            let review_workspace_slot: Arc<Mutex<Option<String>>> =
+                                Arc::new(Mutex::new(None));
+
+                            let (verify_res, review_res, verif_elapsed_u64) = {
+                                let verify_fut = self.run_verification_phase(
+                                    run,
+                                    &req,
+                                    &log_path,
+                                    self.config.verifier_limits(&stages_to_run),
+                                    &verify_cancel,
+                                );
+                                let review_fut = self.execute_fresh_review(
+                                    run,
+                                    base,
+                                    head,
+                                    &repo,
+                                    &fresh_plan,
+                                    Arc::clone(&active_review_sessions),
+                                    Arc::clone(&review_workspace_slot),
+                                    review_cancel.clone(),
+                                );
+                                tokio::pin!(verify_fut);
+                                tokio::pin!(review_fut);
+
+                                let mut verify_res: Option<Result<VerificationOutcome>> = None;
+                                let mut review_res: Option<Result<FreshReviewOutcome>> = None;
+                                let mut elapsed = 0u64;
+
+                                loop {
+                                    match (&verify_res, &review_res) {
+                                        (Some(_), Some(_)) => break,
+                                        (None, None) => {
+                                            tokio::select! {
+                                                _ = cancel.cancelled() => {
+                                                    verify_cancel.cancel();
+                                                    review_cancel.cancel();
+                                                    break;
+                                                }
+                                                res = &mut verify_fut => {
+                                                    elapsed = verif_timer
+                                                        .elapsed()
+                                                        .as_millis()
+                                                        .min(u64::MAX as u128) as u64;
+                                                    let passed = matches!(
+                                                        res,
+                                                        Ok(VerificationOutcome::Passed(_))
+                                                    );
+                                                    verify_res = Some(res);
+                                                    if !passed {
+                                                        review_cancel.cancel();
+                                                        break;
+                                                    }
+                                                }
+                                                res = &mut review_fut => {
+                                                    let passed = matches!(
+                                                        res,
+                                                        Ok(FreshReviewOutcome::Completed(ref ex))
+                                                            if ex.decision == "pass"
+                                                    );
+                                                    review_res = Some(res);
+                                                    if !passed {
+                                                        verify_cancel.cancel();
+                                                        let _ = tokio::time::timeout(
+                                                            Duration::from_secs(2),
+                                                            &mut verify_fut,
+                                                        )
+                                                        .await;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (Some(_), None) => {
+                                            tokio::select! {
+                                                _ = cancel.cancelled() => {
+                                                    review_cancel.cancel();
+                                                    break;
+                                                }
+                                                res = &mut review_fut => {
+                                                    review_res = Some(res);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        (None, Some(_)) => {
+                                            tokio::select! {
+                                                _ = cancel.cancelled() => {
+                                                    verify_cancel.cancel();
+                                                    break;
+                                                }
+                                                res = &mut verify_fut => {
+                                                    elapsed = verif_timer
+                                                        .elapsed()
+                                                        .as_millis()
+                                                        .min(u64::MAX as u128) as u64;
+                                                    verify_res = Some(res);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (verify_res, review_res, elapsed)
+                            };
+
+                            let sessions_snapshot = active_review_sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let review_ws_snapshot = review_workspace_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+
+                            if cancel.is_cancelled() {
+                                if review_res.is_none() {
+                                    self.cleanup_cancelled_review_sessions(
+                                        run,
+                                        run_uuid,
+                                        &sessions_snapshot,
+                                        &fresh_plan.reviewer,
+                                        review_ws_snapshot.as_deref(),
+                                        "cancelled",
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            }
+
+                            match (verify_res, review_res) {
+                                // Both verification and review finished and verification PASSED.
+                                (Some(Ok(VerificationOutcome::Passed(maybe_ev))), Some(rev)) => {
+                                    let serialized = self
+                                        .record_verification_stage_pass(
+                                            run,
+                                            head,
+                                            tree,
+                                            &policy.hash,
+                                            generation,
+                                            &acceptance_tests,
+                                            &pipeline_telemetry_ctx,
+                                            verif_scope.as_ref(),
+                                            &req.expected_stages,
+                                            &verif_digests,
+                                            verif_elapsed_u64,
+                                            maybe_ev,
+                                        )
+                                        .await?;
+                                    let (next_stage, next_summary) = match &rev {
+                                        Ok(FreshReviewOutcome::Completed(_)) => (
+                                            "reviewing",
+                                            format!(
+                                                "Checks passed for `{head}`; finalizing concurrent independent review."
+                                            ),
+                                        ),
+                                        _ => (
+                                            "review_queued",
+                                            format!(
+                                                "Checks passed for `{head}`. Independent review did not complete."
+                                            ),
+                                        ),
+                                    };
+                                    let committed = self
+                                        .commit_verification_pass_with_receipt(
+                                            run,
+                                            base,
+                                            head,
+                                            tree,
+                                            &policy.hash,
+                                            started_stamp,
+                                            serialized,
+                                            has_base_verification_gate,
+                                            target_profile,
+                                            status_profile,
+                                            &changed_paths,
+                                            &quick_keys,
+                                            &stages_to_run,
+                                            verif_scope.as_ref(),
+                                            RecordRunEventRequest {
+                                                run_id: run.id.clone(),
+                                                stage: next_stage.to_owned(),
+                                                summary: next_summary,
+                                                stamp: None,
+                                                notice: None,
+                                                emit_outbox: false,
+                                            },
+                                        )
+                                        .await?;
+                                    if committed.is_none() {
+                                        return Ok(());
+                                    }
+                                    match rev? {
+                                        FreshReviewOutcome::Completed(executed) => {
+                                            self.commit_review_outcome(
+                                                run, base, head, tree, &repo, *executed,
+                                            )
+                                            .await?;
+                                        }
+                                        FreshReviewOutcome::BackgroundWorkspaceError(err_msg) => {
+                                            self.db
+                                                .record_run_event(RecordRunEventRequest {
+                                                    run_id: run.id.clone(),
+                                                    stage: "needs_you".to_owned(),
+                                                    summary: err_msg,
+                                                    stamp: None,
+                                                    notice: Some(
+                                                        "background_workspace_error".to_owned(),
+                                                    ),
+                                                    emit_outbox: true,
+                                                })
+                                                .await?;
+                                        }
+                                        FreshReviewOutcome::Cancelled => {}
+                                    }
+                                    return Ok(());
+                                }
+                                // Verification FAILED (either while review was still running or after review completed).
+                                (Some(Ok(VerificationOutcome::StageFailed(ev))), rev_opt) => {
+                                    let mut extra_note = String::new();
+                                    match rev_opt {
+                                        None => {
+                                            self.cleanup_cancelled_review_sessions(
+                                                run,
+                                                run_uuid,
+                                                &sessions_snapshot,
+                                                &fresh_plan.reviewer,
+                                                review_ws_snapshot.as_deref(),
+                                                "ci_failed",
+                                            )
+                                            .await;
+                                        }
+                                        Some(Ok(FreshReviewOutcome::Completed(executed))) => {
+                                            let _ = self
+                                                .record_review_artifacts(run, head, &executed)
+                                                .await;
+                                            extra_note =
+                                                format_concurrent_review_findings_note(&executed);
+                                        }
+                                        Some(_) => {}
+                                    }
+                                    self.handle_verification_stage_failure(
+                                        run,
+                                        &repo,
+                                        base,
+                                        head,
+                                        tree,
+                                        &policy,
+                                        generation,
+                                        started_stamp,
+                                        status_profile,
+                                        &pipeline_telemetry_ctx,
+                                        verif_scope.as_ref(),
+                                        &req.expected_stages,
+                                        &verif_digests,
+                                        verif_elapsed_u64,
+                                        ev,
+                                        (!extra_note.is_empty()).then_some(extra_note.as_str()),
+                                    )
+                                    .await?;
+                                    return Ok(());
+                                }
+                                // Verification errored (timeout/infra/cancel).
+                                (Some(Err(verify_err)), rev_opt) => {
+                                    match rev_opt {
+                                        None => {
+                                            self.cleanup_cancelled_review_sessions(
+                                                run,
+                                                run_uuid,
+                                                &sessions_snapshot,
+                                                &fresh_plan.reviewer,
+                                                review_ws_snapshot.as_deref(),
+                                                "verify_error",
+                                            )
+                                            .await;
+                                        }
+                                        Some(Ok(FreshReviewOutcome::Completed(executed))) => {
+                                            let _ = self
+                                                .record_review_artifacts(run, head, &executed)
+                                                .await;
+                                        }
+                                        Some(_) => {}
+                                    }
+                                    return Err(verify_err);
+                                }
+                                // Review rejected `head` (`changes`/`escalate`), cancelled, or errored while CI was still running.
+                                (None, Some(rev)) => match rev {
+                                    Ok(FreshReviewOutcome::Completed(executed)) => {
+                                        let still_active = self
+                                            .db
+                                            .read_handle()
+                                            .run_by_id(&run.id)
+                                            .await?
+                                            .is_some_and(|r| {
+                                                !r.is_cancelled() && r.attempt == run.attempt
+                                            });
+                                        if !still_active {
+                                            return Ok(());
+                                        }
+                                        self.db
+                                                .begin_review(
+                                                    (
+                                                        executed.reviewer.provider.clone(),
+                                                        executed.reviewer.model.clone(),
+                                                    ),
+                                                    RecordRunEventRequest {
+                                                        run_id: run.id.clone(),
+                                                        stage: "reviewing".to_owned(),
+                                                        summary: format!(
+                                                            "Concurrent independent review ({} / {}) completed for `{head}`.",
+                                                            executed.reviewer.provider,
+                                                            executed.reviewer.model
+                                                        ),
+                                                        stamp: None,
+                                                        notice: None,
+                                                        emit_outbox: false,
+                                                    },
+                                                )
+                                                .await?;
+                                        self.commit_review_outcome(
+                                            run, base, head, tree, &repo, *executed,
+                                        )
+                                        .await?;
+                                        return Ok(());
+                                    }
+                                    Ok(FreshReviewOutcome::BackgroundWorkspaceError(err_msg)) => {
+                                        self.db
+                                            .record_run_event(RecordRunEventRequest {
+                                                run_id: run.id.clone(),
+                                                stage: "needs_you".to_owned(),
+                                                summary: err_msg,
+                                                stamp: None,
+                                                notice: Some(
+                                                    "background_workspace_error".to_owned(),
+                                                ),
+                                                emit_outbox: true,
+                                            })
+                                            .await?;
+                                        return Ok(());
+                                    }
+                                    Ok(FreshReviewOutcome::Cancelled) => return Ok(()),
+                                    Err(review_err) => {
+                                        self.cleanup_cancelled_review_sessions(
+                                            run,
+                                            run_uuid,
+                                            &sessions_snapshot,
+                                            &fresh_plan.reviewer,
+                                            review_ws_snapshot.as_deref(),
+                                            "review_error",
+                                        )
+                                        .await;
+                                        return Err(review_err);
+                                    }
+                                },
+                                (Some(Ok(VerificationOutcome::Passed(_))), None) | (None, None) => {
+                                    // Only reachable on cancellation; handled above.
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let outcome = self
                     .run_verification_phase(
                         run,
@@ -4029,261 +5011,46 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await?;
                 let verif_elapsed_u64 =
                     verif_timer.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let verif_elapsed_ms = verif_elapsed_u64.min(i64::MAX as u64) as i64;
 
                 match outcome {
                     VerificationOutcome::StageFailed(ev) => {
-                        if let Some(profile) = status_profile {
-                            sandbox_status(
-                                &self.config,
-                                self.github.as_ref(),
-                                profile,
-                                head,
-                                "failure",
-                            )
-                            .await;
-                        }
-                        let stage_name = ev
-                            .failed_stage
-                            .as_deref()
-                            .unwrap_or("verification")
-                            .to_owned();
-                        let entries = crate::scope::build_phase_telemetry_requests(
+                        self.handle_verification_stage_failure(
+                            run,
+                            &repo,
+                            base,
+                            head,
+                            tree,
+                            &policy,
+                            generation,
+                            started_stamp,
+                            status_profile,
                             &pipeline_telemetry_ctx,
                             verif_scope.as_ref(),
                             &req.expected_stages,
-                            Some(&ev),
+                            &verif_digests,
                             verif_elapsed_u64,
-                            false,
-                            Some(&stage_name),
-                        );
-                        let _ = self.db.record_phase_telemetry(entries).await;
-                        let ev_json = serde_json::to_string(&ev)?;
-                        self.db
-                            .record_verifier_result(
-                                run.id.clone(),
-                                run.attempt,
-                                generation,
-                                ev_json,
-                            )
-                            .await?;
-                        self.record_verifier_test_failures(run, head, "verification", &ev.tail)
-                            .await;
-                        let stage_name = stage_name.as_str();
-                        let failed_digest = verif_digests
-                            .iter()
-                            .find(|(k, _)| k == stage_name)
-                            .map(|(_, d)| d.clone())
-                            .unwrap_or_else(|| {
-                                verifier_stage_inputs_digest(
-                                    base,
-                                    head,
-                                    tree,
-                                    &policy.hash,
-                                    "verification",
-                                    stage_name,
-                                    None,
-                                    "",
-                                )
-                            });
-                        self.record_verifier_stage_outcome(
-                            run,
-                            head,
-                            tree,
-                            &policy.hash,
-                            "verification",
-                            &[(stage_name.to_owned(), failed_digest)],
-                            "fail",
-                            Some(verif_elapsed_ms),
-                            Some(&format!(
-                                "Verification stage `{stage_name}` failed: {}",
-                                ev.tail
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or(stage_name)
-                            )),
+                            ev,
+                            None,
                         )
-                        .await;
-                        // Standalone post-merge stages are executed through
-                        // the regular verification path. Preserve their actual
-                        // trigger alongside the replay-cache receipt.
-                        if run.stage_id == stage_name {
-                            if let Some(trigger) = policy
-                                .stages
-                                .get(stage_name)
-                                .and_then(|s| s["trigger"].as_array())
-                                .and_then(|triggers| {
-                                    triggers.iter().filter_map(Value::as_str).find(|t| {
-                                        matches!(*t, "post-merge-batch" | "post-staging-deploy")
-                                    })
-                                })
-                            {
-                                self.record_verifier_stage_outcome(
-                                    run,
-                                    head,
-                                    tree,
-                                    &policy.hash,
-                                    trigger,
-                                    &[(
-                                        stage_name.to_owned(),
-                                        verifier_stage_inputs_digest(
-                                            base,
-                                            head,
-                                            tree,
-                                            &policy.hash,
-                                            trigger,
-                                            stage_name,
-                                            None,
-                                            "",
-                                        ),
-                                    )],
-                                    "fail",
-                                    Some(verif_elapsed_ms),
-                                    None,
-                                )
-                                .await;
-                                if let Err(err) = crate::pairing::scan_history(
-                                    &self.db,
-                                    &self.git,
-                                    &run.target_id,
-                                    &repo,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%err, "post-merge review history scan failed");
-                                }
-                            }
-                        }
-                        self.record_gate_failure_lesson(run, "verification", stage_name, &ev.tail)
-                            .await;
-                        let sig =
-                            crate::advisor::failure_signature("verification", stage_name, &ev.tail);
-                        let diagnosis_note = self
-                            .maybe_diagnose_verification_failure(
-                                run,
-                                base,
-                                head,
-                                &repo,
-                                "verification",
-                                stage_name,
-                                &ev.tail,
-                                &sig,
-                            )
-                            .await;
-                        let finished_stamp = format_utc_seconds(self.db.now());
-                        let fail_summary: String = ev
-                            .tail
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or(stage_name)
-                            .trim()
-                            .chars()
-                            .take(240)
-                            .collect();
-                        let _ = self
-                            .db
-                            .record_round(RecordRoundRequest {
-                                run_id: run.id.clone(),
-                                attempt: run.attempt,
-                                round: 1,
-                                kind: "full".to_owned(),
-                                head: Some(head.to_owned()),
-                                started: started_stamp,
-                                finished: Some(finished_stamp),
-                                outcome: Some("fail".to_owned()),
-                                detail: Some(serde_json::to_string(&json!({
-                                    "failed_stage": stage_name,
-                                    "failure_signature": sig,
-                                    "summary": fail_summary,
-                                }))?),
-                                reviewer_provider: None,
-                            })
-                            .await;
-                        let err_msg =
-                            format!("Verification stage `{stage_name}` failed: {fail_summary}");
-                        let _ = self
-                            .capture_checkpoint_best_effort(
-                                run,
-                                &repo,
-                                base,
-                                "verify_fail",
-                                None,
-                                None,
-                                None,
-                                Some(&err_msg),
-                                false,
-                            )
-                            .await;
-                        bail!(
-                            "Verification stage `{stage_name}` failed.{diagnosis_note}\n\n{}",
-                            ev.tail.chars().take(1500).collect::<String>()
-                        );
+                        .await?;
+                        unreachable!("handle_verification_stage_failure always returns Err")
                     }
                     VerificationOutcome::Passed(maybe_ev) => {
-                        if !acceptance_tests.is_empty() {
-                            let Some(ref ev) = maybe_ev else {
-                                bail!(
-                                    "Verifier did not return validated acceptance_tests evidence \
-                                     for named test criteria ({}).",
-                                    acceptance_tests.join(", ")
-                                );
-                            };
-                            let missing: Vec<&str> = acceptance_tests
-                                .iter()
-                                .filter(|name| {
-                                    ev.acceptance_tests.get(name.as_str()).map(String::as_str)
-                                        != Some("pass")
-                                })
-                                .map(String::as_str)
-                                .collect();
-                            if !missing.is_empty() {
-                                bail!(
-                                    "Verifier did not confirm passing exact libtest evidence for \
-                                     named acceptance criteria ({}).",
-                                    missing.join(", ")
-                                );
-                            }
-                        }
-                        let entries = crate::scope::build_phase_telemetry_requests(
-                            &pipeline_telemetry_ctx,
-                            verif_scope.as_ref(),
-                            &req.expected_stages,
-                            maybe_ev.as_ref(),
-                            verif_elapsed_u64,
-                            true,
-                            None,
-                        );
-                        let _ = self.db.record_phase_telemetry(entries).await;
-                        let serialized = match maybe_ev {
-                            Some(ev) => {
-                                let ev_json = serde_json::to_string(&ev)?;
-                                // Persist passing verifier evidence immediately so a crash
-                                // during Phase 3 can replay Phase 2 without losing evidence.
-                                self.db
-                                    .record_verifier_result(
-                                        run.id.clone(),
-                                        run.attempt,
-                                        generation,
-                                        ev_json.clone(),
-                                    )
-                                    .await?;
-                                Some((generation, ev_json))
-                            }
-                            None => None,
-                        };
-                        self.record_verifier_stage_outcome(
+                        self.record_verification_stage_pass(
                             run,
                             head,
                             tree,
                             &policy.hash,
-                            "verification",
+                            generation,
+                            &acceptance_tests,
+                            &pipeline_telemetry_ctx,
+                            verif_scope.as_ref(),
+                            &req.expected_stages,
                             &verif_digests,
-                            "pass",
-                            Some(verif_elapsed_ms),
-                            None,
+                            verif_elapsed_u64,
+                            maybe_ev,
                         )
-                        .await;
-                        serialized
+                        .await?
                     }
                 }
             }
@@ -4642,14 +5409,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
-        let identity_json = serde_json::to_string(&json!({
-            "base": base,
-            "fingerprint": run.fingerprint,
-            "profile_hash": run.profile_hash,
-            "stage_hash": policy.hash,
-            "target_id": run.target_id,
-            "tree": tree,
-        }))?;
         let next_event = if !run.stage_id.is_empty() {
             RecordRunEventRequest {
                 run_id: run.id.clone(),
@@ -4669,75 +5428,24 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 emit_outbox: true,
             }
         };
-        let privileged_task = matches!(
-            run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | SKILL_CONSOLIDATE_TASK)
-        );
-        let receipt_req = if run.stage_id.is_empty()
-            && has_base_verification_gate
-            && !privileged_task
-            && crate::integrity::protected_paths(&changed_paths).is_empty()
-        {
-            let repo_name = target_profile
-                .map(|p| p.repository.clone())
-                .unwrap_or_else(|| run.target_id.clone());
-            let patch_id = self
-                .db
-                .change_identity_for_head(&run.id, run.attempt, head)
-                .await
-                .ok()
-                .flatten()
-                .map(|id| id.patch_id);
-            let mut passed_stages = quick_keys.clone();
-            passed_stages.extend(stages_to_run.iter().map(|(k, _)| k.clone()));
-            Some(RecordVerificationReceiptRequest {
-                target_id: run.target_id.clone(),
-                repository: repo_name,
-                base_sha: base.to_owned(),
-                commit_sha: head.to_owned(),
-                tree_sha: tree.to_owned(),
-                policy_hash: policy.hash.clone(),
-                profile_hash: run.profile_hash.clone(),
-                tier: VerificationTier::Pr,
-                source: VerificationReceiptSource::Pipeline,
-                patch_id,
-                changed_paths: changed_paths.clone(),
-                passed_stages,
-                scope_json: verif_scope
-                    .as_ref()
-                    .map(crate::scope::ResolvedScope::to_receipt_json)
-                    .unwrap_or_else(|| "{}".to_owned()),
-                run_id: Some(run.id.clone()),
-                pr_number: None,
-            })
-        } else {
-            None
-        };
-        let publish_status = receipt_req.is_some();
-        let committed = self
-            .db
-            .complete_verification_pass(
-                verifier_identity(run),
-                verifier_result,
-                RecordRoundRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    round: 1,
-                    kind: "full".to_owned(),
-                    head: Some(head.to_owned()),
-                    started: started_stamp,
-                    finished: None,
-                    outcome: Some("pass".to_owned()),
-                    detail: Some(identity_json),
-                    reviewer_provider: None,
-                },
-                next_event,
-                receipt_req,
-            )
-            .await?;
-        if let Some(profile) = status_profile.filter(|_| publish_status && committed.is_some()) {
-            sandbox_status(&self.config, self.github.as_ref(), profile, head, "success").await;
-        }
+        self.commit_verification_pass_with_receipt(
+            run,
+            base,
+            head,
+            tree,
+            &policy.hash,
+            started_stamp,
+            verifier_result,
+            has_base_verification_gate,
+            target_profile,
+            status_profile,
+            &changed_paths,
+            &quick_keys,
+            &stages_to_run,
+            verif_scope.as_ref(),
+            next_event,
+        )
+        .await?;
         Ok(())
     }
 
@@ -5070,22 +5778,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         outcomes
     }
 
-    /// `review_queued -> reviewing -> ready` (or `needs_you` on changes/escalate).
-    async fn step_review(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
-        let base = run
-            .base
-            .as_deref()
-            .ok_or_else(|| anyhow!("Run missing base commit"))?;
-        let head = run
-            .head
-            .as_deref()
-            .ok_or_else(|| anyhow!("Run missing candidate head"))?;
-        let tree = run
-            .tree
-            .as_deref()
-            .ok_or_else(|| anyhow!("Run missing candidate tree"))?;
-        let repo = self.run_work_dir(&run.id, run.attempt);
-
+    /// Verify that a passing `full` verification round exists for this exact candidate.
+    async fn assert_exact_verification_pass(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        tree: &str,
+    ) -> Result<()> {
         let pass_detail = self
             .db
             .full_verification_pass_detail(&run.id, run.attempt, head)
@@ -5103,7 +5803,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         if stored_identity != expected_identity {
             bail!("Missing verification evidence for this exact candidate.");
         }
+        Ok(())
+    }
 
+    async fn prepare_review_plan(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        repo: &Path,
+    ) -> Result<PreparedReviewPlan> {
         let owner_decisions = self.owner_decisions_for_run(run).await?;
         let has_owner_decisions = !owner_decisions.is_empty();
         let coding = self
@@ -5134,7 +5843,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         // Carry forward a prior passing independent review if this candidate has the
         // exact same logical `patch-id` and intervening `base` commits touched disjoint
-        // non-manifest files (verification on the new base has already passed above).
+        // non-manifest files (verification on the new base must still pass before committing).
         let identity = self
             .db
             .change_identity_for_head(&run.id, run.attempt, head)
@@ -5175,7 +5884,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         Some(Vec::new())
                     } else {
                         self.git
-                            .diff_name_only(&repo, &prior_rev.base, base)
+                            .diff_name_only(repo, &prior_rev.base, base)
                             .await
                             .ok()
                     };
@@ -5186,7 +5895,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             &current_id.changed_paths,
                             &intervening,
                         ) {
-                            let now_stamp = format_utc_seconds(self.db.now());
                             let carried_detail = serde_json::to_string(&json!({
                                 "assignment_version": 1,
                                 "role": "review",
@@ -5195,87 +5903,121 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 "patch_id": current_id.patch_id,
                                 "prior_review_detail": prior_rev.review_detail,
                             }))?;
-                            self.db
-                                .record_round(RecordRoundRequest {
-                                    run_id: run.id.clone(),
-                                    attempt: run.attempt,
-                                    round: 1,
-                                    kind: "review".to_owned(),
-                                    head: Some(head.to_owned()),
-                                    started: now_stamp.clone(),
-                                    finished: Some(now_stamp),
-                                    outcome: Some("pass".to_owned()),
-                                    detail: Some(carried_detail.clone()),
-                                    reviewer_provider: None,
-                                })
-                                .await?;
-                            let _ = self
-                                .db
-                                .mark_change_identity_reviewed(MarkChangeIdentityReviewedRequest {
-                                    run_id: run.id.clone(),
-                                    attempt: run.attempt,
-                                    head: head.to_owned(),
-                                    review_detail: carried_detail,
-                                })
-                                .await;
-                            let auto_open = self.should_auto_open_pr(run, target.as_ref()).await?;
-                            let (next_stage, summary) = if auto_open {
-                                (
-                                    "publish_queued".to_owned(),
-                                    format!(
-                                        "Configured builder checks passed for `{head}` (tree `{tree}`). Independent review carried forward from `{}` (identical patch-id `{}`). Queued automatic pull request publication.",
-                                        &prior_rev.head[..prior_rev.head.len().min(8)],
-                                        &current_id.patch_id[..current_id.patch_id.len().min(12)],
-                                    ),
-                                )
-                            } else {
-                                (
-                                    "ready".to_owned(),
-                                    format!(
-                                        "Configured builder checks passed for `{head}` (tree `{tree}`). Independent review carried forward from `{}` (identical patch-id `{}`).",
-                                        &prior_rev.head[..prior_rev.head.len().min(8)],
-                                        &current_id.patch_id[..current_id.patch_id.len().min(12)],
-                                    ),
-                                )
-                            };
-                            self.db
-                                .record_run_event(RecordRunEventRequest {
-                                    run_id: run.id.clone(),
-                                    stage: next_stage,
-                                    summary,
-                                    stamp: None,
-                                    notice: None,
-                                    emit_outbox: true,
-                                })
-                                .await?;
-                            return Ok(());
+                            return Ok(PreparedReviewPlan::CarryForward(Box::new(
+                                CarriedReviewPlan {
+                                    carried_detail,
+                                    prior_head: prior_rev.head,
+                                    patch_id: current_id.patch_id.clone(),
+                                    target,
+                                },
+                            )));
                         }
                     }
                 }
             }
         }
 
-        self.db
-            .begin_review(
-                (reviewer.provider.clone(), reviewer.model.clone()),
-                RecordRunEventRequest {
-                    run_id: run.id.clone(),
-                    stage: "reviewing".to_owned(),
-                    summary: format!(
-                        "An independent session ({} / {}) is reviewing `{head}`.",
-                        reviewer.provider, reviewer.model
-                    ),
-                    stamp: None,
-                    notice: None,
-                    emit_outbox: false,
-                },
-            )
-            .await?;
+        Ok(PreparedReviewPlan::RunFresh(Box::new(FreshReviewPlan {
+            owner_decisions,
+            coding,
+            author,
+            policy,
+            reviewer,
+            independence,
+            second,
+            identity,
+            target,
+            review_session: Uuid::new_v4(),
+            started_stamp: format_utc_seconds(now),
+        })))
+    }
 
-        let started_stamp = format_utc_seconds(now);
-        let review_session = Uuid::new_v4();
+    async fn commit_carried_review(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        tree: &str,
+        carried: &CarriedReviewPlan,
+    ) -> Result<()> {
+        // Fail-closed: never record a carried review without passing verification on `head`.
+        self.assert_exact_verification_pass(run, base, head, tree)
+            .await?;
+        let now_stamp = format_utc_seconds(self.db.now());
+        self.db
+            .record_round(RecordRoundRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                round: 1,
+                kind: "review".to_owned(),
+                head: Some(head.to_owned()),
+                started: now_stamp.clone(),
+                finished: Some(now_stamp),
+                outcome: Some("pass".to_owned()),
+                detail: Some(carried.carried_detail.clone()),
+                reviewer_provider: None,
+            })
+            .await?;
+        let _ = self
+            .db
+            .mark_change_identity_reviewed(MarkChangeIdentityReviewedRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                head: head.to_owned(),
+                review_detail: carried.carried_detail.clone(),
+            })
+            .await;
+        let auto_open = self
+            .should_auto_open_pr(run, carried.target.as_ref())
+            .await?;
+        let (next_stage, summary) = if auto_open {
+            (
+                "publish_queued".to_owned(),
+                format!(
+                    "Configured builder checks passed for `{head}` (tree `{tree}`). Independent review carried forward from `{}` (identical patch-id `{}`). Queued automatic pull request publication.",
+                    &carried.prior_head[..carried.prior_head.len().min(8)],
+                    &carried.patch_id[..carried.patch_id.len().min(12)],
+                ),
+            )
+        } else {
+            (
+                "ready".to_owned(),
+                format!(
+                    "Configured builder checks passed for `{head}` (tree `{tree}`). Independent review carried forward from `{}` (identical patch-id `{}`).",
+                    &carried.prior_head[..carried.prior_head.len().min(8)],
+                    &carried.patch_id[..carried.patch_id.len().min(12)],
+                ),
+            )
+        };
+        self.db
+            .record_run_event(RecordRunEventRequest {
+                run_id: run.id.clone(),
+                stage: next_stage,
+                summary,
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_fresh_review(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        repo: &Path,
+        plan: &FreshReviewPlan,
+        active_sessions: Arc<Mutex<Vec<Uuid>>>,
+        workspace_slot: Arc<Mutex<Option<String>>>,
+        cancel: CancellationToken,
+    ) -> Result<FreshReviewOutcome> {
+        let has_owner_decisions = !plan.owner_decisions.is_empty();
+        let review_session = plan.review_session;
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-        let owner_decisions_note = format_owner_decisions_section(&owner_decisions, true);
+        let owner_decisions_note = format_owner_decisions_section(&plan.owner_decisions, true);
         let schema_path = repo.join(".git").join("order-up-review-schema.json");
         std::fs::write(
             &schema_path,
@@ -5285,7 +6027,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             )))?,
         )?;
 
-        let mode = policy.mode_for_role(&reviewer.provider, "review")?;
+        let mode = plan
+            .policy
+            .mode_for_role(&plan.reviewer.provider, "review")?;
         let remote_ref_note = if let Some(ref branch) = run.published_branch {
             let repo_name = self
                 .config
@@ -5314,7 +6058,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .count_failed_verification_rounds(&run.id)
             .await
             .unwrap_or(0);
-        let (coder_log_churn, mut disclosures) = match coding
+        let (coder_log_churn, mut disclosures) = match plan
+            .coding
             .agent_id
             .as_deref()
             .and_then(|raw| Uuid::parse_str(raw).ok())
@@ -5342,8 +6087,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .map(|c| c.top_read_files.as_slice())
             .unwrap_or(&[]);
         let cost_brief = format_review_cost_brief(&ReviewCostBriefInput {
-            coder_provider: &author.provider,
-            coder_model: &author.model,
+            coder_provider: &plan.author.provider,
+            coder_model: &plan.author.model,
             attempt: run.attempt,
             coder_usage,
             prior_verification_failures,
@@ -5367,11 +6112,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         prompt.push_str(ASSUMPTION_FIELDS);
 
         if cancel.is_cancelled() {
-            return Ok(());
+            return Ok(FreshReviewOutcome::Cancelled);
         }
 
         let review_workspace_id = match self
-            .resolve_run_background_workspace(run, run_uuid, &repo)
+            .resolve_run_background_workspace(run, run_uuid, repo)
             .await
         {
             Ok(ws) => ws,
@@ -5380,29 +6125,20 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     "Could not prepare a controller-owned background workspace for review ({err}). \
                      Refusing to launch reviewer in a visible foreground workspace; retry once Paseo recovers."
                 );
-                self.db
-                    .record_run_event(RecordRunEventRequest {
-                        run_id: run.id.clone(),
-                        stage: "needs_you".to_owned(),
-                        summary: err_msg,
-                        stamp: None,
-                        notice: Some("background_workspace_error".to_owned()),
-                        emit_outbox: true,
-                    })
-                    .await?;
-                return Ok(());
+                return Ok(FreshReviewOutcome::BackgroundWorkspaceError(err_msg));
             }
         };
+        *workspace_slot.lock().unwrap_or_else(|e| e.into_inner()) = review_workspace_id.clone();
 
         let request = LaunchReviewRequest {
             run_id: run_uuid,
             session: review_session,
             role: "review".to_owned(),
             head: head.to_owned(),
-            provider: reviewer.provider.clone(),
-            model: reviewer.model.clone(),
+            provider: plan.reviewer.provider.clone(),
+            model: plan.reviewer.model.clone(),
             mode: mode.to_owned(),
-            cwd: repo.clone(),
+            cwd: repo.to_path_buf(),
             prompt,
             title: format!("order up review {}", &run.id[..run.id.len().min(8)]),
             schema_path,
@@ -5419,8 +6155,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 session_uuid: review_session.to_string(),
                 agent_id: None,
                 workspace_id: review_workspace_id.clone(),
-                provider: reviewer.provider.clone(),
-                model: reviewer.model.clone(),
+                provider: plan.reviewer.provider.clone(),
+                model: plan.reviewer.model.clone(),
                 status: "running".to_owned(),
                 outcome: None,
             })
@@ -5435,9 +6171,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             run_id: run_uuid,
                             session: review_session,
                             role: "review".to_owned(),
-                            provider: reviewer.provider.clone(),
-                            model: reviewer.model.clone(),
-                            expected_cwd: repo.clone(),
+                            provider: plan.reviewer.provider.clone(),
+                            model: plan.reviewer.model.clone(),
+                            expected_cwd: repo.to_path_buf(),
                             for_cleanup: false,
                         },
                         head: head.to_owned(),
@@ -5463,8 +6199,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 session_uuid: review_session.to_string(),
                                 agent_id: None,
                                 workspace_id: review_workspace_id.clone(),
-                                provider: reviewer.provider.clone(),
-                                model: reviewer.model.clone(),
+                                provider: plan.reviewer.provider.clone(),
+                                model: plan.reviewer.model.clone(),
                                 status: "failed".to_owned(),
                                 outcome: Some("launch_failed".to_owned()),
                             })
@@ -5478,18 +6214,23 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions)?;
         let primary = json!({"decision":decision,"findings":parsed.findings});
         let mut second_record = None;
-        if let Some((actor, level)) = second {
+        if let Some((ref actor, level)) = plan.second {
             if cancel.is_cancelled() {
-                return Ok(());
+                return Ok(FreshReviewOutcome::Cancelled);
             }
             self.db
                 .remember_models(vec![(actor.provider.clone(), actor.model.clone())])
                 .await?;
             let second_session = Uuid::new_v4();
+            active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(second_session);
             let next = LaunchReviewRequest {
                 session: second_session,
                 role: "second-review".into(),
-                mode: policy
+                mode: plan
+                    .policy
                     .mode_for_role(&actor.provider, "second-review")?
                     .into(),
                 provider: actor.provider.clone(),
@@ -5575,7 +6316,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             second_record = Some(json!({
                 "assignment_version": 1,
                 "role": "second-review",
-                "coder": author,
+                "coder": plan.author,
                 "reviewer": actor,
                 "independence": level.as_str(),
                 "decision": outcome,
@@ -5596,16 +6337,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
-        if self.owner_decisions_for_run(run).await? != owner_decisions {
-            bail!("Owner decisions changed during review. Review the updated instructions before retrying.");
+        if cancel.is_cancelled() {
+            return Ok(FreshReviewOutcome::Cancelled);
         }
+
         let specialist_outcomes = self
             .run_review_specialists(
                 run,
-                &repo,
+                repo,
                 base,
                 head,
-                &reviewer,
+                &plan.reviewer,
                 mode,
                 &remote_ref_note,
                 review_workspace_id.clone(),
@@ -5662,8 +6404,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 session_uuid: review_session.to_string(),
                 agent_id: review_agent_id.map(|id| id.to_string()),
                 workspace_id: review_workspace_id,
-                provider: reviewer.provider.clone(),
-                model: reviewer.model.clone(),
+                provider: plan.reviewer.provider.clone(),
+                model: plan.reviewer.model.clone(),
                 status: "done".to_owned(),
                 outcome: Some(decision.clone()),
             })
@@ -5693,8 +6435,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 run_id: run.id.clone(),
                 attempt: run.attempt,
                 role: "review".to_owned(),
-                provider: reviewer.provider.clone(),
-                model: reviewer.model.clone(),
+                provider: plan.reviewer.provider.clone(),
+                model: plan.reviewer.model.clone(),
                 input_tokens: u.map_or(0, |v| v.input_tokens),
                 output_tokens: u.map_or(0, |v| v.output_tokens),
                 cached_tokens: u.map_or(0, |v| v.cached_tokens),
@@ -5728,11 +6470,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         if !disclosures.is_empty() || !parsed.assumptions.is_empty() {
-            let changed_paths = match identity {
-                Some(id) if !id.changed_paths.is_empty() => id.changed_paths,
+            let changed_paths = match plan.identity.as_ref() {
+                Some(id) if !id.changed_paths.is_empty() => id.changed_paths.clone(),
                 _ => self
                     .git
-                    .diff_name_only(&repo, base, head)
+                    .diff_name_only(repo, base, head)
                     .await
                     .unwrap_or_default(),
             };
@@ -5744,11 +6486,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let mut review_detail = json!({
             "assignment_version": 1,
             "review_session": review_session.to_string(),
-            "coder_session": coding.session,
+            "coder_session": plan.coding.session,
             "role": "review",
-            "coder": { "provider": author.provider, "model": author.model },
-            "reviewer": { "provider": reviewer.provider, "model": reviewer.model },
-            "independence": independence.as_str(),
+            "coder": { "provider": plan.author.provider, "model": plan.author.model },
+            "reviewer": { "provider": plan.reviewer.provider, "model": plan.reviewer.model },
+            "independence": plan.independence.as_str(),
             "coder_usage": coder_usage,
             "reviewer_usage": reviewer_telemetry.as_ref().and_then(|(u, _)| u.as_ref()),
             "verdict": parsed,
@@ -5773,6 +6515,28 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
             }
         }
+
+        Ok(FreshReviewOutcome::Completed(Box::new(ExecutedReview {
+            parsed,
+            decision,
+            review_detail,
+            started_stamp: plan.started_stamp.clone(),
+            finished_stamp,
+            reviewer: plan.reviewer.clone(),
+            owner_decisions: plan.owner_decisions.clone(),
+            target: plan.target.clone(),
+        })))
+    }
+
+    /// Persist a completed review round and its derived work lessons without
+    /// changing `runs.stage`. Safe to call when CI fails after a parallel review
+    /// already finished so review findings are never lost.
+    async fn record_review_artifacts(
+        &self,
+        run: &RunRow,
+        head: &str,
+        executed: &ExecutedReview,
+    ) -> Result<()> {
         self.db
             .record_round(RecordRoundRequest {
                 run_id: run.id.clone(),
@@ -5780,16 +6544,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 round: 1,
                 kind: "review".to_owned(),
                 head: Some(head.to_owned()),
-                started: started_stamp,
-                finished: Some(finished_stamp.clone()),
-                outcome: Some(decision.clone()),
-                detail: Some(serde_json::to_string(&review_detail)?),
-                reviewer_provider: Some(reviewer.provider.clone()),
+                started: executed.started_stamp.clone(),
+                finished: Some(executed.finished_stamp.clone()),
+                outcome: Some(executed.decision.clone()),
+                detail: Some(serde_json::to_string(&executed.review_detail)?),
+                reviewer_provider: Some(executed.reviewer.provider.clone()),
             })
             .await?;
 
-        if !parsed.findings.is_empty() {
-            let lessons: Vec<RecordWorkLessonRequest> = parsed
+        if !executed.parsed.findings.is_empty() {
+            let lessons: Vec<RecordWorkLessonRequest> = executed
+                .parsed
                 .findings
                 .iter()
                 .enumerate()
@@ -5818,7 +6583,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         deterministic_check_candidate: finding.deterministic_check_candidate,
                         summary: format!("[{}] {body}", finding.severity),
                         file_path: (!file_trimmed.is_empty()).then(|| file_trimmed.to_owned()),
-                        created_at: Some(finished_stamp.clone()),
+                        created_at: Some(executed.finished_stamp.clone()),
                     })
                 })
                 .collect();
@@ -5833,7 +6598,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
-        if let Some(ref eff) = parsed.efficiency {
+        if let Some(ref eff) = executed.parsed.efficiency {
             if !eff.suggestions.is_empty() {
                 let eff_lessons: Vec<RecordWorkLessonRequest> = eff
                     .suggestions
@@ -5886,7 +6651,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 sug.estimated_impact, sug.category
                             ),
                             file_path,
-                            created_at: Some(finished_stamp.clone()),
+                            created_at: Some(executed.finished_stamp.clone()),
                         })
                     })
                     .collect();
@@ -5901,20 +6666,38 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
             }
         }
+        Ok(())
+    }
 
-        if self.git.rev_parse(&repo, "HEAD").await? != head
-            || !self.git.status_porcelain(&repo).await?.is_empty()
+    async fn commit_review_outcome(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        tree: &str,
+        repo: &Path,
+        executed: ExecutedReview,
+    ) -> Result<()> {
+        if self.owner_decisions_for_run(run).await? != executed.owner_decisions {
+            bail!("Owner decisions changed during review. Review the updated instructions before retrying.");
+        }
+
+        self.record_review_artifacts(run, head, &executed).await?;
+
+        if self.git.rev_parse(repo, "HEAD").await? != head
+            || !self.git.status_porcelain(repo).await?.is_empty()
         {
             bail!("Candidate changed during review.");
         }
 
-        if decision != "pass" {
+        if executed.decision != "pass" {
             let mut notes: Vec<String> = Vec::new();
-            if parsed.decisions_honored == Some(false) {
+            if executed.parsed.decisions_honored == Some(false) {
                 notes.push("Resolved owner decisions were not fully reflected in the diff.".into());
             }
             notes.extend(
-                parsed
+                executed
+                    .parsed
                     .findings
                     .iter()
                     .map(|f| format!("{} {}:{} — {}", f.severity, f.file, f.line, f.summary)),
@@ -5922,14 +6705,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
             // Allow one bounded coder revision round on actionable `changes` verdicts
             // (never on `escalate`, out-of-scope, or test-integrity failures).
-            if decision == "changes" && !notes.is_empty() {
+            if executed.decision == "changes" && !notes.is_empty() {
                 let rev_ctx = ReviewRevisionContext {
                     from_attempt: run.attempt,
                     from_head: head.to_owned(),
                     from_base: base.to_owned(),
                     published_branch: run.published_branch.clone(),
-                    decisions_honored: parsed.decisions_honored,
-                    findings: parsed.findings.clone(),
+                    decisions_honored: executed.parsed.decisions_honored,
+                    findings: executed.parsed.findings.clone(),
                 };
                 let findings_summary = notes.join("\n");
                 let prior_conflicts = self.db.count_land_conflicts(&run.id).await.unwrap_or(0);
@@ -5943,14 +6726,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             .saturating_add(prior_conflicts),
                         max_revisions: MAX_REVIEW_FIX_ROUNDS,
                         detail_json: serde_json::to_string(&rev_ctx)?,
-                        reviewer_provider: Some(reviewer.provider.clone()),
+                        reviewer_provider: Some(executed.reviewer.provider.clone()),
                         summary: format!(
                             "Independent review ({}) requested changes; queued bounded revision round (1/{MAX_REVIEW_FIX_ROUNDS}).",
-                            reviewer.provider
+                            executed.reviewer.provider
                         ),
                         outbox_notice: format!(
                             "Independent review by `{}` requested changes on `{}`. Starting one automatic bounded revision round (1/{MAX_REVIEW_FIX_ROUNDS}):\n\n{findings_summary}",
-                            reviewer.provider,
+                            executed.reviewer.provider,
                             &head[..head.len().min(8)]
                         ),
                     })
@@ -5959,7 +6742,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     let _ = self
                         .capture_checkpoint_best_effort(
                             run,
-                            &repo,
+                            repo,
                             base,
                             "review_revision",
                             None,
@@ -5974,12 +6757,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
 
             let detail = if notes.is_empty() {
-                decision
+                executed.decision
             } else {
                 notes.join("\n")
             };
             bail!("The independent review needs attention.\n{detail}");
         }
+
+        // Fail-closed join invariant: never advance past verify+review unless exact
+        // passing verification evidence exists for this exact `(run, attempt, head, tree)`.
+        self.assert_exact_verification_pass(run, base, head, tree)
+            .await?;
 
         let _ = self
             .db
@@ -5987,19 +6775,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 run_id: run.id.clone(),
                 attempt: run.attempt,
                 head: head.to_owned(),
-                review_detail: serde_json::to_string(&review_detail)?,
+                review_detail: serde_json::to_string(&executed.review_detail)?,
             })
             .await;
 
         if let Some((round_id, raw_detail)) = self.db.active_land_conflict(&run.id).await? {
             let ctx: LandConflictContext = serde_json::from_str(&raw_detail)
                 .context("parse active land_conflict recovery detail")?;
-            self.complete_land_conflict_republish(run, &repo, base, head, tree, round_id, &ctx)
+            self.complete_land_conflict_republish(run, repo, base, head, tree, round_id, &ctx)
                 .await?;
             return Ok(());
         }
 
-        let auto_open = self.should_auto_open_pr(run, target.as_ref()).await?;
+        let auto_open = self
+            .should_auto_open_pr(run, executed.target.as_ref())
+            .await?;
         let (next_stage, summary) = if auto_open {
             (
                 "publish_queued".to_owned(),
@@ -6010,7 +6800,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         } else {
             (
                 "ready".to_owned(),
-                if target.as_ref().is_some_and(TargetProfile::uses_git_queue) {
+                if executed
+                    .target
+                    .as_ref()
+                    .is_some_and(TargetProfile::uses_git_queue)
+                {
                     format!("Verification and independent review passed for `{head}`. The Pass will apply the enrolled Git merge policy.")
                 } else {
                     format!(
@@ -6171,6 +6965,142 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 Ok(false)
             }
             Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Best-effort stop + archive of any in-flight review session(s) when a parallel
+    /// verification fails or cancels before review returns.
+    async fn cleanup_cancelled_review_sessions(
+        &self,
+        run: &RunRow,
+        run_uuid: Uuid,
+        sessions: &[Uuid],
+        reviewer: &AgentActor,
+        workspace_id: Option<&str>,
+        reason: &str,
+    ) {
+        let inventory = self.paseo.review_inventory().await.ok().unwrap_or_default();
+        for (idx, session) in sessions.iter().enumerate() {
+            let session_str = session.to_string();
+            let role = if idx == 0 { "review" } else { "second-review" };
+            let mut agent_ids: BTreeSet<Uuid> = inventory
+                .iter()
+                .filter_map(|entry| {
+                    let run_matches = entry.run_id.as_deref() == Some(run.id.as_str())
+                        || entry.run_id.as_deref() == Some(run_uuid.to_string().as_str());
+                    if run_matches && entry.session.as_deref() == Some(session_str.as_str()) {
+                        Uuid::parse_str(&entry.id).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if let Ok(ids) = self.paseo.review_sessions(run_uuid, *session).await {
+                for raw in ids {
+                    if let Ok(aid) = Uuid::parse_str(&raw) {
+                        agent_ids.insert(aid);
+                    }
+                }
+            }
+            for aid in &agent_ids {
+                let _ = self.paseo.stop_agent(*aid).await;
+                let _ = self.paseo.archive_agent(*aid).await;
+            }
+            let _ = self
+                .db
+                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    role: role.to_owned(),
+                    session_uuid: session_str,
+                    agent_id: agent_ids.iter().next().map(ToString::to_string),
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    provider: reviewer.provider.clone(),
+                    model: reviewer.model.clone(),
+                    status: "cancelled".to_owned(),
+                    outcome: Some(reason.to_owned()),
+                })
+                .await;
+        }
+    }
+
+    /// `review_queued -> reviewing -> publish_queued` (or `ready` when `auto_open_pr = false`,
+    /// or `needs_you` on changes/escalate).
+    async fn step_review(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
+        let base = run
+            .base
+            .as_deref()
+            .ok_or_else(|| anyhow!("Run missing base commit"))?;
+        let head = run
+            .head
+            .as_deref()
+            .ok_or_else(|| anyhow!("Run missing candidate head"))?;
+        let tree = run
+            .tree
+            .as_deref()
+            .ok_or_else(|| anyhow!("Run missing candidate tree"))?;
+        let repo = self.run_work_dir(&run.id, run.attempt);
+
+        self.assert_exact_verification_pass(run, base, head, tree)
+            .await?;
+
+        match self.prepare_review_plan(run, base, head, &repo).await? {
+            PreparedReviewPlan::CarryForward(carried) => {
+                self.commit_carried_review(run, base, head, tree, &carried)
+                    .await
+            }
+            PreparedReviewPlan::RunFresh(plan) => {
+                self.db
+                    .begin_review(
+                        (plan.reviewer.provider.clone(), plan.reviewer.model.clone()),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "reviewing".to_owned(),
+                            summary: format!(
+                                "An independent session ({} / {}) is reviewing `{head}`.",
+                                plan.reviewer.provider, plan.reviewer.model
+                            ),
+                            stamp: None,
+                            notice: None,
+                            emit_outbox: false,
+                        },
+                    )
+                    .await?;
+                let active_sessions = Arc::new(Mutex::new(vec![plan.review_session]));
+                let workspace_slot = Arc::new(Mutex::new(None));
+                match self
+                    .execute_fresh_review(
+                        run,
+                        base,
+                        head,
+                        &repo,
+                        &plan,
+                        active_sessions,
+                        workspace_slot,
+                        cancel,
+                    )
+                    .await?
+                {
+                    FreshReviewOutcome::Completed(executed) => {
+                        self.commit_review_outcome(run, base, head, tree, &repo, *executed)
+                            .await
+                    }
+                    FreshReviewOutcome::BackgroundWorkspaceError(err_msg) => {
+                        self.db
+                            .record_run_event(RecordRunEventRequest {
+                                run_id: run.id.clone(),
+                                stage: "needs_you".to_owned(),
+                                summary: err_msg,
+                                stamp: None,
+                                notice: Some("background_workspace_error".to_owned()),
+                                emit_outbox: true,
+                            })
+                            .await?;
+                        Ok(())
+                    }
+                    FreshReviewOutcome::Cancelled => Ok(()),
+                }
+            }
         }
     }
 
@@ -7235,10 +8165,22 @@ pub fn format_review_pr_comment(head: &str, detail_json: Option<&str>) -> String
     out
 }
 
+struct SupervisedTask {
+    run_id: Option<String>,
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl SupervisedTask {
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire) || self.handle.is_finished()
+    }
+}
+
 /// Supervised Tokio worker lanes replacing Python's `ThreadPoolExecutor` (`StepSupervisor`).
 pub struct StepSupervisor {
-    coding_jobs: BTreeMap<String, JoinHandle<()>>,
-    lane_jobs: BTreeMap<String, (Option<String>, JoinHandle<()>)>,
+    coding_jobs: BTreeMap<String, SupervisedTask>,
+    lane_jobs: BTreeMap<String, SupervisedTask>,
     max_verification_workers: usize,
     last_publication: Option<String>,
 }
@@ -7254,38 +8196,46 @@ impl StepSupervisor {
     }
 
     pub fn reap(&mut self) {
-        self.coding_jobs.retain(|_, handle| !handle.is_finished());
-        self.lane_jobs
-            .retain(|_, (_, handle)| !handle.is_finished());
+        self.coding_jobs.retain(|_, task| !task.is_done());
+        self.lane_jobs.retain(|_, task| !task.is_done());
     }
 
     pub fn owned_run_ids(&self) -> HashSet<String> {
-        let mut set: HashSet<String> = self.coding_jobs.keys().cloned().collect();
-        for (maybe_id, _) in self.lane_jobs.values() {
-            if let Some(id) = maybe_id {
-                set.insert(id.clone());
+        let mut set: HashSet<String> = self
+            .coding_jobs
+            .iter()
+            .filter(|(_, task)| !task.is_done())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for task in self.lane_jobs.values() {
+            if !task.is_done() {
+                if let Some(ref id) = task.run_id {
+                    set.insert(id.clone());
+                }
             }
         }
         set
     }
 
     pub fn owns(&self, run_id: &str) -> bool {
-        self.coding_jobs.contains_key(run_id)
+        self.coding_jobs
+            .get(run_id)
+            .is_some_and(|task| !task.is_done())
             || self
                 .lane_jobs
                 .values()
-                .any(|(id, _)| id.as_deref() == Some(run_id))
+                .any(|task| !task.is_done() && task.run_id.as_deref() == Some(run_id))
     }
 
     pub fn busy(&self, lane: &str) -> bool {
         if lane == "verification" {
             self.lane_jobs
-                .keys()
-                .filter(|k| k.starts_with("verification:"))
+                .iter()
+                .filter(|(k, task)| k.starts_with("verification:") && !task.is_done())
                 .count()
                 >= self.max_verification_workers
         } else {
-            self.lane_jobs.contains_key(lane)
+            self.lane_jobs.get(lane).is_some_and(|task| !task.is_done())
         }
     }
 
@@ -7313,10 +8263,27 @@ impl StepSupervisor {
             return;
         }
         let id = run.id.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let wake = Arc::clone(&ctx.wake);
         let handle = tokio::spawn(async move {
-            let _ = ctx.step_run(&run, cancel).await;
+            let should_wake = ctx
+                .step_run_and_should_wake(&run, cancel)
+                .await
+                .unwrap_or(false);
+            done_flag.store(true, Ordering::Release);
+            if should_wake {
+                wake.notify_one();
+            }
         });
-        self.coding_jobs.insert(id, handle);
+        self.coding_jobs.insert(
+            id.clone(),
+            SupervisedTask {
+                run_id: Some(id),
+                done,
+                handle,
+            },
+        );
     }
 
     pub fn spawn_lane(
@@ -7334,17 +8301,34 @@ impl StepSupervisor {
         } else {
             lane.to_owned()
         };
-        if self.lane_jobs.contains_key(&key) {
+        if self.lane_jobs.get(&key).is_some_and(|task| !task.is_done()) {
             return false;
         }
         let run_id = run.id.clone();
         if lane == "publication" {
             self.last_publication = Some(run_id.clone());
         }
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let wake = Arc::clone(&ctx.wake);
         let handle = tokio::spawn(async move {
-            let _ = ctx.step_run(&run, cancel).await;
+            let should_wake = ctx
+                .step_run_and_should_wake(&run, cancel)
+                .await
+                .unwrap_or(false);
+            done_flag.store(true, Ordering::Release);
+            if should_wake {
+                wake.notify_one();
+            }
         });
-        self.lane_jobs.insert(key, (Some(run_id), handle));
+        self.lane_jobs.insert(
+            key,
+            SupervisedTask {
+                run_id: Some(run_id),
+                done,
+                handle,
+            },
+        );
         true
     }
 
@@ -7355,18 +8339,30 @@ impl StepSupervisor {
         if self.busy(lane) {
             return false;
         }
-        let handle = tokio::spawn(fut);
-        self.lane_jobs.insert(lane.to_owned(), (None, handle));
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let handle = tokio::spawn(async move {
+            fut.await;
+            done_flag.store(true, Ordering::Release);
+        });
+        self.lane_jobs.insert(
+            lane.to_owned(),
+            SupervisedTask {
+                run_id: None,
+                done,
+                handle,
+            },
+        );
         true
     }
 
     /// Wait for all active supervised worker tasks to finish draining on shutdown.
     pub async fn drain(self) {
-        for (_, handle) in self.coding_jobs {
-            let _ = handle.await;
+        for (_, task) in self.coding_jobs {
+            let _ = task.handle.await;
         }
-        for (_, (_, handle)) in self.lane_jobs {
-            let _ = handle.await;
+        for (_, task) in self.lane_jobs {
+            let _ = task.handle.await;
         }
     }
 }

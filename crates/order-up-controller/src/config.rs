@@ -1130,8 +1130,16 @@ impl AdvisorRoutingPolicy {
     }
 }
 
+/// Default minimum instruction length (in characters) required to run pre-coding
+/// recon on attempt 1 when `run_on_small_first_attempt` is `false`.
+pub const DEFAULT_RECON_MIN_INSTRUCTIONS_CHARS: usize = 600;
+
+fn default_recon_min_instructions_chars() -> usize {
+    DEFAULT_RECON_MIN_INSTRUCTIONS_CHARS
+}
+
 /// Policy controlling opt-in fast read-only pre-coding reconnaissance (`LAB-124`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconRoutingPolicy {
     #[serde(default)]
     pub enabled: bool,
@@ -1141,6 +1149,28 @@ pub struct ReconRoutingPolicy {
     /// Optional work/task kind allow-list (empty = all kinds when `enabled = true`).
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// Opt-in to running pre-coding recon on straightforward first-attempt runs
+    /// whose instructions are shorter than `min_first_attempt_instructions_chars`.
+    /// Defaults to `false` so small first-attempt runs skip the extra 15-45s LLM turn
+    /// while retries (`attempt > 1`) and larger tasks still get recon.
+    #[serde(default)]
+    pub run_on_small_first_attempt: bool,
+    /// Minimum instruction character count required to run pre-coding recon on
+    /// attempt 1 when `run_on_small_first_attempt` is `false`.
+    #[serde(default = "default_recon_min_instructions_chars")]
+    pub min_first_attempt_instructions_chars: usize,
+}
+
+impl Default for ReconRoutingPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            targets: Vec::new(),
+            kinds: Vec::new(),
+            run_on_small_first_attempt: false,
+            min_first_attempt_instructions_chars: DEFAULT_RECON_MIN_INSTRUCTIONS_CHARS,
+        }
+    }
 }
 
 impl ReconRoutingPolicy {
@@ -1160,6 +1190,27 @@ impl ReconRoutingPolicy {
             }
         }
         true
+    }
+
+    /// Whether pre-coding recon should run for a specific attempt and instruction size.
+    ///
+    /// Small first-attempt tasks skip recon by default (`run_on_small_first_attempt = false`)
+    /// to avoid 15-45s of extra LLM turn overhead on straightforward tasks; retries
+    /// (`attempt > 1`) and large/complex tasks still run recon.
+    pub fn applies_to_run(
+        &self,
+        target_id: &str,
+        task_kind: Option<&str>,
+        attempt: i64,
+        instructions: &str,
+    ) -> bool {
+        if !self.applies_to(target_id, task_kind) {
+            return false;
+        }
+        if self.run_on_small_first_attempt || attempt > 1 {
+            return true;
+        }
+        instructions.trim().chars().count() >= self.min_first_attempt_instructions_chars
     }
 }
 
@@ -1878,6 +1929,20 @@ impl AgentPolicy {
             .is_some_and(|p| p.applies_to(target_id, task_kind))
     }
 
+    /// Whether optional pre-coding fast reconnaissance should execute for a specific run
+    /// (gating out small first-attempt runs unless `run_on_small_first_attempt` is set).
+    pub fn recon_enabled_for_run(
+        &self,
+        target_id: &str,
+        task_kind: Option<&str>,
+        attempt: i64,
+        instructions: &str,
+    ) -> bool {
+        self.recon_policy
+            .as_ref()
+            .is_some_and(|p| p.applies_to_run(target_id, task_kind, attempt, instructions))
+    }
+
     /// Preferred model for the `advisor` role on `provider`:
     /// explicit `advisor_model` > `review_model` > owner model override > first enrolled model.
     pub fn preferred_advisor_model(
@@ -2500,6 +2565,38 @@ advisor = false
             .is_none());
         assert!(policy.recon_enabled_for("order-up", Some("implement")));
         assert!(!policy.recon_enabled_for("demo", Some("implement")));
+        // Default recon policy skips small first-attempt runs, runs on retries and large tasks.
+        assert!(!policy.recon_enabled_for_run(
+            "order-up",
+            Some("implement"),
+            1,
+            "Fix typo in README."
+        ));
+        assert!(policy.recon_enabled_for_run(
+            "order-up",
+            Some("implement"),
+            2,
+            "Fix typo in README."
+        ));
+        let large_instructions = "x".repeat(DEFAULT_RECON_MIN_INSTRUCTIONS_CHARS);
+        assert!(policy.recon_enabled_for_run(
+            "order-up",
+            Some("implement"),
+            1,
+            &large_instructions
+        ));
+        let mut opt_in_policy = policy.clone();
+        opt_in_policy
+            .recon_policy
+            .as_mut()
+            .unwrap()
+            .run_on_small_first_attempt = true;
+        assert!(opt_in_policy.recon_enabled_for_run(
+            "order-up",
+            Some("implement"),
+            1,
+            "Fix typo in README."
+        ));
 
         let avail: BTreeSet<String> = ["claude", "codex", "gemini"]
             .into_iter()

@@ -48,6 +48,8 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "full_pipeline/parallel_notify.rs"]
+mod parallel_notify;
 #[path = "full_pipeline/sandbox.rs"]
 mod sandbox;
 
@@ -474,6 +476,7 @@ struct MockPaseo {
     review_agent_ids: Mutex<BTreeMap<Uuid, (Uuid, Uuid)>>,
     coder_status_override: Mutex<Option<String>>,
     stopped_agents: Mutex<Vec<Uuid>>,
+    review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl MockPaseo {
@@ -500,6 +503,7 @@ impl MockPaseo {
             review_agent_ids: Mutex::new(BTreeMap::new()),
             coder_status_override: Mutex::new(None),
             stopped_agents: Mutex::new(Vec::new()),
+            review_gate: Mutex::new(None),
         }
     }
 
@@ -777,6 +781,11 @@ fn mul_test() {{
             .lock()
             .unwrap()
             .insert(req.session, (req.run_id, Uuid::new_v4()));
+        let review_gate = self.review_gate.lock().unwrap().clone();
+        if let Some((started, release)) = review_gate {
+            started.notify_one();
+            release.notified().await;
+        }
         if let Some(custom) = self.queued_verdicts.lock().unwrap().pop_front() {
             return Ok(custom);
         }
@@ -872,6 +881,7 @@ struct MockVerifier {
     on_run_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
     block_until_cancelled: AtomicBool,
     target_gates: Mutex<BTreeMap<String, TargetGate>>,
+    verification_gate: Mutex<Option<TargetGate>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     cancelled_calls: AtomicUsize,
@@ -898,6 +908,7 @@ impl MockVerifier {
             on_run_started: Mutex::new(None),
             block_until_cancelled: AtomicBool::new(false),
             target_gates: Mutex::new(BTreeMap::new()),
+            verification_gate: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             cancelled_calls: AtomicUsize::new(0),
@@ -927,6 +938,15 @@ impl MockVerifier {
             .lock()
             .unwrap()
             .insert(target_id.to_owned(), (started, release));
+        self
+    }
+
+    fn with_verification_gate(
+        self,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        *self.verification_gate.lock().unwrap() = Some((started, release));
         self
     }
 
@@ -1054,6 +1074,24 @@ impl Verifier for MockVerifier {
             return Err(AdapterError::Cancelled {
                 operation: format!("mock verifier {}", request.phase),
             });
+        }
+
+        if request.phase == "verification" {
+            let vgate = self.verification_gate.lock().unwrap().clone();
+            if let Some((started, release)) = vgate {
+                started.notify_one();
+                let cancelled = tokio::select! {
+                    _ = cancel.cancelled() => true,
+                    _ = release.notified() => false,
+                };
+                if cancelled {
+                    self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return Err(AdapterError::Cancelled {
+                        operation: format!("mock verifier {}", request.phase),
+                    });
+                }
+            }
         }
 
         if let Some((started, release)) = request

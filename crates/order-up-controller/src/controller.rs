@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -458,6 +458,8 @@ pub struct Controller {
     /// Present only when `land_dry_run` is enabled; shared across ticks so the
     /// one-simulated-landing budget survives between Land Queue ticks.
     land_dry_run_github: Option<Arc<crate::land_dry_run::DryRunGitHub>>,
+    /// Event-driven wakeup handle for [`Controller::serve_with_lock`].
+    wake: Arc<Notify>,
 }
 
 /// Serialize only the blocker code. Keep the private hold reason for guarded launch errors.
@@ -700,7 +702,19 @@ impl Controller {
             eval_run_semaphore: Arc::new(Semaphore::new(1)),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
+            wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Wake the controller loop immediately so newly enqueued runs or stage
+    /// transitions dispatch without waiting for the next poll tick.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Clone the shared wakeup [`Notify`] handle.
+    pub fn wake_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
     }
 
     async fn provider_cooldowns(
@@ -921,6 +935,7 @@ impl Controller {
             enforce_signing: self.deps.enforce_signing,
             enforce_secret_scan: self.deps.enforce_secret_scan,
             job_binds: Arc::clone(&self.job_binds),
+            wake: Arc::clone(&self.wake),
         }
     }
 
@@ -1070,6 +1085,7 @@ impl Controller {
             }
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(pause) => {}
             }
         }
@@ -2928,7 +2944,7 @@ impl Controller {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing RPC action"))?;
 
-        match action {
+        let result = match action {
             "lific_status" => self
                 .buzz_intake()
                 .lific_status(
@@ -3419,7 +3435,29 @@ impl Controller {
             "pr_verify" => self.rpc_pr_verify(&request).await,
             "builder_watcher" => self.rpc_builder_watcher(&request).await,
             _ => bail!("Unknown inbox action: {action}"),
+        };
+        if result.is_ok()
+            && matches!(
+                action,
+                "queue"
+                    | "enqueue_run"
+                    | "promote_rule"
+                    | "consolidate_skills"
+                    | "bootstrap_verification"
+                    | "reply_run_question"
+                    | "cancel"
+                    | "retry"
+                    | "publish"
+                    | "release_coder_slot"
+                    | "abandon_publication"
+                    | "enqueue"
+                    | "land_queue_add"
+                    | "pr_verify"
+            )
+        {
+            self.wake();
         }
+        result
     }
 
     async fn enriched_agents_json(
@@ -3774,6 +3812,8 @@ impl Controller {
         let recon_policy_json = policy.recon_policy.as_ref().map(|rp| {
             json!({
                 "enabled": rp.enabled,
+                "run_on_small_first_attempt": rp.run_on_small_first_attempt,
+                "min_first_attempt_instructions_chars": rp.min_first_attempt_instructions_chars,
             })
         });
         json!({
@@ -7438,6 +7478,7 @@ impl Controller {
                     .db
                     .release_coder_slot(rem.target.clone(), session.to_owned())
                     .await?;
+                self.wake();
                 Ok(format!(
                     "Released orphaned coder slot `{session}` for run `{}`.",
                     rem.target
@@ -7466,6 +7507,7 @@ impl Controller {
                         issue_fingerprint(&issue),
                     )
                     .await?;
+                self.wake();
                 Ok(format!("Queued bounded retry for run `{}`.", rem.target))
             }
             other => bail!("Unsupported remediation action: {other}"),
