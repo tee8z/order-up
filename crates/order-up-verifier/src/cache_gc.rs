@@ -293,19 +293,76 @@ fn inspect_checkout(
     Ok(false)
 }
 
-fn has_valid_cargo_target(work: &Path, target: &Path) -> Result<bool> {
-    if !directory(target) {
-        return Ok(false);
-    }
-    let tag = target.join("CACHEDIR.TAG");
-    if !tag.symlink_metadata().is_ok_and(|m| m.is_file()) {
+fn is_cargo_cachedir_tag(tag: &Path, root_dev: u64) -> Result<bool> {
+    if !tag
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.dev() == root_dev)
+    {
         return Ok(false);
     }
     let mut prefix = Vec::new();
     File::open(tag)?
         .take(CARGO_TAG.len() as u64)
         .read_to_end(&mut prefix)?;
-    if prefix != CARGO_TAG {
+    Ok(prefix == CARGO_TAG)
+}
+
+// Cargo omits `target/CACHEDIR.TAG` when a script pre-creates a subdirectory
+// under `target/` (e.g. `target/fuzz/logs`) before Cargo's first invocation.
+// Accept an untagged `target/` only when `CACHEDIR.TAG` is absent (never when a
+// foreign non-Cargo tag exists) and Cargo's own markers prove ownership.
+fn has_cargo_target_provenance(target: &Path, root_dev: u64) -> Result<bool> {
+    let tag = target.join("CACHEDIR.TAG");
+    match tag.symlink_metadata() {
+        Ok(_) => return is_cargo_cachedir_tag(&tag, root_dev),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Top-level Cargo build ran in `target/` alongside standard/triple profiles.
+    let rustc_info = target.join(".rustc_info.json");
+    if rustc_info
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.dev() == root_dev)
+        && !collect_standard_profiles(target, root_dev)?.is_empty()
+    {
+        return Ok(true);
+    }
+    // Auxiliary-only Cargo run (e.g. `target/fuzz/check` or `target/fuzz/build`),
+    // where Cargo wrote `CACHEDIR.TAG` inside the auxiliary directory.
+    for aux_name in AUX_TARGET_DIRS {
+        let aux_dir = target.join(aux_name);
+        if !aux_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.dev() == root_dev)
+        {
+            continue;
+        }
+        if is_cargo_cachedir_tag(&aux_dir.join("CACHEDIR.TAG"), root_dev)? {
+            return Ok(true);
+        }
+        for entry in fs::read_dir(&aux_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && m.dev() == root_dev)
+                && is_cargo_cachedir_tag(&path.join("CACHEDIR.TAG"), root_dev)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn has_valid_cargo_target(work: &Path, target: &Path, root_dev: u64) -> Result<bool> {
+    if !target
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.dev() == root_dev)
+    {
+        return Ok(false);
+    }
+    if !has_cargo_target_provenance(target, root_dev)? {
         return Ok(false);
     }
     // Protect tracked files even if a stage has changed the index.
@@ -380,7 +437,7 @@ fn inspect_target(
     report: &mut Report,
 ) -> Result<()> {
     let target = work.join("target");
-    if !has_valid_cargo_target(work, &target)? {
+    if !has_valid_cargo_target(work, &target, root_dev)? {
         return Ok(());
     }
     for dir in collect_standard_profiles(&target, root_dev)? {
@@ -872,8 +929,8 @@ fn inventory_cargo_target(
     cutoff: SystemTime,
     state: &mut InventoryState,
 ) {
-    let valid_cargo =
-        git_marker(&work.join(".git")) && has_valid_cargo_target(work, target).unwrap_or(false);
+    let valid_cargo = git_marker(&work.join(".git"))
+        && has_valid_cargo_target(work, target, state.root_dev).unwrap_or(false);
     if !valid_cargo {
         state.walk_tree(target, Bucket::CheckoutFiles, 2);
         return;
@@ -1439,5 +1496,64 @@ mod tests {
         let capped = inventory_storage(root.path(), 24, expired(), 3).unwrap();
         assert!(capped.partial);
         assert!(capped.truncated);
+    }
+
+    #[test]
+    fn prunes_and_inventories_untagged_cargo_target_with_rustc_info() {
+        let (root, work) = fixture();
+        // Simulate a script pre-creating target/fuzz/logs before Cargo runs:
+        // target/CACHEDIR.TAG is missing, while Cargo wrote target/.rustc_info.json
+        // and target/fuzz/check/CACHEDIR.TAG.
+        fs::remove_file(work.join("target/CACHEDIR.TAG")).unwrap();
+        fs::write(work.join("target/.rustc_info.json"), "{}").unwrap();
+        let fuzz_check = work.join("target/fuzz/check");
+        fs::create_dir_all(&fuzz_check).unwrap();
+        fs::write(fuzz_check.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        fs::write(fuzz_check.join("artifact.rlib"), vec![b'f'; 8192]).unwrap();
+        fs::write(work.join("target/debug/deps/artifact"), vec![b'a'; 16384]).unwrap();
+
+        let inv =
+            inventory_storage(root.path(), 24, expired(), DEFAULT_MAX_INVENTORY_ENTRIES).unwrap();
+        assert_eq!(inv.errors, 0);
+        assert!(inv.prunable_cargo_bytes >= 24576);
+        assert!(inv.checkout_files_bytes < 8192);
+
+        let pruned = sweep(root.path(), expired(), true).unwrap();
+        assert_eq!(pruned.errors, 0);
+        assert_eq!(pruned.removed_profiles, 2);
+        assert!(!work.join("target/debug/deps").exists());
+        assert!(!work.join("target/fuzz").exists());
+    }
+
+    #[test]
+    fn prunes_untagged_aux_only_target_and_rejects_unmarked_or_foreign_targets() {
+        let (root, work) = fixture();
+        fs::remove_dir_all(work.join("target")).unwrap();
+
+        // Auxiliary-only Cargo target (e.g. standalone fuzz-check without target/debug).
+        let fuzz_check = work.join("target/fuzz/check");
+        fs::create_dir_all(&fuzz_check).unwrap();
+        fs::write(fuzz_check.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        fs::write(fuzz_check.join("artifact.rlib"), vec![b'z'; 8192]).unwrap();
+        let aux_pruned = sweep(root.path(), expired(), true).unwrap();
+        assert_eq!(aux_pruned.errors, 0);
+        assert_eq!(aux_pruned.removed_profiles, 1);
+        assert!(!work.join("target/fuzz").exists());
+
+        // Plain untagged target/ without Cargo markers must remain untouched.
+        fs::create_dir_all(work.join("target/debug/deps")).unwrap();
+        fs::create_dir_all(work.join("target/debug/.fingerprint")).unwrap();
+        fs::write(work.join("target/debug/.cargo-lock"), "").unwrap();
+        fs::write(work.join("target/debug/deps/keep"), "non-cargo").unwrap();
+        let unmarked = sweep(root.path(), expired(), true).unwrap();
+        assert_eq!(unmarked.removed_profiles, 0);
+        assert!(work.join("target/debug/deps/keep").exists());
+
+        // Foreign CACHEDIR.TAG must still be rejected even when .rustc_info.json exists.
+        fs::write(work.join("target/.rustc_info.json"), "{}").unwrap();
+        fs::write(work.join("target/CACHEDIR.TAG"), "unknown").unwrap();
+        let foreign = sweep(root.path(), expired(), true).unwrap();
+        assert_eq!(foreign.removed_profiles, 0);
+        assert!(work.join("target/debug/deps/keep").exists());
     }
 }
