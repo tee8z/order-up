@@ -1180,7 +1180,8 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
         .await
         .unwrap();
     db.record_run_event(stage("coding")).await.unwrap();
-    db.record_worker_session(worker(2)).await.unwrap();
+    let coder = worker(2);
+    db.record_worker_session(coder.clone()).await.unwrap();
     let card = snapshot().await;
     assert_eq!(card.attempts[0].status, "superseded");
     assert_eq!(card.attempts[1].status, "running");
@@ -1188,6 +1189,40 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
     assert!(card.attempts[0].finished.is_none());
     assert_eq!(
         read.run_worker_sessions(&run_id).await.unwrap()[0].status,
+        "running"
+    );
+
+    // A malformed verdict can stop a review before its agent ID is recorded.
+    db.record_worker_session(RecordWorkerSessionRequest {
+        status: "done".into(),
+        outcome: Some("packaged".into()),
+        ..coder
+    })
+    .await
+    .unwrap();
+    db.record_run_event(stage("reviewing")).await.unwrap();
+    db.record_worker_session(RecordWorkerSessionRequest {
+        role: "review".into(),
+        agent_id: None,
+        ..worker(2)
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot().await.attempts[2].status, "running");
+
+    db.record_run_event(stage("needs_you")).await.unwrap();
+    assert_eq!(snapshot().await.attempts[2].status, "needs_you");
+    controller
+        .handle_rpc(json!({"action":"cancel", "run_id":run_id}))
+        .await
+        .unwrap();
+    let card = snapshot().await;
+    assert_eq!(card.attempts[0].status, "superseded");
+    assert_eq!(card.attempts[1].status, "done");
+    assert_eq!(card.attempts[1].outcome.as_deref(), Some("packaged"));
+    assert_eq!(card.attempts[2].status, "cancelled");
+    assert_eq!(
+        read.run_worker_sessions(&run_id).await.unwrap()[2].status,
         "running"
     );
 }
