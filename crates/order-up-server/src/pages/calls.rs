@@ -178,7 +178,7 @@ pub(crate) async fn build_calls_markup_with_notice(
                     "Refresh"
                 }
             }
-            div id="write-feedback" {}
+            div id="write-feedback" role="status" aria-live="polite" {}
             @if let Some(msg) = notice {
                 div class="banner info" {
                     strong { "Recorded: " } (msg)
@@ -258,7 +258,7 @@ pub(crate) async fn build_calls_markup_with_notice(
                                         @if !card.tail.is_empty() {
                                             details {
                                                 summary { "Log tail" }
-                                                pre { (card.tail) }
+                                                pre class="log-tail" { (card.tail) }
                                             }
                                         }
                                     }

@@ -61,10 +61,10 @@ async fn queue_panel(state: &AppState, target: Option<&str>, attention_only: boo
                 @if let Some(run)=row["run_id"].as_str() {
                     a href=(format!("/runs/{}", super::encode_segment(run))) {"Inspect run"}
                     @if row["can_approve"]==true || row["can_enqueue"]==true {
-                        form method="post" action="/git-queue/approve" {
+                        form class="inline-form" method="post" action="/git-queue/approve" {
                             input type="hidden" name="run_id" value=(run);
                             input type="hidden" name="head" value=(head);
-                            button type="submit" { @if row["can_approve"]==true { "Approve this head" } @else { "Queue this head" } }
+                            button class="btn primary small" type="submit" { @if row["can_approve"]==true { "Approve this head" } @else { "Queue this head" } }
                         }
                     }
                 }

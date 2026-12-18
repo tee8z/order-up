@@ -249,5 +249,11 @@
   .rt-panel { padding: 9px; }
   .rt-dates, .rt-count { margin-left: 0; }
   .rt-label { flex-basis: 7.5rem; }
-  .rt-panel :is(.rt-control, select, input) { min-height: 36px; }
+  .rt-panel :is(.rt-control, select, input) { min-height: 40px; }
+}
+@media (pointer: coarse) {
+  .rt-panel :is(.rt-control, select, input) { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rt-panel *, .rt-drawer { scroll-behavior: auto; transition: none; animation: none; }
 }

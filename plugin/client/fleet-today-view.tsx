@@ -71,7 +71,8 @@ function RunGroup({ c, items, day, openUrl, label }: TodayProps & { label: strin
                 </Text>
                 {url && (
                   <Pressable accessibilityRole="link" accessibilityLabel={`Open PR for ${item.title}`}
-                    onPress={() => openUrl(url)} style={{ marginLeft: 8 }}>
+                    onPress={() => openUrl(url)} hitSlop={8}
+                    style={({ pressed }) => ({ marginLeft: 6, minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 6, opacity: pressed ? 0.65 : 1 })}>
                     <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>PR ↗</Text>
                   </Pressable>
                 )}
@@ -81,7 +82,8 @@ function RunGroup({ c, items, day, openUrl, label }: TodayProps & { label: strin
         })}
         {items.length > PREVIEW_COUNT && (
           <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
-            onPress={() => setExpanded(!expanded)} style={{ padding: 12, borderTopWidth: 1, borderTopColor: c.border }}>
+            onPress={() => setExpanded(!expanded)}
+            style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, paddingVertical: 10, borderTopWidth: 1, borderTopColor: c.border, opacity: pressed ? 0.72 : 1 })}>
             <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "600" }}>
               {expanded ? "Show fewer" : `Show all ${items.length} · ${label}`}
             </Text>
@@ -106,12 +108,13 @@ export function FleetToday({ c, items, day, openUrl, partial }: TodayProps & { p
             <TextInput accessibilityLabel="Filter fleet activity" placeholder="Developer, repository, issue, title or stage"
               placeholderTextColor={c.foregroundMuted} autoCapitalize="none" autoCorrect={false}
               value={search} onChangeText={setSearch} style={{
-                flex: 1, color: c.foreground, fontSize: 13, backgroundColor: c.surface1,
-                borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 10,
+                flex: 1, minHeight: 44, color: c.foreground, fontSize: 13, backgroundColor: c.surface1,
+                borderWidth: 1, borderColor: c.border, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8,
               }} />
             {(search || category) ? (
-              <Pressable accessibilityRole="button" onPress={() => { setSearch(""); setCategory(null); }} style={{ padding: 10 }}>
-                <Text style={{ color: c.accent, fontSize: 12 }}>Clear filters</Text>
+              <Pressable accessibilityRole="button" onPress={() => { setSearch(""); setCategory(null); }}
+                style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", paddingHorizontal: 10, opacity: pressed ? 0.65 : 1 })}>
+                <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>Clear filters</Text>
               </Pressable>
             ) : null}
           </View>
@@ -122,11 +125,13 @@ export function FleetToday({ c, items, day, openUrl, partial }: TodayProps & { p
               return (
                 <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected }}
                   onPress={() => setCategory(key === "all" ? null : key)}
-                  style={{
-                    paddingHorizontal: 10, paddingVertical: 7, marginRight: 6, marginBottom: 6, borderRadius: 8,
+                  style={({ pressed }) => ({
+                    minHeight: 44, justifyContent: "center",
+                    paddingHorizontal: 12, paddingVertical: 8, marginRight: 6, marginBottom: 6, borderRadius: 8,
                     borderWidth: 1, borderColor: selected ? c.accent : c.border, backgroundColor: selected ? c.surface2 : c.surface1,
-                  }}>
-                  <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                    opacity: pressed ? 0.72 : 1,
+                  })}>
+                  <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
                     {label} · {count}
                   </Text>
                 </Pressable>

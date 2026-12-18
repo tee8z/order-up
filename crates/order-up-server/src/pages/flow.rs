@@ -352,7 +352,7 @@ fn render_flow_fragment(
                 (empty_state("No enrolled repositories", "Configure projects.toml to inspect repository value-stream stations."))
             } @else {
                 // Repository selector tabs
-                div class="tabs" role="tablist" aria-label="Repositories" {
+                nav class="tabs" aria-label="Repositories" {
                     @for t in &map.targets {
                         @let active = chosen_target.is_some_and(|c| c.id == t.id);
                         @let href = match kind_filter {
@@ -371,7 +371,7 @@ fn render_flow_fragment(
                         };
                         @let open_orders = open_by_target.get(&t.id).copied().unwrap_or(0);
                         @let unconfigured = is_unconfigured_target(t);
-                        a class=(if active { "tab active" } else { "tab" }) href=(href) {
+                        a class=(if active { "tab active" } else { "tab" }) aria-current=[active.then_some("page")] href=(href) {
                             (t.name)
                             @if ticket_count > 0 {
                                 span class="nav-pill accent" title="Active or stopped runs on route" { (ticket_count) }
@@ -387,14 +387,15 @@ fn render_flow_fragment(
                 @if let Some(target) = chosen_target {
                     // Kind filter chips when kinds are in use
                     @if !kinds.is_empty() || kind_filter.is_some() {
-                        div class="tabs" role="tablist" aria-label="Work kinds" {
+                        nav class="tabs" aria-label="Work kinds" {
                             @let all_href = format!("/flow?target={}", encode_segment(&target.id));
-                            a class=(if kind_filter.is_none() { "tab active" } else { "tab" }) href=(all_href) {
+                            a class=(if kind_filter.is_none() { "tab active" } else { "tab" }) aria-current=[kind_filter.is_none().then_some("page")] href=(all_href) {
                                 "All kinds"
                             }
                             @for (k, name) in &kinds {
                                 @let k_href = format!("/flow/{}?target={}", encode_segment(k), encode_segment(&target.id));
-                                a class=(if kind_filter == Some(k.as_str()) { "tab active" } else { "tab" }) href=(k_href) {
+                                @let k_active = kind_filter == Some(k.as_str());
+                                a class=(if k_active { "tab active" } else { "tab" }) aria-current=[k_active.then_some("page")] href=(k_href) {
                                     (name) " " span class="muted mono small" { "(" (k) ")" }
                                 }
                             }

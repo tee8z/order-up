@@ -201,7 +201,8 @@ pub fn render_primary_nav(active: Option<NavItem>, counts: &NavCounts, oob: bool
     html! {
         nav id="primary-nav" class="nav" aria-label="Primary" hx-swap-oob=[oob_attr] {
             @for item in nav_items {
-                a href=(item.href()) class=(if active_primary == Some(item) { "active" } else { "" }) {
+                @let is_active = active_primary == Some(item);
+                a href=(item.href()) class=(if is_active { "active" } else { "" }) aria-current=[is_active.then_some("page")] {
                     (item.label())
                     @match item {
                         NavItem::Calls if counts.needs_call > 0 => {
@@ -255,7 +256,8 @@ pub fn render_sub_nav(active: Option<NavItem>, counts: &NavCounts, oob: bool) ->
                     span class="subnav-eyebrow" { (eyebrow) }
                 }
                 @for &item in items {
-                    a href=(item.href()) class=(if active == Some(item) { "active" } else { "" }) {
+                    @let is_active = active == Some(item);
+                    a href=(item.href()) class=(if is_active { "active" } else { "" }) aria-current=[is_active.then_some("page")] {
                         (item.sub_label())
                         @if item == NavItem::Signals && counts.signals > 0 {
                             span class="nav-pill warn" title="Active operational signals" { (counts.signals) }
@@ -299,6 +301,7 @@ pub fn page_shell(opts: &ShellOptions<'_>, content: Markup) -> Markup {
                 script src="/assets/repository-timeline.js" defer {}
             }
             body {
+                a class="skip-link" href="#main" { "Skip to main content" }
                 header class="topbar" {
                     div class="topbar-inner" {
                         div class="brand-group" {
@@ -331,7 +334,7 @@ pub fn page_shell(opts: &ShellOptions<'_>, content: Markup) -> Markup {
                     }
                     (render_sub_nav(opts.active, opts.counts, false))
                 }
-                main class="shell-main" {
+                main id="main" class="shell-main" tabindex="-1" {
                     (content)
                 }
                 footer class="shell-footer" {

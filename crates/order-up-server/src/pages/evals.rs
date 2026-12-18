@@ -366,9 +366,10 @@ fn render_evals_page(
                     "Live coding/review/gate telemetry alongside persisted reviewer-eval and pinned-SHA coding benchmarks."
                 }
             }
-            div class="tabs" {
+            nav class="tabs" aria-label="Evaluation window" {
                 @for (days, label) in [(7_i64, "7d"), (14_i64, "14d"), (30_i64, "30d")] {
-                    a class=(if report.window_days == days { "tab active" } else { "tab" }) href=(format!("/evals?days={days}")) {
+                    @let is_active = report.window_days == days;
+                    a class=(if is_active { "tab active" } else { "tab" }) aria-current=[is_active.then_some("page")] href=(format!("/evals?days={days}")) {
                         (label)
                     }
                 }
@@ -384,7 +385,7 @@ fn render_evals_page(
                 details {
                     summary { strong { "▶ Launch on-demand evaluation" } }
                     div class="grid-cards" {
-                        form class="item-card" method="post" action="/evals/run" {
+                        form class="item-card eval-form" method="post" action="/evals/run" {
                             input type="hidden" name="kind" value="review_eval";
                             strong { "Sous Chef Eval (" (catalog.reviewer_eval.cases.len()) " labeled diffs)" }
                             p class="muted small" { "Compare baseline vs challenger reviewer across the labeled diff corpus (all 4 provider/model fields required)." }
@@ -411,7 +412,7 @@ fn render_evals_page(
                             button class="btn primary" type="submit" { "Start Sous Chef Eval" }
                         }
 
-                        form class="item-card" method="post" action="/evals/run" {
+                        form class="item-card eval-form" method="post" action="/evals/run" {
                             input type="hidden" name="kind" value="benchmark";
                             strong { "Coding Benchmark (pinned-SHA tasks)" }
                             p class="muted small" { "Runs isolated worktrees against a configured repository target." }

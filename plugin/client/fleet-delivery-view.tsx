@@ -35,11 +35,11 @@ function Button({ c, label, press, selected, disabled = false }: {
 }) {
   return (
     <Pressable accessibilityRole="button" accessibilityState={{ selected, disabled }} disabled={disabled}
-      onPress={press} style={{
-        minHeight: 40, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 11,
+      onPress={press} style={({ pressed }) => ({
+        minHeight: 44, minWidth: 44, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 12,
         backgroundColor: selected ? c.surface2 : c.surface1, borderRadius: 8,
-        borderWidth: 1, borderColor: selected ? c.accent : c.border, opacity: disabled ? 0.55 : 1,
-      }}>
+        borderWidth: 1, borderColor: selected ? c.accent : c.border, opacity: disabled ? 0.52 : pressed ? 0.72 : 1,
+      })}>
       <Text style={{ color: selected ? c.foreground : c.accent, fontSize: 13, fontWeight: "600" }}>{label}</Text>
     </Pressable>
   );
@@ -62,7 +62,7 @@ function DateFields({ c, day, dates, apply, cancel }: Pick<Props, "c" | "day"> &
                 placeholderTextColor={c.foregroundMuted} autoCorrect={false} maxLength={10}
                 value={draft[key]} onChangeText={value => setDraft({ ...draft, [key]: value })}
                 style={{ color: c.foreground, borderWidth: 1, borderColor: c.border, borderRadius: 8,
-                  fontSize: 14, padding: 9, minHeight: 40, minWidth: 122 }} />
+                  fontSize: 14, padding: 9, minHeight: 44, minWidth: 122 }} />
             </View>
           );
         })}
@@ -130,7 +130,8 @@ function Evidence({ c, item, openUrl }: Pick<Props, "c" | "openUrl"> & { item: F
           {item.kind === "attention" ? "Updated " : ""}{new Date(item.at).toLocaleString()}
         </Text>
         {url && <Pressable accessibilityRole="link" accessibilityLabel={`Open PR for ${headline}`}
-          onPress={() => openUrl(url)} hitSlop={6}>
+          onPress={() => openUrl(url)} hitSlop={8}
+          style={({ pressed }) => ({ minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 4, opacity: pressed ? 0.65 : 1 })}>
           <Text style={{ color: c.accent, fontSize: 13, fontWeight: "700" }}>PR {url.match(/\/pull\/(\d+)/)?.[1]} ↗</Text>
         </Pressable>}
       </View>
@@ -229,13 +230,13 @@ function Results({ hostId, c, compact, openUrl, range, selection, change }: Prop
           const tone = key === "attention" && data.counts[key] ? c.statusWarning : c.foreground;
           return (
             <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected }}
-              onPress={() => show(selected ? "all" : key)} style={{
+              onPress={() => show(selected ? "all" : key)} style={({ pressed }) => ({
                 flexGrow: 1, flexBasis: compact ? "46%" : 145, borderWidth: 1, borderRadius: 10,
                 backgroundColor: selected ? c.surface2 : c.surface1, borderColor: selected ? c.accent : c.border,
-                padding: 11, gap: 3,
-              }}>
+                padding: 11, gap: 3, opacity: pressed ? 0.72 : 1,
+              })}>
               <Text style={{ color: selected ? c.accent : tone, fontSize: 13, fontWeight: "700" }}>{name}</Text>
-              <Text style={{ color: tone, fontSize: 23, fontWeight: "800" }}>{data.counts[key]}</Text>
+              <Text style={{ color: tone, fontSize: 23, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{data.counts[key]}</Text>
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{explanation}</Text>
             </Pressable>
           );
@@ -255,7 +256,7 @@ function Results({ hostId, c, compact, openUrl, range, selection, change }: Prop
         {kind === "attention" && <Text style={{ color: c.foregroundMuted, fontSize: 13, paddingHorizontal: 12, paddingBottom: 10 }}>
           Failed runs, pending decisions and active runs created at least 24 hours ago, regardless of the selected dates.
         </Text>}
-        {data.items.map((item, index) => <Evidence key={index} c={c} item={item} openUrl={openUrl} />)}
+        {data.items.map((item, index) => <Evidence key={`${item.kind}:${item.at}:${item.pr_url ?? item.target_id ?? index}`} c={c} item={item} openUrl={openUrl} />)}
         {!data.items.length && <Text style={{ color: c.foregroundMuted, fontSize: 13, padding: 12 }}>
           {offset ? "This page is now empty." : data.partial ? "No matches in the available data."
             : kind === "attention" ? "No runs need attention for these filters." : "No matching events for these dates and filters."}

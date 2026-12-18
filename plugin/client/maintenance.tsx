@@ -14,13 +14,15 @@ export function MaintenanceForm({theme, available, pending, onQueue}:{
   const [test, setTest] = useState("");
   const [failure, setFailure] = useState("");
   const c = theme.colors;
-  function button(label:string, press:()=>void, disabled=false, selected=false) {
+  function button(label:string, press:()=>void, disabled=false, selected=false, primary=false) {
     return <Pressable key={label} accessibilityRole="button" accessibilityLabel={label}
       accessibilityState={{disabled:disabled||pending,selected}} disabled={disabled||pending} onPress={press}
-      style={{alignSelf:"flex-start",minHeight:36,justifyContent:"center",paddingHorizontal:12,paddingVertical:6,
-        borderRadius:8,borderWidth:1,borderColor:selected?c.accent:c.border,backgroundColor:c.surface2,
-        opacity:disabled||pending?0.5:1,marginRight:8,marginTop:6}}>
-      <Text style={{color:selected?c.accent:c.foreground,fontSize:12.5,fontWeight:selected?"700":"600"}}>{label}</Text>
+      style={({pressed})=>({alignSelf:"flex-start",minHeight:44,minWidth:44,justifyContent:"center",paddingHorizontal:12,paddingVertical:6,
+        borderRadius:8,borderWidth:1,
+        borderColor:primary?c.accent:selected?c.accent:c.border,
+        backgroundColor:primary?c.accent:c.surface2,
+        opacity:disabled||pending?0.5:pressed?0.72:1,marginRight:8,marginTop:6})}>
+      <Text accessible={false} style={{color:primary?c.accentForeground:selected?c.accent:c.foreground,fontSize:13,fontWeight:primary||selected?"700":"600"}}>{label}</Text>
     </Pressable>;
   }
   function field(label:string,value:string,change:(s:string)=>void,limit:number,multiline=false) {
@@ -29,7 +31,7 @@ export function MaintenanceForm({theme, available, pending, onQueue}:{
       <TextInput accessibilityLabel={label} autoCapitalize="none" autoCorrect={false} value={value}
         onChangeText={change} maxLength={limit} multiline={multiline} editable={!pending}
         style={{color:c.foreground,backgroundColor:c.surface0,borderColor:c.border,borderWidth:1,
-          paddingHorizontal:10,paddingVertical:8,borderRadius:8,minHeight:multiline?80:38,fontSize:13,
+          paddingHorizontal:10,paddingVertical:8,borderRadius:8,minHeight:multiline?84:44,fontSize:13,
           ...(multiline?{textAlignVertical:"top" as const}:{})}}/>
     </View>;
   }
@@ -51,7 +53,7 @@ export function MaintenanceForm({theme, available, pending, onQueue}:{
         {field("Failure output",failure,setFailure,8192,true)}
       </>}
       {button(input.kind==="dependency-update"?"Queue dependency update":"Queue flaky-test repair",
-        ()=>onQueue(input),Object.values(input).some(value=>!value))}
+        ()=>onQueue(input),Object.values(input).some(value=>!value),false,true)}
     </>}
   </View>;
 }

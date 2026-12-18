@@ -976,34 +976,36 @@ fn render_run_detail(
             div class="panel" {
                 h2 { "Checkpoints & recovery ledger" }
                 @if !checkpoints.is_empty() {
-                    table class="data" {
-                        thead {
-                            tr {
-                                th { "Attempt" }
-                                th { "Trigger" }
-                                th { "Backend" }
-                                th { "Verification" }
-                                th { "Files" }
-                                th { "Detail" }
-                            }
-                        }
-                        tbody {
-                            @for cp in checkpoints {
+                    div class="table-wrap" {
+                        table class="data" {
+                            thead {
                                 tr {
-                                    td class="mono small" { "att " (cp.attempt) " #" (cp.seq) }
-                                    td class="mono small" { (cp.trigger) }
-                                    td class="mono small" { (cp.storage_kind) }
-                                    td class="mono small" { (cp.verification_status) }
-                                    td class="mono small" { (cp.changed_paths.len()) }
-                                    td class="small muted" {
-                                        @if let Some(ref reason) = cp.invalidation_reason {
-                                            (reason)
-                                        } @else if let Some(ref br) = cp.remote_branch {
-                                            "branch: " (br)
-                                        } @else if let Some(ref src) = cp.buzz_checkpoint_src {
-                                            "buzz S3 (" (src) ")"
-                                        } @else {
-                                            (short_id(&cp.id, 12))
+                                    th { "Attempt" }
+                                    th { "Trigger" }
+                                    th { "Backend" }
+                                    th { "Verification" }
+                                    th { "Files" }
+                                    th { "Detail" }
+                                }
+                            }
+                            tbody {
+                                @for cp in checkpoints {
+                                    tr {
+                                        td class="mono small tabular" { "att " (cp.attempt) " #" (cp.seq) }
+                                        td class="mono small" { (cp.trigger) }
+                                        td class="mono small" { (cp.storage_kind) }
+                                        td class="mono small" { (cp.verification_status) }
+                                        td class="mono small tabular" { (cp.changed_paths.len()) }
+                                        td class="small muted" {
+                                            @if let Some(ref reason) = cp.invalidation_reason {
+                                                (reason)
+                                            } @else if let Some(ref br) = cp.remote_branch {
+                                                "branch: " (br)
+                                            } @else if let Some(ref src) = cp.buzz_checkpoint_src {
+                                                "buzz S3 (" (src) ")"
+                                            } @else {
+                                                (short_id(&cp.id, 12))
+                                            }
                                         }
                                     }
                                 }
@@ -1075,23 +1077,32 @@ pub fn render_station_record_form(
             input type="hidden" name="expected_rev" value=(route_rev);
             input type="hidden" name="entry" value="produced";
             @if is_decision {
+                label class="field-group" {
+                    span class="field-label" { "Choice" }
+                    input type="text"
+                          name="choice"
+                          placeholder="e.g. approve"
+                          required
+                          disabled[read_only];
+                }
+                label class="field-group" {
+                    span class="field-label" { "Options" }
+                    input type="text"
+                          name="options"
+                          value="approve,hold,reject"
+                          placeholder="Comma-separated options"
+                          required
+                          disabled[read_only];
+                }
+            }
+            label class="field-group" {
+                span class="field-label" { (if is_decision { "Decision reason" } else { "Evidence summary" }) }
                 input type="text"
-                      name="choice"
-                      placeholder="Choice (e.g. approve)"
-                      required
-                      disabled[read_only];
-                input type="text"
-                      name="options"
-                      value="approve,hold,reject"
-                      placeholder="Options (comma-separated)"
+                      name="reason"
+                      placeholder=(if is_decision { "Why this choice?" } else { "Summarize verified evidence" })
                       required
                       disabled[read_only];
             }
-            input type="text"
-                  name="reason"
-                  placeholder=(if is_decision { "Decision reason" } else { "Evidence summary" })
-                  required
-                  disabled[read_only];
             button type="submit" class="btn primary" disabled[read_only] aria-disabled=(if read_only { "true" } else { "false" }) {
                 @if is_decision { "Record decision" } @else { "Record evidence" }
             }
@@ -1122,11 +1133,14 @@ pub fn render_station_skip_form(
             input type="hidden" name="amendment" value="skip";
             input type="hidden" name="station" value=(st.derived.key);
             input type="hidden" name="expected_rev" value=(route_rev);
-            input type="text"
-                  name="reason"
-                  placeholder="Reason to skip station"
-                  required
-                  disabled[read_only];
+            label class="field-group" {
+                span class="field-label" { "Skip reason" }
+                input type="text"
+                      name="reason"
+                      placeholder="Reason to skip station"
+                      required
+                      disabled[read_only];
+            }
             button type="submit" class="btn warn" disabled[read_only] aria-disabled=(if read_only { "true" } else { "false" }) {
                 "Skip station"
             }
@@ -1169,11 +1183,14 @@ pub fn render_offer_controls(
             {
                 input type="hidden" name="version" value=(offer.to_version);
                 input type="hidden" name="expected_rev" value=(route_rev);
-                input type="text"
-                      name="reason"
-                      placeholder="Reason for accepting or declining offer"
-                      required
-                      disabled[read_only];
+                label class="field-group" {
+                    span class="field-label" { "Offer decision reason" }
+                    input type="text"
+                          name="reason"
+                          placeholder="Reason for accepting or declining offer"
+                          required
+                          disabled[read_only];
+                }
                 button type="submit"
                        name="decision"
                        value="accept"
@@ -1218,11 +1235,14 @@ pub fn render_split_abandon_control(
         {
             input type="hidden" name="amendment" value="abandon_split";
             input type="hidden" name="expected_rev" value=(route_rev);
-            input type="text"
-                  name="reason"
-                  placeholder="Reason to abandon split"
-                  required
-                  disabled[read_only];
+            label class="field-group" {
+                span class="field-label" { "Abandon reason" }
+                input type="text"
+                      name="reason"
+                      placeholder="Reason to abandon split"
+                      required
+                      disabled[read_only];
+            }
             button type="submit" class="btn bad" disabled[read_only] aria-disabled=(if read_only { "true" } else { "false" }) {
                 "Abandon split"
             }
@@ -1250,7 +1270,7 @@ fn render_order_detail(
     html! {
         div id="order-detail-body" {
             (breadcrumbs(&[("Orders", Some("/")), (crumb_label, None)]))
-            div id="write-feedback" {}
+            div id="write-feedback" role="status" aria-live="polite" {}
             @if read_only {
                 div class="banner" {
                     strong { "Read-only mode: " }

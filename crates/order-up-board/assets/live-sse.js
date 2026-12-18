@@ -62,6 +62,59 @@
     }
   }
 
+  function captureFocusTarget(root) {
+    var active = document.activeElement;
+    if (!active || !root.contains(active)) return null;
+    if (active.id) return { by: "id", value: active.id };
+    var tag = active.tagName;
+    if (tag === "A" && active.getAttribute("href")) {
+      return { by: "href", value: active.getAttribute("href"), text: active.textContent.trim() };
+    }
+    if (tag === "SUMMARY") {
+      var details = active.closest("details");
+      if (details) {
+        var allDetails = Array.from(root.querySelectorAll("details"));
+        var idx = allDetails.indexOf(details);
+        if (idx >= 0) return { by: "detail", value: detailKey(details, idx) };
+      }
+    }
+    var nodes = Array.from(root.querySelectorAll("a[href], button, summary, [tabindex]:not([tabindex='-1'])"));
+    var pos = nodes.indexOf(active);
+    if (pos >= 0) return { by: "index", tag: tag, text: active.textContent.trim(), pos: pos };
+    return null;
+  }
+
+  function restoreFocusTarget(root, target) {
+    if (!target) return;
+    var match = null;
+    if (target.by === "id") {
+      match = document.getElementById(target.value);
+    } else if (target.by === "href") {
+      var links = root.querySelectorAll("a[href]");
+      for (var i = 0; i < links.length; i++) {
+        if (links[i].getAttribute("href") === target.value) {
+          match = links[i];
+          if (links[i].textContent.trim() === target.text) break;
+        }
+      }
+    } else if (target.by === "detail") {
+      var all = root.querySelectorAll("details");
+      for (var j = 0; j < all.length; j++) {
+        if (detailKey(all[j], j) === target.value) {
+          match = all[j].querySelector("summary");
+          break;
+        }
+      }
+    } else if (target.by === "index") {
+      var nodes = root.querySelectorAll("a[href], button, summary, [tabindex]:not([tabindex='-1'])");
+      var candidate = nodes[target.pos];
+      if (candidate && candidate.tagName === target.tag && candidate.textContent.trim() === target.text) {
+        match = candidate;
+      }
+    }
+    if (match && typeof match.focus === "function") match.focus({ preventScroll: true });
+  }
+
   function start() {
     var root = findRoot();
     if (!root) return;
@@ -87,6 +140,7 @@
         var payload = JSON.parse(evt.data);
         var current = findRoot();
         if (!current || !payload || typeof payload.html !== "string") return;
+        var focusTarget = captureFocusTarget(current);
         var openDetails = captureOpenDetails(current);
         var savedScroll = captureScroll(current);
         var tpl = document.createElement("template");
@@ -100,6 +154,7 @@
         if (window.htmx && typeof window.htmx.process === "function") {
           window.htmx.process(nextRoot);
         }
+        restoreFocusTarget(nextRoot, focusTarget);
       } catch (_) {
         // Ignore malformed frame and wait for next update.
       }

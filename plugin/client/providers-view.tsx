@@ -21,7 +21,7 @@ import {
 } from "../shared/ops-api";
 import { decodeAgents, encodeAgentGroup } from "./andon-view";
 import { rank, working } from "./board-view";
-import { ChitDivider, HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
+import { ChitDivider, HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
 import {
   cleanActiveSessionTitle,
   formatProviderModel,
@@ -109,6 +109,7 @@ function ActionChip({
   onPress,
   disabled = false,
   selected = false,
+  expanded,
   tone = "subtle",
   c,
 }: {
@@ -116,6 +117,7 @@ function ActionChip({
   onPress: () => void;
   disabled?: boolean;
   selected?: boolean;
+  expanded?: boolean;
   tone?: "primary" | "subtle" | "ghost";
   c: Colors;
 }) {
@@ -131,14 +133,19 @@ function ActionChip({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityState={{ disabled, selected: selected || undefined }}
+      accessibilityState={{
+        disabled,
+        selected: selected || undefined,
+        ...(expanded !== undefined ? { expanded } : {}),
+      }}
       disabled={disabled}
       onPress={onPress}
-      style={{
-        minHeight: 36,
+      style={({ pressed }) => ({
+        minHeight: 44,
+        minWidth: 44,
         justifyContent: "center",
-        paddingHorizontal: 10,
-        paddingVertical: 5,
+        paddingHorizontal: 11,
+        paddingVertical: 6,
         borderRadius: 7,
         marginRight: 6,
         marginTop: 5,
@@ -147,14 +154,14 @@ function ActionChip({
         backgroundColor: bg,
         borderWidth: 1,
         borderColor: selected || tone === "primary" ? c.accent : c.border,
-        opacity: disabled ? 0.55 : 1,
-      }}
+        opacity: disabled ? 0.52 : pressed ? 0.72 : 1,
+      })}
     >
       <Text
         numberOfLines={1}
         style={{
           color: fg,
-          fontSize: 12,
+          fontSize: 12.5,
           fontWeight: selected || tone === "primary" ? "700" : "600",
         }}
       >
@@ -172,6 +179,7 @@ function AssignmentTile({
   policyNote,
   onClearOverride,
   disabled,
+  readOnly = false,
   compact,
   c,
 }: {
@@ -182,6 +190,7 @@ function AssignmentTile({
   policyNote?: string | null;
   onClearOverride?: () => void;
   disabled: boolean;
+  readOnly?: boolean;
   compact: boolean;
   c: Colors;
 }) {
@@ -223,7 +232,7 @@ function AssignmentTile({
           {eyebrow}
         </Text>
         {overrideProvider && (
-          <Text style={{ color: PASS_BRASS, fontSize: 10.5, fontWeight: "700" }}>PINNED</Text>
+          <Text style={{ color: passBrassText(c), fontSize: 10.5, fontWeight: "700" }}>PINNED</Text>
         )}
       </View>
 
@@ -271,7 +280,9 @@ function AssignmentTile({
               marginTop: 2,
             }}
           >
-            {error ?? policyNote ?? "Enable an eligible provider below."}
+            {error ?? policyNote ?? (readOnly
+              ? "Read-only host — start order-up-server with --read-write and confirm /ready."
+              : "Enable an eligible provider below.")}
           </Text>
         </>
       )}
@@ -361,9 +372,15 @@ function InlinePerfStrip({
         <Pressable
           accessibilityRole="button"
           onPress={onOpenEvals}
-          style={{ paddingVertical: 3, paddingHorizontal: 4, marginBottom: 4 }}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            justifyContent: "center",
+            paddingHorizontal: 8,
+            marginBottom: 4,
+            opacity: pressed ? 0.65 : 1,
+          })}
         >
-          <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
             Full scorecard →
           </Text>
         </Pressable>
@@ -599,9 +616,9 @@ export function ProvidersView({
             accessibilityRole="button"
             hitSlop={8}
             onPress={openWebProviders}
-            style={{ paddingVertical: 6 }}
+            style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", paddingHorizontal: 6, opacity: pressed ? 0.65 : 1 })}
           >
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
+            <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "600" }}>
               Open web /providers ↗
             </Text>
           </Pressable>
@@ -628,8 +645,12 @@ export function ProvidersView({
           <Text style={{ color: c.foreground, fontSize: 12.5, flex: 1, marginRight: 8 }}>
             {notice}
           </Text>
-          <Pressable accessibilityRole="button" onPress={() => setNotice("")}>
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Dismiss</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setNotice("")}
+            style={({ pressed }) => ({ minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 8, opacity: pressed ? 0.65 : 1 })}
+          >
+            <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
       )}
@@ -645,7 +666,7 @@ export function ProvidersView({
           marginBottom: 8,
         }}
       >
-        01 · <Text style={{ color: PASS_BRASS }}>ROUTING</Text> · ACTIVE ASSIGNMENTS
+        01 · <Text style={{ color: passBrassText(c) }}>ROUTING</Text> · ACTIVE ASSIGNMENTS
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", marginRight: compact ? 0 : -8, marginBottom: 12 }}>
         <AssignmentTile
@@ -657,6 +678,7 @@ export function ProvidersView({
             !readOnly && prefs.coder ? () => sendOp("coder", null) : undefined
           }
           disabled={mutateAgent.isPending}
+          readOnly={readOnly}
           compact={compact}
           c={c}
         />
@@ -669,6 +691,7 @@ export function ProvidersView({
             !readOnly && prefs.reviewer ? () => sendOp("reviewer", null) : undefined
           }
           disabled={mutateAgent.isPending}
+          readOnly={readOnly}
           compact={compact}
           c={c}
         />
@@ -682,6 +705,7 @@ export function ProvidersView({
             !readOnly && prefs.advisor ? () => sendOp("advisor", null) : undefined
           }
           disabled={mutateAgent.isPending}
+          readOnly={readOnly}
           compact={compact}
           c={c}
         />
@@ -695,6 +719,7 @@ export function ProvidersView({
             !readOnly && prefs.recon ? () => sendOp("recon", null) : undefined
           }
           disabled={mutateAgent.isPending}
+          readOnly={readOnly}
           compact={compact}
           c={c}
         />
@@ -714,7 +739,7 @@ export function ProvidersView({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
         >
-          02 · <Text style={{ color: PASS_BRASS }}>ORDER UP</Text> · PROVIDERS ({prefs.order.length})
+          02 · <Text style={{ color: passBrassText(c) }}>ORDER UP</Text> · PROVIDERS ({prefs.order.length})
         </Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
           Fallback priority order · expand a card to change models
@@ -818,7 +843,7 @@ export function ProvidersView({
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", flex: 1, marginRight: 8 }}>
                 <Text
                   style={{
-                    color: PASS_BRASS,
+                    color: passBrassText(c),
                     fontSize: 12,
                     fontWeight: "800",
                     marginRight: 7,
@@ -836,10 +861,10 @@ export function ProvidersView({
                 >
                   {displayName}
                 </Text>
-                {familyBadge && <StatusPill label={familyBadge} color={PASS_BRASS} c={c} />}
+                {familyBadge && <StatusPill label={familyBadge} color={passBrassText(c)} c={c} />}
                 {isCoder && <StatusPill label="Line Cook" color={c.accent} c={c} />}
                 {isReviewer && <StatusPill label="Sous Chef" color={c.statusSuccess} c={c} />}
-                {isAdvisor && <StatusPill label="Advisor" color={PASS_BRASS} c={c} />}
+                {isAdvisor && <StatusPill label="Advisor" color={passBrassText(c)} c={c} />}
                 {isRecon && <StatusPill label="Recon" color={c.foregroundMuted} c={c} />}
                 {!enabled && <StatusPill label="Disabled" color={c.foregroundMuted} c={c} />}
               </View>
@@ -873,6 +898,12 @@ export function ProvidersView({
             {!!info?.error_detail && (
               <Text style={{ color: c.statusDanger, fontSize: 12, marginTop: 4 }}>
                 {info.error_detail}
+              </Text>
+            )}
+
+            {(!info?.available || info?.status === "error" || info?.status === "unavailable") && (
+              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 4 }}>
+                Sign in or rotate credentials on the builder host (order-up-cook-login or Paseo host provider settings), then refresh to use this provider.
               </Text>
             )}
 
@@ -941,6 +972,7 @@ export function ProvidersView({
                   }
                   tone="ghost"
                   selected={isOpen}
+                  expanded={isOpen}
                   onPress={() =>
                     setExpandedProviders((prev) => ({ ...prev, [provider]: !prev[provider] }))
                   }
@@ -1012,8 +1044,9 @@ export function ProvidersView({
                       borderWidth: 1,
                       borderColor: c.border,
                       borderRadius: 7,
+                      minHeight: 44,
                       paddingHorizontal: 10,
-                      paddingVertical: 7,
+                      paddingVertical: 8,
                       fontSize: 13,
                       marginBottom: 6,
                     }}
@@ -1093,6 +1126,10 @@ export function ProvidersView({
         );
       })}
 
+      <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginBottom: 12 }}>
+        Adding another provider or account later? Configure and sign it in on the builder host (order-up-cook-login or Paseo Settings → Providers), then tap Refresh to enroll and route it here.
+      </Text>
+
       {/* 03 Builder Paseo Host Providers & Active Work */}
       {(hostInteractiveProviders.length > 0 || liveActiveAgents.length > 0) && (
         <View style={{ marginTop: 8 }}>
@@ -1114,7 +1151,7 @@ export function ProvidersView({
                 letterSpacing: 0.8,
               }}
             >
-              03 · <Text style={{ color: PASS_BRASS }}>BUILDER PASEO</Text> · HOST PROVIDERS &
+              03 · <Text style={{ color: passBrassText(c) }}>BUILDER PASEO</Text> · HOST PROVIDERS &
               SESSIONS
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
@@ -1202,7 +1239,7 @@ export function ProvidersView({
                           >
                             {name}
                           </Text>
-                          {fam && <StatusPill label={fam} color={muted ? c.foregroundMuted : PASS_BRASS} c={c} />}
+                          {fam && <StatusPill label={fam} color={muted ? c.foregroundMuted : passBrassText(c)} c={c} />}
                           {usage && (
                             <StatusPill
                               label={`${usage.count} active${usage.models.length ? ` · ${usage.models.join(", ")}` : ""}`}
@@ -1263,7 +1300,8 @@ export function ProvidersView({
                       accessibilityRole={canOpen ? "button" : undefined}
                       disabled={!canOpen}
                       onPress={() => openAgent?.(liveAgent.id)}
-                      style={{
+                      style={({ pressed }) => ({
+                        minHeight: 44,
                         borderTopWidth: idx === 0 ? 0 : 1,
                         borderTopColor: c.border,
                         paddingVertical: 8,
@@ -1271,9 +1309,10 @@ export function ProvidersView({
                         flexWrap: "wrap",
                         justifyContent: "space-between",
                         alignItems: "center",
-                      }}
+                        opacity: canOpen && pressed ? 0.72 : 1,
+                      })}
                     >
-                      <View style={{ flex: 1, minWidth: 180, marginRight: 8 }}>
+                      <View style={{ flex: 1, minWidth: compact ? 0 : 180, marginRight: 8 }}>
                         <View style={{ flexDirection: "row", alignItems: "center" }}>
                           <Text
                             style={{

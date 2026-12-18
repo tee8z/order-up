@@ -22,7 +22,7 @@ import {
   type TestHealthEntry,
   type TestHealthReport,
 } from "../shared/test-health";
-import { EXCLUSIVE_TINT, EXCLUSIVE_VIOLET, HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
+import { EXCLUSIVE_TINT, HEAT_LAMP_TINT, PassButton, exclusiveAccent, passBrassText } from "./pass-ui";
 import { formatProviderModel } from "./provider-format";
 import { AutomationSchedulePanel, SelfCorrectionPanel } from "./self-correction-panel";
 
@@ -142,7 +142,7 @@ function SwimlaneGantt({
                     width: 44,
                     fontSize: 11,
                     fontWeight: "700",
-                    color: row.key === "whole" ? EXCLUSIVE_VIOLET : c.foregroundMuted,
+                    color: row.key === "whole" ? exclusiveAccent(c) : c.foregroundMuted,
                   }}
                 >
                   {row.label}
@@ -166,7 +166,7 @@ function SwimlaneGantt({
                     const runWidth = admLeft != null ? Math.max(1.2, eRight - admLeft) : 0;
                     const runColor =
                       span.lane === "exclusive"
-                        ? EXCLUSIVE_VIOLET
+                        ? exclusiveAccent(c)
                         : span.outcome === "ok"
                           ? c.statusSuccess
                           : span.outcome === "fail" || span.outcome === "hung"
@@ -238,7 +238,7 @@ function WaitCausesPanel({ causes, c }: { causes: readonly WaitCauseStat[]; c: C
       </Text>
       {causes.map((row) => {
         const isDrain = row.cause.toLowerCase().includes("whole-builder");
-        const barColor = isDrain ? EXCLUSIVE_VIOLET : c.statusWarning;
+        const barColor = isDrain ? exclusiveAccent(c) : c.statusWarning;
         return (
           <View key={row.cause} style={{ marginBottom: 8 }}>
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "baseline" }}>
@@ -335,17 +335,20 @@ function AgentRowCard({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`Open chat for ${agent.title}`}
-            hitSlop={8}
+            hitSlop={4}
             onPress={() => openAgent!(agent.agentId)}
-            style={{
-              minHeight: 34,
+            style={({ pressed }) => ({
+              minHeight: 44,
+              minWidth: 44,
               justifyContent: "center",
-              paddingHorizontal: 10,
+              alignItems: "center",
+              paddingHorizontal: 12,
               borderRadius: 7,
               backgroundColor: c.surface2,
               borderWidth: 1,
               borderColor: c.border,
-            }}
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Chat ↗</Text>
           </Pressable>
@@ -376,7 +379,11 @@ function AgentRowCard({
             </Text>
           )}
           {agent.recentOutcomes.length > 0 && (
-            <View style={{ flexDirection: "row", alignItems: "center", marginRight: 8 }}>
+            <View
+              accessible
+              accessibilityLabel={`Recent gate outcomes: ${agent.recentOutcomes.join(", ")}`}
+              style={{ flexDirection: "row", alignItems: "center", marginRight: 8 }}
+            >
               {agent.recentOutcomes.map((o, idx) => (
                 <View
                   key={`${agent.agentId}:o:${idx}`}
@@ -454,34 +461,39 @@ function ProjectRow({
   project,
   first,
   selected,
+  compact,
   onSelect,
   c,
 }: {
   project: ProjectHealthRow;
   first: boolean;
   selected: boolean;
+  compact: boolean;
   onSelect: () => void;
   c: Colors;
 }) {
+  const excl = exclusiveAccent(c);
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ selected }}
       onPress={onSelect}
-      style={{
+      style={({ pressed }) => ({
         borderTopWidth: first ? 0 : 1,
         borderTopColor: c.border,
-        paddingVertical: 9,
-        paddingHorizontal: 6,
+        minHeight: 44,
+        paddingVertical: 10,
+        paddingHorizontal: 8,
         borderRadius: 6,
         backgroundColor: selected ? c.surface2 : "transparent",
+        opacity: pressed ? 0.72 : 1,
         flexDirection: "row",
         flexWrap: "wrap",
         justifyContent: "space-between",
         alignItems: "center",
-      }}
+      })}
     >
-      <View style={{ flex: 1, minWidth: 160, marginRight: 8 }}>
+      <View style={{ flex: 1, minWidth: compact ? 0 : 160, marginRight: 8 }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
           <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700", marginRight: 6 }}>
             {project.project}
@@ -493,11 +505,11 @@ function ProjectRow({
                 paddingVertical: 1,
                 borderRadius: 5,
                 borderWidth: 1,
-                borderColor: EXCLUSIVE_VIOLET,
+                borderColor: excl,
                 backgroundColor: EXCLUSIVE_TINT,
               }}
             >
-              <Text style={{ color: EXCLUSIVE_VIOLET, fontSize: 10.5, fontWeight: "700" }}>
+              <Text style={{ color: excl, fontSize: 10.5, fontWeight: "700" }}>
                 {project.exclusiveGates} whole · needs contract
               </Text>
             </View>
@@ -524,11 +536,13 @@ function ProjectRow({
 function TestHealthRowCard({
   entry,
   first,
+  compact,
   openUrl,
   c,
 }: {
   entry: TestHealthEntry;
   first: boolean;
+  compact: boolean;
   openUrl?: (url: string) => void;
   c: Colors;
 }) {
@@ -556,7 +570,7 @@ function TestHealthRowCard({
         alignItems: "center",
       }}
     >
-      <View style={{ flex: 1, minWidth: 200, marginRight: 8 }}>
+      <View style={{ flex: 1, minWidth: compact ? 0 : 200, marginRight: 8 }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
           <View
             style={{
@@ -606,19 +620,22 @@ function TestHealthRowCard({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Open CI link for ${entry.testName}`}
-          hitSlop={8}
+          hitSlop={4}
           onPress={() => openUrl(ciHref)}
-          style={{
-            minHeight: 32,
+          style={({ pressed }) => ({
+            minHeight: 44,
+            minWidth: 44,
             justifyContent: "center",
-            paddingHorizontal: 9,
+            alignItems: "center",
+            paddingHorizontal: 12,
             borderRadius: 6,
             borderWidth: 1,
             borderColor: c.border,
             backgroundColor: c.surface2,
-          }}
+            opacity: pressed ? 0.72 : 1,
+          })}
         >
-          <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>CI ↗</Text>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>CI ↗</Text>
         </Pressable>
       )}
     </View>
@@ -631,6 +648,7 @@ function TestHealthPanel({
   projectFilter,
   matchesProject,
   serverFiltered,
+  compact,
   openUrl,
   c,
 }: {
@@ -639,6 +657,7 @@ function TestHealthPanel({
   projectFilter: string | null;
   matchesProject: (candidate: string | null) => boolean;
   serverFiltered: boolean;
+  compact: boolean;
   openUrl?: (url: string) => void;
   c: Colors;
 }) {
@@ -686,7 +705,7 @@ function TestHealthPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
-          06 · <Text style={{ color: PASS_BRASS }}>TESTS</Text> · TEST HEALTH ({windowDays}D)
+          06 · <Text style={{ color: passBrassText(c) }}>TESTS</Text> · TEST HEALTH ({windowDays}D)
         </Text>
         {report?.reachable && (
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
@@ -734,6 +753,7 @@ function TestHealthPanel({
               key={`th:${entry.repository}:${entry.testName}`}
               entry={entry}
               first={idx === 0}
+              compact={compact}
               openUrl={openUrl}
               c={c}
             />
@@ -803,26 +823,29 @@ export function HealthView({
         marginBottom: 12,
       }}
     >
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+      <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
         {WINDOWS.map((w) => {
           const selected = hours === w.hours;
           return (
             <Pressable
               key={w.hours}
-              accessibilityRole="button"
+              accessibilityRole="tab"
               accessibilityState={{ selected }}
               onPress={() => setHours(w.hours)}
-              style={{
-                minHeight: 36,
+              style={({ pressed }) => ({
+                minHeight: 44,
+                minWidth: 44,
                 justifyContent: "center",
-                paddingHorizontal: 12,
+                alignItems: "center",
+                paddingHorizontal: 14,
                 borderRadius: 8,
                 marginRight: 6,
                 marginBottom: 4,
                 backgroundColor: selected ? c.surface2 : "transparent",
                 borderWidth: 1,
                 borderColor: selected ? c.accent : c.border,
-              }}
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text
                 style={{
@@ -842,16 +865,17 @@ export function HealthView({
             accessibilityRole="button"
             accessibilityLabel={`Clear project filter ${projectFilter}`}
             onPress={onClearProjectFilter}
-            style={{
-              minHeight: 36,
+            style={({ pressed }) => ({
+              minHeight: 44,
               justifyContent: "center",
-              paddingHorizontal: 10,
+              paddingHorizontal: 12,
               borderRadius: 8,
               marginBottom: 4,
               backgroundColor: HEAT_LAMP_TINT,
               borderWidth: 1,
               borderColor: c.statusWarning,
-            }}
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.statusWarning, fontSize: 12, fontWeight: "700" }}>
               Project: {projectFilter} ×
@@ -865,20 +889,23 @@ export function HealthView({
           accessibilityLabel="Refresh health diagnostics"
           accessibilityState={{ disabled: refreshing }}
           disabled={refreshing}
-          hitSlop={8}
+          hitSlop={4}
           onPress={() => {
             void query.refetch();
             void testsQuery.refetch();
           }}
-          style={{
-            paddingHorizontal: 10,
-            paddingVertical: 6,
+          style={({ pressed }) => ({
+            minHeight: 44,
+            minWidth: 44,
+            justifyContent: "center",
+            alignItems: "center",
+            paddingHorizontal: 12,
             borderRadius: 7,
             borderWidth: 1,
             borderColor: c.border,
             marginRight: 8,
-            opacity: refreshing ? 0.55 : 1,
-          }}
+            opacity: refreshing ? 0.55 : pressed ? 0.72 : 1,
+          })}
         >
           <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
             {refreshing ? "Refreshing…" : "Refresh"}
@@ -888,9 +915,14 @@ export function HealthView({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Open kitchen health in web browser"
-            hitSlop={10}
+            hitSlop={4}
             onPress={() => openWebHealth(hours)}
-            style={{ minHeight: 30, justifyContent: "center", paddingVertical: 4 }}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>Web /health ↗</Text>
           </Pressable>
@@ -913,6 +945,7 @@ export function HealthView({
       <View>
         {toolbar}
         <View
+          accessibilityRole="alert"
           style={{
             backgroundColor: c.surface1,
             borderRadius: 10,
@@ -929,6 +962,21 @@ export function HealthView({
           <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 4 }}>
             {data?.errorMessage ?? "Could not reach local builder health endpoint (/api/health.json)."}
           </Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 6 }}>
+            Verify ORDER_UP_SERVER_API and check /ready on the order-up-server host.
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
+            <PassButton
+              label={refreshing ? "Retrying…" : "Retry"}
+              variant="primary"
+              disabled={refreshing}
+              onPress={() => {
+                void query.refetch();
+                void testsQuery.refetch();
+              }}
+              c={c}
+            />
+          </View>
         </View>
         <SelfCorrectionPanel
           hostId={hostId}
@@ -945,6 +993,8 @@ export function HealthView({
   const totalTime = data.totalRunMinutes + data.totalWaitMinutes;
   const runShare = totalTime > 0 ? Math.round((data.totalRunMinutes / totalTime) * 100) : 0;
   const waitShare = totalTime > 0 ? 100 - runShare : 0;
+  const brassText = passBrassText(c);
+  const excl = exclusiveAccent(c);
 
   const matchesProject = (candidate: string | null) => {
     if (!projectFilter) return true;
@@ -981,7 +1031,7 @@ export function HealthView({
         accessibilityRole="header"
         style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 8 }}
       >
-        01 · <Text style={{ color: PASS_BRASS }}>THROUGHPUT</Text> · LAST {data.windowHours}H
+        01 · <Text style={{ color: brassText }}>THROUGHPUT</Text> · LAST {data.windowHours}H
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", marginRight: -8, marginBottom: 8 }}>
         <KpiCard
@@ -1011,7 +1061,7 @@ export function HealthView({
           eyebrow="WHOLE-BUILDER SHARE"
           value={formatHealthPct(data.exclusivePct)}
           sub={`${data.exclusiveGates} whole · ${data.sharedGates} shared · ${data.hungGates} hung (124)`}
-          toneColor={data.exclusivePct != null && data.exclusivePct >= 30 ? EXCLUSIVE_VIOLET : c.border}
+          toneColor={data.exclusivePct != null && data.exclusivePct >= 30 ? excl : c.border}
           tint={data.exclusivePct != null && data.exclusivePct >= 30 ? EXCLUSIVE_TINT : undefined}
           compact={compact}
           c={c}
@@ -1042,7 +1092,7 @@ export function HealthView({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
         >
-          02 · <Text style={{ color: PASS_BRASS }}>BOTTLENECKS</Text> · WHERE TIME GOES
+          02 · <Text style={{ color: brassText }}>BOTTLENECKS</Text> · WHERE TIME GOES
         </Text>
 
         {totalTime > 0 && (
@@ -1056,6 +1106,8 @@ export function HealthView({
               </Text>
             </View>
             <View
+              accessible
+              accessibilityLabel={`Time split: ${runShare}% running, ${waitShare}% queue wait`}
               style={{
                 height: 10,
                 borderRadius: 999,
@@ -1103,9 +1155,9 @@ export function HealthView({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 10 }}
             >
-              03 · <Text style={{ color: PASS_BRASS }}>WITNESS</Text> · AGENTS ({visibleAgents.length})
+              03 · <Text style={{ color: brassText }}>WITNESS</Text> · AGENTS ({visibleAgents.length})
             </Text>
-            <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <View accessibilityRole="tablist" style={{ flexDirection: "row", alignItems: "center" }}>
               {(
                 [
                   { id: "active", label: `Active (${activeAgents.length})` },
@@ -1116,24 +1168,27 @@ export function HealthView({
                 return (
                   <Pressable
                     key={opt.id}
-                    accessibilityRole="button"
+                    accessibilityRole="tab"
                     accessibilityState={{ selected }}
                     onPress={() => setAgentScope(opt.id)}
-                    style={{
-                      minHeight: 32,
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      minWidth: 44,
                       justifyContent: "center",
-                      paddingHorizontal: 10,
+                      alignItems: "center",
+                      paddingHorizontal: 12,
                       borderRadius: 6,
                       marginRight: 6,
                       backgroundColor: selected ? c.surface2 : "transparent",
                       borderWidth: 1,
                       borderColor: selected ? c.accent : c.border,
-                    }}
+                      opacity: pressed ? 0.72 : 1,
+                    })}
                   >
                     <Text
                       style={{
                         color: selected ? c.foreground : c.foregroundMuted,
-                        fontSize: 11,
+                        fontSize: 12,
                         fontWeight: selected ? "700" : "500",
                       }}
                     >
@@ -1156,8 +1211,14 @@ export function HealthView({
             {agentScope === "active" && projectAgents.length > 0 && (
               <Pressable
                 accessibilityRole="button"
-                hitSlop={8}
+                hitSlop={4}
                 onPress={() => setAgentScope("all")}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  justifyContent: "center",
+                  paddingHorizontal: 8,
+                  opacity: pressed ? 0.72 : 1,
+                })}
               >
                 <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "700" }}>
                   Show archived ({projectAgents.length}) ›
@@ -1198,11 +1259,20 @@ export function HealthView({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
             >
-              04 · <Text style={{ color: PASS_BRASS }}>HARNESS</Text> · MODELS & PROVIDERS
+              04 · <Text style={{ color: brassText }}>HARNESS</Text> · MODELS & PROVIDERS
             </Text>
             {openEvals && (
-              <Pressable accessibilityRole="button" onPress={openEvals}>
-                <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={openEvals}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  justifyContent: "center",
+                  paddingHorizontal: 8,
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
                   Evals & Scorecards →
                 </Text>
               </Pressable>
@@ -1232,7 +1302,7 @@ export function HealthView({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
             >
-              05 · <Text style={{ color: PASS_BRASS }}>REPOS</Text> · SLOWDOWNS & OFFENDERS
+              05 · <Text style={{ color: brassText }}>REPOS</Text> · SLOWDOWNS & OFFENDERS
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Tap repo to filter</Text>
           </View>
@@ -1245,6 +1315,7 @@ export function HealthView({
                 project={p}
                 first={idx === 0}
                 selected={projectFilter === p.project}
+                compact={compact}
                 onSelect={() => onSelectProjectFilter(projectFilter === p.project ? null : p.project)}
                 c={c}
               />
@@ -1260,6 +1331,7 @@ export function HealthView({
         projectFilter={projectFilter}
         matchesProject={matchesProject}
         serverFiltered={Boolean(serverRepoFilter)}
+        compact={compact}
         openUrl={openUrl}
         c={c}
       />

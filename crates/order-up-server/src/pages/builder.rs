@@ -71,7 +71,7 @@ fn render_builder_ops_footer(
                                     @if !card.tail.is_empty() {
                                         details {
                                             summary { "Failure log tail" }
-                                            pre { (card.tail) }
+                                            pre class="log-tail" { (card.tail) }
                                         }
                                     }
                                 }

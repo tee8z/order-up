@@ -286,6 +286,7 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
       {pendingQ && replyOpen ? (
         <View style={[styles.replyBox, { borderColor: colors.border, backgroundColor: colors.surface0 }]}>
           <TextInput
+            accessibilityLabel="Answer to worker question"
             value={replyText}
             onChangeText={setReplyText}
             placeholder="Answer this worker question…"
@@ -297,19 +298,21 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
           <View style={styles.replyActions}>
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="Send answer"
+              accessibilityState={{ disabled: actionBusy || !replyText.trim(), busy: actionBusy }}
               disabled={actionBusy || !replyText.trim()}
               onPress={sendReply}
               style={({ pressed }) => [
                 styles.action,
                 styles.primary,
                 {
-                  backgroundColor: colors.surface2,
-                  borderColor: colors.border,
+                  backgroundColor: colors.accent,
+                  borderColor: colors.accent,
                   opacity: pressed || actionBusy || !replyText.trim() ? 0.6 : 1,
                 },
               ]}
             >
-              <Text style={[styles.actionText, text]}>Send answer</Text>
+              <Text accessible={false} style={[styles.actionText, { color: colors.accentForeground, fontWeight: "700" }]}>Send answer</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
@@ -539,12 +542,12 @@ const styles = StyleSheet.create({
   replyInput: { minHeight: 56, borderWidth: 1, borderRadius: 6, padding: 8, fontSize: 13, lineHeight: 18 },
   replyActions: { flexDirection: "row", alignItems: "center", gap: 8 },
   footer: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, borderTopWidth: 1, paddingTop: 8 },
-  action: { minHeight: 36, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, borderRadius: 7 },
+  action: { minHeight: 44, minWidth: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 11, borderRadius: 7 },
   primary: { borderWidth: 1 },
   actionText: { fontSize: 13, lineHeight: 18, fontWeight: "500" },
   attemptsList: { gap: 6 },
   attemptRow: { borderWidth: 1, borderRadius: 8, overflow: "hidden" },
-  attemptHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 8, gap: 8 },
+  attemptHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, gap: 8 },
   attemptTitle: { fontSize: 13, lineHeight: 18, fontWeight: "600" },
   transcriptBox: { borderTopWidth: 1, padding: 8, gap: 4 },
   readOnlyTag: { fontSize: 11, lineHeight: 14, fontWeight: "600", textTransform: "uppercase" },
