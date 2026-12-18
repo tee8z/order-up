@@ -152,6 +152,28 @@ pub struct ControllerConfig {
     /// Dedicated SandboxWarmPool selecting the admitted credential-free verifier template.
     #[serde(default)]
     pub remote_verifier_template: Option<String>,
+    /// Allowlisted per-stage `SandboxTemplate` / `SandboxWarmPool` names mapped to their
+    /// pinned image/template digest or revision. When populated, `remote_verifier = "sandbox"`
+    /// allows per-stage receipt reuse bound to the pinned digest.
+    #[serde(default)]
+    pub sandbox_templates: BTreeMap<String, String>,
+    /// Maximum number of concurrent verifier sandboxes dispatched across DAG waves (default 4, 1..=16).
+    #[serde(default = "default_max_concurrent_verifiers")]
+    pub max_concurrent_verifiers: usize,
+    /// Optional cluster-internal base URL for the HMAC-authenticated Stage A -> Stage B artifact proxy.
+    #[serde(default)]
+    pub artifact_proxy_url: Option<String>,
+    /// Optional path to the HMAC secret key file used to sign single-use artifact proxy URLs.
+    #[serde(default)]
+    pub artifact_hmac_key_file: Option<PathBuf>,
+    /// Optional cluster-internal authenticated Git push URL for `refs/order-up/verify/<sha>` so
+    /// verifier pods fetch locally rebased/batched commits without pushing to GitHub.
+    #[serde(default)]
+    pub mirror_push_url: Option<String>,
+    /// When true, publish per-stage commit statuses (`order-up/<stage-id>`) alongside the rollup
+    /// verification status (`order-up/verification` or target `status_context`).
+    #[serde(default)]
+    pub status_per_stage: bool,
     /// Optional path to a `paseo-daemon` Buzz agents JSON file (same array schema as
     /// `BUZZ_PASEO_AGENTS`: id, label, agent and optional legacy channel). When omitted,
     /// remote mode falls back to `BUZZ_PASEO_AGENTS_FILE` or `BUZZ_PASEO_AGENTS` env.
@@ -627,6 +649,13 @@ fn default_land_speculative_lanes() -> usize {
     1
 }
 
+pub const DEFAULT_MAX_CONCURRENT_VERIFIERS: usize = 4;
+pub const MAX_CONCURRENT_VERIFIERS_CAP: usize = 16;
+
+fn default_max_concurrent_verifiers() -> usize {
+    DEFAULT_MAX_CONCURRENT_VERIFIERS
+}
+
 fn default_nightly_interval_secs() -> u64 {
     order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS
 }
@@ -693,16 +722,147 @@ impl ControllerConfig {
         self.runtime == RuntimeMode::Remote && self.remote_verifier == RemoteVerifier::Sandbox
     }
 
+    /// Resolve the effective `SandboxTemplate` / `SandboxWarmPool` name for `stage`,
+    /// falling back to `remote_verifier_template`.
+    pub(crate) fn effective_sandbox_template<'a>(
+        &'a self,
+        stage: Option<&'a Value>,
+    ) -> Option<&'a str> {
+        stage
+            .and_then(crate::stages::stage_sandbox_template)
+            .or(self.remote_verifier_template.as_deref())
+    }
+
+    /// Return the pinned digest/revision for `template` when allowlisted in `sandbox_templates`.
+    pub(crate) fn pinned_template_digest(&self, template: &str) -> Option<&str> {
+        self.sandbox_templates
+            .get(template)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Return `(template_name, pinned_digest)` for `stage` when sandbox verification has a
+    /// pinned digest in `sandbox_templates`.
+    pub(crate) fn sandbox_stage_template_digest(
+        &self,
+        stage: Option<&Value>,
+    ) -> Option<(String, String)> {
+        if !self.sandbox_verification() {
+            return None;
+        }
+        let template = self.effective_sandbox_template(stage)?;
+        let digest = self.pinned_template_digest(template)?;
+        Some((template.to_owned(), digest.to_owned()))
+    }
+
+    /// Whether a cached receipt for a specific `stage` can be reused under the current verifier.
+    ///
+    /// For `remote_verifier = "sandbox"`, reuse is permitted only when the stage's resolved
+    /// template has a pinned digest in `sandbox_templates` (which is bound into `inputs_digest`).
+    pub(crate) fn can_reuse_stage_verification(&self, stage: Option<&Value>) -> bool {
+        if self.sandbox_verification() {
+            self.sandbox_stage_template_digest(stage).is_some()
+        } else {
+            self.can_reuse_verification()
+        }
+    }
+
     /// A tree or stage receipt cannot prove that a named job passed on this
-    /// exact revision, or that a sandbox ran under the current configuration.
+    /// exact revision, or that an unpinned sandbox ran under the current configuration.
+    ///
+    /// For `remote_verifier = "sandbox"`, receipt reuse is enabled only when
+    /// `sandbox_templates` pins template digests (and any configured default
+    /// `remote_verifier_template` is pinned).
     pub(crate) fn can_reuse_verification(&self) -> bool {
-        !self.sandbox_verification()
-            && self.remote_ci_required_actions_check.is_none()
+        if self.sandbox_verification() {
+            return !self.sandbox_templates.is_empty()
+                && self
+                    .remote_verifier_template
+                    .as_deref()
+                    .is_none_or(|tmpl| self.pinned_template_digest(tmpl).is_some());
+        }
+        self.remote_ci_required_actions_check.is_none()
             && !self
                 .load_registry()
                 .targets
                 .values()
                 .any(|profile| self.required_actions_checks(profile).is_some())
+    }
+
+    /// Strictly validate sandbox CI DAG, template allowlist, artifact proxy, and mirror push settings.
+    pub fn validate_sandbox_ci_settings(&self) -> Result<()> {
+        if !(1..=MAX_CONCURRENT_VERIFIERS_CAP).contains(&self.max_concurrent_verifiers) {
+            bail!(
+                "max_concurrent_verifiers must be between 1 and {MAX_CONCURRENT_VERIFIERS_CAP} (got {})",
+                self.max_concurrent_verifiers
+            );
+        }
+        for (tmpl, digest) in &self.sandbox_templates {
+            if !crate::stages::is_valid_k8s_dns_label(tmpl) {
+                bail!("sandbox_templates key `{tmpl}` must be a valid Kubernetes DNS label");
+            }
+            if digest.is_empty()
+                || digest.len() > 128
+                || digest.trim() != digest
+                || digest.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                bail!(
+                    "sandbox_templates[{tmpl}] pinned digest must be a non-empty token up to 128 chars without whitespace"
+                );
+            }
+        }
+        if let Some(ref url) = self.artifact_proxy_url {
+            if url.is_empty() || url.len() > 512 || url.chars().any(char::is_control) {
+                bail!("artifact_proxy_url must be a valid http(s) URL");
+            }
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|e| anyhow!("invalid artifact_proxy_url `{url}`: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                bail!(
+                    "artifact_proxy_url must be a credential-free http(s) base URL without query or fragment"
+                );
+            }
+        }
+        if let Some(ref key_file) = self.artifact_hmac_key_file {
+            if key_file.as_os_str().is_empty() {
+                bail!("artifact_hmac_key_file must be a non-empty path");
+            }
+            if self.artifact_proxy_url.is_none() {
+                bail!("artifact_hmac_key_file requires artifact_proxy_url to be configured");
+            }
+        }
+        if let Some(ref mirror) = self.mirror_push_url {
+            if mirror.is_empty()
+                || mirror.len() > 512
+                || mirror.starts_with('-')
+                || mirror.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                bail!(
+                    "mirror_push_url must be a non-empty URL or absolute path without whitespace"
+                );
+            }
+            let allowed_scheme = mirror.starts_with("https://")
+                || mirror.starts_with("http://")
+                || mirror.starts_with("file:///")
+                || mirror.starts_with('/');
+            let has_embedded_creds = mirror
+                .strip_prefix("https://")
+                .or_else(|| mirror.strip_prefix("http://"))
+                .and_then(|rest| rest.split('/').next())
+                .is_some_and(|authority| authority.contains('@'));
+            if !allowed_scheme || mirror.contains(['?', '#']) || has_embedded_creds {
+                bail!(
+                    "mirror_push_url must use https://, http://, file:///, or an absolute path without credentials, query, or fragment"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn verifier_limits(
@@ -763,6 +923,10 @@ impl ControllerConfig {
         if let Some(ref p) = cfg.remote_paseo_cwd {
             cfg.remote_paseo_cwd = Some(expand_tilde(p));
         }
+        if let Some(ref p) = cfg.artifact_hmac_key_file {
+            cfg.artifact_hmac_key_file = Some(expand_tilde(p));
+        }
+        cfg.validate_sandbox_ci_settings()?;
         if let Some(ref p) = cfg.plugin_dir {
             crate::paseo_watch::validate_plugin_dir(p)?;
             let expanded = expand_tilde(p);
@@ -2733,6 +2897,101 @@ review_model = "gpt-6.3-astra"
         for name in ["", " ", " CI Result", "CI Result ", "CI\nResult"] {
             assert!(read("remote", "forge-ci", Some(name)).is_err());
         }
+    }
+
+    #[test]
+    fn sandbox_ci_config_validation_and_pinned_template_receipt_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controller.json");
+        let load = |val: serde_json::Value| {
+            std::fs::write(&path, val.to_string()).unwrap();
+            ControllerConfig::from_json_file(&path)
+        };
+
+        // Defaults preserve existing behavior.
+        let default_cfg = load(serde_json::json!({
+            "state": dir.path(),
+            "owner": "alice",
+            "runtime": "remote",
+            "remote_verifier": "sandbox",
+            "remote_verifier_template": "ci-rust"
+        }))
+        .unwrap();
+        assert_eq!(default_cfg.max_concurrent_verifiers, 4);
+        assert!(!default_cfg.status_per_stage);
+        assert!(default_cfg.sandbox_templates.is_empty());
+        assert!(!default_cfg.can_reuse_verification());
+        assert!(!default_cfg.can_reuse_stage_verification(None));
+
+        // Pinned templates enable sandbox receipt reuse and bind stage template digests.
+        let pinned_cfg = load(serde_json::json!({
+            "state": dir.path(),
+            "owner": "alice",
+            "runtime": "remote",
+            "remote_verifier": "sandbox",
+            "remote_verifier_template": "ci-rust",
+            "sandbox_templates": {
+                "ci-rust": "sha256:1111111111111111",
+                "ci-test-services": "sha256:2222222222222222"
+            },
+            "max_concurrent_verifiers": 8,
+            "artifact_proxy_url": "http://artifact-proxy.order-up-ci.svc:8080",
+            "artifact_hmac_key_file": "/etc/order-up/artifact.key",
+            "mirror_push_url": "https://git-mirror.order-up-ci.svc:8443",
+            "status_per_stage": true
+        }))
+        .unwrap();
+        assert!(pinned_cfg.can_reuse_verification());
+        assert_eq!(
+            pinned_cfg.sandbox_stage_template_digest(None),
+            Some(("ci-rust".to_owned(), "sha256:1111111111111111".to_owned()))
+        );
+        let svc_stage = serde_json::json!({"sandbox_template": "ci-test-services"});
+        assert!(pinned_cfg.can_reuse_stage_verification(Some(&svc_stage)));
+        assert_eq!(
+            pinned_cfg.sandbox_stage_template_digest(Some(&svc_stage)),
+            Some((
+                "ci-test-services".to_owned(),
+                "sha256:2222222222222222".to_owned()
+            ))
+        );
+        let unpinned_stage = serde_json::json!({"sandbox_template": "ci-other"});
+        assert!(!pinned_cfg.can_reuse_stage_verification(Some(&unpinned_stage)));
+
+        // Validation rejections.
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice", "max_concurrent_verifiers": 0
+        }))
+        .is_err());
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice", "max_concurrent_verifiers": 17
+        }))
+        .is_err());
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice",
+            "sandbox_templates": { "Bad_Name": "sha256:123" }
+        }))
+        .is_err());
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice",
+            "sandbox_templates": { "ci-rust": "" }
+        }))
+        .is_err());
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice",
+            "artifact_hmac_key_file": "/tmp/key"
+        }))
+        .is_err());
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice",
+            "artifact_proxy_url": "https://user:pass@artifact-proxy:8080"
+        }))
+        .is_err());
+        assert!(load(serde_json::json!({
+            "state": dir.path(), "owner": "alice",
+            "mirror_push_url": "ext::sh -c evil"
+        }))
+        .is_err());
     }
 
     #[test]

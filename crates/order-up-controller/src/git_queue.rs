@@ -1,11 +1,19 @@
 //! The Pass for plain Git refs. Every tick executes one durable intent per target.
 //! A push is always a normal fast-forward of the signed, verified commit.
-use std::{collections::HashSet, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use order_up_adapters::command::{CommandRunner, CommandSpec};
 use order_up_core::config::{ProjectRegistry, RuntimeMode, TargetProfile};
-use order_up_core::git_queue::{GitQueueEntry, GitQueueState as State};
+use order_up_core::git_queue::{
+    bisect_batch, git_coalesce_decision, plan_git_batch, CoalesceDecision, GitQueueEntry,
+    GitQueueState as State,
+};
 use order_up_core::land_queue::scrub_secrets;
 use order_up_db::OrderUpWriteDb;
 use serde_json::{json, Value};
@@ -292,7 +300,7 @@ async fn verify(
         deps.git.rev_parse(repo, "HEAD").await? == head,
         "Candidate checkout changed"
     );
-    if deps.config.runtime == RuntimeMode::Remote {
+    if deps.config.runtime == RuntimeMode::Remote && !deps.config.sandbox_verification() {
         Candidate {
             deps,
             profile,
@@ -737,41 +745,601 @@ pub(crate) async fn revoke_disabled(
     Ok(())
 }
 
-pub async fn tick(deps: &LandQueueDeps, cancel: CancellationToken) -> Result<()> {
-    let mut busy = HashSet::new();
-    for mut entry in deps.db.active_git_queue().await? {
-        if cancel.is_cancelled() {
+async fn advance_git_path(
+    db: &OrderUpWriteDb,
+    entry: &mut GitQueueEntry,
+    steps: &[State],
+) -> Result<bool> {
+    for &next in steps {
+        let from = entry.state;
+        entry.state = next;
+        if !db.advance_git(from, entry.clone()).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn guarded_push_batch(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    repo: &Path,
+    remote: &str,
+    target_ref: &str,
+    base0: &str,
+    tip_sha: &str,
+    sources: &[(String, String)],
+) -> Result<()> {
+    ensure!(is_sha(base0) && is_sha(tip_sha), "Invalid Git batch SHA");
+    let runner = deps.runner.as_ref();
+    worker::verify_signature(deps, repo, tip_sha).await?;
+    ensure!(
+        deps.git.is_ancestor(repo, base0, tip_sha).await?,
+        "Batch tip is not a fast-forward descendant of verified base"
+    );
+    ensure!(
+        target_ref == format!("refs/heads/{}", profile.branch),
+        "Invalid target ref"
+    );
+    // Check live target and every batched source ref before pushing.
+    let mut ls_args: Vec<&str> = vec!["ls-remote", "--refs", "--", remote, target_ref];
+    for (src_ref, _) in sources {
+        ls_args.push(src_ref.as_str());
+    }
+    let refs = execute(runner, git(repo, &ls_args)).await?;
+    let find = |name: &str| {
+        refs.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find_map(|(sha, reference)| (name == reference && is_sha(sha)).then_some(sha))
+    };
+    for (src_ref, expected_head) in sources {
+        if find(src_ref) != Some(expected_head.as_str()) {
+            return Err(RefMismatch::Source.into());
+        }
+    }
+    let live = find(target_ref).context(RefMismatch::Deleted)?;
+    ensure!(live == base0, "Verified target moved");
+
+    let hooks = tempfile::tempdir_in(&deps.config.state)?;
+    let hook = hooks.path().join("pre-push");
+    std::fs::write(
+        &hook,
+        r#"#!/bin/sh
+set -eu
+if test "$#" = 1 && test "$1" = "order-up-probe"; then exit 0; fi
+read -r local_ref candidate target old
+test "$candidate" = "$ORDER_UP_HEAD"
+test "$target" = "$ORDER_UP_TARGET"
+test "$old" = "$ORDER_UP_BASE"
+if read -r extra; then exit 1; fi
+"#,
+    )?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+    let path = hooks.path().canonicalize()?;
+    let config = format!(
+        "core.hooksPath={}",
+        path.to_str().context("Invalid hook path")?
+    );
+    execute(
+        runner,
+        git(
+            repo,
+            &[
+                "-c",
+                &config,
+                "hook",
+                "run",
+                "pre-push",
+                "--",
+                "order-up-probe",
+            ],
+        ),
+    )
+    .await?;
+    let spec = git(
+        repo,
+        &[
+            "-c",
+            &config,
+            "push",
+            "--",
+            remote,
+            &format!("{tip_sha}:{target_ref}"),
+        ],
+    )
+    .with_env("ORDER_UP_HEAD", tip_sha)
+    .with_env("ORDER_UP_TARGET", target_ref)
+    .with_env("ORDER_UP_BASE", base0);
+    execute(runner, spec).await?;
+    Ok(())
+}
+
+async fn validate_git_entry_ready(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &GitQueueEntry,
+) -> Result<()> {
+    let req = &entry.request;
+    ensure!(
+        profile.uses_git_queue() && req.permits(profile) && is_sha(&req.source_head),
+        "Review, approval or enrollment changed"
+    );
+    let proof: Value = serde_json::from_str(&req.review_receipt)?;
+    let run = deps
+        .db
+        .read_handle()
+        .run_by_id(proof["run_id"].as_str().context("Missing run")?)
+        .await?
+        .context("Reviewed run missing")?;
+    ensure!(
+        run.stage == "ready"
+            && run.head.as_deref() == Some(&req.source_head)
+            && run.cancel == 0
+            && Some(run.attempt) == proof["attempt"].as_i64()
+            && run.target_id == req.target
+            && run.profile_hash == profile.digest(),
+        "Reviewed run changed"
+    );
+    Ok(())
+}
+
+/// Multi-branch signed fast-forward batching with binary bisection (`bisect_batch`) on failure.
+async fn run_git_batch(
+    deps: &LandQueueDeps,
+    initial_batch: Vec<GitQueueEntry>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    Box::pin(run_git_batch_inner(deps, initial_batch, cancel)).await
+}
+
+async fn run_git_batch_inner(
+    deps: &LandQueueDeps,
+    initial_batch: Vec<GitQueueEntry>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    if initial_batch.is_empty() {
+        return Ok(());
+    }
+    let target_name = initial_batch[0].request.target.clone();
+    let registry = deps.config.load_registry();
+    let Some(profile) = registry.targets.get(&target_name) else {
+        for mut entry in initial_batch {
+            entry.message = Some("Target no longer enrolled".into());
+            let _ = advance_git_path(&deps.db, &mut entry, &[State::NeedsYou]).await?;
+        }
+        return Ok(());
+    };
+    if !(deps.config.runtime == RuntimeMode::Remote || deps.verifier.supports_git_candidates()) {
+        for mut entry in initial_batch {
+            entry.message = Some("A bundle verifier is required for Git landing".into());
+            let _ = advance_git_path(&deps.db, &mut entry, &[State::NeedsYou]).await?;
+        }
+        return Ok(());
+    }
+    if paused(&deps.db, deps.config.builder_slot_helper.as_deref()).await? {
+        return Ok(());
+    }
+
+    // Remote worker push currently checks one source ref at a time; fall back to
+    // single-entry step() instead of bypassing multi-entry source-ref checks.
+    if deps.config.runtime == RuntimeMode::Remote && profile.merge.worker.is_some() {
+        for entry in initial_batch {
+            if cancel.is_cancelled() {
+                break;
+            }
+            advance_single_entry(deps, entry, cancel.clone()).await?;
+        }
+        return Ok(());
+    }
+    // Validate every queued entry before batching; isolate invalid ones immediately.
+    let mut valid_batch = Vec::with_capacity(initial_batch.len());
+    for mut entry in initial_batch {
+        if let Err(err) = validate_git_entry_ready(deps, profile, &entry).await {
+            entry.message = Some(
+                scrub_secrets(&format!("{err:#}"))
+                    .chars()
+                    .take(2048)
+                    .collect(),
+            );
+            let _ = advance_git_path(&deps.db, &mut entry, &[State::NeedsYou]).await?;
+        } else {
+            valid_batch.push(entry);
+        }
+    }
+    if valid_batch.is_empty() {
+        return Ok(());
+    }
+
+    let runner = deps.runner.as_ref();
+    let remote = profile.git_remote();
+    let mut work: VecDeque<Vec<GitQueueEntry>> = VecDeque::from([valid_batch]);
+    let mut batch_seq = 0usize;
+
+    while let Some(slice) = work.pop_front() {
+        if cancel.is_cancelled() || slice.is_empty() {
             break;
         }
-        let from = entry.state;
-        if !busy.insert(entry.request.target.clone()) {
-            continue;
+        if paused(&deps.db, deps.config.builder_slot_helper.as_deref()).await? {
+            break;
         }
+        batch_seq += 1;
         let repo = deps
             .config
             .state
             .join("git-queue")
-            .join(entry.id.to_string());
-        let state = match step(deps, &mut entry, &repo, cancel.clone()).await {
-            Ok(state) if state == from => continue,
-            Ok(state) => state,
-            Err(error) => {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                entry.message = Some(
-                    scrub_secrets(&format!("{error:#}"))
-                        .chars()
-                        .take(2048)
-                        .collect(),
-                );
-                State::NeedsYou
+            .join(format!("batch-{}-{batch_seq}", slice[0].id));
+        remove_scratch(&repo);
+        std::fs::create_dir_all(&repo)?;
+        execute(runner, git(&repo, &["init", "-q"])).await?;
+
+        let target_ref = branch_ref(runner, &repo, &slice[0].request.target_ref).await?;
+        let base0 = match fetch_head(runner, &repo, &remote, &target_ref).await {
+            Ok(b) => b,
+            Err(err) => {
+                remove_scratch(&repo);
+                return Err(err);
             }
         };
-        entry.state = state;
-        if !deps.db.advance_git(from, entry).await? || !state.is_active() {
-            remove_scratch(&repo);
+
+        // Check source ref freshness; evict stale entries without poisoning the rest of the batch.
+        let mut fresh_slice = Vec::with_capacity(slice.len());
+        let mut evicted_any = false;
+        for mut entry in slice {
+            let src_ref = branch_ref(runner, &repo, &entry.request.source_ref).await?;
+            if tip(runner, &repo, &remote, &src_ref).await?.as_deref()
+                != Some(entry.request.source_head.as_str())
+            {
+                let _ = advance_git_path(&deps.db, &mut entry, &[State::Stale]).await?;
+                evicted_any = true;
+            } else {
+                fresh_slice.push((entry, src_ref));
+            }
         }
+        if evicted_any {
+            remove_scratch(&repo);
+            if !fresh_slice.is_empty() {
+                work.push_front(fresh_slice.into_iter().map(|(e, _)| e).collect());
+            }
+            continue;
+        }
+
+        // Build a linear chain of SSH-signed squash commits: base0 -> c1 -> c2 -> ... -> ck.
+        let mut cur_base = base0.clone();
+        let mut chain: Vec<(GitQueueEntry, String, String, String)> = Vec::new();
+        let mut first_entry_failed = false;
+        let mut rest_after_first: Vec<GitQueueEntry> = Vec::new();
+        for (idx, (mut entry, src_ref)) in fresh_slice.into_iter().enumerate() {
+            if first_entry_failed {
+                rest_after_first.push(entry);
+                continue;
+            }
+            let head = fetch_head(runner, &repo, &remote, &src_ref).await?;
+            if head != entry.request.source_head {
+                let _ = advance_git_path(&deps.db, &mut entry, &[State::Stale]).await?;
+                continue;
+            }
+            match squash(deps, profile, &repo, &remote, &cur_base, &head).await {
+                Ok(candidate) => {
+                    let parent_base = cur_base.clone();
+                    cur_base = candidate.clone();
+                    chain.push((entry, src_ref, parent_base, candidate));
+                }
+                Err(err) => {
+                    if idx == 0 {
+                        entry.message = Some(
+                            scrub_secrets(&format!("{err:#}"))
+                                .chars()
+                                .take(2048)
+                                .collect(),
+                        );
+                        let _ = advance_git_path(&deps.db, &mut entry, &[State::NeedsYou]).await?;
+                        first_entry_failed = true;
+                    } else {
+                        // Entry conflicts with an earlier entry in the chain; verify the clean prefix first.
+                        break;
+                    }
+                }
+            }
+        }
+        if first_entry_failed {
+            remove_scratch(&repo);
+            if !rest_after_first.is_empty() {
+                work.push_front(rest_after_first);
+            }
+            continue;
+        }
+        if chain.is_empty() {
+            remove_scratch(&repo);
+            continue;
+        }
+
+        let tip_sha = cur_base.clone();
+        let is_batch = chain.len() > 1;
+        let proof: Value = serde_json::from_str(&chain[0].0.request.review_receipt)?;
+        let context = LandVerification {
+            id: chain[0].0.id,
+            target_id: &target_name,
+            pr_number: None,
+            run_id: proof["run_id"].as_str(),
+            batch: is_batch,
+        };
+        let verify_res =
+            if deps.config.runtime == RuntimeMode::Remote && !deps.config.sandbox_verification() {
+                match (Candidate {
+                    deps,
+                    profile,
+                    repo: &repo,
+                    remote: &remote,
+                    base: &base0,
+                    source: &chain[0].0.request.source_head,
+                    head: &tip_sha,
+                })
+                .verify()
+                .await
+                {
+                    Ok(()) => LandVerifyResult::Passed {
+                        policy_hash: String::new(),
+                        quick_stages: Vec::new(),
+                        verif_stages: Vec::new(),
+                        tree_sha: String::new(),
+                        changed_paths: Vec::new(),
+                        scope_json: String::new(),
+                    },
+                    Err(err) => LandVerifyResult::Failed {
+                        stage: "worker".into(),
+                        tail: format!("{err:#}"),
+                        log_path: None,
+                        retry_command: None,
+                        stage_scope: None,
+                        flaky_retries: 0,
+                    },
+                }
+            } else {
+                verify_git_candidate(
+                    deps,
+                    profile,
+                    context,
+                    &repo,
+                    &base0,
+                    &tip_sha,
+                    cancel.clone(),
+                )
+                .await?
+            };
+
+        match verify_res {
+            LandVerifyResult::Passed {
+                policy_hash,
+                quick_stages,
+                verif_stages,
+                tree_sha,
+                ..
+            } => {
+                // Re-check enrollment before pushing.
+                let still_permitted = deps
+                    .config
+                    .load_registry()
+                    .targets
+                    .get(&target_name)
+                    .is_some_and(|current| {
+                        chain.iter().all(|(e, _, _, _)| e.request.permits(current))
+                    });
+                if !still_permitted {
+                    for (mut entry, _, _, _) in chain {
+                        entry.message =
+                            Some("Git enrollment changed during batch verification".into());
+                        let _ = advance_git_path(&deps.db, &mut entry, &[State::NeedsYou]).await?;
+                    }
+                    remove_scratch(&repo);
+                    break;
+                }
+                // Persist durable Landing intent (candidate + base + receipt) before
+                // pushing so a crash or lost push response reconciles against tip_sha
+                // instead of re-squashing already-landed commits.
+                let mut landing_chain = Vec::with_capacity(chain.len());
+                for (mut entry, src_ref, entry_base, entry_cand) in chain {
+                    entry.base = Some(entry_base.clone());
+                    entry.candidate = Some(entry_cand.clone());
+                    entry.message = None;
+                    entry.receipt = Some(
+                        json!({
+                            "head": entry_cand,
+                            "base": entry_base,
+                            "batch_tip": tip_sha,
+                            "batch": is_batch,
+                            "passed": true,
+                            "tree": tree_sha,
+                            "policy": policy_hash,
+                            "quick": quick_stages,
+                            "verification": verif_stages
+                        })
+                        .to_string(),
+                    );
+                    let _ = advance_git_path(
+                        &deps.db,
+                        &mut entry,
+                        &[State::Building, State::Verifying, State::Landing],
+                    )
+                    .await?;
+                    landing_chain.push((entry, src_ref, entry_base, entry_cand));
+                }
+                let sources: Vec<(String, String)> = landing_chain
+                    .iter()
+                    .map(|(e, src_ref, _, _)| (src_ref.clone(), e.request.source_head.clone()))
+                    .collect();
+                let push_res = guarded_push_batch(
+                    deps,
+                    profile,
+                    &repo,
+                    &remote,
+                    &target_ref,
+                    &base0,
+                    &tip_sha,
+                    &sources,
+                )
+                .await;
+                match push_res {
+                    Ok(()) => {
+                        for (mut entry, _, _, _) in landing_chain {
+                            let _ =
+                                advance_git_path(&deps.db, &mut entry, &[State::Merged]).await?;
+                        }
+                    }
+                    Err(err) => {
+                        match err.downcast_ref::<RefMismatch>() {
+                            Some(RefMismatch::Source) => {
+                                // Leave in Landing so next tick reconciles against target tip
+                                // and evicts only the stale source ref if unlanded.
+                            }
+                            _ => {
+                                tracing::warn!(target = %target_name, %err, "Git batch push did not land; will reconcile on next tick");
+                            }
+                        }
+                    }
+                }
+                remove_scratch(&repo);
+            }
+            LandVerifyResult::Failed {
+                stage,
+                tail,
+                log_path,
+                ..
+            } => {
+                remove_scratch(&repo);
+                if chain.len() == 1 {
+                    let (mut culprit, _, entry_base, entry_cand) = chain.remove(0);
+                    culprit.base = Some(entry_base.clone());
+                    culprit.candidate = Some(entry_cand.clone());
+                    culprit.message = Some(format!(
+                        "Verification failed at {stage}: {}",
+                        scrub_secrets(&tail)
+                    ));
+                    culprit.receipt = Some(
+                        json!({
+                            "head": entry_cand,
+                            "base": entry_base,
+                            "passed": false,
+                            "stage": stage,
+                            "log": log_path
+                        })
+                        .to_string(),
+                    );
+                    let _ = advance_git_path(
+                        &deps.db,
+                        &mut culprit,
+                        &[State::Building, State::Verifying, State::Failed],
+                    )
+                    .await?;
+                } else {
+                    let entries: Vec<GitQueueEntry> =
+                        chain.into_iter().map(|(e, _, _, _)| e).collect();
+                    if let Some((left, right)) = bisect_batch(&entries) {
+                        work.push_front(right);
+                        work.push_front(left);
+                    }
+                }
+            }
+            LandVerifyResult::Cancelled => {
+                remove_scratch(&repo);
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn advance_single_entry(
+    deps: &LandQueueDeps,
+    mut entry: GitQueueEntry,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let from = entry.state;
+    let repo = deps
+        .config
+        .state
+        .join("git-queue")
+        .join(entry.id.to_string());
+    let state = match step(deps, &mut entry, &repo, cancel.clone()).await {
+        Ok(state) if state == from => return Ok(()),
+        Ok(state) => state,
+        Err(error) => {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            entry.message = Some(
+                scrub_secrets(&format!("{error:#}"))
+                    .chars()
+                    .take(2048)
+                    .collect(),
+            );
+            State::NeedsYou
+        }
+    };
+    entry.state = state;
+    if !deps.db.advance_git(from, entry).await? || !state.is_active() {
+        remove_scratch(&repo);
+    }
+    Ok(())
+}
+
+pub async fn tick(deps: &LandQueueDeps, cancel: CancellationToken) -> Result<()> {
+    let active = deps.db.active_git_queue().await?;
+    let mut by_target: BTreeMap<String, Vec<GitQueueEntry>> = BTreeMap::new();
+    let mut target_order: Vec<String> = Vec::new();
+    for entry in active {
+        let target = entry.request.target.clone();
+        if !by_target.contains_key(&target) {
+            target_order.push(target.clone());
+        }
+        by_target.entry(target).or_default().push(entry);
+    }
+
+    let registry = deps.config.load_registry();
+    for target in target_order {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some(mut group) = by_target.remove(&target) else {
+            continue;
+        };
+        if group.is_empty() {
+            continue;
+        }
+        let remote_worker_single_entry = deps.config.runtime == RuntimeMode::Remote
+            && registry
+                .targets
+                .get(&target)
+                .is_some_and(|profile| profile.merge.worker.is_some());
+        if !remote_worker_single_entry
+            && deps.config.land_batch_size > 1
+            && group.iter().all(|e| e.state == State::Queued)
+        {
+            if matches!(
+                git_coalesce_decision(
+                    &group,
+                    deps.config.land_batch_size,
+                    deps.config.land_coalesce_secs,
+                    deps.db.now(),
+                ),
+                CoalesceDecision::Wait { .. }
+            ) {
+                continue;
+            }
+            let batch_indices = plan_git_batch(&group, deps.config.land_batch_size);
+            if batch_indices.len() >= 2 {
+                let batch: Vec<GitQueueEntry> = batch_indices
+                    .into_iter()
+                    .map(|idx| group[idx].clone())
+                    .collect();
+                run_git_batch(deps, batch, cancel.clone()).await?;
+                continue;
+            }
+        }
+
+        let entry = group.remove(0);
+        advance_single_entry(deps, entry, cancel.clone()).await?;
     }
     Ok(())
 }

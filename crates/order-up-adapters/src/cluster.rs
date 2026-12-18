@@ -839,6 +839,14 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
         }
         let template = create.template.as_str();
         validate_k8s_dns_label(template, "remote_verifier_template")?;
+        if let Some(req_tmpl) = task.sandbox_template() {
+            if req_tmpl != template {
+                return Err(AdapterError::refused(
+                    None,
+                    "sandbox_template does not match SandboxCreate.template",
+                ));
+            }
+        }
         if template == self.worker_pool {
             return Err(AdapterError::refused(
                 None,

@@ -271,8 +271,8 @@ impl ControllerDeps {
                     let template = config.remote_verifier_template.as_deref().ok_or_else(|| {
                         anyhow!("sandbox verification requires remote_verifier_template")
                     })?;
-                    (
-                        Arc::new(order_up_adapters::verifier::RemoteSandboxVerifier::new(
+                    let mut sandbox_verifier =
+                        order_up_adapters::verifier::RemoteSandboxVerifier::new(
                             Arc::new(ShadowBackend {
                                 namespace: client.namespace().to_owned(),
                                 client,
@@ -280,7 +280,13 @@ impl ControllerDeps {
                             }),
                             template,
                             Arc::new(crate::sandbox::OwnerJournal(db.clone())),
-                        )?),
+                        )?;
+                    if !config.sandbox_templates.is_empty() {
+                        sandbox_verifier = sandbox_verifier
+                            .with_allowed_templates(config.sandbox_templates.keys().cloned())?;
+                    }
+                    (
+                        Arc::new(sandbox_verifier),
                         config.state.join("inputs"),
                         None,
                     )

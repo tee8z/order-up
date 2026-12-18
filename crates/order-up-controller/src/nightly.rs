@@ -685,6 +685,8 @@ mod tests {
                     regression_proof: None,
                     bootstrap_verify: None,
                     acceptance_tests: BTreeMap::new(),
+                    artifact_sha256: None,
+                    timings_ms: BTreeMap::new(),
                 }))),
                 StubMode::Error => Err(AdapterError::unavailable("verifier daemon restarting")),
             }
