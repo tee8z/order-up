@@ -13,7 +13,7 @@ export function AgentChip({agent, c, open}:{agent:AgentRef; c:Colors; open?:(id:
   const label = live.title ? live.title + " · " + shown.label : shown.label;
   if (!open) return <Text style={{color:shown.attention ? c.statusWarning : c.foregroundMuted, marginTop:6}}>{label}</Text>;
   return <Pressable accessibilityRole="button" accessibilityLabel={"Open thread, " + label}
-    onPress={() => open(live.id)} style={{minHeight:44, justifyContent:"center", marginTop:4}}>
+    onPress={() => open(live.id)} style={({pressed}) => ({minHeight:44, justifyContent:"center", marginTop:4, opacity:pressed ? 0.72 : 1})}>
     <Text style={{color:shown.attention ? c.statusWarning : c.accent}}>{label}</Text>
   </Pressable>;
 }

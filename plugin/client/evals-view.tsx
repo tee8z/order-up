@@ -22,7 +22,7 @@ import {
 } from "../shared/ops-api";
 import { orderUpAutonomy } from "../shared/autonomy";
 import { VerifiedAutonomyPanel } from "./autonomy-panel";
-import { ChitDivider, EXCLUSIVE_TINT, EXCLUSIVE_VIOLET, HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
+import { ChitDivider, EXCLUSIVE_TINT, HEAT_LAMP_TINT, PASS_BRASS, PassButton, exclusiveAccent, passBrassText } from "./pass-ui";
 import { formatObservedTime } from "./plugin-views";
 import { formatProviderModel, normalizedProviderDisplayName } from "./provider-format";
 
@@ -210,7 +210,7 @@ function ModelScorecardCard({
         {row.advisor_rounds > 0 && (
           <Pill
             label={`Advisor ${row.advisor_rounds} calls${row.advisor_rescue_rate_pct != null ? ` · ${formatPctValue(row.advisor_rescue_rate_pct)} rescue` : ""}`}
-            color={PASS_BRASS}
+            color={passBrassText(c)}
             c={c}
           />
         )}
@@ -568,14 +568,17 @@ export function EvalsView({
     [reviewerCatalog],
   );
 
+  const brassText = passBrassText(c);
+  const excl = exclusiveAccent(c);
   const inputStyle = {
     color: c.foreground,
     backgroundColor: c.surface0,
     borderWidth: 1,
     borderColor: c.border,
     borderRadius: 7,
+    minHeight: 44,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 8,
     fontSize: 13,
     marginTop: 4,
     marginBottom: 8,
@@ -594,53 +597,61 @@ export function EvalsView({
         }}
       >
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-          {WINDOWS.map((w) => {
-            const active = days === w.days;
-            return (
-              <Pressable
-                key={w.days}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => setDays(w.days)}
-                style={{
-                  minHeight: 36,
-                  justifyContent: "center",
-                  paddingHorizontal: 11,
-                  borderRadius: 7,
-                  marginRight: 6,
-                  marginBottom: 4,
-                  backgroundColor: active ? c.surface2 : "transparent",
-                  borderWidth: 1,
-                  borderColor: active ? c.accent : c.border,
-                }}
-              >
-                <Text
-                  style={{
-                    color: active ? c.foreground : c.foregroundMuted,
-                    fontSize: 12.5,
-                    fontWeight: active ? "700" : "500",
-                  }}
+          <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+            {WINDOWS.map((w) => {
+              const active = days === w.days;
+              return (
+                <Pressable
+                  key={w.days}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setDays(w.days)}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
+                    justifyContent: "center",
+                    alignItems: "center",
+                    paddingHorizontal: 12,
+                    borderRadius: 7,
+                    marginRight: 6,
+                    marginBottom: 4,
+                    backgroundColor: active ? c.surface2 : "transparent",
+                    borderWidth: 1,
+                    borderColor: active ? c.accent : c.border,
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
-                  {w.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+                  <Text
+                    style={{
+                      color: active ? c.foreground : c.foregroundMuted,
+                      fontSize: 12.5,
+                      fontWeight: active ? "700" : "500",
+                    }}
+                  >
+                    {w.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
           {canMutate ? (
             <Pressable
               accessibilityRole="button"
+              accessibilityState={{ expanded: showLauncher }}
               onPress={openLauncherWithDefaults}
-              style={{
-                minHeight: 36,
+              style={({ pressed }) => ({
+                minHeight: 44,
+                minWidth: 44,
                 justifyContent: "center",
-                paddingHorizontal: 12,
+                paddingHorizontal: 14,
                 borderRadius: 7,
                 marginRight: 6,
                 marginBottom: 4,
                 backgroundColor: showLauncher ? c.surface2 : c.accent,
                 borderWidth: 1,
                 borderColor: c.accent,
-              }}
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text
                 style={{
@@ -665,7 +676,13 @@ export function EvalsView({
             <Pressable
               accessibilityRole="button"
               onPress={openProviders}
-              style={{ paddingVertical: 6, marginRight: 12 }}
+              style={({ pressed }) => ({
+                minHeight: 44,
+                justifyContent: "center",
+                paddingHorizontal: 8,
+                marginRight: 6,
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                 Providers →
@@ -675,9 +692,14 @@ export function EvalsView({
           {openWebEvals && (
             <Pressable
               accessibilityRole="button"
-              hitSlop={8}
+              hitSlop={4}
               onPress={openWebEvals}
-              style={{ paddingVertical: 6 }}
+              style={({ pressed }) => ({
+                minHeight: 44,
+                justifyContent: "center",
+                paddingHorizontal: 8,
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
                 Open web /evals ↗
@@ -689,6 +711,7 @@ export function EvalsView({
 
       {!!launchNotice && (
         <View
+          accessibilityLiveRegion="polite"
           style={{
             backgroundColor: c.surface1,
             borderRadius: 8,
@@ -706,7 +729,19 @@ export function EvalsView({
           <Text style={{ color: c.foreground, fontSize: 12.5, flex: 1, marginRight: 8 }}>
             {launchNotice}
           </Text>
-          <Pressable accessibilityRole="button" onPress={() => setLaunchNotice("")}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss eval notice"
+            onPress={() => setLaunchNotice("")}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              minWidth: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
@@ -737,7 +772,7 @@ export function EvalsView({
           >
             LAUNCH ON-DEMAND EVALUATION
           </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 8 }}>
+          <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 8 }}>
             {(
               [
                 { id: "review_eval", label: "Sous Chef Eval (12 labeled diffs)" },
@@ -748,19 +783,21 @@ export function EvalsView({
               return (
                 <Pressable
                   key={opt.id}
-                  accessibilityRole="button"
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
                   onPress={() => setLaunchKind(opt.id)}
-                  style={{
-                    minHeight: 36,
+                  style={({ pressed }) => ({
+                    minHeight: 44,
                     justifyContent: "center",
-                    paddingHorizontal: 10,
+                    paddingHorizontal: 12,
                     borderRadius: 7,
                     marginRight: 8,
                     marginBottom: 4,
                     backgroundColor: active ? c.surface2 : "transparent",
                     borderWidth: 1,
                     borderColor: active ? c.accent : c.border,
-                  }}
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
                   <Text
                     style={{
@@ -792,6 +829,7 @@ export function EvalsView({
                       <Pressable
                         key={`base:${prov}`}
                         accessibilityRole="button"
+                        accessibilityState={{ selected: baselineProvider === prov }}
                         onPress={() => {
                           setBaselineProvider(prov);
                           setBaselineModel(
@@ -800,18 +838,20 @@ export function EvalsView({
                               "",
                           );
                         }}
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 4,
+                        style={({ pressed }) => ({
+                          minHeight: 44,
+                          justifyContent: "center",
+                          paddingHorizontal: 12,
                           borderRadius: 6,
                           backgroundColor: c.surface0,
                           borderWidth: 1,
                           borderColor: baselineProvider === prov ? c.accent : c.border,
                           marginRight: 6,
-                          marginBottom: 4,
-                        }}
+                          marginBottom: 6,
+                          opacity: pressed ? 0.72 : 1,
+                        })}
                       >
-                        <Text style={{ color: c.foreground, fontSize: 11.5 }}>
+                        <Text style={{ color: c.foreground, fontSize: 12 }}>
                           {normalizedProviderDisplayName(prov)}
                         </Text>
                       </Pressable>
@@ -825,6 +865,7 @@ export function EvalsView({
                       <Pressable
                         key={`chal:${prov}`}
                         accessibilityRole="button"
+                        accessibilityState={{ selected: challengerProvider === prov }}
                         onPress={() => {
                           setChallengerProvider(prov);
                           setChallengerModel(
@@ -833,18 +874,20 @@ export function EvalsView({
                               "",
                           );
                         }}
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 4,
+                        style={({ pressed }) => ({
+                          minHeight: 44,
+                          justifyContent: "center",
+                          paddingHorizontal: 12,
                           borderRadius: 6,
                           backgroundColor: c.surface0,
                           borderWidth: 1,
                           borderColor: challengerProvider === prov ? c.accent : c.border,
                           marginRight: 6,
-                          marginBottom: 4,
-                        }}
+                          marginBottom: 6,
+                          opacity: pressed ? 0.72 : 1,
+                        })}
                       >
-                        <Text style={{ color: c.foreground, fontSize: 11.5 }}>
+                        <Text style={{ color: c.foreground, fontSize: 12 }}>
                           {normalizedProviderDisplayName(prov)}
                         </Text>
                       </Pressable>
@@ -903,20 +946,23 @@ export function EvalsView({
                       <Pressable
                         key={s.slug}
                         accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
                         onPress={() => {
                           setSuiteSlug(s.slug);
                           if (s.default_target) setTargetId(s.default_target);
                         }}
-                        style={{
-                          paddingHorizontal: 9,
-                          paddingVertical: 5,
+                        style={({ pressed }) => ({
+                          minHeight: 44,
+                          justifyContent: "center",
+                          paddingHorizontal: 12,
                           borderRadius: 6,
                           backgroundColor: active ? c.surface2 : c.surface0,
                           borderWidth: 1,
                           borderColor: active ? c.accent : c.border,
                           marginRight: 6,
-                          marginBottom: 4,
-                        }}
+                          marginBottom: 6,
+                          opacity: pressed ? 0.72 : 1,
+                        })}
                       >
                         <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
                           {s.name} ({s.tasks.length} tasks)
@@ -948,23 +994,29 @@ export function EvalsView({
 
           <Pressable
             accessibilityRole="button"
+            accessibilityState={{
+              disabled:
+                !!blocked || launchMutation.isPending ||
+                (launchKind === "review_eval" && !reviewEvalReady),
+            }}
             disabled={
               !!blocked || launchMutation.isPending ||
               (launchKind === "review_eval" && !reviewEvalReady)
             }
             onPress={() => launchMutation.mutate()}
-            style={{
-              alignSelf: "flex-start",
-              minHeight: 38,
-              justifyContent: "center",
-              paddingHorizontal: 14,
-              borderRadius: 8,
-              backgroundColor: c.accent,
-              opacity:
+            style={({ pressed }) => {
+              const isDisabled =
                 !!blocked || launchMutation.isPending ||
-                (launchKind === "review_eval" && !reviewEvalReady)
-                  ? 0.55
-                  : 1,
+                (launchKind === "review_eval" && !reviewEvalReady);
+              return {
+                alignSelf: "flex-start",
+                minHeight: 44,
+                justifyContent: "center",
+                paddingHorizontal: 16,
+                borderRadius: 8,
+                backgroundColor: c.accent,
+                opacity: isDisabled ? 0.55 : pressed ? 0.78 : 1,
+              };
             }}
           >
             <Text style={{ color: c.accentForeground, fontSize: 13, fontWeight: "700" }}>
@@ -1022,7 +1074,7 @@ export function EvalsView({
               ? `last run ${formatObservedTime(summary.last_run_at) ?? summary.last_run_at}`
               : "No evals recorded yet"
           }
-          tone={(summary?.running_runs ?? 0) > 0 ? EXCLUSIVE_VIOLET : c.border}
+          tone={(summary?.running_runs ?? 0) > 0 ? excl : c.border}
           tint={(summary?.running_runs ?? 0) > 0 ? EXCLUSIVE_TINT : undefined}
           compact={compact}
           c={c}
@@ -1049,7 +1101,7 @@ export function EvalsView({
             accessibilityRole="header"
             style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
           >
-            01 · <Text style={{ color: PASS_BRASS }}>SCORECARD</Text> · LIVE + EVAL MODEL
+            01 · <Text style={{ color: brassText }}>SCORECARD</Text> · LIVE + EVAL MODEL
             PERFORMANCE ({days}D)
           </Text>
           <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
@@ -1061,6 +1113,7 @@ export function EvalsView({
           <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Loading model scorecards…</Text>
         ) : !perf?.reachable ? (
           <View
+            accessibilityRole="alert"
             style={{
               backgroundColor: HEAT_LAMP_TINT,
               borderRadius: 10,
@@ -1072,6 +1125,17 @@ export function EvalsView({
             <Text style={{ color: c.foreground, fontSize: 13 }}>
               {perf?.errorMessage ?? "Could not load /api/v1/models/performance."}
             </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+              <PassButton
+                label={perfQuery.isFetching ? "Retrying…" : "Retry"}
+                variant="secondary"
+                disabled={perfQuery.isFetching}
+                onPress={() => {
+                  void perfQuery.refetch();
+                }}
+                c={c}
+              />
+            </View>
           </View>
         ) : perf.models.length === 0 ? (
           <View
@@ -1117,7 +1181,7 @@ export function EvalsView({
             marginBottom: 8,
           }}
         >
-          02 · <Text style={{ color: PASS_BRASS }}>CATALOG</Text> · WHAT THESE EVALS TEST
+          02 · <Text style={{ color: brassText }}>CATALOG</Text> · WHAT THESE EVALS TEST
         </Text>
 
         {/* Sous Chef Eval Suite */}
@@ -1163,8 +1227,16 @@ export function EvalsView({
             </Text>
             <Pressable
               accessibilityRole="button"
+              accessibilityState={{ expanded: showReviewerCases }}
               onPress={() => setShowReviewerCases((v) => !v)}
-              style={{ alignSelf: "flex-start", paddingVertical: 6, marginTop: 4 }}
+              style={({ pressed }) => ({
+                alignSelf: "flex-start",
+                minHeight: 44,
+                justifyContent: "center",
+                paddingVertical: 6,
+                marginTop: 4,
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
                 {showReviewerCases
@@ -1302,10 +1374,10 @@ export function EvalsView({
                     {suite.name}
                   </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                    <Pill label={`${suite.tasks.length} pinned-SHA tasks`} color={PASS_BRASS} c={c} />
+                    <Pill label={`${suite.tasks.length} pinned-SHA tasks`} color={brassText} c={c} />
                     <Pill
                       label={`${suite.profiles.length} topologies`}
-                      color={EXCLUSIVE_VIOLET}
+                      color={excl}
                       c={c}
                     />
                   </View>
@@ -1316,10 +1388,18 @@ export function EvalsView({
                 </Text>
                 <Pressable
                   accessibilityRole="button"
+                  accessibilityState={{ expanded: isOpen }}
                   onPress={() =>
                     setExpandedSuite((prev) => ({ ...prev, [suite.slug]: !prev[suite.slug] }))
                   }
-                  style={{ alignSelf: "flex-start", paddingVertical: 6, marginTop: 4 }}
+                  style={({ pressed }) => ({
+                    alignSelf: "flex-start",
+                    minHeight: 44,
+                    justifyContent: "center",
+                    paddingVertical: 6,
+                    marginTop: 4,
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
                   <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
                     {isOpen
@@ -1364,7 +1444,7 @@ export function EvalsView({
                           >
                             {p.id}
                           </Text>
-                          <Pill label={p.topology} color={EXCLUSIVE_VIOLET} c={c} />
+                          <Pill label={p.topology} color={excl} c={c} />
                           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
                             Line Cook: {formatProviderModel(p.coder_provider, p.coder_model)}
                             {p.advisor_provider
@@ -1455,10 +1535,10 @@ export function EvalsView({
             accessibilityRole="header"
             style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
           >
-            03 · <Text style={{ color: PASS_BRASS }}>HISTORY</Text> · PERSISTED EVAL RUNS (
+            03 · <Text style={{ color: brassText }}>HISTORY</Text> · PERSISTED EVAL RUNS (
             {runs.length})
           </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap" }}>
             {(
               [
                 { id: "all", label: "All" },
@@ -1470,23 +1550,27 @@ export function EvalsView({
               return (
                 <Pressable
                   key={opt.id}
-                  accessibilityRole="button"
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
                   onPress={() => setKindFilter(opt.id)}
-                  style={{
-                    minHeight: 32,
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
                     justifyContent: "center",
-                    paddingHorizontal: 9,
+                    alignItems: "center",
+                    paddingHorizontal: 12,
                     borderRadius: 6,
                     marginLeft: 5,
                     backgroundColor: active ? c.surface2 : "transparent",
                     borderWidth: 1,
                     borderColor: active ? c.accent : c.border,
-                  }}
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
                   <Text
                     style={{
                       color: active ? c.foreground : c.foregroundMuted,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       fontWeight: active ? "700" : "500",
                     }}
                   >
@@ -1504,6 +1588,7 @@ export function EvalsView({
           </Text>
         ) : !runsQuery.data?.reachable ? (
           <View
+            accessibilityRole="alert"
             style={{
               backgroundColor: HEAT_LAMP_TINT,
               borderRadius: 10,
@@ -1515,6 +1600,17 @@ export function EvalsView({
             <Text style={{ color: c.foreground, fontSize: 13 }}>
               {runsQuery.data?.errorMessage ?? "Could not reach /api/v1/evals/runs."}
             </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+              <PassButton
+                label={runsQuery.isFetching ? "Retrying…" : "Retry"}
+                variant="secondary"
+                disabled={runsQuery.isFetching}
+                onPress={() => {
+                  void runsQuery.refetch();
+                }}
+                c={c}
+              />
+            </View>
           </View>
         ) : runs.length === 0 ? (
           <View
@@ -1553,7 +1649,10 @@ export function EvalsView({
               >
                 <Pressable
                   accessibilityRole="button"
+                  accessibilityState={{ expanded }}
+                  accessibilityLabel={`${run.title}, ${run.status}, ${run.passed_trials} of ${run.total_trials} passed`}
                   onPress={() => setExpandedRunId(expanded ? null : run.id)}
+                  style={({ pressed }) => ({ minHeight: 44, opacity: pressed ? 0.78 : 1 })}
                 >
                   <View
                     style={{
@@ -1567,7 +1666,7 @@ export function EvalsView({
                       <Pill label={run.status.toUpperCase()} color={tone} c={c} />
                       <Pill
                         label={run.kind === "review_eval" ? "REVIEW EVAL" : "BENCHMARK"}
-                        color={PASS_BRASS}
+                        color={brassText}
                         c={c}
                       />
                       <Text style={{ color: c.foreground, fontSize: 13.5, fontWeight: "700" }}>

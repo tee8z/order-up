@@ -275,16 +275,16 @@ fn render_board(
             }
         }
 
-        div class="tabs" role="tablist" aria-label="Workstream filter" {
-            a class=(if view == "active" { "tab active" } else { "tab" }) href="/workstreams?view=active" {
+        nav class="tabs" aria-label="Workstream filter" {
+            a class=(if view == "active" { "tab active" } else { "tab" }) aria-current=[(view == "active").then_some("page")] href="/workstreams?view=active" {
                 "Active"
                 span class="nav-pill" { (active_count) }
             }
-            a class=(if view == "all" { "tab active" } else { "tab" }) href="/workstreams?view=all" {
+            a class=(if view == "all" { "tab active" } else { "tab" }) aria-current=[(view == "all").then_some("page")] href="/workstreams?view=all" {
                 "All"
                 span class="nav-pill" { (all_count) }
             }
-            a class=(if view == "closed" { "tab active" } else { "tab" }) href="/workstreams?view=closed" {
+            a class=(if view == "closed" { "tab active" } else { "tab" }) aria-current=[(view == "closed").then_some("page")] href="/workstreams?view=closed" {
                 "Closed"
                 span class="nav-pill" { (closed_count) }
             }

@@ -65,28 +65,32 @@ fn fragment_with_options(board: &Board, link_runs: bool) -> Markup {
         return html! {
             section id="board" hx-get=(BOARD_URL) hx-trigger=(REFRESH) hx-swap="outerHTML" data-sse-url=(EVENTS_URL) {
                 h1 { "Builder" }
-                p { "Workers · " (format!("{:?}", remote.coverage)) " · Capacity · " (format!("{:?}", remote.capacity.coverage)) }
+                p class="cap-note" { "Workers · " (format!("{:?}", remote.coverage)) " · Capacity · " (format!("{:?}", remote.capacity.coverage)) }
                 @if remote.observed_ms.is_some() || remote.observed > 0 {
-                    p { (remote.running) " running · " (remote.provisioning) " provisioning · " (remote.queued) " queued"
+                    p class="queue-meta" { (remote.running) " running · " (remote.provisioning) " provisioning · " (remote.queued) " queued"
                         " · " (remote.observed) " observed · " (activity_label(remote.activity)) }
                     @for group in remote.workers.chunk_by(|a,b| a.origin == b.origin && a.node_name == b.node_name && (a.state=="queued") == (b.state=="queued")) {
                         @let first = &group[0];
                         @let observed = first.origin == order_up_core::builder::Origin::Observed;
-                        h3 { (if observed { "Observed CI" } else if first.state == "queued" { "Ticket Rail" } else { first.node_name.as_deref().unwrap_or("Unscheduled / Pending") })
-                            " · " (first.node_total) " total"
-                            @if !observed { " · " (first.node_degraded) " degraded" } }
-                        @for row in group {
-                            div { (row.pod.as_deref().unwrap_or(&row.repo)) " · " (row.role) " · " (row.state)
-                                @if row.stale { " · stale" }
-                                @if let Some(reason) = &row.reason { " · " (reason) }
+                        div class="remote-group" {
+                            h2 { (if observed { "Observed CI" } else if first.state == "queued" { "Ticket Rail" } else { first.node_name.as_deref().unwrap_or("Unscheduled / Pending") })
+                                " · " (first.node_total) " total"
+                                @if !observed { " · " (first.node_degraded) " degraded" } }
+                            @for row in group {
+                                div class="remote-row" { (row.pod.as_deref().unwrap_or(&row.repo)) " · " (row.role) " · " (row.state)
+                                    @if row.stale { " · stale" }
+                                    @if let Some(reason) = &row.reason { " · " (reason) }
+                                }
                             }
                         }
                     }
-                    @if remote.omitted > 0 { p { (remote.omitted) " omitted" } }
+                    @if remote.omitted > 0 { p class="note" { (remote.omitted) " omitted" } }
                 }
                 @if !board.recent.is_empty() {
-                    h3 { "Plated" }
-                    @for row in &board.recent { div { (row.project) " · " (row.title) " · " (row.outcome) } }
+                    div class="remote-group" {
+                        h2 { "Plated" }
+                        @for row in &board.recent { div class="remote-row" { (row.project) " · " (row.title) " · " (row.outcome) } }
+                    }
                 }
             }
         };
@@ -287,7 +291,7 @@ fn witness_pull_strip(alerts: &[WitnessAlert], link_runs: bool) -> Markup {
                 };
                 div class=(if severe { "pull-row stopped" } else { "pull-row decision" }) {
                     div class="pull-main" {
-                        span class=(if severe { "sig stopped" } else { "sig decision" }) {
+                        span class=(if severe { "signal stopped" } else { "signal decision" }) {
                             (if severe { "■ " } else { "! " }) (label)
                         }
                         @if let Some(project) = alert.project.as_deref() {
@@ -315,7 +319,7 @@ fn waiting_lane(board: &Board, exclusive_waiting: usize, link_runs: bool) -> Mar
             div class="station-head" {
                 div class="station-left" {
                     span class="station-step" aria-hidden="true" { "02" }
-                    p class="station-name" {
+                    h2 class="station-name" {
                         span class="brigade-tag" { "Ticket rail" }
                         " · Waiting, in admission order"
                     }
@@ -1088,7 +1092,7 @@ fn work_flow_matrix(board: &Board, link_runs: bool) -> Markup {
         div class="station flow-matrix" aria-label="Active work in motion" {
             div class="station-head" {
                 div class="station-left" {
-                    p class="station-name" {
+                    h2 class="station-name" {
                         span class="brigade-tag" { "Active tickets" }
                         " · Work in motion"
                     }
@@ -1096,9 +1100,9 @@ fn work_flow_matrix(board: &Board, link_runs: bool) -> Markup {
                 }
                 div class="station-meta" {
                     span class="flow-legend" {
-                        span class="legend-dot moving" {} " firing · "
-                        span class="legend-dot decision" {} " holding · "
-                        span class="legend-dot exclusive" {} " whole range · ↩ fail → Coding"
+                        span class="legend-dot moving" aria-hidden="true" {} " firing · "
+                        span class="legend-dot decision" aria-hidden="true" {} " holding · "
+                        span class="legend-dot exclusive" aria-hidden="true" {} " whole range · ↩ fail → Coding"
                     }
                 }
             }
@@ -1211,7 +1215,7 @@ fn work_flow_matrix(board: &Board, link_runs: bool) -> Markup {
                                             Some(m) => format!("{}: {} ({})", phase.title, state_words(phase.state), coarse_age(m)),
                                             None => format!("{}: {}", phase.title, state_words(phase.state)),
                                         };
-                                        span class=(format!("phase-dot {}", state_class(phase.state))) title=(tip) aria-label=(tip) {}
+                                        span class=(format!("phase-dot {}", state_class(phase.state))) role="img" title=(tip) aria-label=(tip) {}
                                     }
                                 }
                             }
@@ -1233,7 +1237,7 @@ fn coding_bench(board: &Board) -> Markup {
             div class="station-head" {
                 div class="station-left" {
                     span class="station-step" aria-hidden="true" { "01" }
-                    p class="station-name" {
+                    h2 class="station-name" {
                         span class="brigade-tag" { "Prep" }
                         " · Kitchen Brigade"
                     }
@@ -1374,7 +1378,7 @@ fn gate_pool(board: &Board, link_runs: bool) -> Markup {
             div class="station-head" {
                 div class="station-left" {
                     span class="station-step" aria-hidden="true" { "03" }
-                    p class="station-name" {
+                    h2 class="station-name" {
                         span class="brigade-tag" { "The Range" }
                         @match &board.layout {
                             Layout::Exclusive { .. } => { " · Expeditor · Whole builder lane" }

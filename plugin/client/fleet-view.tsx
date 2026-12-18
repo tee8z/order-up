@@ -25,7 +25,7 @@ import { runStageLabel } from "./board-view";
 import { FleetDeliveryView } from "./fleet-delivery-view";
 import { fleetCoverage, fleetDay, type FleetDay } from "./fleet-today";
 import { FleetToday } from "./fleet-today-view";
-import { PASS_BRASS } from "./pass-ui";
+import { PassButton, passBrassText } from "./pass-ui";
 import { formatObservedTime } from "./plugin-views";
 import { formatProviderModel } from "./provider-format";
 import { useFleetLive } from "./use-fleet-live";
@@ -140,14 +140,15 @@ function FleetHost(props: FleetProps) {
 
   return (
     <View>
-      <View style={{ flexDirection: "row", gap: 6, marginBottom: 12 }}>
+      <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 6, marginBottom: 12 }}>
         {(["Today", "Delivery"] as const).map(name => (
           <Pressable key={name} accessibilityRole="tab" accessibilityState={{ selected: tab === name }}
-            onPress={() => setTab(name)} style={{
-              minHeight: 42, justifyContent: "center", paddingHorizontal: 16, borderRadius: 8,
+            onPress={() => setTab(name)} style={({ pressed }) => ({
+              minHeight: 44, justifyContent: "center", paddingHorizontal: 16, borderRadius: 8,
               backgroundColor: tab === name ? c.surface2 : "transparent",
               borderWidth: 1, borderColor: tab === name ? c.accent : c.border,
-            }}>
+              opacity: pressed ? 0.72 : 1,
+            })}>
             <Text style={{ color: tab === name ? c.foreground : c.foregroundMuted, fontSize: 14, fontWeight: "700" }}>
               {name}
             </Text>
@@ -249,7 +250,7 @@ function TodayView({ hostId, compact, openUrl, c, day }: FleetProps & { day: Fle
             accessibilityRole="header"
             style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginBottom: 6 }}
           >
-            <Text style={{ color: PASS_BRASS }}>THE PASS</Text> · ACTIVE ({activeLandQueue.length})
+            <Text style={{ color: passBrassText(c) }}>THE PASS</Text> · ACTIVE ({activeLandQueue.length})
           </Text>
           <View
             style={{
@@ -284,8 +285,14 @@ function TodayView({ hostId, compact, openUrl, c, day }: FleetProps & { day: Fle
                       {lq.state}
                     </Text>
                     {prUrl && (
-                      <Pressable onPress={() => openUrl(prUrl)}>
-                        <Text style={{ color: c.accent, fontSize: 12 }}>PR ↗</Text>
+                      <Pressable
+                        accessibilityRole="link"
+                        accessibilityLabel={`Open PR #${lq.pr_number} for ${lq.repository}`}
+                        hitSlop={8}
+                        onPress={() => openUrl(prUrl)}
+                        style={({ pressed }) => ({ minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 6, opacity: pressed ? 0.65 : 1 })}
+                      >
+                        <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>PR ↗</Text>
                       </Pressable>
                     )}
                   </View>
@@ -324,21 +331,25 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
             accessibilityRole="header"
             style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
           >
-            <Text style={{ color: PASS_BRASS }}>COMPANY VELOCITY & USAGE</Text> · DUCKDB ANALYTICS
+            <Text style={{ color: passBrassText(c) }}>COMPANY VELOCITY & USAGE</Text> · DUCKDB ANALYTICS
             {repoFilter ? ` · ${repoFilter}` : ""}
           </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", marginTop: compact ? 6 : 0 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: compact ? 6 : 0 }}>
             {repoFilter && (
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear repository filter"
                 onPress={() => setRepoFilter(null)}
-                style={{
-                  paddingHorizontal: 9,
-                  paddingVertical: 5,
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  justifyContent: "center",
+                  paddingHorizontal: 10,
                   borderRadius: 7,
                   borderWidth: 1,
                   borderColor: c.border,
                   marginRight: 6,
-                }}
+                  opacity: pressed ? 0.72 : 1,
+                })}
               >
                 <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>All repos ×</Text>
               </Pressable>
@@ -351,15 +362,19 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
                   onPress={() => setWindow(win)}
-                  style={{
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
+                    justifyContent: "center",
+                    alignItems: "center",
                     paddingHorizontal: 10,
-                    paddingVertical: 5,
                     borderRadius: 7,
                     marginLeft: 4,
                     backgroundColor: selected ? c.surface2 : "transparent",
                     borderWidth: 1,
                     borderColor: selected ? c.accent : c.border,
-                  }}
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
                   <Text
                     style={{
@@ -377,15 +392,21 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
         </View>
 
         {analytics.isError && (
-          <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 10 }}>
-            Analytics unavailable: {analytics.error instanceof Error ? analytics.error.message : "RPC failed"}
-          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, flexShrink: 1 }}>
+              Analytics unavailable: {analytics.error instanceof Error ? analytics.error.message : "RPC failed"}
+            </Text>
+            <PassButton label="Retry" variant="secondary" c={c} onPress={() => { void analytics.refetch(); }} />
+          </View>
         )}
 
         {analytics.data && !analytics.data.reachable && (
-          <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 10 }}>
-            Analytics unavailable: {analytics.data.errorMessage ?? "upstream error"}
-          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, flexShrink: 1 }}>
+              Analytics unavailable: {analytics.data.errorMessage ?? "upstream error"}
+            </Text>
+            <PassButton label="Retry" variant="secondary" c={c} onPress={() => { void analytics.refetch(); }} />
+          </View>
         )}
 
         {!analytics.isError && analytics.data && analytics.data.reachable && (
@@ -404,7 +425,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                 eyebrow="VERIFIED"
                 value={String(analytics.data.throughput.verified)}
                 sub={`${analytics.data.throughput.failed} failed`}
-                tone={PASS_BRASS}
+                tone={passBrassText(c)}
                 compact={compact}
                 c={c}
               />
@@ -444,15 +465,21 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                 {analytics.data.by_repository.map((row, idx) => (
                   <Pressable
                     key={row.repository}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: repoFilter === row.repository }}
+                    accessibilityLabel={`Filter by ${row.repository}, ${row.merged} merged or done, ${row.active} active`}
                     onPress={() => setRepoFilter((prev) => (prev === row.repository ? null : row.repository))}
-                    style={{
+                    style={({ pressed }) => ({
+                      minHeight: 44,
                       flexDirection: "row",
                       flexWrap: "wrap",
                       justifyContent: "space-between",
-                      paddingVertical: 7,
+                      alignItems: "center",
+                      paddingVertical: 8,
                       borderTopWidth: idx === 0 ? 0 : 1,
                       borderTopColor: c.surface2,
-                    }}
+                      opacity: pressed ? 0.72 : 1,
+                    })}
                   >
                     <Text style={{ color: repoFilter === row.repository ? c.accent : c.foreground, fontSize: 13, fontWeight: "600" }}>
                       {row.repository}
@@ -603,7 +630,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                   accessibilityRole="header"
                   style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 }}
                 >
-                  <Text style={{ color: PASS_BRASS }}>FLEET EVALS</Text> · CROSS-HOST MODEL SCORECARD
+                  <Text style={{ color: passBrassText(c) }}>FLEET EVALS</Text> · CROSS-HOST MODEL SCORECARD
                 </Text>
                 {analytics.data.eval_summary.total_runs > 0 && (
                   <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
@@ -783,7 +810,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                   accessibilityRole="header"
                   style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 }}
                 >
-                  <Text style={{ color: PASS_BRASS }}>SELF-CORRECTION</Text> · REPEAT-VIOLATION HOTSPOTS
+                  <Text style={{ color: passBrassText(c) }}>SELF-CORRECTION</Text> · REPEAT-VIOLATION HOTSPOTS
                 </Text>
                 {analytics.data.lessons_summary.total_lessons > 0 && (
                   <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
@@ -819,7 +846,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                       sub={`${analytics.data.lessons_summary.consolidated_lessons} consolidated · ${analytics.data.lessons_summary.deterministic_check_candidates} lint candidates`}
                       tone={
                         analytics.data.lessons_summary.deterministic_check_candidates > 0
-                          ? PASS_BRASS
+                          ? passBrassText(c)
                           : c.accent
                       }
                       compact={compact}
@@ -835,16 +862,21 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
                     analytics.data.top_repeat_rules.slice(0, 10).map((rule, idx) => (
                       <Pressable
                         key={`${rule.repository}:${rule.rule_ref}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: repoFilter === rule.repository }}
+                        accessibilityLabel={`Filter by ${rule.repository}, rule ${rule.rule_ref}, ${rule.count} repeats`}
                         onPress={() => setRepoFilter((prev) => (prev === rule.repository ? null : rule.repository))}
-                        style={{
+                        style={({ pressed }) => ({
+                          minHeight: 44,
                           flexDirection: "row",
                           flexWrap: "wrap",
                           justifyContent: "space-between",
                           alignItems: "center",
-                          paddingVertical: 7,
+                          paddingVertical: 8,
                           borderTopWidth: idx === 0 ? 0 : 1,
                           borderTopColor: c.surface2,
-                        }}
+                          opacity: pressed ? 0.72 : 1,
+                        })}
                       >
                         <View style={{ flexShrink: 1, marginRight: 8 }}>
                           <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>

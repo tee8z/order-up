@@ -40,6 +40,7 @@ import {
   PassClocheMark,
   PassRailRule,
   PassTag,
+  passBrassText,
 } from "./pass-ui";
 import type { RpcInput } from "@getpaseo/plugin";
 import { openPaseoAgent } from "./web";
@@ -147,7 +148,7 @@ function SectionEyebrow({
         }}
       >
         {num ? `${num} · ` : ""}
-        <Text style={{ color: PASS_BRASS }}>{accent}</Text>
+        <Text style={{ color: passBrassText(c) }}>{accent}</Text>
         {tail ? ` · ${tail}` : ""}
       </Text>
       {right}
@@ -268,15 +269,17 @@ function PillButton({
           : c.border;
   const backgroundColor = selected
     ? c.surface2
-    : tone === "attention"
-      ? HEAT_LAMP_TINT
-      : tone === "ghost"
-        ? "transparent"
-        : c.surface2;
+    : tone === "primary"
+      ? c.accent
+      : tone === "attention"
+        ? HEAT_LAMP_TINT
+        : tone === "ghost"
+          ? "transparent"
+          : c.surface2;
   const textColor = selected
     ? c.foreground
     : tone === "primary"
-      ? c.accent
+      ? c.accentForeground
       : tone === "attention"
         ? c.statusWarning
         : tone === "danger"
@@ -291,20 +294,22 @@ function PillButton({
       accessibilityState={{ disabled, selected: selected || undefined }}
       disabled={disabled}
       onPress={onPress}
-      style={{
+      style={({ pressed }) => ({
         alignSelf: "flex-start",
-        minHeight: 36,
+        minHeight: 44,
+        minWidth: 44,
         justifyContent: "center",
-        paddingHorizontal: 12,
-        paddingVertical: 6,
+        alignItems: "center",
+        paddingHorizontal: 14,
+        paddingVertical: 8,
         borderRadius: 8,
         borderWidth: 1,
         borderColor,
         backgroundColor,
-        opacity: disabled ? 0.5 : 1,
+        opacity: disabled ? 0.5 : pressed ? 0.78 : 1,
         marginRight: 8,
         marginTop: 6,
-      }}
+      })}
     >
       <Text
         style={{
@@ -468,6 +473,7 @@ function HostInbox({
   const inputStyle = {
     color: c.foreground,
     backgroundColor: c.surface0,
+    minHeight: 44,
     paddingHorizontal: 11,
     paddingVertical: 9,
     borderWidth: 1,
@@ -893,6 +899,7 @@ function HostInbox({
             setNotice("");
           }}
           accessibilityLabel={`${issue.identifier}: ${issue.title}`}
+          style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
         >
           <View
             style={{
@@ -1103,7 +1110,7 @@ function HostInbox({
             <Text style={{ color: c.foreground, fontSize: 23, fontWeight: "800", marginRight: 8 }}>
               order up
             </Text>
-            <PassTag label="INBOX" />
+            <PassTag label="INBOX" c={c} />
           </View>
           <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 6 }}>
             Decide what matters. Follow each change from task to verified pull request.
@@ -1121,7 +1128,10 @@ function HostInbox({
           marginBottom: 12,
         }}
       >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+        <View
+          accessibilityRole={selected === null ? "tablist" : undefined}
+          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}
+        >
           {selected === null ? (
             visibleTabs.map((name) => {
               const isSelected = tab === name;
@@ -1140,17 +1150,20 @@ function HostInbox({
                     setTab(name);
                     setNotice("");
                   }}
-                  style={{
-                    minHeight: 36,
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
                     justifyContent: "center",
-                    paddingHorizontal: 12,
+                    alignItems: "center",
+                    paddingHorizontal: 14,
                     borderRadius: 8,
                     marginRight: 6,
                     marginBottom: 4,
                     backgroundColor: isSelected ? c.surface2 : "transparent",
                     borderWidth: 1,
                     borderColor: isSelected ? c.accent : c.border,
-                  }}
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
                   <Text
                     style={{
@@ -1177,17 +1190,19 @@ function HostInbox({
                 setNotice("");
                 setMore(false);
               }}
-              style={{
-                minHeight: 36,
+              style={({ pressed }) => ({
+                minHeight: 44,
+                minWidth: 44,
                 justifyContent: "center",
-                paddingHorizontal: 12,
+                paddingHorizontal: 14,
                 borderRadius: 8,
                 marginRight: 6,
                 marginBottom: 4,
                 backgroundColor: c.surface2,
                 borderWidth: 1,
                 borderColor: c.border,
-              }}
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600" }}>
                 ‹ All tasks
@@ -1202,20 +1217,23 @@ function HostInbox({
             accessibilityLabel="Refresh operations snapshot"
             accessibilityState={{ disabled: snapshot.isFetching }}
             disabled={snapshot.isFetching}
-            hitSlop={8}
+            hitSlop={4}
             onPress={() => {
               void snapshot.refetch();
               if (selected !== null) void detail.refetch();
             }}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
+            style={({ pressed }) => ({
+              minHeight: 44,
+              minWidth: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: 12,
               borderRadius: 7,
               borderWidth: 1,
               borderColor: c.border,
               marginRight: onBack ? 8 : 0,
-              opacity: snapshot.isFetching ? 0.55 : 1,
-            }}
+              opacity: snapshot.isFetching ? 0.55 : pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
               {snapshot.isFetching ? "Refreshing…" : "Refresh"}
@@ -1225,16 +1243,20 @@ function HostInbox({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={backLabel ?? "Back"}
-              hitSlop={8}
+              hitSlop={4}
               onPress={onBack}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
+              style={({ pressed }) => ({
+                minHeight: 44,
+                minWidth: 44,
+                justifyContent: "center",
+                alignItems: "center",
+                paddingHorizontal: 12,
                 borderRadius: 7,
                 borderWidth: 1,
                 borderColor: c.border,
                 backgroundColor: "transparent",
-              }}
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
               <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                 {backLabel ?? "‹ Back"}
@@ -1539,11 +1561,28 @@ function HostInbox({
                   ))}
                 </View>
                 {data && !project && !directTargets.length && (
-                  <Text style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 8 }}>
-                    {projects.length
-                      ? "Choose a project for this task."
-                      : "No projects are available on this host."}
-                  </Text>
+                  <View
+                    accessibilityRole="alert"
+                    style={{
+                      backgroundColor: HEAT_LAMP_TINT,
+                      borderWidth: 1,
+                      borderColor: c.statusWarning,
+                      borderRadius: 8,
+                      padding: 10,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <Text style={{ color: c.statusWarning, fontSize: 12.5, fontWeight: "700" }}>
+                      {projects.length
+                        ? "Choose a project for this task."
+                        : "No projects or direct targets are configured on this host."}
+                    </Text>
+                    {!projects.length && (
+                      <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 4 }}>
+                        Enroll a repository in projects.toml (with a Lific tracker) or configure direct targets in order-up.json, then restart order-up-server and tap Refresh.
+                      </Text>
+                    )}
+                  </View>
                 )}
 
                 <ChitDivider marginVertical={8} />
@@ -1922,7 +1961,7 @@ function HostInbox({
                           >
                             <Text
                               style={{
-                                color: PASS_BRASS,
+                                color: passBrassText(c),
                                 fontSize: 11.5,
                                 fontWeight: "800",
                                 width: 26,
@@ -1953,7 +1992,7 @@ function HostInbox({
                             )}
                             {familyText && (
                               <View style={{ marginRight: 6 }}>
-                                <StatusPill label={familyText} color={PASS_BRASS} c={c} />
+                                <StatusPill label={familyText} color={passBrassText(c)} c={c} />
                               </View>
                             )}
                             {prefs.coder === provider && (
@@ -2300,7 +2339,7 @@ function HostInbox({
                                   </Text>
                                   {fam && (
                                     <View style={{ marginRight: 6 }}>
-                                      <StatusPill label={fam} color={muted ? c.foregroundMuted : PASS_BRASS} c={c} />
+                                      <StatusPill label={fam} color={muted ? c.foregroundMuted : passBrassText(c)} c={c} />
                                     </View>
                                   )}
                                   {usage && (
@@ -2362,17 +2401,19 @@ function HostInbox({
                                 onPress={() =>
                                   navigation?.openAgent({ agentId: liveAgent.id, serverId: host.id })
                                 }
-                                style={{
+                                style={({ pressed }) => ({
                                   borderTopWidth: idx === 0 ? 0 : 1,
                                   borderTopColor: c.border,
-                                  paddingVertical: 8,
+                                  minHeight: 44,
+                                  paddingVertical: 10,
                                   flexDirection: "row",
                                   flexWrap: "wrap",
                                   justifyContent: "space-between",
                                   alignItems: "center",
-                                }}
+                                  opacity: canOpen && pressed ? 0.72 : 1,
+                                })}
                               >
-                                <View style={{ flex: 1, minWidth: 180, marginRight: 8 }}>
+                                <View style={{ flex: 1, minWidth: compact ? 0 : 180, marginRight: 8 }}>
                                   <Text
                                     numberOfLines={1}
                                     style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
@@ -2634,7 +2675,7 @@ function HostInbox({
                             bwEnabled
                               ? bwMode === "remediate"
                                 ? c.statusSuccess
-                                : PASS_BRASS
+                                : passBrassText(c)
                               : c.foregroundMuted
                           }
                           c={c}
@@ -2861,7 +2902,7 @@ function HostInbox({
                       letterSpacing: 0.6,
                     }}
                   >
-                    <Text style={{ color: PASS_BRASS }}>TICKET</Text> · {selectedIssue.identifier}
+                    <Text style={{ color: passBrassText(c) }}>TICKET</Text> · {selectedIssue.identifier}
                   </Text>
                   <StatusPill
                     label={selectedIssue.status}

@@ -1,7 +1,7 @@
 import { Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { VerifiedAutonomyReport } from "../shared/autonomy";
-import { PASS_BRASS } from "./pass-ui";
+import { passBrassText } from "./pass-ui";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 
@@ -59,7 +59,7 @@ export function VerifiedAutonomyPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 }}
         >
-          <Text style={{ color: PASS_BRASS }}>{headingPrefix}</Text> · {report.window_days}D FLEET
+          <Text style={{ color: passBrassText(c) }}>{headingPrefix}</Text> · {report.window_days}D FLEET
           EVAL
         </Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>

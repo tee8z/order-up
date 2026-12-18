@@ -17,10 +17,10 @@ function Button({label, press, c, tone: kind, disabled, a11y}:{label:string; pre
     tone?:"attention"|"quiet"; disabled?:boolean; a11y?:string}) {
   return <Pressable accessibilityRole="button" accessibilityLabel={a11y ?? label} accessibilityState={{disabled:!!disabled}}
     disabled={disabled} onPress={press}
-    style={{alignSelf:"flex-start", justifyContent:"center", minHeight:44, minWidth:44, paddingHorizontal:12,
-      borderRadius:8, marginRight:8, marginTop:6, opacity:disabled ? 0.5 : 1,
+    style={({pressed}) => ({alignSelf:"flex-start", justifyContent:"center", minHeight:44, minWidth:44, paddingHorizontal:12,
+      borderRadius:8, marginRight:8, marginTop:6, opacity:disabled ? 0.5 : pressed ? 0.72 : 1,
       backgroundColor:kind === "attention" ? c.statusWarning : kind === "quiet" ? "transparent" : c.surface2,
-      borderWidth:kind === "quiet" ? 1 : 0, borderColor:c.surface2}}>
+      borderWidth:kind === "quiet" ? 1 : 0, borderColor:c.border})}>
     <Text style={{color:kind === "attention" ? c.accentForeground : c.foreground, fontWeight:"600"}}>{label}</Text>
   </Pressable>;
 }
@@ -35,9 +35,9 @@ function Choice<T extends string>({label, options, value, choose, c}:{label:stri
         const selected = option.value === value;
         return <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{selected, checked:selected}}
           accessibilityLabel={label + ": " + option.label} onPress={() => choose(option.value)}
-          style={{minHeight:44, minWidth:44, justifyContent:"center", paddingHorizontal:12, borderRadius:22,
+          style={({pressed}) => ({minHeight:44, minWidth:44, justifyContent:"center", paddingHorizontal:12, borderRadius:22,
             marginRight:8, marginTop:6, borderWidth:1, borderColor:selected ? c.foregroundMuted : c.surface2,
-            backgroundColor:selected ? c.surface2 : "transparent"}}>
+            backgroundColor:selected ? c.surface2 : "transparent", opacity:pressed ? 0.72 : 1})}>
           <Text style={{color:c.foreground, fontWeight:selected ? "700" : "400"}}>
             {(selected ? "● " : "○ ") + option.label}</Text>
         </Pressable>;
@@ -251,7 +251,7 @@ function ActualCell({item, c, open, locked}:{item:OrderStation; c:Colors; open:(
       <Text style={{color:c.foregroundMuted, fontSize:12}}>Reason: {item.reason}</Text>}
     {!!missing.length && <Text style={{color:c.statusWarning, fontSize:12}}>? Missing input: {missing.join(", ")}</Text>}
     {item.evidence.filter(row => row.entry === "produced" || row.entry === "note").map((row, index) =>
-      <Text key={index} style={{color:c.foregroundMuted, fontSize:12}}>
+      <Text key={`${row.entry}:${row.at}:${index}`} style={{color:c.foregroundMuted, fontSize:12}}>
         {row.entry === "produced" ? "✓ Evidence" : "· Note"} by {actorName(row.actor)} · {when(row.at)}: {row.reason}
         {typeof row.payload.evidence === "string" ? " · " + row.payload.evidence : ""}
         {typeof row.payload.choice === "string" ? " · chose " + row.payload.choice : ""}</Text>)}
@@ -266,7 +266,7 @@ function ActualCell({item, c, open, locked}:{item:OrderStation; c:Colors; open:(
   </View>;
 }
 
-export function OrderDetailView({runId, host, c, back}:{runId:string; host:PluginScreenProps["host"]; c:Colors;
+export function OrderDetailView({runId, host, compact = false, c, back}:{runId:string; host:PluginScreenProps["host"]; compact?:boolean; c:Colors;
     back:()=>void}) {
   const read = useRpc(orderDetailRpc);
   const ask = useRpc(orderChangeRpc);
@@ -402,22 +402,24 @@ export function OrderDetailView({runId, host, c, back}:{runId:string; host:Plugi
     <Section title="Route: planned beside actual" c={c}
         note={"Planned: " + detail.planned.name + " v" + detail.planned.version + ", revision 1. Actual: revision " +
           order.routeRev + "."}>
-      <View style={{flexDirection:"row", marginTop:8, borderBottomWidth:1, borderBottomColor:c.surface2, paddingBottom:4}}>
+      {!compact && <View style={{flexDirection:"row", marginTop:8, borderBottomWidth:1, borderBottomColor:c.surface2, paddingBottom:4}}>
         <Text style={{color:c.foregroundMuted, fontSize:12, width:"36%"}}>Planned</Text>
         <Text style={{color:c.foregroundMuted, fontSize:12, flex:1}}>Actual</Text>
-      </View>
+      </View>}
       {detail.rows.map((row, index) => {
         const item = row.actual ? byKey.get(row.actual) : undefined;
         const renamed = row.planned && item && row.planned.name !== item.name;
         return <View key={(row.actual ?? "") + ":" + (row.planned?.key ?? "") + ":" + index}
             style={{paddingVertical:8, borderBottomWidth:1, borderBottomColor:c.surface2}}>
-          <View style={{flexDirection:"row"}}>
-            <View style={{width:"36%", paddingRight:8}}>
+          <View style={{flexDirection:compact ? "column" : "row"}}>
+            <View style={{width:compact ? "100%" : "36%", paddingRight:compact ? 0 : 8, marginBottom:compact ? 4 : 0}}>
+              {compact && <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700"}}>PLANNED</Text>}
               {row.planned
                 ? <Text style={{color:c.foregroundMuted}}>{row.planned.name}{renamed ? " (now " + item!.name + ")" : ""}</Text>
                 : <Text style={{color:c.foregroundMuted, fontSize:12}}>— not planned</Text>}
             </View>
             <View style={{flex:1}}>
+              {compact && <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", marginBottom:2}}>ACTUAL</Text>}
               {item ? <ActualCell item={item} c={c} open={open} locked={locked}/>
                 : <Text style={{color:c.foregroundMuted}}>— no longer on the route</Text>}
             </View>

@@ -9,21 +9,22 @@ body.board-standalone {
   color-scheme: light dark;
   --bg: #f7f5f0;
   --fg: #141923;
-  --muted: #565f6e;
+  --muted: #525b6a;
   --box: #ffffff;
   --surface: #f0ece3;
   --line: #dad3c6;
   --line-soft: #e9e4d9;
   --brand: #9c7a3c;
   --brand-hi: #c4a15d;
-  --accent: #1d6fe2;
-  --accent-bg: rgba(29, 111, 226, 0.11);
-  --ok: #15803d;
-  --ok-bg: rgba(21, 128, 61, 0.11);
-  --bad: #dc2626;
-  --bad-bg: rgba(220, 38, 38, 0.11);
-  --warn: #b45309;
-  --warn-bg: rgba(180, 83, 9, 0.12);
+  --brand-text: #785a24;
+  --accent: #165ec7;
+  --accent-bg: rgba(22, 94, 199, 0.11);
+  --ok: #116d33;
+  --ok-bg: rgba(17, 109, 51, 0.11);
+  --bad: #b91c1c;
+  --bad-bg: rgba(185, 28, 28, 0.11);
+  --warn: #9a4307;
+  --warn-bg: rgba(154, 67, 7, 0.12);
   --excl: #6d28d9;
   --excl-bg: rgba(109, 40, 217, 0.11);
   margin: 0;
@@ -43,6 +44,7 @@ body.board-standalone {
     --line-soft: #1e2736;
     --brand: #cfa968;
     --brand-hi: #e5c687;
+    --brand-text: #d7b377;
     --accent: #4da3ff;
     --accent-bg: rgba(77, 163, 255, 0.15);
     --ok: #34d399;
@@ -66,16 +68,17 @@ body.board-standalone main { max-width: 1180px; margin: 0 auto; padding: 16px 16
   --b-line: var(--line, #dad3c6);
   --b-line-soft: color-mix(in srgb, var(--b-line) 65%, transparent);
   --b-fg: var(--fg, #141923);
-  --b-muted: var(--muted, #565f6e);
+  --b-muted: var(--muted, #525b6a);
   --b-brand: var(--brand, #9c7a3c);
   --b-brand-hi: var(--brand-hi, #c4a15d);
-  --b-accent: var(--accent, #1d6fe2);
+  --b-brand-text: var(--brand-text, #785a24);
+  --b-accent: var(--accent, #165ec7);
   --b-accent-bg: color-mix(in srgb, var(--b-accent) 13%, transparent);
-  --b-ok: var(--ok, #15803d);
+  --b-ok: var(--ok, #116d33);
   --b-ok-bg: color-mix(in srgb, var(--b-ok) 12%, transparent);
-  --b-bad: var(--bad, #dc2626);
+  --b-bad: var(--bad, #b91c1c);
   --b-bad-bg: color-mix(in srgb, var(--b-bad) 12%, transparent);
-  --b-warn: var(--warn, #b45309);
+  --b-warn: var(--warn, #9a4307);
   --b-warn-bg: color-mix(in srgb, var(--b-warn) 13%, transparent);
   --b-excl: var(--excl, #6d28d9);
   --b-excl-bg: color-mix(in srgb, var(--b-excl) 12%, transparent);
@@ -85,9 +88,15 @@ body.board-standalone main { max-width: 1180px; margin: 0 auto; padding: 16px 16
   #board {
     --b-brand: var(--brand, #cfa968);
     --b-brand-hi: var(--brand-hi, #e5c687);
+    --b-brand-text: var(--brand-text, #d7b377);
     --b-excl: var(--excl, #a78bfa);
     --b-excl-bg: color-mix(in srgb, var(--b-excl) 16%, transparent);
   }
+}
+
+#board :is(a, button, summary, .graph-node):focus-visible {
+  outline: 2px solid var(--b-accent);
+  outline-offset: 2px;
 }
 
 #board p { margin: 0; }
@@ -142,7 +151,7 @@ body.board-standalone main { max-width: 1180px; margin: 0 auto; padding: 16px 16
   border: 1px solid color-mix(in srgb, var(--b-brand) 55%, var(--b-line));
   border-radius: 999px;
   background: color-mix(in srgb, var(--b-brand) 12%, transparent);
-  color: var(--b-brand);
+  color: var(--b-brand-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.68rem;
   font-weight: 700;
@@ -151,7 +160,7 @@ body.board-standalone main { max-width: 1180px; margin: 0 auto; padding: 16px 16
   white-space: nowrap;
 }
 #board .brigade-tag {
-  color: var(--b-brand);
+  color: var(--b-brand-text);
   font-weight: 800;
 }
 #board .andon-lamps {
@@ -199,7 +208,7 @@ html[data-sse="reconnecting"] #board .sse-status { color: var(--b-warn); }
   color: var(--b-muted);
 }
 #board .rail-stamp {
-  color: var(--b-brand);
+  color: var(--b-brand-text);
   white-space: nowrap;
 }
 #board .rail-track {
@@ -601,6 +610,9 @@ html[data-sse="reconnecting"] #board .sse-status { color: var(--b-warn); }
     animation: none;
     stroke-dasharray: none;
   }
+  #board .graph-node {
+    transition: none;
+  }
 }
 
 /* Active work-in-motion swimlane graph */
@@ -818,7 +830,8 @@ html[data-sse="reconnecting"] #board .sse-status { color: var(--b-warn); }
 }
 #board .stage-pill.upcoming {
   border-style: dashed;
-  opacity: 0.65;
+  background: transparent;
+  color: var(--b-muted);
 }
 
 #board .mini-edge {
@@ -1378,7 +1391,27 @@ html[data-sse="reconnecting"] #board .sse-status { color: var(--b-warn); }
 #board .callout.warn { color: var(--b-warn); background: var(--b-warn-bg); }
 #board .callout.bad { color: var(--b-bad); background: var(--b-bad-bg); }
 #board .reason { color: var(--b-warn); font-size: 0.82rem; font-weight: 500; }
-#board .stale { opacity: 0.72; }
+#board .stale {
+  border-style: dashed;
+  background: var(--b-surface);
+}
+#board .remote-group {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--b-line);
+  border-radius: 8px;
+  background: var(--b-box);
+  display: grid;
+  gap: 6px;
+}
+#board .remote-row {
+  padding: 5px 8px;
+  border: 1px solid var(--b-line-soft);
+  border-radius: 5px;
+  background: var(--b-surface);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
 
 /* Progressive disclosure for raw commands, caller units, and session prompts */
 #board .meta-disclosure { font-size: 0.76rem; color: var(--b-muted); }

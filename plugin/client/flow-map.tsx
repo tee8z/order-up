@@ -14,7 +14,7 @@ import {age, attention, capacity, deployedAfter, drawnRoutes, firstTarget, kindC
   ticketLabel, ticketLine, ticketRefireNote, ticketSignal, unconfiguredPaseoProjects, type Signal} from "./flow-view";
 import {OrderDetailView} from "./order-detail";
 import {showsChips} from "./order-view";
-import {HEAT_LAMP_TINT, PASS_BRASS, PassTag} from "./pass-ui";
+import {HEAT_LAMP_TINT, PASS_BRASS, PassTag, passBrassText} from "./pass-ui";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 type Agents = Grouped<AgentRef>;
@@ -41,10 +41,11 @@ function StationSummaryRail({stations, now, c}:{stations:readonly FlowStation[];
   if (!stations.length) return null;
   const rework = routeReworkSummary(stations);
   const loopHot = rework.refiredCount > 0 || rework.atRiskCount > 0;
+  const brass = passBrassText(c);
   return <View style={{marginBottom:12, padding:10, borderRadius:10, backgroundColor:c.surface1,
       borderWidth:1, borderColor:c.border}}>
     <Text style={{color:c.foregroundMuted, fontSize:10, fontWeight:"800", letterSpacing:0.8, marginBottom:6}}>
-      <Text style={{color:PASS_BRASS}}>KITCHEN PASS</Text> · VALUE STREAM</Text>
+      <Text style={{color:brass}}>KITCHEN PASS</Text> · VALUE STREAM</Text>
     <View style={{flexDirection:"row", flexWrap:"wrap", alignItems:"center"}}>
     {stations.map((st, idx) => {
       const sig = stationSignal(st);
@@ -58,7 +59,6 @@ function StationSummaryRail({stations, now, c}:{stations:readonly FlowStation[];
           borderWidth:1,
           borderColor:count === 0 ? c.border : color,
           backgroundColor:count === 0 ? "transparent" : c.surface2,
-          opacity:count === 0 ? 0.65 : 1,
         }}>
           <Text style={{color, fontSize:11, fontWeight:count > 0 ? "700" : "500"}}>
             {st.label} {count}{dwell ? ` · ${dwell}` : ""}</Text>
@@ -80,7 +80,7 @@ function StationSummaryRail({stations, now, c}:{stations:readonly FlowStation[];
         flexWrap:"wrap",
         alignItems:"center",
       }}>
-      <Text style={{color:loopHot ? c.statusWarning : PASS_BRASS, fontSize:11, fontWeight:"700", marginRight:6}}>
+      <Text style={{color:loopHot ? c.statusWarning : brass, fontSize:11, fontWeight:"700", marginRight:6}}>
         ↩︎ REFIRE LOOP</Text>
       <Text style={{color:loopHot ? c.foreground : c.foregroundMuted, fontSize:11, flexShrink:1}}>
         {loopHot
@@ -98,9 +98,10 @@ function Action({label, press, c, attention, a11y, disabled = false}:{label:stri
     attention?:boolean; a11y?:string; disabled?:boolean}) {
   return <Pressable accessibilityRole="button" accessibilityLabel={a11y}
     accessibilityState={{disabled}} disabled={disabled} onPress={press}
-    style={{alignSelf:"flex-start", justifyContent:"center", minHeight:44, paddingHorizontal:12,
-      borderRadius:8, marginRight:8, marginTop:6, opacity:disabled ? 0.55 : 1,
-      backgroundColor:attention ? c.statusWarning : c.surface2}}>
+    style={({pressed}) => ({alignSelf:"flex-start", justifyContent:"center", minHeight:44, minWidth:44, paddingHorizontal:12,
+      borderRadius:8, marginRight:8, marginTop:6, opacity:disabled ? 0.55 : pressed ? 0.72 : 1,
+      backgroundColor:attention ? c.statusWarning : c.surface2,
+      borderWidth:attention ? 0 : 1, borderColor:c.border})}>
     <Text style={{color:attention ? c.accentForeground : c.foreground, fontWeight:"600"}}>{label}</Text>
   </Pressable>;
 }
@@ -124,7 +125,7 @@ function TicketRow({ticket, station, now, c, agents, actions, kindName}:{ticket:
     <Pressable accessibilityRole={open ? "button" : undefined} disabled={!open} onPress={open}
       accessibilityLabel={open ? "Attempt history for " + (kindName ? ticketLabel(ticket, kindName) + " · " : "") +
         ticket.title + marks.map(mark => ". " + mark.text.slice(mark.symbol.length + 1)).join("") : undefined}
-      style={{minHeight:44, justifyContent:"center"}}>
+      style={({pressed}) => ({minHeight:44, justifyContent:"center", opacity:open && pressed ? 0.72 : 1})}>
       {kindName
         ? <Text style={{color:c.foreground, flexShrink:1}}>
             <Text style={{color:c.foregroundMuted, fontWeight:"600"}}>{ticketLabel(ticket, kindName)} · </Text>
@@ -134,7 +135,7 @@ function TicketRow({ticket, station, now, c, agents, actions, kindName}:{ticket:
             {!!ticket.issueRef && <Text style={{color:c.foregroundMuted, fontSize:12}}>{ticket.issueRef}</Text>}
           </View>}
       <Text style={{color:tone(signal, c), fontSize:13, marginTop:2}}>{ticketLine(ticket, now)}</Text>
-      {refire && <Text style={{color:refire.tone === "attention" ? c.statusWarning : PASS_BRASS,
+      {refire && <Text style={{color:refire.tone === "attention" ? c.statusWarning : passBrassText(c),
           fontSize:12, fontWeight:"600", marginTop:2}}>{refire.text}</Text>}
       {marks.map((mark, index) => <Text key={index} style={{color:tone(mark, c), fontSize:12, marginTop:2}}>{mark.text}</Text>)}
       {ticket.environments?.length ? <Text style={{color:c.foregroundMuted, fontSize:12}}>
@@ -200,7 +201,7 @@ function StationRow({station, last, now, c, agents, actions, limit, kindName, lo
         {!!limit && <Text style={{color:c.foregroundMuted, fontSize:12}}>{limit}</Text>}
       </View>
       {loopRole === "target" && (
-        <Text style={{color:refiredHere > 0 ? c.statusWarning : PASS_BRASS, fontSize:11, fontWeight:"600", marginTop:2}}>
+        <Text style={{color:refiredHere > 0 ? c.statusWarning : passBrassText(c), fontSize:11, fontWeight:"600", marginTop:2}}>
           {refiredHere > 0
             ? `↩︎ ${refiredHere} refired ${refiredHere === 1 ? "order" : "orders"} back in ${station.label}`
             : `↩︎ Receives refires from failed gate or review`}
@@ -314,9 +315,9 @@ function KindChips({routes, deployed, chosen, choose, c}:{routes:readonly FlowRo
         accessibilityLabel={chip.label + ", " + chip.count + (chip.count === 1 ? " order" : " orders") +
           (chip.stopped ? ", " + chip.stopped + " stopped" : "") +
           (chip.decisions ? ", " + chip.decisions + " waiting for you" : "")}
-        style={{minHeight:44, minWidth:44, justifyContent:"center", paddingHorizontal:12, borderRadius:22,
+        style={({pressed}) => ({minHeight:44, minWidth:44, justifyContent:"center", paddingHorizontal:12, borderRadius:22,
           marginRight:8, marginTop:6, backgroundColor:selected ? c.surface2 : "transparent",
-          borderWidth:1, borderColor:selected ? c.foregroundMuted : c.surface2}}>
+          borderWidth:1, borderColor:selected ? c.foregroundMuted : c.surface2, opacity:pressed ? 0.72 : 1})}>
         <Text style={{color:chip.stopped || chip.decisions ? c.statusWarning : c.foreground,
           fontWeight:selected ? "700" : "400"}}>
           {(selected ? "● " : "") + chip.label + " · " + chip.count + mark}</Text>
@@ -356,7 +357,7 @@ function Shared({shared, builder, c}:{shared:FlowShared; builder?:BuilderSummary
     {!!livePulse && !!liveLabel && (
       <View style={{marginTop:8, paddingTop:8, borderTopWidth:1, borderTopColor:c.border}}>
         <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", letterSpacing:0.6}}>
-          <Text style={{color:PASS_BRASS}}>LIVE HOST</Text> · INCLUDING AD-HOC
+          <Text style={{color:passBrassText(c)}}>LIVE HOST</Text> · INCLUDING AD-HOC
         </Text>
         <Text accessibilityLabel={builderPulseA11y(livePulse)}
             style={{color:livePulse.blocked ? c.statusWarning : liveLabel === "idle" ? c.foregroundMuted : c.foreground,
@@ -405,7 +406,8 @@ function Inventory({project, c, agents, openAgent}:{project:OrderUpProject|undef
       <View style={{flex:1, width:2, backgroundColor:c.surface2, marginTop:2}}/>
     </View>
     <View style={{flex:1, paddingLeft:8, paddingBottom:16}}>
-      <Pressable accessibilityRole="button" onPress={() => setOpen(!open)} style={{minHeight:44, justifyContent:"center"}}
+      <Pressable accessibilityRole="button" accessibilityState={{expanded:open}} onPress={() => setOpen(!open)}
+        style={({pressed}) => ({minHeight:44, justifyContent:"center", opacity:pressed ? 0.72 : 1})}
         accessibilityLabel={rows.length + " open in " + project.label + ", not queued"}>
         <Text style={{color:c.foreground, fontWeight:"600"}}>
           Not queued · {rows.length} open in {project.label} {open ? "▾" : "▸"}</Text>
@@ -430,7 +432,7 @@ function AdHocFlowRail({c, label, detail}:{c:Colors; label:string; detail:string
       borderWidth:1, borderColor:c.border}}>
     <View style={{flexDirection:"row", flexWrap:"wrap", alignItems:"center", marginBottom:6}}>
       <View style={{marginRight:8, marginBottom:2}}>
-        <PassTag label="AD-HOC · NO .ORDER-UP.TOML"/>
+        <PassTag label="AD-HOC · NO .ORDER-UP.TOML" c={c}/>
       </View>
       <Text style={{color:c.foreground, fontSize:14, fontWeight:"700"}}>{label}</Text>
     </View>
@@ -443,7 +445,7 @@ function AdHocFlowRail({c, label, detail}:{c:Colors; label:string; detail:string
         </View>
       </View>)}
     </View>
-    <Text style={{color:PASS_BRASS, fontSize:11, fontWeight:"600", marginTop:6}}>
+    <Text style={{color:passBrassText(c), fontSize:11, fontWeight:"600", marginTop:6}}>
       ↩︎ Failed gate or review sends work back to Coding
     </Text>
     <Text style={{color:c.foregroundMuted, fontSize:12, marginTop:6}}>{detail}</Text>
@@ -488,8 +490,9 @@ function AdHocProjectPanel({project, attentionCards, inFlightRows, builder, c, o
           accessibilityRole={card.agentId && openAgent ? "button" : undefined}
           disabled={!card.agentId || !openAgent}
           onPress={() => { if (card.agentId && openAgent) openAgent(card.agentId); }}
-          style={{marginTop:8, padding:10, borderRadius:8, backgroundColor:HEAT_LAMP_TINT,
-            borderWidth:1, borderColor:c.statusWarning, borderLeftWidth:3, borderLeftColor:c.statusWarning}}>
+          style={({pressed}) => ({marginTop:8, minHeight:44, padding:10, borderRadius:8, backgroundColor:HEAT_LAMP_TINT,
+            borderWidth:1, borderColor:c.statusWarning, borderLeftWidth:3, borderLeftColor:c.statusWarning,
+            opacity:card.agentId && openAgent && pressed ? 0.72 : 1})}>
         <Text style={{color:c.statusWarning, fontSize:12, fontWeight:"700"}}>
           ! {card.badgeLabel}{card.ageText ? " · " + card.ageText : ""}
         </Text>
@@ -502,8 +505,9 @@ function AdHocProjectPanel({project, attentionCards, inFlightRows, builder, c, o
           accessibilityRole={row.agentId && openAgent ? "button" : undefined}
           disabled={!row.agentId || !openAgent}
           onPress={() => { if (row.agentId && openAgent) openAgent(row.agentId); }}
-          style={{marginTop:8, padding:10, borderRadius:8, backgroundColor:c.surface2,
-            borderWidth:1, borderColor:c.border, borderLeftWidth:3, borderLeftColor:c.accent}}>
+          style={({pressed}) => ({marginTop:8, minHeight:44, padding:10, borderRadius:8, backgroundColor:c.surface2,
+            borderWidth:1, borderColor:c.border, borderLeftWidth:3, borderLeftColor:c.accent,
+            opacity:row.agentId && openAgent && pressed ? 0.72 : 1})}>
         <Text style={{color:c.accent, fontSize:12, fontWeight:"700"}}>
           ▶ {row.statusLabel}{row.ageText ? " · " + row.ageText : ""}
         </Text>
@@ -539,7 +543,7 @@ export function FlowMap({host, layout, c, projects, agents, actions:given, paseo
   const [order, setOrder] = useState<string|null>(null);
   const actions:FlowActions = {...given, openOrder:setOrder};
   const data = shown.data;
-  if (order) return <OrderDetailView runId={order} host={host} c={c} back={() => setOrder(null)}/>;
+  if (order) return <OrderDetailView runId={order} host={host} compact={layout.compact} c={c} back={() => setOrder(null)}/>;
   const now = Date.now();
   if (shown.error) {
     return <View style={{backgroundColor:c.surface1, borderRadius:12, padding:14}}>
@@ -573,10 +577,10 @@ export function FlowMap({host, layout, c, projects, agents, actions:given, paseo
             (counts.stopped ? ", " + counts.stopped + " stopped" : "") +
             (counts.decisions ? ", " + counts.decisions + " waiting for you" : "") +
             (cfgState === "unconfigured" ? ", no .order-up.toml config" : "")}
-          style={{minHeight:44, justifyContent:"center", paddingHorizontal:12, borderRadius:8,
+          style={({pressed}) => ({minHeight:44, justifyContent:"center", paddingHorizontal:12, borderRadius:8,
             marginRight:8, marginTop:6, backgroundColor:selected ? c.surface2 : "transparent",
             borderWidth:1, borderStyle:cfgState === "unconfigured" ? "dashed" : "solid",
-            borderColor:selected ? c.accent : c.surface2}}>
+            borderColor:selected ? c.accent : c.surface2, opacity:pressed ? 0.72 : 1})}>
           <Text style={{color:counts.stopped || counts.decisions ? c.statusWarning : c.foreground}}>
             {item.name}{counts.inFlight ? " · " + counts.inFlight : ""}{mark}
             {cfgState === "unconfigured" ? " · no config" : ""}</Text>
@@ -592,9 +596,10 @@ export function FlowMap({host, layout, c, projects, agents, actions:given, paseo
         const activeCount = proj.stoppedCount + proj.decisionCount + proj.movingCount + proj.waitingCount;
         return <Pressable key={proj.key} accessibilityRole="button" accessibilityState={{selected}}
           onPress={() => {setAdHocKey(proj.key); setKind(null);}}
-          style={{minHeight:36, justifyContent:"center", paddingHorizontal:10, borderRadius:8,
+          style={({pressed}) => ({minHeight:44, justifyContent:"center", paddingHorizontal:12, borderRadius:8,
             marginRight:6, marginTop:4, backgroundColor:selected ? c.surface2 : "transparent",
-            borderWidth:1, borderStyle:"dashed", borderColor:selected ? PASS_BRASS : c.border}}>
+            borderWidth:1, borderStyle:"dashed", borderColor:selected ? PASS_BRASS : c.border,
+            opacity:pressed ? 0.72 : 1})}>
           <Text style={{color:proj.stoppedCount || proj.decisionCount ? c.statusWarning : selected ? c.foreground : c.foregroundMuted, fontSize:12}}>
             {proj.label}{activeCount > 0 ? " · " + activeCount : ""}</Text>
         </Pressable>;
@@ -669,7 +674,11 @@ export function FlowMap({host, layout, c, projects, agents, actions:given, paseo
           Default Refit route preview (requires .order-up.toml to verify)
         </Text>
         {targetLoad.inFlight === 0 && (
-          <Pressable accessibilityRole="button" onPress={() => setPreviewUnconfigured(false)}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setPreviewUnconfigured(false)}
+            style={({pressed}) => ({minHeight:44, justifyContent:"center", paddingHorizontal:8, opacity:pressed ? 0.72 : 1})}
+          >
             <Text style={{color:c.accent, fontSize:12, fontWeight:"600"}}>Hide ▴</Text>
           </Pressable>
         )}

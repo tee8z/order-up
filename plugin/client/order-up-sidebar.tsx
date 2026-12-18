@@ -8,7 +8,7 @@ import {orderUpHostInfo, resolveHostDisplayAlias, shouldShowHostAlias} from "../
 import {chip, everyRow, missingAttemptThreads, sidebarDirectory, sidebarLabel, sidebarPlace, working} from "./board-view";
 import {signalSpec, type AndonSignal} from "./andon-view";
 import {summarizeSidebarTicket} from "./plugin-views";
-import {EXCLUSIVE_VIOLET, HEAT_LAMP_TINT, PASS_BRASS} from "./pass-ui";
+import {HEAT_LAMP_TINT, exclusiveAccent, passBrassText} from "./pass-ui";
 
 type Colors = PluginSidebarViewProps["theme"]["colors"];
 type OpenAgent = PluginSidebarViewProps["navigation"]["openAgent"];
@@ -70,28 +70,29 @@ export function OrderUpSidebar({theme, navigation, client, openSaved}:PluginSide
         accessibilityRole="button"
         accessibilityLabel={"Open " + builderPulseA11y(pulse)}
         onPress={() => client.openScreen({screenId:"order-up", params:{tab:"Builder", navSeq:String(Date.now())}})}
-        style={{
+        style={({pressed}) => ({
           minHeight:44,
           marginBottom:8,
           paddingHorizontal:9,
           paddingVertical:6,
           borderRadius:8,
           borderWidth:1,
-          borderColor:pulse.blocked ? c.statusWarning : pulse.exclusive && pulse.gating > 0 ? EXCLUSIVE_VIOLET : c.border,
+          borderColor:pulse.blocked ? c.statusWarning : pulse.exclusive && pulse.gating > 0 ? exclusiveAccent(c) : c.border,
           backgroundColor:pulse.blocked ? HEAT_LAMP_TINT : c.surface1,
           flexDirection:"row",
           alignItems:"center",
           justifyContent:"space-between",
-        }}
+          opacity:pressed ? 0.72 : 1,
+        })}
       >
         <Text numberOfLines={1} style={{
-          color:pulse.blocked ? c.statusWarning : pulse.exclusive && pulse.gating > 0 ? EXCLUSIVE_VIOLET : c.foreground,
+          color:pulse.blocked ? c.statusWarning : pulse.exclusive && pulse.gating > 0 ? exclusiveAccent(c) : c.foreground,
           fontSize:11.5,
           fontWeight:"700",
           flexShrink:1,
           marginRight:6,
         }}>
-          <Text style={{color:PASS_BRASS}}>▪ </Text>{originAlias ? originAlias + " · " + pulseLabel : pulseLabel}
+          <Text style={{color:passBrassText(c)}}>▪ </Text>{originAlias ? originAlias + " · " + pulseLabel : pulseLabel}
         </Text>
         <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"600"}}>Builder ›</Text>
       </Pressable>
@@ -146,7 +147,7 @@ function Project({host, project, directory, rowsByIssue, title, c, open, client,
   });
   return <View style={{marginBottom:12}}>
     <Text accessibilityRole="header" style={{color:c.foreground, fontWeight:"700", marginVertical:6}}>
-      <Text style={{color:PASS_BRASS}}>▪ </Text>{title}</Text>
+      <Text style={{color:passBrassText(c)}}>▪ </Text>{title}</Text>
     {issues.map(issue => <Ticket key={issue} issueRef={issue} host={host}
       row={rowsByIssue.get(issue) ?? null}
       title={retained?.get(issue)?.title ?? live.get(issue)?.title ?? null}
@@ -163,10 +164,16 @@ function Ticket({issueRef, host, row, runIds, title, threads, c, open, client, o
   const summary = summarizeSidebarTicket(liveSample, row);
   const lamp = lampColor(summary.signal, c);
   const label = title ? issueRef + " · " + title : issueRef;
+  const a11yTicket = [
+    label,
+    summary.stageLabel,
+    threads.length > 0 ? `${threads.length} ${threads.length === 1 ? "thread" : "threads"}` : "",
+  ].filter(Boolean).join(", ");
   return <View style={{paddingLeft:8, borderRadius:6,
       backgroundColor:summary.signal === "decision" ? HEAT_LAMP_TINT : "transparent"}}>
-    <Pressable accessibilityRole="button" accessibilityState={{expanded}}
-      onPress={() => setExpanded(!expanded)} style={{minHeight:44, justifyContent:"center", paddingVertical:4}}>
+    <Pressable accessibilityRole="button" accessibilityLabel={a11yTicket} accessibilityState={{expanded}}
+      onPress={() => setExpanded(!expanded)}
+      style={({pressed}) => ({minHeight:44, justifyContent:"center", paddingVertical:4, opacity:pressed ? 0.72 : 1})}>
       <View style={{flexDirection:"row", alignItems:"center"}}>
         <Text style={{color:lamp, fontWeight:"700", fontSize:12, width:16}}>{summary.symbol}</Text>
         <Text numberOfLines={1} style={{color:c.foreground, flex:1, fontWeight:summary.rank <= 1 ? "700" : "500"}}>
@@ -222,7 +229,7 @@ function SavedThread({host, id, attempt, c, client, openSaved}:{host:string; id:
   const provider = family.charAt(0).toUpperCase() + family.slice(1);
   const role = agent.role === "review" || agent.role === "second-review" ? " · Review" : "";
   return <Pressable accessibilityRole="button" onPress={() => openSaved(id, host)}
-    style={{minHeight:44, justifyContent:"center"}}>
+    style={({pressed}) => ({minHeight:44, justifyContent:"center", opacity:pressed ? 0.72 : 1})}>
     <Text style={style}>{prefix} · {provider}{role} · {agent.archived ? "Archived" : agent.status}</Text>
   </Pressable>;
 }
@@ -234,7 +241,7 @@ function Thread({thread, c, open}:{thread:AgentRef; c:Colors; open:OpenAgent}) {
   const family = agent.provider.replace(/^kitchen-/, "");
   const shown = chip({...agent, provider:family.charAt(0).toUpperCase() + family.slice(1)});
   return <Pressable accessibilityRole="button" onPress={() => open(thread)}
-    style={{minHeight:44, justifyContent:"center", paddingLeft:14}}>
+    style={({pressed}) => ({minHeight:44, justifyContent:"center", paddingLeft:14, opacity:pressed ? 0.72 : 1})}>
     <Text style={{color:shown.attention ? c.statusWarning : c.foregroundMuted}}>
       {number ? "Attempt " + number + " · " : agent.title ? agent.title + " · " : ""}{shown.label}
     </Text>

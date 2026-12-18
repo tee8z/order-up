@@ -8,7 +8,7 @@ import {kitchenRpc} from "../shared/contracts";
 import {DeliveryPanel} from "./delivery";
 import {SystemReport} from "./system-report";
 import {layoutGraph} from "./dependencies";
-import {HEAT_LAMP_TINT, PASS_BRASS} from "./pass-ui";
+import {HEAT_LAMP_TINT, passBrassText} from "./pass-ui";
 import {openPaseoAgent} from "./web";
 
 type Colors = PluginScreenProps["theme"]["colors"];
@@ -26,9 +26,10 @@ function colorOf(status:string,c:Colors) {
   return c.foregroundMuted;
 }
 function Button({label,press,c,disabled=false}:{label:string;press:()=>void;c:Colors;disabled?:boolean}) {
-  return <Pressable accessibilityRole="button" disabled={disabled} onPress={press}
-    style={{alignSelf:"flex-start",justifyContent:"center",minHeight:44,paddingHorizontal:12,
-      borderRadius:8,backgroundColor:c.surface2,marginRight:6,marginVertical:4}}>
+  return <Pressable accessibilityRole="button" accessibilityState={{disabled}} disabled={disabled} onPress={press}
+    style={({pressed})=>({alignSelf:"flex-start",justifyContent:"center",minHeight:44,minWidth:44,paddingHorizontal:12,
+      borderRadius:8,backgroundColor:c.surface2,borderWidth:1,borderColor:c.border,marginRight:6,marginVertical:4,
+      opacity:disabled?0.5:pressed?0.72:1})}>
     <Text style={{color:c.foreground,fontWeight:"600"}}>{label}</Text></Pressable>;
 }
 function Meter({value,c}:{value:[number,number];c:Colors}) {
@@ -50,9 +51,10 @@ function GraphGroup({group,c,select}:{group:ReturnType<typeof layoutGraph>[numbe
       return <Pressable key={row.key} accessibilityRole="button" accessibilityLabel={row.title+", "+state}
         onLayout={e=>{const {y,height}=e.nativeEvent.layout; const center=y+height/2;
           setCenters(old=>old[row.key]===center?old:{...old,[row.key]:center});}}
-        onPress={()=>select(row)} style={{marginLeft:gutter,marginVertical:3,minHeight:66,
+        onPress={()=>select(row)} style={({pressed})=>({marginLeft:gutter,marginVertical:3,minHeight:66,
           paddingVertical:10,paddingHorizontal:13,borderLeftWidth:3,borderLeftColor:shade,
-          borderWidth:1,borderColor:c.border,borderRadius:7,backgroundColor:c.surface1}}>
+          borderWidth:1,borderColor:c.border,borderRadius:7,backgroundColor:c.surface1,
+          opacity:pressed?0.72:1})}>
         <View style={{flexDirection:"row",justifyContent:"space-between",alignItems:"center",gap:6}}>
           <Text style={{fontSize:12,color:c.foregroundMuted,flexShrink:1}}>{row.label}</Text>
           <Text style={{fontSize:12,color:shade,fontWeight:"600"}}>{state}</Text>
@@ -145,8 +147,8 @@ function Board({host,theme,layout,navigation,params}:PluginScreenProps) {
           accessibilityState={{disabled: query.isFetching}} disabled={query.isFetching}
           hitSlop={8}
           onPress={()=>{void query.refetch();if(issueId)void detail.refetch();}}
-          style={{paddingHorizontal:10,paddingVertical:6,borderRadius:7,borderWidth:1,borderColor:c.border,
-            backgroundColor:"transparent",opacity:query.isFetching?0.5:1}}>
+          style={({pressed})=>({minHeight:44,justifyContent:"center",paddingHorizontal:12,borderRadius:7,borderWidth:1,borderColor:c.border,
+            backgroundColor:"transparent",opacity:query.isFetching?0.5:pressed?0.72:1})}>
           <Text style={{color:c.foregroundMuted,fontSize:12,fontWeight:"600"}}>
             {query.isFetching?"Refreshing…":"Refresh"}
           </Text>
@@ -222,17 +224,18 @@ function Board({host,theme,layout,navigation,params}:PluginScreenProps) {
         {!groups.length && <Text style={muted}>No active steps in this workstream.</Text>}
       </> : <>
         <Text style={{color:c.foregroundMuted,fontSize:11,fontWeight:"700",letterSpacing:0.8,marginTop:4,marginBottom:4}}>
-          <Text style={{color:PASS_BRASS}}>PLAN</Text> · WORKSTREAMS</Text>
+          <Text style={{color:passBrassText(c)}}>PLAN</Text> · WORKSTREAMS</Text>
         <Text accessibilityRole="header" style={title}>Workstreams</Text>
         {query.data?.planKeys && <Button label={(showPlan?"Hide ":"View ")+query.data.plan+" delivery time"} press={()=>setShowPlan(!showPlan)} c={c}/>}
         {query.data && showPlan && <DeliveryPanel kind="plan" boardState={query.data.planTiming?.status} id={query.data.plan} plan={query.data.plan} c={c} hostId={host.id}/>}
-        <View style={{flexDirection:"row",flexWrap:"wrap",marginVertical:8}}>
-          {(["active","closed","all"] as const).map(f=><Pressable key={f} accessibilityRole="button"
+        <View accessibilityRole="tablist" style={{flexDirection:"row",flexWrap:"wrap",marginVertical:8}}>
+          {(["active","closed","all"] as const).map(f=><Pressable key={f} accessibilityRole="tab"
             accessibilityState={{selected:f===filter}} onPress={()=>setFilter(f)}
-            style={{minHeight:42,justifyContent:"center",paddingHorizontal:12,borderRadius:8,marginRight:8,marginBottom:6,
+            style={({pressed})=>({minHeight:44,justifyContent:"center",paddingHorizontal:12,borderRadius:8,marginRight:8,marginBottom:6,
               backgroundColor:f===filter?c.surface2:"transparent",
-              borderWidth:1,borderColor:f===filter?c.accent:c.border}}>
-            <Text style={{fontWeight:f===filter?"700":"500",color:f===filter?c.foreground:c.foregroundMuted,fontSize:13}}>
+              borderWidth:1,borderColor:f===filter?c.accent:c.border,
+              opacity:pressed?0.72:1})}>
+            <Text style={{fontWeight:f===filter?"700":"500",color:f===filter?c.foreground:c.foregroundMuted,fontSize:13,fontVariant:["tabular-nums"]}}>
               {f==="all"?"All":f==="closed"?"Closed":"Active"} · {streams.filter(s=>matchesFilter(s.status,f)).length}
             </Text></Pressable>)}
         </View>
@@ -245,10 +248,11 @@ function Board({host,theme,layout,navigation,params}:PluginScreenProps) {
             : statusNames[stream.status] ?? "Status unavailable";
           const a11y=[stream.title, calls>0?calls+" at the pass":"", statusText, inChat>0?inChat+" in discussion":""].filter(Boolean).join(", ");
           return <Pressable key={stream.key} accessibilityRole="button" accessibilityLabel={a11y}
-            onPress={()=>{setStream(stream.key);showAllSteps(!matchesFilter(stream.status,"active"));}} style={{padding:14,marginBottom:8,
+            onPress={()=>{setStream(stream.key);showAllSteps(!matchesFilter(stream.status,"active"));}} style={({pressed})=>({padding:14,marginBottom:8,
               borderRadius:10,borderWidth:1,borderColor:calls>0?c.statusWarning:c.border,
               borderLeftWidth:4,borderLeftColor:accent,
-              backgroundColor:calls>0?HEAT_LAMP_TINT:c.surface1}}>
+              backgroundColor:calls>0?HEAT_LAMP_TINT:c.surface1,
+              opacity:pressed?0.72:1})}>
             <View style={{flexDirection:"row",flexWrap:"wrap",justifyContent:"space-between",alignItems:"baseline"}}>
               <Text style={{fontSize:16,fontWeight:"700",color:c.foreground,flexShrink:1,marginRight:8}}>{stream.title}</Text>
               {calls>0 && <Text style={{fontSize:12,fontWeight:"700",color:c.statusWarning}}>! {calls} at the pass</Text>}
@@ -259,7 +263,7 @@ function Board({host,theme,layout,navigation,params}:PluginScreenProps) {
         })}
         {!!query.data && !visible.length && <Text style={muted}>No {filter==="all"?"recorded":filter} workstreams.</Text>}
         <Text style={{color:c.foregroundMuted,fontSize:11,fontWeight:"700",letterSpacing:0.8,marginTop:16,marginBottom:6}}>
-          <Text style={{color:PASS_BRASS}}>DISPATCH</Text> · SYSTEM STATUS</Text>
+          <Text style={{color:passBrassText(c)}}>DISPATCH</Text> · SYSTEM STATUS</Text>
         <Button c={c} label={reports[0]?.date?"Daily reports · latest "+reports[0].date:"Daily reports"} press={()=>setReports(true)}/>
       </>}
     </View>

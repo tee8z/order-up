@@ -9,7 +9,7 @@ import type {BuilderPhase} from "../shared/builder-board";
 import {activeTurn, badge, chip, everyRow, filedUnder, marks, placeOf, pullNumber, runOf, signal,
   UNFILED, working} from "./board-view";
 import {findAgentBuilderActivity} from "./plugin-views";
-import {BridgeBurner, ChitDivider, EXCLUSIVE_VIOLET, HEAT_LAMP_TINT, InductionBurner, PASS_BRASS} from "./pass-ui";
+import {BridgeBurner, ChitDivider, HEAT_LAMP_TINT, InductionBurner, exclusiveAccent, passBrassText} from "./pass-ui";
 import {useBuilderLive} from "./use-builder-live";
 
 // The board the panel reads is the one the controller already built, so a panel costs
@@ -79,7 +79,7 @@ export function AgentWorkstream({params, host, theme}:PluginAgentPanelProps) {
         borderLeftWidth:4, borderLeftColor:place.needsYou ? c.statusWarning : c.accent}}>
       <View style={{flexDirection:"row", justifyContent:"space-between", alignItems:"center"}}>
         <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", letterSpacing:0.6}}>
-          <Text style={{color:PASS_BRASS}}>TICKET</Text> · {place.issueRef ?? "WORKSTREAM"}</Text>
+          <Text style={{color:passBrassText(c)}}>TICKET</Text> · {place.issueRef ?? "WORKSTREAM"}</Text>
         <Text style={{color:place.needsYou ? c.statusWarning : c.accent, fontSize:11, fontWeight:"700"}}>
           {place.needsYou ? "! At the pass" : signal(place).label}</Text>
       </View>
@@ -140,11 +140,11 @@ export function AgentWorkstream({params, host, theme}:PluginAgentPanelProps) {
           borderRadius:10, padding:12,
           borderWidth:1,
           borderColor:gate.kind === "running"
-            ? (gate.exclusive ? EXCLUSIVE_VIOLET : c.accent)
+            ? (gate.exclusive ? exclusiveAccent(c) : c.accent)
             : (gate.blocked ? c.statusWarning : c.border),
           borderLeftWidth:4,
           borderLeftColor:gate.kind === "running"
-            ? (gate.exclusive ? EXCLUSIVE_VIOLET : c.accent)
+            ? (gate.exclusive ? exclusiveAccent(c) : c.accent)
             : c.statusWarning}}>
         <View style={{flexDirection:"row", justifyContent:"space-between", alignItems:"center"}}>
           <View style={{flexDirection:"row", alignItems:"center"}}>
@@ -152,11 +152,11 @@ export function AgentWorkstream({params, host, theme}:PluginAgentPanelProps) {
               ? <BridgeBurner/>
               : <InductionBurner state={gate.kind === "running" ? "firing" : "holding"} c={c}/>}
             <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", letterSpacing:0.6}}>
-              <Text style={{color:PASS_BRASS}}>THE RANGE</Text> · GATE</Text>
+              <Text style={{color:passBrassText(c)}}>THE RANGE</Text> · GATE</Text>
           </View>
           <Text style={{
             color:gate.kind === "running"
-              ? (gate.exclusive ? EXCLUSIVE_VIOLET : c.accent)
+              ? (gate.exclusive ? exclusiveAccent(c) : c.accent)
               : c.statusWarning,
             fontSize:11, fontWeight:"700",
           }}>

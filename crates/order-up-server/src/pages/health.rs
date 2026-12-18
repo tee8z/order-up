@@ -346,10 +346,10 @@ pub fn render_health(report: &HealthReport) -> Markup {
                 }
             }
         }
-        div class="health-window" {
+        nav class="tabs health-window" aria-label="Health window" {
             @for (hours, label) in [(24u32, "24h"), (48u32, "48h"), (168u32, "7d")] {
                 @let active = report.window_hours == hours;
-                a class=(if active { "btn primary" } else { "btn" }) href=(format!("/health?hours={hours}")) {
+                a class=(if active { "tab active" } else { "tab" }) aria-current=[active.then_some("page")] href=(format!("/health?hours={hours}")) {
                     (label)
                 }
             }
@@ -388,10 +388,10 @@ pub fn render_health(report: &HealthReport) -> Markup {
                         @for row in &report.wait_causes {
                             tr {
                                 td { (row.cause) }
-                                td { (row.admissions) }
-                                td { (fmt_mins(row.total_wait_minutes)) }
-                                td { (fmt_opt_mins(row.p90_wait_minutes)) }
-                                td {
+                                td class="tabular" { (row.admissions) }
+                                td class="tabular" { (fmt_mins(row.total_wait_minutes)) }
+                                td class="tabular" { (fmt_opt_mins(row.p90_wait_minutes)) }
+                                td class="tabular" {
                                     meter class="health-meter" min="0" max="100" value=(format!("{:.1}", row.share_pct)) {}
                                     " " (format!("{:.0}%", row.share_pct))
                                 }
@@ -442,15 +442,15 @@ pub fn render_health(report: &HealthReport) -> Markup {
                                         (signal_chip(Tone::Done, "Nominal"))
                                     }
                                 }
-                                td {
-                                    span class="outcome-spark" {
+                                td class="tabular" {
+                                    span class="outcome-spark" aria-hidden="true" {
                                         @for out in &agent.recent_outcomes {
                                             span class=(format!("outcome-pip {out}")) title=(out) {}
                                         }
                                     }
                                     " " (agent.passed) "✓/" (agent.failed) "✗"
                                 }
-                                td {
+                                td class="tabular" {
                                     (fmt_mins(agent.total_wait_minutes)) " / " (fmt_mins(agent.total_run_minutes))
                                 }
                                 td {
@@ -850,7 +850,7 @@ fn render_self_correction_and_schedule(
                 @if !b.markdown.is_empty() {
                     details class="small" {
                         summary { "Preview skill-consolidation brief (" (b.included_lessons) "/" (b.total_unconsolidated) " unconsolidated lessons)" }
-                        pre { (b.markdown) }
+                        pre class="log-tail" { (b.markdown) }
                     }
                 }
             }
@@ -1161,9 +1161,10 @@ pub async fn page(
                     p class="subtitle" { "Remote kitchen: last " (view.report.window_hours) "h of persisted attempt events." }
                 }
             }
-            div class="health-window" {
+            nav class="tabs health-window" aria-label="Health window" {
                 @for (hours, label) in [(24u32, "24h"), (48u32, "48h"), (168u32, "7d")] {
-                    a class=(if view.report.window_hours == hours { "btn primary" } else { "btn" }) href=(format!("/health?hours={hours}")) { (label) }
+                    @let active = view.report.window_hours == hours;
+                    a class=(if active { "tab active" } else { "tab" }) aria-current=[active.then_some("page")] href=(format!("/health?hours={hours}")) { (label) }
                 }
             }
             (render_persisted(&view))

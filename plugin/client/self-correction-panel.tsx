@@ -12,7 +12,7 @@ import {
   orderUpSchedule,
   scheduleAccess,
 } from "../shared/ops-api";
-import { ChitDivider, HEAT_LAMP_TINT, PASS_BRASS } from "./pass-ui";
+import { ChitDivider, HEAT_LAMP_TINT, PASS_BRASS, PassButton, passBrassText } from "./pass-ui";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 
@@ -106,36 +106,16 @@ function ActionButton({
   tone?: "primary" | "subtle" | "ghost";
   c: Colors;
 }) {
-  const bg =
-    tone === "primary" ? c.accent : tone === "ghost" ? "transparent" : c.surface2;
-  const fg = tone === "primary" ? c.accentForeground : c.foreground;
   return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        minHeight: 36,
-        justifyContent: "center",
-        paddingHorizontal: 11,
-        borderRadius: 7,
-        marginRight: 6,
-        marginTop: 5,
-        maxWidth: "100%",
-        flexShrink: 1,
-        backgroundColor: bg,
-        borderWidth: 1,
-        borderColor: tone === "primary" ? c.accent : c.border,
-        opacity: disabled ? 0.55 : 1,
-      }}
-    >
-      <Text
-        numberOfLines={1}
-        style={{ color: fg, fontSize: 12, fontWeight: tone === "primary" ? "700" : "600" }}
-      >
-        {label}
-      </Text>
-    </Pressable>
+    <View style={{ marginRight: 6, marginTop: 5, maxWidth: "100%", flexShrink: 1 }}>
+      <PassButton
+        label={label}
+        onPress={onPress}
+        disabled={disabled}
+        variant={tone === "primary" ? "primary" : tone === "ghost" ? "subtle" : "secondary"}
+        c={c}
+      />
+    </View>
   );
 }
 
@@ -318,12 +298,21 @@ export function SelfCorrectionPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
         >
-          07 · <Text style={{ color: PASS_BRASS }}>SELF-CORRECTION</Text> · LESSONS, REPEAT
+          07 · <Text style={{ color: passBrassText(c) }}>SELF-CORRECTION</Text> · LESSONS, REPEAT
           VIOLATIONS & ADVISOR
         </Text>
         {openEvals && (
-          <Pressable accessibilityRole="button" onPress={openEvals} style={{ paddingVertical: 2 }}>
-            <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={openEvals}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
               Model scorecards →
             </Text>
           </Pressable>
@@ -332,6 +321,7 @@ export function SelfCorrectionPanel({
 
       {!!notice && (
         <View
+          accessibilityLiveRegion="polite"
           style={{
             backgroundColor: c.surface1,
             borderRadius: 8,
@@ -345,8 +335,20 @@ export function SelfCorrectionPanel({
           }}
         >
           <Text style={{ color: c.foreground, fontSize: 12, flex: 1, marginRight: 8 }}>{notice}</Text>
-          <Pressable accessibilityRole="button" onPress={() => setNotice("")}>
-            <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>Dismiss</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss notice"
+            onPress={() => setNotice("")}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              minWidth: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
       )}
@@ -637,8 +639,14 @@ export function SelfCorrectionPanel({
         {brief?.reachable && brief.markdown.length > 0 && (
           <Pressable
             accessibilityRole="button"
+            accessibilityState={{ expanded: showBrief }}
             onPress={() => setShowBrief((v) => !v)}
-            style={{ paddingVertical: 4, marginRight: 16 }}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingRight: 16,
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
               {showBrief
@@ -650,8 +658,13 @@ export function SelfCorrectionPanel({
         {lessons.length > 0 && (
           <Pressable
             accessibilityRole="button"
+            accessibilityState={{ expanded: showLessons }}
             onPress={() => setShowLessons((v) => !v)}
-            style={{ paddingVertical: 4 }}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
               {showLessons
@@ -701,7 +714,7 @@ export function SelfCorrectionPanel({
               }}
             >
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                <Pill label={lesson.target_id} color={PASS_BRASS} c={c} />
+                <Pill label={lesson.target_id} color={passBrassText(c)} c={c} />
                 <Pill label={lesson.source_kind} color={c.accent} c={c} />
                 {lesson.repeat_violation && (
                   <Pill label="REPEAT VIOLATION" color={c.statusDanger} c={c} />
@@ -835,7 +848,7 @@ export function AutomationSchedulePanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
         >
-          08 · <Text style={{ color: PASS_BRASS }}>AUTOMATION</Text> · SCHEDULE & BUILDER WATCHER
+          08 · <Text style={{ color: passBrassText(c) }}>AUTOMATION</Text> · SCHEDULE & BUILDER WATCHER
         </Text>
         {data && (
           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
@@ -847,6 +860,7 @@ export function AutomationSchedulePanel({
 
       {!!notice && (
         <View
+          accessibilityLiveRegion="polite"
           style={{
             backgroundColor: c.surface1,
             borderRadius: 8,
@@ -860,8 +874,20 @@ export function AutomationSchedulePanel({
           }}
         >
           <Text style={{ color: c.foreground, fontSize: 12, flex: 1, marginRight: 8 }}>{notice}</Text>
-          <Pressable accessibilityRole="button" onPress={() => setNotice("")}>
-            <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>Dismiss</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss schedule notice"
+            onPress={() => setNotice("")}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              minWidth: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
       )}
@@ -926,7 +952,8 @@ export function AutomationSchedulePanel({
                       borderWidth: 1,
                       borderColor: validTime ? c.border : c.statusDanger,
                       borderRadius: 7,
-                      width: 48,
+                      width: 52,
+                      minHeight: 44,
                       paddingVertical: 6,
                       textAlign: "center",
                       fontWeight: "700",
@@ -949,7 +976,8 @@ export function AutomationSchedulePanel({
                       borderWidth: 1,
                       borderColor: validTime ? c.border : c.statusDanger,
                       borderRadius: 7,
-                      width: 48,
+                      width: 52,
+                      minHeight: 44,
                       paddingVertical: 6,
                       textAlign: "center",
                       fontWeight: "700",
@@ -1028,7 +1056,7 @@ export function AutomationSchedulePanel({
                   bwEnabled
                     ? bwMode === "remediate"
                       ? c.statusSuccess
-                      : PASS_BRASS
+                      : passBrassText(c)
                     : c.foregroundMuted
                 }
                 c={c}

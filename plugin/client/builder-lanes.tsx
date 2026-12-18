@@ -42,11 +42,12 @@ import {
   BridgeBurner,
   ChitDivider,
   EXCLUSIVE_TINT,
-  EXCLUSIVE_VIOLET,
   HEAT_LAMP_TINT,
   InductionBurner,
   MiniBurner,
-  PASS_BRASS,
+  PassButton,
+  exclusiveAccent,
+  passBrassText,
 } from "./pass-ui";
 
 type Colors = PluginScreenProps["theme"]["colors"];
@@ -233,10 +234,17 @@ function ItemDetailsToggle({
     <View style={{ marginTop: 6 }}>
       <Pressable
         accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
         onPress={() => setOpen((v) => !v)}
-        style={{ alignSelf: "flex-start", paddingVertical: 2 }}
+        style={({ pressed }) => ({
+          alignSelf: "flex-start",
+          minHeight: 44,
+          justifyContent: "center",
+          paddingRight: 8,
+          opacity: pressed ? 0.72 : 1,
+        })}
       >
-        <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
           {open ? "▾ Hide details" : "▸ Details"}
         </Text>
       </Pressable>
@@ -284,17 +292,20 @@ function OpenThreadChip({
       accessibilityRole="button"
       accessibilityLabel={`${label} ${agentId.slice(0, 8)}`}
       onPress={() => openAgent(agentId)}
-      style={{
-        minHeight: 34,
+      style={({ pressed }) => ({
+        minHeight: 44,
+        minWidth: 44,
         justifyContent: "center",
-        paddingHorizontal: 10,
+        alignItems: "center",
+        paddingHorizontal: 12,
         borderRadius: 7,
         backgroundColor: c.surface2,
         borderWidth: 1,
         borderColor: c.border,
         marginRight: 6,
         marginTop: 6,
-      }}
+        opacity: pressed ? 0.72 : 1,
+      })}
     >
       <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{label} ↗</Text>
     </Pressable>
@@ -324,6 +335,7 @@ function GateSlotCard({
   openAgent?: (id: string) => void;
   c: Colors;
 }) {
+  const excl = exclusiveAccent(c);
   const slotStyle = {
     flex: compact ? undefined : 1,
     minWidth: compact ? "100%" as const : 260,
@@ -334,10 +346,10 @@ function GateSlotCard({
     marginRight: compact ? 0 : 10,
     borderWidth: 1,
     borderStyle: item ? ("solid" as const) : ("dashed" as const),
-    borderColor: exclusive ? EXCLUSIVE_VIOLET : item ? c.border : blocked ? c.statusWarning : c.border,
+    borderColor: exclusive ? excl : item ? c.border : blocked ? c.statusWarning : c.border,
     borderLeftWidth: item ? 4 : 1,
     borderLeftColor: exclusive
-      ? EXCLUSIVE_VIOLET
+      ? excl
       : item
         ? signalColor(item.signal, c)
         : blocked
@@ -393,7 +405,7 @@ function GateSlotCard({
         <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 1, marginRight: 8 }}>
           {exclusive ? <BridgeBurner /> : <InductionBurner state="firing" c={c} />}
           <View>
-            <Text style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.7, marginRight: 8 }}>
+            <Text style={{ color: exclusive ? excl : c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.7, marginRight: 8 }}>
               {label.toUpperCase()}
             </Text>
             {exclusive && (
@@ -409,7 +421,7 @@ function GateSlotCard({
           )}
         </View>
         {item.minutes !== null && (
-          <Text style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.accent, fontSize: 12, fontWeight: "600" }}>
+          <Text style={{ color: exclusive ? excl : c.accent, fontSize: 12, fontWeight: "600" }}>
             firing {duration(item.minutes)}
           </Text>
         )}
@@ -534,7 +546,7 @@ function WaitingRow({
         borderWidth: 1,
         borderColor: isHead && gateBlocked ? c.statusWarning : c.border,
         borderLeftWidth: 4,
-        borderLeftColor: isExclusive ? EXCLUSIVE_VIOLET : isHead && gateBlocked ? c.statusWarning : c.border,
+        borderLeftColor: isExclusive ? exclusiveAccent(c) : isHead && gateBlocked ? c.statusWarning : c.border,
       }}
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
@@ -548,11 +560,11 @@ function WaitingRow({
               paddingVertical: 1,
               borderRadius: 4,
               borderWidth: 1,
-              borderColor: isExclusive ? EXCLUSIVE_VIOLET : c.border,
+              borderColor: isExclusive ? exclusiveAccent(c) : c.border,
               marginRight: 6,
             }}
           >
-            <Text style={{ color: isExclusive ? EXCLUSIVE_VIOLET : c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: isExclusive ? exclusiveAccent(c) : c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
               {laneLabel(item.lane)}
             </Text>
           </View>
@@ -804,8 +816,17 @@ function RecentGateRow({
         {canOpen && (
           <Pressable
             accessibilityRole="button"
+            accessibilityLabel={`Open thread for ${gate.title}`}
             onPress={() => openAgent!(gate.agentId!)}
-            style={{ marginLeft: 8, paddingHorizontal: 6, paddingVertical: 4 }}
+            style={({ pressed }) => ({
+              marginLeft: 8,
+              minHeight: 44,
+              minWidth: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>Thread ↗</Text>
           </Pressable>
@@ -864,9 +885,14 @@ function WitnessStrip({
             accessibilityRole="button"
             accessibilityLabel="Inspect all agents in Health"
             onPress={() => openHealth()}
-            style={{ minHeight: 34, justifyContent: "center", paddingHorizontal: 4 }}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
-            <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>Open Health ›</Text>
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Open Health ›</Text>
           </Pressable>
         )}
       </View>
@@ -930,18 +956,21 @@ function WitnessStrip({
                   accessibilityRole="button"
                   accessibilityLabel={`Open chat for ${alert.title}`}
                   onPress={() => openAgent!(alert.agentId)}
-                  style={{
-                    minHeight: 34,
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
                     justifyContent: "center",
-                    paddingHorizontal: 10,
+                    alignItems: "center",
+                    paddingHorizontal: 12,
                     borderRadius: 6,
                     borderWidth: 1,
                     borderColor: c.border,
                     backgroundColor: c.surface2,
                     marginRight: openHealth ? 8 : 0,
-                  }}
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
-                  <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>Chat ↗</Text>
+                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Chat ↗</Text>
                 </Pressable>
               )}
               {openHealth && (
@@ -949,17 +978,20 @@ function WitnessStrip({
                   accessibilityRole="button"
                   accessibilityLabel={`Inspect ${alert.project ?? "kitchen"} in Health`}
                   onPress={() => openHealth(alert.project ?? undefined)}
-                  style={{
-                    minHeight: 34,
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
                     justifyContent: "center",
-                    paddingHorizontal: 10,
+                    alignItems: "center",
+                    paddingHorizontal: 12,
                     borderRadius: 6,
                     borderWidth: 1,
                     borderColor: c.border,
                     backgroundColor: c.surface2,
-                  }}
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
-                  <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>
+                  <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                     Health ›
                   </Text>
                 </Pressable>
@@ -1008,7 +1040,7 @@ function WorkInMotionStrip({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
-          <Text style={{ color: PASS_BRASS }}>ACTIVE TICKETS</Text> · WORK IN MOTION ({rows.length})
+          <Text style={{ color: passBrassText(c) }}>ACTIVE TICKETS</Text> · WORK IN MOTION ({rows.length})
         </Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Tap a live row to open chat · ↩︎ fail re-preps</Text>
       </View>
@@ -1016,7 +1048,7 @@ function WorkInMotionStrip({
         const canOpen = Boolean(row.agentId && openAgent && liveAgentIds.has(row.agentId));
         const inGate = Boolean(row.gateLabel);
         const inQueue = row.queuePosition !== null;
-        const gateColor = row.exclusive ? EXCLUSIVE_VIOLET : c.accent;
+        const gateColor = row.exclusive ? exclusiveAccent(c) : c.accent;
         const codingReturned = row.inCoding && row.refiredFromGate && !inGate && !inQueue;
         const repoLabel = row.project ? row.project.split("/").pop() : row.place;
         const codingDur = duration(row.codingMinutes);
@@ -1121,7 +1153,7 @@ function WorkInMotionStrip({
               )}
             </View>
             {row.refiredFromGate && (
-              <Text style={{ color: codingReturned ? c.statusWarning : PASS_BRASS, fontSize: 11, fontWeight: "700", marginTop: 4 }}>
+              <Text style={{ color: codingReturned ? c.statusWarning : passBrassText(c), fontSize: 11, fontWeight: "700", marginTop: 4 }}>
                 {codingReturned
                   ? `↩︎ Sent back from gate${row.lastFailedGateOutcome ? ` (${row.lastFailedGateOutcome})` : ""} · back in Coding`
                   : `↩︎ Retrying after gate fail${row.lastFailedGateOutcome ? ` (${row.lastFailedGateOutcome})` : ""}`}
@@ -1152,7 +1184,7 @@ function WorkInMotionStrip({
                   fontWeight: inQueue ? "700" : "600",
                   color: inQueue
                     ? row.exclusive && !row.queueBlocked
-                      ? EXCLUSIVE_VIOLET
+                      ? exclusiveAccent(c)
                       : c.statusWarning
                     : inGate
                       ? c.statusSuccess
@@ -1194,7 +1226,11 @@ function WorkInMotionStrip({
                 ↩︎
               </Text>
               {row.phases.length > 0 && (
-                <View style={{ flexDirection: "row", alignItems: "center", marginLeft: 10 }}>
+                <View
+                  accessible
+                  accessibilityLabel={`Phases: ${row.phases.map((p) => `${p.title} ${p.state}`).join(", ")}`}
+                  style={{ flexDirection: "row", alignItems: "center", marginLeft: 10 }}
+                >
                   {row.phases.map((p, idx) => (
                     <View
                       key={`${p.title}:${idx}`}
@@ -1226,6 +1262,7 @@ function WorkInMotionStrip({
               accessibilityRole="button"
               accessibilityLabel={`Open chat for ${row.title}`}
               onPress={() => openAgent!(row.agentId!)}
+              style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
             >
               {content}
             </Pressable>
@@ -1321,10 +1358,17 @@ function LandQueueFailureCardView({
         <View style={{ marginTop: 4 }}>
           <Pressable
             accessibilityRole="button"
+            accessibilityState={{ expanded: showTail }}
             onPress={() => setShowTail((v) => !v)}
-            style={{ alignSelf: "flex-start", paddingVertical: 2 }}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start",
+              minHeight: 44,
+              justifyContent: "center",
+              paddingRight: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
-            <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
               {showTail ? "▾ Hide failure log tail" : "▸ Show failure log tail"}
             </Text>
           </Pressable>
@@ -1445,10 +1489,10 @@ function ManagedRunsPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
-          05 · <Text style={{ color: PASS_BRASS }}>ORDER UP</Text> · MANAGED RUNS (
+          05 · <Text style={{ color: passBrassText(c) }}>ORDER UP</Text> · MANAGED RUNS (
           {runsData.active_runs} active · {runsData.total_runs} total)
         </Text>
-        <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <View accessibilityRole="tablist" style={{ flexDirection: "row", alignItems: "center" }}>
           {(
             [
               { id: "active", label: `Active (${activeRuns.length})` },
@@ -1459,24 +1503,27 @@ function ManagedRunsPanel({
             return (
               <Pressable
                 key={opt.id}
-                accessibilityRole="button"
+                accessibilityRole="tab"
                 accessibilityState={{ selected }}
                 onPress={() => setScope(opt.id)}
-                style={{
-                  minHeight: 30,
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  minWidth: 44,
                   justifyContent: "center",
-                  paddingHorizontal: 9,
+                  alignItems: "center",
+                  paddingHorizontal: 12,
                   borderRadius: 6,
                   marginLeft: 5,
                   backgroundColor: selected ? c.surface2 : "transparent",
                   borderWidth: 1,
                   borderColor: selected ? c.accent : c.border,
-                }}
+                  opacity: pressed ? 0.72 : 1,
+                })}
               >
                 <Text
                   style={{
                     color: selected ? c.foreground : c.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: selected ? "700" : "500",
                   }}
                 >
@@ -1490,6 +1537,7 @@ function ManagedRunsPanel({
 
       {!!notice && (
         <View
+          accessibilityLiveRegion="polite"
           style={{
             backgroundColor: c.surface1,
             borderRadius: 7,
@@ -1503,8 +1551,20 @@ function ManagedRunsPanel({
           }}
         >
           <Text style={{ color: c.foreground, fontSize: 12, flex: 1, marginRight: 8 }}>{notice}</Text>
-          <Pressable accessibilityRole="button" onPress={() => setNotice("")}>
-            <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700" }}>Dismiss</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss managed runs notice"
+            onPress={() => setNotice("")}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              minWidth: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
       )}
@@ -1633,13 +1693,13 @@ function ManagedRunsPanel({
                       paddingVertical: 1,
                       borderRadius: 5,
                       borderWidth: 1,
-                      borderColor: PASS_BRASS,
+                      borderColor: passBrassText(c),
                       backgroundColor: c.surface2,
                       marginRight: 6,
                       marginBottom: 3,
                     }}
                   >
-                    <Text style={{ color: PASS_BRASS, fontSize: 11, fontWeight: "700" }}>
+                    <Text style={{ color: passBrassText(c), fontSize: 11, fontWeight: "700" }}>
                       Advisor ×{run.advisor_rounds}
                     </Text>
                   </View>
@@ -1689,18 +1749,22 @@ function ManagedRunsPanel({
                 {prHref && openUrl && (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel={`Open PR for ${run.identifier}`}
                     onPress={() => openUrl(prHref)}
-                    style={{
-                      minHeight: 34,
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      minWidth: 44,
                       justifyContent: "center",
-                      paddingHorizontal: 10,
+                      alignItems: "center",
+                      paddingHorizontal: 12,
                       borderRadius: 7,
                       backgroundColor: c.surface2,
                       borderWidth: 1,
                       borderColor: c.border,
                       marginRight: 6,
                       marginTop: 6,
-                    }}
+                      opacity: pressed ? 0.72 : 1,
+                    })}
                   >
                     <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>PR ↗</Text>
                   </Pressable>
@@ -1708,19 +1772,23 @@ function ManagedRunsPanel({
                 {canMutate && canPublish && run.head && (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={{ disabled: actionMutation.isPending }}
                     disabled={actionMutation.isPending}
                     onPress={() =>
                       actionMutation.mutate({ action: "publish", run_id: run.id, head: run.head! })
                     }
-                    style={{
-                      minHeight: 34,
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      minWidth: 44,
                       justifyContent: "center",
-                      paddingHorizontal: 10,
+                      alignItems: "center",
+                      paddingHorizontal: 12,
                       borderRadius: 7,
                       backgroundColor: c.statusWarning,
                       marginRight: 6,
                       marginTop: 6,
-                    }}
+                      opacity: actionMutation.isPending ? 0.55 : pressed ? 0.78 : 1,
+                    })}
                   >
                     <Text style={{ color: c.accentForeground, fontSize: 12, fontWeight: "700" }}>
                       Publish PR
@@ -1730,19 +1798,23 @@ function ManagedRunsPanel({
                 {canMutate && canRetry && (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={{ disabled: actionMutation.isPending }}
                     disabled={actionMutation.isPending}
                     onPress={() => actionMutation.mutate({ action: "retry", run_id: run.id })}
-                    style={{
-                      minHeight: 34,
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      minWidth: 44,
                       justifyContent: "center",
-                      paddingHorizontal: 10,
+                      alignItems: "center",
+                      paddingHorizontal: 12,
                       borderRadius: 7,
                       backgroundColor: c.surface2,
                       borderWidth: 1,
                       borderColor: c.statusWarning,
                       marginRight: 6,
                       marginTop: 6,
-                    }}
+                      opacity: actionMutation.isPending ? 0.55 : pressed ? 0.72 : 1,
+                    })}
                   >
                     <Text style={{ color: c.statusWarning, fontSize: 12, fontWeight: "700" }}>
                       Retry
@@ -1752,18 +1824,22 @@ function ManagedRunsPanel({
                 {canMutate && run.active && (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={{ disabled: actionMutation.isPending }}
                     disabled={actionMutation.isPending}
                     onPress={() => actionMutation.mutate({ action: "cancel", run_id: run.id })}
-                    style={{
-                      minHeight: 34,
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      minWidth: 44,
                       justifyContent: "center",
-                      paddingHorizontal: 10,
+                      alignItems: "center",
+                      paddingHorizontal: 12,
                       borderRadius: 7,
                       borderWidth: 1,
                       borderColor: c.border,
                       marginRight: 6,
                       marginTop: 6,
-                    }}
+                      opacity: actionMutation.isPending ? 0.55 : pressed ? 0.72 : 1,
+                    })}
                   >
                     <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                       Stop
@@ -1840,7 +1916,7 @@ function LandQueuePanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
-          <Text style={{ color: PASS_BRASS }}>THE PASS</Text> ·{" "}
+          <Text style={{ color: passBrassText(c) }}>THE PASS</Text> ·{" "}
           {snapshot.activeCount > 0 ? `${snapshot.activeCount} ACTIVE` : "RECENT DEQUEUES"}
           {snapshot.activeSpeculativeLanes > 0
             ? ` · ${snapshot.activeSpeculativeLanes} SPECULATIVE`
@@ -1908,18 +1984,18 @@ function LandQueuePanel({
                       paddingVertical: 1,
                       borderRadius: 5,
                       borderWidth: 1,
-                      borderColor: PASS_BRASS,
+                      borderColor: passBrassText(c),
                       backgroundColor: c.surface2,
                       marginLeft: 6,
                     }}
                   >
-                    <Text style={{ color: PASS_BRASS, fontSize: 10.5, fontWeight: "700" }}>
+                    <Text style={{ color: passBrassText(c), fontSize: 10.5, fontWeight: "700" }}>
                       after #{entry.dependsOnPr}
                     </Text>
                   </View>
                 )}
                 {entryLanes.map((lane) => {
-                  const laneTone = lane.state === "passed" ? c.statusSuccess : EXCLUSIVE_VIOLET;
+                  const laneTone = lane.state === "passed" ? c.statusSuccess : exclusiveAccent(c);
                   return (
                     <View
                       key={`lane:${lane.id}`}
@@ -1944,9 +2020,16 @@ function LandQueuePanel({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Open PR #${entry.prNumber} in browser`}
-                  hitSlop={8}
+                  hitSlop={4}
                   onPress={() => openUrl(prHref)}
-                  style={{ minHeight: 30, justifyContent: "center", paddingHorizontal: 6 }}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    minWidth: 44,
+                    justifyContent: "center",
+                    alignItems: "center",
+                    paddingHorizontal: 8,
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
                   <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>PR ↗</Text>
                 </Pressable>
@@ -2040,15 +2123,37 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
         );
       })}
       <View style={{ flexDirection: "row", alignItems: "center", marginTop: 6 }}>
-        {offset > 0 && <Pressable accessibilityRole="button" onPress={() => setOffset(0)} hitSlop={8}>
-          <Text style={{ color: c.accent, marginRight: 12 }}>First page</Text>
-        </Pressable>}
+        {offset > 0 && (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setOffset(0)}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingRight: 12,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.accent, fontWeight: "600" }}>First page</Text>
+          </Pressable>
+        )}
         {page && page.omitted > 0 && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
           {page.total + page.observed} total · {page.omitted} omitted
         </Text>}
         {page && next !== undefined && next > offset && next < page.total + page.observed && (
-          <Pressable accessibilityRole="button" onPress={() => setOffset(next)} hitSlop={8}>
-            <Text style={{ color: c.accent, marginLeft: 12 }}>Next →</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setOffset(next)}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingLeft: 12,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.accent, fontWeight: "600" }}>Next →</Text>
           </Pressable>
         )}
       </View>
@@ -2103,6 +2208,7 @@ export function BuilderLanes({
   if (!builder || !builder.reachable) {
     return (
       <View
+        accessibilityRole="alert"
         style={{
           backgroundColor: c.surface1,
           borderRadius: 10,
@@ -2119,41 +2225,19 @@ export function BuilderLanes({
         <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 4 }}>
           {builder?.errorMessage ?? "Could not reach local builder board API (/api/board.json)."}
         </Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={onRefresh}
-            style={{
-              minHeight: 40,
-              justifyContent: "center",
-              paddingHorizontal: 12,
-              borderRadius: 8,
-              backgroundColor: c.surface2,
-              marginRight: 8,
-            }}
-          >
-            <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>Retry</Text>
-          </Pressable>
-          {openWeb && (
-            <Pressable
-              accessibilityRole="button"
-              onPress={openWeb}
-              style={{
-                minHeight: 40,
-                justifyContent: "center",
-                paddingHorizontal: 12,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: c.border,
-              }}
-            >
-              <Text style={{ color: c.accent, fontSize: 13, fontWeight: "600" }}>Open Web ↗</Text>
-            </Pressable>
-          )}
+        <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 6 }}>
+          Check that order-up-server is running (/ready) and ORDER_UP_SERVER_API points to this builder host.
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+          <PassButton label="Retry" variant="primary" onPress={onRefresh} c={c} />
+          {openWeb && <PassButton label="Open Web ↗" variant="subtle" onPress={openWeb} c={c} />}
         </View>
       </View>
     );
   }
+
+  const brassText = passBrassText(c);
+  const excl = exclusiveAccent(c);
 
   const passedCount = builder.recentGates.filter((g) => g.ok).length;
   const failedCount = builder.recentGates.length - passedCount;
@@ -2218,7 +2302,17 @@ export function BuilderLanes({
             </Text>
           </View>
           {openWeb && (
-            <Pressable accessibilityRole="button" hitSlop={8} onPress={openWeb} style={{ paddingVertical: 2 }}>
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={4}
+              onPress={openWeb}
+              style={({ pressed }) => ({
+                minHeight: 44,
+                justifyContent: "center",
+                paddingHorizontal: 8,
+                opacity: pressed ? 0.72 : 1,
+              })}
+            >
               <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>Open web board ↗</Text>
             </Pressable>
           )}
@@ -2247,7 +2341,7 @@ export function BuilderLanes({
             }}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700" }}>
-              01 · <Text style={{ color: PASS_BRASS }}>PREP</Text> · CODING
+              01 · <Text style={{ color: brassText }}>PREP</Text> · CODING
             </Text>
             <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
               {unknown ? "—" : activeCoding === 0 ? "Idle" : `${activeCoding} coding`}
@@ -2293,7 +2387,7 @@ export function BuilderLanes({
             }}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700" }}>
-              02 · <Text style={{ color: PASS_BRASS }}>TICKET RAIL</Text> · QUEUE
+              02 · <Text style={{ color: brassText }}>TICKET RAIL</Text> · QUEUE
             </Text>
             <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
               {unknown ? "—" : builder.waiting === 0 ? "Clear" : `${builder.waiting} queued`}
@@ -2335,9 +2429,9 @@ export function BuilderLanes({
               marginBottom: compact ? 8 : 0,
               borderWidth: 1,
               borderTopWidth: 3,
-              borderColor: exclusive ? EXCLUSIVE_VIOLET : builder.gateBlocked ? c.statusWarning : c.border,
+              borderColor: exclusive ? excl : builder.gateBlocked ? c.statusWarning : c.border,
               borderTopColor: exclusive
-                ? EXCLUSIVE_VIOLET
+                ? excl
                 : builder.gateBlocked
                   ? c.statusWarning
                   : builder.running > 0
@@ -2346,9 +2440,9 @@ export function BuilderLanes({
             }}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700" }}>
-              03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · EXPEDITOR LANES
+              03 · <Text style={{ color: brassText }}>THE RANGE</Text> · EXPEDITOR LANES
             </Text>
-            <Text style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
+            <Text style={{ color: exclusive ? excl : c.foreground, fontSize: 17, fontWeight: "700", marginTop: 2 }}>
               {unknown ? "—" : exclusive
                 ? "Whole builder"
                 : shared
@@ -2358,7 +2452,7 @@ export function BuilderLanes({
                   : `${builder.running} gating`}
             </Text>
             {exclusive && (
-              <Text style={{ color: EXCLUSIVE_VIOLET, fontSize: 10.5, fontWeight: "700", marginTop: 3 }}>
+              <Text style={{ color: excl, fontSize: 10.5, fontWeight: "700", marginTop: 3 }}>
                 Bridged · 100% range{exclusiveElapsed !== null ? ` · ${duration(exclusiveElapsed)}` : ""}
               </Text>
             )}
@@ -2415,7 +2509,7 @@ export function BuilderLanes({
             }}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700" }}>
-              04 · <Text style={{ color: PASS_BRASS }}>PLATED</Text> · RECENT
+              04 · <Text style={{ color: brassText }}>PLATED</Text> · RECENT
             </Text>
             <View style={{ flexDirection: "row", alignItems: "baseline", marginTop: 2 }}>
               <Text style={{ color: c.statusSuccess, fontSize: 17, fontWeight: "700" }}>{passedCount} ✓</Text>
@@ -2431,7 +2525,11 @@ export function BuilderLanes({
               </Text>
             </View>
             {builder.recentGates.length > 0 && (
-              <View style={{ flexDirection: "row", marginTop: 3 }}>
+              <View
+                accessible
+                accessibilityLabel={`Recent gates: ${passedCount} passed, ${failedCount} failed`}
+                style={{ flexDirection: "row", marginTop: 3 }}
+              >
                 {[...builder.recentGates].reverse().map((g, i) => (
                   <View
                     key={`spark-${i}`}
@@ -2450,9 +2548,14 @@ export function BuilderLanes({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Inspect ${builder.repeatFailures[0].project} failures in Health`}
-                hitSlop={10}
+                hitSlop={4}
                 onPress={() => openHealth(builder.repeatFailures[0].project)}
-                style={{ minHeight: 28, justifyContent: "center", marginTop: 2 }}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  justifyContent: "center",
+                  marginTop: 2,
+                  opacity: pressed ? 0.72 : 1,
+                })}
               >
                 <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "700" }} numberOfLines={1}>
                   ■ {builder.repeatFailures[0].project} ×{builder.repeatFailures[0].count} ›
@@ -2505,7 +2608,7 @@ export function BuilderLanes({
         >
           <Text
             style={{
-              color: refireHot ? c.statusWarning : PASS_BRASS,
+              color: refireHot ? c.statusWarning : brassText,
               fontSize: 11,
               fontWeight: "700",
               marginRight: 6,
@@ -2569,7 +2672,7 @@ export function BuilderLanes({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
             >
-              01 · <Text style={{ color: PASS_BRASS }}>PREP</Text> · KITCHEN BRIGADE ({builder.codingUnits.length})
+              01 · <Text style={{ color: brassText }}>PREP</Text> · KITCHEN BRIGADE ({builder.codingUnits.length})
             </Text>
             {builder.codingUnits.length === 0 && (
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>No agents coding</Text>
@@ -2597,7 +2700,7 @@ export function BuilderLanes({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
             >
-              02 · <Text style={{ color: PASS_BRASS }}>TICKET RAIL</Text> · WAITING, IN ADMISSION ORDER
+              02 · <Text style={{ color: brassText }}>TICKET RAIL</Text> · WAITING, IN ADMISSION ORDER
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
               {builder.waitingGates.length === 0
@@ -2632,9 +2735,9 @@ export function BuilderLanes({
           >
             <Text
               accessibilityRole="header"
-              style={{ color: exclusive ? EXCLUSIVE_VIOLET : c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
+              style={{ color: exclusive ? excl : c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
             >
-              03 · <Text style={{ color: PASS_BRASS }}>THE RANGE</Text> · EXPEDITOR · {exclusive ? "WHOLE BUILDER LANE" : "SHARED LANES"}
+              03 · <Text style={{ color: brassText }}>THE RANGE</Text> · EXPEDITOR · {exclusive ? "WHOLE BUILDER LANE" : "SHARED LANES"}
             </Text>
             {builder.paseoMemoryGb !== null && (
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
@@ -2770,7 +2873,7 @@ export function BuilderLanes({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 10 }}
             >
-              04 · <Text style={{ color: PASS_BRASS }}>PLATED</Text> · RECENTLY ENDED ({builder.recentGates.length})
+              04 · <Text style={{ color: brassText }}>PLATED</Text> · RECENTLY ENDED ({builder.recentGates.length})
             </Text>
             {builder.repeatFailures.map((rf) =>
               openHealth ? (
@@ -2779,18 +2882,19 @@ export function BuilderLanes({
                   accessibilityRole="button"
                   accessibilityLabel={`Inspect ${rf.project} repeat failures in Health`}
                   onPress={() => openHealth(rf.project)}
-                  style={{
-                    minHeight: 30,
+                  style={({ pressed }) => ({
+                    minHeight: 44,
                     justifyContent: "center",
-                    paddingHorizontal: 8,
+                    paddingHorizontal: 12,
                     borderRadius: 6,
                     borderWidth: 1,
                     borderColor: c.statusDanger,
                     marginRight: 8,
-                    marginBottom: 2,
-                  }}
+                    marginBottom: 4,
+                    opacity: pressed ? 0.72 : 1,
+                  })}
                 >
-                  <Text style={{ color: c.statusDanger, fontSize: 11, fontWeight: "700" }}>
+                  <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "700" }}>
                     ■ {rf.project} ×{rf.count} ›
                   </Text>
                 </Pressable>
