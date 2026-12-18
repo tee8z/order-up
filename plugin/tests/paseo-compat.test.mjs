@@ -44,7 +44,7 @@ test("applyBumpToTexts raises upper bound and preserves >=0.17.3 floor across ma
     {
       id: "lific-inbox",
       name: "order up",
-      requirements: { paseo: ">=0.17.3 <0.22.0" },
+      requirements: { paseo: ">=0.17.3 <0.22.0", app: ">=0.17.3" },
     },
     null,
     2,
@@ -78,6 +78,7 @@ test("the range still excludes lines nobody has tried", () => {
   assert.equal(res.changed, true);
   assert.equal(res.nextRange, ">=0.17.3 <0.23.0");
   assert.equal(JSON.parse(res.manifestText).requirements.paseo, ">=0.17.3 <0.23.0");
+  assert.equal(JSON.parse(res.manifestText).requirements.app, ">=0.17.3");
   assert.match(res.requirementsTestText, /"0\.17\.3", "0\.21\.0", "0\.21\.1", "0\.22\.0", "0\.22\.1"/);
   assert.match(res.requirementsTestText, /"0\.17\.2", "0\.23\.0", "1\.0\.0"/);
   assert.match(res.overviewText, />=0\.17\.3 <0\.23\.0/);
