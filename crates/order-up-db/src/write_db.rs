@@ -1386,6 +1386,18 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn append_remote_coder_events(
+        &self,
+        run_id: String,
+        attempt: i64,
+        agent_id: String,
+        events: Vec<crate::harness::RecordAttemptEventRequest>,
+    ) -> std::result::Result<usize, OrderWriteError> {
+        crate::harness::append_coder_events(conn, &run_id, attempt, &events, now, Some(&agent_id))
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn record_run_checkpoint(
         &self,
         req: crate::harness::RecordRunCheckpointRequest,

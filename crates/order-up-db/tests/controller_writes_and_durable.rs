@@ -2757,3 +2757,96 @@ async fn verifier_results_and_executions_refuse_terminal_state_regression() {
     assert_eq!(kid1, kid2, "kitchen_id must survive restart");
     close_writer(writer2).await;
 }
+
+#[tokio::test]
+async fn hosted_coding_deadline_tracks_success_once_per_tool_call() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+    let start = datetime!(2026-12-09 18:00:00 UTC);
+    let at = |minutes: i64| start + time::Duration::minutes(minutes);
+    let epoch = |minutes| at(minutes).unix_timestamp() as f64;
+    db.mutations().clock().pin(Some(start));
+    db.keep_kind_version(KeepKindVersionRequest {
+        definition: refit_v1(),
+        sha256: "sha-v1".into(),
+    })
+    .await
+    .unwrap();
+    let run = db
+        .insert_run(sample_run_req(103, "LAB-103", "coding"))
+        .await
+        .unwrap();
+    let id = run.run_id;
+    db.record_coding_session(RecordCodingSessionRequest {
+        run_id: id.clone(),
+        attempt: 1,
+        session: Uuid::new_v4().to_string(),
+        base: "4".repeat(40),
+        bundle: "/tmp/base.bundle".into(),
+        provider: "codex".into(),
+        model: "gpt-5.4".into(),
+        preferences_json: "{}".into(),
+        deadline_unix: epoch(45),
+        agent_id: Some("agent-103".into()),
+        coder_family: Some("openai".into()),
+    })
+    .await
+    .unwrap();
+    let event = |key: &str, status: &str| order_up_db::RecordAttemptEventRequest {
+        ts: None,
+        source: "paseo_tool".into(),
+        kind: "tool_call".into(),
+        tool_name: Some("execute".into()),
+        target: Some("cargo test".into()),
+        status: Some(status.into()),
+        summary: status.into(),
+        digest: None,
+        source_event_id: format!("paseo:tool:{key}"),
+    };
+    let deadline = || async { db.coding_session(&id, 1).await.unwrap().unwrap().deadline };
+    let poll = |agent: &str, events| {
+        db.append_remote_coder_events(id.clone(), 1, agent.to_owned(), events)
+    };
+    db.mutations().clock().pin(Some(at(25)));
+    db.append_attempt_events(id.clone(), 1, vec![event("snapshot", "ok")])
+        .await
+        .unwrap();
+    poll("other", vec![event("wrong", "ok")]).await.unwrap();
+    let mut stale = event("old", "ok");
+    stale.ts = Some("2026-12-09T17:40:00Z".into());
+    poll(
+        "agent-103",
+        vec![stale, event("failed", "fail"), event("long", "running")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(deadline().await, epoch(45));
+
+    db.mutations().clock().pin(Some(at(33)));
+    assert_eq!(
+        poll("agent-103", vec![event("long", "ok")]).await.unwrap(),
+        0
+    );
+    assert_eq!(deadline().await, epoch(78));
+    db.mutations().clock().pin(Some(at(55)));
+    poll("agent-103", vec![event("long", "ok")]).await.unwrap();
+    assert_eq!(deadline().await, epoch(78));
+    let mut future = event("second", "ok");
+    future.ts = Some("2026-12-10T18:00:00Z".into());
+    poll("agent-103", vec![future]).await.unwrap();
+    assert_eq!(deadline().await, epoch(100));
+
+    db.mutations().clock().pin(Some(at(100)));
+    poll("agent-103", vec![event("expired", "ok")])
+        .await
+        .unwrap();
+    assert_eq!(deadline().await, epoch(100));
+    db.mutations().clock().pin(Some(at(95)));
+    db.request_cancel(id.clone()).await.unwrap();
+    poll("agent-103", vec![event("cancelled", "ok")])
+        .await
+        .unwrap();
+    assert_eq!(deadline().await, epoch(100));
+    close_writer(writer).await;
+}

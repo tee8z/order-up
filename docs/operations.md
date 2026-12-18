@@ -29,6 +29,15 @@ Paseo sometimes reports only an MCP tool name such as `mcp.buzz-dev-mcp.shell` i
 excludes these labels from identical-call detection. Repeated errors, visible
 commands and the coding deadline still have their usual checks.
 
+## Hosted coding timeouts
+
+A hosted coding session gets 45 minutes to complete its first tool call.
+Each newly observed successful tool call extends the deadline to 45 minutes
+after that activity. Replayed events, failed calls, running tools and final
+log snapshots do not extend it. Local coding sessions keep their original deadline.
+After local checks and publication, workers should return the result while
+Order Up tracks external CI.
+
 ## Missing hosted coding reports
 
 A worker can finish its turn with a progress update while its tests continue.

@@ -6211,7 +6211,8 @@ impl Controller {
             })
             .await?;
 
-        let deadline_unix = self.deps.db.now().unix_timestamp() as f64 + 45.0 * 60.0;
+        let deadline_unix = self.deps.db.now().unix_timestamp() as f64
+            + order_up_db::harness::CODING_WINDOW_SECONDS as f64;
         self.deps
             .db
             .record_coding_session(order_up_db::RecordCodingSessionRequest {
