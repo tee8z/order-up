@@ -1840,6 +1840,7 @@ async fn advance_waiting_checks(
             ),
         }
     }
+    let mut live_info = info.clone();
     let status = validate_waiting_pr_info(deps, profile, entry, expected_head, info).await?;
     match status {
         WaitingPrStatus::Settled(outcome) => return Ok(outcome),
@@ -1876,6 +1877,7 @@ async fn advance_waiting_checks(
                 .github
                 .inspect_pr_for_landing(&entry.repository, entry.pr_number)
                 .await?;
+            live_info = fresh.clone();
             match validate_waiting_pr_info(deps, profile, entry, expected_head, fresh).await? {
                 WaitingPrStatus::Settled(outcome) => return Ok(outcome),
                 WaitingPrStatus::PendingChecks => {
@@ -1956,8 +1958,29 @@ async fn advance_waiting_checks(
             Err(error) => Ok(fast_forward::stop(deps, entry, error).await),
         };
     }
-    if profile.merge.mode != MergeMode::Manual {
-        crate::controller::verify_land_policy(&deps.db, profile, entry).await?;
+    if profile.merge.mode != MergeMode::Manual || profile.merge.active_auto_bounds().is_some() {
+        if let Err(err) = crate::controller::verify_land_policy_for_merge(
+            &deps.config,
+            &deps.db,
+            deps.github.as_ref(),
+            &deps.git,
+            profile,
+            entry,
+            &live_info,
+        )
+        .await
+        {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                err.to_string(),
+                Vec::new(),
+                false,
+            )
+            .await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
     }
 
     // All checks green and head matches exact verified SHA: merge via normal GitHub path (never --admin).

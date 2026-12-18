@@ -5853,7 +5853,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let target = self.config.load_registry().targets.remove(&run.target_id);
         let exact_review = target.as_ref().is_some_and(|profile| {
             profile.uses_git_queue()
-                || profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
+                || (profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
+                    && !profile
+                        .merge
+                        .active_auto_bounds()
+                        .is_some_and(|b| b.allow_carried_review))
         });
         // A carried verdict does not attest to the exact head being landed.
         if let Some(current_id) = identity.as_ref().filter(|_| !exact_review) {
@@ -7670,6 +7674,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await
                 {
                     tracing::warn!(run_id = %run.id, %error, reason, "failed to record missing review comment");
+                }
+            }
+        }
+
+        if promoted_ready
+            && !profile.uses_git_queue()
+            && profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
+        {
+            if let Ok(Some(updated_run)) = self.db.read_handle().run_by_id(&run.id).await {
+                if let Err(err) = crate::controller::auto_enroll_open_pr(
+                    &self.config,
+                    &self.db,
+                    self.github.as_ref(),
+                    &self.git,
+                    &updated_run,
+                    profile,
+                    head,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        run_id = %run.id,
+                        %err,
+                        "immediate post-publish Land Queue auto-enrollment deferred to next git_tick"
+                    );
                 }
             }
         }

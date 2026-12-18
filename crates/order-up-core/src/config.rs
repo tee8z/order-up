@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use crate::git_queue::{LandStrategy, MergeMode, MergePolicy};
+pub use crate::git_queue::{
+    AutoMergeBounds, LandStrategy, MergeMode, MergePolicy, DEFAULT_AUTO_MERGE_EXCLUDE_PATHS,
+};
 use crate::{OrderUpError, Result};
 
 /// Runtime execution substrate for `order-up-server` and `order-up-controller`.
@@ -980,5 +982,107 @@ deployment = "Manual"
             cfg.public_url.as_deref(),
             Some("https://order-up.work.example/")
         );
+    }
+
+    #[test]
+    fn parses_per_repo_merge_auto_bounds_and_validates() {
+        let raw = r#"
+version = 2
+
+[targets.order-up]
+name = "Order Up"
+project = "OU"
+repository = "tee8z/order-up"
+branch = "main"
+deployment = "Manual."
+merge = "review"
+
+[targets.backend]
+name = "Backend"
+project = "BACK"
+repository = "acme/backend"
+branch = "main"
+deployment = "Manual."
+
+[targets.backend.merge]
+land = "forge"
+mode = "review"
+
+[targets.backend.merge.auto_bounds]
+enabled = true
+
+[targets.disabled]
+name = "Disabled Bounds"
+project = "DIS"
+repository = "acme/disabled"
+branch = "main"
+deployment = "Manual."
+
+[targets.disabled.merge]
+mode = "review"
+
+[targets.disabled.merge.auto_bounds]
+enabled = false
+max_files_changed = 5
+"#;
+        let reg = ProjectRegistry::from_toml_str(raw).unwrap();
+
+        let ou = &reg.targets["order-up"];
+        assert_eq!(ou.merge.mode, MergeMode::Review);
+        assert!(ou.merge.auto_bounds.is_none());
+        assert!(ou.merge.active_auto_bounds().is_none());
+
+        let backend = &reg.targets["backend"];
+        assert_eq!(backend.merge.mode, MergeMode::Review);
+        assert_eq!(backend.merge.land, LandStrategy::Forge);
+        let bounds = backend.merge.active_auto_bounds().expect("enabled bounds");
+        assert_eq!(bounds.max_files_changed, 10);
+        assert_eq!(bounds.max_loc_changed, 250);
+        assert!(bounds.require_cross_family_review);
+        assert!(!bounds.allow_carried_review);
+        assert!(bounds.require_signed_commits);
+        assert!(bounds.require_zero_unresolved_threads);
+        assert!(bounds.require_zero_human_calls);
+        assert_eq!(bounds.max_merges_per_hour, 3);
+        assert!(bounds.pause_on_main_red);
+        assert_eq!(
+            bounds.exclude_paths.len(),
+            DEFAULT_AUTO_MERGE_EXCLUDE_PATHS.len()
+        );
+
+        let disabled = &reg.targets["disabled"];
+        assert!(disabled.merge.auto_bounds.is_some());
+        assert!(disabled.merge.active_auto_bounds().is_none());
+
+        // Invalid bounds are rejected.
+        for bad in [
+            "max_files_changed = 0",
+            "max_loc_changed = 0",
+            "max_merges_per_hour = 0",
+            r#"exclude_paths = ["../secret"]"#,
+            r#"exclude_paths = ["/etc/passwd"]"#,
+            "unknown_field = true",
+        ] {
+            let toml = format!(
+                r#"
+version = 2
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+[targets.bad.merge]
+mode = "review"
+[targets.bad.merge.auto_bounds]
+enabled = true
+{bad}
+"#
+            );
+            assert!(
+                ProjectRegistry::from_toml_str(&toml).is_err(),
+                "unexpectedly accepted {bad}"
+            );
+        }
     }
 }

@@ -145,6 +145,15 @@ pub struct GitOps {
     use_gh_credential_helper: bool,
 }
 
+/// Per-file diff line count summary parsed from `git diff --numstat --no-renames -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileStat {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
 impl GitOps {
     pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
         Self {
@@ -354,6 +363,69 @@ impl GitOps {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .collect())
+    }
+
+    /// Return per-file additions/deletions for `base..head` via `git diff --numstat --no-renames -z`.
+    pub async fn diff_numstat(
+        &self,
+        repo: &Path,
+        base: &str,
+        head: &str,
+    ) -> AdapterResult<Vec<DiffFileStat>> {
+        let mut args: Vec<String> = Vec::with_capacity(14);
+        if self.use_gh_credential_helper {
+            args.push("-c".into());
+            args.push("credential.helper=!gh auth git-credential".into());
+        }
+        args.extend([
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "diff".into(),
+            "--numstat".into(),
+            "--no-renames".into(),
+            "-z".into(),
+            base.to_owned(),
+            head.to_owned(),
+        ]);
+        let spec = CommandSpec::new(&self.git_bin, args).with_timeout(Duration::from_secs(30));
+        let out = run_checked(self.runner.as_ref(), spec).await?;
+        let text = out.stdout_utf8()?;
+        let mut stats = Vec::new();
+        for entry in text.split('\0').filter(|s| !s.is_empty()) {
+            let mut parts = entry.splitn(3, '\t');
+            let (Some(add_s), Some(del_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(AdapterError::malformed(format!(
+                    "Unexpected git diff --numstat entry: {entry:?}"
+                )));
+            };
+            let is_binary = add_s == "-" || del_s == "-";
+            let additions = if is_binary {
+                0
+            } else {
+                add_s.parse::<usize>().map_err(|_| {
+                    AdapterError::malformed(format!("Invalid numstat additions: {add_s:?}"))
+                })?
+            };
+            let deletions = if is_binary {
+                0
+            } else {
+                del_s.parse::<usize>().map_err(|_| {
+                    AdapterError::malformed(format!("Invalid numstat deletions: {del_s:?}"))
+                })?
+            };
+            stats.push(DiffFileStat {
+                path: path.to_owned(),
+                additions,
+                deletions,
+                is_binary,
+            });
+        }
+        Ok(stats)
     }
 
     pub async fn push_branch(&self, repo: &Path, head: &str, branch: &str) -> AdapterResult<()> {

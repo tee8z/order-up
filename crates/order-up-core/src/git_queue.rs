@@ -21,6 +21,128 @@ pub enum LandStrategy {
     FastForward,
 }
 
+/// Default glob denylist for bounded automatic merging (`[targets.<id>.merge.auto_bounds]`).
+pub const DEFAULT_AUTO_MERGE_EXCLUDE_PATHS: &[&str] = &[
+    ".github/workflows/**",
+    ".order-up.toml",
+    "deploy/**",
+    "migrations/**",
+    "**/Dockerfile*",
+    "nix/**",
+    "**/auth/**",
+    "**/security/**",
+    "**/isolation*",
+    "**/job_binding*",
+    "Cargo.toml",
+    "Cargo.lock",
+    "package.json",
+    "pnpm-lock.yaml",
+    "flake.lock",
+];
+
+fn default_auto_merge_exclude_paths() -> Vec<String> {
+    DEFAULT_AUTO_MERGE_EXCLUDE_PATHS
+        .iter()
+        .map(|pat| (*pat).to_owned())
+        .collect()
+}
+
+const fn default_max_files_changed() -> usize {
+    10
+}
+const fn default_max_loc_changed() -> usize {
+    250
+}
+const fn default_max_merges_per_hour() -> usize {
+    3
+}
+const fn default_true() -> bool {
+    true
+}
+
+/// Optional per-repository guardrails for unattended automatic PR merging.
+///
+/// When omitted or `enabled = false`, the target is always allowed to merge once
+/// required CI and independent review pass (subject to Land Queue + GitHub branch
+/// protection). When `enabled = true`, every configured bound is enforced both at
+/// enrollment and immediately before `merge_pr`; non-qualifying PRs stay Open
+/// (Ready for review) for human merge.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoMergeBounds {
+    pub enabled: bool,
+    #[serde(default = "default_max_files_changed")]
+    pub max_files_changed: usize,
+    #[serde(default = "default_max_loc_changed")]
+    pub max_loc_changed: usize,
+    #[serde(default = "default_auto_merge_exclude_paths")]
+    pub exclude_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_cross_family_review: bool,
+    #[serde(default)]
+    pub allow_carried_review: bool,
+    #[serde(default = "default_true")]
+    pub require_signed_commits: bool,
+    #[serde(default = "default_true")]
+    pub require_zero_unresolved_threads: bool,
+    #[serde(default = "default_true")]
+    pub require_zero_human_calls: bool,
+    #[serde(default = "default_max_merges_per_hour")]
+    pub max_merges_per_hour: usize,
+    #[serde(default = "default_true")]
+    pub pause_on_main_red: bool,
+}
+
+impl Default for AutoMergeBounds {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_files_changed: default_max_files_changed(),
+            max_loc_changed: default_max_loc_changed(),
+            exclude_paths: default_auto_merge_exclude_paths(),
+            require_cross_family_review: true,
+            allow_carried_review: false,
+            require_signed_commits: true,
+            require_zero_unresolved_threads: true,
+            require_zero_human_calls: true,
+            max_merges_per_hour: default_max_merges_per_hour(),
+            pause_on_main_red: true,
+        }
+    }
+}
+
+impl AutoMergeBounds {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_files_changed == 0 {
+            return Err(OrderUpError::Config(
+                "auto_bounds.max_files_changed must be at least 1".into(),
+            ));
+        }
+        if self.max_loc_changed == 0 {
+            return Err(OrderUpError::Config(
+                "auto_bounds.max_loc_changed must be at least 1".into(),
+            ));
+        }
+        if self.max_merges_per_hour == 0 {
+            return Err(OrderUpError::Config(
+                "auto_bounds.max_merges_per_hour must be at least 1".into(),
+            ));
+        }
+        for pat in &self.exclude_paths {
+            if pat.trim().is_empty()
+                || pat.starts_with('/')
+                || pat.contains(char::is_control)
+                || pat.split('/').any(|seg| seg == "..")
+            {
+                return Err(OrderUpError::Config(format!(
+                    "auto_bounds.exclude_paths contains invalid glob `{pat}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MergePolicy {
@@ -30,6 +152,8 @@ pub struct MergePolicy {
     pub approvers: Vec<String>,
     pub remote: Option<String>,
     pub max_rebuilds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_bounds: Option<AutoMergeBounds>,
 }
 
 impl Default for MergePolicy {
@@ -41,12 +165,20 @@ impl Default for MergePolicy {
             approvers: Vec::new(),
             remote: None,
             max_rebuilds: 3,
+            auto_bounds: None,
         }
     }
 }
 
 impl MergePolicy {
-    /// Normalize the deployment's flat target fields for both registry readers.
+    /// Returns the configured [`AutoMergeBounds`] only when explicitly enabled.
+    pub fn active_auto_bounds(&self) -> Option<&AutoMergeBounds> {
+        self.auto_bounds.as_ref().filter(|b| b.enabled)
+    }
+
+    /// Normalize flat target fields (`merge = "review"`, `land = "forge"`, ...) and/or
+    /// nested `[targets.<id>.merge]` (including `[targets.<id>.merge.auto_bounds]`)
+    /// for both registry readers.
     pub fn take_from_target(target: &mut toml::Table) -> Result<Self> {
         let mut settings = toml::Table::new();
         for key in ["land", "approvers", "remote", "max_rebuilds", "worker"] {
@@ -54,8 +186,22 @@ impl MergePolicy {
                 settings.insert(key.into(), value);
             }
         }
-        if let Some(mode) = target.remove("merge") {
-            settings.insert("mode".into(), mode);
+        if let Some(merge_val) = target.remove("merge") {
+            match merge_val {
+                toml::Value::Table(tbl) => {
+                    for (k, v) in tbl {
+                        if settings.contains_key(&k) {
+                            return Err(OrderUpError::Config(format!(
+                                "Duplicate landing policy setting `{k}` in both target and [merge] table"
+                            )));
+                        }
+                        settings.insert(k, v);
+                    }
+                }
+                other => {
+                    settings.insert("mode".into(), other);
+                }
+            }
         }
         let policy: Self = toml::Value::Table(settings)
             .try_into()
@@ -65,6 +211,9 @@ impl MergePolicy {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(bounds) = &self.auto_bounds {
+            bounds.validate()?;
+        }
         if self.land == LandStrategy::Forge && (self.remote.is_some() || self.worker.is_some()) {
             return Err(OrderUpError::Config(
                 "remote and worker require fast-forward landing".into(),

@@ -1481,6 +1481,51 @@ impl GitHub for MockGitHub {
                 "lost response after draft creation",
             ));
         }
+        let head_oid = self
+            .bare_repo_for(&req.repository)
+            .and_then(|bare| {
+                Command::new("git")
+                    .current_dir(&bare)
+                    .args([
+                        "rev-parse",
+                        "--verify",
+                        &format!("refs/heads/{}", req.head_branch),
+                    ])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            })
+            .unwrap_or_else(|| self.head_sha.lock().unwrap().clone());
+        self.landing_prs
+            .lock()
+            .unwrap()
+            .entry(42)
+            .or_insert_with(|| LandingPrInfo {
+                url: url.clone(),
+                number: 42,
+                state: PullRequestState::Open,
+                is_draft: true,
+                is_cross_repository: Some(false),
+                head_ref_name: req.head_branch.clone(),
+                base_ref_name: req.base_branch.clone(),
+                head_ref_oid: head_oid,
+                mergeable: "MERGEABLE".to_owned(),
+                merge_state_status: "CLEAN".to_owned(),
+                review_decision: None,
+                checks: LandingChecksSummary {
+                    passed: 1,
+                    pending: 0,
+                    failed: Vec::new(),
+                },
+                changed_files: None,
+                additions: None,
+                deletions: None,
+                files: Vec::new(),
+                files_truncated: false,
+                all_commits_signed: Some(true),
+                unresolved_review_threads: Some(0),
+            });
         Ok(url)
     }
 
@@ -3655,6 +3700,13 @@ fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) 
             pending: 0,
             failed: Vec::new(),
         },
+        changed_files: Some(1),
+        additions: Some(10),
+        deletions: Some(2),
+        files: vec!["src/lib.rs".to_owned()],
+        files_truncated: false,
+        all_commits_signed: Some(true),
+        unresolved_review_threads: Some(0),
     };
     gh.landing_prs.lock().unwrap().insert(number, info.clone());
     info
@@ -16911,6 +16963,331 @@ fn mul_test() {
         "read-only remote daemon should keep PR draft: {summary}"
     );
     assert!(h.github.ready_prs.lock().unwrap().is_empty());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn auto_merge_bounds_omitted_auto_enrolls_after_publish_and_merges() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    // Target enables `merge = "review"` with NO `[merge.auto_bounds]` (like order-up itself):
+    // must auto-open, immediately enroll into LandQueue, and merge once checks pass.
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+merge = "review"
+"#,
+    )
+    .unwrap();
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(summary.contains("Pull request open (ready for review):"));
+
+    // Immediately auto-enrolled into LandQueue right after `step_publish`!
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1, "expected immediate LandQueue enrollment");
+    assert_eq!(entries[0].run_id.as_deref(), Some(run_id.as_str()));
+
+    // Advance LandQueue ticks -> merges cleanly via normal merge_pr.
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if !h.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+    assert_eq!(h.github.merged_prs.lock().unwrap()[0].0, 42);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn auto_merge_bounds_enabled_enforces_bounds_at_enroll_and_before_merge() {
+    // Part 1: Excluded path (`deploy/charts/values.yaml`) fails closed at enrollment and
+    // leaves PR Open (Ready for review) with structured reason.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let excluded_head = push_file_commit(
+        &h.bare_repo,
+        "order-up/excluded-deploy",
+        Some(&base),
+        "deploy/charts/values.yaml",
+        "replicas: 2\n",
+        "chore: bump replicas in deploy",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/91".to_owned();
+    let mut pr91 = register_open_pr(&h.github, 91, "order-up/excluded-deploy", &excluded_head);
+    pr91.is_draft = true;
+    pr91.files = vec!["deploy/charts/values.yaml".to_owned()];
+    h.github.landing_prs.lock().unwrap().insert(91, pr91);
+    *h.github.head_sha.lock().unwrap() = excluded_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: excluded_head.clone(),
+            branch: "order-up/excluded-deploy".to_owned(),
+            pr_url: Some(sandbox_pr),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(
+        summary.contains("Auto-merge skipped [exclude_paths]"),
+        "expected structured exclude_paths reason, got: {summary}"
+    );
+    // PR was promoted to Ready for review, NOT enrolled into LandQueue, and NOT merged.
+    assert_eq!(
+        h.github.ready_prs.lock().unwrap().as_slice(),
+        &[(91, excluded_head.clone())]
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(91), None, false, 5)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+
+    // Part 2: Qualifying small PR enrolls immediately, then `main` CI turns red BEFORE `merge_pr`:
+    // `verify_land_policy_for_merge` catches it right before `merge_pr` and dequeues with
+    // `Auto-merge skipped [pause_on_main_red]`, leaving PR Open with zero merges!
+    let h2 = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h2._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let queued2 = h2
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id2 = queued2["run_id"].as_str().unwrap().to_owned();
+    let (stage2, summary2) = run_until_stage(&h2, &run_id2, "pr_open", 20).await;
+    assert_eq!(stage2, "pr_open", "summary: {summary2}");
+
+    let entries2 = h2
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        entries2.len(),
+        1,
+        "qualifying PR must enroll into LandQueue"
+    );
+
+    // Flip `main` CI red AFTER enrollment, before LandQueue merges PR #42!
+    h2.github.commit_checks_report.lock().unwrap().failed.push(
+        order_up_adapters::github::FailedCheckDetail {
+            name: "ci/main-test".to_owned(),
+            conclusion: "failure".to_owned(),
+            details_url: None,
+            summary: None,
+        },
+    );
+
+    for _ in 0..8 {
+        h2.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let rows = h2
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap();
+        if rows[0].state == order_up_core::land_queue::LandQueueState::Dequeued {
+            break;
+        }
+    }
+    let final_entries = h2
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        final_entries[0].state,
+        order_up_core::land_queue::LandQueueState::Dequeued
+    );
+    assert!(
+        final_entries[0]
+            .reason
+            .contains("Auto-merge skipped [pause_on_main_red]"),
+        "expected pause_on_main_red dequeue reason, got: {:?}",
+        final_entries[0].reason
+    );
+    assert!(
+        h2.github.merged_prs.lock().unwrap().is_empty(),
+        "PR must NOT merge while main CI is red"
+    );
+    close_writer(h2.writer).await;
+}
+
+#[tokio::test]
+async fn auto_merge_bounds_works_with_land_dry_run_shadow_mode() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.land_dry_run = true;
+        },
+    )
+    .await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+
+    // Qualifying PR enrolled into LandQueue and passes AutoMergeBounds under land_dry_run=true.
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    // DryRunGitHub intercepted merge_pr -> zero real merges!
+    assert!(
+        h.github.merged_prs.lock().unwrap().is_empty(),
+        "land_dry_run=true must never execute a real merge"
+    );
+    let after =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap();
+    assert!(
+        after[0].reason.contains("DRY_RUN_SIMULATED"),
+        "expected DryRunGitHub simulated landing refusal, got: {:?}",
+        after[0].reason
+    );
 
     close_writer(h.writer).await;
 }

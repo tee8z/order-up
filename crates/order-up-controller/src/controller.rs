@@ -82,11 +82,14 @@ use crate::worktree_hygiene::{
     DISK_CHECK_INTERVAL_SECS, WORKTREE_HYGIENE_BACKOFF_SECS,
 };
 
+mod auto_bounds;
 pub mod buzz_intake;
 mod decision_chat;
 mod discovery;
 mod git_enrollment;
-pub(crate) use git_enrollment::verify_land_policy;
+pub(crate) use git_enrollment::{
+    auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
+};
 
 /// Injectable dependencies for constructing a [`Controller`] (production or test doubles).
 pub struct ControllerDeps {
