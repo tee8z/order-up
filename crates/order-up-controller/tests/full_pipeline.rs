@@ -17291,3 +17291,290 @@ enabled = true
 
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn direct_sandbox_manager_start_mints_scoped_token_sets_allow_open_revision_and_omits_bind_marker(
+) {
+    let roster_dir = TempDir::new().unwrap();
+    let channel_id = Uuid::new_v4().to_string();
+    let agent_codex_pk = "a".repeat(64);
+    let agent_claude_pk = "b".repeat(64);
+    let roster_path = roster_dir.path().join("buzz-agents.json");
+    std::fs::write(
+        &roster_path,
+        serde_json::to_vec(&json!([
+            {
+                "id": "codex",
+                "label": "Codex",
+                "agent": agent_codex_pk,
+                "channel": channel_id
+            },
+            {
+                "id": "claude",
+                "label": "Claude",
+                "agent": agent_claude_pk,
+                "channel": channel_id
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let token_file = roster_dir.path().join("manager.token");
+    std::fs::write(&token_file, "direct-manager-secret\n").unwrap();
+
+    let ingest_url = "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+    let mut h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.buzz_agents_file = Some(roster_path.clone());
+            cfg.job_events = Some(order_up_adapters::buzz::BuzzJobEventsConfig {
+                receiver_cli_path: PathBuf::from("/usr/local/bin/buzz-job-receiver"),
+                state_dir: PathBuf::new(),
+                key_file: PathBuf::new(),
+                relay_url: "wss://relay.example.com".to_owned(),
+                relay_addr: None,
+                manager_pubkey: "1".repeat(64),
+                chat_owner_pubkey: "2".repeat(64),
+                namespace: "buzz-agent-dev".to_owned(),
+                lifetime_secs: 14400,
+                isolated: true,
+                timeout_secs: 60,
+                sandbox_manager_url: Some(
+                    "http://buzz-sandbox-manager.buzz-sandbox-manager.svc.cluster.local:8081"
+                        .to_owned(),
+                ),
+                sandbox_manager_token_file: Some(token_file.clone()),
+                ingest_url: Some(ingest_url.to_owned()),
+                developer: Some("tee8z".to_owned()),
+            });
+        },
+    )
+    .await;
+
+    let mock_manager = Arc::new(order_up_adapters::buzz::MockDirectSandboxManagerClient::new());
+    h.controller = h
+        .controller
+        .with_direct_sandbox_manager(mock_manager.clone());
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+
+    // Attempt 1 (initial draft creation, run.pr_url == None): allow_open_revision MUST be false.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "coding", 10).await;
+    assert_eq!(stage, "coding", "summary: {summary}");
+
+    let calls1 = mock_manager.start_calls();
+    assert_eq!(calls1.len(), 1, "expected 1 direct start_job call");
+    let first = &calls1[0];
+    assert_eq!(first.developer, "tee8z");
+    assert_eq!(first.channel_id, channel_id);
+    assert_eq!(first.thread_root.len(), 64);
+    assert!(!first.job_events.allow_open_revision);
+    assert!(first.job_events.isolated);
+    assert_eq!(first.job_events.scope.run, run_id);
+    assert_eq!(first.job_events.scope.attempt, "1");
+    assert_eq!(first.job_events.repository.as_deref(), Some("example/demo"));
+    assert_eq!(first.job_events.ingest_url.as_deref(), Some(ingest_url));
+    assert!(first.job_events.owner.is_none());
+    assert!(first.job_events.grant.is_none());
+
+    let token1 = first
+        .job_events
+        .ingest_token
+        .as_deref()
+        .expect("minted scoped observer token");
+    let resolved1 = order_up_db::controller_events::resolve_observer_token(h.db.readers(), token1)
+        .await
+        .unwrap()
+        .expect("token1 must resolve in controller_event_tokens");
+    assert_eq!(
+        resolved1.observer,
+        Some(order_up_db::controller_events::Observer::Gate)
+    );
+    assert_eq!(resolved1.repo.as_deref(), Some("example/demo"));
+    assert_eq!(resolved1.run_id.as_deref(), Some(run_id.as_str()));
+
+    {
+        let prompts = h.paseo.coder_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            !prompts[0].contains(order_up_adapters::buzz::JOB_BIND_MARKER_PREFIX),
+            "direct manager launch must never smuggle <!-- order-up-bind --> into prompt"
+        );
+        assert!(
+            prompts[0].contains("buzz-job-git"),
+            "isolated direct launch should still include buzz-job-git instructions"
+        );
+    }
+
+    // Attempt 2 (open-PR revision on controller-owned order-up/* branch): allow_open_revision MUST be true.
+    let pr_url = "https://github.com/example/demo/pull/42";
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run_id.clone(),
+        published_branch: Some(format!("order-up/lab-92-{}", &run_id[..8])),
+        pr_url: Some(pr_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.record_run_event(order_up_db::RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: "needs_you".to_owned(),
+        summary: "Trigger open-PR revision.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.controller
+        .handle_rpc(json!({ "action": "retry", "run_id": run_id }))
+        .await
+        .unwrap();
+
+    let (stage2, summary2) = run_until_stage(&h, &run_id, "coding", 10).await;
+    assert_eq!(stage2, "coding", "summary2: {summary2}");
+
+    let calls2 = mock_manager.start_calls();
+    assert_eq!(calls2.len(), 2, "expected 2nd direct start_job call");
+    let second = &calls2[1];
+    assert!(
+        second.job_events.allow_open_revision,
+        "revising an existing controller-owned PR on order-up/* must set allow_open_revision=true"
+    );
+    assert_eq!(second.job_events.scope.run, run_id);
+    assert_eq!(second.job_events.scope.attempt, "2");
+    let token2 = second
+        .job_events
+        .ingest_token
+        .as_deref()
+        .expect("attempt 2 minted scoped observer token");
+    assert_ne!(token1, token2, "each attempt should mint a fresh token");
+    let resolved2 = order_up_db::controller_events::resolve_observer_token(h.db.readers(), token2)
+        .await
+        .unwrap()
+        .expect("token2 must resolve in controller_event_tokens");
+    assert_eq!(
+        resolved2.observer,
+        Some(order_up_db::controller_events::Observer::Gate)
+    );
+    assert_eq!(resolved2.repo.as_deref(), Some("example/demo"));
+    assert_eq!(resolved2.run_id.as_deref(), Some(run_id.as_str()));
+
+    {
+        let prompts = h.paseo.coder_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            !prompts[1].contains(order_up_adapters::buzz::JOB_BIND_MARKER_PREFIX),
+            "attempt 2 direct launch must never emit <!-- order-up-bind -->"
+        );
+    }
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn legacy_job_events_without_sandbox_manager_url_preserves_bind_marker_and_pending_store() {
+    let roster_dir = TempDir::new().unwrap();
+    let channel_id = Uuid::new_v4().to_string();
+    let agent_codex_pk = "a".repeat(64);
+    let agent_claude_pk = "b".repeat(64);
+    let roster_path = roster_dir.path().join("buzz-agents.json");
+    std::fs::write(
+        &roster_path,
+        serde_json::to_vec(&json!([
+            {
+                "id": "codex",
+                "label": "Codex",
+                "agent": agent_codex_pk,
+                "channel": channel_id
+            },
+            {
+                "id": "claude",
+                "label": "Claude",
+                "agent": agent_claude_pk,
+                "channel": channel_id
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.buzz_agents_file = Some(roster_path.clone());
+            cfg.job_events = Some(order_up_adapters::buzz::BuzzJobEventsConfig {
+                receiver_cli_path: PathBuf::from("/usr/local/bin/buzz-job-receiver"),
+                state_dir: roster_dir.path().join("issuance"),
+                key_file: roster_dir.path().join("controller.key"),
+                relay_url: "wss://relay.example.com".to_owned(),
+                relay_addr: None,
+                manager_pubkey: "1".repeat(64),
+                chat_owner_pubkey: "2".repeat(64),
+                namespace: "buzz-agent-dev".to_owned(),
+                lifetime_secs: 14400,
+                isolated: true,
+                timeout_secs: 60,
+                sandbox_manager_url: None,
+                sandbox_manager_token_file: None,
+                ingest_url: None,
+                developer: None,
+            });
+        },
+    )
+    .await;
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "coding", 10).await;
+    assert_eq!(stage, "coding", "summary: {summary}");
+
+    {
+        let prompts = h.paseo.coder_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let first_line = prompts[0].lines().next().unwrap_or_default();
+        assert!(
+            first_line.starts_with(order_up_adapters::buzz::JOB_BIND_MARKER_PREFIX)
+                && first_line.ends_with(order_up_adapters::buzz::JOB_BIND_MARKER_SUFFIX),
+            "legacy mode without sandbox_manager_url must preserve <!-- order-up-bind:<nonce> --> marker, got: {first_line}"
+        );
+        let nonce = first_line
+            .trim_start_matches(order_up_adapters::buzz::JOB_BIND_MARKER_PREFIX)
+            .trim_end_matches(order_up_adapters::buzz::JOB_BIND_MARKER_SUFFIX);
+        assert_eq!(nonce.len(), 32);
+    }
+
+    close_writer(h.writer).await;
+}

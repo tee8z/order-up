@@ -45,19 +45,25 @@ pub struct BuzzJobEventsConfig {
     #[serde(default = "default_job_receiver_cli")]
     pub receiver_cli_path: PathBuf,
     /// Controller-private `0700` grant issuance store shared with `buzz-job-receiver serve`.
+    #[serde(default)]
     pub state_dir: PathBuf,
     /// Path to the controller job-event signing key file (`0400`/`0600`).
+    #[serde(default)]
     pub key_file: PathBuf,
     /// Exact WebSocket URL of the Buzz relay (`ws://` or `wss://`, no credentials/query).
+    #[serde(default)]
     pub relay_url: String,
     /// Optional internal dial address override for the relay.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_addr: Option<String>,
     /// 64-hex Nostr public key of the sandbox manager that accepts `Op::JobBind`.
+    #[serde(default)]
     pub manager_pubkey: String,
     /// 64-hex Nostr public key of the developer chat owner.
+    #[serde(default)]
     pub chat_owner_pubkey: String,
     /// Developer Kubernetes namespace for the bound sandboxes.
+    #[serde(default)]
     pub namespace: String,
     /// Signed grant lifetime in seconds (`1..=86400`, default 4h).
     #[serde(default = "default_job_event_lifetime_secs")]
@@ -68,6 +74,22 @@ pub struct BuzzJobEventsConfig {
     /// Subprocess timeout in seconds for `buzz-job-receiver bind` (default 60s).
     #[serde(default = "default_job_bind_timeout_secs")]
     pub timeout_secs: u64,
+    /// Optional base URL of the in-cluster `buzz-sandbox-manager` HTTP jobs API
+    /// (e.g. `http://buzz-sandbox-manager.buzz-sandbox-manager.svc.cluster.local:8081`).
+    /// When set, Order Up starts jobs directly via `POST /v1/jobs/start` and bypasses
+    /// `<!-- order-up-bind -->`, `/api/v1/job-events/bind-thread`, and `buzz-job-receiver bind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_manager_url: Option<String>,
+    /// Path to the rotating bearer token file for `sandbox_manager_url` (read per call).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_manager_token_file: Option<PathBuf>,
+    /// Direct HTTP job-event ingest endpoint on `order-up-server`
+    /// (e.g. `http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_url: Option<String>,
+    /// Optional developer identifier sent to `POST /v1/jobs/start` (defaults to `ControllerConfig.owner`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer: Option<String>,
 }
 
 fn default_job_receiver_cli() -> PathBuf {
@@ -87,7 +109,90 @@ const fn default_job_bind_timeout_secs() -> u64 {
 }
 
 impl BuzzJobEventsConfig {
+    /// Returns `true` when direct `buzz-sandbox-manager` HTTP job startup is configured.
+    pub fn uses_direct_sandbox_manager(&self) -> bool {
+        self.sandbox_manager_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    }
+
     pub fn validate(&self) -> AdapterResult<()> {
+        if self.lifetime_secs == 0 || self.lifetime_secs > MAX_JOB_EVENT_LIFETIME_SECS {
+            return Err(AdapterError::refused(
+                None,
+                format!(
+                    "job_events lifetime_secs must be 1..={MAX_JOB_EVENT_LIFETIME_SECS}, got {}",
+                    self.lifetime_secs
+                ),
+            ));
+        }
+
+        if let Some(ref ingest) = self.ingest_url {
+            if !is_valid_http_url(ingest) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid job_events ingest_url: {ingest}"),
+                ));
+            }
+        }
+
+        if let Some(ref manager_url) = self.sandbox_manager_url {
+            if !is_valid_http_url(manager_url) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid job_events sandbox_manager_url: {manager_url}"),
+                ));
+            }
+            if self
+                .sandbox_manager_token_file
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+            {
+                return Err(AdapterError::refused(
+                    None,
+                    "job_events sandbox_manager_token_file is required when sandbox_manager_url is set",
+                ));
+            }
+            if self
+                .ingest_url
+                .as_deref()
+                .is_none_or(|u| u.trim().is_empty())
+            {
+                return Err(AdapterError::refused(
+                    None,
+                    "job_events ingest_url is required when sandbox_manager_url is set",
+                ));
+            }
+            if !self.relay_url.trim().is_empty() && !is_valid_ws_relay_url(&self.relay_url) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid job_events relay_url: {}", self.relay_url),
+                ));
+            }
+            if !self.manager_pubkey.trim().is_empty() && !is_hex64(&self.manager_pubkey) {
+                return Err(AdapterError::refused(
+                    None,
+                    "job_events manager_pubkey must be 64 lowercase hex characters",
+                ));
+            }
+            if !self.chat_owner_pubkey.trim().is_empty() && !is_hex64(&self.chat_owner_pubkey) {
+                return Err(AdapterError::refused(
+                    None,
+                    "job_events chat_owner_pubkey must be 64 lowercase hex characters",
+                ));
+            }
+            if !self.namespace.trim().is_empty() && !is_valid_k8s_namespace(&self.namespace) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!(
+                        "Invalid job_events Kubernetes namespace: {}",
+                        self.namespace
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
         if !is_valid_ws_relay_url(&self.relay_url) {
             return Err(AdapterError::refused(
                 None,
@@ -118,15 +223,6 @@ impl BuzzJobEventsConfig {
                 format!(
                     "Invalid job_events Kubernetes namespace: {}",
                     self.namespace
-                ),
-            ));
-        }
-        if self.lifetime_secs == 0 || self.lifetime_secs > MAX_JOB_EVENT_LIFETIME_SECS {
-            return Err(AdapterError::refused(
-                None,
-                format!(
-                    "job_events lifetime_secs must be 1..={MAX_JOB_EVENT_LIFETIME_SECS}, got {}",
-                    self.lifetime_secs
                 ),
             ));
         }
@@ -242,6 +338,507 @@ pub fn is_valid_ws_relay_url(raw: &str) -> bool {
         && parsed.password().is_none()
         && parsed.query().is_none()
         && parsed.fragment().is_none()
+}
+
+/// Check whether `raw` is a clean `http://` or `https://` endpoint without embedded credentials,
+/// query parameters, or fragments.
+pub fn is_valid_http_url(raw: &str) -> bool {
+    if raw.len() > 2048 || raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
+const MAX_MANAGER_TOKEN_BYTES: usize = 4096;
+
+/// Scope identifiers for a direct sandbox manager job launch (`ScopeIds` wire format).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectJobScope {
+    pub kitchen: String,
+    pub run: String,
+    pub session: String,
+    pub attempt: String,
+    pub project: String,
+}
+
+/// Controller-trusted job-event payload for `POST /v1/jobs/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectJobEventsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Vec<String>>,
+    pub scope: DirectJobScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_token: Option<String>,
+    #[serde(default)]
+    pub allow_open_revision: bool,
+    #[serde(default = "default_job_event_isolated")]
+    pub isolated: bool,
+}
+
+/// Request body for `POST /v1/jobs/start` on `buzz-sandbox-manager`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectJobStartRequest {
+    pub developer: String,
+    pub agent_pubkey: String,
+    pub channel_id: String,
+    pub thread_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pubkey: Option<String>,
+    pub job_events: DirectJobEventsSpec,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Response body from `POST /v1/jobs/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectJobStartResponse {
+    pub ok: bool,
+    pub sandbox_name: String,
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+}
+
+/// Request body for `POST /v1/jobs/stop` on `buzz-sandbox-manager`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectJobStopRequest {
+    pub developer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_root: Option<String>,
+}
+
+/// Response body from `POST /v1/jobs/stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectJobStopResponse {
+    pub ok: bool,
+    pub sandbox_name: String,
+    pub namespace: String,
+    pub state: String,
+}
+
+/// Client for direct in-cluster `buzz-sandbox-manager` HTTP job lifecycle calls
+/// (`POST /v1/jobs/start` and `POST /v1/jobs/stop`).
+#[async_trait]
+pub trait DirectSandboxManagerClient: Send + Sync {
+    async fn start_job(&self, req: &DirectJobStartRequest)
+        -> AdapterResult<DirectJobStartResponse>;
+
+    async fn stop_job(&self, req: &DirectJobStopRequest) -> AdapterResult<DirectJobStopResponse>;
+}
+
+/// Reqwest-backed HTTP implementation of [`DirectSandboxManagerClient`] that
+/// reloads its rotating bearer token file on every call and fails closed on
+/// invalid inputs, non-2xx responses, or `ok != true`.
+#[derive(Debug, Clone)]
+pub struct HttpDirectSandboxManagerClient {
+    base_url: String,
+    token_file: PathBuf,
+    timeout: Duration,
+    http: reqwest::Client,
+}
+
+impl HttpDirectSandboxManagerClient {
+    pub fn new(base_url: &str, token_file: PathBuf, timeout: Duration) -> AdapterResult<Self> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if !is_valid_http_url(trimmed) {
+            return Err(AdapterError::refused(
+                None,
+                format!("Invalid sandbox_manager_url: {base_url}"),
+            ));
+        }
+        if token_file.as_os_str().is_empty() {
+            return Err(AdapterError::refused(
+                None,
+                "sandbox_manager_token_file must be a non-empty path",
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|err| {
+                AdapterError::unavailable(format!(
+                    "failed to build direct sandbox manager HTTP client: {err}"
+                ))
+            })?;
+        Ok(Self {
+            base_url: trimmed.to_owned(),
+            token_file,
+            timeout,
+            http,
+        })
+    }
+
+    async fn read_bearer_header(&self) -> AdapterResult<reqwest::header::HeaderValue> {
+        let path = self.token_file.clone();
+        let raw = tokio::task::spawn_blocking(move || read_bearer_token_file(&path))
+            .await
+            .map_err(|err| {
+                AdapterError::unavailable(format!(
+                    "failed to join sandbox manager token reader task: {err}"
+                ))
+            })??;
+        let mut header =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {raw}")).map_err(|_| {
+                AdapterError::refused(
+                    None,
+                    "sandbox_manager_token_file contains invalid header bytes",
+                )
+            })?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
+    fn validate_start_request(req: &DirectJobStartRequest) -> AdapterResult<()> {
+        if req.developer.trim().is_empty() || req.developer.chars().any(char::is_control) {
+            return Err(AdapterError::refused(
+                None,
+                "direct job start developer must be a non-empty printable string",
+            ));
+        }
+        if !is_hex64(&req.agent_pubkey) {
+            return Err(AdapterError::refused(
+                None,
+                "direct job start agent_pubkey must be 64 lowercase hex characters",
+            ));
+        }
+        if Uuid::parse_str(req.channel_id.trim()).is_err() {
+            return Err(AdapterError::refused(
+                None,
+                format!(
+                    "Invalid direct job start channel_id UUID: {}",
+                    req.channel_id
+                ),
+            ));
+        }
+        if !is_hex64(&req.thread_root) {
+            return Err(AdapterError::refused(
+                None,
+                "direct job start thread_root must be 64 lowercase hex characters",
+            ));
+        }
+        if let Some(ref relay) = req.relay_url {
+            if !is_valid_ws_relay_url(relay) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid direct job start relay_url: {relay}"),
+                ));
+            }
+        }
+        if let Some(ref owner_pk) = req.owner_pubkey {
+            if !is_hex64(owner_pk) {
+                return Err(AdapterError::refused(
+                    None,
+                    "direct job start owner_pubkey must be 64 lowercase hex characters",
+                ));
+            }
+        }
+        for (label, value) in [
+            ("kitchen", req.job_events.scope.kitchen.as_str()),
+            ("run", req.job_events.scope.run.as_str()),
+            ("session", req.job_events.scope.session.as_str()),
+            ("attempt", req.job_events.scope.attempt.as_str()),
+            ("project", req.job_events.scope.project.as_str()),
+        ] {
+            if !is_valid_scope_id(value) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid direct job start scope.{label}: {value}"),
+                ));
+            }
+        }
+        if let Some(ref repo) = req.job_events.repository {
+            if !is_valid_repository(repo) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid direct job start repository: {repo}"),
+                ));
+            }
+        }
+        if let Some(ref ingest) = req.job_events.ingest_url {
+            if !is_valid_http_url(ingest) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!("Invalid direct job start ingest_url: {ingest}"),
+                ));
+            }
+        }
+        let has_http_ingest = req
+            .job_events
+            .ingest_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && req
+                .job_events
+                .ingest_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let has_nostr_grant = req.job_events.owner.as_deref().is_some_and(is_hex64)
+            && req.job_events.grant.as_ref().is_some_and(|g| !g.is_empty());
+        if !has_http_ingest && !has_nostr_grant {
+            return Err(AdapterError::refused(
+                None,
+                "direct job start requires either (ingest_url + ingest_token) or (owner + grant)",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        operation: &str,
+        body: &Req,
+    ) -> AdapterResult<Resp> {
+        let auth = self.read_bearer_header().await?;
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    AdapterError::Timeout {
+                        operation: operation.to_owned(),
+                        timeout: self.timeout,
+                    }
+                } else {
+                    AdapterError::unavailable(format!("{operation} transport error: {err}"))
+                }
+            })?;
+        let status = resp.status();
+        let status_code = status.as_u16();
+        let raw_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let reason = serde_json::from_str::<Value>(&raw_body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| {
+                    let trimmed = raw_body.trim();
+                    if trimmed.is_empty() {
+                        format!("HTTP {status_code}")
+                    } else {
+                        trimmed.chars().take(256).collect()
+                    }
+                });
+            if status.is_server_error() || status_code == 408 || status_code == 429 {
+                return Err(AdapterError::unavailable_status(
+                    status_code,
+                    None,
+                    format!("{operation} failed with HTTP {status_code}: {reason}"),
+                ));
+            }
+            return Err(AdapterError::refused(
+                Some(status_code),
+                format!("{operation} refused with HTTP {status_code}: {reason}"),
+            ));
+        }
+        serde_json::from_str::<Resp>(&raw_body).map_err(|err| {
+            AdapterError::malformed(format!("invalid {operation} response JSON: {err}"))
+        })
+    }
+}
+
+fn read_bearer_token_file(path: &Path) -> AdapterResult<String> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        AdapterError::refused(
+            None,
+            format!(
+                "failed to read sandbox_manager_token_file {}: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    if bytes.len() > MAX_MANAGER_TOKEN_BYTES {
+        return Err(AdapterError::refused(
+            None,
+            format!(
+                "sandbox_manager_token_file {} exceeds {MAX_MANAGER_TOKEN_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        AdapterError::refused(
+            None,
+            format!(
+                "sandbox_manager_token_file {} is not valid UTF-8",
+                path.display()
+            ),
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AdapterError::refused(
+            None,
+            format!(
+                "sandbox_manager_token_file {} is empty or contains control characters",
+                path.display()
+            ),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[async_trait]
+impl DirectSandboxManagerClient for HttpDirectSandboxManagerClient {
+    async fn start_job(
+        &self,
+        req: &DirectJobStartRequest,
+    ) -> AdapterResult<DirectJobStartResponse> {
+        Self::validate_start_request(req)?;
+        let reply: DirectJobStartResponse = self
+            .post_json("/v1/jobs/start", "direct sandbox manager start_job", req)
+            .await?;
+        if !reply.ok || reply.sandbox_name.trim().is_empty() || reply.namespace.trim().is_empty() {
+            return Err(AdapterError::refused(
+                None,
+                "direct sandbox manager start_job did not confirm sandbox creation",
+            ));
+        }
+        Ok(reply)
+    }
+
+    async fn stop_job(&self, req: &DirectJobStopRequest) -> AdapterResult<DirectJobStopResponse> {
+        if req.developer.trim().is_empty() || req.developer.chars().any(char::is_control) {
+            return Err(AdapterError::refused(
+                None,
+                "direct job stop developer must be a non-empty printable string",
+            ));
+        }
+        let has_sandbox_name = req
+            .sandbox_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_thread_tuple = req
+            .channel_id
+            .as_deref()
+            .is_some_and(|c| Uuid::parse_str(c.trim()).is_ok())
+            && req.thread_root.as_deref().is_some_and(is_hex64);
+        if !has_sandbox_name && !has_thread_tuple {
+            return Err(AdapterError::refused(
+                None,
+                "direct job stop requires sandbox_name or (channel_id + thread_root)",
+            ));
+        }
+        let reply: DirectJobStopResponse = self
+            .post_json("/v1/jobs/stop", "direct sandbox manager stop_job", req)
+            .await?;
+        if !reply.ok {
+            return Err(AdapterError::refused(
+                None,
+                "direct sandbox manager stop_job did not confirm stop",
+            ));
+        }
+        Ok(reply)
+    }
+}
+
+/// In-memory recording mock of [`DirectSandboxManagerClient`] for unit and
+/// full-pipeline integration tests.
+#[derive(Debug, Default)]
+pub struct MockDirectSandboxManagerClient {
+    start_calls: Mutex<Vec<DirectJobStartRequest>>,
+    stop_calls: Mutex<Vec<DirectJobStopRequest>>,
+    fail_start_message: Mutex<Option<String>>,
+}
+
+impl MockDirectSandboxManagerClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fail_next_start(&self, message: impl Into<String>) {
+        *self
+            .fail_start_message
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(message.into());
+    }
+
+    pub fn start_calls(&self) -> Vec<DirectJobStartRequest> {
+        self.start_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn stop_calls(&self) -> Vec<DirectJobStopRequest> {
+        self.stop_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl DirectSandboxManagerClient for MockDirectSandboxManagerClient {
+    async fn start_job(
+        &self,
+        req: &DirectJobStartRequest,
+    ) -> AdapterResult<DirectJobStartResponse> {
+        HttpDirectSandboxManagerClient::validate_start_request(req)?;
+        if let Some(msg) = self
+            .fail_start_message
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            return Err(AdapterError::unavailable(msg));
+        }
+        let mut calls = self.start_calls.lock().unwrap_or_else(|p| p.into_inner());
+        let idx = calls.len() + 1;
+        calls.push(req.clone());
+        Ok(DirectJobStartResponse {
+            ok: true,
+            sandbox_name: format!("sandbox-{idx}"),
+            namespace: format!("buzz-agent-{}", req.developer),
+            pod_uid: Some(format!("pod-uid-{idx}")),
+        })
+    }
+
+    async fn stop_job(&self, req: &DirectJobStopRequest) -> AdapterResult<DirectJobStopResponse> {
+        self.stop_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req.clone());
+        Ok(DirectJobStopResponse {
+            ok: true,
+            sandbox_name: req
+                .sandbox_name
+                .clone()
+                .unwrap_or_else(|| "sandbox-1".to_owned()),
+            namespace: format!("buzz-agent-{}", req.developer),
+            state: "ended".to_owned(),
+        })
+    }
 }
 
 /// Issue a durable grant and bind the thread via `buzz-job-receiver bind`.
@@ -1775,8 +2372,35 @@ mod tests {
             lifetime_secs: 14400,
             isolated: true,
             timeout_secs: 60,
+            sandbox_manager_url: None,
+            sandbox_manager_token_file: None,
+            ingest_url: None,
+            developer: None,
         };
         assert!(base.validate().is_ok());
+        assert!(!base.uses_direct_sandbox_manager());
+
+        // Direct sandbox manager config validates fail-closed.
+        let direct: BuzzJobEventsConfig = serde_json::from_value(json!({
+            "sandbox_manager_url": "http://buzz-sandbox-manager.buzz-sandbox-manager.svc.cluster.local:8081",
+            "sandbox_manager_token_file": "/run/secrets/sandbox-manager/token",
+            "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events"
+        }))
+        .unwrap();
+        assert!(direct.uses_direct_sandbox_manager());
+        assert!(direct.validate().is_ok());
+
+        let mut missing_token = direct.clone();
+        missing_token.sandbox_manager_token_file = None;
+        assert!(missing_token.validate().is_err());
+
+        let mut missing_ingest = direct.clone();
+        missing_ingest.ingest_url = None;
+        assert!(missing_ingest.validate().is_err());
+
+        let mut bad_url = direct.clone();
+        bad_url.sandbox_manager_url = Some("ws://manager:8081".to_owned());
+        assert!(bad_url.validate().is_err());
 
         let mut bad_scheme = base.clone();
         bad_scheme.relay_url = "https://relay.example.com".to_owned();
@@ -1835,6 +2459,10 @@ mod tests {
             lifetime_secs: 7200,
             isolated: true,
             timeout_secs: 60,
+            sandbox_manager_url: None,
+            sandbox_manager_token_file: None,
+            ingest_url: None,
+            developer: None,
         };
         let cfg = BuzzConfig {
             cli_path: PathBuf::from("/usr/local/bin/buzz"),
@@ -1937,5 +2565,212 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("manager refused"));
         assert_eq!(fail_runner.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn direct_sandbox_manager_client_posts_exact_payload_rotates_token_and_fails_closed() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        #[derive(Clone, Default)]
+        struct ServerState {
+            expected_token: Arc<Mutex<String>>,
+            force_status: Arc<Mutex<Option<StatusCode>>>,
+            captured_starts: Arc<Mutex<Vec<(String, Value)>>>,
+            captured_stops: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+
+        async fn handle_start(
+            State(st): State<ServerState>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> (StatusCode, Json<Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            st.captured_starts
+                .lock()
+                .unwrap()
+                .push((auth.clone(), body));
+            if let Some(code) = *st.force_status.lock().unwrap() {
+                return (
+                    code,
+                    Json(json!({ "ok": false, "error": "forced failure" })),
+                );
+            }
+            let expected = format!("Bearer {}", st.expected_token.lock().unwrap());
+            if auth != expected {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "ok": false, "error": "invalid bearer token" })),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "sandbox_name": "sb-direct-1",
+                    "namespace": "buzz-agent-tee8z",
+                    "pod_uid": "uid-123"
+                })),
+            )
+        }
+
+        async fn handle_stop(
+            State(st): State<ServerState>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> (StatusCode, Json<Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            st.captured_stops.lock().unwrap().push((auth.clone(), body));
+            let expected = format!("Bearer {}", st.expected_token.lock().unwrap());
+            if auth != expected {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "ok": false, "error": "invalid bearer token" })),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "sandbox_name": "sb-direct-1",
+                    "namespace": "buzz-agent-tee8z",
+                    "state": "ended"
+                })),
+            )
+        }
+
+        let state = ServerState {
+            expected_token: Arc::new(Mutex::new("tok-v1".to_owned())),
+            ..Default::default()
+        };
+        let app = Router::new()
+            .route("/v1/jobs/start", post(handle_start))
+            .route("/v1/jobs/stop", post(handle_stop))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let token_file = tmp.path().join("manager.token");
+        std::fs::write(&token_file, "tok-v1\n").unwrap();
+
+        let client = HttpDirectSandboxManagerClient::new(
+            &format!("http://{addr}"),
+            token_file.clone(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let channel_id = Uuid::new_v4().to_string();
+        let req = DirectJobStartRequest {
+            developer: "tee8z".to_owned(),
+            agent_pubkey: "a".repeat(64),
+            channel_id: channel_id.clone(),
+            thread_root: "b".repeat(64),
+            relay_url: Some("wss://relay.example.com".to_owned()),
+            auth_tag: None,
+            owner_pubkey: Some("2".repeat(64)),
+            job_events: DirectJobEventsSpec {
+                owner: None,
+                grant: None,
+                scope: DirectJobScope {
+                    kitchen: "kitchen-1".to_owned(),
+                    run: "run-1".to_owned(),
+                    session: "sess-1".to_owned(),
+                    attempt: "1".to_owned(),
+                    project: "acme-widget".to_owned(),
+                },
+                repository: Some("acme/widget".to_owned()),
+                ingest_url: Some(
+                    "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events"
+                        .to_owned(),
+                ),
+                ingest_token: Some("oue_scoped_token_1".to_owned()),
+                allow_open_revision: false,
+                isolated: true,
+            },
+            env: BTreeMap::new(),
+        };
+
+        let started = client.start_job(&req).await.unwrap();
+        assert!(started.ok);
+        assert_eq!(started.sandbox_name, "sb-direct-1");
+        assert_eq!(started.namespace, "buzz-agent-tee8z");
+        assert_eq!(started.pod_uid.as_deref(), Some("uid-123"));
+
+        {
+            let starts = state.captured_starts.lock().unwrap();
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0].0, "Bearer tok-v1");
+            let payload = &starts[0].1;
+            assert_eq!(payload["developer"], "tee8z");
+            assert_eq!(payload["agent_pubkey"], "a".repeat(64));
+            assert_eq!(payload["channel_id"], channel_id);
+            assert_eq!(payload["thread_root"], "b".repeat(64));
+            assert_eq!(payload["job_events"]["scope"]["kitchen"], "kitchen-1");
+            assert_eq!(payload["job_events"]["scope"]["run"], "run-1");
+            assert_eq!(payload["job_events"]["scope"]["attempt"], "1");
+            assert_eq!(payload["job_events"]["repository"], "acme/widget");
+            assert_eq!(
+                payload["job_events"]["ingest_url"],
+                "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events"
+            );
+            assert_eq!(payload["job_events"]["ingest_token"], "oue_scoped_token_1");
+            assert_eq!(payload["job_events"]["allow_open_revision"], false);
+            assert_eq!(payload["job_events"]["isolated"], true);
+            assert!(payload["job_events"].get("owner").is_none());
+            assert!(payload["job_events"].get("grant").is_none());
+        }
+
+        // Rotate token file on disk and verify stop_job reloads it per call.
+        *state.expected_token.lock().unwrap() = "tok-v2".to_owned();
+        std::fs::write(&token_file, "tok-v2\n").unwrap();
+        let stopped = client
+            .stop_job(&DirectJobStopRequest {
+                developer: "tee8z".to_owned(),
+                sandbox_name: Some("sb-direct-1".to_owned()),
+                agent_pubkey: Some("a".repeat(64)),
+                channel_id: Some(channel_id.clone()),
+                thread_root: Some("b".repeat(64)),
+            })
+            .await
+            .unwrap();
+        assert!(stopped.ok);
+        assert_eq!(stopped.state, "ended");
+        assert_eq!(state.captured_stops.lock().unwrap()[0].0, "Bearer tok-v2");
+
+        // 401 fails closed as Refused (non-retryable).
+        std::fs::write(&token_file, "wrong-token\n").unwrap();
+        let err_401 = client.start_job(&req).await.unwrap_err();
+        assert!(
+            err_401.is_refused(),
+            "expected refused on 401, got {err_401}"
+        );
+        assert_eq!(err_401.status_code(), Some(401));
+
+        // 500 fails closed as Unavailable (retryable).
+        std::fs::write(&token_file, "tok-v2\n").unwrap();
+        *state.force_status.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+        let err_500 = client.start_job(&req).await.unwrap_err();
+        assert!(
+            err_500.is_retryable(),
+            "expected unavailable on 500, got {err_500}"
+        );
+        assert_eq!(err_500.status_code(), Some(500));
+
+        server_task.abort();
     }
 }

@@ -16,10 +16,36 @@ use order_up_db::controller_events::ObserverScope;
 #[derive(Debug, Clone)]
 pub struct VerifiedHost(pub String);
 
-/// Marker inserted into request extensions when `POST /api/v1/events` presents a
-/// verified scoped observer bearer token.
+/// Marker inserted into request extensions when `POST /api/v1/events` or
+/// `POST /api/v1/job-events` presents a verified scoped observer bearer token.
 #[derive(Debug, Clone)]
 pub struct VerifiedObserverScope(pub ObserverScope);
+
+/// Rejection returned when a handler requires a verified scoped observer bearer token.
+#[derive(Debug)]
+pub struct ObserverAuthRejection;
+
+impl IntoResponse for ObserverAuthRejection {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid observer bearer token\n",
+        )
+            .into_response()
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for VerifiedObserverScope {
+    type Rejection = ObserverAuthRejection;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<VerifiedObserverScope>()
+            .cloned()
+            .ok_or(ObserverAuthRejection)
+    }
+}
 
 /// Caller identity for `POST /api/v1/events`: either a scoped observer token or the
 /// loopback owner.

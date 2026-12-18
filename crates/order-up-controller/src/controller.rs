@@ -458,6 +458,7 @@ pub struct Controller {
     eval_run_semaphore: Arc<Semaphore>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
     job_binds: Arc<crate::job_events::PendingJobBindStore>,
+    direct_sandbox_manager: Option<Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
     /// Present only when `land_dry_run` is enabled; shared across ticks so the
     /// one-simulated-landing budget survives between Land Queue ticks.
     land_dry_run_github: Option<Arc<crate::land_dry_run::DryRunGitHub>>,
@@ -657,6 +658,15 @@ impl Controller {
                 crate::land_dry_run::DryRunOptions::default(),
             ))
         });
+        let direct_sandbox_manager = deps.config.job_events.as_ref().and_then(|je| {
+            match crate::job_events::build_direct_sandbox_manager_client(je) {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to initialize direct sandbox manager client");
+                    None
+                }
+            }
+        });
         Self {
             land_dry_run_github,
             review_authority: None,
@@ -705,6 +715,7 @@ impl Controller {
             eval_run_semaphore: Arc::new(Semaphore::new(1)),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
+            direct_sandbox_manager,
             wake: Arc::new(Notify::new()),
         }
     }
@@ -921,6 +932,16 @@ impl Controller {
         self
     }
 
+    /// Inject a custom [`order_up_adapters::buzz::DirectSandboxManagerClient`]
+    /// (for tests or custom direct `POST /v1/jobs/start` transports).
+    pub fn with_direct_sandbox_manager(
+        mut self,
+        client: Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>,
+    ) -> Self {
+        self.direct_sandbox_manager = Some(client);
+        self
+    }
+
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
             hosted_assignment_lock: self.hosted_assignment_lock.clone(),
@@ -938,6 +959,7 @@ impl Controller {
             enforce_signing: self.deps.enforce_signing,
             enforce_secret_scan: self.deps.enforce_secret_scan,
             job_binds: Arc::clone(&self.job_binds),
+            direct_sandbox_manager: self.direct_sandbox_manager.clone(),
             wake: Arc::clone(&self.wake),
         }
     }

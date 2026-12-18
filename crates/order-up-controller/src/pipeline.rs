@@ -514,6 +514,8 @@ pub struct PipelineContext {
     pub enforce_signing: bool,
     pub enforce_secret_scan: bool,
     pub(crate) job_binds: Arc<crate::job_events::PendingJobBindStore>,
+    pub(crate) direct_sandbox_manager:
+        Option<Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
     pub(crate) wake: Arc<Notify>,
 }
 
@@ -2389,50 +2391,132 @@ impl PipelineContext {
             .await
             .ok()
             .flatten();
-        let pending_job_bind_nonce = if self.config.job_events.is_some()
-            && self.config.buzz.is_none()
+        let (pending_job_bind_nonce, direct_job_stop) = if self.config.buzz.is_none()
             && self.config.runtime == order_up_core::config::RuntimeMode::Remote
         {
-            let Some(ref kid) = kitchen_id else {
-                bail!("job_events enabled but kitchen_identity is not initialized");
-            };
-            let (agent_pubkey, channel_id) =
-                crate::job_events::resolve_buzz_paseo_agent(&self.config, &actor.provider)?;
-            let project = order_up_adapters::buzz::sanitize_scope_project(
-                Some(run.target_id.as_str()),
-                &profile.repository,
-            );
-            if self
-                .config
-                .job_events
-                .as_ref()
-                .is_some_and(|job| job.isolated)
-            {
-                prompt.push_str(r#"
+            if let Some(ref je) = self.config.job_events {
+                let Some(ref kid) = kitchen_id else {
+                    bail!("job_events enabled but kitchen_identity is not initialized");
+                };
+                let (agent_pubkey, channel_id) =
+                    crate::job_events::resolve_buzz_paseo_agent(&self.config, &actor.provider)?;
+                let project = order_up_adapters::buzz::sanitize_scope_project(
+                    Some(run.target_id.as_str()),
+                    &profile.repository,
+                );
+                if je.isolated {
+                    prompt.push_str(r#"
 
 For isolated jobs, check `buzz-job-git status` first. When available, use it for all GitHub work. The shell cannot read signing keys, GitHub tokens or relay credentials. Do not seek credentials, change permissions or bypass the helper. Use a writable temporary directory for HOME and build caches if needed.
 Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then cd into DIR. For an existing Order Up draft specified by the task, add `--pr NUMBER` to status, checkout and publish. Confirm the repository, branch and head before editing.
 Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Reply here through the harness. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
+                }
+                if je.uses_direct_sandbox_manager() {
+                    let Some(ref manager) = self.direct_sandbox_manager else {
+                        bail!("job_events.sandbox_manager_url is set but direct sandbox manager client is unavailable");
+                    };
+                    let Some(ingest_url) = je
+                        .ingest_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                    else {
+                        bail!("job_events.sandbox_manager_url requires job_events.ingest_url");
+                    };
+                    let minted = self
+                        .db
+                        .mint_observer_token(
+                            order_up_db::controller_events::Observer::Gate,
+                            profile.repository.clone(),
+                            Some(run.id.clone()),
+                        )
+                        .await
+                        .context("mint scoped observer token for direct sandbox manager launch")?;
+                    // Only enable open-PR revision when revising an existing controller-owned
+                    // PR on `order-up/*`; never allow it on initial draft creation.
+                    let allow_open_revision =
+                        run.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                            && Self::run_branch_name(run).starts_with("order-up/");
+                    let developer = je
+                        .developer
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(self.config.owner.as_str())
+                        .to_owned();
+                    let thread_root = crate::job_events::direct_job_thread_root(
+                        &run.id,
+                        run.attempt,
+                        session_uuid,
+                        coder_resume_target
+                            .as_ref()
+                            .map(|r| r.buzz_thread_root.as_str()),
+                    );
+                    let start_req = order_up_adapters::buzz::DirectJobStartRequest {
+                        developer: developer.clone(),
+                        agent_pubkey: agent_pubkey.clone(),
+                        channel_id: channel_id.clone(),
+                        thread_root: thread_root.clone(),
+                        relay_url: (!je.relay_url.trim().is_empty()).then(|| je.relay_url.clone()),
+                        auth_tag: None,
+                        owner_pubkey: (!je.chat_owner_pubkey.trim().is_empty())
+                            .then(|| je.chat_owner_pubkey.clone()),
+                        job_events: order_up_adapters::buzz::DirectJobEventsSpec {
+                            owner: None,
+                            grant: None,
+                            scope: order_up_adapters::buzz::DirectJobScope {
+                                kitchen: kid.clone(),
+                                run: run.id.clone(),
+                                session: session_uuid.to_string(),
+                                attempt: run.attempt.to_string(),
+                                project,
+                            },
+                            repository: Some(profile.repository.clone()),
+                            ingest_url: Some(ingest_url.to_owned()),
+                            ingest_token: Some(minted.token),
+                            allow_open_revision,
+                            isolated: je.isolated,
+                        },
+                        env: BTreeMap::new(),
+                    };
+                    let started = manager
+                        .start_job(&start_req)
+                        .await
+                        .context("direct buzz-sandbox-manager start_job failed")?;
+                    (
+                        None,
+                        Some(order_up_adapters::buzz::DirectJobStopRequest {
+                            developer,
+                            sandbox_name: Some(started.sandbox_name),
+                            agent_pubkey: Some(agent_pubkey),
+                            channel_id: Some(channel_id),
+                            thread_root: Some(thread_root),
+                        }),
+                    )
+                } else {
+                    let nonce = self
+                        .job_binds
+                        .register(crate::job_events::PendingJobBind::new(
+                            agent_pubkey,
+                            channel_id,
+                            kid.clone(),
+                            run.id.clone(),
+                            run.attempt as u32,
+                            session_uuid.to_string(),
+                            profile.repository.clone(),
+                            project,
+                        ))?;
+                    prompt = format!(
+                        "{}\n{prompt}",
+                        order_up_adapters::buzz::format_job_bind_marker(&nonce)
+                    );
+                    (Some(nonce), None)
+                }
+            } else {
+                (None, None)
             }
-            let nonce = self
-                .job_binds
-                .register(crate::job_events::PendingJobBind::new(
-                    agent_pubkey,
-                    channel_id,
-                    kid.clone(),
-                    run.id.clone(),
-                    run.attempt as u32,
-                    session_uuid.to_string(),
-                    profile.repository.clone(),
-                    project,
-                ))?;
-            prompt = format!(
-                "{}\n{prompt}",
-                order_up_adapters::buzz::format_job_bind_marker(&nonce)
-            );
-            Some(nonce)
         } else {
-            None
+            (None, None)
         };
         let _ = self
             .db
@@ -2499,6 +2583,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     _ => {
                         if let Some(ref nonce) = pending_job_bind_nonce {
                             self.job_binds.cancel(nonce);
+                        }
+                        if let (Some(ref stop_req), Some(ref manager)) =
+                            (&direct_job_stop, &self.direct_sandbox_manager)
+                        {
+                            let _ = manager.stop_job(stop_req).await;
                         }
                         let _ = self
                             .db

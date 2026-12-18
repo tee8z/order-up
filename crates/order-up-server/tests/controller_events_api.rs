@@ -1043,3 +1043,227 @@ async fn timeline_keeps_gate_times_and_slot_assignment_across_repository_filters
     }
     close_writer(writer).await;
 }
+
+#[tokio::test]
+async fn direct_job_events_endpoint_authenticates_authorizes_commits_and_deduplicates() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&db_path, tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+
+    // Mint a `gate`-scoped observer token for `tee8z/order-up` and `run-direct-1`.
+    let (status, minted) = send(
+        &app,
+        post_owner_json(
+            "/api/v1/events/tokens",
+            &json!({
+                "observer": "gate",
+                "repo": "tee8z/order-up",
+                "run_id": "run-direct-1",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "minted={minted}");
+    let gate_token = minted["token"].as_str().unwrap().to_owned();
+
+    // Also mint a `verifier`-scoped token to verify observer role enforcement.
+    let (status, verifier_minted) = send(
+        &app,
+        post_owner_json(
+            "/api/v1/events/tokens",
+            &json!({
+                "observer": "verifier",
+                "repo": "tee8z/order-up",
+                "run_id": "run-direct-1",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let verifier_token = verifier_minted["token"].as_str().unwrap().to_owned();
+
+    let valid_batch = json!({
+        "events": [
+            {
+                "scope": {
+                    "kitchen": kid,
+                    "run": "run-direct-1",
+                    "session": "sess-1",
+                    "attempt": "1",
+                    "repository": "tee8z/order-up",
+                    "project": "order-up"
+                },
+                "seq": 0,
+                "kind": "runner_result",
+                "payload": {
+                    "kind": "runner_result",
+                    "runner": "cargo-test",
+                    "outcome": "passed",
+                    "duration_ms": 420
+                },
+                "observed_at": "2026-12-18T12:00:00Z"
+            },
+            {
+                "scope": {
+                    "kitchen": kid,
+                    "run": "run-direct-1",
+                    "session": "sess-1",
+                    "attempt": 1,
+                    "project": "order-up"
+                },
+                "seq": 1,
+                "kind": "work_split",
+                "payload": {
+                    "observed_ms": 120,
+                    "managed_ms": 420,
+                    "idle_ms": 30
+                },
+                "observed_at": 1_766_059_201
+            }
+        ]
+    });
+
+    // 1. Missing Authorization header -> 401 Unauthorized (even with X-Order-Up-Local).
+    let (status, _) = send(&app, post_owner_json("/api/v1/job-events", &valid_batch)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong/unknown bearer token -> 401 Unauthorized.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            "oue_not_a_real_token",
+            &valid_batch,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. Wrong run_id -> 403 Forbidden.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &gate_token,
+            &json!({
+                "events": [{
+                    "scope": {
+                        "kitchen": kid,
+                        "run": "run-other",
+                        "session": "sess-1",
+                        "attempt": "1",
+                        "repository": "tee8z/order-up",
+                        "project": "order-up"
+                    },
+                    "seq": 0,
+                    "kind": "work_split",
+                    "payload": { "observed_ms": 10, "managed_ms": 20, "idle_ms": 5 },
+                    "observed_at": "2026-12-18T12:00:00Z"
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. Wrong repository -> 403 Forbidden.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &gate_token,
+            &json!({
+                "events": [{
+                    "scope": {
+                        "kitchen": kid,
+                        "run": "run-direct-1",
+                        "session": "sess-1",
+                        "attempt": "1",
+                        "repository": "tee8z/other-repo",
+                        "project": "other-repo"
+                    },
+                    "seq": 0,
+                    "kind": "work_split",
+                    "payload": { "observed_ms": 10, "managed_ms": 20, "idle_ms": 5 },
+                    "observed_at": "2026-12-18T12:00:00Z"
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 5. Wrong observer role (`verifier` token) -> 403 Forbidden.
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &verifier_token,
+            &valid_batch,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Confirm ZERO writes occurred across all rejected requests.
+    let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM controller_events")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(count_before, 0);
+
+    // 6. Valid scoped bearer token commits both job_observation rows.
+    let (status, ack1) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &gate_token,
+            &valid_batch,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ack1={ack1}");
+    assert_eq!(ack1["ok"], true);
+    assert_eq!(ack1["accepted"], 2);
+    assert_eq!(ack1["deduplicated"], 0);
+    assert_eq!(ack1["acked_seqs"], json!([0, 1]));
+
+    // 7. Replaying the same batch deduplicates cleanly by `(observer, source_event_id)`.
+    let (status, ack2) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &gate_token,
+            &valid_batch,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ack2={ack2}");
+    assert_eq!(ack2["ok"], true);
+    assert_eq!(ack2["accepted"], 0);
+    assert_eq!(ack2["deduplicated"], 2);
+    assert_eq!(ack2["acked_seqs"], json!([0, 1]));
+
+    // 8. Verify committed rows are aggregated by job_observations without touching verification_receipts.
+    let totals = order_up_db::controller_events::summarize_job_observation_totals(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(totals.runner_results_total, 1);
+    assert_eq!(totals.runners.len(), 1);
+    assert_eq!(totals.runners[0].runner, "cargo-test");
+    assert_eq!(totals.runners[0].outcome, "passed");
+    assert_eq!(totals.runners[0].duration_ms, 420);
+    assert_eq!(totals.work_split_samples, 1);
+    assert_eq!(totals.work_split_observed_ms, 120);
+    assert_eq!(totals.work_split_managed_ms, 420);
+    assert_eq!(totals.work_split_idle_ms, 30);
+
+    close_writer(writer).await;
+}
