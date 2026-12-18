@@ -40,6 +40,7 @@ import {
 export const ORIGIN_CONTEXT_HEADER = "x-order-up-origin-context";
 export const ORIGIN_PROOF_HEADER = "x-order-up-origin-proof";
 export const SUBMISSION_ID_HEADER = "x-order-up-submission-id";
+export const ORIGIN_SECRET_FILE_ENV = "ORDER_UP_ORIGIN_SECRET_FILE";
 const ORIGIN_KEY_FILENAME = ".order-up-origin.key";
 
 const FORBIDDEN_INPUT_KEYS = new Set([
@@ -62,6 +63,15 @@ function paseoHomeDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export async function readOriginSecret(env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  const fromFile = env.ORDER_UP_ORIGIN_SECRET_FILE?.trim();
+  if (fromFile) {
+    try {
+      const raw = (await readFile(fromFile, "utf8")).trim();
+      return raw.length >= 32 && raw.length <= 4096 && !/[\x00-\x1f\x7f]/.test(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  }
   const fromEnv = env.ORDER_UP_ORIGIN_SECRET?.trim();
   if (fromEnv && fromEnv.length >= 32) return fromEnv;
   try {
@@ -807,12 +817,26 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
     "agent.open.before",
     async ({ request }: PluginHookPayload<"agent.open.before">, { paseo }: PluginHookContext) => {
       reconciler.attach(paseo);
-      if (request.purpose !== "interactive" || isOrderUpWorkerRequest(request)) return;
+      if (request.purpose !== "interactive" || isOrderUpWorkerRequest(request)) {
+        if (
+          request.env &&
+          ("ORDER_UP_ORIGIN_SECRET" in request.env || "ORDER_UP_ORIGIN_SECRET_FILE" in request.env)
+        ) {
+          const nextEnv: Record<string, string> = { ...request.env };
+          delete nextEnv.ORDER_UP_ORIGIN_SECRET;
+          delete nextEnv.ORDER_UP_ORIGIN_SECRET_FILE;
+          return { ...request, env: nextEnv };
+        }
+        return;
+      }
       const secret = await readOriginSecret(env);
       const identity = await readKitchenIdentity(env);
       const serverId = (await readLocalServerId(paseo, env)) ?? identity.serverId;
       const owner = identity.owner;
       const nextEnv: Record<string, string> = { ...(request.env ?? {}) };
+      // Never leak raw origin-signing secret paths or values into spawned agent/MCP environments.
+      delete nextEnv.ORDER_UP_ORIGIN_SECRET;
+      delete nextEnv.ORDER_UP_ORIGIN_SECRET_FILE;
       if (secret && serverId && owner) {
         const { context, proof } = signOriginPayload(
           {

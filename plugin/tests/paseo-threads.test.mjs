@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { register } from "node:module";
 
 register("./ts-resolve.mjs", import.meta.url);
@@ -12,7 +15,9 @@ const {
   resolvePlainReplyTarget,
 } = await import("../shared/paseo-threads.ts");
 const {
+  readOriginSecret,
   reconcileBoundRunSnapshot,
+  registerPaseoThreads,
   signOriginPayload,
 } = await import("../server/paseo-threads.ts");
 
@@ -247,5 +252,142 @@ test("resolvePlainReplyTarget disambiguates single vs multiple pending questions
   assert.equal(ambig.kind, "ambiguous");
   if (ambig.kind === "ambiguous") {
     assert.equal(ambig.candidates.length, 2);
+  }
+});
+
+test("readOriginSecret prefers ORDER_UP_ORIGIN_SECRET_FILE and fails closed without falling back", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "order-up-origin-secret-"));
+  try {
+    const homeKey = join(dir, ".order-up-origin.key");
+    writeFileSync(homeKey, `${"b".repeat(64)}\n`);
+    const secretFile = join(dir, "origin.key");
+    const shared = "c".repeat(64);
+    writeFileSync(secretFile, `${shared}\n`);
+
+    const loaded = await readOriginSecret({
+      PASEO_HOME: dir,
+      ORDER_UP_ORIGIN_SECRET: "d".repeat(64),
+      ORDER_UP_ORIGIN_SECRET_FILE: secretFile,
+    });
+    assert.equal(loaded, shared);
+
+    // Missing configured secret file fails closed (no fallback to env or PASEO_HOME).
+    const missing = await readOriginSecret({
+      PASEO_HOME: dir,
+      ORDER_UP_ORIGIN_SECRET: "d".repeat(64),
+      ORDER_UP_ORIGIN_SECRET_FILE: join(dir, "does-not-exist.key"),
+    });
+    assert.equal(missing, null);
+
+    // Too-short configured secret file fails closed.
+    const shortFile = join(dir, "short.key");
+    writeFileSync(shortFile, "short\n");
+    const shortRes = await readOriginSecret({
+      PASEO_HOME: dir,
+      ORDER_UP_ORIGIN_SECRET: "d".repeat(64),
+      ORDER_UP_ORIGIN_SECRET_FILE: shortFile,
+    });
+    assert.equal(shortRes, null);
+
+    // Embedded control char or >4096-byte secret file fails closed.
+    const ctrlFile = join(dir, "ctrl.key");
+    writeFileSync(ctrlFile, `${"a".repeat(32)}\n${"b".repeat(32)}\n`);
+    assert.equal(await readOriginSecret({ ORDER_UP_ORIGIN_SECRET_FILE: ctrlFile }), null);
+    const bigFile = join(dir, "big.key");
+    writeFileSync(bigFile, "x".repeat(4097));
+    assert.equal(await readOriginSecret({ ORDER_UP_ORIGIN_SECRET_FILE: bigFile }), null);
+
+    // Empty/whitespace ORDER_UP_ORIGIN_SECRET_FILE falls back to env, then PASEO_HOME.
+    assert.equal(
+      await readOriginSecret({
+        PASEO_HOME: dir,
+        ORDER_UP_ORIGIN_SECRET: "d".repeat(64),
+        ORDER_UP_ORIGIN_SECRET_FILE: "   ",
+      }),
+      "d".repeat(64),
+    );
+    assert.equal(
+      await readOriginSecret({ PASEO_HOME: dir, ORDER_UP_ORIGIN_SECRET_FILE: "" }),
+      "b".repeat(64),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent.open.before signs with ORDER_UP_ORIGIN_SECRET_FILE and strips secret vars from agent env", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "order-up-origin-hook-"));
+  try {
+    const secretFile = join(dir, "origin.key");
+    const shared = "f".repeat(64);
+    writeFileSync(secretFile, `${shared}\n`);
+
+    const hooks = new Map();
+    const fakeServer = {
+      handle() {},
+      addHook(name, fn) {
+        hooks.set(name, fn);
+        return () => hooks.delete(name);
+      },
+    };
+    const cleanup = registerPaseoThreads(fakeServer, {
+      PASEO_HOME: join(dir, "empty-daemon-home"),
+      PASEO_SERVER_ID: "srv_hosted_separate_1",
+      ORDER_UP_OWNER: "tee8z",
+      ORDER_UP_SERVER_API: "http://127.0.0.1:1",
+      ORDER_UP_ORIGIN_SECRET_FILE: secretFile,
+      ORDER_UP_PASEO_AGENT_TOOLS: "0",
+    });
+    try {
+      const openHook = hooks.get("agent.open.before");
+      assert.equal(typeof openHook, "function");
+      const res = await openHook(
+        {
+          request: {
+            purpose: "interactive",
+            agentId: "33333333-3333-4333-8333-333333333333",
+            workspaceId: "wks_hosted",
+            env: {
+              KEEP_ME: "1",
+              ORDER_UP_ORIGIN_SECRET: "leaked-env-secret",
+              ORDER_UP_ORIGIN_SECRET_FILE: secretFile,
+            },
+          },
+        },
+        { paseo: { hosts: { async list() { return { self: { serverId: "srv_hosted_separate_1" } }; } } } },
+      );
+      assert.equal(res.env.KEEP_ME, "1");
+      assert.equal(res.env.ORDER_UP_ORIGIN_SECRET, undefined);
+      assert.equal(res.env.ORDER_UP_ORIGIN_SECRET_FILE, undefined);
+      assert.equal(res.env.PASEO_SERVER_ID, "srv_hosted_separate_1");
+      assert.ok(res.env.ORDER_UP_ORIGIN_CONTEXT);
+      assert.match(res.env.ORDER_UP_ORIGIN_PROOF, /^[0-9a-f]{64}$/);
+      assert.notEqual(res.env.ORDER_UP_ORIGIN_PROOF, shared);
+
+      // Background/worker sessions never receive origin signing secrets or proofs.
+      const workerRes = await openHook(
+        {
+          request: {
+            purpose: "interactive",
+            background: true,
+            agentId: "44444444-4444-4444-8444-444444444444",
+            env: {
+              KEEP_ME: "1",
+              ORDER_UP_ORIGIN_SECRET: "leaked-worker-secret",
+              ORDER_UP_ORIGIN_SECRET_FILE: secretFile,
+            },
+          },
+        },
+        { paseo: {} },
+      );
+      assert.equal(workerRes.env.KEEP_ME, "1");
+      assert.equal(workerRes.env.ORDER_UP_ORIGIN_SECRET, undefined);
+      assert.equal(workerRes.env.ORDER_UP_ORIGIN_SECRET_FILE, undefined);
+      assert.equal(workerRes.env.ORDER_UP_ORIGIN_PROOF, undefined);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
