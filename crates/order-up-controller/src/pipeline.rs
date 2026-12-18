@@ -1818,6 +1818,16 @@ impl PipelineContext {
         // assignment write together, leaving Paseo calls outside the lock.
         let hosted =
             self.is_remote_runtime() && agent_policy.adapter_name(&actor.provider) == "paseo-buzz";
+        // Read external occupancy outside the assignment lock. This is only
+        // a preference and never authorizes a launch.
+        let claude_active = if hosted && self.config.job_events.is_some() && prefs.coder.is_none() {
+            match &self.sandbox_control {
+                Some(client) => client.claude_runner_active().await.unwrap_or(false),
+                None => false,
+            }
+        } else {
+            false
+        };
         let assignment_guard = if hosted {
             Some(self.hosted_assignment_lock.lock().await)
         } else {
@@ -1825,18 +1835,14 @@ impl PipelineContext {
         };
         if hosted && prefs.coder.is_none() {
             let busy = self.db.occupied_coder_providers().await?;
-            if busy.contains(&actor.provider) {
-                let idle = available
-                    .iter()
-                    .filter(|p| !busy.contains(p) && agent_policy.adapter_name(p) == "paseo-buzz")
-                    .cloned()
-                    .collect();
-                // Workers may support concurrency. Keep the configured choice if
-                // no other eligible worker is idle.
-                actor = agent_policy
-                    .select_coder(&prefs, &idle, &cooldowns)
-                    .unwrap_or(actor);
-            }
+            actor = agent_policy.prefer_idle_coder(
+                actor,
+                &prefs,
+                &available,
+                &cooldowns,
+                &busy,
+                claude_active,
+            );
         }
 
         let session_uuid = Uuid::new_v4();
@@ -2295,6 +2301,18 @@ impl PipelineContext {
                 Some(run.target_id.as_str()),
                 &profile.repository,
             );
+            if self
+                .config
+                .job_events
+                .as_ref()
+                .is_some_and(|job| job.isolated)
+            {
+                prompt.push_str(r#"
+
+For isolated jobs, check `buzz-job-git status` first. When available, use it for all GitHub work. The shell cannot read signing keys, GitHub tokens or relay credentials. Do not seek credentials, change permissions or bypass the helper. Use a writable temporary directory for HOME and build caches if needed.
+Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then cd into DIR. For an existing Order Up draft specified by the task, add `--pr NUMBER` to status, checkout and publish. Confirm the repository, branch and head before editing.
+Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Reply here through the harness. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
+            }
             let nonce = self
                 .job_binds
                 .register(crate::job_events::PendingJobBind::new(
@@ -2563,6 +2581,25 @@ impl PipelineContext {
             self.db
                 .update_coding_session_agent(run.id.clone(), run.attempt, agent_id.to_string())
                 .await?;
+        }
+        if status == "subscription_busy" && self.is_remote_runtime() {
+            self.ingest_coder_attempt_events(run, agent_id, true).await;
+            self.db
+                .update_worker_session_by_agent(
+                    run.id.clone(),
+                    run.attempt,
+                    "implement".to_owned(),
+                    agent_id.to_string(),
+                    "failed".to_owned(),
+                    Some("subscription_busy".to_owned()),
+                )
+                .await?;
+            self.db.record_run_event(RecordRunEventRequest {
+                run_id: run.id.clone(), stage: "needs_you".to_owned(),
+                summary: format!("{} did not start. Another thread reserved the Claude subscription. Wait for it to finish or select a different provider.", session.provider),
+                stamp: None, notice: Some("subscription_busy".to_owned()), emit_outbox: true,
+            }).await?;
+            return Ok(());
         }
         if status == "error" {
             self.ingest_coder_attempt_events(run, agent_id, true).await;

@@ -1623,6 +1623,41 @@ impl AgentPolicy {
         }
     }
 
+    /// Prefer a different vendor while a Claude runner is claimed. Another
+    /// account may still be free, so leave final admission to the manager.
+    pub(crate) fn prefer_idle_coder(
+        &self,
+        actor: AgentActor,
+        prefs: &AgentPreferences,
+        available: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        busy: &[String],
+        claude_active: bool,
+    ) -> AgentActor {
+        if prefs.coder.is_some() {
+            return actor;
+        }
+        let claude = |p: &str| self.model_family(p) == Some("anthropic");
+        let claimed = claude_active || busy.iter().any(|p| claude(p));
+        if !(busy.contains(&actor.provider) || claimed && claude(&actor.provider)) {
+            return actor;
+        }
+        let candidates = |idle: bool, avoid_claude: bool| {
+            let eligible = available
+                .iter()
+                .filter(|p| self.adapter_name(p) == "paseo-buzz")
+                .filter(|p| !idle || !busy.contains(p))
+                .filter(|p| !avoid_claude || !claude(p))
+                .cloned()
+                .collect();
+            self.select_coder(prefs, &eligible, cooldowns)
+        };
+        candidates(true, claimed)
+            .or_else(|_| candidates(false, claimed))
+            .or_else(|_| candidates(true, false))
+            .unwrap_or(actor)
+    }
+
     /// Select the highest-priority available coder not in cooldown or disabled.
     pub fn select_coder(
         &self,
@@ -2327,6 +2362,38 @@ review_model = "gemini-2.5-pro"
         assert_eq!(rev.provider, "kitchen-antigravity");
         assert_eq!(rev.model, "gemini-4-carbon");
         assert_eq!(ind, ReviewIndependence::OtherProvider);
+    }
+
+    #[test]
+    fn occupied_subscription_prefers_an_eligible_alternative_without_overriding_pins() {
+        let roster = r#"[{"id":"one","label":"Claude"},{"id":"two","label":"Claude"},{"id":"three","label":"Codex"}]"#;
+        let policy = parse_buzz_paseo_agents_policy(roster, &BTreeMap::new()).unwrap();
+        let mut prefs = policy.effective_preferences(None);
+        let available = policy.enrolled.iter().cloned().collect();
+        let cooldowns = BTreeSet::new();
+        let chosen = policy.select_coder(&prefs, &available, &cooldowns).unwrap();
+        let pick = |p: &AgentPreferences, busy: &[String], active, down: &BTreeSet<String>| {
+            policy
+                .prefer_idle_coder(chosen.clone(), p, &available, down, busy, active)
+                .provider
+        };
+        assert_eq!(pick(&prefs, &[], false, &cooldowns), "one");
+        assert_eq!(pick(&prefs, &["one".into()], false, &cooldowns), "three");
+        assert_eq!(pick(&prefs, &[], true, &cooldowns), "three");
+        assert_eq!(
+            pick(
+                &prefs,
+                &["one".into()],
+                true,
+                &BTreeSet::from(["three".into()])
+            ),
+            "two"
+        );
+        prefs.disabled.push("three".into());
+        assert_eq!(pick(&prefs, &[], true, &cooldowns), "one");
+        prefs.disabled.clear();
+        prefs.coder = Some("one".into());
+        assert_eq!(pick(&prefs, &[], true, &cooldowns), "one");
     }
 
     #[test]

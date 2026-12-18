@@ -39,6 +39,18 @@ log snapshots do not extend it. Local coding sessions keep their original deadli
 After local checks and publication, workers should return the result while
 Order Up tracks external CI.
 
+## Isolated job delivery
+
+For hosted jobs with isolated reporting, the worker can use `buzz-job-git` on images configured for the controller and project.
+The helper checks out a shallow copy and publishes the staged tree through the provider's signing process.
+For an existing Order Up draft, use the same `--pr NUMBER` on status, checkout and publish.
+Keep the token, signing key and relay identity out of the tools shell.
+A successful publish reports the verified branch, full commit and draft URL. Order Up checks that result independently.
+
+When the manager supplies model families and a Claude account is already in use, automatic placement prefers another eligible vendor.
+Explicit pins and disabled providers still apply. The manager makes the final admission decision.
+An exact subscription refusal on an otherwise unanswered turn requires attention. It does not trigger another request for a report or a credential cooldown.
+
 ## Missing hosted coding reports
 
 A worker can finish its turn with a progress update while its tests continue.
