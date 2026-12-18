@@ -1,6 +1,21 @@
 # Paseo plugin
 
-Install `plugin/` in Paseo (`>=0.17.3 <0.22.0`). The plugin ID is `lific-inbox`.
+Install `plugin/` in Paseo. The plugin ID is `lific-inbox`.
+The daemon range is `>=0.17.3 <0.22.0`. Apps can update independently from `>=0.17.3`.
+Paseo 0.19 and later use `requirements.app` for the client bundle.
+Earlier apps use the daemon range.
+
+Daemons before 0.19 reject the `app` key. For these hosts, install a copy with only the daemon range.
+Run from the repository root and use the printed directory as the plugin source.
+
+```sh
+mkdir -p "$HOME/.local/share/order-up"
+legacy=$(mktemp -d "$HOME/.local/share/order-up/plugin.XXXXXXXX")
+cp -R plugin/index.* plugin/client plugin/server plugin/shared plugin/OVERVIEW.md "$legacy/"
+jq 'del(.requirements.app)' plugin/paseo-plugin.json > "$legacy/paseo-plugin.json"
+printf '%s\n' "$legacy"
+```
+
 Set `ORDER_UP_SERVER_API=http://127.0.0.1:8741` on the daemon. Give each connected host a distinct `ORDER_UP_HOST_ALIAS`.
 See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fleet.md) for activity across hosts.
 

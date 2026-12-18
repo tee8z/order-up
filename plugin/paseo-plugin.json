@@ -3,6 +3,7 @@
   "name": "order up",
   "description": "Plan work, answer blockers, and follow verified changes across your projects without leaving Paseo.",
   "requirements": {
-    "paseo": ">=0.17.3 <0.22.0"
+    "paseo": ">=0.17.3 <0.22.0",
+    "app": ">=0.17.3"
   }
 }
