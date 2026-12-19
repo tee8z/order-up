@@ -158,6 +158,62 @@ impl AdvisorPolicy {
     }
 }
 
+/// Review execution mode for one routing profile inside a benchmark matrix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    /// Fresh independent reviewer session (default).
+    #[default]
+    Independent,
+    /// Dedicated read-only self-introspection turn using the coder's own provider/model.
+    SelfIntrospection,
+    /// Skip review for this profile (baseline or trivial-change control).
+    None,
+}
+
+impl ReviewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Independent => "independent",
+            Self::SelfIntrospection => "self_introspection",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Difficulty tier prior for balancing benchmark suites across task complexity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDifficulty {
+    Easy,
+    Medium,
+    Hard,
+}
+
+impl TaskDifficulty {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Easy => "easy",
+            Self::Medium => "medium",
+            Self::Hard => "hard",
+        }
+    }
+}
+
+fn default_rubric_weight() -> u32 {
+    1
+}
+
+/// Weighted qualitative criterion graded by the optional rubric LLM-as-a-judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RubricCriterion {
+    pub id: String,
+    pub description: String,
+    #[serde(default = "default_rubric_weight")]
+    pub weight: u32,
+}
+
 /// One matrix entry comparing either a solo `(coder, prompt_version)` baseline or a
 /// multi-tier topology `(coder, advisor, advisor_policy, recon, prompt_version)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +232,8 @@ pub struct RoutingProfile {
     pub recon: Option<ModelTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<ModelTier>,
+    #[serde(default)]
+    pub review_mode: ReviewMode,
 }
 
 impl RoutingProfile {
@@ -254,6 +312,12 @@ impl RoutingProfile {
             recon.validate_read_only(&format!("profile `{}`.recon", self.id))?;
         }
         if let Some(ref reviewer) = self.reviewer {
+            ensure!(
+                self.review_mode == ReviewMode::Independent,
+                "profile `{}` sets reviewer while review_mode is `{}`",
+                self.id,
+                self.review_mode.as_str()
+            );
             reviewer.validate_read_only(&format!("profile `{}`.reviewer", self.id))?;
         }
         Ok(())
@@ -297,7 +361,7 @@ fn default_true() -> bool {
 }
 
 /// Suite-wide execution defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuiteDefaults {
     #[serde(default = "default_max_attempts")]
@@ -314,6 +378,13 @@ pub struct SuiteDefaults {
     pub run_review: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<ModelTier>,
+    /// Optional read-only LLM-as-a-judge tier that scores task rubrics (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<ModelTier>,
+    /// Optional minimum weighted correctness score (`0.0..=1.0`) required to mark a verified
+    /// trial as `Passed` when `judge` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_correctness_score: Option<f64>,
 }
 
 impl Default for SuiteDefaults {
@@ -326,6 +397,8 @@ impl Default for SuiteDefaults {
             verifier_phase: default_verifier_phase(),
             run_review: true,
             reviewer: None,
+            judge: None,
+            min_correctness_score: None,
         }
     }
 }
@@ -356,12 +429,25 @@ impl SuiteDefaults {
         if let Some(ref reviewer) = self.reviewer {
             reviewer.validate_read_only("defaults.reviewer")?;
         }
+        if let Some(ref judge) = self.judge {
+            judge.validate_read_only("defaults.judge")?;
+        }
+        if let Some(min_score) = self.min_correctness_score {
+            ensure!(
+                self.judge.is_some(),
+                "defaults.min_correctness_score requires defaults.judge to be configured"
+            );
+            ensure!(
+                min_score.is_finite() && (0.0..=1.0).contains(&min_score),
+                "defaults.min_correctness_score must be a finite number in 0.0..=1.0, got `{min_score}`"
+            );
+        }
         Ok(())
     }
 }
 
 /// Benchmark suite manifest (`benchmarks/<suite-slug>/suite.{yaml,toml}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuiteSpec {
     pub version: u32,
@@ -399,6 +485,18 @@ pub struct TaskSpec {
     pub expected_stages: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<TaskDifficulty>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rubric: Vec<RubricCriterion>,
 }
 
 impl TaskSpec {
@@ -416,6 +514,23 @@ impl TaskSpec {
             "task `{}` has multiple starting_refs without a `base` key",
             self.slug
         )
+    }
+
+    /// Returns explicit `rubric` criteria when defined, or derives equal-weight criteria from
+    /// `success_criteria` so the optional LLM-as-a-judge always has concrete items to grade.
+    pub fn effective_rubric(&self) -> Vec<RubricCriterion> {
+        if !self.rubric.is_empty() {
+            return self.rubric.clone();
+        }
+        self.success_criteria
+            .iter()
+            .enumerate()
+            .map(|(idx, desc)| RubricCriterion {
+                id: format!("criterion-{}", idx + 1),
+                description: desc.clone(),
+                weight: 1,
+            })
+            .collect()
     }
 
     pub fn validate(&self, expected_slug: Option<&str>) -> Result<()> {
@@ -474,6 +589,45 @@ impl TaskSpec {
             ensure!(
                 !criterion.trim().is_empty(),
                 "task `{}` success_criteria[{idx}] cannot be empty",
+                self.slug
+            );
+        }
+        for (idx, area) in self.areas.iter().enumerate() {
+            ensure!(
+                !area.trim().is_empty(),
+                "task `{}` areas[{idx}] cannot be empty",
+                self.slug
+            );
+        }
+        if let Some(ref kind) = self.kind {
+            ensure!(
+                !kind.trim().is_empty(),
+                "task `{}` kind cannot be empty when set",
+                self.slug
+            );
+        }
+        let mut seen_rubric_ids = BTreeSet::new();
+        for (idx, item) in self.rubric.iter().enumerate() {
+            ensure!(
+                is_valid_slug(&item.id),
+                "task `{}` rubric[{idx}].id `{}` must be a lowercase slug",
+                self.slug,
+                item.id
+            );
+            ensure!(
+                seen_rubric_ids.insert(item.id.clone()),
+                "task `{}` has duplicate rubric criterion id `{}`",
+                self.slug,
+                item.id
+            );
+            ensure!(
+                !item.description.trim().is_empty(),
+                "task `{}` rubric[{idx}].description cannot be empty",
+                self.slug
+            );
+            ensure!(
+                item.weight > 0,
+                "task `{}` rubric[{idx}].weight must be > 0",
                 self.slug
             );
         }
@@ -867,6 +1021,7 @@ base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }),
             recon: None,
             reviewer: None,
+            review_mode: ReviewMode::Independent,
         };
         let err = unknown_adv.validate(Some(&policy)).unwrap_err().to_string();
         assert!(err.contains("could not be resolved"), "unexpected: {err}");
@@ -888,11 +1043,101 @@ base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             advisor_policy: None,
             recon: None,
             reviewer: None,
+            review_mode: ReviewMode::Independent,
         };
         let err = writable_adv
             .validate(Some(&policy))
             .unwrap_err()
             .to_string();
         assert!(err.contains("read-only mode"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn validates_review_mode_judge_defaults_and_task_rubric_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let suite_dir = tmp.path().join("eval-v2-fields");
+        std::fs::create_dir_all(suite_dir.join("tasks")).unwrap();
+        std::fs::write(
+            suite_dir.join("suite.yaml"),
+            r#"
+version: 1
+slug: eval-v2-fields
+name: Eval Fields Suite
+tasks:
+  - t1
+profiles:
+  - id: self-check
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    prompt_version: implement-v2
+    review_mode: self_introspection
+  - id: no-review
+    coder:
+      provider: codex
+      model: gpt-6.2-sol
+    prompt_version: implement-v2
+    review_mode: none
+defaults:
+  judge:
+    provider: codex
+    model: gpt-6.2-astra
+  min_correctness_score: 0.75
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            suite_dir.join("tasks/t1.yaml"),
+            r#"
+version: 1
+slug: t1
+title: Sample mined task
+difficulty: hard
+areas:
+  - controller
+  - db
+kind: bugfix
+source_pr: "https://github.com/example/order-up/pull/42"
+starting_refs:
+  base: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+instructions: Fix retry race condition.
+success_criteria:
+  - Prevents duplicate claim
+rubric:
+  - id: atomic-claim
+    description: Claim transition uses a single atomic update
+    weight: 2
+  - id: regression-test
+    description: Adds a unit test reproducing concurrent claims
+    weight: 1
+"#,
+        )
+        .unwrap();
+
+        let loaded =
+            LoadedSuite::load(&suite_dir, None).expect("valid suite with rubric & review modes");
+        assert_eq!(
+            loaded.spec.profiles[0].review_mode,
+            ReviewMode::SelfIntrospection
+        );
+        assert_eq!(loaded.spec.profiles[1].review_mode, ReviewMode::None);
+        assert_eq!(loaded.spec.defaults.min_correctness_score, Some(0.75));
+        assert_eq!(loaded.tasks[0].difficulty, Some(TaskDifficulty::Hard));
+        assert_eq!(loaded.tasks[0].areas, vec!["controller", "db"]);
+        assert_eq!(loaded.tasks[0].effective_rubric().len(), 2);
+
+        // Rejects reviewer override when review_mode is not independent.
+        let mut bad_profile = loaded.spec.profiles[0].clone();
+        bad_profile.reviewer = Some(ModelTier {
+            provider: "codex".into(),
+            model: "gpt-6.2-astra".into(),
+            mode: None,
+        });
+        assert!(bad_profile.validate(None).is_err());
+
+        // Rejects min_correctness_score without defaults.judge.
+        let mut bad_defaults = loaded.spec.defaults.clone();
+        bad_defaults.judge = None;
+        assert!(bad_defaults.validate().is_err());
     }
 }

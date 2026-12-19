@@ -6,14 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use super::spec::{AdvisorCheckpoint, ModelTier, RoutingProfile};
 
-/// Token usage counters recovered from Paseo session logs (when reported by the provider).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Token usage and USD cost counters recovered from Paseo session metadata/logs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
 }
 
 impl TokenUsage {
@@ -23,6 +25,7 @@ impl TokenUsage {
             && self.cache_read_tokens == 0
             && self.cache_write_tokens == 0
             && self.total_tokens == 0
+            && !(self.cost_usd.is_finite() && self.cost_usd > 0.0)
     }
 
     pub fn add_assign(&mut self, other: &Self) {
@@ -35,6 +38,9 @@ impl TokenUsage {
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        if other.cost_usd.is_finite() && other.cost_usd > 0.0 {
+            self.cost_usd += other.cost_usd;
+        }
     }
 
     pub fn normalized_total(&self) -> u64 {
@@ -50,7 +56,7 @@ impl TokenUsage {
 }
 
 /// Telemetry for one pre-coding recon tier run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReconRecord {
     pub provider: String,
     pub model: String,
@@ -63,7 +69,7 @@ pub struct ReconRecord {
 }
 
 /// Telemetry for one bounded advisor consultation during a trial.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorCallRecord {
     pub checkpoint: AdvisorCheckpoint,
     pub attempt: u8,
@@ -80,7 +86,7 @@ pub struct AdvisorCallRecord {
 }
 
 /// Telemetry for one coder + verification attempt inside a trial.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     pub attempt: u8,
     pub coding_elapsed_ms: u128,
@@ -111,8 +117,8 @@ pub enum AttemptOutcome {
     VerifierError,
 }
 
-/// Structured independent review summary for a verified candidate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Structured review summary for a verified candidate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewSummary {
     pub provider: String,
     pub model: String,
@@ -127,12 +133,55 @@ pub struct ReviewSummary {
     pub tokens: Option<TokenUsage>,
 }
 
+/// Qualitative grade assigned to one rubric criterion by the optional LLM-as-a-judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RubricGrade {
+    Pass,
+    Partial,
+    Fail,
+}
+
+impl RubricGrade {
+    pub fn score(self) -> f64 {
+        match self {
+            Self::Pass => 1.0,
+            Self::Partial => 0.5,
+            Self::Fail => 0.0,
+        }
+    }
+}
+
+/// Graded result for one criterion in a task rubric.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RubricCriterionResult {
+    pub id: String,
+    pub weight: u32,
+    pub grade: RubricGrade,
+    pub rationale: String,
+}
+
+/// Structured LLM-as-a-judge rubric grading summary for a verified candidate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgeSummary {
+    pub provider: String,
+    pub model: String,
+    /// Weighted score in `0.0..=1.0`, computed deterministically by the controller.
+    pub correctness_score: f64,
+    pub summary: String,
+    pub criteria: Vec<RubricCriterionResult>,
+    pub elapsed_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TokenUsage>,
+}
+
 /// Terminal status of one `(task, profile, repeat)` benchmark trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrialStatus {
     Passed,
     VerifiedReviewHeld,
+    VerifiedJudgeFailed,
     FailedVerification,
     NeedsOwner,
     NoChanges,
@@ -146,16 +195,21 @@ impl TrialStatus {
     }
 
     pub fn is_verified(self) -> bool {
-        matches!(self, Self::Passed | Self::VerifiedReviewHeld)
+        matches!(
+            self,
+            Self::Passed | Self::VerifiedReviewHeld | Self::VerifiedJudgeFailed
+        )
     }
 }
 
 /// Complete record for one `(task, profile, repeat)` replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrialRecord {
     pub task: String,
     pub profile: String,
     pub topology: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_mode: Option<String>,
     pub repeat: usize,
     pub base_sha: String,
     pub status: TrialStatus,
@@ -167,6 +221,8 @@ pub struct TrialRecord {
     pub advisor_unstuck_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeSummary>,
     pub total_elapsed_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -179,6 +235,8 @@ pub struct TrialRecord {
 pub struct ProfileSummary {
     pub profile_id: String,
     pub topology: String,
+    #[serde(default)]
+    pub review_mode: String,
     pub coder: ModelTier,
     pub prompt_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +249,8 @@ pub struct ProfileSummary {
     pub review_passes: usize,
     pub pass_rate: f64,
     pub verification_pass_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_correctness_score: Option<f64>,
     pub needs_owner_count: usize,
     pub no_changes_count: usize,
     pub integrity_violations_count: usize,
@@ -201,6 +261,8 @@ pub struct ProfileSummary {
     pub mean_verification_ms: u128,
     pub p50_verification_ms: u128,
     pub mean_review_ms: u128,
+    #[serde(default)]
+    pub mean_judge_ms: u128,
     pub mean_total_ms: u128,
     pub coder_tokens: TokenUsage,
     pub recon_calls: usize,
@@ -216,6 +278,12 @@ pub struct ProfileSummary {
     pub review_repeat_violations: usize,
     pub review_deterministic_candidates: usize,
     pub review_tokens: TokenUsage,
+    #[serde(default)]
+    pub judge_tokens: TokenUsage,
+    #[serde(default)]
+    pub total_cost_usd: f64,
+    #[serde(default)]
+    pub mean_cost_usd: f64,
 }
 
 /// Top-level JSON report emitted by `order-up benchmark run`.
@@ -261,7 +329,8 @@ impl BenchmarkReport {
         }
     }
 
-    /// Render a concise Markdown comparison table across routing profiles.
+    /// Render a concise Markdown comparison table across routing profiles showing
+    /// correctness, latency, and cost axes side-by-side.
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
@@ -273,14 +342,17 @@ impl BenchmarkReport {
             self.verifier_phase, self.run_review, self.max_attempts, self.repeats
         ));
         out.push_str(
-            "| Profile | Topology | Coder | Prompt | Pass | Verified | Mean Att | Verif p50 (ms) | Advisor Calls (Unstuck) | Total Tokens | Review Verdicts |\n",
+            "| Profile | Topology | Review Mode | Coder | Prompt | Pass | Verified | Correctness | Mean Att | Mean Latency | Verif p50 (ms) | Advisor Calls (Unstuck) | Total Tokens | Cost (USD) | Review Verdicts |\n",
         );
-        out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        out.push_str(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        );
         for s in &self.summaries {
             let total_tokens = s.coder_tokens.normalized_total()
                 + s.recon_tokens.normalized_total()
                 + s.advisor_tokens.normalized_total()
-                + s.review_tokens.normalized_total();
+                + s.review_tokens.normalized_total()
+                + s.judge_tokens.normalized_total();
             let verdicts = if s.review_verdicts.is_empty() {
                 "—".to_owned()
             } else {
@@ -290,10 +362,20 @@ impl BenchmarkReport {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let correctness = match s.mean_correctness_score {
+                Some(score) => format!("{:.0}%", score * 100.0),
+                None => "—".to_owned(),
+            };
+            let cost = if s.total_cost_usd.is_finite() && s.total_cost_usd > 0.0 {
+                format!("${:.4} (${:.4}/trial)", s.total_cost_usd, s.mean_cost_usd)
+            } else {
+                "—".to_owned()
+            };
             out.push_str(&format!(
-                "| `{}` | `{}` | `{}/{}` | `{}` | {}/{} ({:.0}%) | {}/{} ({:.0}%) | {:.2} | {} | {} ({}) | {} | {} |\n",
+                "| `{}` | `{}` | `{}` | `{}/{}` | `{}` | {}/{} ({:.0}%) | {}/{} ({:.0}%) | {} | {:.2} | {} | {} | {} ({}) | {} | {} | {} |\n",
                 s.profile_id,
                 s.topology,
+                s.review_mode,
                 s.coder.provider,
                 s.coder.model,
                 s.prompt_version,
@@ -303,15 +385,29 @@ impl BenchmarkReport {
                 s.verified_passes,
                 s.trials_total,
                 s.verification_pass_rate * 100.0,
+                correctness,
                 s.mean_attempts,
+                format_latency_ms(s.mean_total_ms),
                 s.p50_verification_ms,
                 s.advisor_calls,
                 s.advisor_unstuck_retries,
                 total_tokens,
+                cost,
                 verdicts,
             ));
         }
         out
+    }
+}
+
+fn format_latency_ms(ms: u128) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
     }
 }
 
@@ -335,6 +431,9 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
     let mut verification_samples: Vec<u128> = Vec::new();
     let mut total_review_ms = 0u128;
     let mut review_count = 0usize;
+    let mut total_judge_ms = 0u128;
+    let mut judge_count = 0usize;
+    let mut correctness_sum = 0.0_f64;
     let mut total_elapsed_ms = 0u128;
 
     let mut coder_tokens = TokenUsage::default();
@@ -352,6 +451,7 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
     let mut review_repeat_violations = 0usize;
     let mut review_deterministic_candidates = 0usize;
     let mut review_tokens = TokenUsage::default();
+    let mut judge_tokens = TokenUsage::default();
 
     for trial in &trials {
         if trial.status.is_overall_pass() {
@@ -367,6 +467,7 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
             TrialStatus::Error => errors_count += 1,
             TrialStatus::Passed
             | TrialStatus::VerifiedReviewHeld
+            | TrialStatus::VerifiedJudgeFailed
             | TrialStatus::FailedVerification => {}
         }
 
@@ -424,6 +525,17 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
                 review_tokens.add_assign(tok);
             }
         }
+
+        if let Some(ref judge) = trial.judge {
+            judge_count += 1;
+            total_judge_ms += judge.elapsed_ms;
+            if judge.correctness_score.is_finite() {
+                correctness_sum += judge.correctness_score.clamp(0.0, 1.0);
+            }
+            if let Some(ref tok) = judge.tokens {
+                judge_tokens.add_assign(tok);
+            }
+        }
     }
 
     let mean_verification_ms = if verification_samples.is_empty() {
@@ -448,10 +560,31 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
     } else {
         total_attempts as f64 / trials_total as f64
     };
+    let mean_correctness_score = if judge_count == 0 {
+        None
+    } else {
+        Some(correctness_sum / judge_count as f64)
+    };
+    let total_cost_usd = [
+        coder_tokens.cost_usd,
+        recon_tokens.cost_usd,
+        advisor_tokens.cost_usd,
+        review_tokens.cost_usd,
+        judge_tokens.cost_usd,
+    ]
+    .into_iter()
+    .filter(|c| c.is_finite() && *c > 0.0)
+    .sum::<f64>();
+    let mean_cost_usd = if trials_total == 0 {
+        0.0
+    } else {
+        total_cost_usd / trials_total as f64
+    };
 
     ProfileSummary {
         profile_id: profile.id.clone(),
         topology: profile.topology_label().to_owned(),
+        review_mode: profile.review_mode.as_str().to_owned(),
         coder: profile.coder.clone(),
         prompt_version: profile.prompt_version.clone(),
         advisor: profile.advisor.clone(),
@@ -462,6 +595,7 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
         review_passes,
         pass_rate,
         verification_pass_rate,
+        mean_correctness_score,
         needs_owner_count,
         no_changes_count,
         integrity_violations_count,
@@ -479,6 +613,11 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
             0
         } else {
             total_review_ms / review_count as u128
+        },
+        mean_judge_ms: if judge_count == 0 {
+            0
+        } else {
+            total_judge_ms / judge_count as u128
         },
         mean_total_ms: if trials_total == 0 {
             0
@@ -499,6 +638,9 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
         review_repeat_violations,
         review_deterministic_candidates,
         review_tokens,
+        judge_tokens,
+        total_cost_usd,
+        mean_cost_usd,
     }
 }
 
@@ -518,6 +660,7 @@ fn median_u128(samples: &mut [u128]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::benchmark::spec::ReviewMode;
 
     #[test]
     fn summarizes_profile_metrics_and_renders_markdown() {
@@ -538,11 +681,13 @@ mod tests {
             advisor_policy: None,
             recon: None,
             reviewer: None,
+            review_mode: ReviewMode::Independent,
         };
         let trial = TrialRecord {
             task: "t1".into(),
             profile: "sonnet-codex-advisor".into(),
             topology: "coder+advisor".into(),
+            review_mode: Some("independent".into()),
             repeat: 1,
             base_sha: "a".repeat(40),
             status: TrialStatus::Passed,
@@ -554,6 +699,7 @@ mod tests {
                         input_tokens: 1000,
                         output_tokens: 200,
                         total_tokens: 1200,
+                        cost_usd: 0.12,
                         ..Default::default()
                     }),
                     verification_elapsed_ms: 400,
@@ -571,6 +717,7 @@ mod tests {
                         input_tokens: 900,
                         output_tokens: 150,
                         total_tokens: 1050,
+                        cost_usd: 0.10,
                         ..Default::default()
                     }),
                     verification_elapsed_ms: 600,
@@ -593,6 +740,7 @@ mod tests {
                     input_tokens: 400,
                     output_tokens: 100,
                     total_tokens: 500,
+                    cost_usd: 0.05,
                     ..Default::default()
                 }),
                 succeeded: true,
@@ -610,7 +758,33 @@ mod tests {
                 repeat_violations_count: 0,
                 deterministic_check_candidates_count: 0,
                 elapsed_ms: 700,
-                tokens: None,
+                tokens: Some(TokenUsage {
+                    input_tokens: 200,
+                    output_tokens: 50,
+                    total_tokens: 250,
+                    cost_usd: 0.03,
+                    ..Default::default()
+                }),
+            }),
+            judge: Some(JudgeSummary {
+                provider: "kitchen-codex".into(),
+                model: "gpt-6.2-astra".into(),
+                correctness_score: 0.875,
+                summary: "Satisfies core requirements".into(),
+                criteria: vec![RubricCriterionResult {
+                    id: "c1".into(),
+                    weight: 1,
+                    grade: RubricGrade::Pass,
+                    rationale: "Clean fix".into(),
+                }],
+                elapsed_ms: 300,
+                tokens: Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    total_tokens: 140,
+                    cost_usd: 0.02,
+                    ..Default::default()
+                }),
             }),
             total_elapsed_ms: 4000,
             error: None,
@@ -634,9 +808,15 @@ mod tests {
         assert_eq!(s.advisor_unstuck_retries, 1);
         assert_eq!(s.p50_verification_ms, 500);
         assert_eq!(s.coder_tokens.total_tokens, 2250);
+        assert!((s.total_cost_usd - 0.32).abs() < 1e-9);
+        assert!((s.mean_cost_usd - 0.32).abs() < 1e-9);
+        assert_eq!(s.mean_correctness_score, Some(0.875));
         let md = report.render_markdown();
         assert!(md.contains("sonnet-codex-advisor"));
         assert!(md.contains("1/1 (100%)"));
+        assert!(md.contains("88%"));
+        assert!(md.contains("4.0s"));
+        assert!(md.contains("$0.3200"));
         assert!(md.contains("1 (1)"));
     }
 }

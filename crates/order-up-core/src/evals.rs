@@ -261,6 +261,12 @@ pub struct BenchmarkTaskCatalogEntry {
     pub base_sha: String,
     pub prompt_summary: String,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// Self-explaining summary of one routing profile / topology inside a benchmark suite.
@@ -280,6 +286,8 @@ pub struct BenchmarkProfileCatalogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recon_model: Option<String>,
     pub prompt_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_mode: Option<String>,
 }
 
 /// Self-explaining catalog description of one pinned-SHA benchmark suite.

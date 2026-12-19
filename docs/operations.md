@@ -568,6 +568,38 @@ Review the findings for relevance because matching a line alone cannot establish
 Compare rates within the same suite and case selection. This measures reviewer behavior on synthetic diffs.
 It does not run the planner, restore a checkpoint, execute candidate code or test the verifier itself.
 
+## Run pinned-SHA pipeline benchmarks
+
+Use `order-up benchmark` to compare models, routing topologies, review modes, and prompts on historical commits.
+Each trial initializes an isolated Git repository that fetches only the ancestry of `starting_refs.base` with no remotes or tags.
+Commits and tags created after `base` do not exist in the trial checkout.
+
+Validate a suite offline before running live trials:
+
+```sh
+order-up benchmark validate benchmarks/order-up-core --repo /path/to/order-up
+order-up benchmark run benchmarks/order-up-core --repo /path/to/order-up --dry-run
+```
+
+Each `RoutingProfile` in `suite.yaml` supports a `review_mode` field to compare review architectures in one matrix:
+
+| `review_mode` | Behavior |
+| --- | --- |
+| `independent` (default) | Runs a fresh reviewer session using `reviewer` or `agents.toml` cross-family selection. |
+| `self_introspection` | Runs a read-only self-review pass using the coder's own provider and model. |
+| `none` | Skips review for that profile (for example, as a baseline or trivial-change control). |
+
+Production review floors and `auto_bounds` auto-merge rules remain unchanged by benchmark `review_mode` settings.
+
+To score qualitative output quality alongside static verification, set `defaults.judge` to a read-only `ModelTier` in `suite.yaml`.
+The judge grades each task's `rubric` criteria (or derives equal-weight criteria from `success_criteria`) as `pass` (`1.0`), `partial` (`0.5`), or `fail` (`0.0`).
+The controller computes the weighted `correctness_score` and treats omitted criteria as `fail`.
+Set `defaults.min_correctness_score` (in `0.0..=1.0`) to mark verified trials below that threshold as `verified_judge_failed`.
+Reports summarize pass rate, mean correctness, mean total latency, token totals, and USD cost (`cost_usd`) per profile.
+
+To expand a suite from merged pull requests and Order Up run history, install and run the `mine-eval-candidates` skill from `tee8z/agent-skills`.
+Store candidate pools outside the repository (such as `~/.eval-sets/<suite>/`) and select 10 to 20 tasks across `difficulty` tiers (`easy`, `medium`, `hard`) and `areas`.
+
 ## Capacity and wakeups
 
 Without `--jobs`, lab-gate assigns the same fraction of online CPUs as the
