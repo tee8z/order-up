@@ -46,8 +46,9 @@ Small first-attempt tasks skip pre-coding recon by default.
 Retries (`attempt > 1`), tasks with at least 600 trimmed instruction characters, and opt-in policies (`run_on_small_first_attempt = true`) still run recon.
 
 **Direct job start and telemetry.** When `job_events.sandbox_manager_url`, `job_events.sandbox_manager_token_file`, and `job_events.ingest_url` are set, Order Up starts coding sandboxes through `POST /v1/jobs/start` and stops failed launches through `POST /v1/jobs/stop`.
+The start happens in the `/api/v1/job-events/bind-thread` callback, on the real thread root, before the bridge publishes the mention.
 Sandboxes post structured observations directly to `POST /api/v1/job-events` using a per-launch `VerifiedObserverScope` bearer token.
-This direct path eliminates `<!-- order-up-bind -->` markers, `/api/v1/job-events/bind-thread`, `buzz-job-receiver bind`, and the in-cluster `buzz-job-receiver serve` sidecar.
+This direct path eliminates `buzz-job-receiver bind` and the in-cluster `buzz-job-receiver serve` sidecar.
 When `sandbox_manager_url` is omitted, Order Up keeps the legacy bind and relay fallback.
 
 **Direct delivery flow.**
@@ -55,7 +56,8 @@ When `sandbox_manager_url` is omitted, Order Up keeps the legacy bind and relay 
 ```mermaid
 flowchart LR
     Enqueue["enqueue_run / RPC"] --> Wake["Controller Notify wakeup"]
-    Wake --> Start["POST /v1/jobs/start"]
+    Wake --> Bind["Bridge bind-thread callback"]
+    Bind --> Start["POST /v1/jobs/start"]
     Start --> Sandbox["Buzz coding sandbox"]
     Sandbox -->|"Bearer token · dedup job-event:run:attempt:seq"| Events["POST /api/v1/job-events"]
     Sandbox -->|"Push & draft PR on head SHA"| Join{"Parallel on exact head SHA"}
@@ -83,7 +85,7 @@ After [setup](#package-the-image), try this request in Paseo using the `demo` ta
 > Hand this task to Order Up for target `demo`. Add local setup steps to README.md and open a pull request.
 
 1. **Hand off the task.** The assistant calls `order_up_write` with `enqueue_run`. The RPC wakes `Controller::serve_with_lock` via `Notify` without requiring a tracker issue.
-2. **Start the coding sandbox.** Order Up skips recon on short first attempts. When direct job events are enabled, it calls `POST /v1/jobs/start` before launching the coding session. The Buzz agent edits the repository, pushes a branch, and opens a draft PR.
+2. **Start the coding sandbox.** Order Up skips recon on short first attempts. When direct job events are enabled, it calls `POST /v1/jobs/start` when the bridge binds the coding session's thread, before the bridge publishes the mention. The Buzz agent edits the repository, pushes a branch, and opens a draft PR.
 3. **Verify and review in parallel.** On standard remote `ForgeCi` runs, Order Up polls GitHub checks and runs cross-family review concurrently on the exact `head` SHA.
    - `RemoteCiVerifierConfig` waits 10 seconds (`initial_grace_period`) before failing on empty checks. It polls every 3 seconds and backs off to 10 seconds after 60 seconds.
    - Both CI and independent review must pass on identical `(run, attempt, head, tree)` before advancing.
@@ -202,7 +204,7 @@ Omit the `buzz` block when using Paseo providers. Adding it selects the [direct 
 
 ### Direct sandbox-manager job start and HTTP job events
 
-To eliminate the in-cluster `buzz-job-receiver` sidecar and relay bind round-trips, configure `job_events` with `sandbox_manager_url`, `sandbox_manager_token_file`, and `ingest_url`.
+To eliminate the in-cluster `buzz-job-receiver` sidecar and `buzz-job-receiver bind`, configure `job_events` with `sandbox_manager_url`, `sandbox_manager_token_file`, and `ingest_url`.
 
 ```json
 {
@@ -231,18 +233,21 @@ The manager bearer token and the scoped `ingest_token` authenticate every launch
 When `sandbox_manager_url` is set, Order Up executes this direct flow:
 
 1. Before launching the coding session, Order Up mints a per-launch `Observer::Gate` bearer token scoped to the target repository and run.
-2. Order Up posts `DirectJobStartRequest` to `POST /v1/jobs/start` with the scope, `ingest_url`, and minted `ingest_token`.
-3. Order Up sets `allow_open_revision = true` only when revising an existing controller-owned PR on an `order-up/*` branch. Initial draft creation always sends `allow_open_revision = false`.
-4. If launching the coding session fails, Order Up calls `POST /v1/jobs/stop` to tear down the sandbox.
-5. The sandbox posts batches of up to 256 `job_observation` events to `POST /api/v1/job-events` with `Authorization: Bearer <token>`.
-6. `order-up-server` resolves the bearer token into `VerifiedObserverScope`, enforces scope authorization, and deduplicates events on `job-event:<run>:<attempt>:<seq>`.
+2. Order Up holds the start request in a single-use reservation and prepends a `<!-- order-up-bind:<nonce> -->` marker to the prompt.
+3. `buzz acp-bridge` signs the thread root and calls `POST /api/v1/job-events/bind-thread` before it publishes the mention.
+4. Order Up posts `DirectJobStartRequest` to `POST /v1/jobs/start` with that thread root, the scope, `ingest_url`, and minted `ingest_token`. The mention then reaches the job sandbox, so the manager does not start a second sandbox for the thread.
+5. Order Up sets `allow_open_revision = true` only when revising an existing controller-owned PR on an `order-up/*` branch. Initial draft creation always sends `allow_open_revision = false`.
+6. If launching the coding session fails, Order Up burns the reservation and calls `POST /v1/jobs/stop` for a sandbox that already started.
+7. The sandbox posts batches of up to 256 `job_observation` events to `POST /api/v1/job-events` with `Authorization: Bearer <token>`.
+8. `order-up-server` resolves the bearer token into `VerifiedObserverScope`, enforces scope authorization, and deduplicates events on `job-event:<run>:<attempt>:<seq>`.
 
-This direct path bypasses `<!-- order-up-bind -->` prompt markers, `POST /api/v1/job-events/bind-thread`, `buzz-job-receiver bind`, and the `buzz-job-receiver serve` sidecar.
+This direct path bypasses `buzz-job-receiver bind` and the `buzz-job-receiver serve` sidecar.
+The bind callback waits at most 210 seconds (or `timeout_secs`, if lower) for the start, below the bridge's 240-second callback timeout.
 When `sandbox_manager_url` is omitted, Order Up preserves the legacy bind and relay workflow below.
 
 ### Legacy workspace bind fallback
 
-When `job_events` is enabled without `sandbox_manager_url`, Order Up falls back to `<!-- order-up-bind -->` markers, `/api/v1/job-events/bind-thread`, and `buzz-job-receiver`.
+When `job_events` is enabled without `sandbox_manager_url`, the bind callback runs `buzz-job-receiver bind` instead of starting a sandbox.
 For that legacy path, select an active private workspace with `buzz paseo workspace list --owner <owner-pubkey>`.
 Check that the owner, gateway, and workers can all post there, then copy the directory and channel UUID from the signed listing into `config.json`.
 

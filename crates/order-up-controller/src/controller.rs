@@ -972,8 +972,9 @@ impl Controller {
         }
     }
 
-    /// Consume a single-use launch nonce from hosted `buzz acp-bridge` and execute
-    /// `buzz-job-receiver bind` before the signed mention event is published.
+    /// Consume a single-use launch nonce from hosted `buzz acp-bridge` before the
+    /// signed mention event is published: start the direct job sandbox on the real
+    /// thread root, or execute `buzz-job-receiver bind` in legacy mode.
     pub async fn bind_job_thread(
         &self,
         req: crate::job_events::BindThreadRequest,
@@ -982,7 +983,12 @@ impl Controller {
             return Err(crate::job_events::JobBindError::NotConfigured);
         };
         self.job_binds
-            .bind_thread(self.deps.runner.as_ref(), cfg, req)
+            .bind_thread(
+                self.deps.runner.as_ref(),
+                cfg,
+                self.direct_sandbox_manager.as_ref(),
+                req,
+            )
             .await
     }
 

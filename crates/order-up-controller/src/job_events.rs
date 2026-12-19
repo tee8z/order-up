@@ -11,6 +11,11 @@
 //! `repository`, `project`, `namespace`, `chat_owner`, `relay`, `manager`) stay
 //! strictly inside the controller's own pending reservation; `paseo-daemon`
 //! never receives the job-controller signing key or signed grant tag.
+//!
+//! With a direct `buzz-sandbox-manager` (`sandbox_manager_url`), the same callback
+//! starts the job sandbox through `POST /v1/jobs/start` on the real signed thread
+//! root. The bridge publishes the mention only after the start succeeds, so the
+//! mention reaches the job sandbox and the manager does not launch a second one.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -18,18 +23,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use order_up_adapters::buzz::{
-    bind_job_events, BuzzJobEventsConfig, DirectSandboxManagerClient,
-    HttpDirectSandboxManagerClient, JobBindInput,
+    bind_job_events, sign_direct_job, BuzzJobEventsConfig, DirectJobStartRequest,
+    DirectJobStopRequest, DirectSandboxManagerClient, HttpDirectSandboxManagerClient, JobBindInput,
 };
 use order_up_adapters::command::CommandRunner;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{expand_tilde, BuzzPaseoAgentEntry, ControllerConfig};
 
 const MAX_PENDING_BINDS: usize = 64;
 const PENDING_BIND_TTL: Duration = Duration::from_secs(90);
+/// Longest one bind callback may spend starting a direct sandbox. `buzz acp-bridge`
+/// abandons the callback after 240 s, so answer (and clean up) before that.
+const DIRECT_START_BUDGET: Duration = Duration::from_secs(210);
+/// Longest the best-effort stop after a timed-out direct start may take.
+const DIRECT_STOP_BUDGET: Duration = Duration::from_secs(20);
+/// How long a started direct sandbox stays recoverable for launch-failure cleanup.
+const DIRECT_SLOT_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Controller-trusted metadata held in memory for one in-flight hosted coder launch.
 #[derive(Debug, Clone)]
@@ -42,7 +53,24 @@ pub struct PendingJobBind {
     pub session: String,
     pub repository: String,
     pub project: String,
+    direct: Option<DirectStart>,
     registered_at: Instant,
+}
+
+/// Direct sandbox-manager start request held until the bridge reports the real
+/// thread root. `thread_root` is filled in at bind time.
+#[derive(Clone)]
+struct DirectStart(Box<DirectJobStartRequest>);
+
+impl std::fmt::Debug for DirectStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The request carries the scoped ingest token; never print it.
+        f.debug_struct("DirectStart")
+            .field("developer", &self.0.developer)
+            .field("agent_pubkey", &self.0.agent_pubkey)
+            .field("channel_id", &self.0.channel_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingJobBind {
@@ -66,8 +94,21 @@ impl PendingJobBind {
             session,
             repository,
             project,
+            direct: None,
             registered_at: Instant::now(),
         }
+    }
+
+    /// Start this launch through the direct sandbox manager once the bridge binds
+    /// the real thread root, instead of running `buzz-job-receiver bind`.
+    pub fn with_direct_start(mut self, start: DirectJobStartRequest) -> Self {
+        self.direct = Some(DirectStart(Box::new(start)));
+        self
+    }
+
+    /// Whether this reservation starts a direct sandbox-manager job on bind.
+    pub fn is_direct(&self) -> bool {
+        self.direct.is_some()
     }
 }
 
@@ -105,7 +146,24 @@ impl std::error::Error for JobBindError {}
 /// Bounded in-memory store of single-use controller launch reservations.
 #[derive(Debug, Default)]
 pub struct PendingJobBindStore {
-    entries: Mutex<BTreeMap<String, PendingJobBind>>,
+    entries: Mutex<Slots>,
+}
+
+#[derive(Debug, Default)]
+struct Slots {
+    pending: BTreeMap<String, PendingJobBind>,
+    /// Direct starts taken by a bind callback, keyed by nonce, so a failed
+    /// launch can stop the sandbox bound to the real thread root.
+    direct: BTreeMap<String, DirectSlot>,
+}
+
+#[derive(Debug)]
+struct DirectSlot {
+    /// Stop target once the sandbox started; `None` while the start is in flight.
+    stop: Option<DirectJobStopRequest>,
+    /// The launch failed while the start was in flight; stop it on completion.
+    cancelled: bool,
+    at: Instant,
 }
 
 impl PendingJobBindStore {
@@ -118,26 +176,35 @@ impl PendingJobBindStore {
     }
 
     fn register_at(&self, mut bind: PendingJobBind, now: Instant) -> Result<String, JobBindError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock();
         prune_expired(&mut guard, now);
-        if guard.len() >= MAX_PENDING_BINDS {
+        if guard.pending.len() >= MAX_PENDING_BINDS {
             return Err(JobBindError::CapacityExhausted);
         }
         bind.registered_at = now;
         let nonce = Uuid::new_v4().simple().to_string();
-        guard.insert(nonce.clone(), bind);
+        guard.pending.insert(nonce.clone(), bind);
         Ok(nonce)
     }
 
-    pub fn cancel(&self, nonce: &str) {
-        let mut guard = self
-            .entries
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.entries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(nonce);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Withdraw a reservation after a failed coder launch. Returns the stop
+    /// target of a direct sandbox that a bind callback already started for it.
+    /// A start still in flight is stopped by its bind callback when it completes.
+    pub fn cancel(&self, nonce: &str) -> Option<DirectJobStopRequest> {
+        let mut guard = self.lock();
+        guard.pending.remove(nonce);
+        let slot = guard.direct.get_mut(nonce)?;
+        if slot.stop.is_none() {
+            slot.cancelled = true;
+            return None;
+        }
+        guard.direct.remove(nonce).and_then(|slot| slot.stop)
     }
 
     fn take_verified(
@@ -157,12 +224,9 @@ impl PendingJobBindStore {
         if !is_hex64(&req.thread_root) {
             return Err(JobBindError::Unauthorized("invalid thread_root event id"));
         }
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock();
         prune_expired(&mut guard, now);
-        let Some(pending) = guard.remove(&req.nonce) else {
+        let Some(pending) = guard.pending.remove(&req.nonce) else {
             return Err(JobBindError::Unauthorized(
                 "unknown, expired, or already-used bind nonce",
             ));
@@ -173,18 +237,37 @@ impl PendingJobBindStore {
                 "agent or channel does not match controller launch reservation",
             ));
         }
+        if pending.is_direct() {
+            // Track the start under the same lock so a concurrent cancel sees it.
+            guard.direct.insert(
+                req.nonce.clone(),
+                DirectSlot {
+                    stop: None,
+                    cancelled: false,
+                    at: now,
+                },
+            );
+        }
         Ok(pending)
     }
 
-    /// Consume the single-use reservation and execute `buzz-job-receiver bind`
-    /// with the controller's own trusted scope and repository metadata.
+    /// Consume the single-use reservation before the bridge publishes the mention.
+    ///
+    /// A direct reservation starts the job sandbox through `manager` on the real
+    /// signed thread root. Otherwise this runs `buzz-job-receiver bind` with the
+    /// controller's own trusted scope and repository metadata.
     pub async fn bind_thread(
         &self,
         runner: &dyn CommandRunner,
         cfg: &BuzzJobEventsConfig,
+        manager: Option<&Arc<dyn DirectSandboxManagerClient>>,
         req: BindThreadRequest,
     ) -> Result<(), JobBindError> {
-        let pending = self.take_verified(&req, Instant::now())?;
+        let mut pending = self.take_verified(&req, Instant::now())?;
+        if let Some(DirectStart(start)) = pending.direct.take() {
+            let started = start_direct_job(runner, cfg, manager, *start, &req.thread_root).await;
+            return self.finish_direct(&req.nonce, manager, started).await;
+        }
         let attempt_str = pending.attempt.to_string();
         let expanded = expand_job_events_config(cfg);
         bind_job_events(
@@ -205,6 +288,101 @@ impl PendingJobBindStore {
         )
         .await
         .map_err(|err| JobBindError::Failed(err.to_string()))
+    }
+
+    /// Record a started direct sandbox for launch-failure cleanup, or stop it when
+    /// the coder launch failed while the start was in flight.
+    async fn finish_direct(
+        &self,
+        nonce: &str,
+        manager: Option<&Arc<dyn DirectSandboxManagerClient>>,
+        started: Result<DirectJobStopRequest, JobBindError>,
+    ) -> Result<(), JobBindError> {
+        let stop = match started {
+            Ok(stop) => stop,
+            Err(err) => {
+                self.lock().direct.remove(nonce);
+                return Err(err);
+            }
+        };
+        let live = {
+            let mut guard = self.lock();
+            match guard.direct.get_mut(nonce) {
+                Some(slot) if !slot.cancelled => {
+                    slot.stop = Some(stop.clone());
+                    slot.at = Instant::now();
+                    true
+                }
+                _ => {
+                    guard.direct.remove(nonce);
+                    false
+                }
+            }
+        };
+        if live {
+            return Ok(());
+        }
+        if let Some(manager) = manager {
+            let _ = tokio::time::timeout(DIRECT_STOP_BUDGET, manager.stop_job(&stop)).await;
+        }
+        Err(JobBindError::Failed(
+            "coder launch was withdrawn while the direct sandbox started".to_owned(),
+        ))
+    }
+}
+
+/// Start a direct sandbox-manager job on the real signed `thread_root` and return
+/// the stop target for the started sandbox.
+async fn start_direct_job(
+    runner: &dyn CommandRunner,
+    cfg: &BuzzJobEventsConfig,
+    manager: Option<&Arc<dyn DirectSandboxManagerClient>>,
+    mut start: DirectJobStartRequest,
+    thread_root: &str,
+) -> Result<DirectJobStopRequest, JobBindError> {
+    let Some(manager) = manager else {
+        return Err(JobBindError::Failed(
+            "direct sandbox manager client is unavailable".to_owned(),
+        ));
+    };
+    start.thread_root = thread_root.to_owned();
+    let mut stop = DirectJobStopRequest {
+        developer: start.developer.clone(),
+        sandbox_name: None,
+        agent_pubkey: Some(start.agent_pubkey.clone()),
+        channel_id: Some(start.channel_id.clone()),
+        thread_root: Some(start.thread_root.clone()),
+    };
+    let budget = cfg.bind_timeout().min(DIRECT_START_BUDGET);
+    let started = tokio::time::timeout(budget, async {
+        // Direct HTTP jobs authenticate via the manager bearer token and the
+        // scoped ingest token; Nostr grant signing is opt-in only.
+        if cfg.signs_direct_jobs() {
+            sign_direct_job(runner, &expand_job_events_config(cfg), &mut start)
+                .await
+                .map_err(|err| format!("sign direct sandbox job scope: {err}"))?;
+        }
+        manager
+            .start_job(&start)
+            .await
+            .map_err(|err| format!("direct buzz-sandbox-manager start_job failed: {err}"))
+    })
+    .await;
+    match started {
+        Ok(Ok(started)) => {
+            stop.sandbox_name = Some(started.sandbox_name);
+            Ok(stop)
+        }
+        Ok(Err(msg)) => Err(JobBindError::Failed(msg)),
+        Err(_) => {
+            // The manager may still create the sandbox; the bridge will not
+            // publish the mention, so remove it by its thread identity.
+            let _ = tokio::time::timeout(DIRECT_STOP_BUDGET, manager.stop_job(&stop)).await;
+            Err(JobBindError::Failed(format!(
+                "direct sandbox start exceeded the {}s bind budget",
+                budget.as_secs()
+            )))
+        }
     }
 }
 
@@ -237,22 +415,6 @@ pub fn build_direct_sandbox_manager_client(
         .ok_or_else(|| anyhow::anyhow!("sandbox_manager_token_file missing"))?;
     let client = HttpDirectSandboxManagerClient::new(url, token_file, expanded.bind_timeout())?;
     Ok(Some(Arc::new(client)))
-}
-
-/// Compute a 64-hex `thread_root` for a direct sandbox manager job launch: reuses a
-/// valid 64-hex resume root when recovering the same Buzz thread, otherwise hashes
-/// `(run_id, attempt, session_uuid)` deterministically.
-pub fn direct_job_thread_root(
-    run_id: &str,
-    attempt: i64,
-    session_uuid: Uuid,
-    resume_root: Option<&str>,
-) -> String {
-    if let Some(root) = resume_root.map(str::trim).filter(|r| is_hex64(r)) {
-        return root.to_owned();
-    }
-    let preimage = format!("order-up-direct-job:{run_id}:{attempt}:{session_uuid}");
-    hex::encode(Sha256::digest(preimage.as_bytes()))
 }
 
 /// Resolve `(agent_pubkey, channel_id)` for a hosted `paseo-daemon` provider ID
@@ -354,8 +516,13 @@ fn resolve_buzz_paseo_agent_from_json(
     Ok((entry.agent, channel.to_string()))
 }
 
-fn prune_expired(entries: &mut BTreeMap<String, PendingJobBind>, now: Instant) {
-    entries.retain(|_, v| now.saturating_duration_since(v.registered_at) < PENDING_BIND_TTL);
+fn prune_expired(slots: &mut Slots, now: Instant) {
+    slots
+        .pending
+        .retain(|_, v| now.saturating_duration_since(v.registered_at) < PENDING_BIND_TTL);
+    slots
+        .direct
+        .retain(|_, v| now.saturating_duration_since(v.at) < DIRECT_SLOT_TTL);
 }
 
 fn is_hex32(value: &str) -> bool {
@@ -460,6 +627,7 @@ mod tests {
             .bind_thread(
                 &runner,
                 &sample_cfg(),
+                None,
                 BindThreadRequest {
                     nonce: nonce.clone(),
                     agent: "a".repeat(64),
@@ -484,6 +652,7 @@ mod tests {
             .bind_thread(
                 &runner,
                 &sample_cfg(),
+                None,
                 BindThreadRequest {
                     nonce,
                     agent: "a".repeat(64),
@@ -501,6 +670,7 @@ mod tests {
             .bind_thread(
                 &runner,
                 &sample_cfg(),
+                None,
                 BindThreadRequest {
                     nonce: nonce2.clone(),
                     agent: "b".repeat(64),
@@ -515,6 +685,7 @@ mod tests {
             .bind_thread(
                 &runner,
                 &sample_cfg(),
+                None,
                 BindThreadRequest {
                     nonce: nonce2,
                     agent: "a".repeat(64),
@@ -525,6 +696,204 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(burned, JobBindError::Unauthorized(_)));
+    }
+
+    fn direct_cfg() -> BuzzJobEventsConfig {
+        BuzzJobEventsConfig {
+            state_dir: PathBuf::new(),
+            key_file: PathBuf::new(),
+            sandbox_manager_url: Some("http://manager:8081".to_owned()),
+            sandbox_manager_token_file: Some(PathBuf::from("/run/token")),
+            ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+            ..sample_cfg()
+        }
+    }
+
+    fn direct_pending(channel_id: &str) -> PendingJobBind {
+        let pending = sample_pending(channel_id);
+        let start = DirectJobStartRequest {
+            developer: "alice".to_owned(),
+            agent_pubkey: pending.agent_pubkey.clone(),
+            channel_id: channel_id.to_owned(),
+            thread_root: String::new(),
+            relay_url: None,
+            auth_tag: None,
+            owner_pubkey: None,
+            job_events: order_up_adapters::buzz::DirectJobEventsSpec {
+                owner: None,
+                grant: None,
+                scope: order_up_adapters::buzz::DirectJobScope {
+                    kitchen: pending.kitchen_id.clone(),
+                    run: pending.run_id.clone(),
+                    session: pending.session.clone(),
+                    attempt: "1".to_owned(),
+                    project: pending.project.clone(),
+                },
+                repository: Some(pending.repository.clone()),
+                ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+                ingest_token: Some("scoped-token".to_owned()),
+                allow_open_revision: false,
+                isolated: true,
+            },
+            env: BTreeMap::new(),
+        };
+        pending.with_direct_start(start)
+    }
+
+    fn bind_req(nonce: &str, channel: &str, root: &str) -> BindThreadRequest {
+        BindThreadRequest {
+            nonce: nonce.to_owned(),
+            agent: "a".repeat(64),
+            channel_id: channel.to_owned(),
+            thread_root: root.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_bind_starts_job_on_the_real_thread_root() {
+        use order_up_adapters::buzz::MockDirectSandboxManagerClient;
+        let store = PendingJobBindStore::new();
+        let channel = Uuid::new_v4().to_string();
+        let runner = RecordingRunner {
+            stdout: String::new(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mock = Arc::new(MockDirectSandboxManagerClient::new());
+        let manager: Arc<dyn DirectSandboxManagerClient> = mock.clone();
+        let root = "e".repeat(64);
+
+        let nonce = store.register(direct_pending(&channel)).unwrap();
+        store
+            .bind_thread(
+                &runner,
+                &direct_cfg(),
+                Some(&manager),
+                bind_req(&nonce, &channel, &root),
+            )
+            .await
+            .unwrap();
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "direct binds must not run buzz-job-receiver"
+        );
+        let starts = mock.start_calls();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].thread_root, root);
+        assert_eq!(starts[0].channel_id, channel);
+        assert_eq!(
+            starts[0].job_events.ingest_token.as_deref(),
+            Some("scoped-token")
+        );
+
+        // A failed launch stops the sandbox bound to the real root, once.
+        let stop = store.cancel(&nonce).expect("bound direct sandbox");
+        assert_eq!(stop.thread_root.as_deref(), Some(root.as_str()));
+        assert_eq!(stop.channel_id.as_deref(), Some(channel.as_str()));
+        assert_eq!(stop.agent_pubkey, Some("a".repeat(64)));
+        assert_eq!(stop.sandbox_name.as_deref(), Some("sandbox-1"));
+        assert!(store.cancel(&nonce).is_none());
+
+        // A refused start fails the bind and leaves nothing to stop.
+        mock.fail_next_start("manager refused");
+        let nonce = store.register(direct_pending(&channel)).unwrap();
+        let err = store
+            .bind_thread(
+                &runner,
+                &direct_cfg(),
+                Some(&manager),
+                bind_req(&nonce, &channel, &root),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, JobBindError::Failed(_)), "{err}");
+        assert!(store.cancel(&nonce).is_none());
+
+        // Without a manager client the bind fails closed.
+        let nonce = store.register(direct_pending(&channel)).unwrap();
+        let err = store
+            .bind_thread(
+                &runner,
+                &direct_cfg(),
+                None,
+                bind_req(&nonce, &channel, &root),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, JobBindError::Failed(_)), "{err}");
+        assert!(mock.stop_calls().is_empty());
+    }
+
+    /// Holds `start_job` until released, recording stops.
+    #[derive(Default)]
+    struct GatedManager {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        stops: Mutex<Vec<DirectJobStopRequest>>,
+    }
+
+    #[async_trait]
+    impl DirectSandboxManagerClient for GatedManager {
+        async fn start_job(
+            &self,
+            _req: &DirectJobStartRequest,
+        ) -> AdapterResult<order_up_adapters::buzz::DirectJobStartResponse> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(order_up_adapters::buzz::DirectJobStartResponse {
+                ok: true,
+                sandbox_name: "sandbox-gated".to_owned(),
+                namespace: "buzz-agent-alice".to_owned(),
+                pod_uid: None,
+            })
+        }
+
+        async fn stop_job(
+            &self,
+            req: &DirectJobStopRequest,
+        ) -> AdapterResult<order_up_adapters::buzz::DirectJobStopResponse> {
+            self.stops.lock().unwrap().push(req.clone());
+            Ok(order_up_adapters::buzz::DirectJobStopResponse {
+                ok: true,
+                sandbox_name: "sandbox-gated".to_owned(),
+                namespace: "buzz-agent-alice".to_owned(),
+                state: "ended".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_bind_stops_the_sandbox_when_the_launch_fails_mid_start() {
+        let store = Arc::new(PendingJobBindStore::new());
+        let channel = Uuid::new_v4().to_string();
+        let gated = Arc::new(GatedManager::default());
+        let manager: Arc<dyn DirectSandboxManagerClient> = gated.clone();
+        let root = "c".repeat(64);
+        let nonce = store.register(direct_pending(&channel)).unwrap();
+
+        let task = {
+            let (store, manager) = (Arc::clone(&store), Arc::clone(&manager));
+            let req = bind_req(&nonce, &channel, &root);
+            tokio::spawn(async move {
+                let runner = RecordingRunner {
+                    stdout: String::new(),
+                    calls: Mutex::new(Vec::new()),
+                };
+                store
+                    .bind_thread(&runner, &direct_cfg(), Some(&manager), req)
+                    .await
+            })
+        };
+        gated.entered.notified().await;
+        // The coder launch fails while the manager is still starting the sandbox.
+        assert!(store.cancel(&nonce).is_none());
+        gated.release.notify_one();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, JobBindError::Failed(_)), "{err}");
+        let stops = gated.stops.lock().unwrap().clone();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].thread_root.as_deref(), Some(root.as_str()));
+        assert_eq!(stops[0].sandbox_name.as_deref(), Some("sandbox-gated"));
+        assert!(store.cancel(&nonce).is_none());
     }
 
     #[test]
