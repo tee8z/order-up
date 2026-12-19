@@ -1,0 +1,9 @@
+version = 1
+
+[[nodes]]
+kind = "agent"
+role = "researcher"
+mode = "read-only"
+prompt = "research-v1.txt"
+output_format = "json"
+max_minutes = 15
