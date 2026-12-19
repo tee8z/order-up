@@ -2234,23 +2234,65 @@ impl OrderUpWriteDb {
         Ok(crate::controller_events::cluster_record(conn, &obs, now_ns).await?)
     }
 
-    /// Mints a scoped observer bearer token for `POST /api/v1/events`.
+    /// Mints a scoped observer bearer token for `POST /api/v1/events` or
+    /// `POST /api/v1/job-events`.
     #[sole_writer::write(conn, now)]
     pub async fn mint_observer_token(
         &self,
         observer: crate::controller_events::Observer,
         repo: String,
         run_id: Option<String>,
+        attempt: Option<i64>,
+        capability: crate::controller_events::TokenCapability,
+        ttl_seconds: Option<i64>,
     ) -> std::result::Result<crate::controller_events::MintedObserverToken, OrderWriteError> {
         let created_at = format_utc_seconds(now);
+        let expires_at = match ttl_seconds {
+            Some(secs) if secs > 0 => {
+                let expiry = now
+                    .checked_add(time::Duration::seconds(secs))
+                    .ok_or_else(|| {
+                        OrderWriteError::Domain(OrderUpError::InvalidInput(
+                            "ttl_seconds overflows timestamp range".to_owned(),
+                        ))
+                    })?;
+                Some(format_utc_seconds(expiry))
+            }
+            Some(_) => {
+                return Err(OrderWriteError::Domain(OrderUpError::InvalidInput(
+                    "ttl_seconds must be positive".to_owned(),
+                )));
+            }
+            None => None,
+        };
         Ok(crate::controller_events::mint_token(
             conn,
-            observer,
-            &repo,
-            run_id.as_deref(),
-            &created_at,
+            crate::controller_events::MintTokenParams {
+                observer,
+                repo: &repo,
+                run_id: run_id.as_deref(),
+                attempt,
+                capability,
+                expires_at: expires_at.as_deref(),
+                created_at: &created_at,
+            },
         )
         .await?)
+    }
+
+    /// Revokes all active observer bearer tokens bound to `run_id` (and optionally
+    /// `attempt`). Called when a coding sandbox launch fails or an attempt ends.
+    #[sole_writer::write(conn, now)]
+    pub async fn revoke_observer_tokens_for_run(
+        &self,
+        run_id: String,
+        attempt: Option<i64>,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        let revoked_at = format_utc_seconds(now);
+        Ok(
+            crate::controller_events::revoke_tokens_for_run(conn, &run_id, attempt, &revoked_at)
+                .await?,
+        )
     }
 
     #[sole_writer::write(conn, now)]

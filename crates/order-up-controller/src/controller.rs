@@ -887,6 +887,7 @@ impl Controller {
 
     /// Dispatch a headless worker SandboxClaim (`agent-worker` pool).
     pub async fn spawn_cluster_worker(&self, req: &WorkerTaskRequest) -> Result<WorkerTaskHandle> {
+        Self::ensure_direct_queue_allowed()?;
         let Some(ref exec) = self.deps.remote_execution else {
             bail!("No Kubernetes remote execution backend configured on this controller.");
         };
@@ -3934,6 +3935,8 @@ impl Controller {
         req: LaunchEvalRequest,
         benchmark_dirs: &[PathBuf],
     ) -> std::result::Result<EvalRunRecord, order_up_core::OrderUpError> {
+        Self::ensure_direct_queue_allowed()
+            .map_err(|err| order_up_core::OrderUpError::Forbidden(err.to_string()))?;
         let kind = EvalKind::parse(&req.kind).ok_or_else(|| {
             order_up_core::OrderUpError::InvalidInput(format!(
                 "invalid eval kind `{}` (expected `review_eval` or `benchmark`)",
@@ -5262,10 +5265,15 @@ impl Controller {
         Ok(json!({ "message": "Task updated." }))
     }
 
-    async fn rpc_queue(&self, request: &Value) -> Result<Value> {
+    fn ensure_direct_queue_allowed() -> Result<()> {
         if std::env::var_os("ORDER_UP_LIFIC_PROJECT_ID").is_some() {
             bail!("Queue through the signed owner reservation on this dedicated controller");
         }
+        Ok(())
+    }
+
+    async fn rpc_queue(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         let issue_id = request
             .get("issue_id")
             .and_then(Value::as_i64)
@@ -5408,6 +5416,7 @@ impl Controller {
         task_spec: Option<String>,
         initial_summary: String,
     ) -> Result<(InsertRunOutcome, String)> {
+        Self::ensure_direct_queue_allowed()?;
         if title.is_empty() || title.chars().count() > 240 {
             bail!("Title is required and must be at most 240 characters.");
         }
@@ -5466,6 +5475,7 @@ impl Controller {
     /// or `action: "enqueue_run"`). Requires no Lific issue; runs enter `queued` directly
     /// with a unique synthetic negative `issue_id`.
     async fn rpc_enqueue_run(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         if request.get("handoffId").is_some() || request.get("handoff_id").is_some() {
             bail!("Buzz handoffs require verified intake");
         }
@@ -5601,6 +5611,7 @@ impl Controller {
     /// Rebuild the proposal from stored review findings. A client can select
     /// evidence but cannot supply instructions, a task kind or a policy override.
     async fn rpc_promote_rule(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         let target = req_str(request, "target_id")?.trim();
         let id = Uuid::parse_str(req_str(request, "proposal_id")?)?;
         let registry = self.deps.config.load_registry();
@@ -5678,6 +5689,7 @@ impl Controller {
     /// queues a trackerless `skill-consolidate` run whose included `lesson_ids` are stamped
     /// `consolidated_at` once its draft PR merges.
     async fn rpc_consolidate_skills(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         let target_id = req_str(request, "target_id")?.trim().to_owned();
         let registry = self.deps.config.load_registry();
         if !registry.targets.contains_key(&target_id) {
@@ -5829,6 +5841,7 @@ impl Controller {
     /// `.order-up.toml` and `.agents/skills/**`, statically validated before opening
     /// a human-reviewed draft PR (never auto-executed or auto-landed).
     async fn rpc_bootstrap_verification(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         let target_id = req_str(request, "target_id")?.trim().to_owned();
         let registry = self.deps.config.load_registry();
         if !registry.targets.contains_key(&target_id) {
@@ -6023,6 +6036,7 @@ impl Controller {
     /// `coding` so `step_observe_coder` drives packaging, CI verification, independent
     /// review, and follow-up repair rounds automatically.
     async fn rpc_attach_session(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         crate::paseo_origin::reject_untrusted_origin_fields(request)
             .map_err(|err| anyhow!("{err}"))?;
         let verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin> = request
@@ -6737,6 +6751,7 @@ impl Controller {
     /// open PR head so passing checks mint a trusted `VerificationReceipt` in SQLite that
     /// Land Queue promotes directly without re-running verification.
     async fn rpc_pr_verify(&self, request: &Value) -> Result<Value> {
+        Self::ensure_direct_queue_allowed()?;
         let pr_number = request
             .get("pr_number")
             .and_then(Value::as_u64)
@@ -7565,6 +7580,7 @@ impl Controller {
                 Ok(json!({ "builder_watcher": state }))
             }
             "configure" => {
+                Self::ensure_direct_queue_allowed()?;
                 let seed = self.deps.config.builder_watcher.clone();
                 let req_clone = request.clone();
                 let updated = self
@@ -7647,6 +7663,7 @@ impl Controller {
                 Ok(json!({ "builder_watcher": updated, "message": msg }))
             }
             "run_now" => {
+                Self::ensure_direct_queue_allowed()?;
                 let sync = request
                     .get("sync")
                     .and_then(Value::as_bool)

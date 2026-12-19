@@ -230,7 +230,7 @@ impl PipelineContext {
     /// Check current permission. Callers must never cache this decision.
     pub async fn buzz_execution_allowed(&self, run: &RunRow) -> Result<bool> {
         let Some((id, root)) = self.db.buzz_origin(&run.id).await? else {
-            return Ok(true);
+            return Ok(!pilot_enabled());
         };
         if self.db.buzz_review(&run.id).await?.is_some()
             && (self.review_authority.is_none() || !self.review_route_supported(&run.target_id))
@@ -287,7 +287,7 @@ impl PipelineContext {
 
 // A dedicated enrollment uses the existing scheduler. No caller can supply
 // the tracker endpoint, project, task text, controller identity or credential.
-fn pilot_enabled() -> bool {
+pub(crate) fn pilot_enabled() -> bool {
     std::env::var_os("ORDER_UP_LIFIC_PROJECT_ID").is_some()
 }
 

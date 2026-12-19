@@ -2738,6 +2738,12 @@ pub struct MintObserverTokenRequest {
     pub repo: String,
     #[serde(default)]
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<i64>,
+    #[serde(default)]
+    pub capability: order_up_db::controller_events::TokenCapability,
+    #[serde(default)]
+    pub ttl_seconds: Option<i64>,
 }
 
 /// `POST /api/v1/events/tokens` — owner-only minting of scoped observer bearer tokens.
@@ -2751,7 +2757,14 @@ pub async fn mint_observer_token(
     };
     state.metrics.inc_writes();
     match writer
-        .mint_observer_token(req.observer, req.repo, req.run_id)
+        .mint_observer_token(
+            req.observer,
+            req.repo,
+            req.run_id,
+            req.attempt,
+            req.capability,
+            req.ttl_seconds,
+        )
         .await
     {
         Ok(minted) => json_ok(minted),

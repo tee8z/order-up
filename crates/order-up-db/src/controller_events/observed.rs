@@ -198,11 +198,21 @@ fn plan(job: &ObservedGateJob, now_ns: i64) -> Vec<Planned> {
     out
 }
 
-async fn stored(conn: &mut SqliteConnection, source_event_id: &str) -> sqlx::Result<bool> {
+async fn stored(
+    conn: &mut SqliteConnection,
+    kitchen_id: &str,
+    repo: &str,
+    run_id: Option<&str>,
+    source_event_id: &str,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM controller_events
-         WHERE observer = 'gate' AND source_event_id = ?)",
+         WHERE kitchen_id = ? AND repo = ? AND COALESCE(run_id, '') = COALESCE(?, '')
+           AND observer = 'gate' AND source_event_id = ?)",
     )
+    .bind(kitchen_id)
+    .bind(repo)
+    .bind(run_id)
     .bind(source_event_id)
     .fetch_one(conn)
     .await
@@ -235,16 +245,32 @@ pub(crate) async fn record(
         let id = digest(&base);
         let job_interval = format!("gh-{id}");
         let queue_interval = format!("gh-{id}-q");
-        let queue_started = stored(conn, &format!("gh1-{id}-q-start"))
-            .await
-            .map_err(db_err)?;
+        let run_id_str = job.workflow_run_id.map(|r| r.to_string());
+        let queue_started = stored(
+            conn,
+            &kitchen_id,
+            &batch.repo,
+            run_id_str.as_deref(),
+            &format!("gh1-{id}-q-start"),
+        )
+        .await
+        .map_err(db_err)?;
         for step in plan(job, now_ns) {
             // A queue wait only exists if an earlier poll saw the job queued.
             if step.queue && step.suffix == "q-end" && !queue_started {
                 continue;
             }
             let source_event_id = format!("gh1-{id}-{}", step.suffix);
-            if stored(conn, &source_event_id).await.map_err(db_err)? {
+            if stored(
+                conn,
+                &kitchen_id,
+                &batch.repo,
+                run_id_str.as_deref(),
+                &source_event_id,
+            )
+            .await
+            .map_err(db_err)?
+            {
                 ack.already_recorded += 1;
                 continue;
             }

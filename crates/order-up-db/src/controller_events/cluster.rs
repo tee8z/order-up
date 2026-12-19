@@ -121,11 +121,19 @@ pub fn claim_interval_id(namespace: &str, claim: &ObservedClusterClaim) -> Strin
     )
 }
 
-async fn stored(conn: &mut SqliteConnection, source_event_id: &str) -> sqlx::Result<bool> {
+async fn stored(
+    conn: &mut SqliteConnection,
+    kitchen_id: &str,
+    repo: &str,
+    source_event_id: &str,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM controller_events
-         WHERE observer = 'controller' AND source_event_id = ?)",
+         WHERE kitchen_id = ? AND repo = ? AND COALESCE(run_id, '') = ''
+           AND observer = 'controller' AND source_event_id = ?)",
     )
+    .bind(kitchen_id)
+    .bind(repo)
     .bind(source_event_id)
     .fetch_one(conn)
     .await
@@ -211,7 +219,10 @@ pub(crate) async fn record(
     // 1. Capacity point sample (scope = "kitchen" so Health and Builder both pick it up).
     let cap_bucket = now_ns / CAPACITY_BUCKET_NS;
     let cap_source_id = format!("k8s1-cap-{cap_bucket}");
-    if stored(conn, &cap_source_id).await.map_err(db_err)? {
+    if stored(conn, &kitchen_id, repo, &cap_source_id)
+        .await
+        .map_err(db_err)?
+    {
         ack.already_recorded += 1;
     } else {
         let mut cap_obj = serde_json::Map::new();
@@ -300,7 +311,10 @@ pub(crate) async fn record(
             .created_at_ns
             .map(|t| t.clamp(1, now_ns))
             .unwrap_or(now_ns);
-        if !stored(conn, &start_id).await.map_err(db_err)? {
+        if !stored(conn, &kitchen_id, repo, &start_id)
+            .await
+            .map_err(db_err)?
+        {
             emitter.push(
                 repo,
                 "start",
@@ -322,7 +336,10 @@ pub(crate) async fn record(
             sb.waiting_reason.as_deref().unwrap_or(""),
         ))[..12];
         let hb_id = format!("k8s1-{interval_id}-hb-{hb_bucket}-{state_fp}");
-        if !stored(conn, &hb_id).await.map_err(db_err)? {
+        if !stored(conn, &kitchen_id, repo, &hb_id)
+            .await
+            .map_err(db_err)?
+        {
             emitter.push(repo, "heartbeat", hb_id, Some(interval_id), now_ns, payload)?;
         } else {
             ack.already_recorded += 1;
@@ -387,7 +404,10 @@ pub(crate) async fn record(
             .created_at_ns
             .map(|t| t.clamp(1, now_ns))
             .unwrap_or(now_ns);
-        if !stored(conn, &start_id).await.map_err(db_err)? {
+        if !stored(conn, &kitchen_id, repo, &start_id)
+            .await
+            .map_err(db_err)?
+        {
             emitter.push(
                 repo,
                 "start",
@@ -408,7 +428,10 @@ pub(crate) async fn record(
             claim.reason.as_deref().unwrap_or(""),
         ))[..12];
         let hb_id = format!("k8s1-{interval_id}-hb-{hb_bucket}-{state_fp}");
-        if !stored(conn, &hb_id).await.map_err(db_err)? {
+        if !stored(conn, &kitchen_id, repo, &hb_id)
+            .await
+            .map_err(db_err)?
+        {
             emitter.push(repo, "heartbeat", hb_id, Some(interval_id), now_ns, payload)?;
         } else {
             ack.already_recorded += 1;
@@ -440,7 +463,10 @@ pub(crate) async fn record(
             let claim_uid: Option<String> = row.try_get("claim_uid").map_err(db_err)?;
             let claim_name: Option<String> = row.try_get("claim_name").map_err(db_err)?;
             let end_id = format!("k8s1-{interval_id}-end");
-            if stored(conn, &end_id).await.map_err(db_err)? {
+            if stored(conn, &kitchen_id, &open_repo, &end_id)
+                .await
+                .map_err(db_err)?
+            {
                 ack.already_recorded += 1;
                 continue;
             }

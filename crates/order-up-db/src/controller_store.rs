@@ -1043,6 +1043,16 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
 
+        if run.stage == "coding" && req.stage != "coding" {
+            let _ = crate::controller_events::revoke_tokens_for_run(
+                conn,
+                &req.run_id,
+                Some(run.attempt),
+                &stamp,
+            )
+            .await?;
+        }
+
         if req.emit_outbox && run.issue_id > 0 {
             let notice = req.notice.as_deref().unwrap_or(&req.stage);
             let marker = format!("kitchen:{}:{}:{notice}", req.run_id, run.attempt);
@@ -1212,6 +1222,7 @@ impl ControllerStore {
         crate::sandbox_receipts::cancel_run(conn, run_id)
             .await
             .map_err(db_err)?;
+        let _ = crate::controller_events::revoke_tokens_for_run(conn, run_id, None, &stamp).await?;
         Ok(())
     }
 

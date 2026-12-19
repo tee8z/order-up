@@ -34,6 +34,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::{Row, SqliteConnection, SqlitePool};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The only envelope version this release accepts.
@@ -175,14 +177,45 @@ impl std::fmt::Display for EventError {
     }
 }
 
+/// Endpoint capability bound to a minted observer bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCapability {
+    /// General observer token accepted on `POST /api/v1/events` (and `/api/v1/job-events` when `observer == Gate`).
+    #[default]
+    Events,
+    /// Direct coding-sandbox token restricted solely to `POST /api/v1/job-events`.
+    JobEvents,
+}
+
+impl TokenCapability {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::JobEvents => "job_events",
+        }
+    }
+
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            None | Some("events") => Some(Self::Events),
+            Some("job_events") => Some(Self::JobEvents),
+            _ => None,
+        }
+    }
+}
+
 /// What a caller may report: one kitchen, and optionally one repository,
-/// observer role and run.
+/// observer role, run, attempt, and endpoint capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObserverScope {
     pub kitchen_id: String,
     pub repo: Option<String>,
     pub observer: Option<Observer>,
     pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
+    pub capability: TokenCapability,
 }
 
 impl ObserverScope {
@@ -193,7 +226,14 @@ impl ObserverScope {
             repo: None,
             observer: None,
             run_id: None,
+            attempt: None,
+            capability: TokenCapability::Events,
         }
+    }
+
+    /// Whether this token is authorized to call `POST /api/v1/events`.
+    pub fn allows_controller_events(&self) -> bool {
+        self.capability == TokenCapability::Events
     }
 }
 
@@ -254,6 +294,33 @@ impl ControllerEvent {
                 "event {} names another run",
                 self.source_event_id
             )));
+        }
+        if scope.attempt.is_some_and(|a| self.attempt != Some(a)) {
+            return Err(EventError::Forbidden(format!(
+                "event {} names another attempt",
+                self.source_event_id
+            )));
+        }
+        if scope.repo.is_some() {
+            if self.payload.contains_key("capacity") {
+                return Err(EventError::Forbidden(format!(
+                    "event {} may not report kitchen-wide capacity with a repo-scoped token",
+                    self.source_event_id
+                )));
+            }
+            let is_reserved_id = |id: &str| id.starts_with("gh-") || id.starts_with("k8s-");
+            if self.interval_id.as_deref().is_some_and(is_reserved_id)
+                || self
+                    .parent_interval_id
+                    .as_deref()
+                    .is_some_and(is_reserved_id)
+                || payload_str(self, "claim_uid").is_some_and(is_reserved_id)
+            {
+                return Err(EventError::Forbidden(format!(
+                    "event {} uses a reserved controller-internal interval or claim identifier",
+                    self.source_event_id
+                )));
+            }
         }
         Ok(())
     }
@@ -328,10 +395,15 @@ fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
     if payload.contains_key("test_cases") && run_id.is_none() {
         return Err(EventError::Invalid("test_cases need a run_id".to_owned()));
     }
+    let run_key = run_id.as_deref().unwrap_or("");
     let mut event = ControllerEvent {
         event_id: Uuid::new_v5(
             &EVENT_NAMESPACE,
-            format!("{}\n{source_event_id}", env.observer.as_str()).as_bytes(),
+            format!(
+                "{kitchen_id}\n{repo}\n{run_key}\n{}\n{source_event_id}",
+                env.observer.as_str()
+            )
+            .as_bytes(),
         )
         .to_string(),
         observer: env.observer,
@@ -558,12 +630,15 @@ fn allowlist_payload(
                 Value::String(one_of(value, key, &["queued", "active"])?),
             );
         } else if key == "capacity" {
+            if !matches!(observer, Observer::Controller | Observer::Verifier) {
+                return Err(EventError::Invalid(format!(
+                    "observer {} may not report capacity",
+                    observer.as_str()
+                )));
+            }
             out.insert(key.to_owned(), capacity(value)?);
         } else if key == "test_cases" {
-            if !matches!(
-                observer,
-                Observer::TestRunner | Observer::Gate | Observer::Verifier
-            ) {
+            if !matches!(observer, Observer::TestRunner | Observer::Verifier) {
                 return Err(EventError::Invalid(format!(
                     "observer {} may not report test_cases",
                     observer.as_str()
@@ -1047,6 +1122,14 @@ async fn has_table(conn: &mut SqliteConnection, name: &str) -> sqlx::Result<bool
     .await
 }
 
+async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)")
+        .bind(table)
+        .bind(column)
+        .fetch_one(conn)
+        .await
+}
+
 /// Append each new event and apply its projections inside the caller's
 /// transaction. Every event must already be authorized for `kitchen_id`.
 pub(crate) async fn ingest(
@@ -1075,8 +1158,12 @@ pub(crate) async fn ingest(
     for event in events {
         let existing: Option<(String, String)> = sqlx::query_as(
             "SELECT event_id, payload_hash FROM controller_events
-             WHERE observer = ? AND source_event_id = ?",
+             WHERE kitchen_id = ? AND repo = ? AND COALESCE(run_id, '') = COALESCE(?, '')
+               AND observer = ? AND source_event_id = ?",
         )
+        .bind(&event.kitchen_id)
+        .bind(&event.repo)
+        .bind(&event.run_id)
         .bind(event.observer.as_str())
         .bind(&event.source_event_id)
         .fetch_optional(&mut *conn)
@@ -1169,7 +1256,7 @@ async fn record_conflict(
          (observer, source_event_id, original_event_id, original_payload_hash,
           conflicting_payload_hash, conflicting_payload_json, kitchen_id, repo, received_at_ns)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(observer, source_event_id, conflicting_payload_hash) DO NOTHING",
+         ON CONFLICT(kitchen_id, repo, observer, source_event_id, conflicting_payload_hash) DO NOTHING",
     )
     .bind(e.observer.as_str())
     .bind(&e.source_event_id)
@@ -1210,63 +1297,66 @@ async fn project(
     if let Some(claim_uid) = payload_str(e, "claim_uid") {
         projected &= project_claim(conn, e, claim_uid).await?;
     }
-    if let Some(Value::Object(cap)) = e.payload.get("capacity") {
-        let n = |k: &str| cap.get(k).and_then(Value::as_i64);
-        sqlx::query(
-            "INSERT INTO capacity_samples
-             (event_id, kitchen_id, repo, scope, quota_cpu_millis, quota_mem_mib,
-              used_cpu_millis, used_mem_mib, slots_total, slots_used, observed_at_ns)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(event_id) DO NOTHING",
-        )
-        .bind(&e.event_id)
-        .bind(&e.kitchen_id)
-        .bind(&e.repo)
-        .bind(
-            cap.get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("kitchen"),
-        )
-        .bind(n("quota_cpu_millis"))
-        .bind(n("quota_mem_mib"))
-        .bind(n("used_cpu_millis"))
-        .bind(n("used_mem_mib"))
-        .bind(n("slots_total"))
-        .bind(n("slots_used"))
-        .bind(e.source_time_ns)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
-    }
-    if let (Some(Value::Array(cases)), Some(run_id)) = (e.payload.get("test_cases"), &e.run_id) {
-        for case in cases {
-            let s = |k: &str| case.get(k).and_then(Value::as_str).unwrap_or_default();
+    if projected {
+        if let Some(Value::Object(cap)) = e.payload.get("capacity") {
+            let n = |k: &str| cap.get(k).and_then(Value::as_i64);
             sqlx::query(
-                "INSERT INTO test_case_results
-                 (kitchen_id, repo, run_id, attempt, interval_id, suite, case_name, outcome,
-                  duration_ms, observed_at_ns)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(repo, run_id, attempt, suite, case_name) DO UPDATE SET
-                     outcome = excluded.outcome,
-                     duration_ms = excluded.duration_ms,
-                     interval_id = COALESCE(excluded.interval_id, test_case_results.interval_id),
-                     observed_at_ns = excluded.observed_at_ns
-                 WHERE excluded.observed_at_ns > test_case_results.observed_at_ns
-                   AND test_case_results.kitchen_id = excluded.kitchen_id",
+                "INSERT INTO capacity_samples
+                 (event_id, kitchen_id, repo, scope, quota_cpu_millis, quota_mem_mib,
+                  used_cpu_millis, used_mem_mib, slots_total, slots_used, observed_at_ns)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(event_id) DO NOTHING",
             )
+            .bind(&e.event_id)
             .bind(&e.kitchen_id)
             .bind(&e.repo)
-            .bind(run_id)
-            .bind(e.attempt.unwrap_or(0))
-            .bind(&e.interval_id)
-            .bind(s("suite"))
-            .bind(s("case_name"))
-            .bind(s("outcome"))
-            .bind(case.get("duration_ms").and_then(Value::as_i64))
+            .bind(
+                cap.get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("kitchen"),
+            )
+            .bind(n("quota_cpu_millis"))
+            .bind(n("quota_mem_mib"))
+            .bind(n("used_cpu_millis"))
+            .bind(n("used_mem_mib"))
+            .bind(n("slots_total"))
+            .bind(n("slots_used"))
             .bind(e.source_time_ns)
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
+        }
+        if let (Some(Value::Array(cases)), Some(run_id)) = (e.payload.get("test_cases"), &e.run_id)
+        {
+            for case in cases {
+                let s = |k: &str| case.get(k).and_then(Value::as_str).unwrap_or_default();
+                sqlx::query(
+                    "INSERT INTO test_case_results
+                     (kitchen_id, repo, run_id, attempt, interval_id, suite, case_name, outcome,
+                      duration_ms, observed_at_ns)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(repo, run_id, attempt, suite, case_name) DO UPDATE SET
+                         outcome = excluded.outcome,
+                         duration_ms = excluded.duration_ms,
+                         interval_id = COALESCE(excluded.interval_id, test_case_results.interval_id),
+                         observed_at_ns = excluded.observed_at_ns
+                     WHERE excluded.observed_at_ns > test_case_results.observed_at_ns
+                       AND test_case_results.kitchen_id = excluded.kitchen_id",
+                )
+                .bind(&e.kitchen_id)
+                .bind(&e.repo)
+                .bind(run_id)
+                .bind(e.attempt.unwrap_or(0))
+                .bind(&e.interval_id)
+                .bind(s("suite"))
+                .bind(s("case_name"))
+                .bind(s("outcome"))
+                .bind(case.get("duration_ms").and_then(Value::as_i64))
+                .bind(e.source_time_ns)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            }
         }
     }
     Ok(projected)
@@ -1346,7 +1436,8 @@ async fn project_interval(
                  THEN execution_intervals.failure_category ELSE excluded.failure_category END,
              status_rank = MAX(execution_intervals.status_rank, excluded.status_rank)
          WHERE execution_intervals.kitchen_id = excluded.kitchen_id
-           AND execution_intervals.repo = excluded.repo",
+           AND execution_intervals.repo = excluded.repo
+           AND (execution_intervals.run_id IS NULL OR execution_intervals.run_id = excluded.run_id)",
     )
     .bind(interval_id)
     .bind(&e.parent_interval_id)
@@ -1418,7 +1509,8 @@ async fn project_claim(
              last_observed_at_ns = MAX(worker_claims.last_observed_at_ns, excluded.last_observed_at_ns),
              released_at_ns = COALESCE(worker_claims.released_at_ns, excluded.released_at_ns)
          WHERE worker_claims.kitchen_id = excluded.kitchen_id
-           AND worker_claims.repo = excluded.repo",
+           AND worker_claims.repo = excluded.repo
+           AND (worker_claims.run_id IS NULL OR worker_claims.run_id = excluded.run_id)",
     )
     .bind(claim_uid)
     .bind(payload_str(e, "claim_name"))
@@ -1448,21 +1540,51 @@ pub struct MintedObserverToken {
     pub scope: ObserverScope,
 }
 
+pub(crate) struct MintTokenParams<'a> {
+    pub(crate) observer: Observer,
+    pub(crate) repo: &'a str,
+    pub(crate) run_id: Option<&'a str>,
+    pub(crate) attempt: Option<i64>,
+    pub(crate) capability: TokenCapability,
+    pub(crate) expires_at: Option<&'a str>,
+    pub(crate) created_at: &'a str,
+}
+
 pub(crate) async fn mint_token(
     conn: &mut SqliteConnection,
-    observer: Observer,
-    repo: &str,
-    run_id: Option<&str>,
-    created_at: &str,
+    params: MintTokenParams<'_>,
 ) -> Result<MintedObserverToken, order_up_core::OrderUpError> {
+    let MintTokenParams {
+        observer,
+        repo,
+        run_id,
+        attempt,
+        capability,
+        expires_at,
+        created_at,
+    } = params;
     let repo = repo.trim();
     let run_id = run_id.map(str::trim).filter(|r| !r.is_empty());
     if repo.is_empty()
         || repo.len() > MAX_FIELD_CHARS
         || run_id.is_some_and(|r| r.len() > MAX_FIELD_CHARS)
+        || attempt.is_some_and(|a| a <= 0)
     {
         return Err(order_up_core::OrderUpError::InvalidInput(
-            "observer tokens need a repository (and at most a short run id)".to_owned(),
+            "observer tokens need a repository (and at most a short run id and positive attempt)"
+                .to_owned(),
+        ));
+    }
+    if attempt.is_some() && run_id.is_none() {
+        return Err(order_up_core::OrderUpError::InvalidInput(
+            "attempt-scoped observer tokens require a run_id".to_owned(),
+        ));
+    }
+    if capability == TokenCapability::JobEvents
+        && (observer != Observer::Gate || run_id.is_none() || attempt.is_none())
+    {
+        return Err(order_up_core::OrderUpError::InvalidInput(
+            "job_events tokens require observer=gate, run_id, and positive attempt".to_owned(),
         ));
     }
     let kitchen_id: String =
@@ -1472,8 +1594,9 @@ pub(crate) async fn mint_token(
             .map_err(db_err)?;
     let token = format!("oue_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     sqlx::query(
-        "INSERT INTO controller_event_tokens (token_hash, observer, kitchen_id, repo, run_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO controller_event_tokens
+         (token_hash, observer, kitchen_id, repo, run_id, created_at, capability, attempt, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(token_hash(&token))
     .bind(observer.as_str())
@@ -1481,6 +1604,9 @@ pub(crate) async fn mint_token(
     .bind(repo)
     .bind(run_id)
     .bind(created_at)
+    .bind(capability.as_str())
+    .bind(attempt)
+    .bind(expires_at)
     .execute(conn)
     .await
     .map_err(db_err)?;
@@ -1491,8 +1617,66 @@ pub(crate) async fn mint_token(
             repo: Some(repo.to_owned()),
             observer: Some(observer),
             run_id: run_id.map(str::to_owned),
+            attempt,
+            capability,
         },
     })
+}
+
+pub(crate) async fn revoke_tokens_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: Option<i64>,
+    revoked_at: &str,
+) -> Result<u64, order_up_core::OrderUpError> {
+    if !has_table(conn, "controller_event_tokens")
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(0);
+    }
+    let has_v2 = has_column(conn, "controller_event_tokens", "capability")
+        .await
+        .map_err(db_err)?;
+    let res = match (attempt, has_v2) {
+        (Some(att), true) => sqlx::query(
+            "UPDATE controller_event_tokens
+                 SET revoked_at = ?
+                 WHERE run_id = ?
+                   AND capability = 'job_events'
+                   AND attempt = ?
+                   AND revoked_at IS NULL",
+        )
+        .bind(revoked_at)
+        .bind(run_id)
+        .bind(att)
+        .execute(conn)
+        .await
+        .map_err(db_err)?,
+        (None, true) => sqlx::query(
+            "UPDATE controller_event_tokens
+                 SET revoked_at = ?
+                 WHERE run_id = ?
+                   AND capability = 'job_events'
+                   AND revoked_at IS NULL",
+        )
+        .bind(revoked_at)
+        .bind(run_id)
+        .execute(conn)
+        .await
+        .map_err(db_err)?,
+        (_, false) => sqlx::query(
+            "UPDATE controller_event_tokens
+                 SET revoked_at = ?
+                 WHERE run_id = ? AND revoked_at IS NULL",
+        )
+        .bind(revoked_at)
+        .bind(run_id)
+        .execute(conn)
+        .await
+        .map_err(db_err)?,
+    };
+    Ok(res.rows_affected())
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,34 +1694,77 @@ pub async fn kitchen_id(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
         .await
 }
 
-/// Resolve a bearer token to its scope. Revoked, unknown and other-kitchen
-/// tokens resolve to `None`.
+/// Resolve a bearer token to its scope evaluated at `now`. Revoked, expired,
+/// unknown and other-kitchen tokens resolve to `None`.
 pub async fn resolve_observer_token(
     pool: &SqlitePool,
     token: &str,
+    now: OffsetDateTime,
 ) -> sqlx::Result<Option<ObserverScope>> {
     let mut conn = pool.acquire().await?;
     if token.is_empty() || !has_table(&mut conn, "controller_event_tokens").await? {
         return Ok(None);
     }
-    let row = sqlx::query(
-        "SELECT t.observer, t.kitchen_id, t.repo, t.run_id
-         FROM controller_event_tokens t JOIN kitchen_identity k ON k.kitchen_id = t.kitchen_id
-         WHERE t.token_hash = ? AND t.revoked_at IS NULL",
-    )
-    .bind(token_hash(token))
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let observer: String = row.try_get("observer")?;
-    Ok(Observer::parse(&observer).map(|observer| ObserverScope {
-        kitchen_id: row.get("kitchen_id"),
-        repo: Some(row.get("repo")),
-        observer: Some(observer),
-        run_id: row.get("run_id"),
-    }))
+    let has_v2 = has_column(&mut conn, "controller_event_tokens", "capability").await?;
+    if has_v2 {
+        let row = sqlx::query(
+            "SELECT t.observer, t.kitchen_id, t.repo, t.run_id, t.capability, t.attempt, t.expires_at
+             FROM controller_event_tokens t JOIN kitchen_identity k ON k.kitchen_id = t.kitchen_id
+             WHERE t.token_hash = ? AND t.revoked_at IS NULL",
+        )
+        .bind(token_hash(token))
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let expires_at: Option<String> = row.try_get("expires_at")?;
+        if let Some(exp) = expires_at.as_deref() {
+            let Ok(exp_ts) = OffsetDateTime::parse(exp, &Rfc3339) else {
+                return Ok(None);
+            };
+            if exp_ts <= now {
+                return Ok(None);
+            }
+        }
+        let observer_raw: String = row.try_get("observer")?;
+        let cap_raw: Option<String> = row.try_get("capability")?;
+        let Some(observer) = Observer::parse(&observer_raw) else {
+            return Ok(None);
+        };
+        let Some(capability) = TokenCapability::parse(cap_raw.as_deref()) else {
+            return Ok(None);
+        };
+        Ok(Some(ObserverScope {
+            kitchen_id: row.get("kitchen_id"),
+            repo: Some(row.get("repo")),
+            observer: Some(observer),
+            run_id: row.get("run_id"),
+            attempt: row.try_get("attempt")?,
+            capability,
+        }))
+    } else {
+        let row = sqlx::query(
+            "SELECT t.observer, t.kitchen_id, t.repo, t.run_id
+             FROM controller_event_tokens t JOIN kitchen_identity k ON k.kitchen_id = t.kitchen_id
+             WHERE t.token_hash = ? AND t.revoked_at IS NULL",
+        )
+        .bind(token_hash(token))
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let observer: String = row.try_get("observer")?;
+        Ok(Observer::parse(&observer).map(|observer| ObserverScope {
+            kitchen_id: row.get("kitchen_id"),
+            repo: Some(row.get("repo")),
+            observer: Some(observer),
+            run_id: row.get("run_id"),
+            attempt: None,
+            capability: TokenCapability::Events,
+        }))
+    }
 }
 
 /// A bounded interval window. Every interval crossing either edge is
@@ -1909,6 +2136,8 @@ mod tests {
             repo: Some(repo.to_owned()),
             observer: Some(observer),
             run_id: run.map(str::to_owned),
+            attempt: None,
+            capability: TokenCapability::Events,
         };
         assert!(e
             .authorize(&scoped("tee8z/order-up", Observer::Gate, Some("run-1")))

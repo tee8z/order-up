@@ -17896,16 +17896,23 @@ async fn direct_sandbox_manager_start_mints_scoped_token_sets_allow_open_revisio
         .ingest_token
         .as_deref()
         .expect("minted scoped observer token");
-    let resolved1 = order_up_db::controller_events::resolve_observer_token(h.db.readers(), token1)
-        .await
-        .unwrap()
-        .expect("token1 must resolve in controller_event_tokens");
+    let resolved1 =
+        order_up_db::controller_events::resolve_observer_token(h.db.readers(), token1, h.db.now())
+            .await
+            .unwrap()
+            .expect("token1 must resolve in controller_event_tokens");
     assert_eq!(
         resolved1.observer,
         Some(order_up_db::controller_events::Observer::Gate)
     );
     assert_eq!(resolved1.repo.as_deref(), Some("example/demo"));
     assert_eq!(resolved1.run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(resolved1.attempt, Some(1));
+    assert_eq!(
+        resolved1.capability,
+        order_up_db::controller_events::TokenCapability::JobEvents
+    );
+    assert!(!resolved1.allows_controller_events());
 
     {
         let prompts = h.paseo.coder_prompts.lock().unwrap();
@@ -17963,16 +17970,22 @@ async fn direct_sandbox_manager_start_mints_scoped_token_sets_allow_open_revisio
         .as_deref()
         .expect("attempt 2 minted scoped observer token");
     assert_ne!(token1, token2, "each attempt should mint a fresh token");
-    let resolved2 = order_up_db::controller_events::resolve_observer_token(h.db.readers(), token2)
-        .await
-        .unwrap()
-        .expect("token2 must resolve in controller_event_tokens");
+    let resolved2 =
+        order_up_db::controller_events::resolve_observer_token(h.db.readers(), token2, h.db.now())
+            .await
+            .unwrap()
+            .expect("token2 must resolve in controller_event_tokens");
     assert_eq!(
         resolved2.observer,
         Some(order_up_db::controller_events::Observer::Gate)
     );
     assert_eq!(resolved2.repo.as_deref(), Some("example/demo"));
     assert_eq!(resolved2.run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(resolved2.attempt, Some(2));
+    assert_eq!(
+        resolved2.capability,
+        order_up_db::controller_events::TokenCapability::JobEvents
+    );
 
     {
         let prompts = h.paseo.coder_prompts.lock().unwrap();

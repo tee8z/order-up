@@ -227,7 +227,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 25);
+    assert_eq!(applied.len(), 26);
     assert_eq!(applied[2]["version"], 3);
     assert_eq!(applied[3]["version"], 4);
     assert_eq!(applied[4]["version"], 5);
@@ -264,7 +264,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 25);
+    assert_eq!(status["applied"].as_array().unwrap().len(), 26);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
@@ -481,7 +481,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 25);
+    assert_eq!(reup["applied"].as_array().unwrap().len(), 26);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -613,7 +613,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     .await
     .unwrap();
     let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 25);
+    assert_eq!(applied.len(), 26);
     assert_eq!(applied[0]["version"], BASELINE_VERSION);
     assert_eq!(applied[1]["version"], 2);
     assert_eq!(applied[2]["version"], 3);
@@ -874,7 +874,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 25);
+    assert_eq!(ok["applied"].as_array().unwrap().len(), 26);
 }
 
 #[tokio::test]
@@ -1188,7 +1188,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 25);
+    assert_eq!(up["applied"].as_array().unwrap().len(), 26);
 
     {
         let mut conn = connect_rw(&db_path).await;
@@ -1353,9 +1353,13 @@ async fn migration_0018_controller_events_up_down_and_n_minus_1_compatible() {
             None
         );
         assert_eq!(
-            order_up_db::controller_events::resolve_observer_token(&pool, "oue_missing")
-                .await
-                .unwrap(),
+            order_up_db::controller_events::resolve_observer_token(
+                &pool,
+                "oue_missing",
+                time::OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap(),
             None
         );
         let page = order_up_db::controller_events::query_intervals(
@@ -1892,4 +1896,154 @@ async fn assert_0024_land_queue_fence(conn: &mut SqliteConnection) {
         (repository,target_id,pr_number,pr_url,branch,base_branch,queued_head,state,queued_at,updated_at)
         VALUES ('org/repo','demo',3,'https://github.com/org/repo/pull/3','other','main','head','queued','','')";
     assert!(sqlx::query(by_branch).execute(&mut *conn).await.is_err());
+}
+
+#[tokio::test]
+async fn migration_0028_scopes_controller_events_and_enforces_token_expiry_and_rollback() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("runs.sqlite3");
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let (wdb, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 4, None)
+        .await
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let writer_handle = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { writer.run(cancel).await }
+    });
+    let kid = order_up_db::controller_events::kitchen_id(wdb.readers())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Same (observer, source_event_id) across distinct repos/runs both succeed after migration 0028.
+    let raw = serde_json::json!([
+        {
+            "schema_version": 1,
+            "observer": "gate",
+            "kind": "point",
+            "source_event_id": "shared-id-1",
+            "kitchen_id": kid,
+            "repo": "acme/a",
+            "run_id": "run-a",
+            "source_time_ns": 1_000,
+            "payload": { "message": "from-a" }
+        },
+        {
+            "schema_version": 1,
+            "observer": "gate",
+            "kind": "point",
+            "source_event_id": "shared-id-1",
+            "kitchen_id": kid,
+            "repo": "acme/b",
+            "run_id": "run-b",
+            "source_time_ns": 2_000,
+            "payload": { "message": "from-b" }
+        }
+    ]);
+    let batch =
+        order_up_db::controller_events::decode_batch(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    let ack = wdb.ingest_controller_events(kid, batch).await.unwrap();
+    assert_eq!(ack.accepted, 2);
+    assert_eq!(ack.conflicts, 0);
+
+    // Expired token resolves to None even when revoked_at IS NULL.
+    let minted = wdb
+        .mint_observer_token(
+            order_up_db::controller_events::Observer::Gate,
+            "acme/a".to_owned(),
+            Some("run-exp".to_owned()),
+            Some(1),
+            order_up_db::controller_events::TokenCapability::JobEvents,
+            Some(60),
+        )
+        .await
+        .unwrap();
+    assert!(order_up_db::controller_events::resolve_observer_token(
+        wdb.readers(),
+        &minted.token,
+        wdb.now(),
+    )
+    .await
+    .unwrap()
+    .is_some());
+    drop(wdb);
+    cancel.cancel();
+    let _ = writer_handle.await;
+
+    let mut conn = connect_rw(&db_path).await;
+    sqlx::query("UPDATE controller_event_tokens SET expires_at = '2020-01-01T00:00:00Z'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let rdb = OrderUpReadDb::open(&db_path).await.unwrap();
+    assert!(
+        order_up_db::controller_events::resolve_observer_token(
+            rdb.readers(),
+            &minted.token,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "expired token must not resolve"
+    );
+    rdb.close().await;
+
+    // Roll back 0028 -> 0027 must fail explicitly (no silent OR IGNORE row loss)
+    // while multi-repo colliding (observer, source_event_id) rows exist.
+    assert!(
+        execute(Command {
+            action: Action::Down,
+            path: db_path.clone(),
+            target: Some(27),
+            create: false,
+            allow_data_loss: true,
+            backup: None,
+        })
+        .await
+        .is_err(),
+        "0028 rollback must fail instead of silently dropping colliding multi-repo events"
+    );
+
+    // Once colliding rows are removed, rollback 0028 -> 0027 and re-apply 0028 succeed cleanly.
+    let mut conn = connect_rw(&db_path).await;
+    sqlx::query("DELETE FROM controller_events WHERE repo = 'acme/b'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(27),
+        create: false,
+        allow_data_loss: true,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
 }

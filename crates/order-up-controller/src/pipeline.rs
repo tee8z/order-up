@@ -1882,9 +1882,33 @@ impl PipelineContext {
         {
             return Ok(false);
         }
+        // Fail closed on any unapproved attached/coding run when dedicated Lific-pilot mode is active.
+        if run.stage == "coding"
+            && crate::controller::buzz_intake::hosted::pilot_enabled()
+            && self.db.buzz_origin(&run.id).await?.is_none()
+        {
+            return Ok(false);
+        }
         let outcome = match run.stage.as_str() {
             "queued" => self.step_queued_to_coding(run, cancel.clone()).await,
-            "coding" => self.step_observe_coder(run, cancel.clone()).await,
+            "coding" => {
+                let res = self.step_observe_coder(run, cancel.clone()).await;
+                let still_coding = self
+                    .db
+                    .read_handle()
+                    .run_by_id(&run.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.stage == "coding" && r.attempt == run.attempt);
+                if !still_coding || res.is_err() {
+                    let _ = self
+                        .db
+                        .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                        .await;
+                }
+                res
+            }
             "verification_queued" => self.step_verify(run, cancel.clone()).await,
             "review_queued" => self.step_review(run, cancel.clone()).await,
             "publish_queued" | "publication_retry" | "publication_attention" | "publishing" => {
@@ -2682,12 +2706,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     else {
                         bail!("job_events.sandbox_manager_url requires job_events.ingest_url");
                     };
+                    // Direct sandbox tokens are confined to POST /api/v1/job-events,
+                    // pinned to this attempt, and bounded to a 12-hour lifetime.
+                    const DIRECT_JOB_TOKEN_TTL_SECONDS: i64 = 12 * 3600;
                     let minted = self
                         .db
                         .mint_observer_token(
                             order_up_db::controller_events::Observer::Gate,
                             profile.repository.clone(),
                             Some(run.id.clone()),
+                            Some(run.attempt),
+                            order_up_db::controller_events::TokenCapability::JobEvents,
+                            Some(DIRECT_JOB_TOKEN_TTL_SECONDS),
                         )
                         .await
                         .context("mint scoped observer token for direct sandbox manager launch")?;
@@ -2741,18 +2771,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     // Direct HTTP jobs authenticate via the manager bearer token and the
                     // scoped ingest token; Nostr grant signing is opt-in only.
                     if je.signs_direct_jobs() {
-                        order_up_adapters::buzz::sign_direct_job(
+                        if let Err(err) = order_up_adapters::buzz::sign_direct_job(
                             self.runner.as_ref(),
                             &crate::job_events::expand_job_events_config(je),
                             &mut start_req,
                         )
                         .await
-                        .context("sign direct sandbox job scope")?;
+                        {
+                            let _ = self
+                                .db
+                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                                .await;
+                            return Err(err).context("sign direct sandbox job scope");
+                        }
                     }
-                    let started = manager
-                        .start_job(&start_req)
-                        .await
-                        .context("direct buzz-sandbox-manager start_job failed")?;
+                    let started = match manager.start_job(&start_req).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = self
+                                .db
+                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                                .await;
+                            return Err(err)
+                                .context("direct buzz-sandbox-manager start_job failed");
+                        }
+                    };
                     (
                         None,
                         Some(order_up_adapters::buzz::DirectJobStopRequest {
@@ -2858,6 +2901,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             (&direct_job_stop, &self.direct_sandbox_manager)
                         {
                             let _ = manager.stop_job(stop_req).await;
+                            let _ = self
+                                .db
+                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                                .await;
                         }
                         let _ = self
                             .db
@@ -2895,7 +2942,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             })
             .await;
 
-        self.db
+        if let Err(err) = self
+            .db
             .mark_coding_started(
                 run.id.clone(),
                 run.attempt,
@@ -2912,7 +2960,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     emit_outbox: true,
                 },
             )
-            .await?;
+            .await
+        {
+            if let (Some(ref stop_req), Some(ref manager)) =
+                (&direct_job_stop, &self.direct_sandbox_manager)
+            {
+                let _ = manager.stop_job(stop_req).await;
+                let _ = self
+                    .db
+                    .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                    .await;
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
 
