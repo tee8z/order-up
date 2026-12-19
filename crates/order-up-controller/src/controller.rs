@@ -380,6 +380,7 @@ struct TickState {
     land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<()>>,
     next_builder_watcher: Option<Instant>,
     builder_watcher_task: Option<tokio::task::JoinHandle<()>>,
+    discovery_cancel: Option<CancellationToken>,
     discovery_task: Option<tokio::task::JoinHandle<()>>,
     next_paseo_watch_unix: Option<i64>,
     paseo_watch_task: Option<tokio::task::JoinHandle<()>>,
@@ -698,6 +699,7 @@ impl Controller {
                 land_dequeued_reconcile_task: None,
                 next_builder_watcher: None,
                 builder_watcher_task: None,
+                discovery_cancel: None,
                 discovery_task: None,
                 next_paseo_watch_unix: None,
                 paseo_watch_task: None,
@@ -1134,6 +1136,7 @@ impl Controller {
             cancelled_pr_verifies,
             land_reconcile_task,
             watcher_task,
+            discovery_cancel,
             discovery_task,
             paseo_watch_task,
             nightly_sweep_cancel,
@@ -1152,12 +1155,16 @@ impl Controller {
                 std::mem::take(&mut st.cancelled_pr_verify_handles),
                 st.land_dequeued_reconcile_task.take(),
                 st.builder_watcher_task.take(),
+                st.discovery_cancel.take(),
                 st.discovery_task.take(),
                 st.paseo_watch_task.take(),
                 st.nightly_sweep_cancel.take(),
                 st.nightly_sweep_task.take(),
             )
         };
+        if let Some(tok) = discovery_cancel {
+            tok.cancel();
+        }
         if let Some(tok) = nightly_sweep_cancel {
             tok.cancel();
         }
@@ -4086,7 +4093,7 @@ impl Controller {
                     let worker = tokio::spawn(async move {
                         let cancel = CancellationToken::new();
                         crate::reviewer_eval::execute_controller_review_eval(
-                            worker_controller.deps.paseo.as_ref(),
+                            Arc::clone(&worker_controller.deps.paseo),
                             &params,
                             worker_run_id,
                             worker_controller.config(),
