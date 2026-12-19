@@ -4,6 +4,7 @@
 //! land queue.
 
 use order_up_core::builder::{Activity, Origin};
+use order_up_db::controller_events::ObserverScope;
 use order_up_db::controller_events::{
     decode_batch, kitchen_id, observed_interval_id, ObservedGateBatch, ObservedGateJob,
 };
@@ -228,7 +229,9 @@ async fn end_before_start_in_any_order_projects_the_same_interval() {
         event("end", "other-end", 700),
     ]});
     let events = decode_batch(batch.to_string().as_bytes()).unwrap();
-    db.ingest_controller_events(kitchen, events).await.unwrap();
+    db.ingest_controller_events(events.authorize(ObserverScope::owner(kitchen)).unwrap())
+        .await
+        .unwrap();
     let row = interval(&pool, &interval_id).await;
     assert_eq!((row.0, row.1), (100, Some(900)), "{row:?}");
     stop(writer).await;
@@ -322,8 +325,10 @@ async fn builder_and_health_tell_observed_from_managed_and_idle() {
         "payload": {"runtime": "remote", "claim_uid": "uid-1", "worker": "pod-1", "role": "verify"}
     }]});
     db.ingest_controller_events(
-        kitchen,
-        decode_batch(managed.to_string().as_bytes()).unwrap(),
+        decode_batch(managed.to_string().as_bytes())
+            .unwrap()
+            .authorize(ObserverScope::owner(kitchen))
+            .unwrap(),
     )
     .await
     .unwrap();

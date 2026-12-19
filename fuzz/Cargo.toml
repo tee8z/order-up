@@ -22,6 +22,7 @@ order-up-autodeploy = { path = "../crates/order-up-autodeploy" }
 order-up-board = { path = "../crates/order-up-board" }
 order-up-controller = { path = "../crates/order-up-controller" }
 order-up-core = { path = "../crates/order-up-core" }
+order-up-db = { path = "../crates/order-up-db" }
 order-up-gate = { path = "../crates/order-up-gate" }
 order-up-verifier = { path = "../crates/order-up-verifier" }
 serde_json = "1"
@@ -89,6 +90,13 @@ bench = false
 [[bin]]
 name = "adapter_parsers"
 path = "fuzz_targets/adapter_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "controller_batch"
+path = "fuzz_targets/controller_batch.rs"
 test = false
 doc = false
 bench = false

@@ -12,6 +12,7 @@ use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_core::evals::{EvalKind, EvalRunStatus, RecordEvalRunRequest, RecordEvalTrialRequest};
+use order_up_db::controller_events::ObserverScope;
 use order_up_db::OrderUpWriteDb;
 use order_up_server::router::{router, LOCAL_API_HEADER};
 use order_up_server::state::{AppState, ServerMetrics};
@@ -181,7 +182,12 @@ async fn remote_health_reconciles_retry_flake_and_worker_loss_from_replayed_even
     let body = serde_json::to_vec(&events).unwrap();
     for replay in [false, true] {
         let ack = db
-            .ingest_controller_events(kid.clone(), decode_batch(&body).unwrap())
+            .ingest_controller_events(
+                decode_batch(&body)
+                    .unwrap()
+                    .authorize(ObserverScope::owner(kid.clone()))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -297,7 +303,9 @@ async fn live_scorecard_includes_models_beyond_the_health_display_limit() {
         })
         .collect();
     let batch = decode_batch(&serde_json::to_vec(&events).unwrap()).unwrap();
-    db.ingest_controller_events(kid, batch).await.unwrap();
+    db.ingest_controller_events(batch.authorize(ObserverScope::owner(kid)).unwrap())
+        .await
+        .unwrap();
 
     let (status, view) =
         send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
@@ -420,7 +428,9 @@ async fn remote_health_clips_old_cleanup_and_requires_an_affirmative_landing() {
         }),
     ];
     let batch = decode_batch(&serde_json::to_vec(&events).unwrap()).unwrap();
-    db.ingest_controller_events(kid, batch).await.unwrap();
+    db.ingest_controller_events(batch.authorize(ObserverScope::owner(kid)).unwrap())
+        .await
+        .unwrap();
     let (status, view) =
         send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -486,7 +496,7 @@ async fn remote_health_keeps_verdict_time_during_cleanup_and_never_counts_heartb
         events.push(event(run, "verify", "heartbeat", 600));
     }
     let batch = decode_batch(&serde_json::to_vec(&events).unwrap()).unwrap();
-    db.ingest_controller_events(kid.clone(), batch)
+    db.ingest_controller_events(batch.authorize(ObserverScope::owner(kid.clone())).unwrap())
         .await
         .unwrap();
 
@@ -509,7 +519,9 @@ async fn remote_health_keeps_verdict_time_during_cleanup_and_never_counts_heartb
 
     let released = [event("slow", "cleanup", "end", 1)];
     let batch = decode_batch(&serde_json::to_vec(&released).unwrap()).unwrap();
-    db.ingest_controller_events(kid, batch).await.unwrap();
+    db.ingest_controller_events(batch.authorize(ObserverScope::owner(kid)).unwrap())
+        .await
+        .unwrap();
     let (_, after) = send_json(&state, Method::GET, path, false, None).await;
     for field in ["throughput", "models", "tests", "lost_workers"] {
         assert_eq!(after["persisted"][field], p[field], "{field}");

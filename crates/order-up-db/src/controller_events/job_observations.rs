@@ -347,7 +347,7 @@ pub async fn summarize_totals(pool: &SqlitePool) -> sqlx::Result<JobObservationT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller_events::{decode_batch, ingest, kitchen_id};
+    use crate::controller_events::{decode_batch, kitchen_id, ObserverScope};
     use crate::migrations::MIGRATOR;
     use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
@@ -361,6 +361,30 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let kid = kitchen_id(&pool).await.unwrap().unwrap();
         (pool, kid)
+    }
+
+    #[tokio::test]
+    async fn authorized_batch_cannot_be_written_to_a_different_kitchen() {
+        let (pool, _) = test_pool().await;
+        let batch = json!([{
+            "schema_version": 1, "observer": "gate", "kind": "point",
+            "source_event_id": "foreign", "kitchen_id": "elsewhere",
+            "repo": "acme/widgets", "source_time_ns": 1,
+        }]);
+        let authorized = decode_batch(batch.to_string().as_bytes())
+            .unwrap()
+            .authorize(ObserverScope::owner("elsewhere".into()))
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(matches!(
+            authorized.ingest(&mut conn, 2).await,
+            Err(order_up_core::OrderUpError::Forbidden(_))
+        ));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM controller_events")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
@@ -406,17 +430,18 @@ mod tests {
                 "payload": {"job_observation": {"kind": "work_split", "observed_ms": 100, "managed_ms": 450, "idle_ms": 50}}
             }
         ]);
-        let events = decode_batch(batch.to_string().as_bytes()).unwrap();
+        let events = decode_batch(batch.to_string().as_bytes())
+            .unwrap()
+            .authorize(ObserverScope::owner(kid.clone()))
+            .unwrap();
         {
             let mut conn = pool.acquire().await.unwrap();
-            let first = ingest(&mut conn, &kid, &events, t0 + 5_000_000_000)
-                .await
-                .unwrap();
+            let first = events.ingest(&mut conn, t0 + 5_000_000_000).await.unwrap();
             assert_eq!(first.accepted, 3);
-            let replay = ingest(&mut conn, &kid, &events, t0 + 6_000_000_000)
-                .await
-                .unwrap();
+            assert!(first.events.iter().all(|ack| ack.job_observation_stored));
+            let replay = events.ingest(&mut conn, t0 + 6_000_000_000).await.unwrap();
             assert_eq!(replay.duplicates, 3);
+            assert!(replay.events.iter().all(|ack| ack.job_observation_stored));
             assert_eq!(replay.accepted, 0);
             // A conflicting redelivery on obs-0 must not overwrite the original wait_ms=120.
             let conflict = decode_batch(
@@ -436,10 +461,14 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-            let ack = ingest(&mut conn, &kid, &conflict, t0 + 7_000_000_000)
+            let ack = conflict
+                .authorize(ObserverScope::owner(kid))
+                .unwrap()
+                .ingest(&mut conn, t0 + 7_000_000_000)
                 .await
                 .unwrap();
             assert_eq!(ack.conflicts, 1);
+            assert!(!ack.events[0].job_observation_stored);
         }
 
         let health = crate::health::report(&pool, t0 + 10_000_000_000, 24)
@@ -550,10 +579,13 @@ mod tests {
                 "payload": {"job_observation": {"kind": "runner_result", "runner": "r34", "outcome": "passed", "duration_ms": 10}}
             }));
         }
-        let events = decode_batch(json!(batch).to_string().as_bytes()).unwrap();
+        let events = decode_batch(json!(batch).to_string().as_bytes())
+            .unwrap()
+            .authorize(ObserverScope::owner(kid.clone()))
+            .unwrap();
         {
             let mut conn = pool.acquire().await.unwrap();
-            ingest(&mut conn, &kid, &events, t0 + 1_000).await.unwrap();
+            events.ingest(&mut conn, t0 + 1_000).await.unwrap();
         }
 
         let totals = summarize_totals(&pool).await.unwrap();

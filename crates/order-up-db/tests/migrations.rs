@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use order_up_db::controller_events::ObserverScope;
 use order_up_db::migrations::{
     execute, later_migrator, verify_baseline_schema, Action, Command, BASELINE_VERSION,
 };
@@ -1953,7 +1954,10 @@ async fn migration_0028_scopes_controller_events_and_enforces_token_expiry_and_r
     ]);
     let batch =
         order_up_db::controller_events::decode_batch(&serde_json::to_vec(&raw).unwrap()).unwrap();
-    let ack = wdb.ingest_controller_events(kid, batch).await.unwrap();
+    let ack = wdb
+        .ingest_controller_events(batch.authorize(ObserverScope::owner(kid)).unwrap())
+        .await
+        .unwrap();
     assert_eq!(ack.accepted, 2);
     assert_eq!(ack.conflicts, 0);
 

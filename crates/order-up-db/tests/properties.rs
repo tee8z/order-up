@@ -9,6 +9,31 @@ use order_up_db::{
 
 proptest! {
     #[test]
+    fn batch_authorization_is_atomic(
+        count in 1usize..=32,
+        mismatch in proptest::option::of(0usize..32),
+    ) {
+        use order_up_db::controller_events::{decode_batch, EventError, ObserverScope};
+
+        let wrong = mismatch.map(|index| index % count);
+        let rows: Vec<_> = (0..count).map(|index| serde_json::json!({
+            "schema_version": 1, "observer": "gate", "kind": "point",
+            "source_event_id": index.to_string(), "kitchen_id": "k", "repo": "org/app",
+            "run_id": "run", "attempt": if wrong == Some(index) { 2 } else { 1 },
+            "source_time_ns": 1
+        })).collect();
+        let batch = decode_batch(&serde_json::to_vec(&rows).unwrap()).unwrap();
+        let mut scope = ObserverScope::owner("k".into());
+        scope.attempt = Some(1);
+        let result = batch.authorize(scope);
+        if wrong.is_some() {
+            prop_assert!(matches!(result, Err(EventError::Forbidden(_))));
+        } else {
+            prop_assert!(result.is_ok());
+        }
+    }
+
+    #[test]
     fn durable_operation_ids_are_deterministic_and_distinct(
         scope in "[a-z0-9_-]{1,16}",
         a in "[a-zA-Z0-9:/_-]{1,32}",

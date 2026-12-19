@@ -2717,16 +2717,12 @@ pub async fn ingest_controller_events(
             }
         }
     };
-    for event in &events {
-        if let Err(err) = event.authorize(&scope) {
-            return event_error_response(err);
-        }
-    }
+    let batch = match events.authorize(scope) {
+        Ok(batch) => batch,
+        Err(err) => return event_error_response(err),
+    };
     state.metrics.inc_writes();
-    match writer
-        .ingest_controller_events(scope.kitchen_id, events)
-        .await
-    {
+    match writer.ingest_controller_events(batch).await {
         Ok(ack) => json_ok(ack),
         Err(err) => api_write_error(&state, &err),
     }
@@ -3076,17 +3072,12 @@ pub async fn ingest_job_events(
         Ok(events) => events,
         Err(err) => return event_error_response(err),
     };
-    for event in &events {
-        if let Err(err) = event.authorize(&scope) {
-            return event_error_response(err);
-        }
-    }
-
+    let batch = match events.authorize(scope) {
+        Ok(batch) => batch,
+        Err(err) => return event_error_response(err),
+    };
     state.metrics.inc_writes();
-    match writer
-        .ingest_controller_events(scope.kitchen_id, events)
-        .await
-    {
+    match writer.ingest_controller_events(batch).await {
         Ok(ack) => {
             let mut acked_seqs = Vec::with_capacity(ack.events.len());
             for (seq, event_ack) in seqs.into_iter().zip(ack.events.iter()) {

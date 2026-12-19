@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::SqliteConnection;
 
-use super::{db_err, decode_event, ingest, sha256_hex, ControllerEvent, SCHEMA_VERSION};
+use super::{db_err, decode_event, sha256_hex, AuthorizedBatch, ControllerEvent, SCHEMA_VERSION};
 
 /// `execution_intervals.provider` marking CI the kitchen only observes.
 pub const OBSERVED_PROVIDER: &str = "github-actions";
@@ -297,7 +297,9 @@ pub(crate) async fn record(
             }
         }
     }
-    let result = ingest(conn, &kitchen_id, &events, now_ns).await?;
+    let result = AuthorizedBatch::collected(kitchen_id, events)?
+        .ingest(conn, now_ns)
+        .await?;
     ack.recorded = result.accepted;
     Ok(ack)
 }

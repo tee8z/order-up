@@ -228,13 +228,14 @@ mod tests {
              "interval_id":"verify", "kitchen_id":kid, "repo":"other/app", "source_time_ns":4000000,
              "candidate_sha":"bad", "gate":"other", "pr_number":77}
         ]);
-        let events = controller_events::decode_batch(batch.to_string().as_bytes()).unwrap();
+        let events = controller_events::decode_batch(batch.to_string().as_bytes())
+            .unwrap()
+            .authorize(controller_events::ObserverScope::owner(kid))
+            .unwrap();
         {
             let mut conn = pool.acquire().await.unwrap();
             for _ in 0..2 {
-                controller_events::ingest(&mut conn, &kid, &events, 5_000_000)
-                    .await
-                    .unwrap();
+                events.ingest(&mut conn, 5_000_000).await.unwrap();
             }
         }
         let spans = page(&pool, 2, 3, 1_000_000, None, 0).await.unwrap();

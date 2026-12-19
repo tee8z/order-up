@@ -371,7 +371,8 @@ pub(crate) async fn record(
         }
     };
     let events = controller_events::decode_batch(json!(events).to_string().as_bytes())
+        .and_then(|batch| batch.authorize(controller_events::ObserverScope::owner(kitchen)))
         .map_err(|err| OrderUpError::InvalidInput(err.to_string()))?;
-    controller_events::ingest(conn, &kitchen, &events, now).await?;
+    events.ingest(conn, now).await?;
     Ok(())
 }

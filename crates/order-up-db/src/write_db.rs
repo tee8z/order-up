@@ -2248,11 +2248,10 @@ impl OrderUpWriteDb {
     #[sole_writer::write(conn, now)]
     pub async fn ingest_controller_events(
         &self,
-        kitchen_id: String,
-        events: Vec<crate::controller_events::ControllerEvent>,
+        batch: crate::controller_events::AuthorizedBatch,
     ) -> std::result::Result<crate::controller_events::BatchAck, OrderWriteError> {
         let received_at_ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
-        Ok(crate::controller_events::ingest(conn, &kitchen_id, &events, received_at_ns).await?)
+        Ok(batch.ingest(conn, received_at_ns).await?)
     }
 
     /// Records the GitHub Actions jobs the controller observed on one poll as
