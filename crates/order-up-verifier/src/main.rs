@@ -35,7 +35,7 @@ const USAGE: &str = "usage:
   order-up-verifier cache-gc HOURS [--apply] [--retire-hours HOURS]
   order-up-verifier storage-inventory [HOURS]
   order-up-verifier check [--data-dir DIR] [--inputs DIR] [--workspace DIR]
-  order-up-verifier browser-target [--data-dir DIR] [--workspace DIR]
+  order-up-verifier browser-target [--data-dir DIR] [--inputs DIR] [--workspace DIR]
   order-up-verifier plan [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--target ID] [--rev REV] [--base REF] [--tier TIER] [--json]
   order-up-verifier dead-deps [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--base REF] [--rev REV] [--mode fail|warn|off] [--full-sweep] [--json]
   order-up-verifier repeat-test [--data-dir DIR] <TEST>
@@ -45,7 +45,7 @@ const USAGE: &str = "usage:
   order-up-verifier opencode-probe <PROVIDER> <CLIENT_BIN> <MODEL> <PROMPT>
   order-up-verifier backup <SOURCE> <DESTINATION>
   order-up-verifier linode-snapshot
-  order-up-verifier linode-serve [--listen ADDR]";
+  order-up-verifier linode-serve [--listen ADDR] [--allow-host HOST]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -107,7 +107,7 @@ async fn main() -> ExitCode {
                 let code = check::run_check_cli(&inputs, &workspace, &data_dir).await;
                 return ExitCode::from(code as u8);
             }
-            match browser::run_browser_target(&workspace, &data_dir).await {
+            match browser::run_browser_target(&inputs, &workspace, &data_dir).await {
                 Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
                 Err(e) => {
                     eprintln!("{e:#}");
@@ -265,6 +265,7 @@ async fn main() -> ExitCode {
         },
         "linode-serve" => {
             let mut listen = "127.0.0.1:9914".to_owned();
+            let mut allowed_hosts = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--listen" => {
@@ -273,6 +274,22 @@ async fn main() -> ExitCode {
                             return ExitCode::from(2);
                         };
                         listen = val;
+                    }
+                    "--allow-host" => {
+                        let Some(val) = args.next() else {
+                            eprintln!("--allow-host needs a value");
+                            return ExitCode::from(2);
+                        };
+                        let trimmed = val.trim();
+                        if trimmed.is_empty()
+                            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+                            || trimmed.contains('/')
+                            || trimmed.contains(':')
+                        {
+                            eprintln!("--allow-host {val}: invalid host name");
+                            return ExitCode::from(2);
+                        }
+                        allowed_hosts.push(trimmed.to_owned());
                     }
                     other => {
                         eprintln!("unknown argument {other}");
@@ -287,7 +304,11 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            match linode_monitor::serve_snapshot(addr).await {
+            if !addr.ip().is_loopback() {
+                eprintln!("--listen {listen}: linode-serve must bind a loopback address");
+                return ExitCode::from(2);
+            }
+            match linode_monitor::serve_snapshot(addr, allowed_hosts).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e:#}");

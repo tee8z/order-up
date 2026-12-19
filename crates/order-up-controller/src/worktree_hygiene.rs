@@ -131,13 +131,14 @@ impl WorktreeHygieneConfig {
     }
 
     /// Build safe `order_up_gate::worktree::PruneOptions` with `apply: true`,
-    /// `stop: false`, and `force: false` unconditionally enforced.
+    /// `stop: false`, `force: false`, and `run_teardown: false` unconditionally enforced.
     pub fn to_prune_options(&self) -> PruneOptions {
         PruneOptions {
             base_override: None,
             apply: true,
             stop: false,
             force: false,
+            run_teardown: false,
             ttl_hours: self.effective_ttl_hours(),
             no_gh: !self.use_gh,
             delete_branch: self.delete_branch,

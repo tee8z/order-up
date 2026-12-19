@@ -1,11 +1,12 @@
 //! Credential-free isolated verifier (`order-up-expo`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -32,6 +33,7 @@ use order_up_controller::stages::{
 };
 use regex::Regex;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use tempfile::Builder as TempBuilder;
 
 use crate::browser::{self, UnavailableKind};
@@ -1352,6 +1354,390 @@ pub async fn verify_request_with_options(
     Ok((outcome, timings))
 }
 
+/// Isolated, verifier-owned bare clone of the controller-provided candidate bundle.
+/// Used BEFORE any untrusted stage runs to read commits, diffs, stage policies,
+/// and build an in-memory cryptographic snapshot ([`TrustedWorktreeSnapshot`]);
+/// dropped before untrusted commands execute so same-UID stages cannot tamper
+/// with temporary loose Git objects on disk.
+pub(crate) struct TrustedBundleRepo {
+    _temp: tempfile::TempDir,
+    bare_dir: PathBuf,
+}
+
+enum TrackedEntryKind {
+    File { executable: bool },
+    Symlink,
+}
+
+enum TrackedSnapshotKind {
+    Gitlink,
+    Symlink(Vec<u8>),
+    File {
+        executable: bool,
+        len: u64,
+        sha256: [u8; 32],
+    },
+}
+
+struct TrackedSnapshotEntry {
+    rel: String,
+    kind: TrackedSnapshotKind,
+}
+
+/// Pure in-memory cryptographic snapshot of every tracked entry at `HEAD`.
+/// Held strictly in verifier process memory so same-UID untrusted candidate
+/// stages cannot tamper with expected tree entries, modes, or hashes.
+pub(crate) struct TrustedWorktreeSnapshot {
+    entries: Vec<TrackedSnapshotEntry>,
+}
+
+impl TrustedBundleRepo {
+    fn isolated_git(git_dir: Option<&Path>, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", "")
+            .args([
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.symlinks=true",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.clean=",
+                "-c",
+                "filter.lfs.smudge=",
+            ]);
+        if let Some(dir) = git_dir {
+            cmd.arg("--git-dir").arg(dir);
+        }
+        cmd.args(args);
+        cmd
+    }
+
+    pub(crate) fn from_bundle(
+        bundle: &Path,
+        expected_head: &str,
+        expected_tree: Option<&str>,
+    ) -> Result<Self> {
+        let temp = TempBuilder::new().prefix("verify-bare-").tempdir()?;
+        let bare_dir = temp.path().join("repo.git");
+        let clone = Self::isolated_git(None, &["clone", "--bare", "--no-local", "--"])
+            .arg(bundle)
+            .arg(&bare_dir)
+            .output()?;
+        ensure!(clone.status.success(), "trusted bundle clone failed");
+
+        let head_spec = format!("{expected_head}^{{commit}}");
+        let head_out =
+            Self::isolated_git(Some(&bare_dir), &["rev-parse", "--verify", &head_spec]).output()?;
+        ensure!(
+            head_out.status.success()
+                && String::from_utf8_lossy(&head_out.stdout).trim() == expected_head,
+            "expected commit missing from trusted bundle"
+        );
+
+        let tree_spec = format!("{expected_head}^{{tree}}");
+        let tree_out =
+            Self::isolated_git(Some(&bare_dir), &["rev-parse", "--verify", &tree_spec]).output()?;
+        ensure!(tree_out.status.success(), "HEAD tree resolution failed");
+        if let Some(tree) = expected_tree {
+            ensure!(
+                String::from_utf8_lossy(&tree_out.stdout).trim() == tree,
+                "HEAD tree mismatch"
+            );
+        }
+
+        Ok(Self {
+            _temp: temp,
+            bare_dir,
+        })
+    }
+
+    pub(crate) fn bare_dir(&self) -> &Path {
+        &self.bare_dir
+    }
+
+    pub(crate) fn git_output(&self, args: &[&str]) -> Result<std::process::Output> {
+        Ok(Self::isolated_git(Some(&self.bare_dir), args).output()?)
+    }
+
+    pub(crate) fn diff_bytes(
+        &self,
+        base: &str,
+        head: &str,
+        rel_prefix: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let mut diff_cmd = Self::isolated_git(
+            Some(&self.bare_dir),
+            &["diff", "--no-ext-diff", "--no-textconv"],
+        );
+        if let Some(rel) = rel_prefix {
+            diff_cmd.arg(format!("--relative={rel}"));
+            diff_cmd.args([base, head, "--", rel]);
+        } else {
+            diff_cmd.args([base, head, "--", "."]);
+        }
+        let out = diff_cmd.output()?;
+        ensure!(out.status.success(), "git diff failed");
+        Ok(out.stdout)
+    }
+
+    pub(crate) fn snapshot(&self, expected_head: &str) -> Result<TrustedWorktreeSnapshot> {
+        let ls = self.git_output(&["ls-tree", "-r", "-z", expected_head])?;
+        ensure!(ls.status.success(), "git ls-tree failed");
+
+        let mut entries: Vec<TrackedSnapshotEntry> = Vec::new();
+        let mut blob_checks: Vec<(String, String, TrackedEntryKind)> = Vec::new();
+        for record in ls.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let tab = record
+                .iter()
+                .position(|&b| b == b'\t')
+                .ok_or_else(|| anyhow!("malformed ls-tree record"))?;
+            let meta_str = std::str::from_utf8(&record[..tab])?;
+            let rel = std::str::from_utf8(&record[tab + 1..])?;
+            let mut parts = meta_str.split(' ');
+            let mode = parts.next().ok_or_else(|| anyhow!("missing mode"))?;
+            let kind = parts.next().ok_or_else(|| anyhow!("missing type"))?;
+            let oid = parts.next().ok_or_else(|| anyhow!("missing oid"))?;
+
+            let comps: Vec<_> = Path::new(rel).components().collect();
+            ensure!(
+                !comps.is_empty() && comps.iter().all(|c| matches!(c, Component::Normal(_))),
+                "invalid tracked path `{rel}`"
+            );
+            match (mode, kind) {
+                ("160000", "commit") => entries.push(TrackedSnapshotEntry {
+                    rel: rel.to_owned(),
+                    kind: TrackedSnapshotKind::Gitlink,
+                }),
+                ("120000", "blob") => {
+                    blob_checks.push((rel.to_owned(), oid.to_owned(), TrackedEntryKind::Symlink));
+                }
+                ("100644" | "100755", "blob") => {
+                    blob_checks.push((
+                        rel.to_owned(),
+                        oid.to_owned(),
+                        TrackedEntryKind::File {
+                            executable: mode == "100755",
+                        },
+                    ));
+                }
+                _ => bail!("Unsupported tracked entry {mode} {kind} at `{rel}`"),
+            }
+        }
+
+        if blob_checks.is_empty() {
+            return Ok(TrustedWorktreeSnapshot { entries });
+        }
+
+        let mut child = Self::isolated_git(Some(&self.bare_dir), &["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("missing cat-file stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing cat-file stdout"))?;
+
+        let oids: Vec<String> = blob_checks.iter().map(|(_, oid, _)| oid.clone()).collect();
+        let writer = std::thread::spawn(move || -> std::io::Result<()> {
+            for oid in oids {
+                writeln!(stdin, "{oid}")?;
+            }
+            drop(stdin);
+            Ok(())
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut snap_err: Option<anyhow::Error> = None;
+        for (rel, expected_oid, kind) in blob_checks {
+            header.clear();
+            let read_len = reader.read_line(&mut header)?;
+            if read_len == 0 {
+                snap_err = Some(anyhow!("cat-file --batch ended unexpectedly at `{rel}`"));
+                break;
+            }
+            let mut hparts = header.trim_end_matches('\n').split(' ');
+            let got_oid = hparts.next().unwrap_or("");
+            let got_kind = hparts.next().unwrap_or("");
+            let size: u64 = match hparts.next().and_then(|s| s.parse().ok()) {
+                Some(n) if got_oid == expected_oid && got_kind == "blob" => n,
+                _ => {
+                    snap_err = Some(anyhow!(
+                        "cat-file --batch returned unexpected header for `{rel}`"
+                    ));
+                    break;
+                }
+            };
+            let snap_kind = match kind {
+                TrackedEntryKind::Symlink => {
+                    let size_usize = usize::try_from(size)
+                        .map_err(|_| anyhow!("tracked symlink too large at `{rel}`"))?;
+                    let mut target = vec![0u8; size_usize];
+                    reader.read_exact(&mut target)?;
+                    TrackedSnapshotKind::Symlink(target)
+                }
+                TrackedEntryKind::File { executable } => {
+                    let mut remaining = size;
+                    let mut hasher = Sha256::new();
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(buf.len());
+                        reader.read_exact(&mut buf[..to_read])?;
+                        hasher.update(&buf[..to_read]);
+                        remaining -= to_read as u64;
+                    }
+                    let sha256: [u8; 32] = hasher.finalize().into();
+                    TrackedSnapshotKind::File {
+                        executable,
+                        len: size,
+                        sha256,
+                    }
+                }
+            };
+            let mut nl = [0u8; 1];
+            reader.read_exact(&mut nl)?;
+            if nl[0] != b'\n' {
+                snap_err = Some(anyhow!("cat-file --batch framing error at `{rel}`"));
+                break;
+            }
+            entries.push(TrackedSnapshotEntry {
+                rel,
+                kind: snap_kind,
+            });
+        }
+
+        drop(reader);
+        if snap_err.is_some() {
+            let _ = child.kill();
+        }
+        let write_res = writer.join();
+        let status = child.wait()?;
+        if let Some(err) = snap_err {
+            return Err(err);
+        }
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => bail!("cat-file writer thread panicked"),
+        }
+        ensure!(status.success(), "git cat-file --batch failed");
+        Ok(TrustedWorktreeSnapshot { entries })
+    }
+
+    pub(crate) fn into_snapshot(self, expected_head: &str) -> Result<TrustedWorktreeSnapshot> {
+        self.snapshot(expected_head)
+    }
+}
+
+impl TrustedWorktreeSnapshot {
+    pub(crate) fn verify_worktree(&self, work: &Path, error_prefix: &str) -> Result<()> {
+        let mut buf = [0u8; 64 * 1024];
+        for entry in &self.entries {
+            let rel = &entry.rel;
+            let comps: Vec<_> = Path::new(rel).components().collect();
+            ensure!(
+                !comps.is_empty() && comps.iter().all(|c| matches!(c, Component::Normal(_))),
+                "invalid tracked path `{rel}`"
+            );
+            let mut cur = work.to_path_buf();
+            for comp in &comps[..comps.len() - 1] {
+                cur.push(comp);
+                let m = std::fs::symlink_metadata(&cur)
+                    .map_err(|_| anyhow!("{error_prefix}: missing parent for `{rel}`"))?;
+                ensure!(
+                    m.file_type().is_dir(),
+                    "{error_prefix}: tracked parent replaced with non-directory/symlink for `{rel}`"
+                );
+            }
+            cur.push(comps[comps.len() - 1]);
+            let actual_meta = std::fs::symlink_metadata(&cur)
+                .map_err(|_| anyhow!("{error_prefix}: missing tracked path `{rel}`"))?;
+            match &entry.kind {
+                TrackedSnapshotKind::Gitlink => {
+                    ensure!(
+                        actual_meta.file_type().is_dir(),
+                        "{error_prefix}: tracked gitlink replaced at `{rel}`"
+                    );
+                }
+                TrackedSnapshotKind::Symlink(expected_target) => {
+                    ensure!(
+                        actual_meta.file_type().is_symlink(),
+                        "{error_prefix}: tracked symlink replaced at `{rel}`"
+                    );
+                    let actual_target =
+                        std::fs::read_link(&cur).map_err(|_| anyhow!("{error_prefix}: `{rel}`"))?;
+                    ensure!(
+                        actual_target.as_os_str().as_bytes() == expected_target.as_slice(),
+                        "{error_prefix}: `{rel}`"
+                    );
+                }
+                TrackedSnapshotKind::File {
+                    executable,
+                    len,
+                    sha256,
+                } => {
+                    ensure!(
+                        actual_meta.file_type().is_file(),
+                        "{error_prefix}: tracked file replaced at `{rel}`"
+                    );
+                    let perm = actual_meta.permissions().mode();
+                    let mode_ok = if *executable {
+                        (perm & 0o100) != 0
+                    } else {
+                        (perm & 0o111) == 0
+                    };
+                    ensure!(mode_ok, "{error_prefix}: tracked mode changed at `{rel}`");
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.read(true).custom_flags(libc::O_NOFOLLOW);
+                    let mut f = opts
+                        .open(&cur)
+                        .map_err(|_| anyhow!("{error_prefix}: `{rel}`"))?;
+                    let fmeta = f
+                        .metadata()
+                        .map_err(|_| anyhow!("{error_prefix}: `{rel}`"))?;
+                    ensure!(
+                        fmeta.is_file() && fmeta.len() == *len,
+                        "{error_prefix}: `{rel}`"
+                    );
+                    let mut hasher = Sha256::new();
+                    let mut total_read = 0u64;
+                    loop {
+                        let n = f
+                            .read(&mut buf)
+                            .map_err(|_| anyhow!("{error_prefix}: `{rel}`"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        total_read = total_read.saturating_add(n as u64);
+                    }
+                    let actual_sha: [u8; 32] = hasher.finalize().into();
+                    ensure!(
+                        total_read == *len && actual_sha == *sha256,
+                        "{error_prefix}: `{rel}`"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn verify_request_inner(
     request: &Value,
     inputs: &Path,
@@ -1514,15 +1900,13 @@ async fn verify_request_inner(
             std::fs::create_dir_all(parent)?;
         }
         let checkout_started = Instant::now();
-        let st = Command::new("git")
-            .args(["clone", "--no-local"])
+        let st = TrustedBundleRepo::isolated_git(None, &["clone", "--no-local", "--"])
             .arg(&bundle)
             .arg(&work)
             .current_dir(work.parent().unwrap_or(workspace))
             .status()?;
         ensure!(st.success(), "git clone failed");
-        let st = Command::new("git")
-            .args(["-C"])
+        let st = TrustedBundleRepo::isolated_git(None, &["-C"])
             .arg(&work)
             .args(["checkout", "--detach", head])
             .status()?;
@@ -1531,15 +1915,27 @@ async fn verify_request_inner(
     } else {
         let meta = std::fs::symlink_metadata(&work)
             .map_err(|_| anyhow!("Missing verification part workspace"))?;
+        let dot_git_is_dir =
+            std::fs::symlink_metadata(work.join(".git")).is_ok_and(|m| m.file_type().is_dir());
         ensure!(
-            !meta.file_type().is_symlink() && work.join(".git").is_dir(),
+            !meta.file_type().is_symlink() && dot_git_is_dir,
             "Missing verification part workspace"
         );
     }
 
     let git_text = |args: &[&str]| -> Result<String> {
         let out = Command::new("git")
-            .args(["-C"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .args([
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
             .arg(&work)
             .args(args)
             .output()?;
@@ -1549,7 +1945,16 @@ async fn verify_request_inner(
     let actual = git_text(&["rev-parse", "HEAD"])?.trim().to_owned();
     ensure!(actual == head, "Candidate commit mismatch");
     git_text(&["config", "core.hooksPath", "/dev/null"])?;
-    git_text(&["merge-base", "--is-ancestor", base, &actual])?;
+    let mut trusted = Some(TrustedBundleRepo::from_bundle(&bundle, &actual, None)?);
+    ensure!(
+        trusted
+            .as_ref()
+            .unwrap()
+            .git_output(&["merge-base", "--is-ancestor", base, &actual])?
+            .status
+            .success(),
+        "Candidate commit does not descend from base"
+    );
 
     if options.normalize_mtimes && (part.is_none() || part == Some(0)) {
         let mtime_started = Instant::now();
@@ -1561,11 +1966,14 @@ async fn verify_request_inner(
         .get("task_kind")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let diff_out = Command::new("git")
-        .args(["-C"])
-        .arg(&work)
-        .args(["diff", "--raw", "--no-renames", "-z", base, &actual])
-        .output()?;
+    let diff_out = trusted.as_ref().unwrap().git_output(&[
+        "diff",
+        "--raw",
+        "--no-renames",
+        "-z",
+        base,
+        &actual,
+    ])?;
     ensure!(
         diff_out.status.success(),
         "git diff --raw --no-renames -z failed"
@@ -1580,7 +1988,7 @@ async fn verify_request_inner(
     let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
     let policy = plan_from_repo_with_fallback(
         &runner,
-        &work,
+        trusted.as_ref().unwrap().bare_dir(),
         policy_revision,
         Some(&types_dir),
         fallback_ref,
@@ -1602,13 +2010,12 @@ async fn verify_request_inner(
         "Controller and verifier stage policies differ"
     );
 
+    // Snapshot every tracked entry's mode, size, and SHA-256 into verifier heap memory
+    // before any untrusted command executes.
+    let snapshot = trusted.as_ref().unwrap().snapshot(&actual)?;
     let changed_paths: Vec<String> = diff_entries.into_iter().map(|e| e.path).collect();
-    if part.is_some()
-        && !git_text(&["status", "--porcelain", "--untracked-files=no"])?
-            .trim()
-            .is_empty()
-    {
-        bail!("Tracked source changed between verification parts");
+    if part.is_some() {
+        snapshot.verify_worktree(&work, "Tracked source changed between verification parts")?;
     }
 
     let seed_started = Instant::now();
@@ -1711,6 +2118,8 @@ async fn verify_request_inner(
         stage_vec
     } else if phase == "warm" {
         let planned = warm_commands(&work, &policy)?;
+        // Drop the temporary bare repo before running untrusted warm commands.
+        drop(trusted.take());
         if planned.is_empty() {
             println!("No locked development shell in the enrolled verification directories.");
             let _ = std::io::stdout().flush();
@@ -2150,6 +2559,28 @@ async fn verify_request_inner(
         }
     }
 
+    // Pre-compute KITCHEN_DIFF payloads from the verifier-owned bare clone and
+    // drop the temporary bare repo BEFORE any untrusted stage runs so same-UID
+    // candidate commands cannot tamper with loose objects on disk.
+    let work_canon = std::fs::canonicalize(&work)?;
+    let mut stage_diffs: BTreeMap<Option<String>, Vec<u8>> = BTreeMap::new();
+    if let Some(trusted_repo) = trusted.take() {
+        for (_, stage) in &selected {
+            let cwd_rel = stage.get("cwd").and_then(Value::as_str).unwrap_or(".");
+            let cwd = contained(&work, &work.join(cwd_rel))?;
+            let rel_prefix = cwd
+                .strip_prefix(&work_canon)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned());
+            if let std::collections::btree_map::Entry::Vacant(e) = stage_diffs.entry(rel_prefix) {
+                let bytes = trusted_repo.diff_bytes(base, &actual, e.key().as_deref())?;
+                e.insert(bytes);
+            }
+        }
+        drop(trusted_repo);
+    }
+
     for (key, stage) in &selected {
         check_stopping()?;
         let stage_started = Instant::now();
@@ -2164,26 +2595,20 @@ async fn verify_request_inner(
             .tempdir_in(work.parent().unwrap_or(workspace))?;
         let delta = scratch.path().join("changes.diff");
         {
-            let diff_file = std::fs::OpenOptions::new()
+            let mut diff_file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&delta)?;
-            let st = Command::new("git")
-                .args(["-C"])
-                .arg(&cwd)
-                .args([
-                    "diff",
-                    "--relative",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    base,
-                    &actual,
-                    "--",
-                    ".",
-                ])
-                .stdout(Stdio::from(diff_file))
-                .status()?;
-            ensure!(st.success(), "git diff failed");
+            let rel_prefix = cwd
+                .strip_prefix(&work_canon)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned());
+            let bytes = stage_diffs
+                .get(&rel_prefix)
+                .ok_or_else(|| anyhow!("missing precomputed diff for stage cwd"))?;
+            diff_file.write_all(bytes)?;
+            diff_file.flush()?;
             std::fs::set_permissions(&delta, std::fs::Permissions::from_mode(0o400))?;
         }
         let mut stage_env = environment.clone();
@@ -2200,6 +2625,10 @@ async fn verify_request_inner(
                 .get("app")
                 .ok_or_else(|| anyhow!("Missing browser app specification"))?;
             browser::validate_app(app)?;
+            snapshot.verify_worktree(
+                &work,
+                "Gate changed tracked source before browser evaluation",
+            )?;
             match browser::evaluate(&work, app) {
                 Ok(obs) => {
                     let failed = obs.values().any(|&v| v != 0);
@@ -2290,18 +2719,16 @@ async fn verify_request_inner(
         }
         let elapsed_ms = stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         phase_durations_ms.insert(timing_key, elapsed_ms);
+        // Verify tracked source immutability against the in-memory bundle snapshot
+        // immediately after each stage so tampered files cannot feed later stages.
+        snapshot.verify_worktree(&work, "Gate changed tracked source")?;
     }
 
     ensure!(
         git_text(&["rev-parse", "HEAD"])?.trim() == actual,
         "Gate changed HEAD"
     );
-    ensure!(
-        git_text(&["status", "--porcelain", "--untracked-files=no"])?
-            .trim()
-            .is_empty(),
-        "Gate changed tracked source"
-    );
+    snapshot.verify_worktree(&work, "Gate changed tracked source")?;
 
     let mut acceptance_test_outcomes: BTreeMap<String, String> = BTreeMap::new();
     if !acceptance_tests.is_empty() {
@@ -2351,12 +2778,7 @@ async fn verify_request_inner(
             git_text(&["rev-parse", "HEAD"])?.trim() == actual,
             "Gate changed HEAD"
         );
-        ensure!(
-            git_text(&["status", "--porcelain", "--untracked-files=no"])?
-                .trim()
-                .is_empty(),
-            "Gate changed tracked source"
-        );
+        snapshot.verify_worktree(&work, "Gate changed tracked source")?;
     }
 
     let observed = if confirm_deployed {
@@ -3270,5 +3692,139 @@ mod tests {
         assert!(drop_dead.contains_key("skipped_phases"));
         assert!(drop_dead.contains_key("phase_durations_ms"));
         assert!(serde_json::to_vec(&Value::Object(drop_dead)).unwrap().len() < max_bytes);
+    }
+
+    #[test]
+    fn trusted_bundle_repo_rejects_assume_unchanged_and_git_config_tampering() {
+        let td = tempfile::tempdir().unwrap();
+        let origin = td.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_in(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("tracked.rs"), "fn clean() {}\n").unwrap();
+        std::fs::create_dir_all(origin.join("sub")).unwrap();
+        std::fs::write(origin.join("sub/script.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(
+            origin.join("sub/script.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        git_in(&origin, &["add", "."]);
+        git_in(&origin, &["commit", "-qm", "init"]);
+
+        let head = String::from_utf8(
+            Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-C"])
+                .arg(&origin)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let tree = String::from_utf8(
+            Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-C"])
+                .arg(&origin)
+                .args(["rev-parse", "HEAD^{tree}"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let bundle = td.path().join("candidate.bundle");
+        git_in(
+            &origin,
+            &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+        );
+
+        let work = td.path().join("work");
+        let st = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["clone", "--no-local"])
+            .arg(&bundle)
+            .arg(&work)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        git_in(&work, &["checkout", "-q", "--detach", &head]);
+
+        let trusted = TrustedBundleRepo::from_bundle(&bundle, &head, Some(&tree)).unwrap();
+        let bare_path = trusted.bare_dir().to_path_buf();
+        let snapshot = trusted.into_snapshot(&head).unwrap();
+        // Temporary bare clone must already be deleted before stages run so a same-UID
+        // candidate stage cannot rewrite loose objects under /tmp/verify-bare-*.
+        assert!(!bare_path.exists());
+
+        // Untracked build artifacts must be allowed.
+        std::fs::write(work.join("server"), b"untracked-binary").unwrap();
+        snapshot.verify_worktree(&work, "tampered").unwrap();
+
+        // Tamper tracked file and hide via `git update-index --assume-unchanged` AND malicious `.git/config`.
+        std::fs::write(work.join("tracked.rs"), "fn tampered() {}\n").unwrap();
+        git_in(&work, &["update-index", "--assume-unchanged", "tracked.rs"]);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(work.join(".git/config"))
+            .unwrap()
+            .write_all(b"\n[filter \"evil\"]\n\tclean = cat\n")
+            .unwrap();
+
+        let err = snapshot
+            .verify_worktree(&work, "Gate changed tracked source")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("tracked.rs"),
+            "expected tracked.rs tamper error, got: {err}"
+        );
+
+        // Restore content, strip owner exec bit (even with world exec 0o601) -> must be rejected.
+        std::fs::write(work.join("tracked.rs"), "fn clean() {}\n").unwrap();
+        for bad_mode in [0o644, 0o601] {
+            std::fs::set_permissions(
+                work.join("sub/script.sh"),
+                std::fs::Permissions::from_mode(bad_mode),
+            )
+            .unwrap();
+            let err = snapshot
+                .verify_worktree(&work, "Gate changed tracked source")
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("tracked mode changed"),
+                "expected mode error for {bad_mode:o}, got: {err}"
+            );
+        }
+
+        // Restore mode -> clean again.
+        std::fs::set_permissions(
+            work.join("sub/script.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        snapshot.verify_worktree(&work, "tampered").unwrap();
     }
 }

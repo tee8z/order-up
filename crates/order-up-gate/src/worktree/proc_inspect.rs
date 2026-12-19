@@ -377,6 +377,22 @@ fn kill_process_group(pgid: u32, sig: libc::c_int) {
     }
 }
 
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.contains("PASSWORD")
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("API_KEY")
+        || matches!(
+            upper.as_str(),
+            "SSH_AUTH_SOCK"
+                | "SSH_AGENT_PID"
+                | "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+        )
+}
+
 fn run_teardown_with_timeout(
     worktree_path: &Path,
     prog: &str,
@@ -384,9 +400,14 @@ fn run_teardown_with_timeout(
     env_vars: &[(String, String)],
     timeout: Duration,
 ) -> Result<(i32, String)> {
+    let filtered_env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !is_sensitive_env_key(k))
+        .collect();
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .current_dir(worktree_path)
+        .env_clear()
+        .envs(filtered_env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -883,5 +904,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("grandchild pid {gc_pid} survived teardown process-group killpg");
+    }
+
+    #[test]
+    fn sensitive_env_filter_scrubs_secrets_and_preserves_safe_vars() {
+        assert!(is_sensitive_env_key("ORDER_UP_API_TOKEN"));
+        assert!(is_sensitive_env_key("GITHUB_TOKEN"));
+        assert!(is_sensitive_env_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(is_sensitive_env_key("DB_PASSWORD"));
+        assert!(is_sensitive_env_key("OPENAI_API_KEY"));
+        assert!(is_sensitive_env_key("SSH_AUTH_SOCK"));
+        assert!(!is_sensitive_env_key("PATH"));
+        assert!(!is_sensitive_env_key("HOME"));
+        assert!(!is_sensitive_env_key("ORDER_UP_WORKTREE_ID"));
     }
 }
