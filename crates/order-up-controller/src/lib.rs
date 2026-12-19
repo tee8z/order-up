@@ -62,9 +62,10 @@ pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJob
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;
 pub use research_fanout::{
-    research_output_schema_json, run_research_shards, ResearchExecutionContext,
-    ResearchFindingItem, ResearchShardExecution, ResearchShardFailure, ResearchShardInput,
-    ResearchShardReport, ResearchSynthesisInput, ResearchTaskConfig,
+    is_valid_shard_key, research_output_schema_json, run_research_shards, ResearchExecutionContext,
+    ResearchFindingItem, ResearchRating, ResearchShardExecution, ResearchShardFailure,
+    ResearchShardInput, ResearchShardReport, ResearchSynthesisInput, ResearchTaskConfig,
+    RESEARCH_TEARDOWN_GRACE,
 };
 pub use review_fanout::{
     ReviewFanoutPolicy, ReviewLens, SpecialistAssignment, SpecialistOutcome, SynthesisReport,

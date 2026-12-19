@@ -27,5 +27,5 @@ id = "decision"
 name = "Choose next step"
 type = "decision"
 needs = ["brief"]
-produces = ["next_step"]
+produces = ["next-step"]
 decider = "owner"

@@ -304,19 +304,6 @@ struct RawKindStationEntry {
     fanout: Option<FanoutSpec>,
 }
 
-/// Validates an artifact or input token (`[a-z][a-z0-9_-]{0,31}`), accepting both
-/// kebab-case (`pull-request`) and snake_case (`next_step`) names.
-pub fn is_valid_artifact_name(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    bytes[0].is_ascii_lowercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
-}
-
 fn validate_fanout_spec(station_id: &str, spec: &FanoutSpec) -> Result<()> {
     match spec {
         FanoutSpec::Roles { roles } => {
@@ -337,10 +324,9 @@ fn validate_fanout_spec(station_id: &str, spec: &FanoutSpec) -> Result<()> {
             Ok(())
         }
         FanoutSpec::Shards { persona } => {
-            let trimmed = persona.trim();
-            if trimmed.is_empty() || trimmed != persona {
+            if !is_valid_name(persona) {
                 return Err(OrderUpError::InvalidInput(format!(
-                    "Station {station_id}: fanout shards persona must be non-empty without surrounding whitespace"
+                    "Station {station_id}: fanout shards persona {persona:?} must be a lower-case name such as \"researcher\""
                 )));
             }
             Ok(())
@@ -375,7 +361,7 @@ fn validate_station_def(station: &StationDef) -> Result<()> {
     ] {
         let mut seen = HashSet::new();
         for name in names {
-            if !is_valid_artifact_name(name) {
+            if !is_valid_name(name) {
                 return Err(OrderUpError::InvalidInput(format!(
                     "Station {}: {field} contains invalid artifact name {:?}",
                     station.id, name
@@ -432,7 +418,7 @@ pub fn validate_kind_definition(def: &KindDefinition) -> Result<()> {
     }
     let mut seen_suggest = HashSet::new();
     for tag in &def.suggest_for {
-        if !is_valid_artifact_name(tag) {
+        if !is_valid_name(tag) {
             return Err(OrderUpError::InvalidInput(format!(
                 "Kind {}: suggest_for contains invalid name {:?}",
                 def.kind, tag
@@ -447,7 +433,7 @@ pub fn validate_kind_definition(def: &KindDefinition) -> Result<()> {
     }
     let mut available: HashSet<&str> = HashSet::new();
     for inp in &def.inputs {
-        if !is_valid_artifact_name(inp) {
+        if !is_valid_name(inp) {
             return Err(OrderUpError::InvalidInput(format!(
                 "Kind {}: inputs contains invalid name {:?}",
                 def.kind, inp
@@ -584,6 +570,12 @@ pub fn parse_kind_toml(
                     parsed.kind, seg_name
                 ))
             })?;
+            if segment.stations.is_empty() {
+                return Err(OrderUpError::InvalidInput(format!(
+                    "Kind {}: segment {:?} defines no stations",
+                    parsed.kind, seg_name
+                )));
+            }
             let mut expanded: Vec<StationDef> = segment
                 .stations
                 .iter()
@@ -602,10 +594,21 @@ pub fn parse_kind_toml(
                 if let Some(task) = entry.task {
                     expanded[target_idx].task = Some(task);
                 }
+                let mut seen_expects = HashSet::new();
                 for exp in entry.expects {
-                    if !expanded[target_idx].expects.contains(&exp) {
-                        expanded[target_idx].expects.push(exp);
+                    if !seen_expects.insert(exp.clone()) {
+                        return Err(OrderUpError::InvalidInput(format!(
+                            "Kind {}: segment reference {seg_name:?} expects lists {exp:?} twice",
+                            parsed.kind
+                        )));
                     }
+                    if expanded[target_idx].expects.contains(&exp) {
+                        return Err(OrderUpError::InvalidInput(format!(
+                            "Kind {}: segment reference {seg_name:?} expects duplicates segment expectation {exp:?}",
+                            parsed.kind
+                        )));
+                    }
+                    expanded[target_idx].expects.push(exp);
                 }
             }
             stations.extend(expanded);
@@ -946,9 +949,26 @@ fanout = { mode = "shards", persona = "researcher" }
         assert_eq!(decision.id, "decision");
         assert_eq!(decision.kind, "decision");
         assert_eq!(decision.needs, vec!["brief"]);
-        assert_eq!(decision.produces, vec!["next_step"]);
+        assert_eq!(decision.produces, vec!["next-step"]);
         assert_eq!(decision.decider, "owner");
         assert_eq!(decision.fanout, None);
+
+        // Route amendments (`amend(add)`) must be able to depend on `next-step`.
+        let followup = StationDef {
+            id: "follow-up".to_owned(),
+            name: "Follow up".to_owned(),
+            kind: "record".to_owned(),
+            needs: vec!["next-step".to_owned()],
+            expects: vec![],
+            produces: vec!["action-items".to_owned()],
+            decider: "agent".to_owned(),
+            task: None,
+            segment: None,
+            segment_version: None,
+            fanout: None,
+        };
+        crate::amendments::validate_added_station(&followup)
+            .expect("amendment station depending on next-step must validate");
     }
 
     #[test]
@@ -984,8 +1004,16 @@ decider = "owner"
             })
         );
 
-        // Empty shards persona fails validation.
-        let bad_persona = r#"
+        // Invalid shards personas (whitespace, uppercase, colon, underscore) fail validation.
+        for bad_persona in [
+            "   ",
+            "Researcher",
+            "research:shard",
+            "research_agent",
+            "-bad",
+        ] {
+            let raw = format!(
+                r#"
 version = 1
 kind = "research"
 name = "Research"
@@ -998,9 +1026,14 @@ type = "record"
 needs = ["question", "shards"]
 produces = ["findings"]
 decider = "agent"
-fanout = { mode = "shards", persona = "   " }
-"#;
-        assert!(parse_kind_toml(bad_persona, &BTreeMap::new()).is_err());
+fanout = {{ mode = "shards", persona = "{bad_persona}" }}
+"#
+            );
+            assert!(
+                parse_kind_toml(&raw, &BTreeMap::new()).is_err(),
+                "expected invalid persona {bad_persona:?} to fail"
+            );
+        }
 
         // Duplicate roles fail validation.
         let dup_roles = r#"
@@ -1036,5 +1069,200 @@ produces = ["findings"]
 decider = "agent"
 "#;
         assert!(parse_kind_toml(missing_input, &BTreeMap::new()).is_err());
+
+        // Snake-case artifact names are rejected to stay consistent with `is_valid_name`.
+        let snake_case_artifact = r#"
+version = 1
+kind = "research"
+name = "Research"
+inputs = ["question"]
+
+[[stations]]
+id = "decision"
+name = "Choose"
+type = "decision"
+needs = ["question"]
+produces = ["next_step"]
+decider = "owner"
+"#;
+        assert!(parse_kind_toml(snake_case_artifact, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn parse_kind_toml_rejects_structural_and_segment_errors() {
+        // Unknown station type.
+        let unknown_type = r#"
+version = 1
+kind = "research"
+name = "Research"
+inputs = ["question"]
+
+[[stations]]
+id = "investigate"
+name = "Investigate"
+type = "software.unknown"
+needs = ["question"]
+produces = ["findings"]
+decider = "agent"
+"#;
+        let err = parse_kind_toml(unknown_type, &BTreeMap::new())
+            .expect_err("unknown station type must fail");
+        assert!(err.to_string().contains("unknown station type"));
+
+        // Duplicate station ID.
+        let dup_station_id = r#"
+version = 1
+kind = "research"
+name = "Research"
+inputs = ["question"]
+
+[[stations]]
+id = "investigate"
+name = "Investigate"
+type = "record"
+needs = ["question"]
+produces = ["findings"]
+decider = "agent"
+
+[[stations]]
+id = "investigate"
+name = "Investigate Again"
+type = "record"
+needs = ["findings"]
+produces = ["brief"]
+decider = "agent"
+"#;
+        let err = parse_kind_toml(dup_station_id, &BTreeMap::new())
+            .expect_err("duplicate station id must fail");
+        assert!(err.to_string().contains("duplicate station id"));
+
+        // Unknown segment reference.
+        let unknown_segment = r#"
+version = 1
+kind = "refit"
+name = "Refit"
+
+[[stations]]
+segment = "does-not-exist"
+"#;
+        let err = parse_kind_toml(unknown_segment, &BTreeMap::new())
+            .expect_err("unknown segment must fail");
+        assert!(err.to_string().contains("unknown segment"));
+
+        // Self-loop dependency (station needs an artifact only produced by itself).
+        let self_loop = r#"
+version = 1
+kind = "looped"
+name = "Looped"
+
+[[stations]]
+id = "self-cycle"
+name = "Self Cycle"
+type = "record"
+needs = ["loop-artifact"]
+produces = ["loop-artifact"]
+decider = "agent"
+"#;
+        assert!(parse_kind_toml(self_loop, &BTreeMap::new()).is_err());
+
+        // Two-station dependency cycle (A needs b -> produces a; B needs a -> produces b).
+        let two_station_cycle = r#"
+version = 1
+kind = "cyclic"
+name = "Cyclic"
+
+[[stations]]
+id = "alpha"
+name = "Alpha"
+type = "record"
+needs = ["from-beta"]
+produces = ["from-alpha"]
+decider = "agent"
+
+[[stations]]
+id = "beta"
+name = "Beta"
+type = "record"
+needs = ["from-alpha"]
+produces = ["from-beta"]
+decider = "agent"
+"#;
+        assert!(parse_kind_toml(two_station_cycle, &BTreeMap::new()).is_err());
+
+        // Caller-built empty SegmentDefinition with task/expects must error cleanly instead of panicking.
+        let mut empty_segments = BTreeMap::new();
+        empty_segments.insert(
+            "empty-seg".to_owned(),
+            SegmentDefinition {
+                segment: "empty-seg".to_owned(),
+                version: 1,
+                name: "Empty".to_owned(),
+                description: String::new(),
+                stations: vec![],
+            },
+        );
+        let refs_empty_segment = r#"
+version = 1
+kind = "refit"
+name = "Refit"
+
+[[stations]]
+segment = "empty-seg"
+task = "implement"
+expects = ["reproduction"]
+"#;
+        let err = parse_kind_toml(refs_empty_segment, &empty_segments)
+            .expect_err("empty segment must fail cleanly");
+        assert!(err.to_string().contains("defines no stations"));
+
+        // Duplicate entry.expects on a segment reference must be rejected.
+        let mut valid_segments = BTreeMap::new();
+        valid_segments.insert(
+            "build-seg".to_owned(),
+            SegmentDefinition {
+                segment: "build-seg".to_owned(),
+                version: 1,
+                name: "Build".to_owned(),
+                description: String::new(),
+                stations: vec![StationDef {
+                    id: "coding".to_owned(),
+                    name: "Coding".to_owned(),
+                    kind: "software.build".to_owned(),
+                    needs: vec![],
+                    expects: vec!["existing-note".to_owned()],
+                    produces: vec!["candidate".to_owned()],
+                    decider: "agent".to_owned(),
+                    task: None,
+                    segment: None,
+                    segment_version: None,
+                    fanout: None,
+                }],
+            },
+        );
+        let dup_entry_expects = r#"
+version = 1
+kind = "refit"
+name = "Refit"
+
+[[stations]]
+segment = "build-seg"
+expects = ["reproduction", "reproduction"]
+"#;
+        let err = parse_kind_toml(dup_entry_expects, &valid_segments)
+            .expect_err("duplicate entry.expects must fail");
+        assert!(err.to_string().contains("expects lists"));
+
+        let dup_segment_expects = r#"
+version = 1
+kind = "refit"
+name = "Refit"
+
+[[stations]]
+segment = "build-seg"
+expects = ["existing-note"]
+"#;
+        let err = parse_kind_toml(dup_segment_expects, &valid_segments)
+            .expect_err("entry.expects duplicating segment expectation must fail");
+        assert!(err.to_string().contains("duplicates segment expectation"));
     }
 }
