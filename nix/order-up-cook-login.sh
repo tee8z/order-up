@@ -144,9 +144,25 @@ extract_claude_token() {
 
 save_credential() {
   local target_file=$1 value=$2
+  local dir mktemp_bin mv_bin rm_bin cat_bin
+  dir=$(dirname -- "$target_file")
+  mktemp_bin=$(command -v mktemp)
+  mv_bin=$(command -v mv)
+  rm_bin=$(command -v rm)
+  cat_bin=$(command -v cat)
   echo "Saving it for order-up-cook (sudo asks for your password once)."
   sudo -v || die "sudo did not authorize; nothing was saved."
-  printf '%s\n' "$value" | sudo -n install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin "$target_file" \
+  # Drop privileges to order-up-cook before touching its home directory and
+  # atomically replace the destination without following symlinks-to-dirs.
+  printf '%s\n' "$value" | sudo -n -u order-up-cook -g order-up-cook sh -eu -c '
+    dir=$1 target=$2 mktemp_bin=$3 mv_bin=$4 rm_bin=$5 cat_bin=$6
+    umask 077
+    tmp=$("$mktemp_bin" "${dir}/.order-up-cred.XXXXXX")
+    trap '\''"$rm_bin" -f -- "$tmp"'\'' EXIT INT TERM
+    "$cat_bin" > "$tmp"
+    "$mv_bin" -fT -- "$tmp" "$target"
+    trap - EXIT INT TERM
+  ' sh "$dir" "$target_file" "$mktemp_bin" "$mv_bin" "$rm_bin" "$cat_bin" \
     || die "could not write $target_file"
 }
 
