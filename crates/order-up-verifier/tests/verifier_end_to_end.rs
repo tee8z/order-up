@@ -147,15 +147,25 @@ fn probes_return_exact_protocol_replies() {
 
 #[tokio::test]
 async fn reviewed_policy_runs_both_manifests_on_the_candidate() {
-    run_reviewed_policy("candidate.txt", "NEW_POLICY").await;
+    run_reviewed_policy(42, &["candidate.txt"], "NEW_POLICY").await;
 }
 
 #[tokio::test]
 async fn reviewed_policy_runs_both_revisions_for_nix_options_alone() {
-    run_reviewed_policy("nix/options.nix", "OLD_POLICY").await;
+    run_reviewed_policy(42, &["nix/options.nix"], "OLD_POLICY").await;
 }
 
-async fn run_reviewed_policy(candidate: &str, head_marker: &str) {
+#[tokio::test]
+async fn reviewed_policy_runs_both_revisions_for_order_up_filesets() {
+    run_reviewed_policy(
+        138,
+        &["nix/order-up-server-package.nix", "nix/rust-check.nix"],
+        "OLD_POLICY",
+    )
+    .await;
+}
+
+async fn run_reviewed_policy(pr: u64, paths: &[&str], head_marker: &str) {
     let tmp = TempDir::new().unwrap();
     let inputs = tmp.path().join("inputs");
     let checks = tmp.path().join("checks");
@@ -171,26 +181,31 @@ name = "Unit checks"
 trigger = ["verification"]
 argv = ["sh", "-c", "grep -q 'new data' candidate.txt && echo OLD_POLICY"]
 "#;
-    let original = original.replace("candidate.txt", candidate);
+    let original = original.replace("candidate.txt", paths[0]);
     std::fs::write(&manifest, &original).unwrap();
-    let path = repo.join(candidate);
-    if candidate == "nix/options.nix" {
-        std::fs::create_dir(repo.join("nix")).unwrap();
-        std::fs::write(&path, "old data").unwrap();
+    for path in paths.iter().filter(|path| path.starts_with("nix/")) {
+        std::fs::create_dir_all(repo.join("nix")).unwrap();
+        std::fs::write(repo.join(path), "old data").unwrap();
     }
     let base = commit(&repo, "base");
     std::fs::write(&manifest, original.replace("OLD_POLICY", head_marker)).unwrap();
-    std::fs::write(&path, "new data").unwrap();
+    for path in paths {
+        std::fs::write(repo.join(path), "new data").unwrap();
+    }
     let head = commit(&repo, "reviewed change");
     let data = seed_data_dir(tmp.path());
     let registry = data.join("projects.toml");
+    if pr == 138 {
+        let config = std::fs::read_to_string(&registry).unwrap();
+        std::fs::write(&registry, config.replace("example/demo", "tee8z/order-up")).unwrap();
+    }
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&registry)
         .unwrap();
     writeln!(
         file,
-        "[targets.demo.policy_review]\npr = 42\nbase = \"{base}\"\nhead = \"{head}\""
+        "[targets.demo.policy_review]\npr = {pr}\nbase = \"{base}\"\nhead = \"{head}\""
     )
     .unwrap();
     let profile_hash = digest(&target("demo", &registry).unwrap());
@@ -213,7 +228,7 @@ argv = ["sh", "-c", "grep -q 'new data' candidate.txt && echo OLD_POLICY"]
             "run_id":id, "attempt":1, "bundle":bundle, "target_id":"demo",
             "profile_hash":profile_hash, "stage_hash":policy.hash, "manifest":".order-up.toml",
             "base":base, "head":head, "phase":"verification", "tier":"full",
-            "policy_revision":revision, "reviewed_pr":42, "expected_stages":["unit"], "result_format":1,
+            "policy_revision":revision, "reviewed_pr":pr, "expected_stages":["unit"], "result_format":1,
         });
         let (code, out, err) = run_check_json(&inputs, &checks, &data, &request);
         assert_eq!(code, 0, "{err}");

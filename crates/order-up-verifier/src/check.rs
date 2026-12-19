@@ -1290,8 +1290,65 @@ fn checked_policy_revision<'a>(
         "Verification policy changes require manual review (invalid request or stale approval)"
     );
 
-    check_reviewed_diff(entries)?;
+    if let Some(paths) = reviewed_order_up_paths(profile, review.pr) {
+        check_order_up_edits(entries, paths)?;
+    } else {
+        check_reviewed_diff(entries)?;
+    }
     Ok(if revision == Some(head) { head } else { base })
+}
+
+// Temporary migration for four protected PRs. Remove after they land.
+// The trusted profile and exact commit pair have already been checked above.
+// Each list replaces the general reviewed-diff rules for that PR.
+fn reviewed_order_up_paths(profile: &Value, pr: u64) -> Option<&'static [&'static str]> {
+    if profile["repository"] != "tee8z/order-up" || profile["branch"] != "main" {
+        return None;
+    }
+    match pr {
+        132 => Some(&[
+            "flake.nix",
+            "nix/options.nix",
+            "nix/order-up-cook-registry.nix",
+            "nix/order-up-cook.nix",
+            "nix/providers-lib.nix",
+        ]),
+        138 => Some(&["nix/order-up-server-package.nix", "nix/rust-check.nix"]),
+        141 => Some(&[
+            "nix/order-up-cook-ipc.c",
+            "nix/order-up-cook-login.sh",
+            "nix/order-up-pr.sh",
+        ]),
+        143 => Some(&[
+            "kitchen/review-browser.sh",
+            "nix/lific.nix",
+            "nix/order-up-cook-launcher.nix",
+        ]),
+        _ => None,
+    }
+}
+
+fn check_order_up_edits(entries: &[RawDiffEntry], paths: &[&str]) -> Result<()> {
+    // Compare the complete diff, including unprotected paths, without relying
+    // on Git's diff order. Equal lengths alone would allow duplicate entries.
+    ensure!(
+        entries.len() == paths.len()
+            && paths.iter().all(|&path| {
+                let mode = if path == "nix/order-up-cook-login.sh" {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                entries.iter().any(|entry| {
+                    entry.path == path
+                        && entry.status == "M"
+                        && entry.old_mode == mode
+                        && entry.new_mode == mode
+                })
+            }),
+        "Verification policy changes require manual review (unexpected Order Up path set or mode)"
+    );
+    Ok(())
 }
 
 fn check_reviewed_diff(entries: &[RawDiffEntry]) -> Result<()> {
@@ -3114,6 +3171,112 @@ fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reviewed_policy_limits_order_up_edits_to_the_exact_pr_and_modes() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let cases = [
+            (
+                132,
+                concat!(
+                    "flake.nix nix/options.nix nix/order-up-cook-registry.nix ",
+                    "nix/order-up-cook.nix nix/providers-lib.nix"
+                ),
+            ),
+            (138, "nix/order-up-server-package.nix nix/rust-check.nix"),
+            (
+                141,
+                "nix/order-up-cook-ipc.c nix/order-up-cook-login.sh nix/order-up-pr.sh",
+            ),
+            (
+                143,
+                "kitchen/review-browser.sh nix/lific.nix nix/order-up-cook-launcher.nix",
+            ),
+        ];
+        for (pr, paths) in cases {
+            let profile = json!({"repository":"tee8z/order-up","branch":"main",
+                "policy_review":{"pr":pr,"base":base,"head":head}});
+            let req = json!({"reviewed_pr":pr,"phase":"verification","tier":"full","policy_revision":head});
+            let entries: Vec<_> = paths
+                .split_whitespace()
+                .rev()
+                .map(|path| {
+                    let mode = if path.ends_with("cook-login.sh") {
+                        "100755"
+                    } else {
+                        "100644"
+                    };
+                    RawDiffEntry {
+                        path: path.into(),
+                        status: "M".into(),
+                        old_mode: mode.into(),
+                        new_mode: mode.into(),
+                    }
+                })
+                .collect();
+            let check = |request: &Value, target: &Value, diff: &[RawDiffEntry]| {
+                checked_policy_revision(request, target, &base, &head, diff)
+            };
+            assert_eq!(check(&req, &profile, &entries).unwrap(), head);
+            let first =
+                json!({"reviewed_pr":pr,"phase":"quick","tier":"full","policy_revision":base});
+            assert_eq!(check(&first, &profile, &entries).unwrap(), base);
+            assert!(check(&json!({}), &profile, &entries).is_err());
+            assert!(check(&req, &json!({}), &entries).is_err());
+            for (key, value) in [("repository", "other/order-up"), ("branch", "other")] {
+                let mut other = profile.clone();
+                other[key] = json!(value);
+                assert!(check(&req, &other, &entries).is_err());
+            }
+            let mut stale = profile.clone();
+            stale["policy_review"]["head"] = json!("c".repeat(40));
+            assert!(check(&req, &stale, &entries).is_err());
+            let mut other = profile.clone();
+            other["policy_review"]["pr"] = json!(999);
+            let mut other_req = req.clone();
+            other_req["reviewed_pr"] = json!(999);
+            assert!(check(&other_req, &other, &entries).is_err());
+            let mut extra = entries.clone();
+            extra.push(RawDiffEntry {
+                path: "README.md".into(),
+                ..entries[0].clone()
+            });
+            assert!(check(&req, &profile, &extra).is_err());
+            for (i, entry) in entries.iter().enumerate() {
+                assert!(check(&req, &profile, std::slice::from_ref(entry)).is_err());
+                let mut partial = entries.clone();
+                partial.remove(i);
+                assert!(check(&req, &profile, &partial).is_err());
+                let reject = |replacement: RawDiffEntry| {
+                    let mut changed = entries.clone();
+                    changed[i] = replacement;
+                    assert!(
+                        check(&req, &profile, &changed).is_err(),
+                        "{pr}: {changed:?}"
+                    );
+                };
+                reject(entries[(i + 1) % entries.len()].clone());
+                let mut changed = entry.clone();
+                changed.path = "nix/other.nix".into();
+                reject(changed);
+                let mut changed = entry.clone();
+                changed.status = "A".into();
+                reject(changed);
+                let mode = if entry.old_mode == "100644" {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                let mut changed = entry.clone();
+                changed.old_mode = mode.into();
+                reject(changed);
+                let mut changed = entry.clone();
+                changed.new_mode = mode.into();
+                reject(changed);
+            }
+        }
+    }
 
     #[test]
     fn reviewed_policy_accepts_only_an_isolated_regular_nix_options_edit() {

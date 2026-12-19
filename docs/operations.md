@@ -240,7 +240,7 @@ Use a separate, manually reviewed PR for changes to `.order-up.toml` or `.github
 If a receipt exists but GitHub still blocks the PR, check the commit SHA and the controller’s status permissions.
 The status name must match exactly in both registries and the branch rule.
 
-### Land a reviewed CI policy or Nix options update
+### Land a reviewed CI policy or Nix update
 
 Use the local land queue for a separately reviewed PR that edits an existing
 `.order-up.toml`. It can also edit a regular `justfile` or `Justfile` and
@@ -249,7 +249,24 @@ remove an obsolete YAML workflow directly under `.github/workflows/`.
 The same process supports a separate PR that edits only the existing
 `nix/options.nix`. The file must remain a regular, non-executable file
 (Git mode `100644`). Any other change in that diff, including a manifest or
-documentation edit, blocks verification. Other protected paths stay blocked.
+documentation edit, blocks verification for that case.
+
+Four PRs against `tee8z/order-up` on `main` have temporary rules.
+Each PR must modify exactly the files in its row.
+The verifier checks the entire diff, including unprotected files.
+
+| PR | Required files |
+| --- | --- |
+| #132 | `flake.nix`, `nix/options.nix`, `nix/order-up-cook-registry.nix`, `nix/order-up-cook.nix`, `nix/providers-lib.nix` |
+| #138 | `nix/order-up-server-package.nix`, `nix/rust-check.nix` |
+| #141 | `nix/order-up-cook-ipc.c`, `nix/order-up-cook-login.sh`, `nix/order-up-pr.sh` |
+| #143 | `kitchen/review-browser.sh`, `nix/lific.nix`, `nix/order-up-cook-launcher.nix` |
+
+Keep `nix/order-up-cook-login.sh` at mode `100755` and all other listed files at `100644`.
+Deploy the verifier with these rules before queuing the first PR.
+Remove the temporary rules after all four PRs close.
+
+For each reviewed update, follow these steps.
 
 1. Update the branch to the current base. Have an independent reviewer inspect
    the exact commits, including every command and script that both policies run.
