@@ -101,7 +101,7 @@ pub fn classify_provider_failure(status: &str, message: &str) -> Option<Provider
     static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
     let quota_re = QUOTA_RE.get_or_init(|| {
         Regex::new(
-            r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|you['’]ve hit your (?:session|usage) limit|429 too many requests)\b",
+            r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|out of credits|you['’]ve hit your (?:session|usage) limit|429 too many requests)\b",
         )
         .expect("valid quota failure regex")
     });

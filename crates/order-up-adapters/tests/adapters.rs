@@ -912,6 +912,21 @@ fn paseo_provider_failure_classification_and_labels() {
         classify_provider_failure("error", "429 Too Many Requests"),
         Some(ProviderFailure::Quota)
     );
+    // Codex workspace and Buzz bridge wording for an account without credits.
+    assert_eq!(
+        classify_provider_failure(
+            "error",
+            "Your workspace is out of credits. Add credits to continue."
+        ),
+        Some(ProviderFailure::Quota)
+    );
+    assert_eq!(
+        classify_provider_failure(
+            "error",
+            "I couldn't process the last request: this agent's model account is out of credits."
+        ),
+        Some(ProviderFailure::Quota)
+    );
     // Idle status NEVER triggers cooldown even if agent text mentions quota!
     assert_eq!(
         classify_provider_failure("idle", "invalid_api_key insufficient_quota"),
