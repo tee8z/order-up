@@ -350,6 +350,7 @@ impl BuzzIntake<'_> {
 pub mod planning;
 mod relay;
 pub mod review;
+pub(crate) use relay::pilot_enabled;
 pub use relay::reconcile;
 
 /// Trusted host snapshot of a private backlog issue at confirmation. Never

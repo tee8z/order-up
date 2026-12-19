@@ -376,18 +376,25 @@ async fn write_security_guard(
             )
                 .into_response();
         };
-        match order_up_db::controller_events::resolve_observer_token(state.db.readers(), token)
-            .await
+        match order_up_db::controller_events::resolve_observer_token(
+            state.db.readers(),
+            token,
+            state.now(),
+        )
+        .await
         {
-            Ok(Some(scope)) => {
+            Ok(Some(scope)) if scope.allows_controller_events() => {
                 request
                     .extensions_mut()
                     .insert(VerifiedObserverScope(scope));
                 return next.run(request).await;
             }
-            Ok(None) => {
+            Ok(Some(_)) | Ok(None) => {
                 state.metrics.inc_rejected_csrf();
-                return (StatusCode::FORBIDDEN, "unknown or revoked observer token\n")
+                return (
+                    StatusCode::FORBIDDEN,
+                    "unknown, revoked, expired, or unauthorized observer token\n",
+                )
                     .into_response();
             }
             Err(_) => {
@@ -410,8 +417,12 @@ async fn write_security_guard(
             )
                 .into_response();
         };
-        match order_up_db::controller_events::resolve_observer_token(state.db.readers(), token)
-            .await
+        match order_up_db::controller_events::resolve_observer_token(
+            state.db.readers(),
+            token,
+            state.now(),
+        )
+        .await
         {
             Ok(Some(scope)) => {
                 request
@@ -423,7 +434,7 @@ async fn write_security_guard(
                 state.metrics.inc_rejected_csrf();
                 return (
                     StatusCode::UNAUTHORIZED,
-                    "unknown or revoked observer token\n",
+                    "unknown, revoked, or expired observer token\n",
                 )
                     .into_response();
             }
@@ -456,9 +467,17 @@ async fn write_security_guard(
             state.metrics.inc_rejected_csrf();
             return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
         }
-    } else if let Err(reason) = verify_browser_csrf(&host, &state.allowed_hosts, headers) {
-        state.metrics.inc_rejected_csrf();
-        return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+    } else {
+        if let Err(reason) = verify_browser_csrf(&host, &state.allowed_hosts, headers) {
+            state.metrics.inc_rejected_csrf();
+            return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+        }
+        if let Some(expected) = state.api_write_token.as_deref() {
+            if let Err(reason) = verify_api_write_token(headers, expected) {
+                state.metrics.inc_rejected_csrf();
+                return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+            }
+        }
     }
 
     next.run(request).await
@@ -507,14 +526,19 @@ pub(crate) fn verify_local_api_write(
         return Err("missing required X-Order-Up-Local: 1 header on local API write");
     }
     if let Some(expected) = expected_token {
-        let supplied = headers
-            .get(LOCAL_API_TOKEN_HEADER)
-            .or_else(|| headers.get(LEGACY_ORDERUP_LOCAL_API_TOKEN_HEADER))
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
-            return Err("missing or invalid X-Order-Up-Token on local API write");
-        }
+        verify_api_write_token(headers, expected)?;
+    }
+    Ok(())
+}
+
+fn verify_api_write_token(headers: &HeaderMap, expected: &str) -> Result<(), &'static str> {
+    let supplied = headers
+        .get(LOCAL_API_TOKEN_HEADER)
+        .or_else(|| headers.get(LEGACY_ORDERUP_LOCAL_API_TOKEN_HEADER))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+        return Err("missing or invalid X-Order-Up-Token on local API write");
     }
     Ok(())
 }

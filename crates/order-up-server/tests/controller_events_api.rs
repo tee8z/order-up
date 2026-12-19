@@ -494,7 +494,7 @@ async fn replay_handles_duplicates_conflicts_out_of_order_late_events_and_restar
         "events": [
             {
                 "schema_version": 1,
-                "observer": "test_runner",
+                "observer": "verifier",
                 "kind": "end",
                 "source_event_id": "ev-end",
                 "interval_id": "int-1",
@@ -518,7 +518,7 @@ async fn replay_handles_duplicates_conflicts_out_of_order_late_events_and_restar
             },
             {
                 "schema_version": 1,
-                "observer": "test_runner",
+                "observer": "verifier",
                 "kind": "start",
                 "source_event_id": "ev-start",
                 "interval_id": "int-1",
@@ -538,7 +538,7 @@ async fn replay_handles_duplicates_conflicts_out_of_order_late_events_and_restar
             },
             {
                 "schema_version": 1,
-                "observer": "test_runner",
+                "observer": "verifier",
                 "kind": "heartbeat",
                 "source_event_id": "ev-late-hb",
                 "interval_id": "int-1",
@@ -566,7 +566,7 @@ async fn replay_handles_duplicates_conflicts_out_of_order_late_events_and_restar
             batch1["events"][0].clone(),
             {
                 "schema_version": 1,
-                "observer": "test_runner",
+                "observer": "verifier",
                 "kind": "start",
                 "source_event_id": "ev-start",
                 "interval_id": "int-1",
@@ -1321,6 +1321,404 @@ async fn job_events_listener_keeps_controls_private() {
             expected
         );
     }
+    drop(app);
+    drop(writer);
+    drop(db);
+}
+
+#[tokio::test]
+async fn scoped_observer_tokens_isolate_repos_reject_gate_test_cases_and_capacity_and_enforce_job_events_capability(
+) {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&db_path, tmp.path()).await;
+    let kid = fetch_kitchen_id(&app).await;
+
+    let mint = |observer: &str, repo: &str, run_id: &str, extra: Value| {
+        let mut body = json!({
+            "observer": observer,
+            "repo": repo,
+            "run_id": run_id,
+        });
+        if let (Value::Object(b), Value::Object(e)) = (&mut body, extra) {
+            b.extend(e);
+        }
+        post_owner_json("/api/v1/events/tokens", &body)
+    };
+
+    let (st, m_a) = send(&app, mint("gate", "acme/a", "run-a", json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{m_a}");
+    let tok_a = m_a["token"].as_str().unwrap().to_owned();
+
+    let (st, m_b) = send(&app, mint("gate", "acme/b", "run-b", json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{m_b}");
+    let tok_b = m_b["token"].as_str().unwrap().to_owned();
+
+    let (st, m_ver) = send(&app, mint("verifier", "acme/a", "run-a", json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{m_ver}");
+    let tok_ver = m_ver["token"].as_str().unwrap().to_owned();
+
+    // 1. Observer::Gate cannot submit payload.test_cases or payload.capacity.
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_a,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "point",
+                "source_event_id": "gate-tc-1",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a",
+                "source_time_ns": 1_700_000_000_000_000_100i64,
+                "payload": { "test_cases": [{ "suite": "unit", "case_name": "spoof", "outcome": "failed" }] }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_a,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "point",
+                "source_event_id": "gate-cap-1",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a",
+                "source_time_ns": 1_700_000_000_000_000_200i64,
+                "payload": { "capacity": { "scope": "kitchen", "slots_total": 999, "slots_used": 0 } }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Repo-scoped Verifier token cannot write kitchen-wide capacity either (403 Forbidden).
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_ver,
+            &json!([{
+                "schema_version": 1,
+                "observer": "verifier",
+                "kind": "point",
+                "source_event_id": "ver-cap-1",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a",
+                "source_time_ns": 1_700_000_000_000_000_250i64,
+                "payload": { "capacity": { "scope": "kitchen", "slots_total": 999, "slots_used": 0 } }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Cross-repository source_event_id squatting no longer conflicts across repos/runs.
+    let (st_a, ack_a) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_a,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "point",
+                "source_event_id": "job-event:run-b:1:0",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a",
+                "source_time_ns": 1_700_000_000_000_000_300i64,
+                "payload": { "message": "repo-a" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK, "{ack_a}");
+    assert_eq!(ack_a["accepted"], 1);
+    assert_eq!(ack_a["conflicts"], 0);
+
+    let (st_b, ack_b) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_b,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "point",
+                "source_event_id": "job-event:run-b:1:0",
+                "kitchen_id": kid,
+                "repo": "acme/b",
+                "run_id": "run-b",
+                "source_time_ns": 1_700_000_000_000_000_400i64,
+                "payload": { "message": "repo-b" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "{ack_b}");
+    assert_eq!(ack_b["accepted"], 1);
+    assert_eq!(ack_b["conflicts"], 0);
+    assert_ne!(
+        ack_a["events"][0]["event_id"],
+        ack_b["events"][0]["event_id"]
+    );
+
+    // 3b. Repo-scoped tokens cannot squat controller-internal `gh-` or `k8s-` IDs,
+    //     and same-repo runs cannot close another run's execution interval.
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_a,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "start",
+                "source_event_id": "squat-gh-id",
+                "interval_id": "gh-squatted",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a",
+                "source_time_ns": 1_700_000_000_000_000_450i64,
+                "payload": { "message": "squat" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, m_a2) = send(&app, mint("gate", "acme/a", "run-a2", json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{m_a2}");
+    let tok_a2 = m_a2["token"].as_str().unwrap().to_owned();
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_a,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "start",
+                "source_event_id": "run-a-int-start",
+                "interval_id": "int-same-repo-isolated",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a",
+                "source_time_ns": 1_700_000_000_000_000_460i64,
+                "payload": { "worker": "w-a" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_a2,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "end",
+                "source_event_id": "run-a2-int-end",
+                "interval_id": "int-same-repo-isolated",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-a2",
+                "source_time_ns": 1_700_000_000_000_000_470i64,
+                "payload": { "end_reason": "hijacked" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let finished_ns: Option<i64> = sqlx::query_scalar(
+        "SELECT finished_at_ns FROM execution_intervals WHERE interval_id = 'int-same-repo-isolated'",
+    )
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert!(
+        finished_ns.is_none(),
+        "run-a2 must not close run-a's execution interval in the same repo"
+    );
+
+    // 4. Direct-sandbox `job_events` token: invalid mint requests rejected, valid token rejected
+    //    on /api/v1/events, attempt-pinned on /api/v1/job-events, and revocation leaves run-wide
+    //    `events` tokens intact.
+    let (st, _) = send(
+        &app,
+        mint(
+            "gate",
+            "acme/a",
+            "run-direct-cap",
+            json!({ "capability": "job_events", "ttl_seconds": 3600 }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "job_events token without attempt must be rejected"
+    );
+
+    let (st, m_events_run) = send(&app, mint("gate", "acme/a", "run-direct-cap", json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{m_events_run}");
+    let tok_events_run = m_events_run["token"].as_str().unwrap().to_owned();
+
+    let (st, m_job) = send(
+        &app,
+        mint(
+            "gate",
+            "acme/a",
+            "run-direct-cap",
+            json!({ "capability": "job_events", "attempt": 1, "ttl_seconds": 3600 }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m_job}");
+    let tok_job = m_job["token"].as_str().unwrap().to_owned();
+
+    // Rejected on POST /api/v1/events with 403.
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_job,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "point",
+                "source_event_id": "disallowed-on-events",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-direct-cap",
+                "attempt": 1,
+                "source_time_ns": 1_700_000_000_000_000_500i64,
+                "payload": { "message": "blocked" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Rejected on POST /api/v1/job-events for wrong attempt (attempt=2) with 403.
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &tok_job,
+            &json!({
+                "events": [{
+                    "scope": {
+                        "kitchen": kid,
+                        "run": "run-direct-cap",
+                        "session": "sess-1",
+                        "attempt": "2",
+                        "repository": "acme/a",
+                        "project": "demo"
+                    },
+                    "seq": 0,
+                    "kind": "work_split",
+                    "payload": { "observed_ms": 10, "managed_ms": 20, "idle_ms": 5 },
+                    "observed_at": "2026-12-18T12:00:00Z"
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admitted on POST /api/v1/job-events for matching attempt=1.
+    let valid_job_body = json!({
+        "events": [{
+            "scope": {
+                "kitchen": kid,
+                "run": "run-direct-cap",
+                "session": "sess-1",
+                "attempt": "1",
+                "repository": "acme/a",
+                "project": "demo"
+            },
+            "seq": 0,
+            "kind": "work_split",
+            "payload": { "observed_ms": 10, "managed_ms": 20, "idle_ms": 5 },
+            "observed_at": "2026-12-18T12:00:00Z"
+        }]
+    });
+    let (st, body) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &tok_job,
+            &valid_job_body,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // Revoking the run/attempt token invalidates ONLY the job_events token (401)
+    // and preserves run-wide `events` tokens.
+    let revoked = db
+        .revoke_observer_tokens_for_run("run-direct-cap".to_owned(), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/job-events",
+            &tok_job,
+            &valid_job_body,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &tok_events_run,
+            &json!([{
+                "schema_version": 1,
+                "observer": "gate",
+                "kind": "point",
+                "source_event_id": "events-still-active",
+                "kitchen_id": kid,
+                "repo": "acme/a",
+                "run_id": "run-direct-cap",
+                "source_time_ns": 1_700_000_000_000_000_600i64,
+                "payload": { "message": "still active" }
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     drop(app);
     drop(writer);
     drop(db);

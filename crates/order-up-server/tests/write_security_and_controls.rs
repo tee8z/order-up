@@ -1085,3 +1085,77 @@ async fn sole_writer_observer_metrics_readiness_operations_and_outcome_unknown()
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn api_write_token_enforced_uniformly_on_all_html_form_post_routes() {
+    let token = "form-write-secret-token-0123456789abcdef";
+    let (_tmp, state, _wdb, writer, order_id) = setup_writable_app(Some(token)).await;
+    let app = router(state);
+
+    let routes = [
+        "/git-queue/approve".to_owned(),
+        "/evals/run".to_owned(),
+        "/health/promote-rule".to_owned(),
+        "/health/consolidate".to_owned(),
+        format!("/orders/{order_id}/record"),
+        format!("/orders/{order_id}/amend"),
+        format!("/orders/{order_id}/offers/decide"),
+    ];
+
+    for route in &routes {
+        // Loopback Host + matching Origin + Sec-Fetch-Site without X-Order-Up-Token -> 403
+        let req_missing = Request::builder()
+            .method(Method::POST)
+            .uri(route)
+            .header(header::HOST, "127.0.0.1:8741")
+            .header(header::ORIGIN, "http://127.0.0.1:8741")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&app, req_missing).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "missing token must be rejected on {route}, got {status}: {body}"
+        );
+
+        // Wrong X-Order-Up-Token -> 403 (even on configured --allow-host)
+        let req_wrong = Request::builder()
+            .method(Method::POST)
+            .uri(route)
+            .header(header::HOST, "order-up.lab.example")
+            .header(header::ORIGIN, "https://order-up.lab.example")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-order-up-token", "wrong-token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&app, req_wrong).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "wrong token must be rejected on {route}, got {status}: {body}"
+        );
+
+        // Valid X-Order-Up-Token passes write_security_guard (reaches Form extractor -> 422)
+        let req_valid = Request::builder()
+            .method(Method::POST)
+            .uri(route)
+            .header(header::HOST, "127.0.0.1:8741")
+            .header(header::ORIGIN, "http://127.0.0.1:8741")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-order-up-token", token)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&app, req_valid).await;
+        assert_ne!(
+            status,
+            StatusCode::FORBIDDEN,
+            "valid token should pass write_security_guard on {route}, got {status}: {body}"
+        );
+    }
+
+    close_writer(writer).await;
+}
