@@ -7,9 +7,9 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
@@ -30,9 +30,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::AgentPolicy;
-use crate::fanout::{run_fanout, FanoutUnit, UnitOutcome};
+use crate::fanout::{run_fanout_with_control, FanoutControl, FanoutUnit, UnitOutcome};
 use crate::pipeline::review_prompt;
 
+const EVAL_TEARDOWN_GRACE: Duration = Duration::from_secs(45);
 const CORPUS: &str = include_str!("reviewer-eval.toml");
 const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--faults[=v1|v2]] [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list [--faults[=v1|v2]]\n--faults selects v1. Use --faults=v2 for the second suite. Each --case ID selects both the control and the planted fault in a fault suite.";
 
@@ -780,6 +781,32 @@ async fn execute_suite(
     suite: Suite,
     hosted_policy: Option<&AgentPolicy>,
 ) -> Result<ReviewEvalExecution> {
+    execute_suite_inner(
+        paseo,
+        params,
+        run_id,
+        trigger_source,
+        cancel,
+        suite,
+        hosted_policy,
+        EVAL_TEARDOWN_GRACE,
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_suite_inner(
+    paseo: Arc<dyn Paseo>,
+    params: &ReviewEvalParams,
+    run_id: Option<String>,
+    trigger_source: &str,
+    cancel: &CancellationToken,
+    suite: Suite,
+    hosted_policy: Option<&AgentPolicy>,
+    teardown_grace: Duration,
+    mut on_trial_completed: impl FnMut(usize),
+) -> Result<ReviewEvalExecution> {
     let Corpus { version, cases } = suite.load(params.case_id.as_deref())?;
     ensure!(
         (1..=10).contains(&params.repeats),
@@ -861,68 +888,90 @@ async fn execute_suite(
         }
 
         let cleanup_failed_on_cancel = Arc::new(AtomicBool::new(false));
-        let outcome = run_fanout(units, cancel.clone(), {
-            let paseo = Arc::clone(&paseo);
-            let cleanup_failed_on_cancel = Arc::clone(&cleanup_failed_on_cancel);
-            move |unit, unit_cancel| {
+        let units_started = Arc::new(AtomicUsize::new(0));
+        let units_finished = Arc::new(AtomicUsize::new(0));
+        let outcome = run_fanout_with_control(
+            units,
+            cancel.clone(),
+            teardown_grace,
+            {
                 let paseo = Arc::clone(&paseo);
                 let cleanup_failed_on_cancel = Arc::clone(&cleanup_failed_on_cancel);
-                async move {
-                    if unit_cancel.is_cancelled() {
-                        return UnitOutcome::Cancelled;
-                    }
-                    let spec = unit.input;
-                    let case_for_checkout = Arc::clone(&spec.case);
-                    let checkout = match tokio::task::spawn_blocking(move || {
-                        Checkout::new(&case_for_checkout)
-                    })
-                    .await
-                    {
-                        Ok(Ok(checkout)) => checkout,
-                        Ok(Err(err)) => return UnitOutcome::Completed(Err(err)),
-                        Err(join_err) => {
-                            return UnitOutcome::Completed(Err(anyhow!(
-                                "Fixture setup task panicked: {join_err}"
-                            )))
+                let units_started = Arc::clone(&units_started);
+                let units_finished = Arc::clone(&units_finished);
+                move |unit, unit_cancel| {
+                    let paseo = Arc::clone(&paseo);
+                    let cleanup_failed_on_cancel = Arc::clone(&cleanup_failed_on_cancel);
+                    let units_started = Arc::clone(&units_started);
+                    let units_finished = Arc::clone(&units_finished);
+                    async move {
+                        units_started.fetch_add(1, Ordering::SeqCst);
+                        let unit_outcome = async {
+                            if unit_cancel.is_cancelled() {
+                                return UnitOutcome::Cancelled;
+                            }
+                            let spec = unit.input;
+                            let case_for_checkout = Arc::clone(&spec.case);
+                            let checkout = match tokio::task::spawn_blocking(move || {
+                                Checkout::new(&case_for_checkout)
+                            })
+                            .await
+                            {
+                                Ok(Ok(checkout)) => checkout,
+                                Ok(Err(err)) => return UnitOutcome::Completed(Err(err)),
+                                Err(join_err) => {
+                                    return UnitOutcome::Completed(Err(anyhow!(
+                                        "Fixture setup task panicked: {join_err}"
+                                    )))
+                                }
+                            };
+                            if unit_cancel.is_cancelled() {
+                                drop(checkout);
+                                return UnitOutcome::Cancelled;
+                            }
+                            let trial = run_trial(
+                                paseo.as_ref(),
+                                &spec.reviewer,
+                                &spec.case,
+                                &checkout,
+                                &unit_cancel,
+                            )
+                            .await;
+                            let base = checkout.base.clone();
+                            let head = checkout.head.clone();
+                            drop(checkout);
+                            if unit_cancel.is_cancelled() {
+                                if trial.cleanup_error.is_some() {
+                                    cleanup_failed_on_cancel.store(true, Ordering::SeqCst);
+                                }
+                                return UnitOutcome::Cancelled;
+                            }
+                            let completed_at = format_utc_seconds(OffsetDateTime::now_utc());
+                            UnitOutcome::Completed(Ok(TrialOutput {
+                                case_idx: spec.case_idx,
+                                repeat: spec.repeat,
+                                profile: spec.profile,
+                                base,
+                                head,
+                                trial,
+                                completed_at,
+                            }))
                         }
-                    };
-                    if unit_cancel.is_cancelled() {
-                        drop(checkout);
-                        return UnitOutcome::Cancelled;
+                        .await;
+                        units_finished.fetch_add(1, Ordering::SeqCst);
+                        unit_outcome
                     }
-                    let trial = run_trial(
-                        paseo.as_ref(),
-                        &spec.reviewer,
-                        &spec.case,
-                        &checkout,
-                        &unit_cancel,
-                    )
-                    .await;
-                    let base = checkout.base.clone();
-                    let head = checkout.head.clone();
-                    drop(checkout);
-                    if unit_cancel.is_cancelled() {
-                        if trial.cleanup_error.is_some() {
-                            cleanup_failed_on_cancel.store(true, Ordering::SeqCst);
-                        }
-                        return UnitOutcome::Cancelled;
-                    }
-                    let completed_at = format_utc_seconds(OffsetDateTime::now_utc());
-                    UnitOutcome::Completed(Ok(TrialOutput {
-                        case_idx: spec.case_idx,
-                        repeat: spec.repeat,
-                        profile: spec.profile,
-                        base,
-                        head,
-                        trial,
-                        completed_at,
-                    }))
                 }
-            }
-        })
+            },
+            |completed_so_far| {
+                on_trial_completed(completed_so_far.len());
+                FanoutControl::Continue
+            },
+        )
         .await;
 
-        cleanup_failed |= cleanup_failed_on_cancel.load(Ordering::SeqCst);
+        cleanup_failed |= cleanup_failed_on_cancel.load(Ordering::SeqCst)
+            || units_finished.load(Ordering::SeqCst) < units_started.load(Ordering::SeqCst);
 
         // `outcome.completed` is deterministically sorted by original `unit.index` ascending.
         let mut pairs: BTreeMap<(usize, usize), (Option<TrialOutput>, Option<TrialOutput>)> =
@@ -938,88 +987,83 @@ async fn execute_suite(
             }
         }
 
+        let interrupted_trial = || Trial {
+            elapsed_ms: 0,
+            outcome: Outcome::Error {
+                message: "Comparison interrupted before completion".to_owned(),
+            },
+            cleanup_error: None,
+        };
+        let interrupted_stamp = format_utc_seconds(OffsetDateTime::now_utc());
+
         for ((case_idx, repeat), (base_opt, challenge_opt)) in pairs {
             let case = &cases[case_idx];
-            if let Some(ref base_out) = base_opt {
-                baseline_summary.record(case, &base_out.trial);
-                cleanup_failed |= base_out.trial.cleanup_error.is_some();
-                trial_records.push(trial_to_record(
-                    case,
-                    repeat,
-                    "baseline",
-                    &baseline,
-                    &base_out.trial,
-                    &base_out.completed_at,
-                ));
-            }
-            if let Some(ref challenge_out) = challenge_opt {
-                challenger_summary.record(case, &challenge_out.trial);
-                cleanup_failed |= challenge_out.trial.cleanup_error.is_some();
-                trial_records.push(trial_to_record(
-                    case,
-                    repeat,
-                    "challenger",
-                    &challenger,
-                    &challenge_out.trial,
-                    &challenge_out.completed_at,
-                ));
-            }
-            match (base_opt, challenge_opt) {
-                (Some(base_out), Some(challenge_out)) => {
-                    ensure!(
-                        base_out.base == challenge_out.base && base_out.head == challenge_out.head,
-                        "Reviewer checkouts differ for {}",
-                        case.id
-                    );
-                    comparisons.push(Comparison {
-                        case: &case.id,
-                        expected_finding: &case.expected,
-                        path: &case.path,
-                        base: base_out.base,
-                        head: base_out.head,
-                        repeat,
-                        baseline: base_out.trial,
-                        challenger: challenge_out.trial,
-                    });
-                }
-                (Some(base_out), None) => {
-                    comparisons.push(Comparison {
-                        case: &case.id,
-                        expected_finding: &case.expected,
-                        path: &case.path,
-                        base: base_out.base,
-                        head: base_out.head,
-                        repeat,
-                        baseline: base_out.trial,
-                        challenger: Trial {
-                            elapsed_ms: 0,
-                            outcome: Outcome::Error {
-                                message: "Comparison interrupted before completion".to_owned(),
-                            },
-                            cleanup_error: None,
-                        },
-                    });
-                }
-                (None, Some(challenge_out)) => {
-                    comparisons.push(Comparison {
-                        case: &case.id,
-                        expected_finding: &case.expected,
-                        path: &case.path,
-                        base: challenge_out.base,
-                        head: challenge_out.head,
-                        repeat,
-                        baseline: Trial {
-                            elapsed_ms: 0,
-                            outcome: Outcome::Error {
-                                message: "Comparison interrupted before completion".to_owned(),
-                            },
-                            cleanup_error: None,
-                        },
-                        challenger: challenge_out.trial,
-                    });
-                }
-                (None, None) => {}
-            }
+            let (base, head, base_trial, base_stamp, challenge_trial, challenge_stamp) =
+                match (base_opt, challenge_opt) {
+                    (Some(base_out), Some(challenge_out)) => {
+                        ensure!(
+                            base_out.base == challenge_out.base
+                                && base_out.head == challenge_out.head,
+                            "Reviewer checkouts differ for {}",
+                            case.id
+                        );
+                        (
+                            base_out.base,
+                            base_out.head,
+                            base_out.trial,
+                            base_out.completed_at,
+                            challenge_out.trial,
+                            challenge_out.completed_at,
+                        )
+                    }
+                    (Some(base_out), None) => (
+                        base_out.base,
+                        base_out.head,
+                        base_out.trial,
+                        base_out.completed_at,
+                        interrupted_trial(),
+                        interrupted_stamp.clone(),
+                    ),
+                    (None, Some(challenge_out)) => (
+                        challenge_out.base,
+                        challenge_out.head,
+                        interrupted_trial(),
+                        interrupted_stamp.clone(),
+                        challenge_out.trial,
+                        challenge_out.completed_at,
+                    ),
+                    (None, None) => continue,
+                };
+            baseline_summary.record(case, &base_trial);
+            challenger_summary.record(case, &challenge_trial);
+            cleanup_failed |=
+                base_trial.cleanup_error.is_some() || challenge_trial.cleanup_error.is_some();
+            trial_records.push(trial_to_record(
+                case,
+                repeat,
+                "baseline",
+                &baseline,
+                &base_trial,
+                &base_stamp,
+            ));
+            trial_records.push(trial_to_record(
+                case,
+                repeat,
+                "challenger",
+                &challenger,
+                &challenge_trial,
+                &challenge_stamp,
+            ));
+            comparisons.push(Comparison {
+                case: &case.id,
+                expected_finding: &case.expected,
+                path: &case.path,
+                base,
+                head,
+                repeat,
+                baseline: base_trial,
+                challenger: challenge_trial,
+            });
         }
     }
 
@@ -1405,12 +1449,22 @@ mod tests {
         }
     }
 
+    struct EvalStageGate {
+        wait_on: Option<tokio::sync::watch::Receiver<bool>>,
+        remaining: Arc<std::sync::atomic::AtomicUsize>,
+        notify_next: Option<Arc<tokio::sync::watch::Sender<bool>>>,
+    }
+
     struct MockEvalPaseo {
         barrier: Option<Arc<tokio::sync::Barrier>>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
         peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
         block_until_cancelled: bool,
-        reverse_delay: bool,
+        block_challenger_until_cancelled: bool,
+        hang_archive_agent: bool,
+        head_to_case: BTreeMap<String, usize>,
+        stage_gates: BTreeMap<(usize, bool), EvalStageGate>,
+        completion_order: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
         launch_seq: Arc<std::sync::atomic::AtomicUsize>,
         cwds: Arc<std::sync::Mutex<Vec<PathBuf>>>,
         sessions: Arc<std::sync::Mutex<BTreeMap<(Uuid, Uuid), Uuid>>>,
@@ -1429,7 +1483,11 @@ mod tests {
                 in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peak_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 block_until_cancelled: false,
-                reverse_delay: false,
+                block_challenger_until_cancelled: false,
+                hang_archive_agent: false,
+                head_to_case: BTreeMap::new(),
+                stage_gates: BTreeMap::new(),
+                completion_order: Arc::new(std::sync::Mutex::new(Vec::new())),
                 launch_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 cwds: Arc::new(std::sync::Mutex::new(Vec::new())),
                 sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -1538,6 +1596,9 @@ mod tests {
             Err(AdapterError::refused(None, "unused"))
         }
         async fn archive_agent(&self, agent_id: Uuid) -> order_up_adapters::AdapterResult<()> {
+            if self.hang_archive_agent {
+                std::future::pending::<()>().await;
+            }
             self.archived_agents.lock().unwrap().push(agent_id);
             Ok(())
         }
@@ -1610,15 +1671,34 @@ mod tests {
             if let Some(ref barrier) = self.barrier {
                 barrier.wait().await;
             }
-            if self.block_until_cancelled {
+            if self.block_until_cancelled
+                || (self.block_challenger_until_cancelled && req.model == "challenger-model")
+            {
                 std::future::pending::<()>().await;
             }
 
-            if self.reverse_delay {
-                // Make baseline slower than challenger and earlier-named cases slower than later ones.
-                let is_baseline = req.model == "base-model";
-                let delay_ms = if is_baseline { 50 } else { 5 } + (seq % 2) as u64 * 15;
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if let Some(&case_idx) = self.head_to_case.get(&req.head) {
+                let is_challenger = req.model == "challenger-model";
+                let profile = if is_challenger {
+                    "challenger"
+                } else {
+                    "baseline"
+                };
+                if let Some(gate) = self.stage_gates.get(&(case_idx, is_challenger)) {
+                    if let Some(ref wait_on) = gate.wait_on {
+                        let mut rx = wait_on.clone();
+                        let _ = rx.wait_for(|&ready| ready).await;
+                    }
+                    self.completion_order
+                        .lock()
+                        .unwrap()
+                        .push((case_idx, profile.to_owned()));
+                    if gate.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        if let Some(ref notify_next) = gate.notify_next {
+                            notify_next.send_replace(true);
+                        }
+                    }
+                }
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
@@ -1689,8 +1769,52 @@ mod tests {
 
     #[tokio::test]
     async fn review_eval_orders_report_deterministically_despite_reversed_completion() {
+        let corpus = Suite::FaultsV1.load(Some("plan-omission")).unwrap();
+        let mut head_to_case = BTreeMap::new();
+        for (idx, case) in corpus.cases.iter().enumerate() {
+            let checkout = Checkout::new(case).unwrap();
+            head_to_case.insert(checkout.head.clone(), idx);
+        }
+
+        // Deterministically force strict reversed stage completion order:
+        // (case 1, challenger) -> (case 1, baseline) -> (case 0, challenger) -> (case 0, baseline).
+        let (stage0_tx, stage0_rx) = tokio::sync::watch::channel(false);
+        let (stage1_tx, stage1_rx) = tokio::sync::watch::channel(false);
+        let (stage2_tx, stage2_rx) = tokio::sync::watch::channel(false);
         let mut mock = MockEvalPaseo::new(Some(Arc::new(tokio::sync::Barrier::new(8))));
-        mock.reverse_delay = true;
+        mock.head_to_case = head_to_case;
+        mock.stage_gates.insert(
+            (1, true),
+            EvalStageGate {
+                wait_on: None,
+                remaining: Arc::new(AtomicUsize::new(2)),
+                notify_next: Some(Arc::new(stage0_tx)),
+            },
+        );
+        mock.stage_gates.insert(
+            (1, false),
+            EvalStageGate {
+                wait_on: Some(stage0_rx),
+                remaining: Arc::new(AtomicUsize::new(2)),
+                notify_next: Some(Arc::new(stage1_tx)),
+            },
+        );
+        mock.stage_gates.insert(
+            (0, true),
+            EvalStageGate {
+                wait_on: Some(stage1_rx),
+                remaining: Arc::new(AtomicUsize::new(2)),
+                notify_next: Some(Arc::new(stage2_tx)),
+            },
+        );
+        mock.stage_gates.insert(
+            (0, false),
+            EvalStageGate {
+                wait_on: Some(stage2_rx),
+                remaining: Arc::new(AtomicUsize::new(2)),
+                notify_next: None,
+            },
+        );
         let paseo = Arc::new(mock);
         let params = ReviewEvalParams {
             baseline_provider: "codex".into(),
@@ -1703,7 +1827,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let exec = execute_suite(
-            paseo,
+            paseo.clone(),
             &params,
             Some("eval-order".into()),
             "test",
@@ -1713,6 +1837,22 @@ mod tests {
         )
         .await
         .unwrap();
+
+        assert_eq!(paseo.peak_in_flight.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            *paseo.completion_order.lock().unwrap(),
+            vec![
+                (1, "challenger".to_owned()),
+                (1, "challenger".to_owned()),
+                (1, "baseline".to_owned()),
+                (1, "baseline".to_owned()),
+                (0, "challenger".to_owned()),
+                (0, "challenger".to_owned()),
+                (0, "baseline".to_owned()),
+                (0, "baseline".to_owned()),
+            ],
+            "trials must complete in deterministic reversed order"
+        );
 
         let comparisons = exec.report_json["comparisons"].as_array().unwrap();
         let observed_pairs: Vec<(String, u64)> = comparisons
@@ -1826,5 +1966,122 @@ mod tests {
         for cwd in paseo.cwds.lock().unwrap().iter() {
             assert!(!cwd.exists(), "cancelled trial checkout must be removed");
         }
+    }
+
+    #[tokio::test]
+    async fn review_eval_marks_cleanup_failed_when_cancelled_unit_exceeds_teardown_grace() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(5));
+        let mut mock = MockEvalPaseo::new(Some(Arc::clone(&barrier)));
+        mock.block_until_cancelled = true;
+        mock.hang_archive_agent = true;
+        let paseo = Arc::new(mock);
+
+        let cancel = CancellationToken::new();
+        let trigger_cancel = cancel.clone();
+        let trigger = tokio::spawn(async move {
+            barrier.wait().await;
+            trigger_cancel.cancel();
+        });
+
+        let params = ReviewEvalParams {
+            baseline_provider: "codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 1,
+            case_id: Some("plan-omission".into()),
+            challenger_instructions: None,
+        };
+        let exec = execute_suite_inner(
+            paseo,
+            &params,
+            Some("eval-teardown-timeout".into()),
+            "test",
+            &cancel,
+            Suite::FaultsV1,
+            None,
+            Duration::from_millis(50),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        trigger.await.unwrap();
+
+        assert_eq!(exec.record.status, EvalRunStatus::Cancelled);
+        assert!(exec.had_errors);
+        assert_eq!(
+            exec.record.error_message.as_deref(),
+            Some("One or more eval trial cleanups failed.")
+        );
+    }
+
+    #[tokio::test]
+    async fn review_eval_partial_cancellation_records_interrupted_sibling_consistently() {
+        // 1 case * 1 repeat * 2 reviewers = 2 concurrent trials.
+        // Both start together; baseline finishes while challenger blocks; on baseline completion
+        // cancel fires, cancelling challenger cleanly.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut mock = MockEvalPaseo::new(Some(barrier));
+        mock.block_challenger_until_cancelled = true;
+        let paseo = Arc::new(mock);
+
+        let params = ReviewEvalParams {
+            baseline_provider: "codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 1,
+            case_id: Some("premature-acknowledgment".into()),
+            challenger_instructions: None,
+        };
+        let cancel = CancellationToken::new();
+        let cancel_on_first = cancel.clone();
+        let exec = execute_suite_inner(
+            paseo.clone(),
+            &params,
+            Some("eval-partial-cancel".into()),
+            "test",
+            &cancel,
+            Suite::Standard,
+            None,
+            EVAL_TEARDOWN_GRACE,
+            move |completed_count| {
+                if completed_count == 1 {
+                    cancel_on_first.cancel();
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(exec.record.status, EvalRunStatus::Cancelled);
+        assert_eq!(exec.report_json["interrupted"], json!(true));
+        assert!(exec.had_errors);
+
+        let comparisons = exec.report_json["comparisons"].as_array().unwrap();
+        assert_eq!(comparisons.len(), 1);
+        assert_eq!(comparisons[0]["baseline"]["status"], "reviewed");
+        assert_eq!(comparisons[0]["challenger"]["status"], "error");
+        assert_eq!(
+            comparisons[0]["challenger"]["message"],
+            "Comparison interrupted before completion"
+        );
+
+        assert_eq!(exec.report_json["baseline"]["summary"]["errors"], 0);
+        assert_eq!(exec.report_json["challenger"]["summary"]["errors"], 1);
+
+        assert_eq!(exec.record.total_trials, 2);
+        assert_eq!(exec.record.error_trials, 1);
+        assert_eq!(exec.record.trials.len(), 2);
+        assert_eq!(exec.record.trials[0].profile_id, "baseline");
+        assert_ne!(exec.record.trials[0].outcome, "error");
+        assert_eq!(exec.record.trials[1].profile_id, "challenger");
+        assert_eq!(exec.record.trials[1].outcome, "error");
+
+        // The cancelled challenger still stopped and cleaned up its Paseo resources.
+        assert_eq!(paseo.stopped_agents.lock().unwrap().len(), 1);
+        assert_eq!(paseo.archived_agents.lock().unwrap().len(), 2);
+        assert_eq!(paseo.archived_workspaces.lock().unwrap().len(), 2);
+        assert_eq!(paseo.deleted_projects.lock().unwrap().len(), 2);
     }
 }
