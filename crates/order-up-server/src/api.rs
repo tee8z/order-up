@@ -2509,6 +2509,35 @@ pub async fn schedule_snapshot(_actor: Actor, State(state): State<AppState>) -> 
                 snap.worker_ready = Some(health.worker_ready);
                 snap.health_message = health.message;
             }
+            let dreams_scheduler_active = state.controller.as_ref().map_or_else(
+                order_up_controller::Controller::direct_queue_allowed,
+                |controller| controller.dreams_scheduler_active(),
+            );
+            if dreams_scheduler_active {
+                let live_registry = state.projects_file.as_ref().and_then(|path| {
+                    std::fs::read_to_string(path).ok().and_then(|raw| {
+                        order_up_core::config::ProjectRegistry::from_toml_str(&raw).ok()
+                    })
+                });
+                if let Some(registry) = live_registry {
+                    snap.skill_consolidate.scheduled_targets = registry
+                        .targets
+                        .iter()
+                        .filter(|(_, profile)| profile.dreams.enabled)
+                        .map(|(target_id, _)| target_id.clone())
+                        .collect();
+                } else if !state.fallback_registry.targets.is_empty() {
+                    snap.skill_consolidate.scheduled_targets = state
+                        .fallback_registry
+                        .targets
+                        .iter()
+                        .filter(|(_, profile)| profile.dreams.enabled)
+                        .map(|(target_id, _)| target_id.clone())
+                        .collect();
+                }
+            } else {
+                snap.skill_consolidate.scheduled_targets.clear();
+            }
             json_ok(snap)
         }
         Err(err) => api_error(&state, err),

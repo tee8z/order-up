@@ -2109,6 +2109,19 @@ impl OrderUpReadStore {
         Ok(order_up_core::nightly::NightlySweepState::from_setting(raw))
     }
 
+    /// Reads the persisted fleet-wide scheduled dreams sweep state from `settings`
+    /// (returns an empty default when absent).
+    pub async fn dreams_sweep_state(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<order_up_core::dreams::DreamsSweepState> {
+        let raw = self
+            .setting_raw(conn, order_up_core::dreams::DREAMS_SWEEP_SETTING_KEY)
+            .await?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        Ok(order_up_core::dreams::DreamsSweepState::from_setting(raw))
+    }
+
     async fn has_phase_telemetry_table(&self, conn: &mut SqliteConnection) -> Result<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verification_phase_telemetry')",

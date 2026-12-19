@@ -35,11 +35,15 @@ use order_up_adapters::verifier::{KitchenCheckRunner, Verifier};
 use order_up_core::capacity::{
     CapacityScope, CapacityVerdict, CapacityView, ReservationLedger, ReserveOutcome, ReserveRequest,
 };
+use order_up_core::dreams::{
+    DreamsSweepState, DEFAULT_DREAMS_INTERVAL_SECS, DREAMS_SWEEP_SETTING_KEY,
+    MAX_DREAMS_LESSON_LIMIT,
+};
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
-    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, BOOTSTRAP_VERIFICATION_TASK,
-    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, ConsolidationBrief,
+    BOOTSTRAP_VERIFICATION_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::workstreams::PaseoDecisionChat;
 use order_up_core::{format_utc_seconds, OrderUpError};
@@ -392,7 +396,48 @@ struct TickState {
     next_nightly_check_unix: Option<i64>,
     nightly_sweep_cancel: Option<CancellationToken>,
     nightly_sweep_task: Option<tokio::task::JoinHandle<()>>,
+    next_dreams_check_unix: Option<i64>,
     capacity_ledger: ReservationLedger,
+}
+
+/// Result of evaluating one due target during a scheduled dreams (`skill-consolidate`) sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DreamsTargetSweepOutcome {
+    pub target_id: String,
+    /// One of `"queued"`, `"below_threshold"`, `"already_active"`, or `"error"`.
+    pub outcome: String,
+    pub run_id: Option<String>,
+    pub unconsolidated_lessons: u64,
+}
+
+struct SkillConsolidateQueueRequest<'a> {
+    target_id: &'a str,
+    limit: i64,
+    min_lessons: u64,
+    dry_run: bool,
+    title: Option<String>,
+    requested_identifier: Option<&'a str>,
+    attach_kind: Option<String>,
+}
+
+enum SkillConsolidateQueueOutcome {
+    BelowThreshold {
+        brief: ConsolidationBrief,
+    },
+    DryRun {
+        brief: ConsolidationBrief,
+    },
+    AlreadyActive {
+        run_id: String,
+        stage: String,
+        brief: ConsolidationBrief,
+    },
+    Queued {
+        run_id: String,
+        identifier: String,
+        order_id: Option<String>,
+        brief: ConsolidationBrief,
+    },
 }
 
 /// Exclusive `flock` guard preventing two controller processes from running on
@@ -711,6 +756,7 @@ impl Controller {
                 next_nightly_check_unix: None,
                 nightly_sweep_cancel: None,
                 nightly_sweep_task: None,
+                next_dreams_check_unix: None,
                 capacity_ledger: ReservationLedger::default(),
             })),
             live_providers_cache: Arc::new(Mutex::new(None)),
@@ -1306,6 +1352,187 @@ impl Controller {
         );
         self.tick_state.lock().await.next_nightly_check_unix =
             next_due.or_else(|| Some(now_secs.saturating_add(interval)));
+        Ok(outcomes)
+    }
+
+    /// Returns the currently cached next scheduled dreams check timestamp (for tests).
+    #[doc(hidden)]
+    pub async fn next_dreams_check_unix(&self) -> Option<i64> {
+        self.tick_state.lock().await.next_dreams_check_unix
+    }
+
+    /// Returns whether direct (non-dedicated-project) intake is allowed in this process.
+    pub fn direct_queue_allowed() -> bool {
+        Self::ensure_direct_queue_allowed().is_ok()
+    }
+
+    /// Returns whether scheduled dreams (`skill-consolidate`) are active on this controller.
+    pub fn dreams_scheduler_active(&self) -> bool {
+        self.deps.config.dreams_scheduler_enabled && Self::direct_queue_allowed()
+    }
+
+    /// Execute one fleet-wide scheduled dreams (`skill-consolidate`) sweep pass directly
+    /// (used by tick step `10g` and deterministic integration tests).
+    pub async fn run_dreams_sweep_now(&self) -> Result<Vec<DreamsTargetSweepOutcome>> {
+        Self::ensure_direct_queue_allowed()?;
+        let now_secs = self.deps.db.now().unix_timestamp();
+
+        let hold_active = self
+            .deps
+            .db
+            .setting_value("execution_hold")
+            .await?
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let builder_reserved = if hold_active {
+            false
+        } else {
+            is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await
+        };
+        if hold_active || builder_reserved {
+            self.tick_state.lock().await.next_dreams_check_unix = Some(now_secs.saturating_add(60));
+            return Ok(Vec::new());
+        }
+
+        let cfg_for_reg = self.deps.config.clone();
+        let registry = tokio::task::spawn_blocking(move || cfg_for_reg.try_load_registry())
+            .await
+            .map_err(|err| anyhow!("load registry task panicked: {err}"))??;
+
+        let stored = self.deps.db.setting_value(DREAMS_SWEEP_SETTING_KEY).await?;
+        let mut state = DreamsSweepState::from_setting(stored);
+        let needs_prune = state
+            .targets
+            .keys()
+            .any(|tid| !registry.targets.contains_key(tid));
+
+        let due_targets: Vec<(String, order_up_core::config::TargetDreamsConfig)> = registry
+            .targets
+            .iter()
+            .filter(|(tid, profile)| {
+                profile.dreams.enabled
+                    && state.is_target_due(tid, now_secs, profile.dreams.interval_secs)
+            })
+            .map(|(tid, profile)| (tid.clone(), profile.dreams.clone()))
+            .collect();
+
+        let mut outcomes = Vec::with_capacity(due_targets.len());
+        let mut recorded_checks: Vec<(String, String, Option<String>, bool)> =
+            Vec::with_capacity(due_targets.len());
+
+        for (target_id, dreams_cfg) in due_targets {
+            match self
+                .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                    target_id: &target_id,
+                    limit: dreams_cfg.limit,
+                    min_lessons: dreams_cfg.min_unconsolidated_lessons,
+                    dry_run: false,
+                    title: None,
+                    requested_identifier: None,
+                    attach_kind: None,
+                })
+                .await
+            {
+                Ok(SkillConsolidateQueueOutcome::Queued { run_id, brief, .. }) => {
+                    tracing::info!(
+                        target = %target_id,
+                        run_id = %run_id,
+                        unconsolidated = brief.total_unconsolidated,
+                        included = brief.included_lessons,
+                        "order-up-controller: scheduled dreams queued skill-consolidate run"
+                    );
+                    recorded_checks.push((
+                        target_id.clone(),
+                        "queued".to_owned(),
+                        Some(run_id.clone()),
+                        false,
+                    ));
+                    outcomes.push(DreamsTargetSweepOutcome {
+                        target_id,
+                        outcome: "queued".to_owned(),
+                        run_id: Some(run_id),
+                        unconsolidated_lessons: brief.total_unconsolidated,
+                    });
+                }
+                Ok(SkillConsolidateQueueOutcome::BelowThreshold { brief }) => {
+                    recorded_checks.push((
+                        target_id.clone(),
+                        "below_threshold".to_owned(),
+                        None,
+                        false,
+                    ));
+                    outcomes.push(DreamsTargetSweepOutcome {
+                        target_id,
+                        outcome: "below_threshold".to_owned(),
+                        run_id: None,
+                        unconsolidated_lessons: brief.total_unconsolidated,
+                    });
+                }
+                Ok(SkillConsolidateQueueOutcome::AlreadyActive { run_id, brief, .. }) => {
+                    recorded_checks.push((
+                        target_id.clone(),
+                        "already_active".to_owned(),
+                        Some(run_id.clone()),
+                        false,
+                    ));
+                    outcomes.push(DreamsTargetSweepOutcome {
+                        target_id,
+                        outcome: "already_active".to_owned(),
+                        run_id: Some(run_id),
+                        unconsolidated_lessons: brief.total_unconsolidated,
+                    });
+                }
+                Ok(SkillConsolidateQueueOutcome::DryRun { .. }) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target = %target_id,
+                        error = %err,
+                        "order-up-controller: scheduled dreams check failed for target"
+                    );
+                    recorded_checks.push((target_id.clone(), "error".to_owned(), None, true));
+                    outcomes.push(DreamsTargetSweepOutcome {
+                        target_id,
+                        outcome: "error".to_owned(),
+                        run_id: None,
+                        unconsolidated_lessons: 0,
+                    });
+                }
+            }
+        }
+
+        if needs_prune || !recorded_checks.is_empty() {
+            let reg_arc = Arc::new(registry.clone());
+            let checks_arc = Arc::new(recorded_checks);
+            state = crate::retry_idempotent_write(|| {
+                let reg_inner = Arc::clone(&reg_arc);
+                let checks_inner = Arc::clone(&checks_arc);
+                self.deps.db.update_setting_atomic(
+                    DREAMS_SWEEP_SETTING_KEY.to_owned(),
+                    move |prev| {
+                        let mut next_state = DreamsSweepState::from_setting(prev);
+                        next_state.prune_targets(&reg_inner);
+                        for (tid, outcome, run_id, is_error) in checks_inner.iter() {
+                            next_state.record_check(
+                                tid,
+                                now_secs,
+                                outcome,
+                                run_id.clone(),
+                                *is_error,
+                            );
+                        }
+                        let val = serde_json::to_value(&next_state)
+                            .map_err(|e| OrderUpError::InvalidData(e.to_string()))?;
+                        Ok((val, next_state))
+                    },
+                )
+            })
+            .await?;
+        }
+
+        let next_due = state
+            .next_due_unix(&registry, now_secs)
+            .or_else(|| Some(now_secs.saturating_add(DEFAULT_DREAMS_INTERVAL_SECS as i64)));
+        self.tick_state.lock().await.next_dreams_check_unix = next_due;
         Ok(outcomes)
     }
 
@@ -2238,6 +2465,35 @@ impl Controller {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 10g. Fleet-wide scheduled dreams (`skill-consolidate`) sweep (default-on 24h
+        // cadence per enrolled target; skipped in inline tests, when disabled via
+        // `dreams_scheduler_enabled == false`, on dedicated controllers where direct queuing
+        // is disallowed, or while execution hold / builder reservation is active).
+        if !inline_steps
+            && self.deps.config.dreams_scheduler_enabled
+            && Self::ensure_direct_queue_allowed().is_ok()
+        {
+            let now_secs = now.unix_timestamp();
+            let maybe_due = {
+                let st = self.tick_state.lock().await;
+                !st.shutting_down && st.next_dreams_check_unix.is_none_or(|t| now_secs >= t)
+            };
+            if maybe_due {
+                if let Err(err) = self.run_dreams_sweep_now().await {
+                    tracing::warn!(
+                        error = %err,
+                        "order-up-controller: scheduled dreams sweep failed"
+                    );
+                    self.tick_state.lock().await.next_dreams_check_unix = Some(
+                        now_secs.saturating_add(DreamsSweepState::error_backoff_secs(
+                            1,
+                            DEFAULT_DREAMS_INTERVAL_SECS,
+                        )),
+                    );
                 }
             }
         }
@@ -5689,6 +5945,83 @@ impl Controller {
         }
     }
 
+    /// Shared brief-building, active-stage dedup, and run insertion path for both
+    /// on-demand `consolidate_skills` RPC and scheduled dreams sweeps.
+    async fn queue_skill_consolidate_for_target(
+        &self,
+        req: SkillConsolidateQueueRequest<'_>,
+    ) -> Result<SkillConsolidateQueueOutcome> {
+        let limit = req.limit.clamp(1, MAX_DREAMS_LESSON_LIMIT);
+        let min_lessons = req.min_lessons.max(1);
+
+        let brief = self
+            .deps
+            .db
+            .build_consolidation_brief(Some(req.target_id), limit)
+            .await?;
+
+        if brief.total_unconsolidated < min_lessons || brief.lesson_ids.is_empty() {
+            return Ok(SkillConsolidateQueueOutcome::BelowThreshold { brief });
+        }
+
+        if req.dry_run {
+            return Ok(SkillConsolidateQueueOutcome::DryRun { brief });
+        }
+
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        if let Some(existing) = active_runs.into_iter().find(|r| {
+            r.target_id == req.target_id
+                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK)
+        }) {
+            return Ok(SkillConsolidateQueueOutcome::AlreadyActive {
+                run_id: existing.id,
+                stage: existing.stage,
+                brief,
+            });
+        }
+
+        let title = req
+            .title
+            .unwrap_or_else(|| format!("Consolidate Orderup skills for {}", req.target_id));
+        let attach_kind = req.attach_kind.or_else(|| Some("upkeep".to_owned()));
+        let repeat_rule_lines: Vec<String> = brief
+            .repeat_rules
+            .iter()
+            .map(|r| format!("`{}` ({} repeat violations)", r.rule_ref, r.count))
+            .collect();
+        let task_spec = serde_json::to_string(&json!({
+            "inputs": {
+                "kind": SKILL_CONSOLIDATE_TASK,
+                "target_id": req.target_id,
+                "lesson_ids": brief.lesson_ids,
+                "repeat_rules": repeat_rule_lines,
+            }
+        }))?;
+
+        let (outcome, identifier) = self
+            .enqueue_trackerless_run(
+                req.target_id,
+                title,
+                brief.markdown.clone(),
+                req.requested_identifier,
+                TrackerlessIds::fresh("SKILLS"),
+                attach_kind,
+                Some(task_spec),
+                format!(
+                    "Queued skill consolidation for `{}` ({} lesson(s)).",
+                    req.target_id, brief.included_lessons
+                ),
+            )
+            .await?;
+
+        Ok(SkillConsolidateQueueOutcome::Queued {
+            run_id: outcome.run_id,
+            identifier,
+            order_id: outcome.order_id,
+            brief,
+        })
+    }
+
     /// Periodic or on-demand skill consolidation maintenance intake (`action: "consolidate_skills"`).
     /// Builds a bounded brief from unconsolidated Orderup `work_lessons` for `target_id`.
     /// Returns a clean no-op when below `min_lessons` or when `dry_run` is true; otherwise
@@ -5705,7 +6038,7 @@ impl Controller {
             .get("limit")
             .and_then(Value::as_i64)
             .unwrap_or(100)
-            .clamp(1, 500);
+            .clamp(1, MAX_DREAMS_LESSON_LIMIT);
         let min_lessons = request
             .get("min_lessons")
             .and_then(Value::as_u64)
@@ -5715,15 +6048,33 @@ impl Controller {
             .get("dry_run")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let title = request
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let attach_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
-        let brief = self
-            .deps
-            .db
-            .build_consolidation_brief(Some(&target_id), limit)
-            .await?;
-
-        if brief.total_unconsolidated < min_lessons || brief.lesson_ids.is_empty() {
-            return Ok(json!({
+        match self
+            .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                target_id: &target_id,
+                limit,
+                min_lessons,
+                dry_run,
+                title,
+                requested_identifier,
+                attach_kind,
+            })
+            .await?
+        {
+            SkillConsolidateQueueOutcome::BelowThreshold { brief } => Ok(json!({
                 "queued": false,
                 "dry_run": dry_run,
                 "reason": "below_threshold",
@@ -5737,11 +6088,8 @@ impl Controller {
                     "No skill consolidation queued for `{target_id}` ({} unconsolidated lesson(s) < min_lessons {min_lessons}).",
                     brief.total_unconsolidated
                 ),
-            }));
-        }
-
-        if dry_run {
-            return Ok(json!({
+            })),
+            SkillConsolidateQueueOutcome::DryRun { brief } => Ok(json!({
                 "queued": false,
                 "dry_run": true,
                 "target_id": target_id,
@@ -5754,92 +6102,47 @@ impl Controller {
                     "Dry run: rendered skill consolidation brief for `{target_id}` ({} lesson(s)).",
                     brief.included_lessons
                 ),
-            }));
-        }
-
-        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
-        if let Some(existing) = active_runs.into_iter().find(|r| {
-            r.target_id == target_id
-                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK)
-        }) {
-            return Ok(json!({
+            })),
+            SkillConsolidateQueueOutcome::AlreadyActive {
+                run_id,
+                stage,
+                brief,
+            } => Ok(json!({
                 "queued": false,
                 "dry_run": false,
                 "reason": "already_active",
-                "run_id": existing.id,
-                "stage": existing.stage,
+                "run_id": run_id,
+                "stage": stage,
                 "target_id": target_id,
                 "unconsolidated_lessons": brief.total_unconsolidated,
                 "included_lessons": brief.included_lessons,
                 "lesson_ids": brief.lesson_ids,
                 "brief": brief,
                 "message": format!(
-                    "A skill-consolidate run (`{}`) is already active for `{target_id}` in stage `{}`.",
-                    existing.id, existing.stage
+                    "A skill-consolidate run (`{run_id}`) is already active for `{target_id}` in stage `{stage}`."
                 ),
-            }));
-        }
-
-        let title = request
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("Consolidate Orderup skills for {target_id}"));
-        let requested_identifier = request.get("identifier").and_then(Value::as_str);
-        let attach_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| Some("upkeep".to_owned()));
-        let repeat_rule_lines: Vec<String> = brief
-            .repeat_rules
-            .iter()
-            .map(|r| format!("`{}` ({} repeat violations)", r.rule_ref, r.count))
-            .collect();
-        let task_spec = serde_json::to_string(&json!({
-            "inputs": {
-                "kind": SKILL_CONSOLIDATE_TASK,
+            })),
+            SkillConsolidateQueueOutcome::Queued {
+                run_id,
+                identifier,
+                order_id,
+                brief,
+            } => Ok(json!({
+                "queued": true,
+                "dry_run": false,
+                "run_id": run_id,
+                "identifier": identifier,
                 "target_id": target_id,
+                "task_kind": SKILL_CONSOLIDATE_TASK,
+                "stage": "queued",
+                "order_id": order_id,
+                "unconsolidated_lessons": brief.total_unconsolidated,
+                "included_lessons": brief.included_lessons,
                 "lesson_ids": brief.lesson_ids,
-                "repeat_rules": repeat_rule_lines,
-            }
-        }))?;
-
-        let (outcome, identifier) = self
-            .enqueue_trackerless_run(
-                &target_id,
-                title,
-                brief.markdown.clone(),
-                requested_identifier,
-                TrackerlessIds::fresh("SKILLS"),
-                attach_kind,
-                Some(task_spec),
-                format!(
-                    "Queued skill consolidation for `{target_id}` ({} lesson(s)).",
-                    brief.included_lessons
-                ),
-            )
-            .await?;
-
-        Ok(json!({
-            "queued": true,
-            "dry_run": false,
-            "run_id": outcome.run_id,
-            "identifier": identifier,
-            "target_id": target_id,
-            "task_kind": SKILL_CONSOLIDATE_TASK,
-            "stage": "queued",
-            "order_id": outcome.order_id,
-            "unconsolidated_lessons": brief.total_unconsolidated,
-            "included_lessons": brief.included_lessons,
-            "lesson_ids": brief.lesson_ids,
-            "brief": brief,
-            "message": "Queued skill-consolidate run for the Orderup controller.",
-        }))
+                "brief": brief,
+                "message": "Queued skill-consolidate run for the Orderup controller.",
+            })),
+        }
     }
 
     /// On-demand repo-local verification bootstrap intake (`action: "bootstrap_verification"`).

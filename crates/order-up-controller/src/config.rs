@@ -223,6 +223,10 @@ pub struct ControllerConfig {
     /// (default 24h = 86400s; set to 0 to disable automatic background nightly sweeps).
     #[serde(default = "default_nightly_interval_secs")]
     pub nightly_interval_secs: u64,
+    /// Enable automatic per-target scheduled skill consolidation ("dreams") sweeps
+    /// (default `true`; set to `false` to opt out globally across all targets).
+    #[serde(default = "default_true")]
+    pub dreams_scheduler_enabled: bool,
     /// Optional pre-launch NIP-JE job-event binding settings for remote Buzz coding attempts
     /// (disabled by default; fails closed when configured).
     #[serde(default)]

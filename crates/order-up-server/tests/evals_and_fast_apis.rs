@@ -873,6 +873,99 @@ async fn partial_builder_watcher_row_is_completed_with_canonical_defaults() {
     cancel.cancel();
 }
 
+#[tokio::test]
+async fn schedule_snapshot_exposes_dreams_scheduled_targets_and_last_auto_checked_unix() {
+    let (tmp, mut state, write_db, cancel) = setup_app(false).await;
+    let projects_path = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_path,
+        r#"
+version = 2
+
+[targets.alpha]
+name = "Alpha"
+project = "ALP"
+repository = "acme/alpha"
+branch = "main"
+deployment = "Manual."
+
+[targets.beta]
+name = "Beta"
+project = "BET"
+repository = "acme/beta"
+branch = "main"
+deployment = "Manual."
+
+[targets.beta.dreams]
+enabled = false
+"#,
+    )
+    .unwrap();
+    state.projects_file = Some(projects_path);
+
+    write_db
+        .set_setting(
+            order_up_core::dreams::DREAMS_SWEEP_SETTING_KEY.to_owned(),
+            json!({
+                "targets": {
+                    "alpha": {
+                        "last_checked_unix": 1_765_627_200,
+                        "last_outcome": "below_threshold"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let (status, sched) = send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{sched}");
+    assert_eq!(
+        sched["skill_consolidate"]["scheduled_targets"],
+        json!(["alpha"])
+    );
+    assert_eq!(
+        sched["skill_consolidate"]["last_auto_checked_unix"],
+        json!(1_765_627_200)
+    );
+
+    // Opting out a previously-checked target removes it from scheduled_targets.
+    std::fs::write(
+        state.projects_file.as_ref().unwrap(),
+        r#"
+version = 2
+
+[targets.alpha]
+name = "Alpha"
+project = "ALP"
+repository = "acme/alpha"
+branch = "main"
+deployment = "Manual."
+
+[targets.alpha.dreams]
+enabled = false
+"#,
+    )
+    .unwrap();
+    let (status, sched_opt_out) =
+        send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{sched_opt_out}");
+    assert!(sched_opt_out["skill_consolidate"]["scheduled_targets"].is_null());
+
+    // Removing all targets from projects.toml also clears stale scheduled_targets.
+    std::fs::write(
+        state.projects_file.as_ref().unwrap(),
+        "version = 2\n\n[targets]\n",
+    )
+    .unwrap();
+    let (status, sched_empty) =
+        send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{sched_empty}");
+    assert!(sched_empty["skill_consolidate"]["scheduled_targets"].is_null());
+
+    cancel.cancel();
+}
+
 async fn eval_preflight(state: &AppState, local: bool) -> Value {
     let (status, body) =
         send_json(state, Method::GET, "/api/v1/evals/preflight", local, None).await;

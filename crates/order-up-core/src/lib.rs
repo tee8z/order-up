@@ -14,6 +14,7 @@ pub mod capacity;
 pub mod config;
 pub mod delivery;
 pub mod digest;
+pub mod dreams;
 pub mod error;
 pub mod evals;
 pub mod flow_map;

@@ -508,6 +508,10 @@ pub struct SkillConsolidateSummary {
     pub latest_run_updated: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_run_pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_checked_unix: Option<i64>,
 }
 
 /// Response payload for fast SQLite-only `GET /api/v1/schedule`.

@@ -264,6 +264,14 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads the persisted fleet-wide scheduled dreams sweep state inside a read-only snapshot.
+    pub async fn dreams_sweep_state(&self) -> Result<order_up_core::dreams::DreamsSweepState> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self.store.dreams_sweep_state(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads per-phase verification durations and skipped-phase rows inside a read-only snapshot.
     pub async fn list_phase_telemetry(
         &self,
