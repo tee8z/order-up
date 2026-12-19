@@ -2,10 +2,12 @@
 
 mod faults;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::AgentPolicy;
+use crate::fanout::{run_fanout, FanoutUnit, UnitOutcome};
 use crate::pipeline::review_prompt;
 
 const CORPUS: &str = include_str!("reviewer-eval.toml");
@@ -40,7 +43,7 @@ struct Corpus {
     cases: Vec<Case>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
     id: String,
@@ -51,7 +54,7 @@ struct Case {
     expected: Option<ExpectedFinding>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ExpectedFinding {
     severity: Severity,
@@ -60,7 +63,7 @@ struct ExpectedFinding {
     summary: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Severity {
     Major,
@@ -221,7 +224,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Reviewer {
     #[serde(skip)]
     inline_fixture: bool,
@@ -641,7 +644,7 @@ fn trial_to_record(
 
 /// Runs a baseline vs challenger reviewer eval against the embedded labeled-diff corpus.
 pub async fn execute_review_eval(
-    paseo: &dyn Paseo,
+    paseo: Arc<dyn Paseo>,
     params: &ReviewEvalParams,
     run_id: Option<String>,
     trigger_source: &str,
@@ -660,7 +663,7 @@ pub async fn execute_review_eval(
 }
 
 pub(crate) async fn execute_controller_review_eval(
-    paseo: &dyn Paseo,
+    paseo: Arc<dyn Paseo>,
     params: &ReviewEvalParams,
     run_id: String,
     config: &crate::config::ControllerConfig,
@@ -680,6 +683,46 @@ pub(crate) async fn execute_controller_review_eval(
         Some(&policy),
     )
     .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewerProfile {
+    Baseline,
+    Challenger,
+}
+
+impl ReviewerProfile {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Challenger => "challenger",
+        }
+    }
+
+    fn offset(self) -> usize {
+        match self {
+            Self::Baseline => 0,
+            Self::Challenger => 1,
+        }
+    }
+}
+
+struct TrialSpec {
+    case_idx: usize,
+    repeat: usize,
+    profile: ReviewerProfile,
+    case: Arc<Case>,
+    reviewer: Arc<Reviewer>,
+}
+
+struct TrialOutput {
+    case_idx: usize,
+    repeat: usize,
+    profile: ReviewerProfile,
+    base: String,
+    head: String,
+    trial: Trial,
+    completed_at: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -729,7 +772,7 @@ impl Suite {
 }
 
 async fn execute_suite(
-    paseo: &dyn Paseo,
+    paseo: Arc<dyn Paseo>,
     params: &ReviewEvalParams,
     run_id: Option<String>,
     trigger_source: &str,
@@ -786,65 +829,197 @@ async fn execute_suite(
     let mut baseline_summary = Summary::default();
     let mut challenger_summary = Summary::default();
     let mut cleanup_failed = false;
-    let mut baseline_first = true;
-    'cases: for case in &cases {
-        for repeat in 1..=params.repeats {
-            if cancel.is_cancelled() {
-                break 'cases;
+
+    if !cancel.is_cancelled() {
+        let baseline_arc = Arc::new(baseline.clone());
+        let challenger_arc = Arc::new(challenger.clone());
+        let mut units = Vec::with_capacity(cases.len() * params.repeats * 2);
+        for (case_idx, case) in cases.iter().enumerate() {
+            let case_arc = Arc::new(case.clone());
+            for repeat in 1..=params.repeats {
+                eprintln!("Reviewing {} (repeat {repeat}/{})", case.id, params.repeats);
+                let pair_base_idx = (case_idx * params.repeats + (repeat - 1)) * 2;
+                for (profile, reviewer_arc) in [
+                    (ReviewerProfile::Baseline, Arc::clone(&baseline_arc)),
+                    (ReviewerProfile::Challenger, Arc::clone(&challenger_arc)),
+                ] {
+                    let index = pair_base_idx + profile.offset();
+                    let key = format!("{}:r{repeat}:{}", case.id, profile.as_str());
+                    units.push(FanoutUnit::new(
+                        index,
+                        key,
+                        TrialSpec {
+                            case_idx,
+                            repeat,
+                            profile,
+                            case: Arc::clone(&case_arc),
+                            reviewer: reviewer_arc,
+                        },
+                    ));
+                }
             }
-            let base_checkout = Checkout::new(case)?;
-            let challenge_checkout = Checkout::new(case)?;
-            ensure!(
-                base_checkout.base == challenge_checkout.base
-                    && base_checkout.head == challenge_checkout.head,
-                "Reviewer checkouts differ for {}",
-                case.id
-            );
+        }
 
-            eprintln!("Reviewing {} (repeat {repeat}/{})", case.id, params.repeats);
-            let (base_trial, challenge_trial) = if baseline_first {
-                let first = run_trial(paseo, &baseline, case, &base_checkout, cancel).await;
-                let second = run_trial(paseo, &challenger, case, &challenge_checkout, cancel).await;
-                (first, second)
-            } else {
-                let first = run_trial(paseo, &challenger, case, &challenge_checkout, cancel).await;
-                let second = run_trial(paseo, &baseline, case, &base_checkout, cancel).await;
-                (second, first)
-            };
-            baseline_first = !baseline_first;
-            baseline_summary.record(case, &base_trial);
-            challenger_summary.record(case, &challenge_trial);
-            cleanup_failed |=
-                base_trial.cleanup_error.is_some() || challenge_trial.cleanup_error.is_some();
+        let cleanup_failed_on_cancel = Arc::new(AtomicBool::new(false));
+        let outcome = run_fanout(units, cancel.clone(), {
+            let paseo = Arc::clone(&paseo);
+            let cleanup_failed_on_cancel = Arc::clone(&cleanup_failed_on_cancel);
+            move |unit, unit_cancel| {
+                let paseo = Arc::clone(&paseo);
+                let cleanup_failed_on_cancel = Arc::clone(&cleanup_failed_on_cancel);
+                async move {
+                    if unit_cancel.is_cancelled() {
+                        return UnitOutcome::Cancelled;
+                    }
+                    let spec = unit.input;
+                    let case_for_checkout = Arc::clone(&spec.case);
+                    let checkout = match tokio::task::spawn_blocking(move || {
+                        Checkout::new(&case_for_checkout)
+                    })
+                    .await
+                    {
+                        Ok(Ok(checkout)) => checkout,
+                        Ok(Err(err)) => return UnitOutcome::Completed(Err(err)),
+                        Err(join_err) => {
+                            return UnitOutcome::Completed(Err(anyhow!(
+                                "Fixture setup task panicked: {join_err}"
+                            )))
+                        }
+                    };
+                    if unit_cancel.is_cancelled() {
+                        drop(checkout);
+                        return UnitOutcome::Cancelled;
+                    }
+                    let trial = run_trial(
+                        paseo.as_ref(),
+                        &spec.reviewer,
+                        &spec.case,
+                        &checkout,
+                        &unit_cancel,
+                    )
+                    .await;
+                    let base = checkout.base.clone();
+                    let head = checkout.head.clone();
+                    drop(checkout);
+                    if unit_cancel.is_cancelled() {
+                        if trial.cleanup_error.is_some() {
+                            cleanup_failed_on_cancel.store(true, Ordering::SeqCst);
+                        }
+                        return UnitOutcome::Cancelled;
+                    }
+                    let completed_at = format_utc_seconds(OffsetDateTime::now_utc());
+                    UnitOutcome::Completed(Ok(TrialOutput {
+                        case_idx: spec.case_idx,
+                        repeat: spec.repeat,
+                        profile: spec.profile,
+                        base,
+                        head,
+                        trial,
+                        completed_at,
+                    }))
+                }
+            }
+        })
+        .await;
 
-            let trial_stamp = format_utc_seconds(OffsetDateTime::now_utc());
-            trial_records.push(trial_to_record(
-                case,
-                repeat,
-                "baseline",
-                &baseline,
-                &base_trial,
-                &trial_stamp,
-            ));
-            trial_records.push(trial_to_record(
-                case,
-                repeat,
-                "challenger",
-                &challenger,
-                &challenge_trial,
-                &trial_stamp,
-            ));
+        cleanup_failed |= cleanup_failed_on_cancel.load(Ordering::SeqCst);
 
-            comparisons.push(Comparison {
-                case: &case.id,
-                expected_finding: &case.expected,
-                path: &case.path,
-                base: base_checkout.base,
-                head: base_checkout.head,
-                repeat,
-                baseline: base_trial,
-                challenger: challenge_trial,
-            });
+        // `outcome.completed` is deterministically sorted by original `unit.index` ascending.
+        let mut pairs: BTreeMap<(usize, usize), (Option<TrialOutput>, Option<TrialOutput>)> =
+            BTreeMap::new();
+        for res in outcome.completed {
+            let trial_out = res.output?;
+            let entry = pairs
+                .entry((trial_out.case_idx, trial_out.repeat))
+                .or_default();
+            match trial_out.profile {
+                ReviewerProfile::Baseline => entry.0 = Some(trial_out),
+                ReviewerProfile::Challenger => entry.1 = Some(trial_out),
+            }
+        }
+
+        for ((case_idx, repeat), (base_opt, challenge_opt)) in pairs {
+            let case = &cases[case_idx];
+            if let Some(ref base_out) = base_opt {
+                baseline_summary.record(case, &base_out.trial);
+                cleanup_failed |= base_out.trial.cleanup_error.is_some();
+                trial_records.push(trial_to_record(
+                    case,
+                    repeat,
+                    "baseline",
+                    &baseline,
+                    &base_out.trial,
+                    &base_out.completed_at,
+                ));
+            }
+            if let Some(ref challenge_out) = challenge_opt {
+                challenger_summary.record(case, &challenge_out.trial);
+                cleanup_failed |= challenge_out.trial.cleanup_error.is_some();
+                trial_records.push(trial_to_record(
+                    case,
+                    repeat,
+                    "challenger",
+                    &challenger,
+                    &challenge_out.trial,
+                    &challenge_out.completed_at,
+                ));
+            }
+            match (base_opt, challenge_opt) {
+                (Some(base_out), Some(challenge_out)) => {
+                    ensure!(
+                        base_out.base == challenge_out.base && base_out.head == challenge_out.head,
+                        "Reviewer checkouts differ for {}",
+                        case.id
+                    );
+                    comparisons.push(Comparison {
+                        case: &case.id,
+                        expected_finding: &case.expected,
+                        path: &case.path,
+                        base: base_out.base,
+                        head: base_out.head,
+                        repeat,
+                        baseline: base_out.trial,
+                        challenger: challenge_out.trial,
+                    });
+                }
+                (Some(base_out), None) => {
+                    comparisons.push(Comparison {
+                        case: &case.id,
+                        expected_finding: &case.expected,
+                        path: &case.path,
+                        base: base_out.base,
+                        head: base_out.head,
+                        repeat,
+                        baseline: base_out.trial,
+                        challenger: Trial {
+                            elapsed_ms: 0,
+                            outcome: Outcome::Error {
+                                message: "Comparison interrupted before completion".to_owned(),
+                            },
+                            cleanup_error: None,
+                        },
+                    });
+                }
+                (None, Some(challenge_out)) => {
+                    comparisons.push(Comparison {
+                        case: &case.id,
+                        expected_finding: &case.expected,
+                        path: &case.path,
+                        base: challenge_out.base,
+                        head: challenge_out.head,
+                        repeat,
+                        baseline: Trial {
+                            elapsed_ms: 0,
+                            outcome: Outcome::Error {
+                                message: "Comparison interrupted before completion".to_owned(),
+                            },
+                            cleanup_error: None,
+                        },
+                        challenger: challenge_out.trial,
+                    });
+                }
+                (None, None) => {}
+            }
         }
     }
 
@@ -1057,10 +1232,10 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".paseo")))
         .context("Set PASEO_HOME or HOME to select a local Paseo daemon")?;
-    let paseo = PaseoCliClient::new(
+    let paseo: Arc<dyn Paseo> = Arc::new(PaseoCliClient::new(
         Arc::new(TokioCommandRunner::new()),
         PaseoConfig::new(home).with_cli_path("paseo"),
-    );
+    ));
 
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
@@ -1079,7 +1254,7 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
         case_id: only_case,
         challenger_instructions,
     };
-    let execution = execute_suite(&paseo, &params, None, "cli", &cancel, suite, None).await?;
+    let execution = execute_suite(paseo, &params, None, "cli", &cancel, suite, None).await?;
     signal_task.abort();
 
     if !no_save {
@@ -1227,6 +1402,429 @@ mod tests {
                 assert_eq!(case.kind, "defect");
                 assert!(case.expected.is_some());
             }
+        }
+    }
+
+    struct MockEvalPaseo {
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        block_until_cancelled: bool,
+        reverse_delay: bool,
+        launch_seq: Arc<std::sync::atomic::AtomicUsize>,
+        cwds: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        sessions: Arc<std::sync::Mutex<BTreeMap<(Uuid, Uuid), Uuid>>>,
+        workspaces: Arc<std::sync::Mutex<BTreeMap<PathBuf, String>>>,
+        projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, String>>>,
+        stopped_agents: Arc<std::sync::Mutex<Vec<Uuid>>>,
+        archived_agents: Arc<std::sync::Mutex<Vec<Uuid>>>,
+        archived_workspaces: Arc<std::sync::Mutex<Vec<String>>>,
+        deleted_projects: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl MockEvalPaseo {
+        fn new(barrier: Option<Arc<tokio::sync::Barrier>>) -> Self {
+            Self {
+                barrier,
+                in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                peak_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                block_until_cancelled: false,
+                reverse_delay: false,
+                launch_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cwds: Arc::new(std::sync::Mutex::new(Vec::new())),
+                sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                workspaces: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                stopped_agents: Arc::new(std::sync::Mutex::new(Vec::new())),
+                archived_agents: Arc::new(std::sync::Mutex::new(Vec::new())),
+                archived_workspaces: Arc::new(std::sync::Mutex::new(Vec::new())),
+                deleted_projects: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Paseo for MockEvalPaseo {
+        async fn providers(&self) -> order_up_adapters::AdapterResult<Vec<ProviderInfo>> {
+            Ok(serde_json::from_value(json!([
+                {
+                    "provider": "codex",
+                    "status": "available",
+                    "enabled": "Enabled",
+                    "defaultMode": "auto-review",
+                    "modes": "Default Permissions, Auto-review, Full Access"
+                },
+                {
+                    "provider": "claude",
+                    "status": "available",
+                    "enabled": "Enabled",
+                    "defaultMode": "plan",
+                    "modes": "Build, Plan"
+                }
+            ]))
+            .unwrap())
+        }
+        async fn provider_models(
+            &self,
+            _provider: &str,
+        ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::paseo::ProviderModel>>
+        {
+            Ok(Vec::new())
+        }
+        async fn inspect_agent(
+            &self,
+            _agent_id: Uuid,
+        ) -> order_up_adapters::AdapterResult<order_up_adapters::paseo::AgentInspection> {
+            Err(AdapterError::refused(None, "unused"))
+        }
+        async fn wait_provider_failure(
+            &self,
+            _agent_id: Uuid,
+        ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::paseo::ProviderFailure>>
+        {
+            Ok(None)
+        }
+        async fn stop_agent(&self, agent_id: Uuid) -> order_up_adapters::AdapterResult<()> {
+            self.stopped_agents.lock().unwrap().push(agent_id);
+            Ok(())
+        }
+        async fn stop_run(&self, _run_id: Uuid) -> order_up_adapters::AdapterResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn review_inventory(
+            &self,
+        ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::paseo::ReviewInventoryEntry>>
+        {
+            Ok(Vec::new())
+        }
+        async fn review_sessions(
+            &self,
+            run_id: Uuid,
+            session: Uuid,
+        ) -> order_up_adapters::AdapterResult<Vec<String>> {
+            let id = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&(run_id, session))
+                .copied();
+            Ok(id.into_iter().map(|u| u.to_string()).collect())
+        }
+        async fn find_coder(
+            &self,
+            _query: &order_up_adapters::paseo::FindSessionQuery,
+        ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::paseo::ObservedSession>>
+        {
+            Ok(None)
+        }
+        async fn observe_review(
+            &self,
+            _query: &order_up_adapters::paseo::ObserveReviewQuery,
+        ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::paseo::ObservedSession>>
+        {
+            Ok(None)
+        }
+        async fn agent_logs(
+            &self,
+            _agent_id: Uuid,
+            _tail: usize,
+        ) -> order_up_adapters::AdapterResult<order_up_adapters::paseo::AgentLogs> {
+            Err(AdapterError::refused(None, "unused"))
+        }
+        async fn launch_coder(
+            &self,
+            _req: &order_up_adapters::paseo::LaunchCoderRequest,
+        ) -> order_up_adapters::AdapterResult<Uuid> {
+            Err(AdapterError::refused(None, "unused"))
+        }
+        async fn archive_agent(&self, agent_id: Uuid) -> order_up_adapters::AdapterResult<()> {
+            self.archived_agents.lock().unwrap().push(agent_id);
+            Ok(())
+        }
+        async fn workspaces_for_cwd(
+            &self,
+            cwd: &Path,
+        ) -> order_up_adapters::AdapterResult<Vec<String>> {
+            Ok(self
+                .workspaces
+                .lock()
+                .unwrap()
+                .get(cwd)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+        async fn archive_workspace(
+            &self,
+            workspace_id: &str,
+        ) -> order_up_adapters::AdapterResult<()> {
+            self.archived_workspaces
+                .lock()
+                .unwrap()
+                .push(workspace_id.to_owned());
+            Ok(())
+        }
+        async fn projects_for_cwd(
+            &self,
+            cwd: &Path,
+        ) -> order_up_adapters::AdapterResult<Vec<String>> {
+            Ok(self
+                .projects
+                .lock()
+                .unwrap()
+                .get(cwd)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+        async fn delete_project(&self, project_id: &str) -> order_up_adapters::AdapterResult<()> {
+            self.deleted_projects
+                .lock()
+                .unwrap()
+                .push(project_id.to_owned());
+            Ok(())
+        }
+        async fn launch_structured_review(
+            &self,
+            req: &LaunchReviewRequest,
+        ) -> order_up_adapters::AdapterResult<serde_json::Value> {
+            let agent_id = Uuid::new_v4();
+            let seq = self.launch_seq.fetch_add(1, Ordering::SeqCst);
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert((req.run_id, req.session), agent_id);
+            self.workspaces
+                .lock()
+                .unwrap()
+                .insert(req.cwd.clone(), format!("wks-{seq}"));
+            self.projects
+                .lock()
+                .unwrap()
+                .insert(req.cwd.clone(), format!("prj-{seq}"));
+            self.cwds.lock().unwrap().push(req.cwd.clone());
+
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+
+            if let Some(ref barrier) = self.barrier {
+                barrier.wait().await;
+            }
+            if self.block_until_cancelled {
+                std::future::pending::<()>().await;
+            }
+
+            if self.reverse_delay {
+                // Make baseline slower than challenger and earlier-named cases slower than later ones.
+                let is_baseline = req.model == "base-model";
+                let delay_ms = if is_baseline { 50 } else { 5 } + (seq % 2) as u64 * 15;
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            Ok(json!({
+                "verdict": "pass",
+                "findings": [],
+                "test_integrity": {
+                    "weakened": false,
+                    "hardcoded_or_special_cased": false,
+                    "notes": ""
+                },
+                "within_task_scope": true
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn review_eval_runs_all_trials_concurrently_without_throttling() {
+        // FaultsV1 with filter "plan-omission" has 2 variants (control + fault) * 2 repeats * 2 reviewers = 8 trials.
+        let paseo = Arc::new(MockEvalPaseo::new(Some(Arc::new(
+            tokio::sync::Barrier::new(8),
+        ))));
+        let params = ReviewEvalParams {
+            baseline_provider: "codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 2,
+            case_id: Some("plan-omission".into()),
+            challenger_instructions: None,
+        };
+        let cancel = CancellationToken::new();
+        let exec = execute_suite(
+            paseo.clone(),
+            &params,
+            Some("eval-parallel".into()),
+            "test",
+            &cancel,
+            Suite::FaultsV1,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(paseo.peak_in_flight.load(Ordering::SeqCst), 8);
+        assert_eq!(exec.record.status, EvalRunStatus::Completed);
+        assert_eq!(exec.record.total_trials, 8);
+        assert!(!exec.had_errors);
+
+        let cwds = paseo.cwds.lock().unwrap().clone();
+        let unique_cwds: BTreeSet<_> = cwds.iter().collect();
+        assert_eq!(
+            unique_cwds.len(),
+            8,
+            "every trial must use an isolated checkout"
+        );
+        for cwd in &cwds {
+            assert!(
+                !cwd.exists(),
+                "temporary fixture checkout must be cleaned up"
+            );
+        }
+        assert_eq!(paseo.stopped_agents.lock().unwrap().len(), 0);
+        assert_eq!(paseo.archived_agents.lock().unwrap().len(), 8);
+        assert_eq!(paseo.archived_workspaces.lock().unwrap().len(), 8);
+        assert_eq!(paseo.deleted_projects.lock().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn review_eval_orders_report_deterministically_despite_reversed_completion() {
+        let mut mock = MockEvalPaseo::new(Some(Arc::new(tokio::sync::Barrier::new(8))));
+        mock.reverse_delay = true;
+        let paseo = Arc::new(mock);
+        let params = ReviewEvalParams {
+            baseline_provider: "codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 2,
+            case_id: Some("plan-omission".into()),
+            challenger_instructions: None,
+        };
+        let cancel = CancellationToken::new();
+        let exec = execute_suite(
+            paseo,
+            &params,
+            Some("eval-order".into()),
+            "test",
+            &cancel,
+            Suite::FaultsV1,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let comparisons = exec.report_json["comparisons"].as_array().unwrap();
+        let observed_pairs: Vec<(String, u64)> = comparisons
+            .iter()
+            .map(|c| {
+                (
+                    c["case"].as_str().unwrap().to_owned(),
+                    c["repeat"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed_pairs,
+            vec![
+                ("plan-omission-control".to_owned(), 1),
+                ("plan-omission-control".to_owned(), 2),
+                ("plan-omission".to_owned(), 1),
+                ("plan-omission".to_owned(), 2),
+            ]
+        );
+
+        let observed_trials: Vec<(String, i64, String)> = exec
+            .record
+            .trials
+            .iter()
+            .map(|t| (t.case_id.clone(), t.repeat_index, t.profile_id.clone()))
+            .collect();
+        assert_eq!(
+            observed_trials,
+            vec![
+                ("plan-omission-control".to_owned(), 1, "baseline".to_owned()),
+                (
+                    "plan-omission-control".to_owned(),
+                    1,
+                    "challenger".to_owned()
+                ),
+                ("plan-omission-control".to_owned(), 2, "baseline".to_owned()),
+                (
+                    "plan-omission-control".to_owned(),
+                    2,
+                    "challenger".to_owned()
+                ),
+                ("plan-omission".to_owned(), 1, "baseline".to_owned()),
+                ("plan-omission".to_owned(), 1, "challenger".to_owned()),
+                ("plan-omission".to_owned(), 2, "baseline".to_owned()),
+                ("plan-omission".to_owned(), 2, "challenger".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn review_eval_cancellation_tears_down_in_flight_trials_cleanly() {
+        // 2 variants * 1 repeat * 2 reviewers = 4 trials + 1 trigger task = barrier of 5.
+        let barrier = Arc::new(tokio::sync::Barrier::new(5));
+        let mut mock = MockEvalPaseo::new(Some(Arc::clone(&barrier)));
+        mock.block_until_cancelled = true;
+        let paseo = Arc::new(mock);
+
+        let cancel = CancellationToken::new();
+        let trigger_cancel = cancel.clone();
+        let trigger = tokio::spawn(async move {
+            barrier.wait().await;
+            trigger_cancel.cancel();
+        });
+
+        let params = ReviewEvalParams {
+            baseline_provider: "codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 1,
+            case_id: Some("plan-omission".into()),
+            challenger_instructions: None,
+        };
+        let exec = execute_suite(
+            paseo.clone(),
+            &params,
+            Some("eval-cancel".into()),
+            "test",
+            &cancel,
+            Suite::FaultsV1,
+            None,
+        )
+        .await
+        .unwrap();
+        trigger.await.unwrap();
+
+        assert_eq!(exec.record.status, EvalRunStatus::Cancelled);
+        assert_eq!(exec.report_json["interrupted"], json!(true));
+        assert!(exec.had_errors);
+        assert_eq!(
+            paseo.stopped_agents.lock().unwrap().len(),
+            4,
+            "every cancelled trial must stop its in-flight Paseo agent"
+        );
+        assert_eq!(
+            paseo.archived_agents.lock().unwrap().len(),
+            4,
+            "every cancelled trial must archive its Paseo agent"
+        );
+        assert_eq!(
+            paseo.archived_workspaces.lock().unwrap().len(),
+            4,
+            "every cancelled trial must archive its Paseo workspace"
+        );
+        assert_eq!(
+            paseo.deleted_projects.lock().unwrap().len(),
+            4,
+            "every cancelled trial must delete its ephemeral Paseo project"
+        );
+        for cwd in paseo.cwds.lock().unwrap().iter() {
+            assert!(!cwd.exists(), "cancelled trial checkout must be removed");
         }
     }
 }

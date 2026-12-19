@@ -4086,7 +4086,7 @@ impl Controller {
                     let worker = tokio::spawn(async move {
                         let cancel = CancellationToken::new();
                         crate::reviewer_eval::execute_controller_review_eval(
-                            worker_controller.deps.paseo.as_ref(),
+                            Arc::clone(&worker_controller.deps.paseo),
                             &params,
                             worker_run_id,
                             worker_controller.config(),
