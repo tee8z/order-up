@@ -450,6 +450,7 @@ impl Tracker for MockTracker {
 enum CoderBehavior {
     AddFeatureAndTest,
     AddMultiDomainFiles,
+    AddRoutineUpkeepFiles,
     RemoveExistingTest,
     ModifyProtectedPath,
     UpdateSkillsAndAgents,
@@ -749,6 +750,24 @@ fn mul_test() {{
                     std::fs::write(
                         req.cwd.join("tests/auth_test.rs"),
                         "#[test]\nfn auth_works() { assert!(true); }\n",
+                    )
+                    .unwrap();
+                }
+                CoderBehavior::AddRoutineUpkeepFiles => {
+                    std::fs::write(
+                        req.cwd.join("README.md"),
+                        "# Demo\n\nBumped patch dependencies.\n",
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        req.cwd.join("src/worker.rs"),
+                        "pub fn worker_version() -> &'static str { \"0.1.1\" }\n",
+                    )
+                    .unwrap();
+                    std::fs::create_dir_all(req.cwd.join("tests")).unwrap();
+                    std::fs::write(
+                        req.cwd.join("tests/unit_test.rs"),
+                        "#[test]\nfn upkeep_ok() { assert_eq!(2 + 2, 4); }\n",
                     )
                     .unwrap();
                 }
@@ -15616,37 +15635,6 @@ async fn review_fanout_runs_parallel_specialists_and_synthesizes_blocker_escalat
     )
     .await;
 
-    // Primary review returns pass; one of the 3 parallel specialists flags a blocker.
-    // Synchronize so all 4 launch concurrently and the 3 passing reviewers return
-    // before the security specialist's `escalate` triggers early promotion.
-    let barrier = Arc::new(tokio::sync::Barrier::new(4));
-    let passing_done = Arc::new(AtomicUsize::new(0));
-    let release_escalate = Arc::new(tokio::sync::Notify::new());
-    {
-        let barrier = Arc::clone(&barrier);
-        let passing_done = Arc::clone(&passing_done);
-        let release_escalate = Arc::clone(&release_escalate);
-        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
-            let barrier = Arc::clone(&barrier);
-            let passing_done = Arc::clone(&passing_done);
-            let release_escalate = Arc::clone(&release_escalate);
-            Box::pin(async move {
-                barrier.wait().await;
-                if req.role == "review_specialist:security" {
-                    if passing_done.load(Ordering::SeqCst) < 3 {
-                        release_escalate.notified().await;
-                    }
-                    // Yield briefly so the controller's JoinSet drains the 3 passing
-                    // completions before the escalating specialist lands.
-                    tokio::task::yield_now().await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                } else if passing_done.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
-                    release_escalate.notify_waiters();
-                }
-                None
-            })
-        }));
-    }
     h.paseo.set_role_verdict(
         "review",
         json!({
@@ -15696,6 +15684,64 @@ async fn review_fanout_runs_parallel_specialists_and_synthesizes_blocker_escalat
         .await
         .unwrap();
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Primary review returns pass; one of the 3 parallel specialists flags a blocker.
+    // Synchronize deterministically so all 4 launch concurrently and the 3 passing
+    // reviewers finalize `status == "done"` in `run_worker_sessions` before the
+    // security specialist's `escalate` triggers early promotion.
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let (passing_tx, passing_rx) = tokio::sync::watch::channel(0usize);
+    let db_read = h.db.read_handle();
+    let run_id_for_hook = run_id.clone();
+    {
+        let barrier = Arc::clone(&barrier);
+        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            let barrier = Arc::clone(&barrier);
+            let passing_tx = passing_tx.clone();
+            let mut passing_rx = passing_rx.clone();
+            let db_read = db_read.clone();
+            let run_id_for_hook = run_id_for_hook.clone();
+            Box::pin(async move {
+                barrier.wait().await;
+                if req.role == "review_specialist:security" {
+                    passing_rx
+                        .wait_for(|&count| count == 3)
+                        .await
+                        .expect("passing reviewers must signal completion");
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let sessions = db_read
+                                .run_worker_sessions(&run_id_for_hook)
+                                .await
+                                .unwrap_or_default();
+                            let done_count = [
+                                "review",
+                                "review_specialist:migrations",
+                                "review_specialist:test_integrity",
+                            ]
+                            .iter()
+                            .filter(|&&role| {
+                                sessions
+                                    .iter()
+                                    .any(|s| s.role == role && s.status == "done")
+                            })
+                            .count();
+                            if done_count == 3 {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("passing reviewers must record done worker sessions");
+                    tokio::task::yield_now().await;
+                } else {
+                    passing_tx.send_modify(|count| *count += 1);
+                }
+                None
+            })
+        }));
+    }
 
     let (stage, _summary) = run_until_stage(&h, &run_id, "needs_you", 16).await;
     assert_eq!(stage, "needs_you");
@@ -16708,29 +16754,6 @@ async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
         },
     )
     .await;
-    let primary_done = Arc::new(AtomicBool::new(false));
-    let primary_notify = Arc::new(tokio::sync::Notify::new());
-    {
-        let primary_done = Arc::clone(&primary_done);
-        let primary_notify = Arc::clone(&primary_notify);
-        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
-            let primary_done = Arc::clone(&primary_done);
-            let primary_notify = Arc::clone(&primary_notify);
-            Box::pin(async move {
-                if req.role == "second-review" {
-                    if !primary_done.load(Ordering::SeqCst) {
-                        primary_notify.notified().await;
-                    }
-                    tokio::task::yield_now().await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                } else {
-                    primary_done.store(true, Ordering::SeqCst);
-                    primary_notify.notify_waiters();
-                }
-                None
-            })
-        }));
-    }
     h.paseo.set_role_verdict(
         "review",
         json!({
@@ -16754,6 +16777,46 @@ async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
         .await
         .unwrap();
     let id = queued["run_id"].as_str().unwrap();
+    let (primary_tx, primary_rx) = tokio::sync::watch::channel(false);
+    let db_read = h.db.read_handle();
+    let run_id_for_hook = id.to_owned();
+    {
+        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            let primary_tx = primary_tx.clone();
+            let mut primary_rx = primary_rx.clone();
+            let db_read = db_read.clone();
+            let run_id_for_hook = run_id_for_hook.clone();
+            Box::pin(async move {
+                if req.role == "second-review" {
+                    primary_rx
+                        .wait_for(|&done| done)
+                        .await
+                        .expect("primary reviewer must signal completion");
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let sessions = db_read
+                                .run_worker_sessions(&run_id_for_hook)
+                                .await
+                                .unwrap_or_default();
+                            if sessions
+                                .iter()
+                                .any(|s| s.role == "review" && s.status == "done")
+                            {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("primary reviewer must record done worker session");
+                    tokio::task::yield_now().await;
+                } else {
+                    let _ = primary_tx.send(true);
+                }
+                None
+            })
+        }));
+    }
     assert_eq!(
         run_until_stage(&h, id, "needs_you", 16).await.0,
         "needs_you"

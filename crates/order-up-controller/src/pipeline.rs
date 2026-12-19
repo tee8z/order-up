@@ -171,6 +171,7 @@ enum ReviewFanoutUnitInput {
 struct PrimaryReviewUnitSuccess {
     parsed: order_up_adapters::paseo::ReviewVerdict,
     decision: String,
+    agent_id: Option<Uuid>,
 }
 
 struct SecondReviewUnitSuccess {
@@ -186,13 +187,6 @@ enum ReviewFanoutUnitOutput {
     Specialist(crate::review_fanout::SpecialistOutcome),
 }
 
-fn is_mechanical_upkeep_task(run: &RunRow) -> bool {
-    matches!(
-        run_task_kind(run.task_spec.as_deref()).as_deref(),
-        Some("dependency-update" | "flaky-test")
-    )
-}
-
 fn task_spec_explicitly_enables_review_fanout(task_spec: Option<&str>) -> bool {
     let Some(raw) = task_spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -206,20 +200,59 @@ fn task_spec_explicitly_enables_review_fanout(task_spec: Option<&str>) -> bool {
         == Some(true)
 }
 
-fn should_run_review_specialists(
+fn review_fanout_is_pinned(
     run: &RunRow,
     fanout: &crate::review_fanout::ReviewFanoutPolicy,
 ) -> bool {
+    !fanout.lenses.is_empty()
+        || fanout.targets.iter().any(|t| t == &run.target_id)
+        || task_spec_explicitly_enables_review_fanout(run.task_spec.as_deref())
+}
+
+fn select_review_specialists(
+    run: &RunRow,
+    changed_paths: &[String],
+    fanout: &crate::review_fanout::ReviewFanoutPolicy,
+) -> Vec<crate::review_fanout::SpecialistAssignment> {
     if !fanout.enabled {
-        return false;
+        return Vec::new();
     }
-    if is_mechanical_upkeep_task(run)
-        && fanout.lenses.is_empty()
-        && !task_spec_explicitly_enables_review_fanout(run.task_spec.as_deref())
-    {
-        return false;
+    if !review_fanout_is_pinned(run, fanout) {
+        match run_task_kind(run.task_spec.as_deref()).as_deref() {
+            Some("dependency-update") => {
+                // On unpinned dependency updates, skip routine non-critical noise
+                // while still running Security and Migrations specialists whenever
+                // security- or migration-sensitive paths are touched.
+                let mut narrowed = fanout.clone();
+                narrowed.lenses = vec![
+                    crate::review_fanout::ReviewLens::Security,
+                    crate::review_fanout::ReviewLens::Migrations,
+                ];
+                return crate::review_fanout::route_review_specialists(
+                    &run.target_id,
+                    changed_paths,
+                    &narrowed,
+                );
+            }
+            Some("flaky-test") => {
+                // On unpinned flaky-test upkeep, preserve Security, Migrations,
+                // and TestIntegrity while skipping routine Concurrency noise.
+                let mut narrowed = fanout.clone();
+                narrowed.lenses = vec![
+                    crate::review_fanout::ReviewLens::Security,
+                    crate::review_fanout::ReviewLens::Migrations,
+                    crate::review_fanout::ReviewLens::TestIntegrity,
+                ];
+                return crate::review_fanout::route_review_specialists(
+                    &run.target_id,
+                    changed_paths,
+                    &narrowed,
+                );
+            }
+            _ => {}
+        }
     }
-    true
+    crate::review_fanout::route_review_specialists(&run.target_id, changed_paths, fanout)
 }
 
 fn specialist_triggers_escalation(outcome: &crate::review_fanout::SpecialistOutcome) -> bool {
@@ -6349,12 +6382,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // and matched domain specialists) and record upfront `running` sessions
         // before spawning so concurrent tasks never race on setup.
         let mut units: Vec<crate::fanout::FanoutUnit<ReviewFanoutUnitInput>> = Vec::new();
-        let mut upfront_sessions: Vec<(Uuid, String, String, String)> = vec![(
-            review_session,
-            "review".to_owned(),
-            plan.reviewer.provider.clone(),
-            plan.reviewer.model.clone(),
-        )];
+        let mut upfront_sessions: Vec<ActiveReviewSession> = vec![ActiveReviewSession {
+            session: review_session,
+            role: "review".to_owned(),
+            provider: plan.reviewer.provider.clone(),
+            model: plan.reviewer.model.clone(),
+        }];
         units.push(crate::fanout::FanoutUnit::new(
             0,
             "review",
@@ -6382,21 +6415,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 model: actor.model.clone(),
                 ..request.clone()
             };
-            upfront_sessions.push((
-                second_session,
-                "second-review".to_owned(),
-                actor.provider.clone(),
-                actor.model.clone(),
-            ));
+            let second_active = ActiveReviewSession {
+                session: second_session,
+                role: "second-review".to_owned(),
+                provider: actor.provider.clone(),
+                model: actor.model.clone(),
+            };
+            upfront_sessions.push(second_active.clone());
             active_sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(ActiveReviewSession {
-                    session: second_session,
-                    role: "second-review".to_owned(),
-                    provider: actor.provider.clone(),
-                    model: actor.model.clone(),
-                });
+                .push(second_active);
             let idx = units.len();
             units.push(crate::fanout::FanoutUnit::new(
                 idx,
@@ -6411,18 +6440,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         let specialist_started_stamp = format_utc_seconds(self.db.now());
         let mut diff_changed_paths: Option<Vec<String>> = None;
-        if should_run_review_specialists(run, &self.config.review_fanout) {
+        if self.config.review_fanout.enabled {
             let changed_paths = self
                 .git
                 .diff_name_only(repo, base, head)
                 .await
                 .unwrap_or_default();
             let fanout = &self.config.review_fanout;
-            let assignments = crate::review_fanout::route_review_specialists(
-                &run.target_id,
-                &changed_paths,
-                fanout,
-            );
+            let assignments = select_review_specialists(run, &changed_paths, fanout);
             if !assignments.is_empty() {
                 if let Ok(schema_bytes) =
                     serde_json::to_vec(&crate::review_fanout::specialist_output_schema())
@@ -6474,21 +6499,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             extra_env: Vec::new(),
                             workspace_id: review_workspace_id.clone(),
                         };
-                        upfront_sessions.push((
-                            sp_session,
-                            sp_role.clone(),
-                            plan.reviewer.provider.clone(),
-                            specialist_model.clone(),
-                        ));
+                        let sp_active = ActiveReviewSession {
+                            session: sp_session,
+                            role: sp_role.clone(),
+                            provider: plan.reviewer.provider.clone(),
+                            model: specialist_model.clone(),
+                        };
+                        upfront_sessions.push(sp_active.clone());
                         active_sessions
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .push(ActiveReviewSession {
-                                session: sp_session,
-                                role: sp_role.clone(),
-                                provider: plan.reviewer.provider.clone(),
-                                model: specialist_model.clone(),
-                            });
+                            .push(sp_active);
                         let idx = units.len();
                         units.push(crate::fanout::FanoutUnit::new(
                             idx,
@@ -6509,23 +6530,26 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Ok(FreshReviewOutcome::Cancelled);
         }
 
-        for (session, role, provider, model) in upfront_sessions {
+        for active in &upfront_sessions {
             let _ = self
                 .db
                 .record_worker_session(order_up_db::RecordWorkerSessionRequest {
                     run_id: run.id.clone(),
                     attempt: run.attempt,
-                    role,
-                    session_uuid: session.to_string(),
+                    role: active.role.clone(),
+                    session_uuid: active.session.to_string(),
                     agent_id: None,
                     workspace_id: review_workspace_id.clone(),
-                    provider,
-                    model,
+                    provider: active.provider.clone(),
+                    model: active.model.clone(),
                     status: "running".to_owned(),
                     outcome: None,
                 })
                 .await;
         }
+
+        let session_states: Arc<Mutex<BTreeMap<Uuid, &'static str>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
 
         let fanout_outcome = crate::fanout::run_fanout_with_control(
             units,
@@ -6537,6 +6561,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let run_id_full = run.id.clone();
                 let attempt = run.attempt;
                 let ws_id = review_workspace_id.clone();
+                let session_states = Arc::clone(&session_states);
                 async move {
                     match unit.input {
                         ReviewFanoutUnitInput::Primary {
@@ -6564,6 +6589,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     "sibling_cancelled",
                                 )
                                 .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
                                 return crate::fanout::UnitOutcome::Cancelled;
                             };
                             let raw_verdict = match launch_res {
@@ -6605,6 +6634,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             "sibling_cancelled",
                                         )
                                         .await;
+                                        session_states
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(request.session, "cancelled");
                                         return crate::fanout::UnitOutcome::Cancelled;
                                     };
                                     match recovered_res.ok().flatten() {
@@ -6613,6 +6646,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             ..
                                         }) => v,
                                         _ => {
+                                            if sibling_cancel.is_cancelled() {
+                                                stop_review_session(
+                                                    paseo.as_ref(),
+                                                    &db,
+                                                    &run_id_full,
+                                                    run_uuid,
+                                                    attempt,
+                                                    &request.role,
+                                                    request.session,
+                                                    ws_id.as_deref(),
+                                                    &request.provider,
+                                                    &request.model,
+                                                    "sibling_cancelled",
+                                                )
+                                                .await;
+                                                session_states
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(request.session, "cancelled");
+                                                return crate::fanout::UnitOutcome::Cancelled;
+                                            }
                                             let _ = db
                                                 .record_worker_session(
                                                     order_up_db::RecordWorkerSessionRequest {
@@ -6629,6 +6683,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                                     },
                                                 )
                                                 .await;
+                                            session_states
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .insert(request.session, "failed");
                                             return crate::fanout::UnitOutcome::Completed(
                                                 ReviewFanoutUnitOutput::Primary(Err(
                                                     launch_err.into()
@@ -6643,13 +6701,111 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 &[],
                                 has_owner_decisions,
                             ) {
-                                Ok((parsed, decision)) => crate::fanout::UnitOutcome::Completed(
-                                    ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
-                                        parsed,
-                                        decision,
-                                    })),
-                                ),
+                                Ok((parsed, decision)) => {
+                                    let review_agent_opt = tokio::select! {
+                                        biased;
+                                        _ = sibling_cancel.cancelled() => None,
+                                        ids = lookup_review_agent_ids(
+                                            paseo.as_ref(),
+                                            &run_id_full,
+                                            run_uuid,
+                                            request.session,
+                                        ) => Some(ids.into_iter().next()),
+                                    };
+                                    let Some(review_agent_id) = review_agent_opt else {
+                                        stop_review_session(
+                                            paseo.as_ref(),
+                                            &db,
+                                            &run_id_full,
+                                            run_uuid,
+                                            attempt,
+                                            &request.role,
+                                            request.session,
+                                            ws_id.as_deref(),
+                                            &request.provider,
+                                            &request.model,
+                                            "sibling_cancelled",
+                                        )
+                                        .await;
+                                        session_states
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(request.session, "cancelled");
+                                        return crate::fanout::UnitOutcome::Cancelled;
+                                    };
+                                    if sibling_cancel.is_cancelled() {
+                                        stop_review_session(
+                                            paseo.as_ref(),
+                                            &db,
+                                            &run_id_full,
+                                            run_uuid,
+                                            attempt,
+                                            &request.role,
+                                            request.session,
+                                            ws_id.as_deref(),
+                                            &request.provider,
+                                            &request.model,
+                                            "sibling_cancelled",
+                                        )
+                                        .await;
+                                        session_states
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(request.session, "cancelled");
+                                        return crate::fanout::UnitOutcome::Cancelled;
+                                    }
+                                    let _ = db
+                                        .record_worker_session(
+                                            order_up_db::RecordWorkerSessionRequest {
+                                                run_id: run_id_full,
+                                                attempt,
+                                                role: request.role,
+                                                session_uuid: request.session.to_string(),
+                                                agent_id: review_agent_id.map(|id| id.to_string()),
+                                                workspace_id: ws_id,
+                                                provider: request.provider,
+                                                model: request.model,
+                                                status: "done".to_owned(),
+                                                outcome: Some(decision.clone()),
+                                            },
+                                        )
+                                        .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "done");
+                                    crate::fanout::UnitOutcome::Completed(
+                                        ReviewFanoutUnitOutput::Primary(Ok(
+                                            PrimaryReviewUnitSuccess {
+                                                parsed,
+                                                decision,
+                                                agent_id: review_agent_id,
+                                            },
+                                        )),
+                                    )
+                                }
                                 Err(err) => {
+                                    if sibling_cancel.is_cancelled() {
+                                        stop_review_session(
+                                            paseo.as_ref(),
+                                            &db,
+                                            &run_id_full,
+                                            run_uuid,
+                                            attempt,
+                                            &request.role,
+                                            request.session,
+                                            ws_id.as_deref(),
+                                            &request.provider,
+                                            &request.model,
+                                            "sibling_cancelled",
+                                        )
+                                        .await;
+                                        session_states
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(request.session, "cancelled");
+                                        return crate::fanout::UnitOutcome::Cancelled;
+                                    }
                                     let _ = db
                                         .record_worker_session(
                                             order_up_db::RecordWorkerSessionRequest {
@@ -6666,6 +6822,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             },
                                         )
                                         .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "failed");
                                     crate::fanout::UnitOutcome::Completed(
                                         ReviewFanoutUnitOutput::Primary(Err(err.into())),
                                     )
@@ -6697,11 +6857,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     "sibling_cancelled",
                                 )
                                 .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
                                 return crate::fanout::UnitOutcome::Cancelled;
                             };
                             let raw = match launch_res {
                                 Ok(v) => v,
                                 Err(err) => {
+                                    if sibling_cancel.is_cancelled() {
+                                        stop_review_session(
+                                            paseo.as_ref(),
+                                            &db,
+                                            &run_id_full,
+                                            run_uuid,
+                                            attempt,
+                                            &request.role,
+                                            request.session,
+                                            ws_id.as_deref(),
+                                            &actor.provider,
+                                            &actor.model,
+                                            "sibling_cancelled",
+                                        )
+                                        .await;
+                                        session_states
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(request.session, "cancelled");
+                                        return crate::fanout::UnitOutcome::Cancelled;
+                                    }
                                     let _ = db
                                         .record_worker_session(
                                             order_up_db::RecordWorkerSessionRequest {
@@ -6718,6 +6903,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             },
                                         )
                                         .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "failed");
                                     return crate::fanout::UnitOutcome::Completed(
                                         ReviewFanoutUnitOutput::Second(Err(err.into())),
                                     );
@@ -6730,6 +6919,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             ) {
                                 Ok(pair) => pair,
                                 Err(err) => {
+                                    if sibling_cancel.is_cancelled() {
+                                        stop_review_session(
+                                            paseo.as_ref(),
+                                            &db,
+                                            &run_id_full,
+                                            run_uuid,
+                                            attempt,
+                                            &request.role,
+                                            request.session,
+                                            ws_id.as_deref(),
+                                            &actor.provider,
+                                            &actor.model,
+                                            "sibling_cancelled",
+                                        )
+                                        .await;
+                                        session_states
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(request.session, "cancelled");
+                                        return crate::fanout::UnitOutcome::Cancelled;
+                                    }
                                     let _ = db
                                         .record_worker_session(
                                             order_up_db::RecordWorkerSessionRequest {
@@ -6746,20 +6956,67 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             },
                                         )
                                         .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "failed");
                                     return crate::fanout::UnitOutcome::Completed(
                                         ReviewFanoutUnitOutput::Second(Err(err.into())),
                                     );
                                 }
                             };
-                            let second_agent_id = lookup_review_agent_ids(
-                                paseo.as_ref(),
-                                &run_id_full,
-                                run_uuid,
-                                request.session,
-                            )
-                            .await
-                            .into_iter()
-                            .next();
+                            let second_agent_opt = tokio::select! {
+                                biased;
+                                _ = sibling_cancel.cancelled() => None,
+                                ids = lookup_review_agent_ids(
+                                    paseo.as_ref(),
+                                    &run_id_full,
+                                    run_uuid,
+                                    request.session,
+                                ) => Some(ids.into_iter().next()),
+                            };
+                            let Some(second_agent_id) = second_agent_opt else {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &actor.provider,
+                                    &actor.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            };
+                            if sibling_cancel.is_cancelled() {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &actor.provider,
+                                    &actor.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            }
                             let _ = db
                                 .record_worker_session(order_up_db::RecordWorkerSessionRequest {
                                     run_id: run_id_full,
@@ -6774,6 +7031,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     outcome: Some(outcome.clone()),
                                 })
                                 .await;
+                            session_states
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(request.session, "done");
                             crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(
                                 Ok(SecondReviewUnitSuccess {
                                     actor,
@@ -6790,6 +7051,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         } => {
                             let t0 = Instant::now();
                             if let Some(err) = schema_write_error {
+                                if sibling_cancel.is_cancelled() {
+                                    stop_review_session(
+                                        paseo.as_ref(),
+                                        &db,
+                                        &run_id_full,
+                                        run_uuid,
+                                        attempt,
+                                        &request.role,
+                                        request.session,
+                                        ws_id.as_deref(),
+                                        &request.provider,
+                                        &request.model,
+                                        "sibling_cancelled",
+                                    )
+                                    .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "cancelled");
+                                    return crate::fanout::UnitOutcome::Cancelled;
+                                }
                                 let _ = db
                                     .record_worker_session(
                                         order_up_db::RecordWorkerSessionRequest {
@@ -6806,6 +7088,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         },
                                     )
                                     .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "failed");
                                 return crate::fanout::UnitOutcome::Completed(
                                     ReviewFanoutUnitOutput::Specialist(
                                         crate::review_fanout::SpecialistOutcome {
@@ -6844,26 +7130,96 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     "sibling_cancelled",
                                 )
                                 .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
                                 return crate::fanout::UnitOutcome::Cancelled;
                             };
                             let elapsed_ms = t0.elapsed().as_millis();
-                            let sp_agent_id = lookup_review_agent_ids(
-                                paseo.as_ref(),
-                                &run_id_full,
-                                run_uuid,
-                                request.session,
-                            )
-                            .await
-                            .into_iter()
-                            .next();
-                            let usage = match sp_agent_id {
-                                Some(agent_id) => paseo
-                                    .capture_session_telemetry(agent_id)
-                                    .await
-                                    .ok()
-                                    .and_then(|(u, _)| u),
-                                None => None,
+                            let sp_agent_opt = tokio::select! {
+                                biased;
+                                _ = sibling_cancel.cancelled() => None,
+                                ids = lookup_review_agent_ids(
+                                    paseo.as_ref(),
+                                    &run_id_full,
+                                    run_uuid,
+                                    request.session,
+                                ) => Some(ids.into_iter().next()),
                             };
+                            let Some(sp_agent_id) = sp_agent_opt else {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &request.provider,
+                                    &request.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            };
+                            let usage_opt = match sp_agent_id {
+                                Some(agent_id) => tokio::select! {
+                                    biased;
+                                    _ = sibling_cancel.cancelled() => None,
+                                    res = paseo.capture_session_telemetry(agent_id) => {
+                                        Some(res.ok().and_then(|(u, _)| u))
+                                    }
+                                },
+                                None => Some(None),
+                            };
+                            let Some(usage) = usage_opt else {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &request.provider,
+                                    &request.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            };
+                            if sibling_cancel.is_cancelled() {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &request.provider,
+                                    &request.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                session_states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(request.session, "cancelled");
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            }
 
                             let sp_outcome = match launch_res.and_then(|raw| {
                                 crate::review_fanout::parse_specialist_verdict(&raw).map_err(|e| {
@@ -6887,6 +7243,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             },
                                         )
                                         .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "done");
                                     crate::review_fanout::SpecialistOutcome {
                                         lens: assignment.lens,
                                         provider: request.provider,
@@ -6917,6 +7277,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             },
                                         )
                                         .await;
+                                    session_states
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(request.session, "failed");
                                     crate::review_fanout::SpecialistOutcome {
                                         lens: assignment.lens,
                                         provider: request.provider,
@@ -6950,6 +7314,141 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             },
         )
         .await;
+
+        // Reconcile every upfront `running` worker session before any early return
+        // (`cancel`, `owner_decisions` drift, `Second` error/panic, teardown timeout,
+        // or completion raced with `PromoteEarly`) so no row remains stuck in `running`
+        // or diverges from `cancelled_keys`.
+        let recorded_states = session_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let cancelled_key_set: BTreeSet<&str> = fanout_outcome
+            .cancelled_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let cancel_reason = if cancel.is_cancelled() {
+            "cancelled"
+        } else {
+            "sibling_cancelled"
+        };
+        for active in &upfront_sessions {
+            let recorded = recorded_states.get(&active.session).copied();
+            if cancelled_key_set.contains(active.role.as_str()) {
+                if cancel.is_cancelled() || fanout_outcome.promoted_early {
+                    if recorded != Some("cancelled") {
+                        if recorded.is_none() {
+                            if tokio::time::timeout(
+                                crate::fanout::DEFAULT_TEARDOWN_GRACE,
+                                stop_review_session(
+                                    self.paseo.as_ref(),
+                                    &self.db,
+                                    &run.id,
+                                    run_uuid,
+                                    run.attempt,
+                                    &active.role,
+                                    active.session,
+                                    review_workspace_id.as_deref(),
+                                    &active.provider,
+                                    &active.model,
+                                    cancel_reason,
+                                ),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ = self
+                                    .db
+                                    .record_worker_session(
+                                        order_up_db::RecordWorkerSessionRequest {
+                                            run_id: run.id.clone(),
+                                            attempt: run.attempt,
+                                            role: active.role.clone(),
+                                            session_uuid: active.session.to_string(),
+                                            agent_id: None,
+                                            workspace_id: review_workspace_id.clone(),
+                                            provider: active.provider.clone(),
+                                            model: active.model.clone(),
+                                            status: "cancelled".to_owned(),
+                                            outcome: Some(cancel_reason.to_owned()),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        } else {
+                            // Task wrote `"done"` or `"failed"` just before `PromoteEarly`
+                            // or parent cancellation dropped its completion; align DB row
+                            // with `cancelled_keys`.
+                            let _ = self
+                                .db
+                                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                                    run_id: run.id.clone(),
+                                    attempt: run.attempt,
+                                    role: active.role.clone(),
+                                    session_uuid: active.session.to_string(),
+                                    agent_id: None,
+                                    workspace_id: review_workspace_id.clone(),
+                                    provider: active.provider.clone(),
+                                    model: active.model.clone(),
+                                    status: "cancelled".to_owned(),
+                                    outcome: Some(cancel_reason.to_owned()),
+                                })
+                                .await;
+                        }
+                    }
+                } else if recorded != Some("failed") {
+                    // Unit did not produce a completion without cancellation or early
+                    // promotion (e.g. task panic): best-effort stop any agent and mark failed.
+                    let agent_ids = tokio::time::timeout(
+                        crate::fanout::DEFAULT_TEARDOWN_GRACE,
+                        lookup_review_agent_ids(
+                            self.paseo.as_ref(),
+                            &run.id,
+                            run_uuid,
+                            active.session,
+                        ),
+                    )
+                    .await
+                    .unwrap_or_default();
+                    for aid in &agent_ids {
+                        let _ = self.paseo.stop_agent(*aid).await;
+                        let _ = self.paseo.archive_agent(*aid).await;
+                    }
+                    let _ = self
+                        .db
+                        .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                            run_id: run.id.clone(),
+                            attempt: run.attempt,
+                            role: active.role.clone(),
+                            session_uuid: active.session.to_string(),
+                            agent_id: agent_ids.iter().next().map(ToString::to_string),
+                            workspace_id: review_workspace_id.clone(),
+                            provider: active.provider.clone(),
+                            model: active.model.clone(),
+                            status: "failed".to_owned(),
+                            outcome: Some("task_failed".to_owned()),
+                        })
+                        .await;
+                }
+            } else if recorded.is_none() {
+                let _ = self
+                    .db
+                    .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        role: active.role.clone(),
+                        session_uuid: active.session.to_string(),
+                        agent_id: None,
+                        workspace_id: review_workspace_id.clone(),
+                        provider: active.provider.clone(),
+                        model: active.model.clone(),
+                        status: "done".to_owned(),
+                        outcome: None,
+                    })
+                    .await;
+            }
+        }
 
         if cancel.is_cancelled() {
             return Ok(FreshReviewOutcome::Cancelled);
@@ -7019,6 +7518,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         let primary_completed = matches!(primary_out, Some(Ok(_)));
+        let primary_agent_id = match &primary_out {
+            Some(Ok(primary_res)) => primary_res.agent_id,
+            _ => None,
+        };
         let (mut parsed, decision, primary, second_record, synthesis_report) = match primary_out {
             Some(Ok(primary_res)) => {
                 let mut parsed = primary_res.parsed;
@@ -7066,6 +7569,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             );
                         }
                     }
+                } else if plan.second.is_some() && !fanout_outcome.promoted_early {
+                    bail!("Second-opinion review task did not complete.");
                 }
                 let synthesis_report = if !specialist_outcomes.is_empty() {
                     let (merged, final_dec, report) =
@@ -7088,12 +7593,26 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             None if !fanout_outcome.promoted_early => {
                 bail!("Primary review task did not complete.");
             }
-            _ => {
-                // Early promotion triggered by `second-review` or a `specialist` before
-                // primary completed. Keep `primary.decision = "cancelled"` so pairing
-                // metrics never attribute the escalation to the cancelled primary, and
-                // omit `second_review.overlap` when primary did not finish.
-                let primary = json!({"decision": "cancelled", "findings": []});
+            primary_non_ok => {
+                // Early promotion triggered by `second-review` or a `specialist` without
+                // a successful primary verdict. Keep `primary.decision` as `"error"` when
+                // primary failed or `"cancelled"` when cancelled so pairing metrics never
+                // attribute the escalation to primary, and omit `second_review.overlap`.
+                let (primary_decision, fallback_notes) = match primary_non_ok {
+                    Some(Err(primary_err)) => {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            err = %primary_err,
+                            "ignoring primary review error after early escalation promotion"
+                        );
+                        ("error", "Primary review errored before early escalation.")
+                    }
+                    _ => (
+                        "cancelled",
+                        "Primary review cancelled after early escalation.",
+                    ),
+                };
+                let primary = json!({"decision": primary_decision, "findings": []});
                 let mut second_record = None;
                 let (mut parsed, mut decision) = match second_out {
                     Some(Ok(second_res)) => {
@@ -7108,24 +7627,32 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         }));
                         (second_res.parsed, second_res.decision)
                     }
-                    _ => (
-                        order_up_adapters::paseo::ReviewVerdict {
-                            verdict: "escalate".to_owned(),
-                            findings: Vec::new(),
-                            test_integrity: order_up_adapters::paseo::TestIntegrity {
-                                weakened: false,
-                                hardcoded_or_special_cased: false,
-                                notes: "Primary review cancelled after early escalation."
-                                    .to_owned(),
+                    other_second => {
+                        if let Some(Err(second_err)) = other_second {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                err = %second_err,
+                                "ignoring second-review error after early escalation promotion"
+                            );
+                        }
+                        (
+                            order_up_adapters::paseo::ReviewVerdict {
+                                verdict: "escalate".to_owned(),
+                                findings: Vec::new(),
+                                test_integrity: order_up_adapters::paseo::TestIntegrity {
+                                    weakened: false,
+                                    hardcoded_or_special_cased: false,
+                                    notes: fallback_notes.to_owned(),
+                                },
+                                within_task_scope: true,
+                                decisions_honored: None,
+                                assumptions: Vec::new(),
+                                browser_criteria: None,
+                                efficiency: None,
                             },
-                            within_task_scope: true,
-                            decisions_honored: None,
-                            assumptions: Vec::new(),
-                            browser_criteria: None,
-                            efficiency: None,
-                        },
-                        "cancelled".to_owned(),
-                    ),
+                            primary_decision.to_owned(),
+                        )
+                    }
                 };
                 let synthesis_report = if !specialist_outcomes.is_empty() {
                     let (merged, final_dec, report) =
@@ -7149,30 +7676,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         };
 
         // Best-effort capture of the primary reviewer session's own token usage & churn
-        // when primary completed normally (if primary was cancelled on early escalation,
-        // `stop_review_session` already recorded its `cancelled` status).
+        // when primary completed normally (its `run_worker_sessions` terminal status was
+        // already recorded inside the fan-out task).
         let reviewer_telemetry = if primary_completed {
-            let review_agent_id =
-                lookup_review_agent_ids(self.paseo.as_ref(), &run.id, run_uuid, review_session)
-                    .await
-                    .into_iter()
-                    .next();
-            let _ = self
-                .db
-                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    role: "review".to_owned(),
-                    session_uuid: review_session.to_string(),
-                    agent_id: review_agent_id.map(|id| id.to_string()),
-                    workspace_id: review_workspace_id,
-                    provider: plan.reviewer.provider.clone(),
-                    model: plan.reviewer.model.clone(),
-                    status: "done".to_owned(),
-                    outcome: Some(decision.clone()),
-                })
-                .await;
-            let telemetry = match review_agent_id {
+            let telemetry = match primary_agent_id {
                 Some(rev_agent_id) => self
                     .paseo
                     .capture_session_telemetry(rev_agent_id)
@@ -9693,17 +10200,53 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
-    fn should_run_review_specialists_skips_mechanical_upkeep_unless_explicitly_pinned() {
+    fn select_review_specialists_gates_upkeep_by_paths_and_pins() {
+        use crate::review_fanout::ReviewLens;
+
         let disabled = crate::review_fanout::ReviewFanoutPolicy::default();
         let enabled = crate::review_fanout::ReviewFanoutPolicy {
             enabled: true,
+            min_changed_files: 3,
+            max_specialists: 3,
             ..crate::review_fanout::ReviewFanoutPolicy::default()
         };
         let pinned_lenses = crate::review_fanout::ReviewFanoutPolicy {
             enabled: true,
-            lenses: vec![crate::review_fanout::ReviewLens::Security],
+            min_changed_files: 3,
+            max_specialists: 3,
+            lenses: vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity],
             ..crate::review_fanout::ReviewFanoutPolicy::default()
         };
+        let pinned_target = crate::review_fanout::ReviewFanoutPolicy {
+            enabled: true,
+            min_changed_files: 3,
+            max_specialists: 3,
+            targets: vec!["demo".to_owned()],
+            ..crate::review_fanout::ReviewFanoutPolicy::default()
+        };
+        let other_target = crate::review_fanout::ReviewFanoutPolicy {
+            enabled: true,
+            min_changed_files: 3,
+            max_specialists: 3,
+            targets: vec!["other".to_owned()],
+            ..crate::review_fanout::ReviewFanoutPolicy::default()
+        };
+
+        let routine_paths = vec![
+            "Cargo.toml".to_owned(),
+            "src/worker.rs".to_owned(),
+            "tests/unit_test.rs".to_owned(),
+        ];
+        let sensitive_paths = vec![
+            "src/auth.rs".to_owned(),
+            "migrations/0002_tokens.sql".to_owned(),
+            "src/worker.rs".to_owned(),
+            "tests/auth_test.rs".to_owned(),
+        ];
+        let lenses_of =
+            |assignments: Vec<crate::review_fanout::SpecialistAssignment>| -> Vec<ReviewLens> {
+                assignments.into_iter().map(|a| a.lens).collect()
+            };
 
         let ordinary = test_run_with_task_spec(None);
         let implement = test_run_with_task_spec(Some(r#"{"inputs":{"kind":"implement"}}"#));
@@ -9715,17 +10258,94 @@ diff --git a/src/lib.rs b/src/lib.rs
             r#"{"inputs":{"kind":"dependency-update","review_fanout":true}}"#,
         ));
 
-        assert!(!should_run_review_specialists(&ordinary, &disabled));
-        assert!(should_run_review_specialists(&ordinary, &enabled));
-        assert!(should_run_review_specialists(&implement, &enabled));
-        assert!(should_run_review_specialists(&repair, &enabled));
+        assert!(select_review_specialists(&ordinary, &sensitive_paths, &disabled).is_empty());
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &ordinary,
+                &routine_paths,
+                &enabled
+            )),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &implement,
+                &routine_paths,
+                &enabled
+            )),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
+        assert_eq!(
+            lenses_of(select_review_specialists(&repair, &routine_paths, &enabled)),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
 
-        // Mechanical upkeep tasks skip specialists unless explicitly pinned/configured.
-        assert!(!should_run_review_specialists(&dep_update, &enabled));
-        assert!(!should_run_review_specialists(&flaky, &enabled));
-        assert!(should_run_review_specialists(&dep_update, &pinned_lenses));
-        assert!(should_run_review_specialists(&flaky, &pinned_lenses));
-        assert!(should_run_review_specialists(&dep_opted_in, &enabled));
+        // Unpinned dependency-update skips routine non-security/non-migration noise,
+        // but NEVER skips Security or Migrations when those paths are touched.
+        assert!(select_review_specialists(&dep_update, &routine_paths, &enabled).is_empty());
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &dep_update,
+                &sensitive_paths,
+                &enabled
+            )),
+            vec![ReviewLens::Security, ReviewLens::Migrations]
+        );
+
+        // Unpinned flaky-test preserves TestIntegrity (plus Security/Migrations) while
+        // skipping routine Concurrency noise.
+        assert_eq!(
+            lenses_of(select_review_specialists(&flaky, &routine_paths, &enabled)),
+            vec![ReviewLens::TestIntegrity]
+        );
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &flaky,
+                &sensitive_paths,
+                &enabled
+            )),
+            vec![
+                ReviewLens::Security,
+                ReviewLens::Migrations,
+                ReviewLens::TestIntegrity
+            ]
+        );
+
+        // Explicit pins (lenses, matching target, or task_spec.inputs.review_fanout=true)
+        // run all configured/matched lenses even on routine upkeep paths.
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &dep_update,
+                &routine_paths,
+                &pinned_lenses
+            )),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &dep_update,
+                &routine_paths,
+                &pinned_target
+            )),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &flaky,
+                &routine_paths,
+                &pinned_target
+            )),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
+        assert_eq!(
+            lenses_of(select_review_specialists(
+                &dep_opted_in,
+                &routine_paths,
+                &enabled
+            )),
+            vec![ReviewLens::Concurrency, ReviewLens::TestIntegrity]
+        );
+        assert!(select_review_specialists(&dep_update, &sensitive_paths, &other_target).is_empty());
     }
 
     #[test]
@@ -9753,18 +10373,21 @@ diff --git a/src/lib.rs b/src/lib.rs
             &ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
                 parsed: sample_verdict("pass"),
                 decision: "pass".to_owned(),
+                agent_id: None,
             }))
         ));
         assert!(!review_unit_triggers_early_escalation(
             &ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
                 parsed: sample_verdict("changes"),
                 decision: "changes".to_owned(),
+                agent_id: None,
             }))
         ));
         assert!(review_unit_triggers_early_escalation(
             &ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
                 parsed: sample_verdict("escalate"),
                 decision: "escalate".to_owned(),
+                agent_id: None,
             }))
         ));
         assert!(!review_unit_triggers_early_escalation(

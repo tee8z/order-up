@@ -250,6 +250,16 @@ async fn early_escalate_from_specialist_cancels_siblings_stops_agents_and_transi
         .unwrap();
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
 
+    // Seed an unrelated run's active review agent to verify cross-run stop isolation.
+    let unrelated_run_id = Uuid::new_v4();
+    let unrelated_session = Uuid::new_v4();
+    let unrelated_agent_id = Uuid::new_v4();
+    h.paseo
+        .review_agent_ids
+        .lock()
+        .unwrap()
+        .insert(unrelated_session, (unrelated_run_id, unrelated_agent_id));
+
     let (stage, summary) = tokio::time::timeout(
         Duration::from_secs(10),
         run_until_stage(&h, &run_id, "needs_you", 16),
@@ -263,7 +273,7 @@ async fn early_escalate_from_specialist_cancels_siblings_stops_agents_and_transi
     );
 
     // Every cancelled sibling's Paseo agent ID must have been stopped; the
-    // completed escalating specialist must NOT be stopped.
+    // completed escalating specialist and unrelated runs' agents must NOT be stopped.
     let role_agents = h.paseo.review_role_agent_ids.lock().unwrap().clone();
     let stopped = h.paseo.stopped_agents.lock().unwrap().clone();
     for cancelled_role in [
@@ -284,6 +294,10 @@ async fn early_escalate_from_specialist_cancels_siblings_stops_agents_and_transi
     assert!(
         !stopped.contains(security_aid),
         "completed escalating specialist should not be stopped"
+    );
+    assert!(
+        !stopped.contains(&unrelated_agent_id),
+        "unrelated run's active review agent must never be stopped by sibling cancellation; stopped={stopped:?}"
     );
 
     // Worker session rows must reflect `cancelled` for siblings and `done` for security.
@@ -484,9 +498,10 @@ async fn early_escalate_from_primary_cancels_second_and_specialists_without_over
 }
 
 #[tokio::test]
-async fn review_specialists_skipped_on_mechanical_upkeep_task_unless_pinned() {
+async fn review_specialists_skipped_on_routine_upkeep_unless_sensitive_or_pinned() {
+    // 1. Routine non-security/non-migration dependency-update skips unpinned specialists.
     let h = setup_harness_with_config(
-        CoderBehavior::AddMultiDomainFiles,
+        CoderBehavior::AddRoutineUpkeepFiles,
         MockVerifier::new(true),
         None,
         1,
@@ -511,7 +526,7 @@ async fn review_specialists_skipped_on_mechanical_upkeep_task_unless_pinned() {
             identifier: issue.identifier,
             title: "Bump dependency".to_owned(),
             instructions: "Update serde patch version.".to_owned(),
-            fingerprint: "dep-update-upkeep-1".to_owned(),
+            fingerprint: "dep-update-upkeep-routine-1".to_owned(),
             target_id: "demo".to_owned(),
             profile_hash: h.controller.config().load_registry().targets["demo"].digest(),
             stage_id: String::new(),
@@ -532,7 +547,238 @@ async fn review_specialists_skipped_on_mechanical_upkeep_task_unless_pinned() {
     assert_eq!(
         h.paseo.review_prompts.lock().unwrap().len(),
         1,
-        "mechanical dependency-update task must skip unpinned review specialists"
+        "routine non-security dependency-update must skip unpinned review specialists"
+    );
+    close_writer(h.writer).await;
+
+    // 2. Unpinned dependency-update touching security/migration files MUST still run
+    //    Security and Migrations specialists (skipping only non-critical lenses).
+    let h_sec = setup_harness_with_config(
+        CoderBehavior::AddMultiDomainFiles,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.review_fanout = order_up_controller::ReviewFanoutPolicy {
+                enabled: true,
+                min_changed_files: 3,
+                max_specialists: 3,
+                ..order_up_controller::ReviewFanoutPolicy::default()
+            };
+        },
+    )
+    .await;
+    for role in ["review_specialist:security", "review_specialist:migrations"] {
+        h_sec.paseo.set_role_verdict(
+            role,
+            json!({
+                "verdict": "pass",
+                "summary": "Clean",
+                "findings": []
+            }),
+        );
+    }
+
+    let issue = h_sec.tracker.issues().await.unwrap().remove(0);
+    let inserted = h_sec
+        .db
+        .insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: issue.id,
+            identifier: issue.identifier,
+            title: "Bump auth dependency".to_owned(),
+            instructions: "Update auth crate and token schema.".to_owned(),
+            fingerprint: "dep-update-upkeep-security-1".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: h_sec.controller.config().load_registry().targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(json!({"inputs": {"kind": "dependency-update"}}).to_string()),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "queued".to_owned(),
+            initial_summary: "Queued security-touching dependency update.".to_owned(),
+        })
+        .await
+        .unwrap();
+    let run_id = inserted.run_id;
+
+    let (stage, summary) = run_until_stage(&h_sec, &run_id, "ready", 16).await;
+    assert_eq!(stage, "ready", "summary: {summary}");
+    let roles: std::collections::BTreeSet<String> = h_sec
+        .paseo
+        .review_role_agent_ids
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert!(roles.contains("review"), "roles={roles:?}");
+    assert!(
+        roles.contains("review_specialist:security"),
+        "security specialist must not be skipped on security-touching upkeep: roles={roles:?}"
+    );
+    assert!(
+        roles.contains("review_specialist:migrations"),
+        "migrations specialist must not be skipped on migration-touching upkeep: roles={roles:?}"
+    );
+    assert!(
+        !roles.contains("review_specialist:test_integrity"),
+        "non-critical test_integrity specialist should stay skipped on unpinned dependency-update: roles={roles:?}"
+    );
+    close_writer(h_sec.writer).await;
+
+    // 3. Explicit target pin (`review_fanout.targets`) runs all matched specialists even
+    //    on routine upkeep paths.
+    let h_pin = setup_harness_with_config(
+        CoderBehavior::AddRoutineUpkeepFiles,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.review_fanout = order_up_controller::ReviewFanoutPolicy {
+                enabled: true,
+                min_changed_files: 3,
+                max_specialists: 3,
+                targets: vec!["demo".to_owned()],
+                ..order_up_controller::ReviewFanoutPolicy::default()
+            };
+        },
+    )
+    .await;
+    for role in [
+        "review_specialist:concurrency",
+        "review_specialist:test_integrity",
+    ] {
+        h_pin.paseo.set_role_verdict(
+            role,
+            json!({
+                "verdict": "pass",
+                "summary": "Clean",
+                "findings": []
+            }),
+        );
+    }
+
+    let issue = h_pin.tracker.issues().await.unwrap().remove(0);
+    let inserted = h_pin
+        .db
+        .insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: issue.id,
+            identifier: issue.identifier,
+            title: "Pinned dependency bump".to_owned(),
+            instructions: "Update worker dependency.".to_owned(),
+            fingerprint: "dep-update-upkeep-pinned-1".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: h_pin.controller.config().load_registry().targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(json!({"inputs": {"kind": "dependency-update"}}).to_string()),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "queued".to_owned(),
+            initial_summary: "Queued target-pinned dependency update.".to_owned(),
+        })
+        .await
+        .unwrap();
+    let run_id = inserted.run_id;
+
+    let (stage, summary) = run_until_stage(&h_pin, &run_id, "ready", 16).await;
+    assert_eq!(stage, "ready", "summary: {summary}");
+    let roles: std::collections::BTreeSet<String> = h_pin
+        .paseo
+        .review_role_agent_ids
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert!(roles.contains("review"), "roles={roles:?}");
+    assert!(
+        roles.contains("review_specialist:concurrency"),
+        "target-pinned upkeep must run matched concurrency specialist: roles={roles:?}"
+    );
+    assert!(
+        roles.contains("review_specialist:test_integrity"),
+        "target-pinned upkeep must run matched test_integrity specialist: roles={roles:?}"
+    );
+    close_writer(h_pin.writer).await;
+}
+
+#[tokio::test]
+async fn mandatory_second_review_panic_fails_closed_and_reconciles_worker_sessions() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            let path = cfg.state.join("mixed.toml");
+            std::fs::write(&path, MIXED_POLICY).unwrap();
+            cfg.agents_policy_file = Some(path);
+        },
+    )
+    .await;
+
+    *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(|req| {
+        Box::pin(async move {
+            if req.role == "second-review" {
+                panic!("simulated mandatory second-review task panic");
+            }
+            None
+        })
+    }));
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "needs_you", 16).await;
+    assert_eq!(stage, "needs_you", "summary: {summary}");
+    assert!(
+        summary.contains("Second-opinion review task did not complete."),
+        "expected fail-closed second-review error in needs_you summary, got: {summary}"
+    );
+    assert!(
+        h.db.rounds_for_run_kind(&run_id, "review")
+            .await
+            .unwrap()
+            .is_empty(),
+        "panicked mandatory second-review must not record a passing review round"
+    );
+
+    // Neither primary nor panicked second-review may stay stuck in `running`.
+    let sessions =
+        h.db.read_handle()
+            .run_worker_sessions(&run_id)
+            .await
+            .unwrap();
+    let primary_row = sessions
+        .iter()
+        .find(|s| s.role == "review")
+        .expect("missing primary review worker session");
+    assert_eq!(primary_row.status, "done", "primary={primary_row:?}");
+    let second_row = sessions
+        .iter()
+        .find(|s| s.role == "second-review")
+        .expect("missing second-review worker session");
+    assert_eq!(second_row.status, "failed", "second={second_row:?}");
+    assert_eq!(second_row.outcome.as_deref(), Some("task_failed"));
+    assert!(
+        !sessions.iter().any(|s| s.status == "running"),
+        "no review worker session may stay stuck in running: {sessions:?}"
     );
 
     close_writer(h.writer).await;

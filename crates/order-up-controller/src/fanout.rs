@@ -567,4 +567,37 @@ mod tests {
             vec!["a".to_owned(), "b".to_owned()]
         );
     }
+
+    #[tokio::test]
+    async fn panicking_unit_is_omitted_from_completed_and_recorded_in_cancelled_keys() {
+        let barrier = Arc::new(Barrier::new(3));
+        let units = vec![
+            FanoutUnit::new(0, "primary", false),
+            FanoutUnit::new(1, "second-review", true),
+            FanoutUnit::new(2, "specialist:security", false),
+        ];
+
+        let outcome = run_fanout(units, CancellationToken::new(), |unit, _cancel| {
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                if unit.input {
+                    panic!("simulated panic in {}", unit.key);
+                }
+                UnitOutcome::Completed(format!("ok:{}", unit.key))
+            }
+        })
+        .await;
+
+        assert!(!outcome.promoted_early);
+        let completed_keys: Vec<&str> = outcome.completed.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(completed_keys, vec!["primary", "specialist:security"]);
+        let outputs: Vec<&str> = outcome
+            .completed
+            .iter()
+            .map(|r| r.output.as_str())
+            .collect();
+        assert_eq!(outputs, vec!["ok:primary", "ok:specialist:security"]);
+        assert_eq!(outcome.cancelled_keys, vec!["second-review".to_owned()]);
+    }
 }
