@@ -132,7 +132,16 @@ in
           fi
         '';
         postStart = ''
-          until [ -s /var/lib/lific/lific.db ]; do sleep 0.1; done
+          # Check again on watcher startup as well as filesystem events so
+          # a database written while the watch is being installed is seen.
+          if [ ! -s /var/lib/lific/lific.db ]; then
+            coproc dbwatch { exec ${pkgs.inotify-tools}/bin/inotifywait -m -e create,modify,moved_to /var/lib/lific 2>&1; }
+            watcher=$dbwatch_PID
+            trap 'kill "$watcher" 2>/dev/null || :; wait "$watcher" 2>/dev/null || :' EXIT
+            while [ ! -s /var/lib/lific/lific.db ]; do
+              IFS= read -r -u "''${dbwatch[0]}" _ || exit 1
+            done
+          fi
           touch /var/lib/lific/initialized
         '';
         script = ''
