@@ -18,9 +18,11 @@ rustPlatform.buildRustPackage {
       ../benchmarks/order-up-core
       ../crates
       ../kitchen/agents.toml
+      ../kitchen/kinds
       ../kitchen/projects.toml
       ../kitchen/prompts
       ../kitchen/review-schema.json
+      ../kitchen/tasks
       ../kitchen/types
       ../nix/order-up-audit-scan.sh
     ];
