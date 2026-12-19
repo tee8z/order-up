@@ -453,6 +453,109 @@ pub fn stop_shards(running: &mut [Child]) {
 
 const DEFAULT_VERIFIER_SCCACHE_SIZE: &str = "25G";
 const DEFAULT_VERIFIER_SCCACHE_IDLE_SECS: &str = "60";
+const DEFAULT_VERIFIER_DEBUG_INFO: &str = "line-tables-only";
+
+fn host_linux_cargo_target_env_prefix() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU")
+    } else {
+        None
+    }
+}
+
+fn find_executable_in_path(path_env: &str, name: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+    None
+}
+
+/// Apply compact debuginfo and fast host linker (`clang` + `mold`) defaults to
+/// a verifier stage environment without overriding explicit caller or stage
+/// configuration.
+///
+/// Precedence for host-target linking:
+/// 1. Explicit wrapper variables (`ORDER_UP_VERIFIER_LINKER` and `ORDER_UP_VERIFIER_MOLD`)
+/// 2. Container-provided target-scoped Cargo variables (`CARGO_TARGET_<HOST>_LINKER` / `_RUSTFLAGS`)
+/// 3. Auto-detected `clang` + `mold` on `PATH` (unless `ORDER_UP_VERIFIER_DISABLE_MOLD=1`)
+pub(crate) fn configure_verifier_rust_defaults_with_lookup<F>(
+    environment: &mut BTreeMap<String, String>,
+    target_prefix: Option<&str>,
+    mut lookup: F,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
+    let non_empty =
+        |val: Option<String>| val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+        environment.entry(key.into()).or_insert_with(|| {
+            non_empty(lookup(key)).unwrap_or_else(|| DEFAULT_VERIFIER_DEBUG_INFO.to_owned())
+        });
+    }
+    let Some(prefix) = target_prefix else {
+        return;
+    };
+    let linker_key = format!("{prefix}_LINKER");
+    let rustflags_key = format!("{prefix}_RUSTFLAGS");
+    let explicit_linker = non_empty(lookup("ORDER_UP_VERIFIER_LINKER"));
+    let explicit_mold = non_empty(lookup("ORDER_UP_VERIFIER_MOLD"));
+    if let (Some(linker), Some(mold)) = (explicit_linker, explicit_mold) {
+        environment.entry(linker_key).or_insert(linker);
+        environment
+            .entry(rustflags_key)
+            .or_insert_with(|| format!("-C link-arg=-fuse-ld={mold}"));
+        return;
+    }
+    let container_linker = non_empty(lookup(&linker_key));
+    let container_rustflags = non_empty(lookup(&rustflags_key));
+    if container_linker.is_some() || container_rustflags.is_some() {
+        if let Some(linker) = container_linker {
+            environment.entry(linker_key).or_insert(linker);
+        }
+        if let Some(rustflags) = container_rustflags {
+            environment.entry(rustflags_key).or_insert(rustflags);
+        }
+        return;
+    }
+    if non_empty(lookup("ORDER_UP_VERIFIER_DISABLE_MOLD")).as_deref() == Some("1") {
+        return;
+    }
+    if let Some(path_env) = environment
+        .get("PATH")
+        .cloned()
+        .or_else(|| non_empty(lookup("PATH")))
+    {
+        if let (Some(clang), Some(mold)) = (
+            find_executable_in_path(&path_env, "clang"),
+            find_executable_in_path(&path_env, "mold"),
+        ) {
+            environment
+                .entry(linker_key)
+                .or_insert_with(|| clang.to_string_lossy().into_owned());
+            environment
+                .entry(rustflags_key)
+                .or_insert_with(|| format!("-C link-arg=-fuse-ld={}", mold.display()));
+        }
+    }
+}
+
+pub(crate) fn configure_verifier_rust_defaults(environment: &mut BTreeMap<String, String>) {
+    configure_verifier_rust_defaults_with_lookup(
+        environment,
+        host_linux_cargo_target_env_prefix(),
+        |key| std::env::var(key).ok(),
+    );
+}
 
 /// Best-effort cleanup guard for a per-verifier isolated `sccache` daemon.
 struct SccacheServerGuard {
@@ -2063,6 +2166,7 @@ async fn verify_request_inner(
     for (k, v) in &options.extra_env {
         environment.insert(k.clone(), v.clone());
     }
+    configure_verifier_rust_defaults(&mut environment);
     if let Some(target_dir) = &seed_outcome.target_dir {
         environment.insert(
             "CARGO_TARGET_DIR".into(),
@@ -3432,6 +3536,132 @@ mod tests {
         .is_none());
         assert!(!env_long.contains_key("RUSTC_WRAPPER"));
         assert!(!env_long.contains_key("SCCACHE_SERVER_UDS"));
+    }
+
+    #[test]
+    fn configure_verifier_rust_defaults_applies_nix_mold_and_debug_defaults() {
+        let mut env = BTreeMap::new();
+        configure_verifier_rust_defaults_with_lookup(
+            &mut env,
+            Some("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU"),
+            |k| match k {
+                "ORDER_UP_VERIFIER_LINKER" => Some("/nix/store/clang/bin/clang".into()),
+                "ORDER_UP_VERIFIER_MOLD" => Some("/nix/store/mold/bin/mold".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            env.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str),
+            Some("line-tables-only")
+        );
+        assert_eq!(
+            env.get("CARGO_PROFILE_TEST_DEBUG").map(String::as_str),
+            Some("line-tables-only")
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER")
+                .map(String::as_str),
+            Some("/nix/store/clang/bin/clang")
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+                .map(String::as_str),
+            Some("-C link-arg=-fuse-ld=/nix/store/mold/bin/mold")
+        );
+
+        // Stage env override wins over verifier defaults.
+        let overridden = apply_stage_env(
+            &env,
+            &json!({ "env": { "CARGO_PROFILE_DEV_DEBUG": "0" } }),
+            4,
+        );
+        assert_eq!(
+            overridden
+                .get("CARGO_PROFILE_DEV_DEBUG")
+                .map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn configure_verifier_rust_defaults_forwards_container_target_linker_and_respects_existing() {
+        let mut env = BTreeMap::new();
+        env.insert("CARGO_PROFILE_TEST_DEBUG".into(), "0".into());
+        configure_verifier_rust_defaults_with_lookup(
+            &mut env,
+            Some("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU"),
+            |k| match k {
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER" => Some("clang".into()),
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS" => {
+                    Some("-C link-arg=-fuse-ld=mold".into())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(
+            env.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str),
+            Some("line-tables-only")
+        );
+        // Existing extra_env entry is preserved.
+        assert_eq!(
+            env.get("CARGO_PROFILE_TEST_DEBUG").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER")
+                .map(String::as_str),
+            Some("clang")
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+                .map(String::as_str),
+            Some("-C link-arg=-fuse-ld=mold")
+        );
+    }
+
+    #[test]
+    fn configure_verifier_rust_defaults_autodetects_clang_and_mold_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["clang", "mold"] {
+            let p = bin.join(tool);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        let canonical_clang = std::fs::canonicalize(bin.join("clang")).unwrap();
+        let canonical_mold = std::fs::canonicalize(bin.join("mold")).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".into(), bin.to_string_lossy().into_owned());
+        configure_verifier_rust_defaults_with_lookup(
+            &mut env,
+            Some("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU"),
+            |_| None,
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER")
+                .map(String::as_str),
+            Some(canonical_clang.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+                .map(String::as_str),
+            Some(format!("-C link-arg=-fuse-ld={}", canonical_mold.display()).as_str())
+        );
+
+        // Escape hatch disables auto-detection.
+        let mut disabled = BTreeMap::new();
+        disabled.insert("PATH".into(), bin.to_string_lossy().into_owned());
+        configure_verifier_rust_defaults_with_lookup(
+            &mut disabled,
+            Some("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU"),
+            |k| (k == "ORDER_UP_VERIFIER_DISABLE_MOLD").then(|| "1".into()),
+        );
+        assert!(!disabled.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"));
+        assert!(!disabled.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"));
     }
 
     #[test]
