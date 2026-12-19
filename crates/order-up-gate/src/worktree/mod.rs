@@ -29,9 +29,10 @@ use self::proc_inspect::{
 };
 use self::state::{
     RepoStateLock, TrashEntry, WorktreeConfig, compute_port_window, ensure_safe_trash_root,
-    load_trash_index, load_worktree_config, make_trash_id, normalize_path, reconcile_identities,
-    register_restored_identity, release_identity, save_trash_index, trash_entry_dir,
-    validate_trash_id, verify_safe_trash_entry_dir, write_trash_manifest,
+    load_trash_index, load_worktree_config, load_worktree_config_at_ref, make_trash_id,
+    normalize_path, reconcile_identities, register_restored_identity, release_identity,
+    save_trash_index, trash_entry_dir, validate_trash_id, verify_safe_trash_entry_dir,
+    write_trash_manifest,
 };
 
 #[derive(Debug)]
@@ -126,6 +127,7 @@ pub struct PruneOptions {
     pub base_override: Option<String>,
     pub apply: bool,
     pub stop: bool,
+    pub run_teardown: bool,
     pub force: bool,
     pub ttl_hours: Option<u64>,
     pub no_gh: bool,
@@ -153,6 +155,10 @@ pub struct PruneReport {
     pub dry_run: bool,
     pub base_ref: String,
     pub ttl_hours: u64,
+    #[serde(default)]
+    pub configured_teardown: Option<Vec<String>>,
+    #[serde(default)]
+    pub teardown_enabled: bool,
     pub pruned_count: usize,
     pub would_prune_count: usize,
     pub skipped_count: usize,
@@ -323,11 +329,7 @@ fn list_worktrees_with_cwd(
     caller_cwd: Option<&Path>,
 ) -> Result<(RepoContext, WorktreeConfig, ListReport)> {
     let (repo, raw_worktrees) = discover_repo(repo_hint, base_override)?;
-    let cfg = if repo.main_is_bare {
-        WorktreeConfig::default()
-    } else {
-        load_worktree_config(&repo.main_worktree)?
-    };
+    let cfg = load_worktree_config_at_ref(&repo.main_worktree, &repo.base_ref)?;
     let active_paths: Vec<PathBuf> = raw_worktrees.iter().map(|w| w.path.clone()).collect();
 
     let identities = {
@@ -627,6 +629,8 @@ fn prune_worktrees_with_cwd(
         dry_run: !opts.apply,
         base_ref: repo.base_ref.clone(),
         ttl_hours,
+        configured_teardown: cfg.teardown.clone(),
+        teardown_enabled: opts.run_teardown,
         pruned_count: 0,
         would_prune_count: 0,
         skipped_count: 0,
@@ -711,8 +715,11 @@ fn prune_worktrees_with_cwd(
 
         let mut stop_report: Option<StopReport> = None;
 
-        // Step 1: Run optional `[worktree].teardown` hook WITHOUT sending SIGTERM/SIGKILL.
-        if let Some(ref teardown) = cfg.teardown {
+        // Step 1: Run optional `[worktree].teardown` hook ONLY when explicitly opted in
+        // via `--run-teardown` (WITHOUT sending SIGTERM/SIGKILL).
+        if opts.run_teardown
+            && let Some(ref teardown) = cfg.teardown
+        {
             match run_teardown_hook(&wt.path, teardown, &env_pairs, opts.force) {
                 Ok(exit_code) => {
                     stop_report = Some(StopReport {
@@ -1237,9 +1244,10 @@ fn print_usage() {
                     Show active processes and listening TCP/UDP ports per worktree.\n\
            env      [WORKTREE] [--repo PATH] [--format shell|json]\n\
                     Emit deterministic ORDER_UP_WORKTREE_* and ORDER_UP_PORT_* env vars.\n\
-           prune    [--repo PATH] [--base REF] [--apply] [--stop] [--force]\n\
+           prune    [--repo PATH] [--base REF] [--apply] [--stop] [--run-teardown] [--force]\n\
                     [--ttl-hours N] [--no-gh] [--delete-branch] [--json]\n\
                     Move clean, merged, idle worktrees to a 24h trash (dry-run by default).\n\
+                    Pass --run-teardown to execute a repo's committed [worktree].teardown hook.\n\
            trash    [--repo PATH] [--json]\n\
                     List trashed worktrees awaiting restore or GC.\n\
            restore  <TRASH_ID> [--repo PATH] [--json]\n\
@@ -1570,6 +1578,7 @@ fn cmd_prune(args: &[String]) -> Result<i32> {
             "--apply" => opts.apply = true,
             "--dry-run" => opts.apply = false,
             "--stop" => opts.stop = true,
+            "--run-teardown" => opts.run_teardown = true,
             "--force" => opts.force = true,
             "--no-gh" => opts.no_gh = true,
             "--delete-branch" => opts.delete_branch = true,
@@ -1620,6 +1629,19 @@ fn cmd_prune(args: &[String]) -> Result<i32> {
             item.reasons.join(", "),
             extra
         );
+    }
+    if let Some(ref teardown) = report.configured_teardown {
+        if report.teardown_enabled {
+            println!(
+                "\nConfigured [worktree].teardown ({}): {:?} (enabled via --run-teardown)",
+                report.base_ref, teardown
+            );
+        } else {
+            println!(
+                "\nConfigured [worktree].teardown ({}): {:?} (skipped; pass --run-teardown to execute)",
+                report.base_ref, teardown
+            );
+        }
     }
     if report.dry_run {
         println!(
@@ -2284,12 +2306,15 @@ mod tests {
             ),
         )
         .unwrap();
+        git(&main, &["add", ".order-up.toml"]);
+        git(&main, &["commit", "-qm", "add committed teardown config"]);
 
         let report = prune_worktrees(
             &main,
             &PruneOptions {
                 apply: true,
                 stop: false,
+                run_teardown: true,
                 force: true,
                 no_gh: true,
                 ..Default::default()
@@ -2406,11 +2431,17 @@ mod tests {
             ),
         )
         .unwrap();
+        git(&main, &["add", ".order-up.toml"]);
+        git(
+            &main,
+            &["commit", "-qm", "add committed lock-race teardown"],
+        );
 
         let report = prune_worktrees(
             &main,
             &PruneOptions {
                 apply: true,
+                run_teardown: true,
                 no_gh: true,
                 ..Default::default()
             },
@@ -2428,6 +2459,122 @@ mod tests {
             item.reasons.iter().any(|r| r == "locked_before_move"),
             "expected locked_before_move, got {:?}",
             item.reasons
+        );
+    }
+
+    #[test]
+    fn prune_suppresses_teardown_by_default_and_ignores_uncommitted_manifest() {
+        let (td, main) = init_fixture();
+        let committed_marker = td.path().join("committed.ran");
+        let uncommitted_marker = td.path().join("uncommitted.ran");
+
+        let committed_script = format!("printf ran > '{}'", committed_marker.display());
+        fs::write(
+            main.join(".order-up.toml"),
+            format!(
+                "version = 2\n\n[worktree]\nteardown = [\"sh\", \"-c\", {}]\n",
+                serde_json::to_string(&committed_script).unwrap()
+            ),
+        )
+        .unwrap();
+        git(&main, &["add", ".order-up.toml"]);
+        git(&main, &["commit", "-qm", "commit teardown hook"]);
+
+        // Mutate working tree manifest without committing; base_ref must still win.
+        let uncommitted_script = format!("printf bad > '{}'", uncommitted_marker.display());
+        fs::write(
+            main.join(".order-up.toml"),
+            format!(
+                "version = 2\n\n[worktree]\nteardown = [\"sh\", \"-c\", {}]\n",
+                serde_json::to_string(&uncommitted_script).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let wt1 = td.path().join(".worktrees/feat-no-optin");
+        fs::create_dir_all(wt1.parent().unwrap()).unwrap();
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/no-optin",
+                wt1.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        // 1. Dry-run discloses committed teardown and teardown_enabled=false.
+        let dry = prune_worktrees(
+            &main,
+            &PruneOptions {
+                apply: false,
+                no_gh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!dry.teardown_enabled);
+        assert_eq!(
+            dry.configured_teardown.as_deref(),
+            Some(&["sh".to_owned(), "-c".to_owned(), committed_script.clone()][..])
+        );
+
+        // 2. `--apply` without `--run-teardown` prunes without executing any teardown hook.
+        let applied = prune_worktrees(
+            &main,
+            &PruneOptions {
+                apply: true,
+                no_gh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.pruned_count, 1);
+        assert!(
+            !committed_marker.exists(),
+            "teardown must not run without --run-teardown"
+        );
+        assert!(
+            !uncommitted_marker.exists(),
+            "uncommitted teardown must never run"
+        );
+
+        // 3. With `--run-teardown`, only the committed base_ref teardown executes, never the dirty edit.
+        let wt2 = td.path().join(".worktrees/feat-optin");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/optin",
+                wt2.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let opted = prune_worktrees(
+            &main,
+            &PruneOptions {
+                apply: true,
+                run_teardown: true,
+                no_gh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(opted.pruned_count, 1);
+        assert!(opted.teardown_enabled);
+        assert!(
+            committed_marker.exists(),
+            "committed teardown must run when --run-teardown is set"
+        );
+        assert!(
+            !uncommitted_marker.exists(),
+            "working-tree manifest edit must not override base_ref"
         );
     }
 

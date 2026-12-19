@@ -173,6 +173,97 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result
         .with_context(|| format!("{label} at {} is not valid UTF-8", path.display()))
 }
 
+/// Load optional `[worktree]` configuration from a committed git ref (e.g. `repo.base_ref`)
+/// via `git ls-tree` + `git cat-file -s` + `git show` so uncommitted edits or an untrusted
+/// branch checked out in `main_worktree` cannot override `[worktree]` settings.
+pub(crate) fn load_worktree_config_at_ref(
+    repo_dir: &Path,
+    git_ref: &str,
+) -> Result<WorktreeConfig> {
+    if git_ref.is_empty() || git_ref.starts_with('-') {
+        bail!("invalid git ref `{git_ref}` for worktree manifest");
+    }
+    let git_cmd = |args: &[&str]| -> Result<std::process::Output> {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .args([
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
+            .arg(repo_dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .with_context(|| format!("run git {:?} in {}", args, repo_dir.display()))
+    };
+    let commit_spec = format!("{git_ref}^{{commit}}");
+    let commit_out = git_cmd(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &commit_spec,
+    ])?;
+    if !commit_out.status.success() {
+        return Ok(WorktreeConfig::default());
+    }
+    let base_sha = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_owned();
+    if base_sha.is_empty() {
+        return Ok(WorktreeConfig::default());
+    }
+
+    for name in MANIFEST_NAMES {
+        let ls = git_cmd(&["ls-tree", &base_sha, "--", name])?;
+        if !ls.status.success() || ls.stdout.is_empty() {
+            continue;
+        }
+        let meta = String::from_utf8_lossy(&ls.stdout);
+        ensure!(
+            meta.starts_with("100644 blob "),
+            "{name} at {base_sha} must be a regular non-executable blob"
+        );
+        let obj = format!("{base_sha}:{name}");
+        let size_out = git_cmd(&["cat-file", "-s", &obj])?;
+        ensure!(size_out.status.success(), "stat {obj} failed");
+        let size: u64 = String::from_utf8_lossy(&size_out.stdout)
+            .trim()
+            .parse()
+            .with_context(|| format!("parse size for {obj}"))?;
+        ensure!(
+            size <= MAX_MANIFEST_BYTES,
+            "{name} at {base_sha} exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
+        );
+
+        let show = git_cmd(&["show", &obj])?;
+        ensure!(show.status.success(), "read {obj} failed");
+        ensure!(
+            show.stdout.len() as u64 <= MAX_MANIFEST_BYTES,
+            "{name} at {base_sha} exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
+        );
+        let raw =
+            String::from_utf8(show.stdout).with_context(|| format!("{obj} is not valid UTF-8"))?;
+        let parsed: toml::Value =
+            toml::from_str(&raw).with_context(|| format!("parse TOML in {obj}"))?;
+        if let Some(wt_val) = parsed.get("worktree") {
+            let tbl = wt_val
+                .as_table()
+                .ok_or_else(|| anyhow!("[worktree] in {obj} must be a table"))?;
+            return parse_worktree_table(tbl)
+                .with_context(|| format!("validate [worktree] in {obj}"));
+        }
+        return Ok(WorktreeConfig::default());
+    }
+    Ok(WorktreeConfig::default())
+}
+
 /// Load optional `[worktree]` configuration from the repository's main checkout manifest.
 pub fn load_worktree_config(main_worktree: &Path) -> Result<WorktreeConfig> {
     for name in MANIFEST_NAMES {

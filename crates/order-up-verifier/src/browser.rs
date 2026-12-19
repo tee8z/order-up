@@ -370,6 +370,7 @@ pub fn evaluate(
 /// Validates a retained verified checkout for interactive browser review (`browser_target.py::workspace`).
 pub async fn browser_target_workspace(
     request: &Value,
+    inputs: &Path,
     root: &Path,
     data_dir: &Path,
 ) -> Result<(PathBuf, Value)> {
@@ -389,7 +390,7 @@ pub async fn browser_target_workspace(
         .get("checkout")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Invalid verification workspace identity"))?;
-    let (co_attempt, _, _) = checkout_identity(checkout)?;
+    let (co_attempt, co_round, _) = checkout_identity(checkout)?;
     ensure!(
         rid == raw_rid && co_attempt == attempt,
         "Invalid verification workspace identity"
@@ -433,35 +434,43 @@ pub async fn browser_target_workspace(
         "The retained verification workspace is unavailable"
     );
 
-    let git = |args: &[&str]| -> Result<String> {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-C",
-            ])
-            .arg(&work)
-            .args(args)
-            .output()?;
-        ensure!(out.status.success(), "git {:?} failed", args);
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let round_tag = match co_round {
+        Some(n) => format!("-r{n}"),
+        None => String::new(),
     };
+    let bundle = inputs.join(format!("{rid}-{attempt}{round_tag}-candidate.bundle"));
+    let bundle_meta = std::fs::symlink_metadata(&bundle)
+        .map_err(|_| anyhow!("The verified candidate bundle is unavailable"))?;
     ensure!(
-        git(&["rev-parse", "HEAD"])? == head
-            && git(&["rev-parse", "HEAD^{tree}"])? == tree
-            && git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty(),
+        !bundle_meta.file_type().is_symlink() && bundle_meta.file_type().is_file(),
+        "The verified candidate bundle is unavailable"
+    );
+
+    // Validate every tracked file on disk directly against the controller-owned
+    // candidate bundle without trusting stage-writable `<work>/.git/*` metadata.
+    let trusted = crate::check::TrustedBundleRepo::from_bundle(&bundle, head, Some(tree))?;
+    ensure!(
+        trusted
+            .git_output(&["merge-base", "--is-ancestor", base, head])?
+            .status
+            .success(),
         "The retained verification checkout changed"
     );
-    git(&["merge-base", "--is-ancestor", base, head])?;
 
     let runner = TokioCommandRunner;
     let types_dir = data_dir.join("types");
     let fallback = crate::projects::resolve_fallback_manifest(&profile, data_dir)?;
     let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
-    let policy =
-        plan_from_repo_with_fallback(&runner, &work, base, Some(&types_dir), fallback_ref).await?;
+    let policy = plan_from_repo_with_fallback(
+        &runner,
+        trusted.bare_dir(),
+        base,
+        Some(&types_dir),
+        fallback_ref,
+    )
+    .await?;
+    let snapshot = trusted.into_snapshot(head)?;
+    snapshot.verify_worktree(&work, "The retained verification checkout changed")?;
     let app = policy
         .app
         .filter(|_| policy.hash == stage_hash)
@@ -473,7 +482,7 @@ pub async fn browser_target_workspace(
 /// Entrypoint for `order-up-review-browser`.
 /// Reads the initialization line 1 byte at a time directly from FD 0 so subsequent
 /// browser command lines remain untouched on stdin for the driver.
-pub async fn run_browser_target(root: &Path, data_dir: &Path) -> Result<ExitStatus> {
+pub async fn run_browser_target(inputs: &Path, root: &Path, data_dir: &Path) -> Result<ExitStatus> {
     let mut line = Vec::with_capacity(512);
     loop {
         let mut byte = [0u8; 1];
@@ -499,7 +508,7 @@ pub async fn run_browser_target(root: &Path, data_dir: &Path) -> Result<ExitStat
         "Invalid browser review initialization"
     );
     let request: Value = serde_json::from_slice(&line)?;
-    let (work, app) = browser_target_workspace(&request, root, data_dir).await?;
+    let (work, app) = browser_target_workspace(&request, inputs, root, data_dir).await?;
     let executable = std::env::var("ORDER_UP_BROWSER_DRIVER")
         .map_err(|_| anyhow!("ORDER_UP_BROWSER_DRIVER not set"))?;
     let app_json = serde_json::to_string(&app)?;
