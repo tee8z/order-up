@@ -219,13 +219,26 @@ call_server_json() {
   local tmp_out http_code
   tmp_out=$(mktemp)
   local curl_args=(-sS --connect-timeout 2 --max-time 15 -o "$tmp_out" -w '%{http_code}' -X "$method")
+  local send_token=0
   if [[ $method == POST ]]; then
     curl_args+=(-H 'content-type: application/json' -H 'x-order-up-local: 1' --data "$body")
+    if [[ -n ${ORDER_UP_API_TOKEN:-} ]]; then
+      if [[ $ORDER_UP_API_TOKEN == *$'\n'* || $ORDER_UP_API_TOKEN == *$'\r'* ]]; then
+        rm -f "$tmp_out"
+        echo "order-up-pr: ORDER_UP_API_TOKEN must not contain CR or LF" >&2
+        exit 2
+      fi
+      curl_args+=(-H @-)
+      send_token=1
+    fi
   fi
-  if [[ -n ${ORDER_UP_API_TOKEN:-} ]]; then
-    curl_args+=(-H "x-order-up-token: ${ORDER_UP_API_TOKEN}")
-  fi
-  if ! http_code=$(curl "${curl_args[@]}" "$url"); then
+  if [[ $send_token -eq 1 ]]; then
+    if ! http_code=$(printf 'x-order-up-token: %s\n' "$ORDER_UP_API_TOKEN" | curl "${curl_args[@]}" "$url"); then
+      rm -f "$tmp_out"
+      echo "order-up-pr: unable to reach order-up-server at ${url}" >&2
+      exit 1
+    fi
+  elif ! http_code=$(curl "${curl_args[@]}" "$url"); then
     rm -f "$tmp_out"
     echo "order-up-pr: unable to reach order-up-server at ${url}" >&2
     exit 1

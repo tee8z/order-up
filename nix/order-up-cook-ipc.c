@@ -17,6 +17,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     close(fd);
+    /* Close every descriptor >= 3 (including --overlay-src /proc/self/fd/N handles). */
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) < 0) {
+        perror("order-up-cook: cannot close inherited descriptors");
+        return 1;
+    }
     execv(argv[1], argv + 1);
     perror("order-up-cook: cannot start provider");
     return 1;
