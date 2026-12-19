@@ -2064,6 +2064,7 @@ pub async fn execute_cargo_task(
     env.insert("LANG".into(), "C.UTF-8".into());
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     env.insert("CARGO_INCREMENTAL".into(), "0".into());
+    crate::check::configure_verifier_rust_defaults(&mut env);
 
     let tmp = TempBuilder::new()
         .prefix("cargo-task-")
