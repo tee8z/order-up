@@ -99,10 +99,12 @@ pub struct BuilderWatcherConfig {
     /// Minimum cooldown between anomaly-triggered AI runs in seconds (default 30m = 1800s).
     #[serde(default = "default_anomaly_cooldown_secs")]
     pub anomaly_cooldown_secs: u64,
-    /// Optional provider override; defaults to enrolled reviewer provider.
+    /// Optional provider override; defaults to a configured `recon` actor, then enrolled reviewer provider.
     #[serde(default)]
     pub provider: Option<String>,
-    /// Optional model override; defaults to enrolled review model.
+    /// Optional model override; when neither `provider` nor `model` is pinned, defaults to a
+    /// configured `recon_model` before falling back to the enrolled reviewer's `review_model`;
+    /// pinning only `provider` uses that provider's `review_model`.
     #[serde(default)]
     pub model: Option<String>,
     /// Maximum Tier 0 remediations allowed per rolling hour (default 3).
@@ -1598,6 +1600,38 @@ pub async fn is_builder_reserved(helper: Option<&Path>) -> bool {
     }
 }
 
+/// Returns `true` when `provider` is explicitly configured for the lightweight `recon`
+/// tier (via `prefs.recon`, `defaults.recon`, `spec.recon = Some(true)`, or a valid
+/// `spec.recon_model`) and not opted out (`spec.recon == Some(false)`).
+fn is_configured_recon_provider(
+    policy: &AgentPolicy,
+    prefs: &AgentPreferences,
+    provider: &str,
+) -> bool {
+    let Some(spec) = policy.providers.get(provider) else {
+        return false;
+    };
+    if spec.recon == Some(false) {
+        return false;
+    }
+    if prefs.recon.as_deref() == Some(provider) {
+        return true;
+    }
+    if policy.defaults.as_ref().is_some_and(|defs| {
+        defs.recon
+            .iter()
+            .any(|p| policy.resolve_provider_name(p).as_deref() == Some(provider))
+    }) {
+        return true;
+    }
+    spec.recon == Some(true)
+        || spec
+            .recon_model
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| policy.is_valid_model_choice(provider, m))
+}
+
 /// Select the best enrolled read-only actor `(provider, model, mode)` for the watcher.
 pub fn select_watcher_actor(
     config: &BuilderWatcherConfig,
@@ -1637,7 +1671,23 @@ pub fn select_watcher_actor(
         return Ok((resolved, model, mode));
     }
 
-    // 2. Prefer the effective reviewer actor (fast/cheap, read-only friendly).
+    // 2. When neither provider nor model is explicitly pinned, prefer a configured
+    //    lightweight `recon` actor before falling back to the heavier frontier `review_model`.
+    if config.model.is_none() {
+        let recon_available: BTreeSet<String> = available
+            .iter()
+            .filter(|provider| is_configured_recon_provider(policy, prefs, provider))
+            .cloned()
+            .collect();
+        if !recon_available.is_empty() {
+            if let Ok(recon) = policy.select_recon(prefs, &recon_available, &cooldowns) {
+                let mode = policy.mode_for_role(&recon.provider, "recon")?.to_owned();
+                return Ok((recon.provider, recon.model, mode));
+            }
+        }
+    }
+
+    // 3. Fall back to the effective reviewer actor (`review_model`), then coder's review model.
     if let Ok(coder) = policy.select_coder(prefs, &available, &cooldowns) {
         let fam = policy.model_family_for(&coder.provider, &coder.model);
         if let Ok((rev, _)) =
@@ -2405,5 +2455,309 @@ mod tests {
         )
         .await;
         assert!(suppressed.is_empty());
+    }
+
+    fn live_provider(name: &str) -> ProviderInfo {
+        ProviderInfo {
+            provider: name.to_owned(),
+            available: true,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn tiered_policy(with_recon: bool) -> AgentPolicy {
+        use crate::config::{AgentPolicyDefaults, ProviderSpec};
+
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "kitchen-codex".to_owned(),
+            ProviderSpec {
+                adapter: Some("codex".to_owned()),
+                models: vec!["gpt-6.2-sol".to_owned(), "gpt-6.2-astra".to_owned()],
+                review_model: Some("gpt-6.2-astra".to_owned()),
+                family: Some("openai".to_owned()),
+                ..Default::default()
+            },
+        );
+        providers.insert(
+            "kitchen-claude".to_owned(),
+            ProviderSpec {
+                adapter: Some("claude".to_owned()),
+                models: vec![
+                    "claude-opus-5".to_owned(),
+                    "claude-sonnet-5".to_owned(),
+                    "claude-haiku-5".to_owned(),
+                ],
+                review_model: Some("claude-opus-5".to_owned()),
+                recon_model: with_recon.then(|| "claude-haiku-5".to_owned()),
+                family: Some("anthropic".to_owned()),
+                ..Default::default()
+            },
+        );
+        providers.insert(
+            "kitchen-gemini".to_owned(),
+            ProviderSpec {
+                adapter: Some("gemini".to_owned()),
+                models: vec!["gemini-2.5-pro".to_owned(), "gemini-2.5-flash".to_owned()],
+                review_model: Some("gemini-2.5-pro".to_owned()),
+                recon_model: with_recon.then(|| "gemini-2.5-flash".to_owned()),
+                recon: with_recon.then_some(true),
+                family: Some("google".to_owned()),
+                ..Default::default()
+            },
+        );
+
+        let enrolled = vec![
+            "kitchen-codex".to_owned(),
+            "kitchen-claude".to_owned(),
+            "kitchen-gemini".to_owned(),
+        ];
+        AgentPolicy {
+            floors: Vec::new(),
+            pairing: None,
+            use_builder_policy: false,
+            cooldown_hours: 4,
+            default_order: enrolled.clone(),
+            defaults: Some(AgentPolicyDefaults {
+                coder: enrolled.clone(),
+                advisor: Vec::new(),
+                recon: if with_recon {
+                    vec!["kitchen-gemini".to_owned(), "kitchen-claude".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            }),
+            enrolled,
+            providers,
+            advisor_policy: None,
+            recon_policy: None,
+        }
+    }
+
+    #[test]
+    fn select_watcher_actor_explicit_overrides_win() {
+        let policy = tiered_policy(true);
+        let prefs = policy.effective_preferences(None);
+        let live = vec![
+            live_provider("kitchen-codex"),
+            live_provider("kitchen-claude"),
+            live_provider("kitchen-gemini"),
+        ];
+        let cooldowns = BTreeMap::new();
+
+        // Explicit provider + model override wins over configured recon tier.
+        let pinned_both = BuilderWatcherConfig {
+            provider: Some("codex".to_owned()),
+            model: Some("gpt-6.2-sol".to_owned()),
+            ..Default::default()
+        };
+        let (provider, model, mode) =
+            select_watcher_actor(&pinned_both, &policy, &prefs, &live, &cooldowns).unwrap();
+        assert_eq!(provider, "kitchen-codex");
+        assert_eq!(model, "gpt-6.2-sol");
+        assert_eq!(mode, "read-only");
+
+        // Explicit provider without model uses that provider's review_model.
+        let pinned_provider = BuilderWatcherConfig {
+            provider: Some("kitchen-claude".to_owned()),
+            model: None,
+            ..Default::default()
+        };
+        let (provider, model, mode) =
+            select_watcher_actor(&pinned_provider, &policy, &prefs, &live, &cooldowns).unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-opus-5");
+        assert_eq!(mode, "plan");
+
+        // Explicit model without provider keeps reviewer selection + pinned model untouched.
+        let pinned_model = BuilderWatcherConfig {
+            provider: None,
+            model: Some("claude-sonnet-5".to_owned()),
+            ..Default::default()
+        };
+        let (provider, model, mode) =
+            select_watcher_actor(&pinned_model, &policy, &prefs, &live, &cooldowns).unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-sonnet-5");
+        assert_eq!(mode, "plan");
+    }
+
+    #[test]
+    fn select_watcher_actor_prefers_configured_recon_before_review_model() {
+        let policy = tiered_policy(true);
+        let prefs = policy.effective_preferences(None);
+        let live = vec![
+            live_provider("kitchen-codex"),
+            live_provider("kitchen-claude"),
+            live_provider("kitchen-gemini"),
+        ];
+        let cfg = BuilderWatcherConfig::default();
+
+        // Picks first available configured recon actor (`defaults.recon` -> kitchen-gemini/flash).
+        let (provider, model, mode) =
+            select_watcher_actor(&cfg, &policy, &prefs, &live, &BTreeMap::new()).unwrap();
+        assert_eq!(provider, "kitchen-gemini");
+        assert_eq!(model, "gemini-2.5-flash");
+        assert_eq!(mode, "plan");
+
+        // If first recon provider is on cooldown, picks next configured recon provider.
+        let mut cooldowns = BTreeMap::new();
+        cooldowns.insert("kitchen-gemini".to_owned(), "quota".to_owned());
+        let (provider, model, mode) =
+            select_watcher_actor(&cfg, &policy, &prefs, &live, &cooldowns).unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-haiku-5");
+        assert_eq!(mode, "plan");
+
+        // Works when only a provider-level `recon_model` is set (without `defaults.recon`).
+        let mut model_only_policy = tiered_policy(false);
+        model_only_policy
+            .providers
+            .get_mut("kitchen-claude")
+            .unwrap()
+            .recon_model = Some("claude-haiku-5".to_owned());
+        let (provider, model, mode) =
+            select_watcher_actor(&cfg, &model_only_policy, &prefs, &live, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-haiku-5");
+        assert_eq!(mode, "plan");
+    }
+
+    #[test]
+    fn select_watcher_actor_falls_back_to_review_model_without_available_recon() {
+        let cfg = BuilderWatcherConfig::default();
+        let live = vec![
+            live_provider("kitchen-codex"),
+            live_provider("kitchen-claude"),
+            live_provider("kitchen-gemini"),
+        ];
+
+        // 1. No recon actor configured -> falls back to independent reviewer's `review_model`.
+        let no_recon_policy = tiered_policy(false);
+        let no_recon_prefs = no_recon_policy.effective_preferences(None);
+        let (provider, model, mode) = select_watcher_actor(
+            &cfg,
+            &no_recon_policy,
+            &no_recon_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-opus-5");
+        assert_eq!(mode, "plan");
+
+        // 2. Configured recon providers unavailable/on cooldown -> falls back to review_model.
+        let recon_policy = tiered_policy(true);
+        let recon_prefs = recon_policy.effective_preferences(None);
+        let mut cooldowns = BTreeMap::new();
+        cooldowns.insert("kitchen-gemini".to_owned(), "quota".to_owned());
+        cooldowns.insert("kitchen-claude".to_owned(), "quota".to_owned());
+        let (provider, model, mode) =
+            select_watcher_actor(&cfg, &recon_policy, &recon_prefs, &live, &cooldowns).unwrap();
+        assert_eq!(provider, "kitchen-codex");
+        assert_eq!(model, "gpt-6.2-astra");
+        assert_eq!(mode, "read-only");
+
+        // 3. Provider with `recon = Some(false)` is skipped even if `recon_model` is set.
+        let mut opted_out_policy = tiered_policy(false);
+        let claude_spec = opted_out_policy
+            .providers
+            .get_mut("kitchen-claude")
+            .unwrap();
+        claude_spec.recon_model = Some("claude-haiku-5".to_owned());
+        claude_spec.recon = Some(false);
+        let (provider, model, mode) = select_watcher_actor(
+            &cfg,
+            &opted_out_policy,
+            &no_recon_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-opus-5");
+        assert_eq!(mode, "plan");
+    }
+
+    #[test]
+    fn select_watcher_actor_validates_recon_model_choice() {
+        let cfg = BuilderWatcherConfig::default();
+        let live = vec![
+            live_provider("kitchen-codex"),
+            live_provider("kitchen-claude"),
+            live_provider("kitchen-gemini"),
+        ];
+
+        // 1. `catalog = true` accepts a syntactically valid `recon_model` outside `models`.
+        let mut catalog_policy = tiered_policy(false);
+        let gemini = catalog_policy.providers.get_mut("kitchen-gemini").unwrap();
+        gemini.catalog = true;
+        gemini.recon_model = Some("gemini-2.5-flash-lite".to_owned());
+        let catalog_prefs = catalog_policy.effective_preferences(None);
+        assert!(is_configured_recon_provider(
+            &catalog_policy,
+            &catalog_prefs,
+            "kitchen-gemini"
+        ));
+        let (provider, model, mode) = select_watcher_actor(
+            &cfg,
+            &catalog_policy,
+            &catalog_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(provider, "kitchen-gemini");
+        assert_eq!(model, "gemini-2.5-flash-lite");
+        assert_eq!(mode, "plan");
+
+        // 2. Non-catalog stale `recon_model` (not in `models`) is ignored rather than
+        //    falling back to `spec.models.last()` and preempting reviewer fallback.
+        let mut stale_only_policy = tiered_policy(false);
+        stale_only_policy
+            .providers
+            .get_mut("kitchen-codex")
+            .unwrap()
+            .recon_model = Some("gpt-5-mini-stale".to_owned());
+        let stale_only_prefs = stale_only_policy.effective_preferences(None);
+        assert!(!is_configured_recon_provider(
+            &stale_only_policy,
+            &stale_only_prefs,
+            "kitchen-codex"
+        ));
+        let (provider, model, mode) = select_watcher_actor(
+            &cfg,
+            &stale_only_policy,
+            &stale_only_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-opus-5");
+        assert_eq!(mode, "plan");
+
+        // 3. Non-catalog stale `recon_model` on an earlier provider does not preempt
+        //    a later provider with a valid `recon_model`.
+        let mut stale_vs_valid_policy = stale_only_policy;
+        stale_vs_valid_policy
+            .providers
+            .get_mut("kitchen-claude")
+            .unwrap()
+            .recon_model = Some("claude-haiku-5".to_owned());
+        let stale_vs_valid_prefs = stale_vs_valid_policy.effective_preferences(None);
+        let (provider, model, mode) = select_watcher_actor(
+            &cfg,
+            &stale_vs_valid_policy,
+            &stale_vs_valid_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(provider, "kitchen-claude");
+        assert_eq!(model, "claude-haiku-5");
+        assert_eq!(mode, "plan");
     }
 }
