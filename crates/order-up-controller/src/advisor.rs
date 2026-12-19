@@ -451,7 +451,7 @@ pub fn latest_advisor_next_step(rounds: &[RoundRow]) -> Option<String> {
 }
 
 /// Structured response returned by `consult_advisor` (MCP tool and controller hook).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsultAdvisorResponse {
     pub run_id: String,
     pub attempt: i64,

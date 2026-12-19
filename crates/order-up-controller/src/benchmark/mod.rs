@@ -138,6 +138,9 @@ pub fn discover_catalog(
                 base_sha: t.primary_base_sha().unwrap_or_default().to_owned(),
                 prompt_summary: clip_summary(&t.instructions, 240),
                 tags: t.tags.clone(),
+                difficulty: t.difficulty.map(|d| d.as_str().to_owned()),
+                areas: t.areas.clone(),
+                kind: t.kind.clone(),
             })
             .collect();
         let profiles = loaded
@@ -155,6 +158,7 @@ pub fn discover_catalog(
                 recon_provider: p.recon.as_ref().map(|r| r.provider.clone()),
                 recon_model: p.recon.as_ref().map(|r| r.model.clone()),
                 prompt_version: p.prompt_version.clone(),
+                review_mode: Some(p.review_mode.as_str().to_owned()),
             })
             .collect();
         out.push(BenchmarkSuiteCatalogEntry {
@@ -188,6 +192,7 @@ fn trial_status_str(status: TrialStatus) -> &'static str {
     match status {
         TrialStatus::Passed => "passed",
         TrialStatus::VerifiedReviewHeld => "verified_review_held",
+        TrialStatus::VerifiedJudgeFailed => "verified_judge_failed",
         TrialStatus::FailedVerification => "failed_verification",
         TrialStatus::NeedsOwner => "needs_owner",
         TrialStatus::NoChanges => "no_changes",
@@ -251,6 +256,11 @@ pub fn report_to_eval_record(
                 usage.add_assign(tok);
             }
         }
+        if let Some(ref judge) = trial.judge {
+            if let Some(ref tok) = judge.tokens {
+                usage.add_assign(tok);
+            }
+        }
         let trial_tokens = usage.normalized_total().min(i64::MAX as u64) as i64;
         let elapsed_ms = trial.total_elapsed_ms.min(i64::MAX as u128) as i64;
         total_elapsed_ms = total_elapsed_ms.saturating_add(elapsed_ms);
@@ -286,8 +296,10 @@ pub fn report_to_eval_record(
             advisor_rescued: trial.advisor_unstuck_retry,
             detail_json: json!({
                 "base_sha": trial.base_sha,
+                "review_mode": trial.review_mode,
                 "attempts": trial.attempts.len(),
                 "verified": trial.status.is_verified(),
+                "cost_usd": usage.cost_usd,
                 "recon": trial.recon.as_ref().map(|r| json!({
                     "provider": r.provider,
                     "model": r.model,
@@ -302,9 +314,17 @@ pub fn report_to_eval_record(
                 "review": trial.review.as_ref().map(|r| json!({
                     "provider": r.provider,
                     "model": r.model,
+                    "independence": r.independence,
                     "decision": r.decision,
                     "verdict": r.verdict,
                     "findings_count": r.findings_count,
+                })),
+                "judge": trial.judge.as_ref().map(|j| json!({
+                    "provider": j.provider,
+                    "model": j.model,
+                    "correctness_score": j.correctness_score,
+                    "summary": j.summary,
+                    "criteria_count": j.criteria.len(),
                 })),
                 "error": trial.error,
                 "cleanup_errors": trial.cleanup_errors,
@@ -466,10 +486,16 @@ fn run_list_cli(args: Vec<String>) -> Result<()> {
                 "title": t.title,
                 "base_sha": t.primary_base_sha().unwrap_or(""),
                 "tags": t.tags,
+                "difficulty": t.difficulty.map(|d| d.as_str()),
+                "areas": t.areas,
+                "kind": t.kind,
+                "source_pr": t.source_pr,
+                "rubric_criteria": t.effective_rubric().len(),
             })).collect::<Vec<_>>(),
             "profiles": suite.spec.profiles.iter().map(|p| json!({
                 "id": p.id,
                 "topology": p.topology_label(),
+                "review_mode": p.review_mode.as_str(),
                 "coder": format!("{}/{}", p.coder.provider, p.coder.model),
                 "advisor": p.advisor.as_ref().map(|a| format!("{}/{}", a.provider, a.model)),
                 "recon": p.recon.as_ref().map(|r| format!("{}/{}", r.provider, r.model)),
