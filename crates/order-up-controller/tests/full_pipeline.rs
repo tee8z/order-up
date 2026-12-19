@@ -48,6 +48,8 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "full_pipeline/fanout_review.rs"]
+mod fanout_review;
 #[path = "full_pipeline/parallel_notify.rs"]
 mod parallel_notify;
 #[path = "full_pipeline/sandbox.rs"]
@@ -454,6 +456,22 @@ enum CoderBehavior {
     BootstrapVerification,
 }
 
+type ReviewHook = Arc<
+    dyn Fn(
+            LaunchReviewRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<AdapterResult<Value>>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct MockPaseo {
     requested_reports: Mutex<Vec<Uuid>>,
     replies: Mutex<Vec<(Uuid, String)>>,
@@ -464,6 +482,10 @@ struct MockPaseo {
     review_verdict: Mutex<Option<Value>>,
     review_schemas: Mutex<Vec<Value>>,
     queued_verdicts: Mutex<std::collections::VecDeque<Value>>,
+    review_role_verdicts: Mutex<BTreeMap<String, Value>>,
+    review_hook: Mutex<Option<ReviewHook>>,
+    review_in_flight: AtomicUsize,
+    review_peak_in_flight: AtomicUsize,
     coder_prompts: Mutex<Vec<String>>,
     coder_pre_edit_lib_rs: Mutex<Vec<String>>,
     custom_providers: Mutex<Option<Vec<ProviderInfo>>>,
@@ -474,6 +496,7 @@ struct MockPaseo {
     inspect_usage: Mutex<Option<order_up_adapters::paseo::SessionUsage>>,
     agent_log_items: Mutex<Vec<Value>>,
     review_agent_ids: Mutex<BTreeMap<Uuid, (Uuid, Uuid)>>,
+    review_role_agent_ids: Mutex<BTreeMap<String, Uuid>>,
     coder_status_override: Mutex<Option<String>>,
     stopped_agents: Mutex<Vec<Uuid>>,
     review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -491,6 +514,10 @@ impl MockPaseo {
             review_verdict: Mutex::new(None),
             review_schemas: Mutex::new(Vec::new()),
             queued_verdicts: Mutex::new(std::collections::VecDeque::new()),
+            review_role_verdicts: Mutex::new(BTreeMap::new()),
+            review_hook: Mutex::new(None),
+            review_in_flight: AtomicUsize::new(0),
+            review_peak_in_flight: AtomicUsize::new(0),
             coder_prompts: Mutex::new(Vec::new()),
             coder_pre_edit_lib_rs: Mutex::new(Vec::new()),
             custom_providers: Mutex::new(None),
@@ -501,6 +528,7 @@ impl MockPaseo {
             inspect_usage: Mutex::new(None),
             agent_log_items: Mutex::new(Vec::new()),
             review_agent_ids: Mutex::new(BTreeMap::new()),
+            review_role_agent_ids: Mutex::new(BTreeMap::new()),
             coder_status_override: Mutex::new(None),
             stopped_agents: Mutex::new(Vec::new()),
             review_gate: Mutex::new(None),
@@ -509,6 +537,13 @@ impl MockPaseo {
 
     fn push_verdict(&self, verdict: Value) {
         self.queued_verdicts.lock().unwrap().push_back(verdict);
+    }
+
+    fn set_role_verdict(&self, role: &str, verdict: Value) {
+        self.review_role_verdicts
+            .lock()
+            .unwrap()
+            .insert(role.to_owned(), verdict);
     }
 }
 
@@ -767,6 +802,11 @@ fn mul_test() {{
     }
 
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        let now_in_flight = self.review_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = InFlightGuard(&self.review_in_flight);
+        self.review_peak_in_flight
+            .fetch_max(now_in_flight, Ordering::SeqCst);
+
         self.review_providers
             .lock()
             .unwrap()
@@ -777,14 +817,34 @@ fn mul_test() {{
                 self.review_schemas.lock().unwrap().push(parsed_schema);
             }
         }
+        let agent_id = Uuid::new_v4();
         self.review_agent_ids
             .lock()
             .unwrap()
-            .insert(req.session, (req.run_id, Uuid::new_v4()));
+            .insert(req.session, (req.run_id, agent_id));
+        self.review_role_agent_ids
+            .lock()
+            .unwrap()
+            .insert(req.role.clone(), agent_id);
+        let review_hook = self.review_hook.lock().unwrap().clone();
+        if let Some(hook) = review_hook {
+            if let Some(res) = hook(req.clone()).await {
+                return res;
+            }
+        }
         let review_gate = self.review_gate.lock().unwrap().clone();
         if let Some((started, release)) = review_gate {
             started.notify_one();
             release.notified().await;
+        }
+        if let Some(role_verdict) = self
+            .review_role_verdicts
+            .lock()
+            .unwrap()
+            .get(&req.role)
+            .cloned()
+        {
+            return Ok(role_verdict);
         }
         if let Some(custom) = self.queued_verdicts.lock().unwrap().pop_front() {
             return Ok(custom);
@@ -2583,6 +2643,7 @@ async fn retry_split_preserves_description_without_conflict_and_publish_failure_
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             }],
         },
         sha256: "sha-retry-split-repair".to_owned(),
@@ -15556,36 +15617,78 @@ async fn review_fanout_runs_parallel_specialists_and_synthesizes_blocker_escalat
     .await;
 
     // Primary review returns pass; one of the 3 parallel specialists flags a blocker.
-    h.paseo.push_verdict(json!({
-        "verdict": "pass",
-        "findings": [],
-        "test_integrity": {
-            "weakened": false,
-            "hardcoded_or_special_cased": false,
-            "notes": "ok"
-        },
-        "within_task_scope": true
-    }));
-    h.paseo.push_verdict(json!({
-        "verdict": "escalate",
-        "summary": "Unauthenticated token check bypass",
-        "findings": [{
-            "severity": "blocker",
-            "file": "src/auth.rs",
-            "line": 1,
-            "summary": "Accepts any non-empty string as a valid auth token"
-        }]
-    }));
-    h.paseo.push_verdict(json!({
-        "verdict": "pass",
-        "summary": "Migration clean",
-        "findings": []
-    }));
-    h.paseo.push_verdict(json!({
-        "verdict": "pass",
-        "summary": "Tests clean",
-        "findings": []
-    }));
+    // Synchronize so all 4 launch concurrently and the 3 passing reviewers return
+    // before the security specialist's `escalate` triggers early promotion.
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let passing_done = Arc::new(AtomicUsize::new(0));
+    let release_escalate = Arc::new(tokio::sync::Notify::new());
+    {
+        let barrier = Arc::clone(&barrier);
+        let passing_done = Arc::clone(&passing_done);
+        let release_escalate = Arc::clone(&release_escalate);
+        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            let barrier = Arc::clone(&barrier);
+            let passing_done = Arc::clone(&passing_done);
+            let release_escalate = Arc::clone(&release_escalate);
+            Box::pin(async move {
+                barrier.wait().await;
+                if req.role == "review_specialist:security" {
+                    if passing_done.load(Ordering::SeqCst) < 3 {
+                        release_escalate.notified().await;
+                    }
+                    // Yield briefly so the controller's JoinSet drains the 3 passing
+                    // completions before the escalating specialist lands.
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } else if passing_done.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                    release_escalate.notify_waiters();
+                }
+                None
+            })
+        }));
+    }
+    h.paseo.set_role_verdict(
+        "review",
+        json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "ok"
+            },
+            "within_task_scope": true
+        }),
+    );
+    h.paseo.set_role_verdict(
+        "review_specialist:security",
+        json!({
+            "verdict": "escalate",
+            "summary": "Unauthenticated token check bypass",
+            "findings": [{
+                "severity": "blocker",
+                "file": "src/auth.rs",
+                "line": 1,
+                "summary": "Accepts any non-empty string as a valid auth token"
+            }]
+        }),
+    );
+    h.paseo.set_role_verdict(
+        "review_specialist:migrations",
+        json!({
+            "verdict": "pass",
+            "summary": "Migration clean",
+            "findings": []
+        }),
+    );
+    h.paseo.set_role_verdict(
+        "review_specialist:test_integrity",
+        json!({
+            "verdict": "pass",
+            "summary": "Tests clean",
+            "findings": []
+        }),
+    );
 
     let queued = h
         .controller
@@ -15651,22 +15754,32 @@ async fn review_fanout_all_pass_reaches_ready_with_specialist_audit_trail() {
     )
     .await;
 
-    h.paseo.push_verdict(json!({
-        "verdict": "pass",
-        "findings": [],
-        "test_integrity": {
-            "weakened": false,
-            "hardcoded_or_special_cased": false,
-            "notes": "ok"
-        },
-        "within_task_scope": true
-    }));
-    for _ in 0..3 {
-        h.paseo.push_verdict(json!({
+    h.paseo.set_role_verdict(
+        "review",
+        json!({
             "verdict": "pass",
-            "summary": "Domain checks clean",
-            "findings": []
-        }));
+            "findings": [],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "ok"
+            },
+            "within_task_scope": true
+        }),
+    );
+    for role in [
+        "review_specialist:security",
+        "review_specialist:migrations",
+        "review_specialist:test_integrity",
+    ] {
+        h.paseo.set_role_verdict(
+            role,
+            json!({
+                "verdict": "pass",
+                "summary": "Domain checks clean",
+                "findings": []
+            }),
+        );
     }
 
     let queued = h
@@ -16570,10 +16683,12 @@ async fn review_pairing_changed_floor_requires_new_reviews_on_disjoint_rebase() 
         .await
         .unwrap();
     assert_eq!(run_until_stage(&h, id, "ready", 20).await.0, "ready");
-    assert_eq!(
-        *h.paseo.review_providers.lock().unwrap(),
-        ["claude", "claude", "codex"]
-    );
+    let providers = h.paseo.review_providers.lock().unwrap().clone();
+    assert_eq!(providers.len(), 3);
+    assert_eq!(providers[0], "claude");
+    let mut second_round = providers[1..].to_vec();
+    second_round.sort();
+    assert_eq!(second_round, ["claude", "codex"]);
     close_writer(h.writer).await;
 }
 
@@ -16593,18 +16708,46 @@ async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
         },
     )
     .await;
-    for blocker in [false, true] {
-        let findings = if blocker {
-            json!([{"severity":"blocker","file":"src/lib.rs","line":1,"summary":"regression"}])
-        } else {
-            json!([])
-        };
-        h.paseo.push_verdict(json!({
-            "verdict":"pass","findings":findings,
-            "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"ok"},
-            "within_task_scope":true
+    let primary_done = Arc::new(AtomicBool::new(false));
+    let primary_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let primary_done = Arc::clone(&primary_done);
+        let primary_notify = Arc::clone(&primary_notify);
+        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            let primary_done = Arc::clone(&primary_done);
+            let primary_notify = Arc::clone(&primary_notify);
+            Box::pin(async move {
+                if req.role == "second-review" {
+                    if !primary_done.load(Ordering::SeqCst) {
+                        primary_notify.notified().await;
+                    }
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } else {
+                    primary_done.store(true, Ordering::SeqCst);
+                    primary_notify.notify_waiters();
+                }
+                None
+            })
         }));
     }
+    h.paseo.set_role_verdict(
+        "review",
+        json!({
+            "verdict":"pass","findings":[],
+            "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"ok"},
+            "within_task_scope":true
+        }),
+    );
+    h.paseo.set_role_verdict(
+        "second-review",
+        json!({
+            "verdict":"pass",
+            "findings":[{"severity":"blocker","file":"src/lib.rs","line":1,"summary":"regression"}],
+            "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"ok"},
+            "within_task_scope":true
+        }),
+    );
     let queued = h
         .controller
         .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
@@ -16618,10 +16761,9 @@ async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
     let rounds = h.db.rounds_for_run_kind(id, "review").await.unwrap();
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0].outcome.as_deref(), Some("escalate"));
-    assert_eq!(
-        *h.paseo.review_providers.lock().unwrap(),
-        ["claude", "codex"]
-    );
+    let mut providers = h.paseo.review_providers.lock().unwrap().clone();
+    providers.sort();
+    assert_eq!(providers, ["claude", "codex"]);
     let text = order_up_controller::metrics_export::render_snapshot(&h.db.read_handle(), 0.0)
         .await
         .unwrap();

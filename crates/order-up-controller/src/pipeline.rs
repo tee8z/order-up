@@ -142,6 +142,170 @@ enum FreshReviewOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveReviewSession {
+    session: Uuid,
+    role: String,
+    provider: String,
+    model: String,
+}
+
+enum ReviewFanoutUnitInput {
+    Primary {
+        request: LaunchReviewRequest,
+        repo: PathBuf,
+        head: String,
+    },
+    Second {
+        request: LaunchReviewRequest,
+        actor: AgentActor,
+        level: crate::config::ReviewIndependence,
+    },
+    Specialist {
+        request: LaunchReviewRequest,
+        assignment: crate::review_fanout::SpecialistAssignment,
+        schema_write_error: Option<String>,
+    },
+}
+
+struct PrimaryReviewUnitSuccess {
+    parsed: order_up_adapters::paseo::ReviewVerdict,
+    decision: String,
+}
+
+struct SecondReviewUnitSuccess {
+    actor: AgentActor,
+    level: crate::config::ReviewIndependence,
+    parsed: order_up_adapters::paseo::ReviewVerdict,
+    decision: String,
+}
+
+enum ReviewFanoutUnitOutput {
+    Primary(Result<PrimaryReviewUnitSuccess>),
+    Second(Result<SecondReviewUnitSuccess>),
+    Specialist(crate::review_fanout::SpecialistOutcome),
+}
+
+fn is_mechanical_upkeep_task(run: &RunRow) -> bool {
+    matches!(
+        run_task_kind(run.task_spec.as_deref()).as_deref(),
+        Some("dependency-update" | "flaky-test")
+    )
+}
+
+fn task_spec_explicitly_enables_review_fanout(task_spec: Option<&str>) -> bool {
+    let Some(raw) = task_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    val.get("inputs")
+        .and_then(|inputs| inputs.get("review_fanout"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn should_run_review_specialists(
+    run: &RunRow,
+    fanout: &crate::review_fanout::ReviewFanoutPolicy,
+) -> bool {
+    if !fanout.enabled {
+        return false;
+    }
+    if is_mechanical_upkeep_task(run)
+        && fanout.lenses.is_empty()
+        && !task_spec_explicitly_enables_review_fanout(run.task_spec.as_deref())
+    {
+        return false;
+    }
+    true
+}
+
+fn specialist_triggers_escalation(outcome: &crate::review_fanout::SpecialistOutcome) -> bool {
+    outcome.error.is_none()
+        && (outcome.verdict == "escalate"
+            || outcome.findings.iter().any(|f| f.severity == "blocker"))
+}
+
+fn review_unit_triggers_early_escalation(output: &ReviewFanoutUnitOutput) -> bool {
+    match output {
+        ReviewFanoutUnitOutput::Primary(Ok(res)) => res.decision == "escalate",
+        ReviewFanoutUnitOutput::Second(Ok(res)) => res.decision == "escalate",
+        ReviewFanoutUnitOutput::Specialist(outcome) => specialist_triggers_escalation(outcome),
+        ReviewFanoutUnitOutput::Primary(Err(_)) | ReviewFanoutUnitOutput::Second(Err(_)) => false,
+    }
+}
+
+async fn lookup_review_agent_ids(
+    paseo: &dyn Paseo,
+    run_id: &str,
+    run_uuid: Uuid,
+    session: Uuid,
+) -> BTreeSet<Uuid> {
+    let session_str = session.to_string();
+    let run_uuid_str = run_uuid.to_string();
+    let mut agent_ids: BTreeSet<Uuid> = paseo
+        .review_inventory()
+        .await
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let run_matches = entry.run_id.as_deref() == Some(run_id)
+                || entry.run_id.as_deref() == Some(run_uuid_str.as_str());
+            if run_matches && entry.session.as_deref() == Some(session_str.as_str()) {
+                Uuid::parse_str(&entry.id).ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    if let Ok(ids) = paseo.review_sessions(run_uuid, session).await {
+        for raw in ids {
+            if let Ok(aid) = Uuid::parse_str(&raw) {
+                agent_ids.insert(aid);
+            }
+        }
+    }
+    agent_ids
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stop_review_session(
+    paseo: &dyn Paseo,
+    db: &OrderUpWriteDb,
+    run_id: &str,
+    run_uuid: Uuid,
+    attempt: i64,
+    role: &str,
+    session: Uuid,
+    workspace_id: Option<&str>,
+    provider: &str,
+    model: &str,
+    reason: &str,
+) {
+    let agent_ids = lookup_review_agent_ids(paseo, run_id, run_uuid, session).await;
+    for aid in &agent_ids {
+        let _ = paseo.stop_agent(*aid).await;
+        let _ = paseo.archive_agent(*aid).await;
+    }
+    let _ = db
+        .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+            run_id: run_id.to_owned(),
+            attempt,
+            role: role.to_owned(),
+            session_uuid: session.to_string(),
+            agent_id: agent_ids.iter().next().map(ToString::to_string),
+            workspace_id: workspace_id.map(ToOwned::to_owned),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            status: "cancelled".to_owned(),
+            outcome: Some(reason.to_owned()),
+        })
+        .await;
+}
+
 fn format_concurrent_review_findings_note(executed: &ExecutedReview) -> String {
     let mut lines = Vec::new();
     if executed.parsed.decisions_honored == Some(false) {
@@ -4892,7 +5056,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             let verify_cancel = cancel.child_token();
                             let review_cancel = cancel.child_token();
                             let active_review_sessions =
-                                Arc::new(Mutex::new(vec![fresh_plan.review_session]));
+                                Arc::new(Mutex::new(vec![ActiveReviewSession {
+                                    session: fresh_plan.review_session,
+                                    role: "review".to_owned(),
+                                    provider: fresh_plan.reviewer.provider.clone(),
+                                    model: fresh_plan.reviewer.model.clone(),
+                                }]));
                             let review_workspace_slot: Arc<Mutex<Option<String>>> =
                                 Arc::new(Mutex::new(None));
 
@@ -5013,7 +5182,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         run,
                                         run_uuid,
                                         &sessions_snapshot,
-                                        &fresh_plan.reviewer,
                                         review_ws_snapshot.as_deref(),
                                         "cancelled",
                                     )
@@ -5118,7 +5286,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                                 run,
                                                 run_uuid,
                                                 &sessions_snapshot,
-                                                &fresh_plan.reviewer,
                                                 review_ws_snapshot.as_deref(),
                                                 "ci_failed",
                                             )
@@ -5162,7 +5329,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                                 run,
                                                 run_uuid,
                                                 &sessions_snapshot,
-                                                &fresh_plan.reviewer,
                                                 review_ws_snapshot.as_deref(),
                                                 "verify_error",
                                             )
@@ -5238,7 +5404,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             run,
                                             run_uuid,
                                             &sessions_snapshot,
-                                            &fresh_plan.reviewer,
                                             review_ws_snapshot.as_deref(),
                                             "review_error",
                                         )
@@ -5707,243 +5872,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(())
     }
 
-    /// Fan out parallel read-only domain specialist reviewers (`LAB-177`) when
-    /// `config.review_fanout` is enabled and changed paths match one or more lenses.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_review_specialists(
+    /// Persist completed read-only domain specialist sub-rounds, token usage, and
+    /// controller attempt events (`LAB-177`).
+    async fn record_specialist_review_outcomes(
         &self,
         run: &RunRow,
-        repo: &std::path::Path,
-        base: &str,
         head: &str,
-        reviewer: &AgentActor,
-        mode: &str,
-        remote_ref_note: &str,
-        workspace_id: Option<String>,
-        cancel: CancellationToken,
-    ) -> Vec<crate::review_fanout::SpecialistOutcome> {
-        let fanout = &self.config.review_fanout;
-        if !fanout.enabled || cancel.is_cancelled() {
-            return Vec::new();
-        }
-        let changed_paths = self
-            .git
-            .diff_name_only(repo, base, head)
-            .await
-            .unwrap_or_default();
-        let assignments =
-            crate::review_fanout::route_review_specialists(&run.target_id, &changed_paths, fanout);
-        if assignments.is_empty() {
-            return Vec::new();
-        }
-
-        let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-        let schema_bytes =
-            match serde_json::to_vec(&crate::review_fanout::specialist_output_schema()) {
-                Ok(b) => b,
-                Err(_) => return Vec::new(),
-            };
-        let specialist_model = fanout
-            .specialist_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&reviewer.model)
-            .to_owned();
-        let wait_timeout = fanout.effective_timeout().to_owned();
-        let started_stamp = format_utc_seconds(self.db.now());
-
-        let mut join_set = tokio::task::JoinSet::new();
-        for assignment in assignments {
-            let db = self.db.clone();
-            let paseo = self.paseo.clone();
-            let repo_buf = repo.to_path_buf();
-            let head_owned = head.to_owned();
-            let provider = reviewer.provider.clone();
-            let model = specialist_model.clone();
-            let mode_owned = mode.to_owned();
-            let timeout = wait_timeout.clone();
-            let run_id_short = run.id[..run.id.len().min(8)].to_owned();
-            let prompt = crate::review_fanout::specialist_review_prompt(
-                &assignment,
-                base,
-                head,
-                &changed_paths,
-                &run.instructions,
-                remote_ref_note,
-            );
-            let schema_bytes = schema_bytes.clone();
-            let run_id_full = run.id.clone();
-            let attempt = run.attempt;
-            let sp_workspace_id = workspace_id.clone();
-
-            join_set.spawn(async move {
-                let sp_session = Uuid::new_v4();
-                let sp_role = assignment.lens.role_name();
-                let schema_path = repo_buf.join(".git").join(format!(
-                    "order-up-specialist-{}-schema.json",
-                    assignment.lens.as_str()
-                ));
-                let t0 = Instant::now();
-                if let Err(err) = std::fs::write(&schema_path, &schema_bytes) {
-                    return crate::review_fanout::SpecialistOutcome {
-                        lens: assignment.lens,
-                        provider,
-                        model,
-                        verdict: "error".to_owned(),
-                        summary: String::new(),
-                        findings: Vec::new(),
-                        matched_files: assignment.matched_files,
-                        elapsed_ms: t0.elapsed().as_millis(),
-                        usage: None,
-                        error: Some(format!("Failed writing specialist schema: {err}")),
-                    };
-                }
-
-                let _ = db
-                    .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                        run_id: run_id_full.clone(),
-                        attempt,
-                        role: sp_role.clone(),
-                        session_uuid: sp_session.to_string(),
-                        agent_id: None,
-                        workspace_id: sp_workspace_id.clone(),
-                        provider: provider.clone(),
-                        model: model.clone(),
-                        status: "running".to_owned(),
-                        outcome: None,
-                    })
-                    .await;
-                let launch_res = paseo
-                    .launch_structured_review(&LaunchReviewRequest {
-                        run_id: run_uuid,
-                        session: sp_session,
-                        role: sp_role.clone(),
-                        head: head_owned,
-                        provider: provider.clone(),
-                        model: model.clone(),
-                        mode: mode_owned,
-                        cwd: repo_buf,
-                        prompt,
-                        title: format!(
-                            "order up {} specialist {}",
-                            assignment.lens.as_str(),
-                            run_id_short
-                        ),
-                        schema_path,
-                        wait_timeout: timeout,
-                        extra_env: Vec::new(),
-                        workspace_id: sp_workspace_id.clone(),
-                    })
-                    .await;
-                let elapsed_ms = t0.elapsed().as_millis();
-
-                let sp_session_str = sp_session.to_string();
-                let mut sp_agent_id = paseo.review_inventory().await.ok().and_then(|entries| {
-                    entries.into_iter().find_map(|entry| {
-                        let run_matches = entry.run_id.as_deref() == Some(run_id_full.as_str())
-                            || entry.run_id.as_deref() == Some(run_uuid.to_string().as_str());
-                        if run_matches && entry.session.as_deref() == Some(sp_session_str.as_str())
-                        {
-                            Uuid::parse_str(&entry.id).ok()
-                        } else {
-                            None
-                        }
-                    })
-                });
-                if sp_agent_id.is_none() {
-                    if let Ok(ids) = paseo.review_sessions(run_uuid, sp_session).await {
-                        sp_agent_id = ids.into_iter().find_map(|s| Uuid::parse_str(&s).ok());
-                    }
-                }
-                let usage = match sp_agent_id {
-                    Some(agent_id) => paseo
-                        .capture_session_telemetry(agent_id)
-                        .await
-                        .ok()
-                        .and_then(|(u, _)| u),
-                    None => None,
-                };
-
-                match launch_res.and_then(|raw| {
-                    crate::review_fanout::parse_specialist_verdict(&raw)
-                        .map_err(|e| order_up_adapters::AdapterError::malformed(e.to_string()))
-                }) {
-                    Ok(parsed_sp) => {
-                        let _ = db
-                            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                                run_id: run_id_full,
-                                attempt,
-                                role: sp_role,
-                                session_uuid: sp_session_str,
-                                agent_id: sp_agent_id.map(|id| id.to_string()),
-                                workspace_id: sp_workspace_id,
-                                provider: provider.clone(),
-                                model: model.clone(),
-                                status: "done".to_owned(),
-                                outcome: Some(parsed_sp.verdict.clone()),
-                            })
-                            .await;
-                        crate::review_fanout::SpecialistOutcome {
-                            lens: assignment.lens,
-                            provider,
-                            model,
-                            verdict: parsed_sp.verdict,
-                            summary: parsed_sp.summary,
-                            findings: parsed_sp.findings,
-                            matched_files: assignment.matched_files,
-                            elapsed_ms,
-                            usage,
-                            error: None,
-                        }
-                    }
-                    Err(err) => {
-                        let _ = db
-                            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                                run_id: run_id_full,
-                                attempt,
-                                role: sp_role,
-                                session_uuid: sp_session_str,
-                                agent_id: sp_agent_id.map(|id| id.to_string()),
-                                workspace_id: sp_workspace_id,
-                                provider: provider.clone(),
-                                model: model.clone(),
-                                status: "failed".to_owned(),
-                                outcome: Some("error".to_owned()),
-                            })
-                            .await;
-                        crate::review_fanout::SpecialistOutcome {
-                            lens: assignment.lens,
-                            provider,
-                            model,
-                            verdict: "error".to_owned(),
-                            summary: String::new(),
-                            findings: Vec::new(),
-                            matched_files: assignment.matched_files,
-                            elapsed_ms,
-                            usage,
-                            error: Some(err.to_string()),
-                        }
-                    }
-                }
-            });
-        }
-
-        let mut outcomes = Vec::new();
-        while let Some(joined) = tokio::select! {
-            _ = cancel.cancelled() => {
-                join_set.abort_all();
-                None
-            }
-            res = join_set.join_next() => res,
-        } {
-            if let Ok(outcome) = joined {
-                outcomes.push(outcome);
-            }
-        }
-        outcomes.sort_by_key(|o| o.lens);
-
-        let finished_stamp = format_utc_seconds(self.db.now());
+        started_stamp: &str,
+        finished_stamp: &str,
+        outcomes: &[crate::review_fanout::SpecialistOutcome],
+    ) {
         for (idx, outcome) in outcomes.iter().enumerate() {
             let role = outcome.lens.role_name();
             let detail = serde_json::to_string(outcome).ok();
@@ -5955,8 +5893,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     round: (idx + 1) as i64,
                     kind: role.clone(),
                     head: Some(head.to_owned()),
-                    started: started_stamp.clone(),
-                    finished: Some(finished_stamp.clone()),
+                    started: started_stamp.to_owned(),
+                    finished: Some(finished_stamp.to_owned()),
                     outcome: Some(outcome.verdict.clone()),
                     detail,
                     reviewer_provider: Some(outcome.provider.clone()),
@@ -5990,7 +5928,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         deletions: 0,
                         efficiency_rating: None,
                         efficiency_suggestions: 0,
-                        created_at: Some(finished_stamp.clone()),
+                        created_at: Some(finished_stamp.to_owned()),
                     })
                     .await;
             }
@@ -6032,8 +5970,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 )
                 .await;
         }
-
-        outcomes
     }
 
     /// Verify that a passing `full` verification round exists for this exact candidate.
@@ -6272,7 +6208,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         head: &str,
         repo: &Path,
         plan: &FreshReviewPlan,
-        active_sessions: Arc<Mutex<Vec<Uuid>>>,
+        active_sessions: Arc<Mutex<Vec<ActiveReviewSession>>>,
         workspace_slot: Arc<Mutex<Option<String>>>,
         cancel: CancellationToken,
     ) -> Result<FreshReviewOutcome> {
@@ -6408,337 +6344,908 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             extra_env: Vec::new(),
             workspace_id: review_workspace_id.clone(),
         };
-        let _ = self
-            .db
-            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                run_id: run.id.clone(),
-                attempt: run.attempt,
-                role: "review".to_owned(),
-                session_uuid: review_session.to_string(),
-                agent_id: None,
-                workspace_id: review_workspace_id.clone(),
-                provider: plan.reviewer.provider.clone(),
-                model: plan.reviewer.model.clone(),
-                status: "running".to_owned(),
-                outcome: None,
-            })
-            .await;
-        let raw_verdict = match self.paseo.launch_structured_review(&request).await {
-            Ok(v) => v,
-            Err(launch_err) => {
-                let recovered = self
-                    .paseo
-                    .observe_review(&order_up_adapters::paseo::ObserveReviewQuery {
-                        base_query: FindSessionQuery {
-                            run_id: run_uuid,
-                            session: review_session,
-                            role: "review".to_owned(),
-                            provider: plan.reviewer.provider.clone(),
-                            model: plan.reviewer.model.clone(),
-                            expected_cwd: repo.to_path_buf(),
-                            for_cleanup: false,
-                        },
-                        head: head.to_owned(),
-                        prompt: request.prompt.clone(),
-                        browser_criteria: Vec::new(),
-                        expected_agent_id: None,
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                match recovered {
-                    Some(ObservedSession::Found {
-                        recovered_verdict: Some(v),
-                        ..
-                    }) => v,
-                    _ => {
-                        let _ = self
-                            .db
-                            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                                run_id: run.id.clone(),
-                                attempt: run.attempt,
-                                role: "review".to_owned(),
-                                session_uuid: review_session.to_string(),
-                                agent_id: None,
-                                workspace_id: review_workspace_id.clone(),
-                                provider: plan.reviewer.provider.clone(),
-                                model: plan.reviewer.model.clone(),
-                                status: "failed".to_owned(),
-                                outcome: Some("launch_failed".to_owned()),
-                            })
-                            .await;
-                        return Err(launch_err.into());
-                    }
-                }
-            }
-        };
-        let (mut parsed, mut decision) =
-            evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions)?;
-        let primary = json!({"decision":decision,"findings":parsed.findings});
-        let mut second_record = None;
+
+        // Resolve all concurrent review units (primary, optional second-opinion,
+        // and matched domain specialists) and record upfront `running` sessions
+        // before spawning so concurrent tasks never race on setup.
+        let mut units: Vec<crate::fanout::FanoutUnit<ReviewFanoutUnitInput>> = Vec::new();
+        let mut upfront_sessions: Vec<(Uuid, String, String, String)> = vec![(
+            review_session,
+            "review".to_owned(),
+            plan.reviewer.provider.clone(),
+            plan.reviewer.model.clone(),
+        )];
+        units.push(crate::fanout::FanoutUnit::new(
+            0,
+            "review",
+            ReviewFanoutUnitInput::Primary {
+                request: request.clone(),
+                repo: repo.to_path_buf(),
+                head: head.to_owned(),
+            },
+        ));
+
         if let Some((ref actor, level)) = plan.second {
-            if cancel.is_cancelled() {
-                return Ok(FreshReviewOutcome::Cancelled);
-            }
             self.db
                 .remember_models(vec![(actor.provider.clone(), actor.model.clone())])
                 .await?;
+            let second_mode = plan
+                .policy
+                .mode_for_role(&actor.provider, "second-review")?
+                .to_owned();
             let second_session = Uuid::new_v4();
+            let second_request = LaunchReviewRequest {
+                session: second_session,
+                role: "second-review".to_owned(),
+                mode: second_mode,
+                provider: actor.provider.clone(),
+                model: actor.model.clone(),
+                ..request.clone()
+            };
+            upfront_sessions.push((
+                second_session,
+                "second-review".to_owned(),
+                actor.provider.clone(),
+                actor.model.clone(),
+            ));
             active_sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(second_session);
-            let next = LaunchReviewRequest {
-                session: second_session,
-                role: "second-review".into(),
-                mode: plan
-                    .policy
-                    .mode_for_role(&actor.provider, "second-review")?
-                    .into(),
-                provider: actor.provider.clone(),
-                model: actor.model.clone(),
-                ..request
-            };
-            let _ = self
-                .db
-                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
+                .push(ActiveReviewSession {
+                    session: second_session,
                     role: "second-review".to_owned(),
-                    session_uuid: second_session.to_string(),
-                    agent_id: None,
-                    workspace_id: review_workspace_id.clone(),
                     provider: actor.provider.clone(),
                     model: actor.model.clone(),
-                    status: "running".to_owned(),
-                    outcome: None,
-                })
-                .await;
-            let raw = match self.paseo.launch_structured_review(&next).await {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = self
-                        .db
-                        .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                            run_id: run.id.clone(),
-                            attempt: run.attempt,
-                            role: "second-review".to_owned(),
-                            session_uuid: second_session.to_string(),
-                            agent_id: None,
+                });
+            let idx = units.len();
+            units.push(crate::fanout::FanoutUnit::new(
+                idx,
+                "second-review",
+                ReviewFanoutUnitInput::Second {
+                    request: second_request,
+                    actor: actor.clone(),
+                    level,
+                },
+            ));
+        }
+
+        let specialist_started_stamp = format_utc_seconds(self.db.now());
+        let mut diff_changed_paths: Option<Vec<String>> = None;
+        if should_run_review_specialists(run, &self.config.review_fanout) {
+            let changed_paths = self
+                .git
+                .diff_name_only(repo, base, head)
+                .await
+                .unwrap_or_default();
+            let fanout = &self.config.review_fanout;
+            let assignments = crate::review_fanout::route_review_specialists(
+                &run.target_id,
+                &changed_paths,
+                fanout,
+            );
+            if !assignments.is_empty() {
+                if let Ok(schema_bytes) =
+                    serde_json::to_vec(&crate::review_fanout::specialist_output_schema())
+                {
+                    let specialist_model = fanout
+                        .specialist_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&plan.reviewer.model)
+                        .to_owned();
+                    let wait_timeout = fanout.effective_timeout().to_owned();
+                    let run_id_short = run.id[..run.id.len().min(8)].to_owned();
+                    for assignment in assignments {
+                        let sp_session = Uuid::new_v4();
+                        let sp_role = assignment.lens.role_name();
+                        let sp_schema_path = repo.join(".git").join(format!(
+                            "order-up-specialist-{}-schema.json",
+                            assignment.lens.as_str()
+                        ));
+                        let schema_write_error = std::fs::write(&sp_schema_path, &schema_bytes)
+                            .err()
+                            .map(|err| format!("Failed writing specialist schema: {err}"));
+                        let sp_prompt = crate::review_fanout::specialist_review_prompt(
+                            &assignment,
+                            base,
+                            head,
+                            &changed_paths,
+                            &run.instructions,
+                            &remote_ref_note,
+                        );
+                        let sp_request = LaunchReviewRequest {
+                            run_id: run_uuid,
+                            session: sp_session,
+                            role: sp_role.clone(),
+                            head: head.to_owned(),
+                            provider: plan.reviewer.provider.clone(),
+                            model: specialist_model.clone(),
+                            mode: mode.to_owned(),
+                            cwd: repo.to_path_buf(),
+                            prompt: sp_prompt,
+                            title: format!(
+                                "order up {} specialist {}",
+                                assignment.lens.as_str(),
+                                run_id_short
+                            ),
+                            schema_path: sp_schema_path,
+                            wait_timeout: wait_timeout.clone(),
+                            extra_env: Vec::new(),
                             workspace_id: review_workspace_id.clone(),
-                            provider: actor.provider.clone(),
-                            model: actor.model.clone(),
-                            status: "failed".to_owned(),
-                            outcome: Some("launch_failed".to_owned()),
-                        })
-                        .await;
-                    return Err(err.into());
-                }
-            };
-            let (other, outcome) = evaluate_verdict_with_decisions(&raw, &[], has_owner_decisions)?;
-            let second_session_str = second_session.to_string();
-            let mut second_agent_id =
-                self.paseo
-                    .review_inventory()
-                    .await
-                    .ok()
-                    .and_then(|entries| {
-                        entries.into_iter().find_map(|entry| {
-                            let run_matches = entry.run_id.as_deref() == Some(run.id.as_str())
-                                || entry.run_id.as_deref() == Some(run_uuid.to_string().as_str());
-                            if run_matches
-                                && entry.session.as_deref() == Some(second_session_str.as_str())
-                            {
-                                Uuid::parse_str(&entry.id).ok()
-                            } else {
-                                None
-                            }
-                        })
-                    });
-            if second_agent_id.is_none() {
-                if let Ok(ids) = self.paseo.review_sessions(run_uuid, second_session).await {
-                    second_agent_id = ids.into_iter().find_map(|s| Uuid::parse_str(&s).ok());
+                        };
+                        upfront_sessions.push((
+                            sp_session,
+                            sp_role.clone(),
+                            plan.reviewer.provider.clone(),
+                            specialist_model.clone(),
+                        ));
+                        active_sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(ActiveReviewSession {
+                                session: sp_session,
+                                role: sp_role.clone(),
+                                provider: plan.reviewer.provider.clone(),
+                                model: specialist_model.clone(),
+                            });
+                        let idx = units.len();
+                        units.push(crate::fanout::FanoutUnit::new(
+                            idx,
+                            sp_role,
+                            ReviewFanoutUnitInput::Specialist {
+                                request: sp_request,
+                                assignment,
+                                schema_write_error,
+                            },
+                        ));
+                    }
                 }
             }
-            let _ = self
-                .db
-                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    role: "second-review".to_owned(),
-                    session_uuid: second_session_str,
-                    agent_id: second_agent_id.map(|id| id.to_string()),
-                    workspace_id: review_workspace_id.clone(),
-                    provider: actor.provider.clone(),
-                    model: actor.model.clone(),
-                    status: "done".to_owned(),
-                    outcome: Some(outcome.clone()),
-                })
-                .await;
-            second_record = Some(json!({
-                "assignment_version": 1,
-                "role": "second-review",
-                "coder": plan.author,
-                "reviewer": actor,
-                "independence": level.as_str(),
-                "decision": outcome,
-                "verdict": other,
-                "overlap": crate::pairing::overlap(&parsed.findings, &other.findings),
-            }));
-            if outcome == "escalate" || decision == "pass" {
-                decision = outcome;
-            }
-            parsed.verdict = decision.clone();
-            parsed.findings.extend(other.findings);
-            parsed.within_task_scope &= other.within_task_scope;
-            parsed.test_integrity.weakened |= other.test_integrity.weakened;
-            parsed.test_integrity.hardcoded_or_special_cased |=
-                other.test_integrity.hardcoded_or_special_cased;
-            if other.decisions_honored == Some(false) {
-                parsed.decisions_honored = Some(false);
-            }
+            diff_changed_paths = Some(changed_paths);
         }
 
         if cancel.is_cancelled() {
             return Ok(FreshReviewOutcome::Cancelled);
         }
 
-        let specialist_outcomes = self
-            .run_review_specialists(
+        for (session, role, provider, model) in upfront_sessions {
+            let _ = self
+                .db
+                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    role,
+                    session_uuid: session.to_string(),
+                    agent_id: None,
+                    workspace_id: review_workspace_id.clone(),
+                    provider,
+                    model,
+                    status: "running".to_owned(),
+                    outcome: None,
+                })
+                .await;
+        }
+
+        let fanout_outcome = crate::fanout::run_fanout_with_control(
+            units,
+            cancel.clone(),
+            crate::fanout::DEFAULT_TEARDOWN_GRACE,
+            |unit, sibling_cancel| {
+                let db = self.db.clone();
+                let paseo = self.paseo.clone();
+                let run_id_full = run.id.clone();
+                let attempt = run.attempt;
+                let ws_id = review_workspace_id.clone();
+                async move {
+                    match unit.input {
+                        ReviewFanoutUnitInput::Primary {
+                            request,
+                            repo: repo_buf,
+                            head: head_owned,
+                        } => {
+                            let launch_opt = tokio::select! {
+                                biased;
+                                _ = sibling_cancel.cancelled() => None,
+                                res = paseo.launch_structured_review(&request) => Some(res),
+                            };
+                            let Some(launch_res) = launch_opt else {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &request.provider,
+                                    &request.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            };
+                            let raw_verdict = match launch_res {
+                                Ok(v) => v,
+                                Err(launch_err) => {
+                                    let observe_query =
+                                        order_up_adapters::paseo::ObserveReviewQuery {
+                                            base_query: FindSessionQuery {
+                                                run_id: run_uuid,
+                                                session: request.session,
+                                                role: request.role.clone(),
+                                                provider: request.provider.clone(),
+                                                model: request.model.clone(),
+                                                expected_cwd: repo_buf,
+                                                for_cleanup: false,
+                                            },
+                                            head: head_owned,
+                                            prompt: request.prompt.clone(),
+                                            browser_criteria: Vec::new(),
+                                            expected_agent_id: None,
+                                        };
+                                    let recovered_opt = tokio::select! {
+                                        biased;
+                                        _ = sibling_cancel.cancelled() => None,
+                                        res = paseo.observe_review(&observe_query) => Some(res),
+                                    };
+                                    let Some(recovered_res) = recovered_opt else {
+                                        stop_review_session(
+                                            paseo.as_ref(),
+                                            &db,
+                                            &run_id_full,
+                                            run_uuid,
+                                            attempt,
+                                            &request.role,
+                                            request.session,
+                                            ws_id.as_deref(),
+                                            &request.provider,
+                                            &request.model,
+                                            "sibling_cancelled",
+                                        )
+                                        .await;
+                                        return crate::fanout::UnitOutcome::Cancelled;
+                                    };
+                                    match recovered_res.ok().flatten() {
+                                        Some(ObservedSession::Found {
+                                            recovered_verdict: Some(v),
+                                            ..
+                                        }) => v,
+                                        _ => {
+                                            let _ = db
+                                                .record_worker_session(
+                                                    order_up_db::RecordWorkerSessionRequest {
+                                                        run_id: run_id_full,
+                                                        attempt,
+                                                        role: request.role,
+                                                        session_uuid: request.session.to_string(),
+                                                        agent_id: None,
+                                                        workspace_id: ws_id,
+                                                        provider: request.provider,
+                                                        model: request.model,
+                                                        status: "failed".to_owned(),
+                                                        outcome: Some("launch_failed".to_owned()),
+                                                    },
+                                                )
+                                                .await;
+                                            return crate::fanout::UnitOutcome::Completed(
+                                                ReviewFanoutUnitOutput::Primary(Err(
+                                                    launch_err.into()
+                                                )),
+                                            );
+                                        }
+                                    }
+                                }
+                            };
+                            match evaluate_verdict_with_decisions(
+                                &raw_verdict,
+                                &[],
+                                has_owner_decisions,
+                            ) {
+                                Ok((parsed, decision)) => crate::fanout::UnitOutcome::Completed(
+                                    ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
+                                        parsed,
+                                        decision,
+                                    })),
+                                ),
+                                Err(err) => {
+                                    let _ = db
+                                        .record_worker_session(
+                                            order_up_db::RecordWorkerSessionRequest {
+                                                run_id: run_id_full,
+                                                attempt,
+                                                role: request.role,
+                                                session_uuid: request.session.to_string(),
+                                                agent_id: None,
+                                                workspace_id: ws_id,
+                                                provider: request.provider,
+                                                model: request.model,
+                                                status: "failed".to_owned(),
+                                                outcome: Some("invalid_verdict".to_owned()),
+                                            },
+                                        )
+                                        .await;
+                                    crate::fanout::UnitOutcome::Completed(
+                                        ReviewFanoutUnitOutput::Primary(Err(err.into())),
+                                    )
+                                }
+                            }
+                        }
+                        ReviewFanoutUnitInput::Second {
+                            request,
+                            actor,
+                            level,
+                        } => {
+                            let launch_opt = tokio::select! {
+                                biased;
+                                _ = sibling_cancel.cancelled() => None,
+                                res = paseo.launch_structured_review(&request) => Some(res),
+                            };
+                            let Some(launch_res) = launch_opt else {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &actor.provider,
+                                    &actor.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            };
+                            let raw = match launch_res {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    let _ = db
+                                        .record_worker_session(
+                                            order_up_db::RecordWorkerSessionRequest {
+                                                run_id: run_id_full,
+                                                attempt,
+                                                role: request.role,
+                                                session_uuid: request.session.to_string(),
+                                                agent_id: None,
+                                                workspace_id: ws_id,
+                                                provider: actor.provider,
+                                                model: actor.model,
+                                                status: "failed".to_owned(),
+                                                outcome: Some("launch_failed".to_owned()),
+                                            },
+                                        )
+                                        .await;
+                                    return crate::fanout::UnitOutcome::Completed(
+                                        ReviewFanoutUnitOutput::Second(Err(err.into())),
+                                    );
+                                }
+                            };
+                            let (other, outcome) = match evaluate_verdict_with_decisions(
+                                &raw,
+                                &[],
+                                has_owner_decisions,
+                            ) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    let _ = db
+                                        .record_worker_session(
+                                            order_up_db::RecordWorkerSessionRequest {
+                                                run_id: run_id_full,
+                                                attempt,
+                                                role: request.role,
+                                                session_uuid: request.session.to_string(),
+                                                agent_id: None,
+                                                workspace_id: ws_id,
+                                                provider: actor.provider,
+                                                model: actor.model,
+                                                status: "failed".to_owned(),
+                                                outcome: Some("invalid_verdict".to_owned()),
+                                            },
+                                        )
+                                        .await;
+                                    return crate::fanout::UnitOutcome::Completed(
+                                        ReviewFanoutUnitOutput::Second(Err(err.into())),
+                                    );
+                                }
+                            };
+                            let second_agent_id = lookup_review_agent_ids(
+                                paseo.as_ref(),
+                                &run_id_full,
+                                run_uuid,
+                                request.session,
+                            )
+                            .await
+                            .into_iter()
+                            .next();
+                            let _ = db
+                                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                                    run_id: run_id_full,
+                                    attempt,
+                                    role: request.role,
+                                    session_uuid: request.session.to_string(),
+                                    agent_id: second_agent_id.map(|id| id.to_string()),
+                                    workspace_id: ws_id,
+                                    provider: actor.provider.clone(),
+                                    model: actor.model.clone(),
+                                    status: "done".to_owned(),
+                                    outcome: Some(outcome.clone()),
+                                })
+                                .await;
+                            crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(
+                                Ok(SecondReviewUnitSuccess {
+                                    actor,
+                                    level,
+                                    parsed: other,
+                                    decision: outcome,
+                                }),
+                            ))
+                        }
+                        ReviewFanoutUnitInput::Specialist {
+                            request,
+                            assignment,
+                            schema_write_error,
+                        } => {
+                            let t0 = Instant::now();
+                            if let Some(err) = schema_write_error {
+                                let _ = db
+                                    .record_worker_session(
+                                        order_up_db::RecordWorkerSessionRequest {
+                                            run_id: run_id_full,
+                                            attempt,
+                                            role: request.role,
+                                            session_uuid: request.session.to_string(),
+                                            agent_id: None,
+                                            workspace_id: ws_id,
+                                            provider: request.provider.clone(),
+                                            model: request.model.clone(),
+                                            status: "failed".to_owned(),
+                                            outcome: Some("error".to_owned()),
+                                        },
+                                    )
+                                    .await;
+                                return crate::fanout::UnitOutcome::Completed(
+                                    ReviewFanoutUnitOutput::Specialist(
+                                        crate::review_fanout::SpecialistOutcome {
+                                            lens: assignment.lens,
+                                            provider: request.provider,
+                                            model: request.model,
+                                            verdict: "error".to_owned(),
+                                            summary: String::new(),
+                                            findings: Vec::new(),
+                                            matched_files: assignment.matched_files,
+                                            elapsed_ms: t0.elapsed().as_millis(),
+                                            usage: None,
+                                            error: Some(err),
+                                        },
+                                    ),
+                                );
+                            }
+
+                            let launch_opt = tokio::select! {
+                                biased;
+                                _ = sibling_cancel.cancelled() => None,
+                                res = paseo.launch_structured_review(&request) => Some(res),
+                            };
+                            let Some(launch_res) = launch_opt else {
+                                stop_review_session(
+                                    paseo.as_ref(),
+                                    &db,
+                                    &run_id_full,
+                                    run_uuid,
+                                    attempt,
+                                    &request.role,
+                                    request.session,
+                                    ws_id.as_deref(),
+                                    &request.provider,
+                                    &request.model,
+                                    "sibling_cancelled",
+                                )
+                                .await;
+                                return crate::fanout::UnitOutcome::Cancelled;
+                            };
+                            let elapsed_ms = t0.elapsed().as_millis();
+                            let sp_agent_id = lookup_review_agent_ids(
+                                paseo.as_ref(),
+                                &run_id_full,
+                                run_uuid,
+                                request.session,
+                            )
+                            .await
+                            .into_iter()
+                            .next();
+                            let usage = match sp_agent_id {
+                                Some(agent_id) => paseo
+                                    .capture_session_telemetry(agent_id)
+                                    .await
+                                    .ok()
+                                    .and_then(|(u, _)| u),
+                                None => None,
+                            };
+
+                            let sp_outcome = match launch_res.and_then(|raw| {
+                                crate::review_fanout::parse_specialist_verdict(&raw).map_err(|e| {
+                                    order_up_adapters::AdapterError::malformed(e.to_string())
+                                })
+                            }) {
+                                Ok(parsed_sp) => {
+                                    let _ = db
+                                        .record_worker_session(
+                                            order_up_db::RecordWorkerSessionRequest {
+                                                run_id: run_id_full,
+                                                attempt,
+                                                role: request.role,
+                                                session_uuid: request.session.to_string(),
+                                                agent_id: sp_agent_id.map(|id| id.to_string()),
+                                                workspace_id: ws_id,
+                                                provider: request.provider.clone(),
+                                                model: request.model.clone(),
+                                                status: "done".to_owned(),
+                                                outcome: Some(parsed_sp.verdict.clone()),
+                                            },
+                                        )
+                                        .await;
+                                    crate::review_fanout::SpecialistOutcome {
+                                        lens: assignment.lens,
+                                        provider: request.provider,
+                                        model: request.model,
+                                        verdict: parsed_sp.verdict,
+                                        summary: parsed_sp.summary,
+                                        findings: parsed_sp.findings,
+                                        matched_files: assignment.matched_files,
+                                        elapsed_ms,
+                                        usage,
+                                        error: None,
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = db
+                                        .record_worker_session(
+                                            order_up_db::RecordWorkerSessionRequest {
+                                                run_id: run_id_full,
+                                                attempt,
+                                                role: request.role,
+                                                session_uuid: request.session.to_string(),
+                                                agent_id: sp_agent_id.map(|id| id.to_string()),
+                                                workspace_id: ws_id,
+                                                provider: request.provider.clone(),
+                                                model: request.model.clone(),
+                                                status: "failed".to_owned(),
+                                                outcome: Some("error".to_owned()),
+                                            },
+                                        )
+                                        .await;
+                                    crate::review_fanout::SpecialistOutcome {
+                                        lens: assignment.lens,
+                                        provider: request.provider,
+                                        model: request.model,
+                                        verdict: "error".to_owned(),
+                                        summary: String::new(),
+                                        findings: Vec::new(),
+                                        matched_files: assignment.matched_files,
+                                        elapsed_ms,
+                                        usage,
+                                        error: Some(err.to_string()),
+                                    }
+                                }
+                            };
+                            crate::fanout::UnitOutcome::Completed(
+                                ReviewFanoutUnitOutput::Specialist(sp_outcome),
+                            )
+                        }
+                    }
+                }
+            },
+            |completed| {
+                if completed
+                    .last()
+                    .is_some_and(|res| review_unit_triggers_early_escalation(&res.output))
+                {
+                    crate::fanout::FanoutControl::PromoteEarly
+                } else {
+                    crate::fanout::FanoutControl::Continue
+                }
+            },
+        )
+        .await;
+
+        if cancel.is_cancelled() {
+            return Ok(FreshReviewOutcome::Cancelled);
+        }
+
+        if self.owner_decisions_for_run(run).await? != plan.owner_decisions {
+            bail!(
+                "Owner decisions changed during review. Review the updated instructions before retrying."
+            );
+        }
+
+        let mut primary_out: Option<Result<PrimaryReviewUnitSuccess>> = None;
+        let mut second_out: Option<Result<SecondReviewUnitSuccess>> = None;
+        let mut specialist_outcomes: Vec<crate::review_fanout::SpecialistOutcome> = Vec::new();
+        for res in fanout_outcome.completed {
+            match res.output {
+                ReviewFanoutUnitOutput::Primary(out) => primary_out = Some(out),
+                ReviewFanoutUnitOutput::Second(out) => second_out = Some(out),
+                ReviewFanoutUnitOutput::Specialist(out) => specialist_outcomes.push(out),
+            }
+        }
+        specialist_outcomes.sort_by_key(|o| o.lens);
+
+        let finished_stamp = format_utc_seconds(self.db.now());
+        if !specialist_outcomes.is_empty() {
+            self.record_specialist_review_outcomes(
                 run,
-                repo,
-                base,
                 head,
-                &plan.reviewer,
-                mode,
-                &remote_ref_note,
-                review_workspace_id.clone(),
-                cancel.clone(),
+                &specialist_started_stamp,
+                &finished_stamp,
+                &specialist_outcomes,
             )
             .await;
-        let synthesis_report = if !specialist_outcomes.is_empty() {
-            let (merged, final_dec, report) = crate::review_fanout::synthesize_review_verdict(
-                parsed,
-                &decision,
-                &specialist_outcomes,
+        }
+
+        if fanout_outcome.promoted_early && !fanout_outcome.cancelled_keys.is_empty() {
+            tracing::info!(
+                run_id = %run.id,
+                attempt = run.attempt,
+                cancelled_siblings = ?fanout_outcome.cancelled_keys,
+                "review fan-out promoted early on escalate verdict; cancelled in-flight siblings"
             );
-            parsed = merged;
-            decision = final_dec;
-            Some(report)
+            let _ = self
+                .db
+                .append_attempt_events(
+                    run.id.clone(),
+                    run.attempt,
+                    vec![RecordAttemptEventRequest {
+                        ts: None,
+                        source: "controller".to_owned(),
+                        kind: "note".to_owned(),
+                        tool_name: Some("review_early_promotion".to_owned()),
+                        target: Some("review".to_owned()),
+                        status: Some("escalate".to_owned()),
+                        summary: format!(
+                            "Review fan-out promoted early on `escalate` verdict; cancelled in-flight sibling(s): {}.",
+                            fanout_outcome.cancelled_keys.join(", ")
+                        ),
+                        digest: Some(head.to_owned()),
+                        source_event_id: format!(
+                            "review_early_promotion:{}:{head}",
+                            run.attempt
+                        ),
+                    }],
+                )
+                .await;
+        }
+
+        let primary_completed = matches!(primary_out, Some(Ok(_)));
+        let (mut parsed, decision, primary, second_record, synthesis_report) = match primary_out {
+            Some(Ok(primary_res)) => {
+                let mut parsed = primary_res.parsed;
+                let mut decision = primary_res.decision;
+                let primary = json!({"decision": decision, "findings": parsed.findings});
+                let mut second_record = None;
+                if let Some(second_res_or_err) = second_out {
+                    match second_res_or_err {
+                        Ok(second_res) => {
+                            second_record = Some(json!({
+                                "assignment_version": 1,
+                                "role": "second-review",
+                                "coder": plan.author,
+                                "reviewer": second_res.actor,
+                                "independence": second_res.level.as_str(),
+                                "decision": second_res.decision,
+                                "verdict": second_res.parsed,
+                                "overlap": crate::pairing::overlap(
+                                    &parsed.findings,
+                                    &second_res.parsed.findings,
+                                ),
+                            }));
+                            if second_res.decision == "escalate" || decision == "pass" {
+                                decision = second_res.decision;
+                            }
+                            parsed.verdict = decision.clone();
+                            parsed.findings.extend(second_res.parsed.findings);
+                            parsed.within_task_scope &= second_res.parsed.within_task_scope;
+                            parsed.test_integrity.weakened |=
+                                second_res.parsed.test_integrity.weakened;
+                            parsed.test_integrity.hardcoded_or_special_cased |=
+                                second_res.parsed.test_integrity.hardcoded_or_special_cased;
+                            if second_res.parsed.decisions_honored == Some(false) {
+                                parsed.decisions_honored = Some(false);
+                            }
+                        }
+                        Err(err) => {
+                            if !fanout_outcome.promoted_early {
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                run_id = %run.id,
+                                %err,
+                                "ignoring second-review error after early escalation promotion"
+                            );
+                        }
+                    }
+                }
+                let synthesis_report = if !specialist_outcomes.is_empty() {
+                    let (merged, final_dec, report) =
+                        crate::review_fanout::synthesize_review_verdict(
+                            parsed,
+                            &decision,
+                            &specialist_outcomes,
+                        );
+                    parsed = merged;
+                    decision = final_dec;
+                    Some(report)
+                } else {
+                    None
+                };
+                (parsed, decision, primary, second_record, synthesis_report)
+            }
+            Some(Err(primary_err)) if !fanout_outcome.promoted_early => {
+                return Err(primary_err);
+            }
+            None if !fanout_outcome.promoted_early => {
+                bail!("Primary review task did not complete.");
+            }
+            _ => {
+                // Early promotion triggered by `second-review` or a `specialist` before
+                // primary completed. Keep `primary.decision = "cancelled"` so pairing
+                // metrics never attribute the escalation to the cancelled primary, and
+                // omit `second_review.overlap` when primary did not finish.
+                let primary = json!({"decision": "cancelled", "findings": []});
+                let mut second_record = None;
+                let (mut parsed, mut decision) = match second_out {
+                    Some(Ok(second_res)) => {
+                        second_record = Some(json!({
+                            "assignment_version": 1,
+                            "role": "second-review",
+                            "coder": plan.author,
+                            "reviewer": second_res.actor,
+                            "independence": second_res.level.as_str(),
+                            "decision": second_res.decision,
+                            "verdict": second_res.parsed,
+                        }));
+                        (second_res.parsed, second_res.decision)
+                    }
+                    _ => (
+                        order_up_adapters::paseo::ReviewVerdict {
+                            verdict: "escalate".to_owned(),
+                            findings: Vec::new(),
+                            test_integrity: order_up_adapters::paseo::TestIntegrity {
+                                weakened: false,
+                                hardcoded_or_special_cased: false,
+                                notes: "Primary review cancelled after early escalation."
+                                    .to_owned(),
+                            },
+                            within_task_scope: true,
+                            decisions_honored: None,
+                            assumptions: Vec::new(),
+                            browser_criteria: None,
+                            efficiency: None,
+                        },
+                        "cancelled".to_owned(),
+                    ),
+                };
+                let synthesis_report = if !specialist_outcomes.is_empty() {
+                    let (merged, final_dec, report) =
+                        crate::review_fanout::synthesize_review_verdict(
+                            parsed,
+                            &decision,
+                            &specialist_outcomes,
+                        );
+                    parsed = merged;
+                    decision = final_dec;
+                    Some(report)
+                } else {
+                    None
+                };
+                if decision != "escalate" {
+                    decision = "escalate".to_owned();
+                    parsed.verdict = decision.clone();
+                }
+                (parsed, decision, primary, second_record, synthesis_report)
+            }
+        };
+
+        // Best-effort capture of the primary reviewer session's own token usage & churn
+        // when primary completed normally (if primary was cancelled on early escalation,
+        // `stop_review_session` already recorded its `cancelled` status).
+        let reviewer_telemetry = if primary_completed {
+            let review_agent_id =
+                lookup_review_agent_ids(self.paseo.as_ref(), &run.id, run_uuid, review_session)
+                    .await
+                    .into_iter()
+                    .next();
+            let _ = self
+                .db
+                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    role: "review".to_owned(),
+                    session_uuid: review_session.to_string(),
+                    agent_id: review_agent_id.map(|id| id.to_string()),
+                    workspace_id: review_workspace_id,
+                    provider: plan.reviewer.provider.clone(),
+                    model: plan.reviewer.model.clone(),
+                    status: "done".to_owned(),
+                    outcome: Some(decision.clone()),
+                })
+                .await;
+            let telemetry = match review_agent_id {
+                Some(rev_agent_id) => self
+                    .paseo
+                    .capture_session_telemetry(rev_agent_id)
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let eff_rating = parsed.efficiency.as_ref().map(|e| e.rating.clone());
+            let eff_suggestions_count = parsed
+                .efficiency
+                .as_ref()
+                .map_or(0, |e| e.suggestions.len() as u64);
+            let reviewer_usage_req = {
+                let u = telemetry.as_ref().and_then(|(u, _)| u.as_ref());
+                let churn = telemetry.as_ref().map(|(_, c)| c);
+                RecordSessionUsageRequest {
+                    id: Some(format!(
+                        "{}:{}:review:{review_session}",
+                        run.id, run.attempt
+                    )),
+                    target_id: run.target_id.clone(),
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    role: "review".to_owned(),
+                    provider: plan.reviewer.provider.clone(),
+                    model: plan.reviewer.model.clone(),
+                    input_tokens: u.map_or(0, |v| v.input_tokens),
+                    output_tokens: u.map_or(0, |v| v.output_tokens),
+                    cached_tokens: u.map_or(0, |v| v.cached_tokens),
+                    cache_write_tokens: u.map_or(0, |v| v.cache_write_tokens),
+                    total_tokens: u.map_or(0, |v| v.normalized_total()),
+                    cost_usd: u.map_or(0.0, |v| v.cost_usd),
+                    duration_secs: churn.and_then(|c| c.duration_secs),
+                    tool_calls: churn.map_or(0, |c| c.tool_calls),
+                    tool_errors: churn.map_or(0, |c| c.tool_errors),
+                    repeated_file_reads: churn.map_or(0, |c| c.repeated_file_reads),
+                    files_changed: coder_usage.map_or(0, |c| c.files_changed),
+                    insertions: coder_usage.map_or(0, |c| c.insertions),
+                    deletions: coder_usage.map_or(0, |c| c.deletions),
+                    efficiency_rating: eff_rating,
+                    efficiency_suggestions: eff_suggestions_count,
+                    created_at: Some(finished_stamp.clone()),
+                }
+            };
+            if telemetry.is_some() || parsed.efficiency.is_some() {
+                if let Err(err) = self
+                    .db
+                    .record_session_usage(reviewer_usage_req.clone())
+                    .await
+                {
+                    tracing::warn!(
+                        run_id = %run.id,
+                        %err,
+                        "failed to record reviewer session_usage telemetry"
+                    );
+                }
+            }
+            telemetry
         } else {
             None
         };
-        let finished_stamp = format_utc_seconds(self.db.now());
-
-        // Best-effort capture of the reviewer session's own token usage & churn.
-        // Because `launch_structured_review` runs synchronously, the completed session is
-        // usually idle rather than active in `--background`, so query `review_inventory()`
-        // (`--global --all`) first before falling back to `review_sessions()`.
-        let review_session_str = review_session.to_string();
-        let mut review_agent_id = self
-            .paseo
-            .review_inventory()
-            .await
-            .ok()
-            .and_then(|entries| {
-                entries.into_iter().find_map(|entry| {
-                    let run_matches = entry.run_id.as_deref() == Some(run.id.as_str())
-                        || entry.run_id.as_deref() == Some(run_uuid.to_string().as_str());
-                    if run_matches && entry.session.as_deref() == Some(review_session_str.as_str())
-                    {
-                        Uuid::parse_str(&entry.id).ok()
-                    } else {
-                        None
-                    }
-                })
-            });
-        if review_agent_id.is_none() {
-            if let Ok(ids) = self.paseo.review_sessions(run_uuid, review_session).await {
-                review_agent_id = ids.into_iter().find_map(|s| Uuid::parse_str(&s).ok());
-            }
-        }
-        let _ = self
-            .db
-            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                run_id: run.id.clone(),
-                attempt: run.attempt,
-                role: "review".to_owned(),
-                session_uuid: review_session.to_string(),
-                agent_id: review_agent_id.map(|id| id.to_string()),
-                workspace_id: review_workspace_id,
-                provider: plan.reviewer.provider.clone(),
-                model: plan.reviewer.model.clone(),
-                status: "done".to_owned(),
-                outcome: Some(decision.clone()),
-            })
-            .await;
-        let reviewer_telemetry = match review_agent_id {
-            Some(rev_agent_id) => self
-                .paseo
-                .capture_session_telemetry(rev_agent_id)
-                .await
-                .ok(),
-            None => None,
-        };
-        let eff_rating = parsed.efficiency.as_ref().map(|e| e.rating.clone());
-        let eff_suggestions_count = parsed
-            .efficiency
-            .as_ref()
-            .map_or(0, |e| e.suggestions.len() as u64);
-        let reviewer_usage_req = {
-            let u = reviewer_telemetry.as_ref().and_then(|(u, _)| u.as_ref());
-            let churn = reviewer_telemetry.as_ref().map(|(_, c)| c);
-            RecordSessionUsageRequest {
-                id: Some(format!(
-                    "{}:{}:review:{review_session}",
-                    run.id, run.attempt
-                )),
-                target_id: run.target_id.clone(),
-                run_id: run.id.clone(),
-                attempt: run.attempt,
-                role: "review".to_owned(),
-                provider: plan.reviewer.provider.clone(),
-                model: plan.reviewer.model.clone(),
-                input_tokens: u.map_or(0, |v| v.input_tokens),
-                output_tokens: u.map_or(0, |v| v.output_tokens),
-                cached_tokens: u.map_or(0, |v| v.cached_tokens),
-                cache_write_tokens: u.map_or(0, |v| v.cache_write_tokens),
-                total_tokens: u.map_or(0, |v| v.normalized_total()),
-                cost_usd: u.map_or(0.0, |v| v.cost_usd),
-                duration_secs: churn.and_then(|c| c.duration_secs),
-                tool_calls: churn.map_or(0, |c| c.tool_calls),
-                tool_errors: churn.map_or(0, |c| c.tool_errors),
-                repeated_file_reads: churn.map_or(0, |c| c.repeated_file_reads),
-                files_changed: coder_usage.map_or(0, |c| c.files_changed),
-                insertions: coder_usage.map_or(0, |c| c.insertions),
-                deletions: coder_usage.map_or(0, |c| c.deletions),
-                efficiency_rating: eff_rating,
-                efficiency_suggestions: eff_suggestions_count,
-                created_at: Some(finished_stamp.clone()),
-            }
-        };
-        if reviewer_telemetry.is_some() || parsed.efficiency.is_some() {
-            if let Err(err) = self
-                .db
-                .record_session_usage(reviewer_usage_req.clone())
-                .await
-            {
-                tracing::warn!(
-                    run_id = %run.id,
-                    %err,
-                    "failed to record reviewer session_usage telemetry"
-                );
-            }
-        }
 
         if !disclosures.is_empty() || !parsed.assumptions.is_empty() {
             let changed_paths = match plan.identity.as_ref() {
                 Some(id) if !id.changed_paths.is_empty() => id.changed_paths.clone(),
-                _ => self
-                    .git
-                    .diff_name_only(repo, base, head)
-                    .await
-                    .unwrap_or_default(),
+                _ => match diff_changed_paths {
+                    Some(paths) => paths,
+                    None => self
+                        .git
+                        .diff_name_only(repo, base, head)
+                        .await
+                        .unwrap_or_default(),
+                },
             };
             disclosures.retain(|a| changed_paths.contains(&a.file));
             parsed
@@ -6776,6 +7283,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     obj.insert("synthesis".to_owned(), serde_json::to_value(synth)?);
                 }
             }
+        }
+        if fanout_outcome.promoted_early && !fanout_outcome.cancelled_keys.is_empty() {
+            review_detail["promoted_early"] = json!(true);
+            review_detail["cancelled_siblings"] = json!(fanout_outcome.cancelled_keys);
         }
 
         Ok(FreshReviewOutcome::Completed(Box::new(ExecutedReview {
@@ -7236,20 +7747,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         &self,
         run: &RunRow,
         run_uuid: Uuid,
-        sessions: &[Uuid],
-        reviewer: &AgentActor,
+        sessions: &[ActiveReviewSession],
         workspace_id: Option<&str>,
         reason: &str,
     ) {
         let inventory = self.paseo.review_inventory().await.ok().unwrap_or_default();
-        for (idx, session) in sessions.iter().enumerate() {
-            let session_str = session.to_string();
-            let role = if idx == 0 { "review" } else { "second-review" };
+        let run_uuid_str = run_uuid.to_string();
+        for active in sessions {
+            let session_str = active.session.to_string();
             let mut agent_ids: BTreeSet<Uuid> = inventory
                 .iter()
                 .filter_map(|entry| {
                     let run_matches = entry.run_id.as_deref() == Some(run.id.as_str())
-                        || entry.run_id.as_deref() == Some(run_uuid.to_string().as_str());
+                        || entry.run_id.as_deref() == Some(run_uuid_str.as_str());
                     if run_matches && entry.session.as_deref() == Some(session_str.as_str()) {
                         Uuid::parse_str(&entry.id).ok()
                     } else {
@@ -7257,7 +7767,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     }
                 })
                 .collect();
-            if let Ok(ids) = self.paseo.review_sessions(run_uuid, *session).await {
+            if let Ok(ids) = self.paseo.review_sessions(run_uuid, active.session).await {
                 for raw in ids {
                     if let Ok(aid) = Uuid::parse_str(&raw) {
                         agent_ids.insert(aid);
@@ -7273,12 +7783,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .record_worker_session(order_up_db::RecordWorkerSessionRequest {
                     run_id: run.id.clone(),
                     attempt: run.attempt,
-                    role: role.to_owned(),
+                    role: active.role.clone(),
                     session_uuid: session_str,
                     agent_id: agent_ids.iter().next().map(ToString::to_string),
                     workspace_id: workspace_id.map(ToOwned::to_owned),
-                    provider: reviewer.provider.clone(),
-                    model: reviewer.model.clone(),
+                    provider: active.provider.clone(),
+                    model: active.model.clone(),
                     status: "cancelled".to_owned(),
                     outcome: Some(reason.to_owned()),
                 })
@@ -7328,7 +7838,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         },
                     )
                     .await?;
-                let active_sessions = Arc::new(Mutex::new(vec![plan.review_session]));
+                let active_sessions = Arc::new(Mutex::new(vec![ActiveReviewSession {
+                    session: plan.review_session,
+                    role: "review".to_owned(),
+                    provider: plan.reviewer.provider.clone(),
+                    model: plan.reviewer.model.clone(),
+                }]));
                 let workspace_slot = Arc::new(Mutex::new(None));
                 match self
                     .execute_fresh_review(
@@ -9143,5 +9658,177 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(rendered.contains("Use checked_mul"));
         assert!(rendered.contains("Return 0 on overflow"));
         assert!(rendered.contains("<<<<<<< HEAD"));
+    }
+
+    fn test_run_with_task_spec(task_spec: Option<&str>) -> RunRow {
+        RunRow {
+            id: Uuid::new_v4().to_string(),
+            issue_id: 1,
+            identifier: "LAB-1".to_owned(),
+            title: "Test".to_owned(),
+            instructions: "Test".to_owned(),
+            fingerprint: "fp".to_owned(),
+            stage: "review_queued".to_owned(),
+            attempt: 1,
+            created: "2026-12-18T00:00:00Z".to_owned(),
+            updated: "2026-12-18T00:00:00Z".to_owned(),
+            head: None,
+            tree: None,
+            agent_id: None,
+            summary: String::new(),
+            pr_url: None,
+            cancel: 0,
+            base: None,
+            target_id: "demo".to_owned(),
+            profile_hash: "ph".to_owned(),
+            stage_id: "default".to_owned(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: task_spec.map(ToOwned::to_owned),
+            feedback_parent: None,
+            published_head: None,
+            published_branch: None,
+            order_id: None,
+        }
+    }
+
+    #[test]
+    fn should_run_review_specialists_skips_mechanical_upkeep_unless_explicitly_pinned() {
+        let disabled = crate::review_fanout::ReviewFanoutPolicy::default();
+        let enabled = crate::review_fanout::ReviewFanoutPolicy {
+            enabled: true,
+            ..crate::review_fanout::ReviewFanoutPolicy::default()
+        };
+        let pinned_lenses = crate::review_fanout::ReviewFanoutPolicy {
+            enabled: true,
+            lenses: vec![crate::review_fanout::ReviewLens::Security],
+            ..crate::review_fanout::ReviewFanoutPolicy::default()
+        };
+
+        let ordinary = test_run_with_task_spec(None);
+        let implement = test_run_with_task_spec(Some(r#"{"inputs":{"kind":"implement"}}"#));
+        let repair = test_run_with_task_spec(Some(r#"{"inputs":{"kind":"repair"}}"#));
+        let dep_update =
+            test_run_with_task_spec(Some(r#"{"inputs":{"kind":"dependency-update"}}"#));
+        let flaky = test_run_with_task_spec(Some(r#"{"inputs":{"kind":"flaky-test"}}"#));
+        let dep_opted_in = test_run_with_task_spec(Some(
+            r#"{"inputs":{"kind":"dependency-update","review_fanout":true}}"#,
+        ));
+
+        assert!(!should_run_review_specialists(&ordinary, &disabled));
+        assert!(should_run_review_specialists(&ordinary, &enabled));
+        assert!(should_run_review_specialists(&implement, &enabled));
+        assert!(should_run_review_specialists(&repair, &enabled));
+
+        // Mechanical upkeep tasks skip specialists unless explicitly pinned/configured.
+        assert!(!should_run_review_specialists(&dep_update, &enabled));
+        assert!(!should_run_review_specialists(&flaky, &enabled));
+        assert!(should_run_review_specialists(&dep_update, &pinned_lenses));
+        assert!(should_run_review_specialists(&flaky, &pinned_lenses));
+        assert!(should_run_review_specialists(&dep_opted_in, &enabled));
+    }
+
+    #[test]
+    fn early_escalation_triggers_only_on_escalate_or_blocker_specialist() {
+        let sample_verdict = |verdict: &str| order_up_adapters::paseo::ReviewVerdict {
+            verdict: verdict.to_owned(),
+            findings: Vec::new(),
+            test_integrity: order_up_adapters::paseo::TestIntegrity {
+                weakened: false,
+                hardcoded_or_special_cased: false,
+                notes: "ok".to_owned(),
+            },
+            within_task_scope: true,
+            decisions_honored: None,
+            assumptions: Vec::new(),
+            browser_criteria: None,
+            efficiency: None,
+        };
+        let actor = AgentActor {
+            provider: "codex".to_owned(),
+            model: "gpt-5.4".to_owned(),
+        };
+
+        assert!(!review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
+                parsed: sample_verdict("pass"),
+                decision: "pass".to_owned(),
+            }))
+        ));
+        assert!(!review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
+                parsed: sample_verdict("changes"),
+                decision: "changes".to_owned(),
+            }))
+        ));
+        assert!(review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Primary(Ok(PrimaryReviewUnitSuccess {
+                parsed: sample_verdict("escalate"),
+                decision: "escalate".to_owned(),
+            }))
+        ));
+        assert!(!review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Second(Ok(SecondReviewUnitSuccess {
+                actor: actor.clone(),
+                level: crate::config::ReviewIndependence::OtherProvider,
+                parsed: sample_verdict("changes"),
+                decision: "changes".to_owned(),
+            }))
+        ));
+        assert!(review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Second(Ok(SecondReviewUnitSuccess {
+                actor,
+                level: crate::config::ReviewIndependence::OtherProvider,
+                parsed: sample_verdict("escalate"),
+                decision: "escalate".to_owned(),
+            }))
+        ));
+
+        let sp_base = crate::review_fanout::SpecialistOutcome {
+            lens: crate::review_fanout::ReviewLens::Security,
+            provider: "claude".to_owned(),
+            model: "opus".to_owned(),
+            verdict: "pass".to_owned(),
+            summary: "ok".to_owned(),
+            findings: Vec::new(),
+            matched_files: vec!["src/auth.rs".to_owned()],
+            elapsed_ms: 10,
+            usage: None,
+            error: None,
+        };
+        assert!(!review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Specialist(sp_base.clone())
+        ));
+        let mut sp_changes = sp_base.clone();
+        sp_changes.verdict = "changes".to_owned();
+        assert!(!review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Specialist(sp_changes)
+        ));
+        let mut sp_escalate = sp_base.clone();
+        sp_escalate.verdict = "escalate".to_owned();
+        assert!(review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Specialist(sp_escalate)
+        ));
+        let mut sp_blocker = sp_base.clone();
+        sp_blocker.verdict = "changes".to_owned();
+        sp_blocker.findings.push(ReviewFinding {
+            severity: "blocker".to_owned(),
+            file: "src/auth.rs".to_owned(),
+            line: 10,
+            summary: "auth bypass".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            lens: None,
+        });
+        assert!(review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Specialist(sp_blocker)
+        ));
+        let mut sp_err = sp_base;
+        sp_err.verdict = "escalate".to_owned();
+        sp_err.error = Some("transient failure".to_owned());
+        assert!(!review_unit_triggers_early_escalation(
+            &ReviewFanoutUnitOutput::Specialist(sp_err)
+        ));
     }
 }
