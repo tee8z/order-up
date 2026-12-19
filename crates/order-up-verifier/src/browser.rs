@@ -304,7 +304,10 @@ pub fn evaluate(
                         kind: UnavailableKind::Timeout,
                     });
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                order_up_gate::wait_for_child_exit(
+                    [child.id()],
+                    deadline.saturating_duration_since(Instant::now()),
+                );
             }
             Err(_) => {
                 let _ = child.kill();

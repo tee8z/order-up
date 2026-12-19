@@ -472,6 +472,8 @@ pub fn stop_unit(unit: &str) {
         "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}"
     ));
     let mut bus_missing = 0u32;
+    let mut events = crate::events::Events::default();
+    events.watch(&group.join("cgroup.events"));
 
     loop {
         let env = user_systemd_env(None);
@@ -534,7 +536,7 @@ pub fn stop_unit(unit: &str) {
                 bus_missing = 0;
             }
         }
-        std::thread::sleep(Duration::from_secs(1));
+        events.wait(Duration::from_secs(1));
     }
 }
 

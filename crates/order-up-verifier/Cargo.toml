@@ -9,6 +9,7 @@ description = "Isolated verifier, browser review target, sandboxed coder launche
 publish = false
 
 [dependencies]
+order-up-gate = { path = "../order-up-gate" }
 anyhow.workspace = true
 axum.workspace = true
 hex.workspace = true

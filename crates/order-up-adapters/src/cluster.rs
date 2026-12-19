@@ -326,6 +326,15 @@ pub trait SandboxControl: Send + Sync {
     async fn checkpoint_status(&self, session_id: &str) -> AdapterResult<Option<SandboxSummary>>;
 }
 
+/// Opaque positions from a single verifier observation. Never mix versions
+/// between resource types, or reuse them across verifier attempts.
+#[derive(Default)]
+pub struct VerifierCursor {
+    claim: Option<String>,
+    pods: Option<String>,
+    awaiting_binding: bool,
+}
+
 /// Pluggable remote worker execution hook for headless verification and Land Queue
 /// / speculative landing lanes on Kubernetes.
 #[async_trait]
@@ -353,6 +362,25 @@ pub trait RemoteExecutionBackend: Send + Sync {
 
     /// Read the bound verifier pod’s placement or its trusted terminal result.
     async fn poll_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<SandboxPoll>;
+
+    async fn observe_verifier(
+        &self,
+        handle: &WorkerTaskHandle,
+        _cursor: &mut VerifierCursor,
+    ) -> AdapterResult<SandboxPoll> {
+        self.poll_verifier(handle).await
+    }
+
+    /// Backends without a change stream use the configured reconciliation bound.
+    async fn wait_for_change(
+        &self,
+        _handle: &WorkerTaskHandle,
+        _cursor: VerifierCursor,
+        retry: Duration,
+        limit: Duration,
+    ) {
+        tokio::time::sleep(retry.min(limit)).await;
+    }
 
     /// Find the claim for `task` by its stable name after a lost, ambiguous
     /// or interrupted create. `Ok(None)` means no claim has that name. A claim
@@ -572,8 +600,19 @@ impl KubernetesClusterClient {
         path: &str,
         body: Option<Value>,
     ) -> AdapterResult<Response> {
+        self.request_with_timeout(method, path, body, self.timeout)
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> AdapterResult<Response> {
         let url = format!("{}/{}", self.api_server, path.trim_start_matches('/'));
-        let mut req = self.client.request(method, &url);
+        let mut req = self.client.request(method, &url).timeout(timeout);
         if let Some(token) = self.read_bearer_token().await? {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -584,13 +623,74 @@ impl KubernetesClusterClient {
             if err.is_timeout() {
                 AdapterError::Timeout {
                     operation: format!("Kubernetes API {path}"),
-                    timeout: self.timeout,
+                    timeout,
                 }
             } else {
                 AdapterError::unavailable(format!("Kubernetes API request failed: {err}"))
             }
         })?;
         check_k8s_status(resp, path).await
+    }
+
+    async fn read_claim(
+        &self,
+        claim_name: &str,
+        version: &mut Option<String>,
+    ) -> AdapterResult<Option<WorkerClaimSummary>> {
+        validate_k8s_dns_label(claim_name, "claim_name")?;
+        let path = format!(
+            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims/{claim_name}",
+            self.namespace
+        );
+        match self.k8s_request(Method::GET, &path, None).await {
+            Ok(resp) => {
+                let raw: Value = resp.json().await.map_err(|e| {
+                    AdapterError::malformed(format!("invalid SandboxClaim JSON: {e}"))
+                })?;
+                *version = raw["metadata"]["resourceVersion"]
+                    .as_str()
+                    .map(str::to_owned);
+                Ok(Some(parse_worker_claim(&raw)))
+            }
+            Err(err) if err.status_code() == Some(404) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    // Stream bytes are only a wakeup. The next GET/LIST must still pass all
+    // UID, ownership, expiry and termination checks. Pace failed/expired watches.
+    async fn watch_resource(&self, path: String, version: &str, limit: Duration) -> bool {
+        let encoded: String = url::form_urlencoded::byte_serialize(version.as_bytes()).collect();
+        let path = format!(
+            "{path}&watch=true&resourceVersion={encoded}&timeoutSeconds={}",
+            limit.as_secs().max(1)
+        );
+        let Ok(mut response) = self
+            .request_with_timeout(Method::GET, &path, None, limit)
+            .await
+        else {
+            return false;
+        };
+        // A JSON line may span several HTTP chunks. Bound the buffer and
+        // never log watch contents, which may contain worker environment.
+        let mut line = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let end = chunk.iter().position(|&b| b == b'\n');
+            let data = &chunk[..end.unwrap_or(chunk.len())];
+            if line.len() + data.len() > 4 * 1024 * 1024 {
+                return false;
+            }
+            line.extend_from_slice(data);
+            if end.is_some() {
+                break;
+            }
+        }
+        serde_json::from_slice::<Value>(&line).is_ok_and(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("ADDED" | "MODIFIED" | "DELETED")
+            )
+        })
     }
 
     async fn get_list_items(&self, path: &str) -> AdapterResult<Vec<Value>> {
@@ -880,7 +980,61 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
     }
 
     async fn poll_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<SandboxPoll> {
-        let Some(claim) = self.worker_status(&handle.claim_name).await? else {
+        self.observe_verifier(handle, &mut VerifierCursor::default())
+            .await
+    }
+
+    async fn wait_for_change(
+        &self,
+        handle: &WorkerTaskHandle,
+        cursor: VerifierCursor,
+        retry: Duration,
+        limit: Duration,
+    ) {
+        // Only fall back to the short retry interval on a missing cursor or
+        // a failed watch. Healthy streams stay open until a real deadline.
+        let retry_at = tokio::time::Instant::now() + retry.min(limit);
+        let Some(version) = cursor.claim else {
+            tokio::time::sleep_until(retry_at).await;
+            return;
+        };
+        let claim = format!(
+            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims?fieldSelector=metadata.name%3D{}",
+            self.namespace, handle.claim_name
+        );
+        let pods = format!(
+            "api/v1/namespaces/{}/pods?labelSelector={VERIFIER_TASK_LABEL}%3D{}",
+            self.namespace, handle.task_id
+        );
+        let pod_watch = async {
+            if cursor.awaiting_binding {
+                return std::future::pending().await;
+            }
+            match cursor.pods {
+                Some(rv) => self.watch_resource(pods, &rv, limit).await,
+                None => false,
+            }
+        };
+        let changed = tokio::select! {
+            event = self.watch_resource(claim, &version, limit) => event,
+            event = pod_watch => event,
+            _ = tokio::time::sleep(limit) => return,
+        };
+        if !changed {
+            tokio::time::sleep_until(retry_at).await;
+        }
+    }
+
+    async fn observe_verifier(
+        &self,
+        handle: &WorkerTaskHandle,
+        cursor: &mut VerifierCursor,
+    ) -> AdapterResult<SandboxPoll> {
+        *cursor = VerifierCursor::default();
+        let Some(claim) = self
+            .read_claim(&handle.claim_name, &mut cursor.claim)
+            .await?
+        else {
             return Err(AdapterError::SandboxLost("verifier claim lost"));
         };
         let expired = claim
@@ -903,19 +1057,31 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
             return Err(AdapterError::SandboxLost("verifier claim lost or expired"));
         }
         let Some(name) = claim.sandbox_name else {
+            cursor.awaiting_binding = true;
             return Ok(SandboxPoll::Active(SandboxPlacement::default()));
         };
         validate_worker_task_id(&handle.task_id)?;
-        let pods = self
-            .get_list_items(&format!(
-                "api/v1/namespaces/{}/pods?labelSelector={VERIFIER_TASK_LABEL}%3D{}",
-                self.namespace, handle.task_id
-            ))
-            .await?;
+        let path = format!(
+            "api/v1/namespaces/{}/pods?labelSelector={VERIFIER_TASK_LABEL}%3D{}",
+            self.namespace, handle.task_id
+        );
+        let list: Value = self
+            .k8s_request(Method::GET, &path, None)
+            .await?
+            .json()
+            .await
+            .map_err(|e| AdapterError::malformed(format!("invalid Kubernetes JSON list: {e}")))?;
+        cursor.pods = list["metadata"]["resourceVersion"]
+            .as_str()
+            .map(str::to_owned);
+        let pods = list["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if pods.is_empty() && claim.ready.as_deref() != Some("True") {
             return Ok(SandboxPoll::Active(SandboxPlacement::default()));
         }
-        let [pod] = pods.as_slice() else {
+        let [pod] = pods else {
             return Err(AdapterError::SandboxLost("verifier pod lost or ambiguous"));
         };
         let owned = pod["metadata"]["ownerReferences"]
@@ -1050,21 +1216,7 @@ impl RemoteExecutionBackend for KubernetesClusterClient {
     }
 
     async fn worker_status(&self, claim_name: &str) -> AdapterResult<Option<WorkerClaimSummary>> {
-        validate_k8s_dns_label(claim_name, "claim_name")?;
-        let path = format!(
-            "{WORKER_CLAIM_API_GROUP}/namespaces/{}/sandboxclaims/{claim_name}",
-            self.namespace
-        );
-        match self.k8s_request(Method::GET, &path, None).await {
-            Ok(resp) => {
-                let raw: Value = resp.json().await.map_err(|e| {
-                    AdapterError::malformed(format!("invalid SandboxClaim JSON: {e}"))
-                })?;
-                Ok(Some(parse_worker_claim(&raw)))
-            }
-            Err(err) if err.status_code() == Some(404) => Ok(None),
-            Err(err) => Err(err),
-        }
+        self.read_claim(claim_name, &mut None).await
     }
 
     async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()> {
@@ -2537,6 +2689,41 @@ mod tests {
         object.lock().unwrap()["metadata"]["uid"] = json!("replacement");
         client.cancel_verifier(&handle).await.unwrap();
         assert_eq!(deletes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn verifier_watch_resumes_from_the_observed_version() {
+        let app = Router::new().route(
+            "/pods",
+            get(|uri: axum::http::Uri| async move {
+                assert_eq!(
+                    uri.query(),
+                    Some("labelSelector=test&watch=true&resourceVersion=17&timeoutSeconds=5")
+                );
+                "{\"type\":\"MODIFIED\"}\n"
+            }),
+        );
+        let client = KubernetesClusterClient::new(KubernetesClusterConfig {
+            api_server: spawn_mock_k8s(app).await,
+            namespace: "test".to_owned(),
+            token_path: None,
+            token_override: Some("secret".to_owned()),
+            ca_cert_path: None,
+            worker_pool: DEFAULT_WORKER_POOL.to_owned(),
+            gate_status_url: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert!(tokio::time::timeout(
+            Duration::from_secs(2),
+            client.watch_resource(
+                "pods?labelSelector=test".into(),
+                "17",
+                Duration::from_secs(5)
+            ),
+        )
+        .await
+        .expect("watch should wake on a modification"));
     }
 
     #[tokio::test]

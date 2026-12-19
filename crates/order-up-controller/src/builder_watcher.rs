@@ -1945,7 +1945,7 @@ fn read_gate_history_diag(history_dir: Option<&Path>, now_unix: f64) -> GateHist
 }
 
 #[allow(clippy::unnecessary_cast)]
-pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn disk_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -1955,7 +1955,15 @@ pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    let block = stat.f_frsize as u64;
+    Some((
+        (stat.f_bavail as u64).saturating_mul(block),
+        (stat.f_blocks as u64).saturating_mul(block),
+    ))
+}
+
+pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
+    disk_bytes(path).map(|(available, _)| available)
 }
 
 fn read_linux_meminfo_gb() -> (Option<f64>, Option<f64>) {

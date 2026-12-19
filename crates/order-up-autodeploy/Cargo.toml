@@ -12,6 +12,7 @@ name = "order-up-autodeploy"
 path = "src/main.rs"
 
 [dependencies]
+order-up-gate = { path = "../order-up-gate" }
 anyhow.workspace = true
 libc.workspace = true
 serde.workspace = true

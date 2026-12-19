@@ -420,6 +420,7 @@ fn run_teardown_with_timeout(
         .spawn()
         .with_context(|| format!("spawn teardown `{prog}` in {}", worktree_path.display()))?;
     let pgid = child.id();
+    let events = crate::events::Events::child(&child);
     let drainer = child.stderr.take().map(spawn_stderr_drainer);
 
     let deadline = Instant::now() + timeout;
@@ -439,7 +440,7 @@ fn run_teardown_with_timeout(
                     exited = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                events.wait(kill_deadline.saturating_duration_since(Instant::now()));
             }
             // Always SIGKILL the entire process group on timeout so any grandchildren
             // (even if the group leader already exited on SIGTERM) are terminated too.
@@ -462,7 +463,7 @@ fn run_teardown_with_timeout(
                 timeout.as_secs_f64()
             );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        events.wait(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -499,7 +500,12 @@ fn wait_until_exited(
         if live.is_empty() || Instant::now() >= deadline {
             return live;
         }
-        std::thread::sleep(Duration::from_millis(75));
+        crate::wait_for_child_exit(
+            live.iter().map(|p| p.pid),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1)),
+        );
     }
 }
 

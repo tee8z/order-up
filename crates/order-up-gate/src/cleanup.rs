@@ -77,6 +77,8 @@ fn drain_cgroup(group: &std::path::Path, timeout: Duration) -> Result<Value> {
     // cgroupfs cannot contain user-created symlinks. The fixed prefix excludes
     // system services, other users, and the operator's controller and coding units.
     let deadline = Instant::now() + timeout;
+    let mut events = crate::events::Events::default();
+    events.watch(&group.join("cgroup.events"));
     loop {
         match std::fs::read_to_string(group.join("cgroup.events")) {
             Ok(content) => {
@@ -99,7 +101,7 @@ fn drain_cgroup(group: &std::path::Path, timeout: Duration) -> Result<Value> {
         if Instant::now() >= deadline {
             bail!("Gate cgroup has not drained");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        events.wait(deadline.saturating_duration_since(Instant::now()));
     }
 }
 

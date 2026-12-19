@@ -3816,6 +3816,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(())
     }
 
+    async fn sandbox_stop(
+        &self,
+        run: &RunRow,
+        mut commits: tokio::sync::watch::Receiver<()>,
+    ) -> anyhow::Error {
+        loop {
+            if commits.changed().await.is_err() {
+                return anyhow::anyhow!("sandbox ownership watcher closed");
+            }
+            if let Err(err) = self.ensure_sandbox_current(run).await {
+                return err;
+            }
+        }
+    }
+
     /// The owner stop is durable and can arrive outside the controller RPC.
     /// Cancel only this worker and let it journal its outcome and release the UID.
     async fn run_verification_phase(
@@ -3832,18 +3847,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .run(request, log, limits, shutdown.clone())
                 .await?);
         }
+        let commits = self.db.subscribe_commits();
         self.ensure_sandbox_current(run).await?;
         let token = shutdown.child_token();
         let worker = self.verifier.run(request, log, limits, token.clone());
         tokio::pin!(worker);
-        let stop = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Err(err) = self.ensure_sandbox_current(run).await {
-                    break err;
-                }
-            }
-        };
+        let stop = self.sandbox_stop(run, commits);
         let outcome = tokio::select! {
             result = &mut worker => result,
             err = stop => {
@@ -4263,6 +4272,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .run_verification_phase(run, request, log, limits, shutdown)
                 .await;
         }
+        let commits = self.db.subscribe_commits();
         self.ensure_sandbox_current(run).await?;
         let token = shutdown.child_token();
         let github_ctx = status_profile.map(|p| (self.github.as_ref(), p));
@@ -4278,14 +4288,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             artifact_ttl_secs: crate::sandbox::DEFAULT_ARTIFACT_URL_TTL_SECS,
         });
         tokio::pin!(dag_fut);
-        let stop = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Err(err) = self.ensure_sandbox_current(run).await {
-                    break err;
-                }
-            }
-        };
+        let stop = self.sandbox_stop(run, commits);
         let outcome = tokio::select! {
             result = &mut dag_fut => result,
             err = stop => {

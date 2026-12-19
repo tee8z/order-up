@@ -567,3 +567,25 @@ Review the findings for relevance because matching a line alone cannot establish
 
 Compare rates within the same suite and case selection. This measures reviewer behavior on synthetic diffs.
 It does not run the planner, restore a checkpoint, execute candidate code or test the verifier itself.
+
+## Capacity and wakeups
+
+Without `--jobs`, lab-gate assigns the same fraction of online CPUs as the
+request's share of usable RAM, rounded down with a minimum of one. A gate
+requesting 8 GiB of a 32 GiB pool on a 16 CPU host gets four jobs. Explicit
+job counts still take precedence up to the host CPU count. The server defaults
+to one SQLite reader per available CPU up to 64. Use `--reader-connections`
+to set a fixed limit. The controller sizes its disk pressure threshold to
+10% of the state filesystem, capped at 100 GiB. Set `min_free_disk_bytes`
+to override it, including zero to disable the threshold.
+
+The Linux server watches the project registry for writes, atomic replacements
+and Kubernetes volume updates. A 30-second reconciliation catches missed
+changes or retries a failed metadata write.
+
+Linux gates use process and filesystem notifications. The capacity check also
+runs periodically because other workloads can release RAM without touching
+a gate file. Remote verification uses namespace-scoped Kubernetes watches on
+SandboxClaims and Pods. With read-only roles lacking watch permission, the
+existing verification interval bounds the next read. Watch events only trigger
+a fresh ownership and status check.

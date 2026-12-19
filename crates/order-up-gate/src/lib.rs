@@ -3,6 +3,8 @@
 
 pub mod builder_slot;
 pub mod cleanup;
+mod events;
+pub use events::wait_for_child_exit;
 mod forecast;
 pub mod gate;
 pub mod history;

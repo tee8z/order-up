@@ -87,8 +87,8 @@ pub struct ControllerConfig {
     pub agents_policy_file: Option<PathBuf>,
     #[serde(default)]
     pub types_dir: Option<PathBuf>,
-    /// Minimum free disk space required before starting new runs (default 100 GiB;
-    /// tests can set to 0 for small tmpfs fixtures).
+    /// Disk pressure threshold. File-based configs default to 10% of the
+    /// state volume up to 100 GiB. Explicit zero disables the threshold.
     #[serde(default = "default_min_free_bytes")]
     pub min_free_disk_bytes: u64,
     /// Optional SSH signing key path for candidate commits (when None, git default is used).
@@ -633,6 +633,13 @@ fn default_min_free_bytes() -> u64 {
     100 * 1024 * 1024 * 1024
 }
 
+fn disk_reserve(total: u64) -> u64 {
+    if total == 0 {
+        return default_min_free_bytes();
+    }
+    (total / 10).clamp(1, default_min_free_bytes())
+}
+
 fn default_tick_seconds() -> u64 {
     10
 }
@@ -891,12 +898,8 @@ impl ControllerConfig {
     pub fn from_json_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
-        if cfg.runtime == RuntimeMode::Remote
-            && serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("land_speculative_lanes").cloned())
-                .is_none()
-        {
+        let supplied: Value = serde_json::from_str(&raw)?;
+        if cfg.runtime == RuntimeMode::Remote && supplied.get("land_speculative_lanes").is_none() {
             cfg.land_speculative_lanes = REMOTE_LAND_SPECULATIVE_LANES;
         }
         if let Some(gate) = &cfg.remote_ci_required_actions_check {
@@ -907,6 +910,16 @@ impl ControllerConfig {
             gate.validate()?;
         }
         cfg.state = expand_tilde(&cfg.state);
+        if supplied.get("min_free_disk_bytes").is_none() {
+            // The state directory may be created later on the first boot.
+            if let Some((_, total)) = cfg
+                .state
+                .ancestors()
+                .find_map(crate::builder_watcher::disk_bytes)
+            {
+                cfg.min_free_disk_bytes = disk_reserve(total);
+            }
+        }
         if let Some(linear) = &mut cfg.linear {
             linear.key_file = expand_tilde(&linear.key_file);
         }
@@ -2922,6 +2935,35 @@ review_model = "gpt-6.3-astra"
     fn provider_cooldown_defaults_to_one_hour() {
         assert_eq!(default_cooldown_hours(), 1);
         assert_eq!(AgentPolicy::default().cooldown_hours, 1);
+    }
+
+    #[test]
+    fn disk_reserve_scales_with_state_volume_and_respects_overrides() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(disk_reserve(40 * GIB), 4 * GIB);
+        assert_eq!(disk_reserve(2000 * GIB), 100 * GIB);
+        assert_eq!(disk_reserve(0), 100 * GIB);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let mut config = serde_json::json!({"state": dir.path().join("new"), "owner": "alice"});
+        std::fs::write(&file, config.to_string()).unwrap();
+        let (_, total) = crate::builder_watcher::disk_bytes(dir.path()).unwrap();
+        assert_eq!(
+            ControllerConfig::from_json_file(&file)
+                .unwrap()
+                .min_free_disk_bytes,
+            disk_reserve(total)
+        );
+        for threshold in [0_u64, 1234] {
+            config["min_free_disk_bytes"] = threshold.into();
+            std::fs::write(&file, config.to_string()).unwrap();
+            assert_eq!(
+                ControllerConfig::from_json_file(&file)
+                    .unwrap()
+                    .min_free_disk_bytes,
+                threshold
+            );
+        }
     }
 
     #[test]
