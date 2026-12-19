@@ -1,0 +1,31 @@
+version = 1
+kind = "research"
+name = "Research"
+description = "Domain-agnostic structured investigation across parallel evidence shards."
+inputs = ["question", "shards"]
+
+[[stations]]
+id = "investigate"
+name = "Investigate"
+type = "record"
+needs = ["question", "shards"]
+produces = ["findings"]
+decider = "agent"
+task = "research"
+fanout = { mode = "shards", persona = "researcher" }
+
+[[stations]]
+id = "synthesize"
+name = "Synthesize"
+type = "record"
+needs = ["findings"]
+produces = ["brief"]
+decider = "agent"
+
+[[stations]]
+id = "decision"
+name = "Choose next step"
+type = "decision"
+needs = ["brief"]
+produces = ["next_step"]
+decider = "owner"
