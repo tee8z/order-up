@@ -2674,7 +2674,7 @@ impl PipelineContext {
             .await
             .ok()
             .flatten();
-        let (pending_job_bind_nonce, direct_job_stop) = if self.config.buzz.is_none()
+        let (pending_job_bind_nonce, direct_job) = if self.config.buzz.is_none()
             && self.config.runtime == order_up_core::config::RuntimeMode::Remote
         {
             if let Some(ref je) = self.config.job_events {
@@ -2694,10 +2694,21 @@ For isolated jobs, check `buzz-job-git status` first. When available, use it for
 Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then cd into DIR. For an existing Order Up draft specified by the task, add `--pr NUMBER` to status, checkout and publish. Confirm the repository, branch and head before editing.
 Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Reply here through the harness. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
                 }
-                if je.uses_direct_sandbox_manager() {
-                    let Some(ref manager) = self.direct_sandbox_manager else {
+                let mut bind = crate::job_events::PendingJobBind::new(
+                    agent_pubkey.clone(),
+                    channel_id.clone(),
+                    kid.clone(),
+                    run.id.clone(),
+                    run.attempt as u32,
+                    session_uuid.to_string(),
+                    profile.repository.clone(),
+                    project.clone(),
+                );
+                let direct = je.uses_direct_sandbox_manager();
+                if direct {
+                    if self.direct_sandbox_manager.is_none() {
                         bail!("job_events.sandbox_manager_url is set but direct sandbox manager client is unavailable");
-                    };
+                    }
                     let Some(ingest_url) = je
                         .ingest_url
                         .as_deref()
@@ -2733,19 +2744,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         .filter(|s| !s.is_empty())
                         .unwrap_or(self.config.owner.as_str())
                         .to_owned();
-                    let thread_root = crate::job_events::direct_job_thread_root(
-                        &run.id,
-                        run.attempt,
-                        session_uuid,
-                        coder_resume_target
-                            .as_ref()
-                            .map(|r| r.buzz_thread_root.as_str()),
-                    );
-                    let mut start_req = order_up_adapters::buzz::DirectJobStartRequest {
-                        developer: developer.clone(),
-                        agent_pubkey: agent_pubkey.clone(),
-                        channel_id: channel_id.clone(),
-                        thread_root: thread_root.clone(),
+                    // The sandbox starts from the bind callback, once `buzz acp-bridge`
+                    // has signed the real thread root and before it publishes the
+                    // mention. A synthetic root would leave the job sandbox idle while
+                    // the mention launched a second, unbound sandbox.
+                    bind = bind.with_direct_start(order_up_adapters::buzz::DirectJobStartRequest {
+                        developer,
+                        agent_pubkey,
+                        channel_id,
+                        thread_root: String::new(),
                         relay_url: (!je.relay_url.trim().is_empty()).then(|| je.relay_url.clone()),
                         auth_tag: None,
                         owner_pubkey: (!je.chat_owner_pubkey.trim().is_empty())
@@ -2767,69 +2774,30 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             isolated: je.isolated,
                         },
                         env: BTreeMap::new(),
-                    };
-                    // Direct HTTP jobs authenticate via the manager bearer token and the
-                    // scoped ingest token; Nostr grant signing is opt-in only.
-                    if je.signs_direct_jobs() {
-                        if let Err(err) = order_up_adapters::buzz::sign_direct_job(
-                            self.runner.as_ref(),
-                            &crate::job_events::expand_job_events_config(je),
-                            &mut start_req,
-                        )
-                        .await
-                        {
-                            let _ = self
-                                .db
-                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
-                                .await;
-                            return Err(err).context("sign direct sandbox job scope");
-                        }
-                    }
-                    let started = match manager.start_job(&start_req).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            let _ = self
-                                .db
-                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
-                                .await;
-                            return Err(err)
-                                .context("direct buzz-sandbox-manager start_job failed");
-                        }
-                    };
-                    (
-                        None,
-                        Some(order_up_adapters::buzz::DirectJobStopRequest {
-                            developer,
-                            sandbox_name: Some(started.sandbox_name),
-                            agent_pubkey: Some(agent_pubkey),
-                            channel_id: Some(channel_id),
-                            thread_root: Some(thread_root),
-                        }),
-                    )
-                } else {
-                    let nonce = self
-                        .job_binds
-                        .register(crate::job_events::PendingJobBind::new(
-                            agent_pubkey,
-                            channel_id,
-                            kid.clone(),
-                            run.id.clone(),
-                            run.attempt as u32,
-                            session_uuid.to_string(),
-                            profile.repository.clone(),
-                            project,
-                        ))?;
-                    prompt = format!(
-                        "{}\n{prompt}",
-                        order_up_adapters::buzz::format_job_bind_marker(&nonce)
-                    );
-                    (Some(nonce), None)
+                    });
                 }
+                let nonce = match self.job_binds.register(bind) {
+                    Ok(nonce) => nonce,
+                    Err(err) => {
+                        if direct {
+                            let _ = self
+                                .db
+                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                                .await;
+                        }
+                        return Err(err.into());
+                    }
+                };
+                prompt = format!(
+                    "{}\n{prompt}",
+                    order_up_adapters::buzz::format_job_bind_marker(&nonce)
+                );
+                (Some(nonce), direct)
             } else {
-                (None, None)
+                (None, false)
             }
         } else {
-            (None, None)
+            (None, false)
         };
         let _ = self
             .db
@@ -2894,18 +2862,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 match recovered {
                     Some(ObservedSession::Found { id, .. }) => id,
                     _ => {
-                        if let Some(ref nonce) = pending_job_bind_nonce {
-                            self.job_binds.cancel(nonce);
-                        }
-                        if let (Some(ref stop_req), Some(ref manager)) =
-                            (&direct_job_stop, &self.direct_sandbox_manager)
-                        {
-                            let _ = manager.stop_job(stop_req).await;
-                            let _ = self
-                                .db
-                                .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
-                                .await;
-                        }
+                        self.withdraw_job_bind(run, pending_job_bind_nonce.as_deref(), direct_job)
+                            .await;
                         let _ = self
                             .db
                             .record_worker_session(order_up_db::RecordWorkerSessionRequest {
@@ -2962,18 +2920,32 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             )
             .await
         {
-            if let (Some(ref stop_req), Some(ref manager)) =
-                (&direct_job_stop, &self.direct_sandbox_manager)
-            {
-                let _ = manager.stop_job(stop_req).await;
-                let _ = self
-                    .db
-                    .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
-                    .await;
-            }
+            self.withdraw_job_bind(run, pending_job_bind_nonce.as_deref(), direct_job)
+                .await;
             return Err(err.into());
         }
         Ok(())
+    }
+
+    /// Withdraw a failed coder launch's job binding: burn the nonce so a late
+    /// bridge callback fails (and the mention is never published), stop a direct
+    /// sandbox already started on the bound thread root, and revoke the
+    /// attempt's scoped ingest token.
+    async fn withdraw_job_bind(&self, run: &RunRow, nonce: Option<&str>, direct: bool) {
+        let Some(nonce) = nonce else {
+            return;
+        };
+        let stop = self.job_binds.cancel(nonce);
+        if !direct {
+            return;
+        }
+        if let (Some(stop), Some(manager)) = (stop, &self.direct_sandbox_manager) {
+            let _ = manager.stop_job(&stop).await;
+        }
+        let _ = self
+            .db
+            .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+            .await;
     }
 
     /// A hosted worker can return a progress-only turn while a build continues.

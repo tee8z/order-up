@@ -76,8 +76,8 @@ pub struct BuzzJobEventsConfig {
     pub timeout_secs: u64,
     /// Optional base URL of the in-cluster `buzz-sandbox-manager` HTTP jobs API
     /// (e.g. `http://buzz-sandbox-manager.buzz-sandbox-manager.svc.cluster.local:8081`).
-    /// When set, Order Up starts jobs directly via `POST /v1/jobs/start` and bypasses
-    /// `<!-- order-up-bind -->`, `/api/v1/job-events/bind-thread`, and `buzz-job-receiver bind`.
+    /// When set, the `/api/v1/job-events/bind-thread` callback starts the job through
+    /// `POST /v1/jobs/start` on the real thread root instead of `buzz-job-receiver bind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_manager_url: Option<String>,
     /// Path to the rotating bearer token file for `sandbox_manager_url` (read per call).

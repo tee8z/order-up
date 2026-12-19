@@ -31,7 +31,8 @@ Set `auto_open_pr = false` to pause at `stage = "ready"` and publish drafts only
 
 In the [Buzz and Paseo setup](buzz-paseo.md), each developer runs a controller alongside their Paseo daemon.
 The assistant submits a task over HTTP, waking `Controller::serve_with_lock` through `Notify`.
-With direct job events (`sandbox_manager_url`, `sandbox_manager_token_file`, `ingest_url`), the controller starts sandboxes via `POST /v1/jobs/start` and ingests scoped telemetry directly on `POST /api/v1/job-events`, bypassing `buzz-job-receiver`.
+With direct job events (`sandbox_manager_url`, `sandbox_manager_token_file`, `ingest_url`), the controller ingests scoped telemetry directly on `POST /api/v1/job-events`, bypassing `buzz-job-receiver`.
+It starts each sandbox via `POST /v1/jobs/start` from the bridge's bind callback, on the real thread root.
 Without `sandbox_manager_url`, the controller falls back to the Buzz ACP bridge and relay bind path.
 
 The coding agent pushes a branch and opens a draft PR.
