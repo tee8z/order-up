@@ -21,9 +21,11 @@ This setting leaves drafts in their current state.
 
 ## Scheduling limits
 
-Order Up counts starts and open pull requests without limiting either by default.
-The controller still allows two concurrent coding sessions and three attempts per order by default.
+Order Up counts starts, open pull requests, and concurrent coding sessions without limiting them by default.
+Host memory (through `lab-gate`) and Kubernetes autoscaling bound real throughput. Each order still gets three attempts by default.
+Verification, review, and publication steps run in parallel across distinct runs, and the Land Queue lands every repository concurrently while it serializes landings within one repository.
 
+To cap concurrent coders, specify a positive `limits.max_coding_sessions`.
 To set a daily budget, specify a positive `limits.max_daily_starts` in `config.json`.
 Assignments count even if the worker declines the task. The budget resets at midnight UTC.
 To limit draft publication across enrolled repositories, set a positive `limits.max_open_prs`.

@@ -7005,7 +7005,7 @@ deployment = "Manual."
 }
 
 #[tokio::test]
-async fn land_queue_controller_fairly_schedules_four_repos_across_three_slots() {
+async fn land_queue_controller_lands_four_repos_concurrently_without_a_repo_cap() {
     let tmp = TempDir::new().unwrap();
     let bare_a = create_bare_seed_repo(&tmp.path().join("repo-a"));
     let bare_b = create_bare_seed_repo(&tmp.path().join("repo-b"));
@@ -7150,11 +7150,14 @@ deployment = "Manual."
     let release_b = Arc::new(tokio::sync::Notify::new());
     let started_c = Arc::new(tokio::sync::Notify::new());
     let release_c = Arc::new(tokio::sync::Notify::new());
+    let started_d = Arc::new(tokio::sync::Notify::new());
+    let release_d = Arc::new(tokio::sync::Notify::new());
     let verifier = Arc::new(
         MockVerifier::new(true)
             .with_target_gate("repo-a", started_a.clone(), release_a.clone())
             .with_target_gate("repo-b", started_b.clone(), release_b.clone())
-            .with_target_gate("repo-c", started_c.clone(), release_c.clone()),
+            .with_target_gate("repo-c", started_c.clone(), release_c.clone())
+            .with_target_gate("repo-d", started_d.clone(), release_d.clone()),
     );
 
     let github = Arc::new(MockGitHub::new());
@@ -7216,7 +7219,8 @@ deployment = "Manual."
         wave1_ids.insert(repo, added["entry"]["id"].as_i64().unwrap());
     }
 
-    // Tick 1 fills all 3 `MAX_CONCURRENT_LAND_REPOS` slots (`repo-a`, `repo-b`, `repo-c`).
+    // Tick 1 starts all 4 distinct repositories at once: no global repository cap,
+    // only per-repository target-branch serialization.
     controller
         .run_tick(CancellationToken::new(), false)
         .await
@@ -7225,32 +7229,27 @@ deployment = "Manual."
         started_a.notified().await;
         started_b.notified().await;
         started_c.notified().await;
+        started_d.notified().await;
     })
     .await
-    .expect("first 3 repositories should occupy all 3 concurrent land slots");
+    .expect("all 4 repositories should verify concurrently (more than 3 land repos)");
 
-    // 4th repository (`owner/repo-d`) must still be `Queued` while all 3 slots are occupied.
-    let entry_d_id = wave1_ids["owner/repo-d"];
-    assert_eq!(
-        db.get_land_queue_entry(entry_d_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        LandQueueState::Queued,
-        "4th repo must wait while MAX_CONCURRENT_LAND_REPOS (3) slots are saturated"
-    );
-
-    // Release the first wave and let all 3 tasks finish cleanly.
+    // Release every gated repository and let all 4 tasks finish cleanly.
     verifier.target_gates.lock().unwrap().clear();
     release_a.notify_one();
     release_b.notify_one();
     release_c.notify_one();
+    release_d.notify_one();
 
     tokio::time::timeout(LAND_GIT_TIMEOUT, controller.drain_land_queue_tasks())
         .await
-        .expect("first wave should finish after release");
-    for repo in ["owner/repo-a", "owner/repo-b", "owner/repo-c"] {
+        .expect("all repositories should finish after release");
+    for repo in [
+        "owner/repo-a",
+        "owner/repo-b",
+        "owner/repo-c",
+        "owner/repo-d",
+    ] {
         let entry = db
             .get_land_queue_entry(wave1_ids[repo])
             .await
@@ -7263,73 +7262,6 @@ deployment = "Manual."
             entry.reason
         );
     }
-
-    // Immediately re-queue fresh PRs in `repo-a`, `repo-b`, and `repo-c` (clearing their
-    // per-repo cooldowns so all 4 repos are simultaneously due on Tick 2!).
-    // Gate `repo-a`, `repo-b`, `repo-c` again: if alphabetical ordering starved `repo-d`,
-    // `repo-d` would NEVER run on Tick 2. Fair least-recently-dispatched ordering MUST pick
-    // `repo-d` first so `repo-d` merges immediately!
-    let s2_a = Arc::new(tokio::sync::Notify::new());
-    let r2_a = Arc::new(tokio::sync::Notify::new());
-    let s2_b = Arc::new(tokio::sync::Notify::new());
-    let r2_b = Arc::new(tokio::sync::Notify::new());
-    let s2_c = Arc::new(tokio::sync::Notify::new());
-    let r2_c = Arc::new(tokio::sync::Notify::new());
-    {
-        let mut gates = verifier.target_gates.lock().unwrap();
-        gates.insert("repo-a".to_owned(), (s2_a.clone(), r2_a.clone()));
-        gates.insert("repo-b".to_owned(), (s2_b.clone(), r2_b.clone()));
-        gates.insert("repo-c".to_owned(), (s2_c.clone(), r2_c.clone()));
-    }
-
-    for (repo, bare, pr_num, branch, file) in [
-        ("owner/repo-a", &bare_a, 921u64, "feat/a2", "src/a2.rs"),
-        ("owner/repo-b", &bare_b, 922u64, "feat/b2", "src/b2.rs"),
-        ("owner/repo-c", &bare_c, 923u64, "feat/c2", "src/c2.rs"),
-    ] {
-        let base = git_stdout(bare, &["rev-parse", "refs/heads/main"]);
-        let head = push_file_commit(bare, branch, Some(&base), file, "pub fn g() {}\n", branch);
-        let mut pr = register_open_pr(&github, pr_num, branch, &head);
-        pr.url = format!("https://github.com/{repo}/pull/{pr_num}");
-        github.landing_prs.lock().unwrap().insert(pr_num, pr);
-        controller
-            .handle_rpc(json!({
-                "action": "land_queue_add",
-                "repository": repo,
-                "pr_number": pr_num
-            }))
-            .await
-            .unwrap();
-    }
-
-    // Observe D's merge while A, B and C are still gated. If alphabetical
-    // dispatch starves D, all slots will be blocked and no merge can fire.
-    let merged_d = Arc::new(tokio::sync::Notify::new());
-    let signal = merged_d.clone();
-    *github.after_merge.lock().unwrap() = Some(Arc::new(move |pr| {
-        if pr == 914 {
-            signal.notify_one();
-        }
-    }));
-    controller
-        .run_tick(CancellationToken::new(), false)
-        .await
-        .unwrap();
-
-    tokio::time::timeout(LAND_GIT_TIMEOUT, merged_d.notified())
-        .await
-        .expect("owner/repo-d must merge on tick 2 while repo-a/b/c are gated");
-
-    // Release any gated wave-2 tasks and await all background land-queue handles cleanly
-    // before closing sole-writer.
-    r2_a.notify_one();
-    r2_b.notify_one();
-    r2_c.notify_one();
-    tokio::time::timeout(LAND_GIT_TIMEOUT, controller.drain_land_queue_tasks())
-        .await
-        .expect("second wave should finish after release");
-    let entry_d = db.get_land_queue_entry(entry_d_id).await.unwrap().unwrap();
-    assert_eq!(entry_d.state, LandQueueState::Merged, "{}", entry_d.reason);
 
     close_writer(writer).await;
 }
@@ -9979,7 +9911,7 @@ async fn trackerless_pa_enqueue_and_attach_session_work_without_lific() {
 }
 
 #[tokio::test]
-async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
+async fn k8s_cluster_quota_saturation_holds_queued_runs_when_preflight_enforced() {
     use order_up_adapters::cluster::{
         classify_cluster_capacity, ClusterCapacityPolicy, ClusterCapacitySource,
         ClusterQuotaSummary, ClusterSnapshot,
@@ -10016,7 +9948,12 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_without_dispatching() {
 
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let controller = Controller::new(ControllerDeps {
-        config: h.controller.config().clone(),
+        config: {
+            let mut cfg = h.controller.config().clone();
+            cfg.cluster =
+                Some(serde_json::from_value(json!({ "enforce_preflight_quota": true })).unwrap());
+            cfg
+        },
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -10182,7 +10119,7 @@ async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
 }
 
 #[tokio::test]
-async fn k8s_cluster_snapshot_error_fails_closed_without_dispatching() {
+async fn k8s_cluster_snapshot_error_fails_closed_when_preflight_enforced() {
     use order_up_adapters::cluster::{ClusterCapacitySource, ClusterSnapshot};
     use order_up_adapters::error::AdapterError;
 
@@ -10197,7 +10134,12 @@ async fn k8s_cluster_snapshot_error_fails_closed_without_dispatching() {
 
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let controller = Controller::new(ControllerDeps {
-        config: h.controller.config().clone(),
+        config: {
+            let mut cfg = h.controller.config().clone();
+            cfg.cluster =
+                Some(serde_json::from_value(json!({ "enforce_preflight_quota": true })).unwrap());
+            cfg
+        },
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -10247,6 +10189,323 @@ async fn k8s_cluster_snapshot_error_fails_closed_without_dispatching() {
             && row.summary.contains("apiserver connection refused"),
         "unexpected waiting summary: {}",
         row.summary
+    );
+}
+
+#[tokio::test]
+async fn k8s_cluster_preflight_is_advisory_by_default_so_autoscaler_sees_pending_pods() {
+    use order_up_adapters::cluster::{ClusterCapacitySource, ClusterQuotaSummary, ClusterSnapshot};
+    use order_up_adapters::error::AdapterError;
+    use time::format_description::well_known::Rfc3339;
+
+    struct SaturatedCluster;
+
+    #[async_trait]
+    impl ClusterCapacitySource for SaturatedCluster {
+        async fn snapshot(&self) -> AdapterResult<ClusterSnapshot> {
+            Ok(ClusterSnapshot {
+                namespace: "buzz-agent-staging".to_owned(),
+                collected_at: OffsetDateTime::now_utc().format(&Rfc3339).unwrap(),
+                quotas: ClusterQuotaSummary {
+                    sandboxes_used: 10,
+                    sandboxes_hard: Some(10),
+                    pods_used: 15,
+                    pods_hard: Some(15),
+                    ..Default::default()
+                },
+                sandboxes: Vec::new(),
+                worker_claims: Vec::new(),
+                gate: None,
+                pod_metrics: None,
+                warnings: Vec::new(),
+                pending_pods: Vec::new(),
+            })
+        }
+    }
+
+    struct FailingCluster;
+
+    #[async_trait]
+    impl ClusterCapacitySource for FailingCluster {
+        async fn snapshot(&self) -> AdapterResult<ClusterSnapshot> {
+            Err(AdapterError::unavailable("apiserver connection refused"))
+        }
+    }
+
+    let sources: [Arc<dyn ClusterCapacitySource>; 2] =
+        [Arc::new(SaturatedCluster), Arc::new(FailingCluster)];
+    for source in sources {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        assert!(h.controller.config().cluster.is_none());
+        let controller = Controller::new(ControllerDeps {
+            config: h.controller.config().clone(),
+            db: h.db.clone(),
+            tracker: h.tracker.clone(),
+            github: h.github.clone(),
+            paseo: h.paseo.clone(),
+            verifier: h.verifier.clone(),
+            git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
+            runner: Arc::new(TokioCommandRunner::new()),
+            channels: vec![h._channel.clone()],
+            inputs_dir: h.state_dir.join("inputs"),
+            enforce_signing: false,
+            enforce_secret_scan: false,
+            rollout_owner_uid: None,
+            cluster_capacity: Some(source),
+            sandbox_control: None,
+            remote_execution: None,
+        });
+
+        let queued = controller
+            .handle_rpc(json!({
+                "action": "queue",
+                "issue_id": 92,
+                "seq": 1,
+                "target_id": "demo"
+            }))
+            .await
+            .unwrap();
+        let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+        let report = controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert!(
+            report.dispatched_runs.contains(&run_id),
+            "advisory pre-flight must dispatch the coder so a real Pending pod reaches the autoscaler"
+        );
+        let row =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            !row.summary.contains("Waiting for Kubernetes"),
+            "unexpected waiting summary: {}",
+            row.summary
+        );
+    }
+}
+
+async fn queue_four_coders(h: &TestHarness) -> Vec<String> {
+    {
+        let mut issues = h.tracker.issues.lock().unwrap();
+        let template = issues.get(&92).unwrap().clone();
+        for id in 93..=95 {
+            let mut issue = template.clone();
+            issue.id = id;
+            issue.identifier = format!("LAB-{id}");
+            issue.title = format!("Parallel coder {id}");
+            issues.insert(id, issue);
+        }
+    }
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    let mut run_ids = Vec::new();
+    for issue_id in 92..=95 {
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action": "queue",
+                "issue_id": issue_id,
+                "seq": 1,
+                "target_id": "demo"
+            }))
+            .await
+            .unwrap();
+        run_ids.push(queued["run_id"].as_str().unwrap().to_owned());
+    }
+    for _ in 0..3 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    run_ids
+}
+
+async fn stages_of(h: &TestHarness, run_ids: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for id in run_ids {
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        out.push((row.stage, row.summary));
+    }
+    out
+}
+
+#[tokio::test]
+async fn more_than_two_coders_run_concurrently_by_default() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    assert_eq!(h.controller.config().limits.coding_session_cap(), None);
+    let run_ids = queue_four_coders(&h).await;
+    let stages = stages_of(&h, &run_ids).await;
+    let coding = stages.iter().filter(|(stage, _)| stage == "coding").count();
+    assert_eq!(
+        coding, 4,
+        "all 4 coders should run concurrently: {stages:?}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_coding_session_cap_still_limits_concurrent_coders() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.limits.max_coding_sessions = 2,
+    )
+    .await;
+    let run_ids = queue_four_coders(&h).await;
+    let stages = stages_of(&h, &run_ids).await;
+    let coding = stages.iter().filter(|(stage, _)| stage == "coding").count();
+    assert_eq!(coding, 2, "explicit cap must hold: {stages:?}");
+    assert!(
+        stages.iter().any(|(stage, summary)| stage == "queued"
+            && summary.contains("Waiting for a coding session")),
+        "{stages:?}"
+    );
+}
+
+#[tokio::test]
+async fn subscription_busy_fails_over_to_alternate_provider_and_escalates_when_none_left() {
+    // 1. With an alternate coding provider available (`codex` + `claude`), `subscription_busy`
+    //    places the busy provider on a short cooldown and automatically retries on the alternate.
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await;
+    *h.paseo.coder_status_override.lock().unwrap() = Some("subscription_busy".to_owned());
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Tick 1 launches attempt 1 (`coding`); Tick 2 observes `subscription_busy` and auto-recovers
+    // into attempt 2 (`queued`).
+    for _ in 0..2 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        row.stage, "queued",
+        "expected automatic failover retry instead of needs_you: {}",
+        row.summary
+    );
+    assert_eq!(row.attempt, 2, "expected failover to advance to attempt 2");
+
+    let sess1 =
+        h.db.coding_session(&run_id, 1)
+            .await
+            .unwrap()
+            .expect("attempt 1 coding session");
+    let cooldown =
+        h.db.setting_value(&format!("provider_cooldown:{}", sess1.provider))
+            .await
+            .unwrap()
+            .expect("busy provider should be placed on short cooldown");
+    assert_eq!(
+        cooldown.get("reason").and_then(Value::as_str),
+        Some("subscription_busy")
+    );
+
+    // Clear the override so attempt 2 starts cleanly on the alternate provider.
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let sess2 =
+        h.db.coding_session(&run_id, 2)
+            .await
+            .unwrap()
+            .expect("attempt 2 coding session");
+    assert_ne!(
+        sess2.provider, sess1.provider,
+        "failover must select an alternate provider (attempt 1={}, attempt 2={})",
+        sess1.provider, sess2.provider
+    );
+
+    // 2. When no alternate provider exists, `subscription_busy` falls back to `needs_you`
+    //    without locking out the sole provider.
+    let solo = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await;
+    *solo.paseo.custom_providers.lock().unwrap() = Some(vec![ProviderInfo {
+        provider: "claude".to_owned(),
+        available: true,
+        extra: Map::new(),
+    }]);
+    *solo.paseo.coder_status_override.lock().unwrap() = Some("subscription_busy".to_owned());
+
+    let queued = solo
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let solo_run_id = queued["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..2 {
+        solo.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let solo_row = solo
+        .db
+        .read_handle()
+        .run_by_id(&solo_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        solo_row.stage, "needs_you",
+        "sole-provider subscription_busy must fall back to needs_you: {}",
+        solo_row.summary
+    );
+    assert!(
+        solo.db
+            .setting_value("provider_cooldown:claude")
+            .await
+            .unwrap()
+            .is_none(),
+        "sole provider must not be placed on cooldown when no alternate exists"
     );
 }
 

@@ -102,9 +102,12 @@ impl Samples {
                 .get("jobs")
                 .and_then(Value::as_u64)
                 .unwrap_or_default();
+            // Shared lanes may grow up to the host pool recorded at admission.
             let limit = match fields.get("lane").and_then(Value::as_str) {
-                Some("ordinary") => crate::slots::SHARED_MAX_GB as u64,
-                Some("background") => crate::slots::BACKGROUND_MEMORY_GB as u64,
+                Some("ordinary" | "background") => fields
+                    .get("pool_gb")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX),
                 _ => mem,
             };
             let advice = if mem < limit {

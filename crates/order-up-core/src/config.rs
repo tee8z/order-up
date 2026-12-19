@@ -55,8 +55,10 @@ pub struct Limits {
     pub max_attempts: u64,
 }
 
+// Hardware (pod/host memory and cluster autoscaling) bounds concurrent coders;
+// an explicit smaller `max_coding_sessions` still opts into a software cap.
 const fn default_max_coding_sessions() -> u64 {
-    2
+    Limits::UNLIMITED
 }
 // Preserve the numeric configuration and Flow API. An explicit smaller cap
 // opts in, while older installations can select the same value during rollout.
@@ -81,6 +83,11 @@ impl Default for Limits {
 impl Limits {
     /// Largest safe JavaScript integer, also accepted by the Paseo Flow schema.
     pub const UNLIMITED: u64 = (1 << 53) - 1;
+
+    /// Explicit concurrent coding-session cap, or `None` when unlimited (the default).
+    pub fn coding_session_cap(&self) -> Option<u64> {
+        (self.max_coding_sessions < Self::UNLIMITED).then_some(self.max_coding_sessions)
+    }
 
     pub fn daily_start_cap(&self) -> Option<u64> {
         (self.max_daily_starts < Self::UNLIMITED).then_some(self.max_daily_starts)
@@ -948,12 +955,28 @@ deployment = "Manual"
             let limits = OrderUpConfig::from_json_str(raw).unwrap().limits;
             assert_eq!(limits.daily_start_cap(), None);
             assert_eq!(limits.open_pr_cap(), None);
-            assert_eq!((limits.max_coding_sessions, limits.max_attempts), (2, 3));
+            assert_eq!(limits.max_attempts, 3);
         }
         let raw = r#"{"state":"/tmp/x","limits":{"max_daily_starts":6,"max_open_prs":3}}"#;
         let limits = OrderUpConfig::from_json_str(raw).unwrap().limits;
         assert_eq!(limits.daily_start_cap(), Some(6));
         assert_eq!(limits.open_pr_cap(), Some(3));
+    }
+
+    #[test]
+    fn coding_sessions_are_unlimited_unless_explicitly_capped() {
+        assert_eq!(Limits::default().max_coding_sessions, Limits::UNLIMITED);
+        assert_eq!(Limits::default().coding_session_cap(), None);
+        let omitted = OrderUpConfig::from_json_str(r#"{"state":"/tmp/x","limits":{}}"#)
+            .unwrap()
+            .limits;
+        assert_eq!(omitted.coding_session_cap(), None);
+        let explicit = OrderUpConfig::from_json_str(
+            r#"{"state":"/tmp/x","limits":{"max_coding_sessions":2}}"#,
+        )
+        .unwrap()
+        .limits;
+        assert_eq!(explicit.coding_session_cap(), Some(2));
     }
 
     #[test]
@@ -1036,14 +1059,17 @@ max_files_changed = 5
         assert_eq!(backend.merge.mode, MergeMode::Review);
         assert_eq!(backend.merge.land, LandStrategy::Forge);
         let bounds = backend.merge.active_auto_bounds().expect("enabled bounds");
-        assert_eq!(bounds.max_files_changed, 10);
-        assert_eq!(bounds.max_loc_changed, 250);
+        assert_eq!(bounds.max_files_changed, 0);
+        assert_eq!(bounds.max_loc_changed, 0);
+        assert_eq!(bounds.files_changed_cap(), None);
+        assert_eq!(bounds.loc_changed_cap(), None);
         assert!(bounds.require_cross_family_review);
         assert!(!bounds.allow_carried_review);
         assert!(bounds.require_signed_commits);
         assert!(bounds.require_zero_unresolved_threads);
         assert!(bounds.require_zero_human_calls);
-        assert_eq!(bounds.max_merges_per_hour, 3);
+        assert_eq!(bounds.max_merges_per_hour, 0);
+        assert_eq!(bounds.merges_per_hour_cap(), None);
         assert!(bounds.pause_on_main_red);
         assert_eq!(
             bounds.exclude_paths.len(),
@@ -1053,12 +1079,47 @@ max_files_changed = 5
         let disabled = &reg.targets["disabled"];
         assert!(disabled.merge.auto_bounds.is_some());
         assert!(disabled.merge.active_auto_bounds().is_none());
+        assert_eq!(
+            disabled
+                .merge
+                .auto_bounds
+                .as_ref()
+                .unwrap()
+                .files_changed_cap(),
+            Some(5)
+        );
 
-        // Invalid bounds are rejected.
-        for bad in [
+        // `0` is accepted and means unlimited for throughput/size caps.
+        for unlimited in [
             "max_files_changed = 0",
             "max_loc_changed = 0",
             "max_merges_per_hour = 0",
+        ] {
+            let toml = format!(
+                r#"
+version = 2
+[targets.ok]
+name = "Ok"
+project = "OK"
+repository = "acme/ok"
+branch = "main"
+deployment = "Manual."
+[targets.ok.merge]
+mode = "review"
+[targets.ok.merge.auto_bounds]
+enabled = true
+require_signed_commits = true
+{unlimited}
+"#
+            );
+            let reg = ProjectRegistry::from_toml_str(&toml)
+                .unwrap_or_else(|e| panic!("rejected {unlimited}: {e}"));
+            let bounds = reg.targets["ok"].merge.active_auto_bounds().unwrap();
+            assert!(bounds.require_signed_commits);
+        }
+
+        // Invalid bounds are rejected.
+        for bad in [
             r#"exclude_paths = ["../secret"]"#,
             r#"exclude_paths = ["/etc/passwd"]"#,
             "unknown_field = true",

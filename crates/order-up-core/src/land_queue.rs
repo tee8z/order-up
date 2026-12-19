@@ -303,9 +303,9 @@ pub fn would_create_stack_cycle(edges: &[(u64, u64)], child: u64, parent: u64) -
 }
 
 /// Select the next batch of consecutive `queued` entries targeting the same
-/// `(repository, base_branch)`, capped to `max_batch_size.clamp(1, 4)`.
+/// `(repository, base_branch)`, capped to `max_batch_size.max(1)` (no upper ceiling).
 pub fn plan_land_batch(queued: &[LandQueueEntry], max_batch_size: usize) -> Vec<usize> {
-    let cap = max_batch_size.clamp(1, 4);
+    let cap = max_batch_size.max(1);
     let Some(first_idx) = queued
         .iter()
         .position(|e| e.state == LandQueueState::Queued)
@@ -408,7 +408,7 @@ pub fn coalesce_decision(
     window_secs: u64,
     now: OffsetDateTime,
 ) -> CoalesceDecision {
-    let cap = max_batch_size.clamp(1, 4);
+    let cap = max_batch_size.max(1);
     let window = window_secs.min(MAX_COALESCE_SECS);
     if cap < 2 || window == 0 {
         return CoalesceDecision::Proceed;
@@ -607,10 +607,10 @@ pub struct SpeculativeResolution {
     pub invalidate_indices: Vec<usize>,
 }
 
-/// Select up to `max_lanes.clamp(1, 8)` consecutive `queued` entries targeting the same
+/// Select up to `max_lanes.max(1)` (no upper ceiling) consecutive `queued` entries targeting the same
 /// `(repository, base_branch)` for a speculative parallel verification train.
 pub fn plan_speculative_train(queued: &[LandQueueEntry], max_lanes: usize) -> Vec<usize> {
-    let cap = max_lanes.clamp(1, 8);
+    let cap = max_lanes.max(1);
     let Some(first_idx) = queued
         .iter()
         .position(|e| e.state == LandQueueState::Queued)
@@ -1379,6 +1379,8 @@ mod tests {
         ];
         assert_eq!(plan_land_batch(&entries, 1), vec![0]);
         assert_eq!(plan_land_batch(&entries, 3), vec![0, 1, 3]);
+        // No upper ceiling: a large batch takes every matching queued entry.
+        assert_eq!(plan_land_batch(&entries, 16), vec![0, 1, 3]);
         assert_eq!(bisect_batch(&[1, 2, 3]), Some((vec![1], vec![2, 3])));
         assert_eq!(bisect_batch(&[1]), None);
     }
@@ -1889,7 +1891,7 @@ mod tests {
                 prop_assert!(q[plan_land_batch(&q, cap)[0]].batch_id.is_none());
                 prop_assert!(cap >= 2 && window > 0);
                 prop_assert!(remaining_secs <= window.min(MAX_COALESCE_SECS));
-                prop_assert!(plan_land_batch(&q, cap).len() < cap.clamp(1, 4));
+                prop_assert!(plan_land_batch(&q, cap).len() < cap.max(1));
                 let oldest = *ages.iter().max().unwrap() as u64;
                 prop_assert!(oldest < window.min(MAX_COALESCE_SECS));
                 // Time advancing by remaining_secs always releases the batch.

@@ -334,11 +334,18 @@ async fn run_stage_with_sandbox_backoff(
 }
 
 /// Execute stages in topological waves (`StagePlan::topo_waves`), running `parallel_sandbox`
-/// stages concurrently via [`JoinSet`] bounded by `config.max_concurrent_verifiers`, forwarding
+/// stages concurrently via [`JoinSet`] bounded by `config.max_concurrent_verifiers` (`0` =
+/// unlimited, every parallel stage of a wave dispatched at once), forwarding
 /// `artifact_sha256` from Stage A receipts into HMAC-signed GET URLs for Stage B consumers,
 /// and posting per-stage commit statuses (`order-up/<stage-id>`) when `status_per_stage = true`.
 pub async fn run_dag_waves(params: DagWavesParams<'_>) -> Result<DagWavesOutcome> {
     Box::pin(run_dag_waves_inner(params)).await
+}
+
+/// Verifier-slot semaphore for one DAG run: `None` (unlimited) when `max_concurrent_verifiers`
+/// is `0`, otherwise a semaphore with exactly that many permits.
+fn verifier_semaphore(max_concurrent_verifiers: usize) -> Option<Arc<Semaphore>> {
+    (max_concurrent_verifiers > 0).then(|| Arc::new(Semaphore::new(max_concurrent_verifiers)))
 }
 
 async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutcome> {
@@ -372,9 +379,9 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
         None
     };
 
-    let semaphore = Arc::new(Semaphore::new(
-        params.config.max_concurrent_verifiers.clamp(1, 16),
-    ));
+    // `max_concurrent_verifiers = 0` means unlimited: no semaphore, every parallel stage in a
+    // wave is dispatched at once and the cluster scheduler/autoscaler absorbs the demand.
+    let semaphore = verifier_semaphore(params.config.max_concurrent_verifiers);
     let mut produced_artifacts: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut completed_stages: Vec<DagStageRecord> = Vec::new();
     let mut merged_phase_durations: BTreeMap<String, u64> = BTreeMap::new();
@@ -475,33 +482,36 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
                     .verifier_limits(&[(stage_key.clone(), stage_spec.clone())]);
                 let stage_log = stage_log_path_for(params.log_path, &stage_key);
                 let verifier = Arc::clone(&params.verifier);
-                let permit_sem = Arc::clone(&semaphore);
+                let permit_sem = semaphore.clone();
                 let task_cancel = wave_cancel.clone();
 
                 join_set.spawn(async move {
-                    let permit = tokio::select! {
-                        biased;
-                        _ = task_cancel.cancelled() => {
-                            return (
-                                stage_key,
-                                produced_meta,
-                                0,
-                                Err(AdapterError::Cancelled {
-                                    operation: "dag stage cancelled while waiting for verifier slot".into(),
-                                }),
-                            );
-                        }
-                        res = permit_sem.acquire_owned() => match res {
-                            Ok(p) => p,
-                            Err(_) => {
+                    let permit = match permit_sem {
+                        None => None,
+                        Some(sem) => tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => {
                                 return (
                                     stage_key,
                                     produced_meta,
                                     0,
-                                    Err(AdapterError::unavailable("verifier semaphore closed")),
+                                    Err(AdapterError::Cancelled {
+                                        operation: "dag stage cancelled while waiting for verifier slot".into(),
+                                    }),
                                 );
                             }
-                        }
+                            res = sem.acquire_owned() => match res {
+                                Ok(p) => Some(p),
+                                Err(_) => {
+                                    return (
+                                        stage_key,
+                                        produced_meta,
+                                        0,
+                                        Err(AdapterError::unavailable("verifier semaphore closed")),
+                                    );
+                                }
+                            }
+                        },
                     };
                     let started = Instant::now();
                     let outcome = run_stage_with_sandbox_backoff(
@@ -636,11 +646,14 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
                 .config
                 .verifier_limits(&[(stage_key.clone(), stage_spec.clone())]);
             let stage_log = stage_log_path_for(params.log_path, &stage_key);
-            let _permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| anyhow!("verifier semaphore closed"))?;
+            let _permit = match semaphore.clone() {
+                Some(sem) => Some(
+                    sem.acquire_owned()
+                        .await
+                        .map_err(|_| anyhow!("verifier semaphore closed"))?,
+                ),
+                None => None,
+            };
             let started = Instant::now();
             let outcome = run_stage_with_sandbox_backoff(
                 params.verifier.as_ref(),
@@ -1085,6 +1098,92 @@ deployment = "Manual"
             assert!(statuses.iter().any(|(c, s, _)| c == &ctx && s == "pending"));
             assert!(statuses.iter().any(|(c, s, _)| c == &ctx && s == "success"));
         }
+    }
+
+    #[test]
+    fn verifier_semaphore_zero_is_unlimited_otherwise_exact() {
+        assert!(verifier_semaphore(0).is_none());
+        assert_eq!(verifier_semaphore(1).unwrap().available_permits(), 1);
+        assert_eq!(verifier_semaphore(64).unwrap().available_permits(), 64);
+    }
+
+    #[tokio::test]
+    async fn run_dag_waves_unlimited_verifiers_runs_all_parallel_stages_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut toml = String::from("version = 2\n");
+        let stage_names = ["s1", "s2", "s3", "s4", "s5", "s6"];
+        for name in stage_names {
+            toml.push_str(&format!(
+                "[stages.{name}]\nname = \"{name}\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\nparallel_sandbox = true\n\n"
+            ));
+        }
+        let policy = crate::stages::parse_manifest(
+            Some(&toml),
+            None,
+            Some(crate::stages::MANIFEST),
+            None,
+            None,
+        )
+        .unwrap();
+        let verif_stages = policy.verification_stages().unwrap();
+        assert_eq!(verif_stages.len(), stage_names.len());
+
+        let cfg: ControllerConfig = serde_json::from_value(json!({
+            "state": dir.path(),
+            "owner": "alice",
+            "runtime": "remote",
+            "remote_verifier": "sandbox",
+            "remote_verifier_template": "ci-rust",
+            "max_concurrent_verifiers": 0
+        }))
+        .unwrap();
+        cfg.validate_sandbox_ci_settings().unwrap();
+        let verifier = Arc::new(DagMockVerifier {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+            artifact_sha: String::new(),
+        });
+        let base_req = VerifierRequest {
+            head: "1".repeat(40),
+            phase: "verification".into(),
+            target_id: Some("demo".into()),
+            expected_stages: verif_stages.iter().map(|(k, _)| k.clone()).collect(),
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            payload: serde_json::Map::from_iter([
+                ("repository".into(), json!("example/demo")),
+                ("run_id".into(), json!("run-dag-unlimited")),
+            ]),
+        };
+
+        let outcome = run_dag_waves(DagWavesParams {
+            verifier: verifier.clone(),
+            config: &cfg,
+            github: None,
+            policy: &policy,
+            stages: &verif_stages,
+            base_request: &base_req,
+            log_path: &dir.path().join("verify.log"),
+            cancel: CancellationToken::new(),
+            artifact_ttl_secs: 600,
+        })
+        .await
+        .unwrap();
+
+        let DagWavesOutcome::Passed { stages, .. } = outcome else {
+            panic!("expected DagWavesOutcome::Passed");
+        };
+        assert_eq!(stages.len(), stage_names.len());
+        // `max_concurrent_verifiers = 0` imposes no slot ceiling: every parallel stage of the
+        // wave is in flight at once.
+        assert_eq!(
+            verifier.max_in_flight.load(Ordering::SeqCst),
+            stage_names.len()
+        );
     }
 
     #[tokio::test]

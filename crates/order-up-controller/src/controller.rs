@@ -63,7 +63,6 @@ use crate::land_queue::{
     order_repositories_fairly, plan_idle_repository_land_work, process_land_queue_tick,
     reconcile_dequeued_entries, reconcile_dequeued_entries_now, run_repository_land_work,
     run_standalone_pr_verify, InFlightLandFilter, LandQueueDeps, PrVerifyOutcome,
-    MAX_CONCURRENT_LAND_REPOS,
 };
 use crate::metrics_export::{render_monitoring_snapshot, write_atomic, DEFAULT_METRICS_PATH};
 use crate::monitoring::{issue_needs_owner, triage_with_discovery, TriageSchedule};
@@ -678,7 +677,7 @@ impl Controller {
             review_authority: None,
             deps: Arc::new(deps),
             tick_state: Arc::new(Mutex::new(TickState {
-                supervisor: StepSupervisor::new(2),
+                supervisor: StepSupervisor::unlimited(),
                 station_cursor: String::new(),
                 offer_cursor: String::new(),
                 next_pr_watch: None,
@@ -1146,7 +1145,7 @@ impl Controller {
                 sweep_cancel.cancel();
             }
             (
-                std::mem::replace(&mut st.supervisor, StepSupervisor::new(1)),
+                std::mem::take(&mut st.supervisor),
                 std::mem::take(&mut st.land_queue_tasks),
                 st.git_queue_task.take(),
                 std::mem::take(&mut st.pr_verify_tasks),
@@ -1750,10 +1749,9 @@ impl Controller {
         self.dispatch_git_queue(cancel.clone(), inline_steps).await;
 
         // 10b. Per-repository Land Queue:
-        // - `inline_steps == true`: process all due repositories inline (bounded by
-        //   `MAX_CONCURRENT_LAND_REPOS`).
+        // - `inline_steps == true`: process all due repositories inline, concurrently.
         // - `inline_steps == false`: track in-flight handles per canonical lowercase repository,
-        //   skip repos already running, enforce `MAX_CONCURRENT_LAND_REPOS`, and schedule any
+        //   skip repos already running (per-repository serialization), and schedule every
         //   idle due repository on every tick without waiting for other repos to finish.
         if inline_steps {
             let hold_enabled = self
@@ -1779,7 +1777,7 @@ impl Controller {
                 }
             }
         } else {
-            let (in_flight, available_slots, reconcile_due, next_by_repo, last_dispatched) = {
+            let (in_flight, reconcile_due, next_by_repo, last_dispatched) = {
                 let mut st = self.tick_state.lock().await;
                 st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
                 if st
@@ -1795,7 +1793,6 @@ impl Controller {
                     filter.targets.extend(task.target_ids.iter().cloned());
                     filter.entries.extend(task.entry_ids.iter().copied());
                 }
-                let slots = MAX_CONCURRENT_LAND_REPOS.saturating_sub(st.land_queue_tasks.len());
                 let rec_due = st.land_dequeued_reconcile_task.is_none()
                     && st.next_land_queue.is_none_or(|t| mono >= t);
                 if rec_due {
@@ -1803,7 +1800,6 @@ impl Controller {
                 }
                 (
                     filter,
-                    slots,
                     rec_due,
                     st.next_land_queue_by_repo.clone(),
                     st.last_land_queue_dispatched.clone(),
@@ -1811,7 +1807,7 @@ impl Controller {
             };
             let reg = self.deps.config.load_registry();
             let land_deps = self.land_queue_deps();
-            let mut due_work = if available_slots > 0 {
+            let mut due_work =
                 match plan_idle_repository_land_work(&land_deps, &reg, &in_flight).await {
                     Ok(items) => items
                         .into_iter()
@@ -1824,10 +1820,7 @@ impl Controller {
                         );
                         Vec::new()
                     }
-                }
-            } else {
-                Vec::new()
-            };
+                };
             if !due_work.is_empty() || reconcile_due {
                 let hold_enabled = self
                     .deps
@@ -1864,9 +1857,6 @@ impl Controller {
                         let mut st = self.tick_state.lock().await;
                         st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
                         for work in due_work {
-                            if st.land_queue_tasks.len() >= MAX_CONCURRENT_LAND_REPOS {
-                                break;
-                            }
                             let overlaps_in_flight =
                                 st.land_queue_tasks.contains_key(&work.repo_key)
                                     || st.land_queue_tasks.values().any(|t| {
@@ -2717,12 +2707,13 @@ impl Controller {
         );
         let now_unix = now.unix_timestamp() as f64;
         let deferrals = self.deps.db.verifier_deferrals().await?;
-        let next_pub = self
-            .tick_state
-            .lock()
-            .await
-            .supervisor
-            .next_publication(&remaining);
+        let coding_cap = self.deps.config.limits.coding_session_cap();
+        let enforce_preflight_quota = self
+            .deps
+            .config
+            .cluster
+            .as_ref()
+            .is_some_and(|c| c.enforce_preflight_quota);
 
         let mut shadow_queue = Vec::new();
         let mut cached_cluster_snap: Option<std::result::Result<ClusterSnapshot, String>> = None;
@@ -2744,19 +2735,21 @@ impl Controller {
 
             let mut cluster_reserved = false;
             if is_coder_start {
-                let used = self.deps.db.coding_slots_used().await?;
-                if (used as u64) >= self.deps.config.limits.max_coding_sessions {
-                    let _ = self
-                        .deps
-                        .db
-                        .update_waiting_summary(
-                            run.id,
-                            run.attempt,
-                            run.stage,
-                            "Waiting for a coding session to finish.".to_owned(),
-                        )
-                        .await;
-                    continue;
+                if let Some(cap) = coding_cap {
+                    let used = self.deps.db.coding_slots_used().await?;
+                    if (used as u64) >= cap {
+                        let _ = self
+                            .deps
+                            .db
+                            .update_waiting_summary(
+                                run.id,
+                                run.attempt,
+                                run.stage,
+                                "Waiting for a coding session to finish.".to_owned(),
+                            )
+                            .await;
+                        continue;
+                    }
                 }
                 if let Some(ref cap) = self.deps.cluster_capacity {
                     let snap_res = match &cached_cluster_snap {
@@ -2801,16 +2794,28 @@ impl Controller {
                             released: false,
                         });
                     }
-                    if let ReserveOutcome::Denied(verdict) = outcome {
-                        let msg = format_cluster_wait_summary(&view, &verdict);
-                        let _ = self
-                            .deps
-                            .db
-                            .update_waiting_summary(run.id, run.attempt, run.stage, msg)
-                            .await;
-                        continue;
+                    match outcome {
+                        ReserveOutcome::Denied(verdict) if enforce_preflight_quota => {
+                            let msg = format_cluster_wait_summary(&view, &verdict);
+                            let _ = self
+                                .deps
+                                .db
+                                .update_waiting_summary(run.id, run.attempt, run.stage, msg)
+                                .await;
+                            continue;
+                        }
+                        ReserveOutcome::Denied(verdict) => {
+                            // Advisory pre-flight: start anyway so the real Pending pod
+                            // drives the Cluster Autoscaler; Kubernetes API admission
+                            // (ResourceQuota) stays authoritative.
+                            tracing::debug!(
+                                run_id = %run.id,
+                                verdict = %verdict.describe(),
+                                "order-up: advisory cluster pre-flight denial; dispatching anyway"
+                            );
+                        }
+                        _ => cluster_reserved = true,
                     }
-                    cluster_reserved = true;
                 }
             }
 
@@ -2852,9 +2857,6 @@ impl Controller {
                 run.stage.as_str(),
                 "publish_queued" | "publication_attention" | "publication_retry" | "publishing"
             ) {
-                if next_pub.as_deref() != Some(run.id.as_str()) {
-                    continue;
-                }
                 Some("publication")
             } else {
                 None
@@ -8275,6 +8277,7 @@ mod paseo_selector_tests {
             gate_status_url: None,
             snapshot_url: Some("http://127.0.0.1:9999/snap".to_owned()),
             timeout_secs: 5,
+            enforce_preflight_quota: false,
         });
         assert!(ControllerDeps::production(cfg, db).is_err());
     }

@@ -116,6 +116,14 @@ impl BuzzJobEventsConfig {
             .is_some_and(|u| !u.trim().is_empty())
     }
 
+    /// Whether a direct HTTP launch should Nostr-sign a `ScopeGrant` through
+    /// `buzz-job-receiver issue`. Direct HTTP jobs already authenticate with the
+    /// manager bearer token and a scoped `ingest_token`, so signing happens only
+    /// when an operator explicitly configures both `key_file` and `state_dir`.
+    pub fn signs_direct_jobs(&self) -> bool {
+        !self.key_file.as_os_str().is_empty() && !self.state_dir.as_os_str().is_empty()
+    }
+
     pub fn validate(&self) -> AdapterResult<()> {
         if self.lifetime_secs == 0 || self.lifetime_secs > MAX_JOB_EVENT_LIFETIME_SECS {
             return Err(AdapterError::refused(
@@ -2496,6 +2504,20 @@ mod tests {
         .unwrap();
         assert!(direct.uses_direct_sandbox_manager());
         assert!(direct.validate().is_ok());
+        // Direct HTTP mode needs zero Nostr signing key files or relay keys.
+        assert!(direct.key_file.as_os_str().is_empty());
+        assert!(direct.state_dir.as_os_str().is_empty());
+        assert!(direct.manager_pubkey.is_empty());
+        assert!(!direct.signs_direct_jobs());
+        let mut opted_in = direct.clone();
+        opted_in.key_file = PathBuf::from("/etc/order-up-job-events/controller.key");
+        opted_in.state_dir = PathBuf::from("/var/lib/order-up-job-events");
+        assert!(opted_in.validate().is_ok());
+        assert!(opted_in.signs_direct_jobs());
+        let mut half = direct.clone();
+        half.key_file = PathBuf::from("/etc/order-up-job-events/controller.key");
+        assert!(half.validate().is_err());
+        assert!(!half.signs_direct_jobs());
 
         let mut missing_token = direct.clone();
         missing_token.sandbox_manager_token_file = None;

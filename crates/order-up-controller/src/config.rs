@@ -100,8 +100,8 @@ pub struct ControllerConfig {
     /// Tick interval seconds (default 10s).
     #[serde(default = "default_tick_seconds")]
     pub tick_seconds: u64,
-    /// Per-repository Land Queue batch size (1 = strict serial default; 2..=4 enables
-    /// optional small-batch landing with binary bisection on failure for expensive gates).
+    /// Per-repository Land Queue batch size (1 = strict serial default; any value >= 2
+    /// enables small-batch landing with binary bisection on failure; no upper ceiling).
     #[serde(default = "default_land_batch_size")]
     pub land_batch_size: usize,
     /// Re-runs of a failed Land Queue verification when every failing test is known-flaky
@@ -122,9 +122,10 @@ pub struct ControllerConfig {
     /// entry is this old so near-simultaneous adds batch together.
     #[serde(default)]
     pub land_coalesce_secs: u64,
-    /// Speculative parallel landing lanes per repository (default 1 = disabled for
-    /// single-host builders like `builder`; set 2..=8 on Kubernetes or high-capacity
-    /// multi-node boxes to verify `PR1`, `PR1+PR2`, ..., `PR1+...+PRN` concurrently).
+    /// Speculative parallel landing lanes per repository, verifying `PR1`, `PR1+PR2`, ...,
+    /// `PR1+...+PRN` concurrently (any value >= 2 enables lanes; no upper ceiling). When
+    /// omitted, defaults to [`REMOTE_LAND_SPECULATIVE_LANES`] for `runtime = "remote"` and
+    /// to 1 (disabled) for single-host builders like `builder`.
     #[serde(default = "default_land_speculative_lanes")]
     pub land_speculative_lanes: usize,
     /// Allow GitHub write operations (PR creation, commit statuses, merges, comments)
@@ -157,7 +158,8 @@ pub struct ControllerConfig {
     /// allows per-stage receipt reuse bound to the pinned digest.
     #[serde(default)]
     pub sandbox_templates: BTreeMap<String, String>,
-    /// Maximum number of concurrent verifier sandboxes dispatched across DAG waves (default 4, 1..=16).
+    /// Maximum number of concurrent verifier sandboxes dispatched per DAG wave (default 0 =
+    /// unlimited; any positive value is an explicit bound with no upper ceiling).
     #[serde(default = "default_max_concurrent_verifiers")]
     pub max_concurrent_verifiers: usize,
     /// Optional cluster-internal base URL for the HMAC-authenticated Stage A -> Stage B artifact proxy.
@@ -301,6 +303,12 @@ pub struct ClusterSettings {
     /// Per-request HTTP timeout in seconds (default 15).
     #[serde(default = "default_cluster_timeout_secs")]
     pub timeout_secs: u64,
+    /// Deny coding starts when the pre-flight cluster snapshot looks saturated, stale,
+    /// or slow to provision (default `false`). When `false` the snapshot verdict is
+    /// advisory only: starts proceed so real `Pending` pods drive the Cluster
+    /// Autoscaler and Kubernetes API admission (`ResourceQuota`) stays authoritative.
+    #[serde(default)]
+    pub enforce_preflight_quota: bool,
 }
 
 fn default_cluster_mode() -> String {
@@ -649,8 +657,10 @@ fn default_land_speculative_lanes() -> usize {
     1
 }
 
-pub const DEFAULT_MAX_CONCURRENT_VERIFIERS: usize = 4;
-pub const MAX_CONCURRENT_VERIFIERS_CAP: usize = 16;
+/// Default speculative landing lanes when `runtime = "remote"` omits `land_speculative_lanes`.
+pub const REMOTE_LAND_SPECULATIVE_LANES: usize = 4;
+
+pub const DEFAULT_MAX_CONCURRENT_VERIFIERS: usize = 0;
 
 fn default_max_concurrent_verifiers() -> usize {
     DEFAULT_MAX_CONCURRENT_VERIFIERS
@@ -791,12 +801,8 @@ impl ControllerConfig {
 
     /// Strictly validate sandbox CI DAG, template allowlist, artifact proxy, and mirror push settings.
     pub fn validate_sandbox_ci_settings(&self) -> Result<()> {
-        if !(1..=MAX_CONCURRENT_VERIFIERS_CAP).contains(&self.max_concurrent_verifiers) {
-            bail!(
-                "max_concurrent_verifiers must be between 1 and {MAX_CONCURRENT_VERIFIERS_CAP} (got {})",
-                self.max_concurrent_verifiers
-            );
-        }
+        // `max_concurrent_verifiers` has no ceiling: `0` means unlimited and any positive
+        // value is an explicit operator-chosen bound.
         for (tmpl, digest) in &self.sandbox_templates {
             if !crate::stages::is_valid_k8s_dns_label(tmpl) {
                 bail!("sandbox_templates key `{tmpl}` must be a valid Kubernetes DNS label");
@@ -885,6 +891,14 @@ impl ControllerConfig {
     pub fn from_json_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
+        if cfg.runtime == RuntimeMode::Remote
+            && serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("land_speculative_lanes").cloned())
+                .is_none()
+        {
+            cfg.land_speculative_lanes = REMOTE_LAND_SPECULATIVE_LANES;
+        }
         if let Some(gate) = &cfg.remote_ci_required_actions_check {
             if cfg.runtime != RuntimeMode::Remote || cfg.remote_verifier != RemoteVerifier::ForgeCi
             {
@@ -1509,7 +1523,7 @@ impl AgentPolicy {
 }
 
 fn default_cooldown_hours() -> u64 {
-    6
+    1
 }
 
 impl Default for AgentPolicy {
@@ -1813,6 +1827,9 @@ impl AgentPolicy {
 
     /// Return the Paseo mode for a role. An empty string selects a modeless
     /// provider. The Buzz ACP bridge delegates execution to its remote worker.
+    /// Antigravity coders use Paseo's synthetic unattended `full-access` mode (it
+    /// approves tool requests without asking); `accept-edits` still prompts for
+    /// commands and stalls unattended kitchen runs.
     pub fn mode_for_role(&self, provider: &str, role: &str) -> Result<&'static str> {
         let adapter = self.adapter_name(provider);
         match role {
@@ -1821,7 +1838,7 @@ impl AgentPolicy {
                 "claude" => "bypassPermissions",
                 "codex" => "workspace-write",
                 "opencode" => "build",
-                "antigravity" => "accept-edits",
+                "antigravity" => "full-access",
                 "gemini" => "yolo",
                 _ => "workspace-write",
             }),
@@ -1838,8 +1855,10 @@ impl AgentPolicy {
         }
     }
 
-    /// Prefer a different vendor while a Claude runner is claimed. Another
-    /// account may still be free, so leave final admission to the manager.
+    /// Prefer an idle runner when the chosen coder's own runner is busy. A
+    /// claimed Claude runner no longer forces other vendors: other accounts may
+    /// be free, so final admission stays with the manager. `_claude_active` is
+    /// retained for caller compatibility.
     pub(crate) fn prefer_idle_coder(
         &self,
         actor: AgentActor,
@@ -1847,29 +1866,18 @@ impl AgentPolicy {
         available: &BTreeSet<String>,
         cooldowns: &BTreeSet<String>,
         busy: &[String],
-        claude_active: bool,
+        _claude_active: bool,
     ) -> AgentActor {
-        if prefs.coder.is_some() {
+        if prefs.coder.is_some() || !busy.contains(&actor.provider) {
             return actor;
         }
-        let claude = |p: &str| self.model_family(p) == Some("anthropic");
-        let claimed = claude_active || busy.iter().any(|p| claude(p));
-        if !(busy.contains(&actor.provider) || claimed && claude(&actor.provider)) {
-            return actor;
-        }
-        let candidates = |idle: bool, avoid_claude: bool| {
-            let eligible = available
-                .iter()
-                .filter(|p| self.adapter_name(p) == "paseo-buzz")
-                .filter(|p| !idle || !busy.contains(p))
-                .filter(|p| !avoid_claude || !claude(p))
-                .cloned()
-                .collect();
-            self.select_coder(prefs, &eligible, cooldowns)
-        };
-        candidates(true, claimed)
-            .or_else(|_| candidates(false, claimed))
-            .or_else(|_| candidates(true, false))
+        let eligible = available
+            .iter()
+            .filter(|p| self.adapter_name(p) == "paseo-buzz")
+            .filter(|p| !busy.contains(p))
+            .cloned()
+            .collect();
+        self.select_coder(prefs, &eligible, cooldowns)
             .unwrap_or(actor)
     }
 
@@ -2539,7 +2547,7 @@ review_model = "gemini-2.5-pro"
             policy
                 .mode_for_role("kitchen-antigravity", "implement")
                 .unwrap(),
-            "accept-edits"
+            "full-access"
         );
         assert_eq!(
             policy
@@ -2607,22 +2615,33 @@ review_model = "gemini-2.5-pro"
                 .provider
         };
         assert_eq!(pick(&prefs, &[], false, &cooldowns), "one");
-        assert_eq!(pick(&prefs, &["one".into()], false, &cooldowns), "three");
-        assert_eq!(pick(&prefs, &[], true, &cooldowns), "three");
+        // A busy runner falls through to the next idle runner in preference order,
+        // including another Claude account.
+        assert_eq!(pick(&prefs, &["one".into()], false, &cooldowns), "two");
+        // An active Claude claim no longer forces a vendor switch.
+        assert_eq!(pick(&prefs, &[], true, &cooldowns), "one");
+        assert_eq!(pick(&prefs, &["one".into()], true, &cooldowns), "two");
         assert_eq!(
             pick(
                 &prefs,
-                &["one".into()],
+                &["one".into(), "two".into()],
                 true,
                 &BTreeSet::from(["three".into()])
             ),
-            "two"
+            "one"
+        );
+        assert_eq!(
+            pick(&prefs, &["one".into(), "two".into()], false, &cooldowns),
+            "three"
         );
         prefs.disabled.push("three".into());
-        assert_eq!(pick(&prefs, &[], true, &cooldowns), "one");
+        assert_eq!(
+            pick(&prefs, &["one".into(), "two".into()], true, &cooldowns),
+            "one"
+        );
         prefs.disabled.clear();
         prefs.coder = Some("one".into());
-        assert_eq!(pick(&prefs, &[], true, &cooldowns), "one");
+        assert_eq!(pick(&prefs, &["one".into()], true, &cooldowns), "one");
     }
 
     #[test]
@@ -2900,6 +2919,41 @@ review_model = "gpt-6.3-astra"
     }
 
     #[test]
+    fn provider_cooldown_defaults_to_one_hour() {
+        assert_eq!(default_cooldown_hours(), 1);
+        assert_eq!(AgentPolicy::default().cooldown_hours, 1);
+    }
+
+    #[test]
+    fn land_speculative_lanes_defaults_by_runtime_and_accepts_large_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controller.json");
+        let load = |val: serde_json::Value| {
+            std::fs::write(&path, val.to_string()).unwrap();
+            ControllerConfig::from_json_file(&path).unwrap()
+        };
+        let local = load(serde_json::json!({ "state": dir.path(), "owner": "alice" }));
+        assert_eq!(local.land_speculative_lanes, 1);
+        assert_eq!(local.land_batch_size, 1);
+        let remote = load(serde_json::json!({
+            "state": dir.path(), "owner": "alice", "runtime": "remote"
+        }));
+        assert_eq!(remote.land_speculative_lanes, REMOTE_LAND_SPECULATIVE_LANES);
+        // Explicit values win in both runtimes and carry no upper ceiling.
+        let remote_serial = load(serde_json::json!({
+            "state": dir.path(), "owner": "alice", "runtime": "remote",
+            "land_speculative_lanes": 1
+        }));
+        assert_eq!(remote_serial.land_speculative_lanes, 1);
+        let wide = load(serde_json::json!({
+            "state": dir.path(), "owner": "alice",
+            "land_speculative_lanes": 32, "land_batch_size": 12
+        }));
+        assert_eq!(wide.land_speculative_lanes, 32);
+        assert_eq!(wide.land_batch_size, 12);
+    }
+
+    #[test]
     fn sandbox_ci_config_validation_and_pinned_template_receipt_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("controller.json");
@@ -2908,7 +2962,7 @@ review_model = "gpt-6.3-astra"
             ControllerConfig::from_json_file(&path)
         };
 
-        // Defaults preserve existing behavior.
+        // Defaults: unlimited verifier sandboxes, no per-stage statuses or receipt reuse.
         let default_cfg = load(serde_json::json!({
             "state": dir.path(),
             "owner": "alice",
@@ -2917,7 +2971,7 @@ review_model = "gpt-6.3-astra"
             "remote_verifier_template": "ci-rust"
         }))
         .unwrap();
-        assert_eq!(default_cfg.max_concurrent_verifiers, 4);
+        assert_eq!(default_cfg.max_concurrent_verifiers, 0);
         assert!(!default_cfg.status_per_stage);
         assert!(default_cfg.sandbox_templates.is_empty());
         assert!(!default_cfg.can_reuse_verification());
@@ -2958,15 +3012,16 @@ review_model = "gpt-6.3-astra"
         let unpinned_stage = serde_json::json!({"sandbox_template": "ci-other"});
         assert!(!pinned_cfg.can_reuse_stage_verification(Some(&unpinned_stage)));
 
+        // Validation: `max_concurrent_verifiers` is uncapped (0 = unlimited, any positive bound).
+        for verifiers in [0_usize, 17, 256] {
+            let cfg = load(serde_json::json!({
+                "state": dir.path(), "owner": "alice", "max_concurrent_verifiers": verifiers
+            }))
+            .unwrap();
+            assert_eq!(cfg.max_concurrent_verifiers, verifiers);
+        }
+
         // Validation rejections.
-        assert!(load(serde_json::json!({
-            "state": dir.path(), "owner": "alice", "max_concurrent_verifiers": 0
-        }))
-        .is_err());
-        assert!(load(serde_json::json!({
-            "state": dir.path(), "owner": "alice", "max_concurrent_verifiers": 17
-        }))
-        .is_err());
         assert!(load(serde_json::json!({
             "state": dir.path(), "owner": "alice",
             "sandbox_templates": { "Bad_Name": "sha256:123" }

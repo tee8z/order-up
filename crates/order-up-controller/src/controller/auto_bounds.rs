@@ -116,37 +116,49 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
         let paths = stats.iter().map(|s| s.path.as_str()).collect();
         (stats.len(), loc, paths, true)
     } else {
-        let (Some(files_count), Some(adds), Some(dels)) = (
+        let paths: Vec<&str> = input.info.files.iter().map(String::as_str).collect();
+        match (
             input.info.changed_files,
             input.info.additions,
             input.info.deletions,
-        ) else {
-            return AutoMergeDecision::routed(
-                "max_files_changed",
-                "Auto-merge skipped [max_files_changed]: controller could not compute base..head diff stats.",
-            );
-        };
-        let paths: Vec<&str> = input.info.files.iter().map(String::as_str).collect();
-        let complete = !input.info.files_truncated && (files_count == 0 || !paths.is_empty());
-        (files_count, adds.saturating_add(dels), paths, complete)
+        ) {
+            (Some(files_count), Some(adds), Some(dels)) => {
+                let complete =
+                    !input.info.files_truncated && (files_count == 0 || !paths.is_empty());
+                (files_count, adds.saturating_add(dels), paths, complete)
+            }
+            // Size counts only matter when a size cap is configured; the path list
+            // (and its completeness) still guards `exclude_paths` below.
+            _ if bounds.files_changed_cap().is_none() && bounds.loc_changed_cap().is_none() => {
+                let complete = !input.info.files_truncated && !paths.is_empty();
+                (0, 0, paths, complete)
+            }
+            _ => {
+                return AutoMergeDecision::routed(
+                    "max_files_changed",
+                    "Auto-merge skipped [max_files_changed]: controller could not compute base..head diff stats.",
+                );
+            }
+        }
     };
 
-    if files_changed > bounds.max_files_changed {
+    if let Some(cap) = bounds
+        .files_changed_cap()
+        .filter(|cap| files_changed > *cap)
+    {
         return AutoMergeDecision::routed(
             "max_files_changed",
             format!(
-                "Auto-merge skipped [max_files_changed]: PR changes {files_changed} files (limit: {}).",
-                bounds.max_files_changed
+                "Auto-merge skipped [max_files_changed]: PR changes {files_changed} files (limit: {cap})."
             ),
         );
     }
 
-    if loc_changed > bounds.max_loc_changed {
+    if let Some(cap) = bounds.loc_changed_cap().filter(|cap| loc_changed > *cap) {
         return AutoMergeDecision::routed(
             "max_loc_changed",
             format!(
-                "Auto-merge skipped [max_loc_changed]: PR changes {loc_changed} LOC (limit: {}).",
-                bounds.max_loc_changed
+                "Auto-merge skipped [max_loc_changed]: PR changes {loc_changed} LOC (limit: {cap})."
             ),
         );
     }
@@ -209,13 +221,16 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
         );
     }
 
-    // 7. Per-repo hourly merge rate limit.
-    if input.recent_merges_in_hour >= bounds.max_merges_per_hour {
+    // 7. Per-repo hourly merge rate limit (`0` = unlimited).
+    if let Some(cap) = bounds
+        .merges_per_hour_cap()
+        .filter(|cap| input.recent_merges_in_hour >= *cap)
+    {
         return AutoMergeDecision::routed(
             "max_merges_per_hour",
             format!(
-                "Auto-merge skipped [max_merges_per_hour]: repository reached hourly merge cap ({}/{}).",
-                input.recent_merges_in_hour, bounds.max_merges_per_hour
+                "Auto-merge skipped [max_merges_per_hour]: repository reached hourly merge cap ({}/{cap}).",
+                input.recent_merges_in_hour
             ),
         );
     }
@@ -429,6 +444,9 @@ mod tests {
             merge: MergePolicy {
                 auto_bounds: Some(AutoMergeBounds {
                     enabled: true,
+                    max_files_changed: 10,
+                    max_loc_changed: 250,
+                    max_merges_per_hour: 3,
                     ..AutoMergeBounds::default()
                 }),
                 ..MergePolicy::default()
@@ -708,5 +726,85 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn default_bounds_leave_size_and_hourly_caps_unlimited_but_keep_signing() {
+        let profile = sample_profile();
+        let bounds = AutoMergeBounds {
+            enabled: true,
+            ..AutoMergeBounds::default()
+        };
+        assert_eq!(bounds.files_changed_cap(), None);
+        assert_eq!(bounds.loc_changed_cap(), None);
+        assert_eq!(bounds.merges_per_hour_cap(), None);
+        let review = sample_review();
+        let green = CommitChecksReport {
+            passed: vec!["test".into()],
+            ..Default::default()
+        };
+        let huge: Vec<DiffFileStat> = (0..500)
+            .map(|i| DiffFileStat {
+                path: format!("src/f{i}.rs"),
+                additions: 100,
+                deletions: 40,
+                is_binary: false,
+            })
+            .collect();
+        let info = sample_info();
+        let input = |info: &LandingPrInfo| -> AutoMergeDecision {
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &bounds,
+                profile: &profile,
+                info,
+                review_detail: &review,
+                coder_provider: "codex",
+                coder_model: "gpt-5.3-codex",
+                coder_family: Some("openai"),
+                diff_stats: Some(&huge),
+                had_human_intervention: false,
+                recent_merges_in_hour: 1_000,
+                main_checks: Some(Ok(&green)),
+            })
+        };
+        assert_eq!(input(&info), AutoMergeDecision::Allowed);
+
+        // Git commit signing stays enforced.
+        let mut unsigned = sample_info();
+        unsigned.all_commits_signed = Some(false);
+        assert!(matches!(
+            input(&unsigned),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_signed_commits",
+                ..
+            }
+        ));
+
+        // Missing size counts do not block when no size cap is configured.
+        let mut no_counts = sample_info();
+        no_counts.changed_files = None;
+        no_counts.additions = None;
+        no_counts.deletions = None;
+        let no_excludes = AutoMergeBounds {
+            enabled: true,
+            exclude_paths: Vec::new(),
+            ..AutoMergeBounds::default()
+        };
+        assert_eq!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &no_excludes,
+                profile: &profile,
+                info: &no_counts,
+                review_detail: &review,
+                coder_provider: "codex",
+                coder_model: "gpt-5.3-codex",
+                coder_family: Some("openai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::Allowed
+        );
     }
 }

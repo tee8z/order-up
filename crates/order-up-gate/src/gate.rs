@@ -1,4 +1,4 @@
-//! Run a gate in the shared builder pool. Unknown and large jobs run exclusively.
+//! Run a gate in the shared builder pool, admitted whenever live host RAM covers its budget.
 //!
 
 use std::collections::HashMap;
@@ -22,9 +22,9 @@ use crate::runtime::{
     BoundedCommand, inside_gate, stop_unit, swap_max_gb_for_command, unit_command, user_systemd_env,
 };
 use crate::slots::{
-    AdmitError, BACKGROUND_JOBS, BACKGROUND_MEMORY_GB, GatePolicy, POOL_DIR, StageContract,
-    bump_marker, classify, flock_ex_nb, gate_admission, gate_budget, gate_request, host_resources,
-    load_policy, monotonic_ns, pool_budget, turn, waiting,
+    AdmitError, GatePolicy, OS_FLOOR_GB, POOL_DIR, StageContract, bump_marker, classify,
+    flock_ex_nb, gate_admission, gate_budget, gate_request, host_resources, load_policy,
+    monotonic_ns, pool_budget, turn, waiting,
 };
 use crate::watchdog::{
     HungTestDetector, RedirectedLogFollower, STREAM_STDERR, STREAM_STDOUT, cgroup_diagnostics,
@@ -857,8 +857,10 @@ fn print_gate_help() {
     println!(
         "Usage: lab-gate [--project OWNER/REPO] [--memory-gb N] [--jobs N] [--exclusive] [--background] [--isolated | --project-fixtures] [--timeout DURATION] [--hung-test-timeout DURATION|off] [--unit UNIT] [--class CLASS] [--label LABEL] [--queue] -- COMMAND [ARG...]\n\
          \n\
-         Run a gate in the shared builder pool. Unknown and large jobs run exclusively.\n\
-         Background work takes at most {BACKGROUND_MEMORY_GB} GiB and {BACKGROUND_JOBS} jobs.\n\
+         Run a gate in the shared builder pool. A gate starts whenever live host RAM\n\
+         (MemAvailable, keeping a {OS_FLOOR_GB} GiB OS floor) covers its --memory-gb budget.\n\
+         Gates collide only on a shared worktree or target directory; --isolated is implied.\n\
+         --exclusive is opt-in and claims the whole host. --background needs --memory-gb.\n\
          Wall-clock and hung-test timeouts default from /etc/order-up/gate-policy.toml (30m ordinary, 90m exclusive, 5m hung-test grace)."
     );
 }
@@ -1016,14 +1018,12 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
 
     ensure_released()?;
     let (cores, total) = host_resources();
-    let (pool_mem, _) = pool_budget(cores, total, crate::slots::RESERVE_GB);
+    let (pool_mem, _) = pool_budget(cores, total, OS_FLOOR_GB);
     let memory = args
         .memory_gb
         .map(|m| (m as usize).min(pool_mem))
         .unwrap_or(pool_mem);
-    let jobs = (args.jobs as usize)
-        .min(cores)
-        .min(crate::slots::SHARED_MAX_JOBS);
+    let jobs = (args.jobs as usize).min(cores);
     let stage = if let Some(mem_gb) = args.memory_gb {
         StageContract {
             mem_per_shard_gb: Some(mem_gb as usize),
@@ -1033,20 +1033,16 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
     } else {
         StageContract::default()
     };
-    let ordinary = !args.exclusive
-        && !args
-            .command
-            .iter()
-            .any(|arg| arg.contains("vms-all") || arg.contains("mutant"));
+    // `--exclusive` is opt-in; unmeasured commands share the host by live RAM.
+    let ordinary = !args.exclusive;
 
     let cwd = std::env::current_dir()?;
     let env_map: HashMap<String, String> = std::env::vars().collect();
-    let (lock_keys, target) = if args.isolated || args.project_fixtures {
-        let (locks, tgt) = resource_paths(&cwd, &env_map, &project, args.project_fixtures);
-        (locks, Some(tgt))
-    } else {
-        (Vec::new(), None)
-    };
+    // Always lock only this worktree and target directory so unrelated checkouts
+    // never serialize. `CARGO_TARGET_DIR` is exported only on explicit request.
+    let (lock_keys, resolved_target) =
+        resource_paths(&cwd, &env_map, &project, args.project_fixtures);
+    let target = (args.isolated || args.project_fixtures).then_some(resolved_target);
 
     let mut admission = gate_admission(
         &stage,
@@ -1182,7 +1178,6 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
             queued_fields.insert("project".to_string(), Value::String(project.clone()));
             history::record(&home, "queued", &owner_unit, queued_fields);
 
-            let mut shadowed = false;
             let mut asked = false;
             let mut reason: Option<String> = None;
 
@@ -1214,23 +1209,6 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                             let mut f = Map::new();
                             f.insert("reason".to_string(), Value::String(msg));
                             history::record(&home, "waiting", &owner_unit, f);
-                        }
-                        sleep_interruptible(Duration::from_secs(1));
-                        continue;
-                    }
-                    Err(AdmitError::Shadow(window)) => {
-                        if !shadowed {
-                            let mut fields = Map::new();
-                            fields.insert("window_secs".into(), json!(window));
-                            history::record(&home, "backfill_shadow", &owner_unit, fields);
-                            shadowed = true;
-                        }
-                        let msg = "An older gate request is waiting for capacity";
-                        if reason.as_deref() != Some(msg) {
-                            reason = Some(msg.into());
-                            let mut fields = Map::new();
-                            fields.insert("reason".into(), json!(msg));
-                            history::record(&home, "waiting", &owner_unit, fields);
                         }
                         sleep_interruptible(Duration::from_secs(1));
                         continue;
@@ -1281,10 +1259,6 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                 }
                 adm_fields.insert("jobs".to_string(), json!(width));
                 adm_fields.insert("timeout_seconds".to_string(), json!(timeout_secs));
-                if budget.backfilled {
-                    adm_fields.insert("backfilled".into(), json!(true));
-                    adm_fields.insert("window_secs".into(), json!(budget.window_secs));
-                }
                 history::record(&home, "admitted", &owner_unit, adm_fields);
 
                 during = "running";
@@ -1487,7 +1461,7 @@ fn format_oom_kill_summary(mem_gb: usize, swap_max_gb: usize, peak: Option<&str>
         format!("{swap_max_gb}G")
     };
     format!(
-        "OOM-KILLED inside cgroup (MemoryMax={mem_gb} GiB, MemorySwapMax={swap_desc}{peak_suffix}) — raise --memory-gb (up to 18 GiB ordinary / 17 GiB --background); reserve --exclusive for VM gates and Nix evals >12 GiB"
+        "OOM-KILLED inside cgroup (MemoryMax={mem_gb} GiB, MemorySwapMax={swap_desc}{peak_suffix}) — raise --memory-gb (admission follows live host RAM, for ordinary and --background gates); reserve --exclusive for VM gates and Nix evals >12 GiB"
     )
 }
 
@@ -1547,7 +1521,7 @@ mod tests {
         let mut reason = Map::new();
         reason.insert(
             "reason".into(),
-            Value::String("Both gate slots are occupied".into()),
+            Value::String("Waiting for 6 GiB of host RAM".into()),
         );
         history::record(tmp.path(), "waiting", "lab-gate-wait.service", reason);
 
@@ -1556,7 +1530,7 @@ mod tests {
             &StageContract::default(),
             "busy",
             false,
-            Some((24, 31)),
+            Some(crate::slots::HostMemory::fixed(24, 31, 31)),
             None,
             false,
             &[],
@@ -1575,7 +1549,7 @@ mod tests {
         assert_eq!(lines[3], "waiting:");
         assert_eq!(
             lines[5],
-            "      cargo clippy  /w/checkout  lab-job-lint.service  waits: Both gate slots are occupied"
+            "      cargo clippy  /w/checkout  lab-job-lint.service  waits: Waiting for 6 GiB of host RAM"
         );
         assert!(
             lines[6].starts_with("  old  class=normal  priority=0  lane=exclusive  waiting 0 min")
@@ -1782,7 +1756,7 @@ mod tests {
             &StageContract::default(),
             "timed",
             false,
-            Some((24, 31)),
+            Some(crate::slots::HostMemory::fixed(24, 31, 31)),
             None,
             false,
             &[],

@@ -1,5 +1,10 @@
-//! Capacity model: resource-aware sizing, admission policy, and budget-based builder claims.
+//! Capacity model: live host-memory admission, worktree collision locks, and budget claims.
 //!
+//! A gate is admitted whenever live host RAM covers its memory budget. The
+//! admittable headroom is the smaller of `MemAvailable` and the claim ledger's
+//! unreserved RAM, both after keeping [`OS_FLOOR_GB`] for the OS and host
+//! services. Gates collide only when they share a worktree, target directory,
+//! or fixture lock; `--exclusive` is the only way to claim the whole host.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
@@ -24,8 +29,12 @@ pub const DEFAULT_EXCLUSIVE_TIMEOUT_SECONDS: u64 = 90 * 60;
 /// progress before `lab-gate` terminates the hung test (5 minutes).
 pub const DEFAULT_HUNG_TEST_SECONDS: u64 = 5 * 60;
 
-/// Memory held back from the capacity arithmetic (GiB).
-pub const RESERVE_GB: usize = 4;
+/// RAM always left to the OS, Paseo, agents, and host services (GiB).
+pub const OS_FLOOR_GB: usize = 3;
+/// Memory reservation for a non-exclusive gate without `--memory-gb` (GiB).
+/// The payload cgroup may still grow to the host pool; live `MemAvailable`
+/// keeps later admissions honest about what it actually uses.
+pub const DEFAULT_UNMEASURED_MEMORY_GB: usize = 8;
 /// One derived heavy slot's memory budget (GiB).
 pub const SLOT_UNIT_GB: usize = 12;
 /// One derived heavy slot's CPU width.
@@ -33,32 +42,11 @@ pub const SLOT_UNIT_CORES: usize = 8;
 /// Cap from the sizing formula.
 pub const MAX_SHARDS: usize = 16;
 
-/// Legacy all-or-nothing lock set held shared by pool jobs and exclusively by legacy tools.
-pub const LEGACY_LOCKS: [&str; 6] = [
-    ".local/state/lab-build/lock",
-    "sample-gate/lock",
-    "sample-dev/gate.lock",
-    "sample-gate/light.lock",
-    "sample-dev/cargo.lock",
-    "sample-dev/batch.lock",
-];
-
 /// Budget ledger directory relative to `$HOME`.
 pub const POOL_DIR: &str = ".local/state/lab-build/pool";
 
 /// Default host admission policy path.
 pub const POLICY_PATH: &str = "/etc/order-up/gate-policy.toml";
-
-/// Reserve 13 GiB for the OS, Paseo, active agents, and host services.
-pub const SHARED_RESERVE_GB: usize = 13;
-pub const SHARED_MAX_GB: usize = 18;
-pub const SHARED_MAX_JOBS: usize = 18;
-pub const MAX_GATES: usize = 3;
-pub const SMALL_MEMORY_GB: usize = 4;
-pub const SMALL_JOBS: usize = 4;
-/// Keep at least 1 GiB for a small check.
-pub const BACKGROUND_MEMORY_GB: usize = SHARED_MAX_GB - 1;
-pub const BACKGROUND_JOBS: usize = SHARED_MAX_JOBS - SMALL_JOBS;
 
 /// Linux `CLOCK_MONOTONIC` nanoseconds — matches Python's `time.monotonic_ns()`.
 pub fn monotonic_ns() -> u64 {
@@ -712,7 +700,6 @@ pub fn bump_marker(home: &Path, owner: &str) -> PathBuf {
 pub enum AdmitError {
     /// Capacity, conflict, or queue turn blocked admission (`BlockingIOError`).
     Blocked(String),
-    Shadow(Option<u64>),
     /// Bumpable running work was asked to yield (`BumpRequested`).
     BumpRequested(String),
     /// Unrecoverable error (`RuntimeError` / `ValueError` / `OSError`).
@@ -723,7 +710,6 @@ impl std::fmt::Display for AdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Blocked(msg) | Self::BumpRequested(msg) => f.write_str(msg),
-            Self::Shadow(_) => f.write_str("Shadow backfill candidate"),
             Self::Fatal(err) => write!(f, "{err}"),
         }
     }
@@ -827,47 +813,113 @@ fn locks_set(obj: &Map<String, Value>) -> HashSet<&str> {
         .unwrap_or_default()
 }
 
-/// Old callers retain repository exclusion; isolated callers lock their files.
+/// Gates collide only when they share a worktree, target directory, or fixture lock.
+/// Unrelated checkouts of the same project run side by side.
 pub fn conflicts(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
-    let left_locks = locks_set(left);
-    let right_locks = locks_set(right);
-    if let (Some(lp), Some(rp)) = (str_field(left, "project"), str_field(right, "project"))
-        && lp == rp
-        && (left_locks.is_empty() || right_locks.is_empty())
-    {
-        return true;
-    }
-    !left_locks.is_disjoint(&right_locks)
+    !locks_set(left).is_disjoint(&locks_set(right))
 }
 
-pub fn small_request(request: &Map<String, Value>) -> bool {
-    let mem = usize_field(request, "mem_gb");
-    let jobs = usize_field(request, "jobs");
-    str_field(request, "lane") == Some("ordinary")
-        && mem > 0
-        && mem <= SMALL_MEMORY_GB
-        && jobs > 0
-        && jobs <= SMALL_JOBS
+/// Sum of `mem_gb` reserved by `claims`.
+pub fn reserved_gb(claims: &[Map<String, Value>]) -> usize {
+    claims.iter().map(|item| usize_field(item, "mem_gb")).sum()
 }
 
-pub fn fits_shared(request: &Map<String, Value>, active: &[Map<String, Value>]) -> bool {
-    let lane = str_field(request, "lane").unwrap_or("exclusive");
-    if lane == "exclusive" || active.len() >= MAX_GATES {
-        return false;
+/// Live host shape: CPU count, `MemTotal`, and `MemAvailable` (GiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemory {
+    pub cores: usize,
+    pub total_gb: usize,
+    pub available_gb: usize,
+}
+
+impl HostMemory {
+    /// A fixed snapshot (tests and callers with their own measurements).
+    pub fn fixed(cores: usize, total_gb: usize, available_gb: usize) -> Self {
+        Self {
+            cores: cores.max(1),
+            total_gb,
+            available_gb: available_gb.min(total_gb),
+        }
     }
-    let has_background = active
-        .iter()
-        .any(|item| str_field(item, "lane") == Some("background"));
-    if lane == "background" && has_background {
-        return false;
+
+    /// Parse `/proc/meminfo`. Without `MemAvailable`, live usage is unknown and
+    /// only the claim ledger (total RAM minus the OS floor) limits admission.
+    pub fn from_proc(meminfo: &str, cores: usize) -> Self {
+        let field_kb = |name: &str| {
+            meminfo.lines().find_map(|line| {
+                line.strip_prefix(name)?
+                    .strip_prefix(':')?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        };
+        let gib = |kb: u64| (kb / (1024 * 1024)) as usize;
+        let total_gb = field_kb("MemTotal").map_or_else(sysinfo_total_gb, gib);
+        let available_gb = field_kb("MemAvailable").map_or(total_gb, gib);
+        Self::fixed(cores, total_gb, available_gb)
     }
-    if lane == "ordinary" && has_background && !small_request(request) {
-        return false;
+
+    /// Read the live host (`/proc/meminfo` and the online CPU count).
+    pub fn read() -> Self {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        Self::from_proc(&meminfo, online_cores())
     }
-    let active_mem: usize = active.iter().map(|i| usize_field(i, "mem_gb")).sum();
-    let active_jobs: usize = active.iter().map(|i| usize_field(i, "jobs")).sum();
-    active_mem + usize_field(request, "mem_gb") <= SHARED_MAX_GB
-        && active_jobs + usize_field(request, "jobs") <= SHARED_MAX_JOBS
+
+    /// RAM the ledger may ever reserve: total minus the OS floor.
+    pub fn pool_gb(&self) -> usize {
+        self.total_gb.saturating_sub(OS_FLOOR_GB).max(1)
+    }
+
+    /// RAM a new gate may claim now beside `active` claims.
+    ///
+    /// With no running gates only the ledger applies, so a gate always makes
+    /// progress even when non-gate processes hold memory. Otherwise the smaller
+    /// of live `MemAvailable` (plus `released_gb` from claims asked to yield)
+    /// and the unreserved ledger, both after the OS floor.
+    pub fn admittable_gb(&self, active: &[Map<String, Value>], released_gb: usize) -> usize {
+        let ledger = self.pool_gb().saturating_sub(reserved_gb(active));
+        if active.is_empty() {
+            return ledger;
+        }
+        let live = self
+            .available_gb
+            .saturating_add(released_gb)
+            .saturating_sub(OS_FLOOR_GB);
+        live.min(ledger)
+    }
+}
+
+fn sysinfo_total_gb() -> usize {
+    // SAFETY: `sysinfo` writes into the valid zeroed struct.
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, writable `sysinfo` struct.
+    if unsafe { libc::sysinfo(&mut info) } != 0 {
+        return 0;
+    }
+    let bytes = (info.totalram as u128).saturating_mul(u128::from(info.mem_unit.max(1)));
+    usize::try_from(bytes / (1024 * 1024 * 1024)).unwrap_or(usize::MAX)
+}
+
+fn online_cores() -> usize {
+    // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` has no pointer arguments and is thread-safe.
+    let sysconf_cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if sysconf_cores > 0 {
+        return sysconf_cores as usize;
+    }
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let parsed = cpuinfo
+        .lines()
+        .filter(|line| line.starts_with("processor"))
+        .count();
+    if parsed > 0 {
+        parsed
+    } else {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    }
 }
 
 fn sorted_matching_files(directory: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
@@ -937,19 +989,29 @@ pub fn turn(
     (priority.saturating_neg(), order)
 }
 
-/// Priority order, FIFO within a priority, with a reserved small-job lane beside one
-/// bounded background job.
+/// RAM left for a new gate after honoring older, higher-priority requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnBudget {
+    /// RAM that may start now (live headroom minus older requests that fit now).
+    pub live_gb: usize,
+    /// Ledger RAM still promised to nobody (pool minus running and older requests).
+    pub promise_gb: usize,
+}
+
+/// Priority order, FIFO within a priority, with RAM-aware backfill.
+///
+/// An older request that fits now goes first. A younger request may pass an
+/// older one that does not fit only while the ledger still holds the older
+/// request's budget, so large gates are never starved by a stream of small ones.
+/// Older requests that collide on this gate's worktree always go first.
 pub fn check_turn(
     directory: &Path,
     request: Option<&Path>,
     active: &[Map<String, Value>],
     current: &Map<String, Value>,
     default_priority: i64,
+    budget: TurnBudget,
 ) -> std::result::Result<(), AdmitError> {
-    let background_active = active
-        .iter()
-        .any(|item| str_field(item, "lane") == Some("background"));
-    let mut passed_background = false;
     let tickets = waiting(directory);
     let mine = match request {
         None => turn(None, current, default_priority),
@@ -978,48 +1040,45 @@ pub fn check_turn(
         .collect();
     ahead.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+    let TurnBudget {
+        mut live_gb,
+        mut promise_gb,
+    } = budget;
     for (position, _, queued) in ahead {
         if position >= mine {
             break;
         }
-        if active.iter().any(|item| conflicts(queued, item)) {
-            if !conflicts(current, queued) || (small_request(current) && background_active) {
-                continue;
+        let collides_with_me = conflicts(current, queued);
+        let exclusive = str_field(queued, "lane") == Some("exclusive");
+        if !exclusive && active.iter().any(|item| conflicts(queued, item)) {
+            // It waits on a running gate's worktree, not on RAM.
+            if collides_with_me {
+                return Err(AdmitError::Blocked(
+                    "An older request is waiting for these build resources".to_string(),
+                ));
             }
+            continue;
+        }
+        if collides_with_me {
             return Err(AdmitError::Blocked(
-                "An older request is waiting for these shared build resources".to_string(),
+                "An older request for this worktree goes first".to_string(),
             ));
         }
-        if small_request(current) {
-            if str_field(queued, "lane") == Some("background") {
-                if !background_active && conflicts(current, queued) {
-                    return Err(AdmitError::Blocked(
-                        "The older background request needs these build resources".to_string(),
-                    ));
-                }
-                if !background_active && active.len() + 1 < MAX_GATES {
-                    let mut with_current = active.to_vec();
-                    with_current.push(current.clone());
-                    if !fits_shared(queued, &with_current) {
-                        return Err(AdmitError::Blocked(
-                            "The older background request needs the remaining capacity".to_string(),
-                        ));
-                    }
-                }
-                passed_background = true;
-                continue;
-            }
-            if background_active && !fits_shared(queued, active) {
-                continue;
-            }
+        let queued_gb = usize_field(queued, "mem_gb");
+        promise_gb = promise_gb.saturating_sub(queued_gb);
+        if queued_gb <= live_gb {
+            live_gb -= queued_gb;
         }
+    }
+    let wanted = usize_field(current, "mem_gb");
+    if wanted > live_gb {
+        return Err(AdmitError::Blocked(format!(
+            "Waiting for {wanted} GiB of host RAM"
+        )));
+    }
+    if wanted > promise_gb {
         return Err(AdmitError::Blocked(
             "An older gate request is waiting for capacity".to_string(),
-        ));
-    }
-    if passed_background && active.len() + 1 >= MAX_GATES && !background_active {
-        return Err(AdmitError::Blocked(
-            "One slot is reserved for the older background request".to_string(),
         ));
     }
     Ok(())
@@ -1049,29 +1108,8 @@ pub fn host_resources_from_proc(meminfo: &str, cpuinfo: &str) -> (usize, usize) 
 /// because the `--worker` systemd unit runs under a per-gate `CPUQuota` that would
 /// otherwise clamp `available_parallelism()` to a single job's width.
 pub fn host_resources() -> (usize, usize) {
-    // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` has no pointer arguments and is thread-safe.
-    let sysconf_cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let cpuinfo = if sysconf_cores > 0 {
-        String::new()
-    } else {
-        std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default()
-    };
-    let (proc_cores, mem_gb) = host_resources_from_proc(&meminfo, &cpuinfo);
-    let parsed_proc_cores = cpuinfo
-        .lines()
-        .filter(|line| line.starts_with("processor"))
-        .count();
-    let cores = if sysconf_cores > 0 {
-        sysconf_cores as usize
-    } else if parsed_proc_cores > 0 {
-        proc_cores
-    } else {
-        std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-    };
-    (cores.max(1), mem_gb)
+    let host = HostMemory::read();
+    (host.cores, host.total_gb)
 }
 
 /// The worker's claimable pool: `(usable_mem_gb, jobs)`.
@@ -1133,68 +1171,11 @@ pub fn shape_request(
     ))
 }
 
-/// RAII guard holding all legacy lock files (shared or exclusive).
-pub struct LegacyLocksGuard {
-    handles: Vec<File>,
-}
-
-impl Drop for LegacyLocksGuard {
-    fn drop(&mut self) {
-        while let Some(handle) = self.handles.pop() {
-            // Explicitly unlock before closing so a sibling thread's concurrent
-            // fork-before-exec cannot briefly keep the flock alive on a dup'd fd.
-            let _ = flock_un(&handle);
-            drop(handle);
-        }
-    }
-}
-
-/// Acquire all legacy lock files non-blocking; release everything if any fails.
-pub fn acquire_legacy_locks(
-    home: &Path,
-    shared: bool,
-) -> std::result::Result<LegacyLocksGuard, AdmitError> {
-    let mut guard = LegacyLocksGuard {
-        handles: Vec::with_capacity(LEGACY_LOCKS.len()),
-    };
-    for rel in LEGACY_LOCKS {
-        let target = home.join(rel);
-        if let Some(parent) = target.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            return Err(AdmitError::Fatal(err.into()));
-        }
-        let handle = match OpenOptions::new().create(true).append(true).open(&target) {
-            Ok(f) => f,
-            Err(err) => return Err(AdmitError::Fatal(err.into())),
-        };
-        let acquired = if shared {
-            flock_sh_nb(&handle)
-        } else {
-            flock_ex_nb(&handle)
-        };
-        match acquired {
-            Ok(true) => guard.handles.push(handle),
-            Ok(false) => {
-                return Err(AdmitError::Blocked(format!(
-                    "Legacy build lock is held: {}",
-                    target.display()
-                )));
-            }
-            Err(err) => return Err(AdmitError::Fatal(err.into())),
-        }
-    }
-    Ok(guard)
-}
-
 /// RAII guard for an active budget claim in the shared pool ledger.
 pub struct GateBudgetGuard {
     claim_path: PathBuf,
     _claim_file: File,
-    _legacy: LegacyLocksGuard,
     pub shape: (usize, usize, usize),
-    pub backfilled: bool,
-    pub window_secs: Option<u64>,
 }
 
 impl Drop for GateBudgetGuard {
@@ -1205,6 +1186,11 @@ impl Drop for GateBudgetGuard {
 }
 
 /// Describe a resource request for both wait tickets and active claims.
+///
+/// Lanes: `background` needs a measured `--memory-gb`; `exclusive` is opt-in
+/// (`ordinary = false`, `stage.exclusive`, or a shardable stage) and claims
+/// the whole host pool; everything else, measured or not, is `ordinary`.
+/// Budgets never exceed the host pool (`MemTotal` minus [`OS_FLOOR_GB`]).
 pub fn gate_admission(
     stage: &StageContract,
     ordinary: bool,
@@ -1223,41 +1209,26 @@ pub fn gate_admission(
     if jobs < 1 {
         bail!("Gate jobs must be a positive integer");
     }
-    let shared_avail = total.saturating_sub(SHARED_RESERVE_GB);
-    let shared = SHARED_MAX_GB.min(shared_avail);
+    let cores = cores.max(1);
+    let (pool, _) = pool_budget(cores, total, OS_FLOOR_GB);
     let lane = if background {
-        let Some(mem) = memory else {
-            bail!(
-                "Background work requires a measured budget of at most {BACKGROUND_MEMORY_GB} GiB and {BACKGROUND_JOBS} jobs on a shared-capable host"
-            );
-        };
-        if stage.exclusive
-            || stage.shardable
-            || mem > BACKGROUND_MEMORY_GB
-            || jobs > BACKGROUND_JOBS
-            || shared < SHARED_MAX_GB
-            || cores < SHARED_MAX_JOBS
-        {
-            bail!(
-                "Background work requires a measured budget of at most {BACKGROUND_MEMORY_GB} GiB and {BACKGROUND_JOBS} jobs on a shared-capable host"
-            );
+        if memory.is_none() || stage.exclusive || stage.shardable {
+            bail!("Background work requires a measured --memory-gb budget and cannot be exclusive");
         }
         "background"
-    } else if ordinary
-        && !stage.shardable
-        && !stage.exclusive
-        && let Some(mem) = memory
-        && mem <= shared
-    {
+    } else if ordinary && !stage.shardable && !stage.exclusive {
         "ordinary"
     } else {
         "exclusive"
     };
 
     let (mem, cpu) = if lane == "exclusive" {
-        pool_budget(cores, total, RESERVE_GB)
+        (pool, cores)
     } else {
-        (memory.unwrap(), jobs.min(cores).min(SHARED_MAX_JOBS))
+        (
+            memory.unwrap_or(DEFAULT_UNMEASURED_MEMORY_GB).min(pool),
+            jobs.min(cores),
+        )
     };
 
     let sorted_locks: BTreeSet<&String> = lock_keys.iter().collect();
@@ -1270,34 +1241,14 @@ pub fn gate_admission(
     map.insert("lane".to_string(), Value::String(lane.to_string()));
     map.insert("mem_gb".to_string(), json!(mem));
     map.insert("jobs".to_string(), json!(cpu));
+    map.insert("pool_gb".to_string(), json!(pool));
     map.insert("locks".to_string(), Value::Array(locks_vec));
     Ok(map)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn claim_stage_budget(
-    home: &Path,
-    stage: &StageContract,
-    cores: usize,
-    mem_total_gb: usize,
-    reserve_gb: usize,
-    project: Option<&str>,
-    request: Option<&Path>,
-    max_claims: Option<usize>,
-    admission: Option<&Map<String, Value>>,
-) -> std::result::Result<GateBudgetGuard, AdmitError> {
-    let (pool_mem, pool_jobs) = pool_budget(cores, mem_total_gb, reserve_gb);
-    let directory = home.join(POOL_DIR);
-    std::fs::create_dir_all(&directory).map_err(|e| AdmitError::Fatal(e.into()))?;
-    let mutex = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join("pool.lock"))
-        .map_err(|e| AdmitError::Fatal(e.into()))?;
-    flock_ex(&mutex).map_err(|e| AdmitError::Fatal(e.into()))?;
-
-    let mut active: Vec<Map<String, Value>> = Vec::new();
-    for path in sorted_matching_files(&directory, "claim-", ".json") {
+fn active_claims(directory: &Path) -> Vec<Map<String, Value>> {
+    let mut active = Vec::new();
+    for path in sorted_matching_files(directory, "claim-", ".json") {
         let mut probe = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(f) => f,
             Err(_) => continue,
@@ -1319,6 +1270,80 @@ pub fn claim_stage_budget(
             Err(_) => {}
         }
     }
+    active
+}
+
+/// Decide whether `current` may start beside `running` claims on `host`.
+///
+/// `released_gb` is RAM that bumped claims will hand back (counted as live).
+/// Returns the granted `(shards, mem_gb, jobs)` shape.
+#[allow(clippy::too_many_arguments)]
+fn admit_now(
+    directory: &Path,
+    request: Option<&Path>,
+    host: &HostMemory,
+    running: &[Map<String, Value>],
+    current: &Map<String, Value>,
+    released_gb: usize,
+    default_priority: i64,
+) -> std::result::Result<(usize, usize, usize), AdmitError> {
+    if running.iter().any(|item| conflicts(current, item)) {
+        return Err(AdmitError::Blocked(
+            "This worktree or build directory already has a running gate".to_string(),
+        ));
+    }
+    let exclusive = str_field(current, "lane") == Some("exclusive");
+    if running
+        .iter()
+        .any(|item| str_field(item, "lane") == Some("exclusive"))
+    {
+        return Err(AdmitError::Blocked(
+            "An exclusive gate holds the host".to_string(),
+        ));
+    }
+    if exclusive && !running.is_empty() {
+        return Err(AdmitError::Blocked(
+            "An exclusive gate waits for running gates to finish".to_string(),
+        ));
+    }
+    let budget = TurnBudget {
+        live_gb: host.admittable_gb(running, released_gb),
+        promise_gb: host.pool_gb().saturating_sub(reserved_gb(running)),
+    };
+    check_turn(
+        directory,
+        request,
+        running,
+        current,
+        default_priority,
+        budget,
+    )?;
+    if exclusive {
+        return Ok((1, host.pool_gb(), host.cores));
+    }
+    let mem = usize_field(current, "mem_gb").max(1);
+    let jobs = usize_field(current, "jobs").clamp(1, host.cores);
+    Ok((1, mem, jobs))
+}
+
+/// Claim `admission`'s budget in the pool ledger when live host RAM allows.
+pub fn claim_stage_budget(
+    home: &Path,
+    host: &HostMemory,
+    project: Option<&str>,
+    request: Option<&Path>,
+    admission: Option<&Map<String, Value>>,
+) -> std::result::Result<GateBudgetGuard, AdmitError> {
+    let directory = home.join(POOL_DIR);
+    std::fs::create_dir_all(&directory).map_err(|e| AdmitError::Fatal(e.into()))?;
+    let mutex = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("pool.lock"))
+        .map_err(|e| AdmitError::Fatal(e.into()))?;
+    flock_ex(&mutex).map_err(|e| AdmitError::Fatal(e.into()))?;
+
+    let active = active_claims(&directory);
 
     let owners: HashSet<&str> = active
         .iter()
@@ -1346,76 +1371,19 @@ pub fn claim_stage_budget(
     let policy = load_policy(None, false).map_err(AdmitError::Fatal)?;
     let default_priority = policy.default_priority();
 
-    let admit = |running: &[Map<String, Value>]| {
-        if running.iter().any(|item| conflicts(&current, item)) {
-            return Err(AdmitError::Blocked(
-                "This repository or build directory already has a running gate".to_string(),
-            ));
-        }
-        let has_background = running
-            .iter()
-            .any(|item| str_field(item, "lane") == Some("background"));
-        if str_field(&current, "lane") == Some("background") && has_background {
-            return Err(AdmitError::Blocked(
-                "The background lane is occupied".to_string(),
-            ));
-        }
-        if str_field(&current, "lane") == Some("ordinary")
-            && has_background
-            && !small_request(&current)
-        {
-            return Err(AdmitError::Blocked(
-                "Only small checks share the reserved lane with background work".to_string(),
-            ));
-        }
-        let plan = match check_turn(&directory, request, running, &current, default_priority) {
-            Ok(()) => None,
-            Err(err @ AdmitError::Blocked(_))
-                if running.len() == active.len()
-                    && small_request(&current)
-                    && pool_mem == SHARED_MAX_GB
-                    && pool_jobs == SHARED_MAX_JOBS
-                    && max_claims == Some(MAX_GATES)
-                    && policy.backfill != Backfill::Off =>
-            {
-                let Some(path) = request else { return Err(err) };
-                Some(
-                    backfill::plan(
-                        &policy,
-                        &waiting(&directory),
-                        path,
-                        running,
-                        &current,
-                        unix_timestamp_f64(),
-                    )
-                    .ok_or(err)?,
-                )
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some(max) = max_claims
-            && running.len() >= max
-        {
-            let msg = if max == 2 {
-                "Both gate slots are occupied".to_string()
-            } else {
-                format!("All {max} gate slots are occupied")
-            };
-            return Err(AdmitError::Blocked(msg));
-        }
-        let used_mem: usize = running.iter().map(|i| usize_field(i, "mem_gb")).sum();
-        let used_jobs: usize = running.iter().map(|i| usize_field(i, "jobs")).sum();
-        shape_request(
-            stage,
-            pool_mem.saturating_sub(used_mem),
-            pool_jobs.saturating_sub(used_jobs),
-            pool_mem,
-            pool_jobs,
+    let admit = |running: &[Map<String, Value>], released_gb: usize| {
+        admit_now(
+            &directory,
+            request,
+            host,
+            running,
+            &current,
+            released_gb,
+            default_priority,
         )
-        .map(|shape| (shape, plan))
     };
 
-    let ((shards, mem_gb, jobs), plan) = match admit(&active) {
+    let (shards, mem_gb, jobs) = match admit(&active, 0) {
         Ok(shape) => shape,
         Err(AdmitError::Blocked(blocked_msg)) => {
             let current_bumps: HashSet<&str> = current
@@ -1427,30 +1395,28 @@ pub fn claim_stage_budget(
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, item)| {
-                    let owner = str_field(item, "owner").filter(|s| !s.is_empty())?;
-                    let _ = owner;
+                    str_field(item, "owner").filter(|s| !s.is_empty())?;
                     let bumpable = item
                         .get("bumpable")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let cls = str_field(item, "class")?;
-                    if bumpable && current_bumps.contains(cls) {
-                        Some(idx)
-                    } else {
-                        None
-                    }
+                    (bumpable && current_bumps.contains(cls)).then_some(idx)
                 })
                 .collect();
             if victim_indices.is_empty() {
                 return Err(AdmitError::Blocked(blocked_msg));
             }
-            let remaining: Vec<Map<String, Value>> = active
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !victim_indices.contains(idx))
-                .map(|(_, item)| item.clone())
-                .collect();
-            if admit(&remaining).is_err() {
+            let mut remaining = Vec::new();
+            let mut released = Vec::new();
+            for (idx, item) in active.iter().enumerate() {
+                if victim_indices.contains(&idx) {
+                    released.push(item.clone());
+                } else {
+                    remaining.push(item.clone());
+                }
+            }
+            if admit(&remaining, reserved_gb(&released)).is_err() {
                 return Err(AdmitError::Blocked(blocked_msg));
             }
             let current_class = str_field(&current, "class");
@@ -1476,14 +1442,6 @@ pub fn claim_stage_budget(
         Err(other) => return Err(other),
     };
 
-    let legacy = acquire_legacy_locks(home, true)?;
-
-    if let Some(p) = &plan {
-        if policy.backfill == Backfill::Shadow {
-            return Err(AdmitError::Shadow(p.window));
-        }
-        p.commit().map_err(|e| AdmitError::Fatal(e.into()))?;
-    }
     let claim_path = directory.join(format!(
         "claim-{}-{}.json",
         std::process::id(),
@@ -1524,89 +1482,54 @@ pub fn claim_stage_budget(
     Ok(GateBudgetGuard {
         claim_path,
         _claim_file: claim_file,
-        _legacy: legacy,
         shape: (shards, mem_gb, jobs),
-        backfilled: plan.is_some(),
-        window_secs: plan.and_then(|p| p.window),
     })
 }
 
-/// Acquire a gate budget from the shared pool (or exclusively across the whole host).
+/// Acquire a gate budget when live host RAM covers it (or the whole host with `--exclusive`).
+///
+/// `resources` injects a host snapshot; `None` reads `/proc/meminfo` live.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_budget(
     home: &Path,
     stage: &StageContract,
     project: &str,
     ordinary: bool,
-    resources: Option<(usize, usize)>,
+    resources: Option<HostMemory>,
     request: Option<&Path>,
     background: bool,
     lock_keys: &[String],
     gate: Option<&Map<String, Value>>,
 ) -> std::result::Result<GateBudgetGuard, AdmitError> {
-    let (cores, total) = resources.unwrap_or_else(host_resources);
-    let mut admission =
-        gate_admission(stage, ordinary, background, Some((cores, total)), lock_keys)
-            .map_err(AdmitError::Fatal)?;
+    let host = resources.unwrap_or_else(HostMemory::read);
+    let mut admission = gate_admission(
+        stage,
+        ordinary,
+        background,
+        Some((host.cores, host.total_gb)),
+        lock_keys,
+    )
+    .map_err(AdmitError::Fatal)?;
     if let Some(extra) = gate {
         for (k, v) in extra {
-            admission.insert(k.clone(), v.clone());
+            if !matches!(k.as_str(), "lane" | "mem_gb" | "jobs" | "pool_gb" | "locks") {
+                admission.insert(k.clone(), v.clone());
+            }
         }
     }
-    let shared = SHARED_MAX_GB.min(total.saturating_sub(SHARED_RESERVE_GB));
-    if str_field(&admission, "lane") != Some("exclusive") {
-        claim_stage_budget(
-            home,
-            stage,
-            SHARED_MAX_JOBS.min(cores),
-            total,
-            total.saturating_sub(shared),
-            Some(project),
-            request,
-            Some(MAX_GATES),
-            Some(&admission),
-        )
-    } else {
+    let exclusive = str_field(&admission, "lane") == Some("exclusive");
+    let mut guard = claim_stage_budget(home, &host, Some(project), request, Some(&admission))?;
+    if exclusive {
         // Account for the whole host even if the command's measured shape is smaller.
-        let mut guard = claim_stage_budget(
-            home,
-            &StageContract::default(),
-            cores,
-            total,
-            RESERVE_GB,
-            Some(project),
-            request,
-            None,
-            Some(&admission),
-        )?;
         let (_, mem, cpu) = guard.shape;
         guard.shape = shape_request(stage, mem, cpu, mem, cpu)?;
-        Ok(guard)
     }
+    Ok(guard)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_build_lock_blocks_admission_until_released() {
-        let home = tempfile::tempdir().unwrap();
-        // Use the path the legacy tool opens, independently of the gate's list.
-        let path = home.path().join("sample-dev/cargo.lock");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let legacy = File::create(&path).unwrap();
-        assert!(flock_ex_nb(&legacy).unwrap());
-        for shared in [true, false] {
-            assert!(matches!(
-                acquire_legacy_locks(home.path(), shared),
-                Err(AdmitError::Blocked(reason)) if reason.contains("sample-dev/cargo.lock")
-            ));
-        }
-        flock_un(&legacy).unwrap();
-        drop(legacy);
-        let _guard = acquire_legacy_locks(home.path(), false).unwrap();
-    }
 
     const SAMPLE_POLICY: &str = r#"
 default_class = "normal"
@@ -1752,164 +1675,6 @@ class = "campaign"
     }
 
     #[test]
-    fn priority_order_and_bumping_and_small_lane_admission() {
-        let tmp = tempfile::tempdir().unwrap();
-        let policy_path = tmp.path().join("gate-policy.toml");
-        std::fs::write(&policy_path, SAMPLE_POLICY).unwrap();
-        let policy = load_policy(Some(&policy_path), true).unwrap();
-
-        // 1. Three ordinary projects overlap, fourth waits.
-        let small = StageContract {
-            mem_per_shard_gb: Some(4),
-            jobs_per_shard: Some(4),
-            ..Default::default()
-        };
-        let g1 = gate_budget(
-            tmp.path(),
-            &small,
-            "alpha",
-            true,
-            Some((24, 31)),
-            None,
-            false,
-            &[],
-            Some(&gate_fields(&policy, "normal", Some("lab-gate-1.service"))),
-        )
-        .unwrap();
-        let g2 = gate_budget(
-            tmp.path(),
-            &small,
-            "beta",
-            true,
-            Some((24, 31)),
-            None,
-            false,
-            &[],
-            Some(&gate_fields(&policy, "normal", Some("lab-gate-2.service"))),
-        )
-        .unwrap();
-        let g3 = gate_budget(
-            tmp.path(),
-            &small,
-            "gamma",
-            true,
-            Some((24, 31)),
-            None,
-            false,
-            &[],
-            Some(&gate_fields(&policy, "normal", Some("lab-gate-3.service"))),
-        )
-        .unwrap();
-        assert!(matches!(
-            gate_budget(
-                tmp.path(),
-                &small,
-                "delta",
-                true,
-                Some((24, 31)),
-                None,
-                false,
-                &[],
-                Some(&gate_fields(&policy, "normal", Some("lab-gate-4.service"))),
-            ),
-            Err(AdmitError::Blocked(_))
-        ));
-        drop(g1);
-        drop(g2);
-        drop(g3);
-
-        // 2. Release bumps running bumpable campaign, writes bump marker, and cleans it up.
-        let campaign = gate_budget(
-            tmp.path(),
-            &StageContract::default(),
-            "campaign",
-            false,
-            Some((24, 31)),
-            None,
-            false,
-            &[],
-            Some(&gate_fields(
-                &policy,
-                "campaign",
-                Some("lab-gate-campaign.service"),
-            )),
-        )
-        .unwrap();
-        let rel_fields = gate_fields(&policy, "release", Some("lab-gate-release.service"));
-        let rel_ticket = gate_request(tmp.path(), "release", Some(&rel_fields), None).unwrap();
-        let bumped = gate_budget(
-            tmp.path(),
-            &StageContract::default(),
-            "release",
-            false,
-            Some((24, 31)),
-            Some(rel_ticket.path()),
-            false,
-            &[],
-            Some(&rel_fields),
-        );
-        assert!(matches!(bumped, Err(AdmitError::BumpRequested(_))));
-        let marker = bump_marker(tmp.path(), "lab-gate-campaign.service");
-        assert!(marker.exists());
-        drop(campaign);
-
-        let _rel = gate_budget(
-            tmp.path(),
-            &StageContract::default(),
-            "release",
-            false,
-            Some((24, 31)),
-            Some(rel_ticket.path()),
-            false,
-            &[],
-            Some(&rel_fields),
-        )
-        .unwrap();
-        assert!(!marker.exists());
-    }
-
-    #[test]
-    fn background_and_small_isolated_share_one_repository() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bg_stage = StageContract {
-            mem_per_shard_gb: Some(6),
-            jobs_per_shard: Some(8),
-            ..Default::default()
-        };
-        let sm_stage = StageContract {
-            mem_per_shard_gb: Some(4),
-            jobs_per_shard: Some(4),
-            ..Default::default()
-        };
-        let bg = gate_budget(
-            tmp.path(),
-            &bg_stage,
-            "same/repo",
-            true,
-            Some((24, 31)),
-            None,
-            true,
-            &["/wt/a".into(), "/wt/a/target".into()],
-            None,
-        )
-        .unwrap();
-        let sm = gate_budget(
-            tmp.path(),
-            &sm_stage,
-            "same/repo",
-            true,
-            Some((24, 31)),
-            None,
-            false,
-            &["/wt/b".into(), "/wt/b/target".into()],
-            None,
-        )
-        .unwrap();
-        assert_eq!(bg.shape, (1, 6, 8));
-        assert_eq!(sm.shape, (1, 4, 4));
-    }
-
-    #[test]
     fn policy_timeouts_parse_validate_and_resolve_precedence() {
         let policy = parse_policy(
             r#"
@@ -1990,121 +1755,372 @@ priority = 50
         }
     }
 
-    #[test]
-    fn three_six_gib_six_job_gates_share_31_gib_24_core_host() {
-        let tmp = tempfile::tempdir().unwrap();
-        let medium = StageContract {
-            mem_per_shard_gb: Some(6),
-            jobs_per_shard: Some(6),
+    fn host(available_gb: usize) -> HostMemory {
+        HostMemory::fixed(24, 31, available_gb)
+    }
+
+    fn measured(mem: usize, jobs: usize) -> StageContract {
+        StageContract {
+            mem_per_shard_gb: Some(mem),
+            jobs_per_shard: Some(jobs),
             ..Default::default()
-        };
-        let g1 = gate_budget(
-            tmp.path(),
-            &medium,
-            "proj/a",
+        }
+    }
+
+    fn locks(worktree: &str) -> Vec<String> {
+        vec![worktree.to_string(), format!("{worktree}/target")]
+    }
+
+    fn ordinary_gate(
+        home: &Path,
+        stage: &StageContract,
+        project: &str,
+        available_gb: usize,
+        lock_keys: &[String],
+        request: Option<&Path>,
+    ) -> std::result::Result<GateBudgetGuard, AdmitError> {
+        gate_budget(
+            home,
+            stage,
+            project,
             true,
-            Some((24, 31)),
-            None,
+            Some(host(available_gb)),
+            request,
             false,
-            &["/wt/a".into()],
+            lock_keys,
             None,
         )
-        .unwrap();
-        let g2 = gate_budget(
-            tmp.path(),
-            &medium,
-            "proj/b",
-            true,
-            Some((24, 31)),
-            None,
-            false,
-            &["/wt/b".into()],
-            None,
-        )
-        .unwrap();
-        let g3 = gate_budget(
-            tmp.path(),
-            &medium,
-            "proj/c",
-            true,
-            Some((24, 31)),
-            None,
-            false,
-            &["/wt/c".into()],
-            None,
-        )
-        .unwrap();
-        assert_eq!(g1.shape, (1, 6, 6));
-        assert_eq!(g2.shape, (1, 6, 6));
-        assert_eq!(g3.shape, (1, 6, 6));
+    }
+
+    #[test]
+    fn priority_bumping_and_more_than_three_small_gates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy_path = tmp.path().join("gate-policy.toml");
+        std::fs::write(&policy_path, SAMPLE_POLICY).unwrap();
+        let policy = load_policy(Some(&policy_path), true).unwrap();
+
+        // 1. Five 4 GiB gates share a 31 GiB host (20 of 28 admittable GiB).
+        let small = measured(4, 4);
+        let mut running = Vec::new();
+        for (i, name) in ["alpha", "beta", "gamma", "delta", "epsilon"]
+            .into_iter()
+            .enumerate()
+        {
+            running.push(
+                gate_budget(
+                    tmp.path(),
+                    &small,
+                    name,
+                    true,
+                    Some(host(31)),
+                    None,
+                    false,
+                    &locks(&format!("/wt/{name}")),
+                    Some(&gate_fields(
+                        &policy,
+                        "normal",
+                        Some(&format!("lab-gate-{i}.service")),
+                    )),
+                )
+                .unwrap(),
+            );
+        }
+        // The ledger still has 8 GiB, but live MemAvailable leaves only 3 GiB.
         assert!(matches!(
+            ordinary_gate(tmp.path(), &small, "zeta", 6, &locks("/wt/zeta"), None),
+            Err(AdmitError::Blocked(msg)) if msg.contains("host RAM")
+        ));
+        running.clear();
+
+        // 2. Release bumps running bumpable campaign, writes bump marker, and cleans it up.
+        let campaign = gate_budget(
+            tmp.path(),
+            &StageContract::default(),
+            "campaign",
+            false,
+            Some(host(31)),
+            None,
+            false,
+            &[],
+            Some(&gate_fields(
+                &policy,
+                "campaign",
+                Some("lab-gate-campaign.service"),
+            )),
+        )
+        .unwrap();
+        let rel_fields = gate_fields(&policy, "release", Some("lab-gate-release.service"));
+        let rel_ticket = gate_request(tmp.path(), "release", Some(&rel_fields), None).unwrap();
+        let bumped = gate_budget(
+            tmp.path(),
+            &StageContract::default(),
+            "release",
+            false,
+            Some(host(31)),
+            Some(rel_ticket.path()),
+            false,
+            &[],
+            Some(&rel_fields),
+        );
+        assert!(matches!(bumped, Err(AdmitError::BumpRequested(_))));
+        let marker = bump_marker(tmp.path(), "lab-gate-campaign.service");
+        assert!(marker.exists());
+        drop(campaign);
+
+        let _rel = gate_budget(
+            tmp.path(),
+            &StageContract::default(),
+            "release",
+            false,
+            Some(host(31)),
+            Some(rel_ticket.path()),
+            false,
+            &[],
+            Some(&rel_fields),
+        )
+        .unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn background_gates_share_the_host_beside_ordinary_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bg = |project: &str, worktree: &str| {
             gate_budget(
                 tmp.path(),
-                &StageContract {
-                    mem_per_shard_gb: Some(2),
-                    jobs_per_shard: Some(2),
-                    ..Default::default()
-                },
-                "proj/d",
+                &measured(6, 8),
+                project,
                 true,
-                Some((24, 31)),
+                Some(host(31)),
                 None,
-                false,
-                &["/wt/d".into()],
+                true,
+                &locks(worktree),
                 None,
-            ),
+            )
+        };
+        let bg1 = bg("same/repo", "/wt/a").unwrap();
+        // A second background gate no longer waits for a single background slot.
+        let bg2 = bg("same/repo", "/wt/c").unwrap();
+        let sm = ordinary_gate(
+            tmp.path(),
+            &measured(10, 12),
+            "same/repo",
+            31,
+            &locks("/wt/b"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bg1.shape, (1, 6, 8));
+        assert_eq!(bg2.shape, (1, 6, 8));
+        assert_eq!(sm.shape, (1, 10, 12));
+        // Background still needs a measured budget and cannot be exclusive.
+        assert!(
+            gate_admission(&StageContract::default(), true, true, Some((24, 31)), &[]).is_err()
+        );
+        assert!(gate_admission(&measured(4, 4), false, true, Some((24, 31)), &[]).is_ok());
+    }
+
+    #[test]
+    fn ram_driven_admission_admits_four_gates_and_denies_when_ram_is_short() {
+        let tmp = tempfile::tempdir().unwrap();
+        let medium = measured(6, 6);
+        let gates: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|name| {
+                ordinary_gate(
+                    tmp.path(),
+                    &medium,
+                    &format!("proj/{name}"),
+                    31,
+                    &locks(&format!("/wt/{name}")),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(gates.iter().all(|g| g.shape == (1, 6, 6)));
+        // 24 of 28 admittable GiB are reserved: a fifth 6 GiB gate waits.
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &medium, "proj/e", 31, &locks("/wt/e"), None),
+            Err(AdmitError::Blocked(msg)) if msg.contains("6 GiB of host RAM")
+        ));
+        let mut gates = gates;
+        gates.pop();
+        // The ledger has 10 GiB free, but live MemAvailable (8 - 3 floor) has 5.
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &medium, "proj/e", 8, &locks("/wt/e"), None),
+            Err(AdmitError::Blocked(_))
+        ));
+        let fifth = ordinary_gate(tmp.path(), &medium, "proj/e", 31, &locks("/wt/e"), None);
+        assert_eq!(fifth.unwrap().shape, (1, 6, 6));
+    }
+
+    #[test]
+    fn idle_host_always_admits_on_the_ledger_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Non-gate processes hold nearly all RAM; with no running gate the
+        // request still starts so it cannot wait forever.
+        let g = ordinary_gate(tmp.path(), &measured(6, 4), "proj/a", 2, &[], None).unwrap();
+        assert_eq!(g.shape, (1, 6, 4));
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &measured(1, 1), "proj/b", 2, &[], None),
             Err(AdmitError::Blocked(_))
         ));
     }
 
     #[test]
-    fn small_check_passes_queued_background_while_reserving_capacity() {
+    fn non_colliding_worktrees_never_serialize_but_shared_paths_do() {
         let tmp = tempfile::tempdir().unwrap();
-        let bg_stage = StageContract {
-            mem_per_shard_gb: Some(12),
-            jobs_per_shard: Some(10),
-            ..Default::default()
-        };
-        let sm_stage = StageContract {
-            mem_per_shard_gb: Some(4),
-            jobs_per_shard: Some(4),
-            ..Default::default()
-        };
-        let bg_adm = gate_admission(&bg_stage, true, true, Some((24, 31)), &[]).unwrap();
-        let _bg_ticket = gate_request(tmp.path(), "bg/repo", Some(&bg_adm), Some(1)).unwrap();
+        let stage = measured(4, 4);
+        let a = ordinary_gate(tmp.path(), &stage, "same/repo", 31, &locks("/wt/a"), None);
+        let b = ordinary_gate(tmp.path(), &stage, "same/repo", 31, &locks("/wt/b"), None);
+        assert!(a.is_ok() && b.is_ok());
+        // Sharing a target directory with a running gate collides.
+        let shared_target = vec!["/wt/c".to_string(), "/wt/a/target".to_string()];
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &stage, "other/repo", 31, &shared_target, None),
+            Err(AdmitError::Blocked(msg)) if msg.contains("worktree or build directory")
+        ));
+        // Same project without lock keys no longer takes a repository-wide lock.
+        let c = ordinary_gate(tmp.path(), &stage, "same/repo", 31, &[], None);
+        let d = ordinary_gate(tmp.path(), &stage, "same/repo", 31, &[], None);
+        assert!(c.is_ok() && d.is_ok());
+    }
 
-        // First small check fits beside the queued 12 GiB / 10 job background request (4+12=16 <= 18).
-        let sm1_adm =
-            gate_admission(&sm_stage, true, false, Some((24, 31)), &["/a".into()]).unwrap();
-        let sm1_ticket = gate_request(tmp.path(), "sm/a", Some(&sm1_adm), Some(2)).unwrap();
-        let _sm1 = gate_budget(
+    #[test]
+    fn younger_gate_keeps_the_ledger_promise_to_an_older_waiting_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _running = ordinary_gate(
             tmp.path(),
-            &sm_stage,
-            "sm/a",
-            true,
-            Some((24, 31)),
-            Some(sm1_ticket.path()),
-            false,
-            &["/a".into()],
+            &measured(10, 4),
+            "run",
+            31,
+            &locks("/wt/run"),
             None,
         )
         .unwrap();
-
-        // Second small check would leave only 10 GiB (18 - 8) so the 12 GiB background request would not fit.
-        let sm2_adm =
-            gate_admission(&sm_stage, true, false, Some((24, 31)), &["/b".into()]).unwrap();
-        let sm2_ticket = gate_request(tmp.path(), "sm/b", Some(&sm2_adm), Some(3)).unwrap();
-        let err = gate_budget(
-            tmp.path(),
-            &sm_stage,
-            "sm/b",
+        let older = gate_admission(
+            &measured(16, 4),
             true,
-            Some((24, 31)),
-            Some(sm2_ticket.path()),
             false,
-            &["/b".into()],
-            None,
+            Some((24, 31)),
+            &locks("/wt/old"),
+        )
+        .unwrap();
+        let _older_ticket = gate_request(tmp.path(), "old", Some(&older), Some(1)).unwrap();
+        let younger = |mem: usize, worktree: &str, order: u64, available: usize| {
+            let lock_keys = locks(worktree);
+            let adm =
+                gate_admission(&measured(mem, 2), true, false, Some((24, 31)), &lock_keys).unwrap();
+            let ticket = gate_request(tmp.path(), worktree, Some(&adm), Some(order)).unwrap();
+            let res = ordinary_gate(
+                tmp.path(),
+                &measured(mem, 2),
+                worktree,
+                available,
+                &lock_keys,
+                Some(ticket.path()),
+            );
+            (res, ticket)
+        };
+
+        // Live 17 GiB: the older 16 GiB request fits now and goes first.
+        let (res, ticket) = younger(4, "/wt/y1", 2, 20);
+        assert!(matches!(res, Err(AdmitError::Blocked(msg)) if msg.contains("host RAM")));
+        drop(ticket);
+
+        // Live 11 GiB: the older request cannot start, but the ledger keeps its
+        // 16 GiB (28 - 10 - 16 = 2 GiB left), so a 4 GiB gate may not pass it...
+        let (res, ticket) = younger(4, "/wt/y2", 3, 14);
+        assert!(matches!(res, Err(AdmitError::Blocked(msg)) if msg.contains("older gate request")));
+        drop(ticket);
+        // ...while a 2 GiB gate backfills safely.
+        let (res, _ticket) = younger(2, "/wt/y3", 4, 14);
+        assert_eq!(res.unwrap().shape, (1, 2, 2));
+    }
+
+    #[test]
+    fn exclusive_is_opt_in_and_unmeasured_commands_share_the_host() {
+        let unmeasured =
+            gate_admission(&StageContract::default(), true, false, Some((24, 31)), &[]).unwrap();
+        assert_eq!(unmeasured["lane"], "ordinary");
+        assert_eq!(unmeasured["mem_gb"], DEFAULT_UNMEASURED_MEMORY_GB);
+        let exclusive =
+            gate_admission(&StageContract::default(), false, false, Some((24, 31)), &[]).unwrap();
+        assert_eq!(exclusive["lane"], "exclusive");
+        assert_eq!(exclusive["mem_gb"], 28);
+        assert_eq!(exclusive["jobs"], 24);
+        // Oversized measured budgets clamp to the host pool instead of upgrading.
+        let big = gate_admission(&measured(64, 64), true, false, Some((24, 31)), &[]).unwrap();
+        assert_eq!(big["lane"], "ordinary");
+        assert_eq!(
+            (big["mem_gb"].as_u64(), big["jobs"].as_u64()),
+            (Some(28), Some(24))
         );
-        assert!(matches!(err, Err(AdmitError::Blocked(msg)) if msg.contains("remaining capacity")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exclusive_gate = |available| {
+            gate_budget(
+                tmp.path(),
+                &StageContract::default(),
+                "vm",
+                false,
+                Some(host(available)),
+                None,
+                false,
+                &locks("/wt/vm"),
+                None,
+            )
+        };
+        let ordinary = ordinary_gate(
+            tmp.path(),
+            &StageContract::default(),
+            "proj",
+            31,
+            &locks("/wt/p"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ordinary.shape, (1, DEFAULT_UNMEASURED_MEMORY_GB, 8));
+        assert!(matches!(
+            exclusive_gate(31),
+            Err(AdmitError::Blocked(msg)) if msg.contains("running gates to finish")
+        ));
+        drop(ordinary);
+        let held = exclusive_gate(31).unwrap();
+        assert_eq!(held.shape, (1, 28, 24));
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &measured(1, 1), "proj", 31, &locks("/wt/p"), None),
+            Err(AdmitError::Blocked(msg)) if msg.contains("exclusive gate holds the host")
+        ));
+    }
+
+    #[test]
+    fn host_memory_reads_mem_available_and_falls_back_to_total() {
+        let live = HostMemory::from_proc(
+            "MemTotal:       32545708 kB\nMemFree:  1000 kB\nMemAvailable:   20971520 kB\n",
+            24,
+        );
+        assert_eq!(live, HostMemory::fixed(24, 31, 20));
+        assert_eq!(live.pool_gb(), 28);
+        let claim = json!({"mem_gb": 6}).as_object().unwrap().clone();
+        // min(20 - 3 live, 28 - 6 ledger)
+        assert_eq!(live.admittable_gb(std::slice::from_ref(&claim), 0), 17);
+        // Bumped claims hand their RAM back to the live side.
+        assert_eq!(live.admittable_gb(std::slice::from_ref(&claim), 6), 22);
+        assert_eq!(live.admittable_gb(&[], 0), 28);
+
+        // Without MemAvailable only the ledger (total minus the OS floor) applies.
+        let no_available = HostMemory::from_proc("MemTotal:       32545708 kB\n", 24);
+        assert_eq!(no_available.available_gb, 31);
+        assert_eq!(
+            no_available.admittable_gb(std::slice::from_ref(&claim), 0),
+            22
+        );
+
+        // The live reader returns a usable shape on this host.
+        let read = HostMemory::read();
+        assert!(read.cores >= 1);
+        assert!(read.available_gb <= read.total_gb);
     }
 }
