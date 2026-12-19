@@ -36,6 +36,7 @@ pub mod pipeline;
 pub mod pr_evidence;
 pub mod pr_watch;
 mod quota_shadow;
+pub mod research_fanout;
 pub mod review_fanout;
 pub mod reviewer_eval;
 pub mod rollout_receipts;
@@ -60,6 +61,12 @@ pub use fanout::{
 pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJobBindStore};
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;
+pub use research_fanout::{
+    is_valid_shard_key, research_output_schema_json, run_research_shards, ResearchExecutionContext,
+    ResearchFindingItem, ResearchRating, ResearchShardExecution, ResearchShardFailure,
+    ResearchShardInput, ResearchShardReport, ResearchSynthesisInput, ResearchTaskConfig,
+    RESEARCH_TEARDOWN_GRACE,
+};
 pub use review_fanout::{
     ReviewFanoutPolicy, ReviewLens, SpecialistAssignment, SpecialistOutcome, SynthesisReport,
 };
