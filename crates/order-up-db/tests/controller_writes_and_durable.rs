@@ -48,6 +48,7 @@ fn refit_v1() -> KindDefinition {
             task: None,
             segment: None,
             segment_version: None,
+            fanout: None,
         }],
     }
 }
@@ -66,6 +67,7 @@ fn refit_v2() -> KindDefinition {
         task: None,
         segment: None,
         segment_version: None,
+        fanout: None,
     });
     def
 }
