@@ -28,7 +28,7 @@ use order_up_adapters::paseo::{
     verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
     LaunchStructuredTurnRequest, LaunchWatcherRequest, ObserveReviewQuery, ObservedSession, Paseo,
     PaseoCliClient, PaseoConfig, ProviderFailure, SessionSummary, LABEL_HEAD, LABEL_REVIEW,
-    LABEL_ROLE, LABEL_RUN, LABEL_SESSION,
+    LABEL_ROLE, LABEL_RUN, LABEL_SESSION, LABEL_WATCHER_RUN,
 };
 use order_up_adapters::tracker::{
     validate_endpoint, CreateIssueRequest, Issue, LificClient, LificConfig, Project, Tracker,
@@ -2010,6 +2010,49 @@ async fn git_mirror_parity_checkout_fallback_and_atomic_bundle() {
     let mode = std::fs::metadata(&bundle).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
     run_plain(&checkout2, &["bundle", "verify", bundle.to_str().unwrap()]);
+}
+
+#[tokio::test]
+async fn failed_watcher_archives_only_its_own_agent_even_if_stop_fails() {
+    let run_id = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let response = |v: serde_json::Value| MockCommandRunner::ok_stdout(v.to_string());
+    let runner = MockCommandRunner::new(vec![
+        response(json!([{"workspaceId":"wks_watcher", "cwd":"/tmp/watcher",
+            "name":"Order Up builder watcher", "background":true}])),
+        Err(AdapterError::unavailable("launch refused")),
+        response(json!([
+            {"id":Uuid::new_v4(), "labels":{(LABEL_RUN):run_id, (LABEL_ROLE):"builder-watcher"}},
+            {"id":Uuid::new_v4(), "labels":{(LABEL_RUN):run_id, (LABEL_WATCHER_RUN):run_id, (LABEL_ROLE):"review"}},
+            {"id":Uuid::new_v4(), "labels":{(LABEL_RUN):run_id, (LABEL_WATCHER_RUN):Uuid::new_v4(), (LABEL_ROLE):"builder-watcher"}},
+            {"id":id, "labels":{(LABEL_RUN):run_id, (LABEL_WATCHER_RUN):run_id, (LABEL_ROLE):"builder-watcher"}}
+        ])),
+        Err(AdapterError::refused(None, "already stopped")),
+        response(json!({})),
+    ]);
+    let client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+    let err = client
+        .launch_builder_watcher(&LaunchWatcherRequest {
+            run_id,
+            provider: "kitchen-claude".into(),
+            model: "test".into(),
+            mode: "plan".into(),
+            cwd: "/tmp/watcher".into(),
+            prompt: "Check".into(),
+            title: "Builder watcher".into(),
+            schema_path: "/tmp/schema.json".into(),
+            wait_timeout: "5m".into(),
+            extra_labels: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("launch refused"));
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(&calls[2].args[..3], ["ls", "--global", "--background"]);
+    assert_eq!(&calls[3].args[..3], ["agent", "stop", &id.to_string()]);
+    assert_eq!(&calls[4].args[..2], ["archive", &id.to_string()]);
+    assert!(!calls[4].args.iter().any(|a| a == "--force"));
 }
 
 #[tokio::test]

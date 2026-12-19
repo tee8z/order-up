@@ -7166,13 +7166,21 @@ impl Controller {
         };
 
         let trigger_label = trigger.label();
-        let (provider, model, mode) = match select_watcher_actor(
+        let (provider, model, mode, cwd) = match select_watcher_actor(
             &state.config,
             &policy,
             &prefs,
             &live_providers,
             &provider_cooldowns,
-        ) {
+        )
+        .and_then(|(provider, model, mode)| {
+            let cwd = crate::builder_watcher::watcher_cwd(
+                &self.deps.config.state,
+                &provider,
+                std::path::Path::new(crate::advisor::DEFAULT_COOK_WORK_ROOT),
+            )?;
+            Ok((provider, model, mode, cwd))
+        }) {
             Ok(choice) => choice,
             Err(err) => {
                 let stamp = now_stamp.clone();
@@ -7209,7 +7217,7 @@ impl Controller {
                 provider: provider.clone(),
                 model: model.clone(),
                 mode,
-                cwd: self.deps.config.state.clone(),
+                cwd,
                 prompt,
                 title: format!("Builder watcher · {trigger_label}"),
                 schema_path: schema_path.clone(),
@@ -7228,7 +7236,6 @@ impl Controller {
         let session_result = match session_result {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.deps.paseo.stop_run(watcher_run_uuid).await;
                 let stamp = now_stamp.clone();
                 let trig = trigger_label.clone();
                 let err_msg = format!("Paseo watcher session failed: {err}");

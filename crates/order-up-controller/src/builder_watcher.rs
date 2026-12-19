@@ -22,7 +22,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -1632,6 +1632,58 @@ fn is_configured_recon_provider(
             .is_some_and(|m| policy.is_valid_model_choice(provider, m))
 }
 
+/// Keep a single empty review workspace per controller. The watcher only receives
+/// its diagnostic prompt. Never mount the controller state or a project checkout.
+pub(crate) fn watcher_cwd(state: &Path, provider: &str, work_root: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use uuid::Uuid;
+
+    if !provider.starts_with(crate::config::ISOLATED_PREFIX) {
+        let cwd = state.join("builder-watcher");
+        std::fs::create_dir_all(&cwd)?;
+        return Ok(cwd);
+    }
+
+    // Paseo keys background workspaces by cwd. Stable UUIDs prevent creating
+    // another workspace every tripwire cycle. Each launch still has a fresh run ID.
+    let digest: [u8; 32] = Sha256::digest(state.as_os_str().as_encoded_bytes()).into();
+    let (run, session) = digest.split_at(16);
+    let run = Uuid::from_slice(run)?.to_string();
+    let session = Uuid::from_slice(session)?.to_string();
+    let mut path = work_root.to_path_buf();
+    // The shared root is sticky and setgid. Check every existing component
+    // before descending, including the launcher's empty Git overlay mount point.
+    for name in [&run[..], "1", "review", &session, ".git"] {
+        path.push(name);
+        let created = match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Creating watcher directory {}", path.display()))
+            }
+        };
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let meta = dir.metadata()?;
+        // SAFETY: geteuid reads the effective user ID without side effects.
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+            "Unsafe watcher directory {}",
+            path.display()
+        );
+        if created {
+            // The controller runs with umask 0077. Line Cook needs group traversal.
+            dir.set_permissions(std::fs::Permissions::from_mode(0o2750))?;
+        }
+    }
+    path.pop();
+    Ok(path)
+}
+
 /// Select the best enrolled read-only actor `(provider, model, mode)` for the watcher.
 pub fn select_watcher_actor(
     config: &BuilderWatcherConfig,
@@ -2019,6 +2071,46 @@ mod tests {
     use order_up_adapters::error::AdapterResult;
     use order_up_adapters::tracker::Project;
     use std::sync::Mutex;
+
+    #[test]
+    fn watcher_cwd_reuses_empty_read_only_review_layout() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let cwd = watcher_cwd(&state, "kitchen-claude", &work).unwrap();
+        assert_eq!(watcher_cwd(&state, "kitchen-codex", &work).unwrap(), cwd);
+        let parts: Vec<_> = cwd.strip_prefix(&work).unwrap().iter().collect();
+        assert_eq!(parts.len(), 4);
+        for index in [0, 3] {
+            uuid::Uuid::parse_str(parts[index].to_str().unwrap()).unwrap();
+        }
+        assert_eq!(parts[1], "1");
+        assert_eq!(parts[2], "review");
+        assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 1);
+        let git = cwd.join(".git");
+        for dir in git.ancestors().take(5) {
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        }
+        assert_eq!(
+            watcher_cwd(&state, "claude", &work).unwrap(),
+            state.join("builder-watcher")
+        );
+    }
+
+    #[test]
+    fn watcher_cwd_refuses_missing_root_and_linked_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let work = root.path().join("work");
+        assert!(watcher_cwd(&state, "kitchen-claude", &work).is_err());
+        std::fs::create_dir(&work).unwrap();
+        let cwd = watcher_cwd(&state, "kitchen-claude", &work).unwrap();
+        std::fs::rename(&cwd, &state).unwrap();
+        std::os::unix::fs::symlink(&state, &cwd).unwrap();
+        assert!(watcher_cwd(&state, "kitchen-claude", &work).is_err());
+    }
 
     fn sample_now() -> OffsetDateTime {
         OffsetDateTime::parse("2026-12-12T16:00:00Z", &Rfc3339).unwrap()
