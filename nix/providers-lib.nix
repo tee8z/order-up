@@ -55,6 +55,11 @@ let
         label = "Kitchen Codex";
         models = legacyPolicy.providers.codex.models;
         reviewModel = legacyPolicy.providers.codex.review_model;
+        reconModel = null;
+        advisorModel = null;
+        review = null;
+        recon = null;
+        advisor = null;
         family = "openai";
         modelFamilies = { };
         catalog = false;
@@ -70,6 +75,11 @@ let
         label = "Kitchen Claude";
         models = legacyPolicy.providers.claude.models;
         reviewModel = legacyPolicy.providers.claude.review_model;
+        reconModel = null;
+        advisorModel = null;
+        review = null;
+        recon = null;
+        advisor = null;
         family = "anthropic";
         modelFamilies = { };
         catalog = false;
@@ -97,14 +107,25 @@ let
     let
       providers = effectiveProviders config;
       names = builtins.attrNames providers;
+      orderUp = config.services.order-up;
+      hasModelTierPolicies =
+        orderUp.reconOrder != null
+        || orderUp.advisorOrder != null
+        || orderUp.reconPolicy != null
+        || orderUp.advisorPolicy != null;
       isLegacyEntry = name:
         builtins.elem name [ "codex" "claude" ]
         && providers.${name}.adapter == name
         && providers.${name}.family == cliFamily.${name}
         && providers.${name}.modelFamilies == { }
-        && !providers.${name}.catalog;
+        && !providers.${name}.catalog
+        && (providers.${name}.reconModel or null) == null
+        && (providers.${name}.advisorModel or null) == null
+        && (providers.${name}.review or null) == null
+        && (providers.${name}.recon or null) == null
+        && (providers.${name}.advisor or null) == null;
     in
-    names != [ ] && lib.all isLegacyEntry names;
+    names != [ ] && !hasModelTierPolicies && lib.all isLegacyEntry names;
 
   allProxyHosts = providers:
     lib.unique (lib.concatLists (lib.mapAttrsToList (_: p: p.proxyHosts) providers));

@@ -98,6 +98,22 @@ let
         message = "services.order-up.providers.${name}: reviewModel '${p.reviewModel}' must appear in models.";
       }
       {
+        assertion = p.reconModel == null || builtins.match providersLib.modelRegex p.reconModel != null;
+        message = "services.order-up.providers.${name}: reconModel '${toString p.reconModel}' must match ${providersLib.modelRegex}.";
+      }
+      {
+        assertion = p.reconModel == null || p.catalog || builtins.elem p.reconModel p.models;
+        message = "services.order-up.providers.${name}: reconModel '${toString p.reconModel}' must appear in models unless catalog = true.";
+      }
+      {
+        assertion = p.advisorModel == null || builtins.match providersLib.modelRegex p.advisorModel != null;
+        message = "services.order-up.providers.${name}: advisorModel '${toString p.advisorModel}' must match ${providersLib.modelRegex}.";
+      }
+      {
+        assertion = p.advisorModel == null || p.catalog || builtins.elem p.advisorModel p.models;
+        message = "services.order-up.providers.${name}: advisorModel '${toString p.advisorModel}' must appear in models unless catalog = true.";
+      }
+      {
         assertion = builtins.match providersLib.familyRegex p.family != null;
         message = "services.order-up.providers.${name}: family '${p.family}' must match ${providersLib.familyRegex}.";
       }
@@ -155,6 +171,27 @@ in
           && builtins.length order == builtins.length providerNames
           && lib.all (n: builtins.elem n providerNames) order;
         message = "services.order-up.defaults.coder must list each configured provider once.";
+      }
+      {
+        assertion = orderUp.reconOrder == null || (
+          builtins.length (lib.unique orderUp.reconOrder) == builtins.length orderUp.reconOrder
+          && lib.all (n: builtins.elem n providerNames) orderUp.reconOrder
+        );
+        message = "services.order-up.reconOrder entries must be unique configured provider names.";
+      }
+      {
+        assertion = orderUp.advisorOrder == null || (
+          builtins.length (lib.unique orderUp.advisorOrder) == builtins.length orderUp.advisorOrder
+          && lib.all (n: builtins.elem n providerNames) orderUp.advisorOrder
+        );
+        message = "services.order-up.advisorOrder entries must be unique configured provider names.";
+      }
+      {
+        assertion = orderUp.advisorPolicy == null || (
+          builtins.length (lib.unique orderUp.advisorPolicy.checkpoints) == builtins.length orderUp.advisorPolicy.checkpoints
+          && (!orderUp.advisorPolicy.enabled || orderUp.advisorPolicy.checkpoints != [ ])
+        );
+        message = "services.order-up.advisorPolicy.checkpoints must be unique (and non-empty when enabled).";
       }
     ] ++ providerAssertions;
 

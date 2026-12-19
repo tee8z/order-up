@@ -247,8 +247,124 @@
                 services.order-up.autodeploy.enable = true;
               }
             ];
+            defaultPolicySys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                };
+              }
+            ];
+            tieredPolicySys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  defaults.coder = [ "codex" "claude" "openrouter" ];
+                  reconOrder = [ "openrouter" "claude" ];
+                  advisorOrder = [ "claude" "codex" ];
+                  reconPolicy = {
+                    enabled = true;
+                    targets = [ "order-up" ];
+                    kinds = [ "bug" "feature" ];
+                  };
+                  advisorPolicy = {
+                    enabled = true;
+                    maxCalls = 2;
+                    checkpoints = [ "plan_lock" "repeated_error" ];
+                    targets = [ "order-up" ];
+                    kinds = [ "feature" ];
+                  };
+                  providers = {
+                    codex = {
+                      adapter = "codex";
+                      package = pkgs.writeShellScriptBin "codex" "exit 1";
+                      models = [ "gpt-6.2-sol" "gpt-6.2-astra" ];
+                      reviewModel = "gpt-6.2-astra";
+                      advisorModel = "gpt-6.2-astra";
+                      recon = false;
+                      review = true;
+                      advisor = true;
+                    };
+                    claude = {
+                      adapter = "claude";
+                      package = pkgs.writeShellScriptBin "claude" "exit 1";
+                      models = [ "claude-opus-5" "claude-sonnet-5" "claude-haiku-5" ];
+                      reviewModel = "claude-opus-5";
+                      reconModel = "claude-haiku-5";
+                      advisorModel = "claude-opus-5";
+                      recon = true;
+                      review = true;
+                      advisor = true;
+                    };
+                    openrouter = {
+                      adapter = "opencode";
+                      package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                      family = "google";
+                      catalog = true;
+                      models = [ "openrouter/google/gemini-2.5-pro" ];
+                      reviewModel = "openrouter/google/gemini-2.5-pro";
+                      reconModel = "openrouter/google/gemini-2.5-flash";
+                      review = false;
+                      recon = true;
+                      advisor = false;
+                    };
+                  };
+                };
+              }
+            ];
+            badReconModelSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.claude = {
+                    adapter = "claude";
+                    package = pkgs.writeShellScriptBin "claude" "exit 1";
+                    models = [ "claude-opus-5" ];
+                    reviewModel = "claude-opus-5";
+                    reconModel = "claude-haiku-5";
+                  };
+                };
+              }
+            ];
+            badReconOrderSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  reconOrder = [ "nonexistent" ];
+                };
+              }
+            ];
+            badAdvisorCheckpointsSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  advisorPolicy = {
+                    enabled = true;
+                    checkpoints = [ ];
+                  };
+                };
+              }
+            ];
             mcpPkg = lib.findFirst (p: (p.name or "") == "order-up-lific-mcp") null remoteSys.config.environment.systemPackages;
             failedAssertions = builtins.filter (a: !a.assertion) badRemoteSys.config.assertions;
+            failedTieredAssertions = builtins.filter (a: !a.assertion) tieredPolicySys.config.assertions;
+            failedBadReconModel = builtins.filter (a: !a.assertion) badReconModelSys.config.assertions;
+            failedBadReconOrder = builtins.filter (a: !a.assertion) badReconOrderSys.config.assertions;
+            failedBadAdvisorCheckpoints = builtins.filter (a: !a.assertion) badAdvisorCheckpointsSys.config.assertions;
           in
           assert !(disabledSys.config.systemd.services ? lific);
           assert !(disabledSys.config.systemd.services ? paseo);
@@ -262,6 +378,10 @@
           assert lib.hasInfix "--public-url" remoteSys.config.systemd.user.services.order-up-server.serviceConfig.ExecStart;
           assert mcpPkg != null;
           assert builtins.length failedAssertions >= 1;
+          assert builtins.length failedTieredAssertions == 0;
+          assert builtins.length failedBadReconModel >= 1;
+          assert builtins.length failedBadReconOrder >= 1;
+          assert builtins.length failedBadAdvisorCheckpoints >= 1;
           assert lib.all (arg: lib.hasInfix arg allInOneSys.config.systemd.user.services.order-up-server.serviceConfig.ExecStart)
             [ "--read-write" "--controller" "--config" "/home/operator/.config/order-up/config.json" ];
           assert allInOneSys.config.systemd.services ? lific;
@@ -271,8 +391,53 @@
           assert allInOneSys.config.systemd.user.services ? order-up-autodeploy;
           assert allInOneSys.config.systemd.user.services.order-up-autodeploy.restartIfChanged == false;
           assert allInOneSys.config.systemd.user.services.order-up-autodeploy.stopIfChanged == false;
-          pkgs.runCommand "order-up-stack-modes-check" { } ''
+          pkgs.runCommand "order-up-stack-modes-check" {
+            nativeBuildInputs = [ pkgs.python3 ];
+            defaultAgentsToml = defaultPolicySys.config.environment.etc."paseo-kitchen/agents.toml".source;
+            tieredAgentsToml = tieredPolicySys.config.environment.etc."paseo-kitchen/agents.toml".source;
+          } ''
             grep -q 'https://lific.example.test' ${mcpPkg}/bin/order-up-lific-mcp
+            python3 - <<'PY'
+            import os
+            import tomllib
+
+            with open(os.environ["defaultAgentsToml"], "rb") as fh:
+                default_cfg = tomllib.load(fh)
+            assert default_cfg["version"] == 1, default_cfg
+            assert "recon_policy" not in default_cfg, default_cfg
+            assert "advisor_policy" not in default_cfg, default_cfg
+            assert "recon" not in default_cfg["defaults"], default_cfg["defaults"]
+            assert "advisor" not in default_cfg["defaults"], default_cfg["defaults"]
+            for p in default_cfg["providers"].values():
+                for key in ("recon_model", "advisor_model", "review", "recon", "advisor"):
+                    assert key not in p, (key, p)
+
+            with open(os.environ["tieredAgentsToml"], "rb") as fh:
+                tiered = tomllib.load(fh)
+            assert tiered["version"] == 2, tiered
+            assert tiered["defaults"]["recon"] == ["kitchen-openrouter", "kitchen-claude"], tiered["defaults"]
+            assert tiered["defaults"]["advisor"] == ["kitchen-claude", "kitchen-codex"], tiered["defaults"]
+            assert tiered["recon_policy"] == {
+                "enabled": True,
+                "targets": ["order-up"],
+                "kinds": ["bug", "feature"],
+            }, tiered["recon_policy"]
+            assert tiered["advisor_policy"] == {
+                "enabled": True,
+                "max_calls": 2,
+                "checkpoints": ["plan_lock", "repeated_error"],
+                "targets": ["order-up"],
+                "kinds": ["feature"],
+            }, tiered["advisor_policy"]
+            assert tiered["providers"]["kitchen-claude"]["recon_model"] == "claude-haiku-5"
+            assert tiered["providers"]["kitchen-claude"]["advisor_model"] == "claude-opus-5"
+            assert tiered["providers"]["kitchen-claude"]["recon"] is True
+            assert tiered["providers"]["kitchen-codex"]["recon"] is False
+            assert "recon_model" not in tiered["providers"]["kitchen-codex"]
+            assert tiered["providers"]["kitchen-openrouter"]["recon_model"] == "openrouter/google/gemini-2.5-flash"
+            assert tiered["providers"]["kitchen-openrouter"]["review"] is False
+            assert tiered["providers"]["kitchen-openrouter"]["advisor"] is False
+            PY
             touch $out
           '';
         plugin = suite "plugin" [ pkgs.nodejs_22 pkgs.gitMinimal pkgs.jq pkgs.gnugrep ] ''

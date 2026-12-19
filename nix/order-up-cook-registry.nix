@@ -80,7 +80,38 @@ let
       model_families = spec.modelFamilies;
     } // lib.optionalAttrs spec.catalog {
       catalog = true;
+    } // lib.optionalAttrs (spec.reconModel != null) {
+      recon_model = spec.reconModel;
+    } // lib.optionalAttrs (spec.advisorModel != null) {
+      advisor_model = spec.advisorModel;
+    } // lib.optionalAttrs (spec.review != null) {
+      review = spec.review;
+    } // lib.optionalAttrs (spec.recon != null) {
+      recon = spec.recon;
+    } // lib.optionalAttrs (spec.advisor != null) {
+      advisor = spec.advisor;
     });
+
+  reconPolicyToml =
+    let p = orderUp.reconPolicy;
+    in {
+      inherit (p) enabled targets kinds;
+    } // lib.optionalAttrs (p.runOnSmallFirstAttempt != null) {
+      run_on_small_first_attempt = p.runOnSmallFirstAttempt;
+    } // lib.optionalAttrs (p.minFirstAttemptInstructionsChars != null) {
+      min_first_attempt_instructions_chars = p.minFirstAttemptInstructionsChars;
+    };
+
+  advisorPolicyToml =
+    let p = orderUp.advisorPolicy;
+    in {
+      inherit (p) enabled checkpoints targets kinds;
+      max_calls = p.maxCalls;
+    } // lib.optionalAttrs (p.requireOtherFamily != null) {
+      require_other_family = p.requireOtherFamily;
+    } // lib.optionalAttrs (p.retryDiagnosis != null) {
+      retry_diagnosis = p.retryDiagnosis;
+    };
 
   enrolled = map (name: "kitchen-${name}") (builtins.filter (name: effective.${name}.enable) order);
 
@@ -93,8 +124,16 @@ let
     defaults = {
       coder = map (name: "kitchen-${name}") order;
       reviewer = "other-provider";
+    } // lib.optionalAttrs (orderUp.reconOrder != null) {
+      recon = map (name: "kitchen-${name}") orderUp.reconOrder;
+    } // lib.optionalAttrs (orderUp.advisorOrder != null) {
+      advisor = map (name: "kitchen-${name}") orderUp.advisorOrder;
     };
     inherit floors enrolled;
+  } // lib.optionalAttrs (orderUp.reconPolicy != null) {
+    recon_policy = reconPolicyToml;
+  } // lib.optionalAttrs (orderUp.advisorPolicy != null) {
+    advisor_policy = advisorPolicyToml;
   };
 
   reconcile = pkgs.replaceVars ./order-up-cook-register.mjs {
