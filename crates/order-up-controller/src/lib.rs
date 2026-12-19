@@ -52,7 +52,8 @@ pub use config::{
     ControllerConfig, ProviderSpec, ReconRoutingPolicy, RecoveryPolicy, ReviewIndependence,
 };
 pub use controller::{
-    Controller, ControllerDeps, ControllerLock, ExecuteSplitRequest, LaunchEvalRequest, TickReport,
+    Controller, ControllerDeps, ControllerLock, DreamsTargetSweepOutcome, ExecuteSplitRequest,
+    LaunchEvalRequest, TickReport,
 };
 pub use fanout::{
     run_fanout, run_fanout_with_control, FanoutControl, FanoutOutcome, FanoutResult, FanoutUnit,

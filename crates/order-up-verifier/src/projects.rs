@@ -32,6 +32,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "auto_open_pr",
     "policy_review",
     "required_actions_checks",
+    "dreams",
 ];
 
 fn project_id_re() -> &'static Regex {
@@ -202,6 +203,16 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
                 "required_actions_checks".to_owned(),
                 serde_json::to_value(checks)?,
             );
+        }
+        if let Some(raw_dreams) = profile.get("dreams") {
+            let dreams: order_up_core::dreams::TargetDreamsConfig =
+                raw_dreams
+                    .clone()
+                    .try_into()
+                    .map_err(|e| anyhow!("Target {key} field dreams: {e}"))?;
+            dreams
+                .validate()
+                .map_err(|e| anyhow!("Target {key} field dreams: {e}"))?;
         }
         let policy = order_up_core::git_queue::MergePolicy::take_from_target(&mut profile.clone())?;
         if policy != Default::default() {
@@ -702,5 +713,52 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
                 "core accepted {bad}"
             );
         }
+    }
+
+    #[test]
+    fn dreams_config_validates_and_preserves_digest_parity_in_core_and_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let raw = r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "acme/demo"
+branch = "main"
+deployment = "Manual."
+
+[targets.demo.dreams]
+enabled = false
+interval_secs = 60
+min_unconsolidated_lessons = 5
+limit = 250
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let ver_reg = load_registry(&path).unwrap();
+        assert_eq!(core_reg.targets["demo"].digest(), digest(&ver_reg["demo"]));
+
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+
+[targets.bad.dreams]
+enabled = true
+interval_secs = 60
+"#,
+        )
+        .unwrap();
+        assert!(load_registry(&path).is_err());
+        assert!(order_up_core::config::ProjectRegistry::from_file(&path).is_err());
     }
 }

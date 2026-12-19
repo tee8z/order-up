@@ -1278,7 +1278,7 @@ pub async fn schedule_snapshot_fast(
     let setting_rows = sqlx::query(
         "SELECT key, value
          FROM settings
-         WHERE key IN ('schedule', 'builder_watcher', 'heartbeat', 'execution_hold')",
+         WHERE key IN ('schedule', 'builder_watcher', 'heartbeat', 'execution_hold', 'dreams_sweep_state')",
     )
     .fetch_all(&mut *conn)
     .await
@@ -1325,6 +1325,11 @@ pub async fn schedule_snapshot_fast(
     let builder_watcher = builder_watcher_with_defaults(settings.remove("builder_watcher"));
 
     let mut skill_consolidate = SkillConsolidateSummary::default();
+    let dreams_state = order_up_core::dreams::DreamsSweepState::from_setting(
+        settings.remove(order_up_core::dreams::DREAMS_SWEEP_SETTING_KEY),
+    );
+    skill_consolidate.last_auto_checked_unix = dreams_state.last_checked_unix();
+    skill_consolidate.scheduled_targets = dreams_state.targets.keys().cloned().collect();
     if has_work_lessons_table(conn).await? {
         let row = sqlx::query(
             "SELECT

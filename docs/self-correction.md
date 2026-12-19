@@ -21,7 +21,25 @@ flowchart TD
 ## Dreams and skill consolidation
 
 “Dreams” is a nickname for consolidating lessons. The controller calls this task `skill-consolidate`.
-Request it on demand from **Health**. A nightly run requires separate scheduling.
+
+Scheduled dreams are enabled by default for every enrolled target on controllers that allow direct queuing.
+Every 24 hours (`interval_secs = 86400`), the controller checks each enabled target for at least 3 unconsolidated lessons (`min_unconsolidated_lessons = 3`, capped at `limit = 100`).
+It skips targets with an active `skill-consolidate` run and defers during an execution hold or builder reservation.
+When a target qualifies, the controller queues a draft PR run for review.
+
+Configure or opt out per target in `projects.toml`:
+
+```toml
+[targets.example.dreams]
+enabled = true                 # set false to opt out for this target
+interval_secs = 86400          # minimum 300 when enabled
+min_unconsolidated_lessons = 3 # minimum 1
+limit = 100                    # 1..=500
+```
+
+To disable automatic scheduled dreams across all targets while keeping on-demand runs available, set `"dreams_scheduler_enabled": false` in the controller `config.json`.
+
+You can also run consolidation on demand from **Health**:
 
 1. Open **Health** and preview the skill consolidation brief. Look for repeated violations and conflicting guidance.
 2. On a controller with writes enabled, select **Consolidate** for the affected target.

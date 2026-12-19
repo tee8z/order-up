@@ -2160,6 +2160,7 @@ apps = ["demo"]
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+        dreams_scheduler_enabled: true,
         job_events: None,
     };
     customize(&mut config);
@@ -6172,6 +6173,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+        dreams_scheduler_enabled: true,
         job_events: None,
     };
 
@@ -6472,6 +6474,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
+        dreams_scheduler_enabled: true,
         job_events: None,
     };
 
@@ -6928,6 +6931,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: 0,
+        dreams_scheduler_enabled: false,
         job_events: None,
     };
 
@@ -7220,6 +7224,7 @@ deployment = "Manual."
         review_fanout: order_up_controller::ReviewFanoutPolicy::default(),
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: 0,
+        dreams_scheduler_enabled: false,
         job_events: None,
     };
 
@@ -18349,4 +18354,439 @@ async fn legacy_job_events_without_sandbox_manager_url_preserves_bind_marker_and
     }
 
     close_writer(h.writer).await;
+}
+
+fn dream_test_lesson(id: &str, target_id: &str, created_at: &str) -> RecordWorkLessonRequest {
+    RecordWorkLessonRequest {
+        id: Some(id.to_owned()),
+        target_id: target_id.to_owned(),
+        run_id: Some(format!("prior-{id}")),
+        attempt: Some(1),
+        issue_ref: Some("LAB-190".to_owned()),
+        pr_url: None,
+        source_kind: "review_finding".to_owned(),
+        explicitness: "observed".to_owned(),
+        scope: "area".to_owned(),
+        rule_ref: Some("AGENTS.md#fmt".to_owned()),
+        repeat_violation: true,
+        deterministic_check_candidate: false,
+        summary: format!("[major] Lesson {id}: run cargo fmt before submitting"),
+        file_path: Some("src/lib.rs".to_owned()),
+        created_at: Some(created_at.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn scheduled_dreams_queues_due_target_above_threshold_dedups_and_persists_state() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let t0 = time::macros::datetime!(2026-12-13 12:00 UTC);
+    h.db.mutations().clock().pin(Some(t0));
+
+    // Seed 2 lessons (below default min_unconsolidated_lessons = 3).
+    h.db.record_work_lessons(vec![
+        dream_test_lesson("dr-1", "demo", "2026-12-12T18:00:01+00:00"),
+        dream_test_lesson("dr-2", "demo", "2026-12-12T18:00:02+00:00"),
+    ])
+    .await
+    .unwrap();
+
+    // 1. First sweep sees 2 < 3 lessons -> below_threshold, no run queued, state persisted.
+    let outcomes1 = h.controller.run_dreams_sweep_now().await.unwrap();
+    assert_eq!(outcomes1.len(), 1);
+    assert_eq!(outcomes1[0].target_id, "demo");
+    assert_eq!(outcomes1[0].outcome, "below_threshold");
+    assert_eq!(outcomes1[0].run_id, None);
+    assert_eq!(outcomes1[0].unconsolidated_lessons, 2);
+    assert!(h
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let state1 = h.db.read_handle().dreams_sweep_state().await.unwrap();
+    assert_eq!(
+        state1.targets["demo"].last_checked_unix,
+        t0.unix_timestamp()
+    );
+    assert_eq!(state1.targets["demo"].last_queued_unix, None);
+    assert_eq!(state1.targets["demo"].last_outcome, "below_threshold");
+
+    // 2. Immediate second sweep within 24h cadence is a clean no-op (not due yet).
+    let outcomes_early = h.controller.run_dreams_sweep_now().await.unwrap();
+    assert!(outcomes_early.is_empty());
+
+    // 3. Seed a 3rd lesson and advance 24h -> target is due & meets threshold -> queues run.
+    h.db.record_work_lessons(vec![dream_test_lesson(
+        "dr-3",
+        "demo",
+        "2026-12-12T18:00:03+00:00",
+    )])
+    .await
+    .unwrap();
+    let t1 =
+        t0 + time::Duration::seconds(order_up_core::dreams::DEFAULT_DREAMS_INTERVAL_SECS as i64);
+    h.db.mutations().clock().pin(Some(t1));
+
+    let outcomes2 = h.controller.run_dreams_sweep_now().await.unwrap();
+    assert_eq!(outcomes2.len(), 1);
+    assert_eq!(outcomes2[0].target_id, "demo");
+    assert_eq!(outcomes2[0].outcome, "queued");
+    assert_eq!(outcomes2[0].unconsolidated_lessons, 3);
+    let run_id = outcomes2[0].run_id.clone().expect("queued run_id");
+
+    let active =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, run_id);
+    assert_eq!(active[0].stage, "queued");
+    assert_eq!(
+        order_up_core::lessons::run_task_kind(active[0].task_spec.as_deref()).as_deref(),
+        Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK)
+    );
+    assert_eq!(
+        order_up_core::lessons::skill_consolidate_lesson_ids(active[0].task_spec.as_deref()).len(),
+        3
+    );
+
+    let state2 = h.db.read_handle().dreams_sweep_state().await.unwrap();
+    assert_eq!(
+        state2.targets["demo"].last_checked_unix,
+        t1.unix_timestamp()
+    );
+    assert_eq!(
+        state2.targets["demo"].last_queued_unix,
+        Some(t1.unix_timestamp())
+    );
+    assert_eq!(
+        state2.targets["demo"].last_run_id.as_deref(),
+        Some(run_id.as_str())
+    );
+    assert_eq!(state2.targets["demo"].last_outcome, "queued");
+
+    // 4. Advance another 24h while run is still active -> deduplicates with already_active.
+    let t2 =
+        t1 + time::Duration::seconds(order_up_core::dreams::DEFAULT_DREAMS_INTERVAL_SECS as i64);
+    h.db.mutations().clock().pin(Some(t2));
+    let outcomes3 = h.controller.run_dreams_sweep_now().await.unwrap();
+    assert_eq!(outcomes3.len(), 1);
+    assert_eq!(outcomes3[0].outcome, "already_active");
+    assert_eq!(outcomes3[0].run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let state3 = h.db.read_handle().dreams_sweep_state().await.unwrap();
+    assert_eq!(
+        state3.targets["demo"].last_checked_unix,
+        t2.unix_timestamp()
+    );
+    assert_eq!(
+        state3.targets["demo"].last_queued_unix,
+        Some(t1.unix_timestamp()),
+        "already_active must preserve previous last_queued_unix"
+    );
+    assert_eq!(state3.targets["demo"].last_outcome, "already_active");
+
+    // Schedule snapshot surfaces last_auto_checked_unix and scheduled_targets.
+    let sched = h.db.read_handle().schedule_snapshot_fast(t2).await.unwrap();
+    assert_eq!(
+        sched.skill_consolidate.last_auto_checked_unix,
+        Some(t2.unix_timestamp())
+    );
+    assert_eq!(
+        sched.skill_consolidate.scheduled_targets,
+        vec!["demo".to_owned()]
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn scheduled_dreams_respects_hold_opt_out_global_disable_inline_and_pruning() {
+    let t0 = time::macros::datetime!(2026-12-13 12:00 UTC);
+
+    // 1. Execution hold defers dreams sweep by 60s and queues nothing.
+    let h_hold = setup_harness_with_config(
+        CoderBehavior::UpdateSkillsAndAgents,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        1,
+        |cfg| {
+            cfg.nightly_interval_secs = 0;
+            cfg.dreams_scheduler_enabled = true;
+        },
+    )
+    .await;
+    h_hold.db.mutations().clock().pin(Some(t0));
+    h_hold
+        .db
+        .record_work_lessons(vec![
+            dream_test_lesson("h-1", "demo", "2026-12-12T18:00:01+00:00"),
+            dream_test_lesson("h-2", "demo", "2026-12-12T18:00:02+00:00"),
+            dream_test_lesson("h-3", "demo", "2026-12-12T18:00:03+00:00"),
+        ])
+        .await
+        .unwrap();
+    h_hold
+        .db
+        .set_setting(
+            "execution_hold".to_owned(),
+            json!({ "enabled": true, "reason": "maintenance" }),
+        )
+        .await
+        .unwrap();
+
+    let held_outcomes = h_hold.controller.run_dreams_sweep_now().await.unwrap();
+    assert!(held_outcomes.is_empty());
+    assert!(h_hold
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        h_hold.controller.next_dreams_check_unix().await,
+        Some(t0.unix_timestamp() + 60)
+    );
+
+    // Clear hold; inline_steps == true must still skip step 10g.
+    h_hold
+        .db
+        .set_setting("execution_hold".to_owned(), json!({ "enabled": false }))
+        .await
+        .unwrap();
+    let t1 = t0 + time::Duration::seconds(60);
+    h_hold.db.mutations().clock().pin(Some(t1));
+    h_hold
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert!(h_hold
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Seed a stale removed target into dreams_sweep_state; non-inline tick fires 10g,
+    // prunes the removed target, and queues skill-consolidate for `demo`.
+    h_hold
+        .db
+        .set_setting(
+            order_up_core::dreams::DREAMS_SWEEP_SETTING_KEY.to_owned(),
+            json!({
+                "targets": {
+                    "removed-target": {
+                        "last_checked_unix": t0.unix_timestamp(),
+                        "last_outcome": "below_threshold"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    h_hold
+        .controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    let pruned_state = h_hold.db.read_handle().dreams_sweep_state().await.unwrap();
+    assert!(!pruned_state.targets.contains_key("removed-target"));
+    assert_eq!(pruned_state.targets["demo"].last_outcome, "queued");
+    assert!(pruned_state.targets["demo"].last_run_id.is_some());
+    close_writer(h_hold.writer).await;
+
+    // 2. Global `dreams_scheduler_enabled = false` skips step 10g on non-inline tick.
+    let h_global_off = setup_harness_with_config(
+        CoderBehavior::UpdateSkillsAndAgents,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        1,
+        |cfg| {
+            cfg.nightly_interval_secs = 0;
+            cfg.dreams_scheduler_enabled = false;
+        },
+    )
+    .await;
+    h_global_off.db.mutations().clock().pin(Some(t0));
+    h_global_off
+        .db
+        .record_work_lessons(vec![
+            dream_test_lesson("g-1", "demo", "2026-12-12T18:00:01+00:00"),
+            dream_test_lesson("g-2", "demo", "2026-12-12T18:00:02+00:00"),
+            dream_test_lesson("g-3", "demo", "2026-12-12T18:00:03+00:00"),
+        ])
+        .await
+        .unwrap();
+    h_global_off
+        .controller
+        .run_tick(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    assert!(h_global_off
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(h_global_off
+        .db
+        .read_handle()
+        .dreams_sweep_state()
+        .await
+        .unwrap()
+        .targets
+        .is_empty());
+    close_writer(h_global_off.writer).await;
+
+    // 3. Per-target `[targets.demo.dreams] enabled = false` skips target cleanly.
+    let h_opt_out = setup_harness_with_config(
+        CoderBehavior::UpdateSkillsAndAgents,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        1,
+        |cfg| {
+            cfg.nightly_interval_secs = 0;
+            cfg.dreams_scheduler_enabled = true;
+            let file = cfg.projects_file.as_ref().unwrap();
+            let projects = std::fs::read_to_string(file).unwrap();
+            std::fs::write(
+                file,
+                format!("{projects}\n[targets.demo.dreams]\nenabled = false\n"),
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    h_opt_out.db.mutations().clock().pin(Some(t0));
+    h_opt_out
+        .db
+        .record_work_lessons(vec![
+            dream_test_lesson("o-1", "demo", "2026-12-12T18:00:01+00:00"),
+            dream_test_lesson("o-2", "demo", "2026-12-12T18:00:02+00:00"),
+            dream_test_lesson("o-3", "demo", "2026-12-12T18:00:03+00:00"),
+        ])
+        .await
+        .unwrap();
+    let opt_out_outcomes = h_opt_out.controller.run_dreams_sweep_now().await.unwrap();
+    assert!(opt_out_outcomes.is_empty());
+    assert!(h_opt_out
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+    close_writer(h_opt_out.writer).await;
+
+    // 4. Builder slot reservation (exit 75) defers by 60s without queueing.
+    let h_reserved = setup_harness_with_config(
+        CoderBehavior::UpdateSkillsAndAgents,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        1,
+        |cfg| {
+            cfg.nightly_interval_secs = 0;
+            cfg.dreams_scheduler_enabled = true;
+            let script = cfg.state.join("builder-slot-reserved.sh");
+            std::fs::write(&script, "#!/bin/sh\nexit 75\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&script).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&script, perms).unwrap();
+            }
+            cfg.builder_slot_helper = Some(script);
+        },
+    )
+    .await;
+    h_reserved.db.mutations().clock().pin(Some(t0));
+    h_reserved
+        .db
+        .record_work_lessons(vec![
+            dream_test_lesson("r-1", "demo", "2026-12-12T18:00:01+00:00"),
+            dream_test_lesson("r-2", "demo", "2026-12-12T18:00:02+00:00"),
+            dream_test_lesson("r-3", "demo", "2026-12-12T18:00:03+00:00"),
+        ])
+        .await
+        .unwrap();
+    let reserved_outcomes = h_reserved.controller.run_dreams_sweep_now().await.unwrap();
+    assert!(reserved_outcomes.is_empty());
+    assert_eq!(
+        h_reserved.controller.next_dreams_check_unix().await,
+        Some(t0.unix_timestamp() + 60)
+    );
+    assert!(h_reserved
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 5. Corrupt projects.toml fails closed without pruning persisted dreams_sweep_state.
+    h_reserved
+        .db
+        .set_setting(
+            order_up_core::dreams::DREAMS_SWEEP_SETTING_KEY.to_owned(),
+            serde_json::json!({
+                "targets": {
+                    "demo": {
+                        "last_checked_unix": t0.unix_timestamp() - 100,
+                        "last_outcome": "below_threshold"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    // Point builder_slot_helper to a non-reserved script by rewriting it to exit 0,
+    // and corrupt projects.toml to verify try_load_registry fails closed.
+    std::fs::write(
+        h_reserved
+            .controller
+            .config()
+            .builder_slot_helper
+            .as_ref()
+            .unwrap(),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        h_reserved
+            .controller
+            .config()
+            .projects_file
+            .as_ref()
+            .unwrap(),
+        "not valid toml [[[",
+    )
+    .unwrap();
+    assert!(h_reserved.controller.run_dreams_sweep_now().await.is_err());
+    let preserved = h_reserved
+        .db
+        .read_handle()
+        .dreams_sweep_state()
+        .await
+        .unwrap();
+    assert!(
+        preserved.targets.contains_key("demo"),
+        "corrupt projects.toml must not prune persisted dreams_sweep_state"
+    );
+    close_writer(h_reserved.writer).await;
 }

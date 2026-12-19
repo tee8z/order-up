@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::dreams::TargetDreamsConfig;
 pub use crate::git_queue::{
     AutoMergeBounds, LandStrategy, MergeMode, MergePolicy, DEFAULT_AUTO_MERGE_EXCLUDE_PATHS,
 };
@@ -424,6 +425,10 @@ pub struct TargetProfile {
     /// overriding the controller's `remote_ci_required_actions_check` for its repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_actions_checks: Option<RequiredActionsChecks>,
+    /// Scheduled automatic skill consolidation ("dreams") policy for this target.
+    /// Enabled by default (24h cadence, min 3 unconsolidated lessons, limit 100).
+    #[serde(default)]
+    pub dreams: TargetDreamsConfig,
 }
 
 impl TargetProfile {
@@ -505,6 +510,7 @@ impl TargetProfile {
         if let Some(checks) = &self.required_actions_checks {
             checks.validate()?;
         }
+        self.dreams.validate()?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
                 "Invalid project target ID: {key}"
@@ -1137,6 +1143,97 @@ deployment = "Manual."
 mode = "review"
 [targets.bad.merge.auto_bounds]
 enabled = true
+{bad}
+"#
+            );
+            assert!(
+                ProjectRegistry::from_toml_str(&toml).is_err(),
+                "unexpectedly accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_per_target_dreams_config_with_default_on_and_validation() {
+        let raw = r#"
+version = 2
+
+[targets.default-on]
+name = "Default On"
+project = "DEF"
+repository = "acme/default-on"
+branch = "main"
+deployment = "Manual."
+
+[targets.custom]
+name = "Custom Dreams"
+project = "CUS"
+repository = "acme/custom"
+branch = "main"
+deployment = "Manual."
+
+[targets.custom.dreams]
+interval_secs = 43200
+min_unconsolidated_lessons = 5
+limit = 200
+
+[targets.opt-out]
+name = "Opt Out"
+project = "OPT"
+repository = "acme/opt-out"
+branch = "main"
+deployment = "Manual."
+
+[targets.opt-out.dreams]
+enabled = false
+interval_secs = 60
+"#;
+        let reg = ProjectRegistry::from_toml_str(raw).unwrap();
+
+        let def = &reg.targets["default-on"];
+        assert!(def.dreams.enabled);
+        assert_eq!(
+            def.dreams.interval_secs,
+            crate::dreams::DEFAULT_DREAMS_INTERVAL_SECS
+        );
+        assert_eq!(
+            def.dreams.min_unconsolidated_lessons,
+            crate::dreams::DEFAULT_DREAMS_MIN_LESSONS
+        );
+        assert_eq!(def.dreams.limit, crate::dreams::DEFAULT_DREAMS_LESSON_LIMIT);
+
+        let custom = &reg.targets["custom"];
+        assert!(custom.dreams.enabled);
+        assert_eq!(custom.dreams.interval_secs, 43_200);
+        assert_eq!(custom.dreams.min_unconsolidated_lessons, 5);
+        assert_eq!(custom.dreams.limit, 200);
+
+        let opt_out = &reg.targets["opt-out"];
+        assert!(!opt_out.dreams.enabled);
+        assert_eq!(opt_out.dreams.interval_secs, 60);
+
+        // Changing dreams config does not alter the target verification digest.
+        let mut altered = def.clone();
+        altered.dreams.enabled = false;
+        assert_eq!(def.digest(), altered.digest());
+
+        for bad in [
+            "interval_secs = 299",
+            "min_unconsolidated_lessons = 0",
+            "limit = 0",
+            "limit = 501",
+            "unknown_field = true",
+        ] {
+            let toml = format!(
+                r#"
+version = 2
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+[targets.bad.dreams]
 {bad}
 "#
             );
