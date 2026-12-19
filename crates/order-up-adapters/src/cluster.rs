@@ -1273,6 +1273,19 @@ fn holds_claude_account(pod: &Value) -> bool {
             .pointer("/metadata/labels/buzz.voltage.cloud~1claude-account")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
+        && pod_mounts_claude_volume(pod)
+}
+
+fn pod_mounts_claude_volume(pod: &Value) -> bool {
+    pod.pointer("/spec/volumes")
+        .and_then(Value::as_array)
+        .is_some_and(|volumes| {
+            volumes.iter().any(|v| {
+                v.pointer("/persistentVolumeClaim/claimName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with("claude-account-"))
+            })
+        })
 }
 
 fn live_pod(pod: &Value) -> bool {
@@ -2695,10 +2708,16 @@ mod tests {
     }
 
     #[test]
-    fn only_live_claude_runners_hold_a_subscription() {
+    fn only_live_volume_backed_claude_runners_hold_a_subscription() {
         let mut pod = running_pod("example");
         assert!(!holds_claude_account(&pod));
+        // A token-backed Claude Pod carries the account label with no account PVC:
+        // it runs concurrently and never blocks another Claude launch.
         pod["metadata"]["labels"] = json!({"buzz.voltage.cloud/claude-account":"opaque"});
+        pod["spec"] = json!({"volumes": [{"name": "workspace", "emptyDir": {}}]});
+        assert!(!holds_claude_account(&pod));
+        // A legacy PVC-backed Claude Pod mounts `claude-account-*` and holds the volume while live.
+        pod["spec"] = json!({"volumes": [{"name": "claude-account", "persistentVolumeClaim": {"claimName": "claude-account-opaque"}}]});
         assert!(holds_claude_account(&pod));
         for phase in ["Pending", "Succeeded", "Failed"] {
             pod["status"]["phase"] = json!(phase);

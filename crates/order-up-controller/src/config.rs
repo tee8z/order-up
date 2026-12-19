@@ -1838,8 +1838,10 @@ impl AgentPolicy {
         }
     }
 
-    /// Prefer a different vendor while a Claude runner is claimed. Another
-    /// account may still be free, so leave final admission to the manager.
+    /// Prefer a different vendor only while a legacy volume-backed Claude
+    /// runner (`claude_active`) holds an account PVC. Token-backed Claude
+    /// accounts run concurrently without a vendor lock, so ordinary idle-first
+    /// spreading applies across all providers.
     pub(crate) fn prefer_idle_coder(
         &self,
         actor: AgentActor,
@@ -1853,8 +1855,8 @@ impl AgentPolicy {
             return actor;
         }
         let claude = |p: &str| self.model_family(p) == Some("anthropic");
-        let claimed = claude_active || busy.iter().any(|p| claude(p));
-        if !(busy.contains(&actor.provider) || claimed && claude(&actor.provider)) {
+        let avoid_claude = claude_active;
+        if !(busy.contains(&actor.provider) || avoid_claude && claude(&actor.provider)) {
             return actor;
         }
         let candidates = |idle: bool, avoid_claude: bool| {
@@ -1867,8 +1869,8 @@ impl AgentPolicy {
                 .collect();
             self.select_coder(prefs, &eligible, cooldowns)
         };
-        candidates(true, claimed)
-            .or_else(|_| candidates(false, claimed))
+        candidates(true, avoid_claude)
+            .or_else(|_| candidates(false, avoid_claude))
             .or_else(|_| candidates(true, false))
             .unwrap_or(actor)
     }
@@ -2607,7 +2609,20 @@ review_model = "gemini-2.5-pro"
                 .provider
         };
         assert_eq!(pick(&prefs, &[], false, &cooldowns), "one");
-        assert_eq!(pick(&prefs, &["one".into()], false, &cooldowns), "three");
+        // Without a legacy PVC lock (claude_active=false), concurrent Claude
+        // providers are not avoided: next idle provider in priority order wins,
+        // and when all providers are busy the top-priority Claude provider wins.
+        assert_eq!(pick(&prefs, &["one".into()], false, &cooldowns), "two");
+        assert_eq!(
+            pick(
+                &prefs,
+                &["one".into(), "two".into(), "three".into()],
+                false,
+                &cooldowns
+            ),
+            "one"
+        );
+        // With a legacy PVC lock (claude_active=true), avoid Claude when another vendor is eligible.
         assert_eq!(pick(&prefs, &[], true, &cooldowns), "three");
         assert_eq!(
             pick(
