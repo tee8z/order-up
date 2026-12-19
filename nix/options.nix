@@ -110,6 +110,31 @@ let
         defaultText = lib.literalExpression "builtins.head config.models";
         description = "Preferred model ID for independent reviews. Must appear in `models`.";
       };
+      reconModel = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional lightweight model ID for fast read-only reconnaissance and triage. Must appear in `models` unless `catalog = true`.";
+      };
+      advisorModel = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional model ID for on-call cross-provider advisor consultations. Must appear in `models` unless `catalog = true`.";
+      };
+      review = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional override controlling whether this provider is eligible for independent code reviews (`null` uses controller default `true`).";
+      };
+      recon = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional override controlling whether this provider is eligible for fast read-only reconnaissance (`null` uses controller default `true`).";
+      };
+      advisor = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional override controlling whether this provider is eligible for on-call advisor consultations (`null` falls back to `review`, then `true`).";
+      };
       family = lib.mkOption {
         type = lib.types.str;
         default = providersLib.cliFamily.${config.adapter} or "";
@@ -175,6 +200,76 @@ let
         type = lib.types.enum [ "two-fresh-reviews" "mixed" ];
         default = "two-fresh-reviews";
         description = "Use two fresh sessions below cross-family independence, or request mixed reviews on every matching change.";
+      };
+    };
+  };
+
+  reconPolicyModule = lib.types.submodule {
+    options = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable pre-coding fast read-only reconnaissance.";
+      };
+      targets = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Optional target ID allow-list (empty = all targets when enabled).";
+      };
+      kinds = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Optional work/task kind allow-list (empty = all kinds when enabled).";
+      };
+      runOnSmallFirstAttempt = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional override for `run_on_small_first_attempt` (`null` leaves unset and uses controller default `false`).";
+      };
+      minFirstAttemptInstructionsChars = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.unsigned;
+        default = null;
+        description = "Optional override for `min_first_attempt_instructions_chars` (`null` leaves unset and uses controller default `600`).";
+      };
+    };
+  };
+
+  advisorPolicyModule = lib.types.submodule {
+    options = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable opt-in on-call cross-provider advisor routing in live runs.";
+      };
+      maxCalls = lib.mkOption {
+        type = lib.types.ints.between 1 5;
+        default = 3;
+        description = "Maximum advisor consultations per run attempt (1..=5).";
+      };
+      checkpoints = lib.mkOption {
+        type = lib.types.listOf (lib.types.enum [ "plan_lock" "repeated_error" "pre_done" ]);
+        default = [ "plan_lock" "repeated_error" "pre_done" ];
+        description = "Advisor checkpoints where consultations are allowed.";
+      };
+      requireOtherFamily = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional override for `require_other_family` (`null` leaves unset and uses controller default `true`).";
+      };
+      retryDiagnosis = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Optional override for `retry_diagnosis` (`null` leaves unset and uses controller default `true`).";
+      };
+      targets = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Optional target ID allow-list (empty = all targets when enabled).";
+      };
+      kinds = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Optional work/task kind allow-list (empty = all kinds when enabled).";
       };
     };
   };
@@ -603,6 +698,40 @@ in
       description = ''
         Review floor rules written to `/etc/paseo-kitchen/agents.toml`.
         When `null`, the defaults from `kitchen/agents.toml` apply.
+      '';
+    };
+    reconOrder = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      description = ''
+        Optional preferred reconnaissance provider order (bare names from
+        `services.order-up.providers`), emitted under `defaults.recon` in
+        `/etc/paseo-kitchen/agents.toml` when non-null.
+      '';
+    };
+    advisorOrder = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      description = ''
+        Optional preferred on-call advisor provider order (bare names from
+        `services.order-up.providers`), emitted under `defaults.advisor` in
+        `/etc/paseo-kitchen/agents.toml` when non-null.
+      '';
+    };
+    reconPolicy = lib.mkOption {
+      type = lib.types.nullOr reconPolicyModule;
+      default = null;
+      description = ''
+        Optional pre-coding reconnaissance routing policy emitted under
+        `[recon_policy]` in `/etc/paseo-kitchen/agents.toml` when non-null.
+      '';
+    };
+    advisorPolicy = lib.mkOption {
+      type = lib.types.nullOr advisorPolicyModule;
+      default = null;
+      description = ''
+        Optional on-call advisor routing policy emitted under
+        `[advisor_policy]` in `/etc/paseo-kitchen/agents.toml` when non-null.
       '';
     };
     verifier = {
