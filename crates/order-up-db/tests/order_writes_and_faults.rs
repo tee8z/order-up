@@ -43,6 +43,7 @@ fn sample_refit_v1() -> KindDefinition {
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             },
             StationDef {
                 id: "approve".to_owned(),
@@ -55,6 +56,7 @@ fn sample_refit_v1() -> KindDefinition {
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             },
             StationDef {
                 id: "ship".to_owned(),
@@ -67,6 +69,7 @@ fn sample_refit_v1() -> KindDefinition {
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             },
         ],
     }
@@ -86,6 +89,7 @@ fn sample_refit_v2() -> KindDefinition {
         task: None,
         segment: None,
         segment_version: None,
+        fanout: None,
     });
     def
 }
@@ -109,6 +113,7 @@ fn sample_repair_v1() -> KindDefinition {
             task: None,
             segment: None,
             segment_version: None,
+            fanout: None,
         }],
     }
 }
@@ -132,6 +137,7 @@ fn sample_upkeep_v1() -> KindDefinition {
             task: None,
             segment: None,
             segment_version: None,
+            fanout: None,
         }],
     }
 }
@@ -327,6 +333,7 @@ async fn order_desk_writes_actor_permissions_route_moved_offers_and_backfill() {
                     task: None,
                     segment: None,
                     segment_version: None,
+                    fanout: None,
                 }),
             },
             live_environments: vec![],
@@ -524,6 +531,7 @@ async fn fault_injection_full_queue_and_commit_failure_rollback() {
                     task: None,
                     segment: None,
                     segment_version: None,
+                    fanout: None,
                 }),
             },
             live_environments: vec![],
@@ -1090,6 +1098,7 @@ async fn durable_rejection_rolls_back_partial_writes_preflight_prevents_poisonin
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             }],
         },
         sha256: "sha-hygiene-repair".to_owned(),
@@ -1439,6 +1448,7 @@ async fn durable_rejection_rolls_back_partial_writes_preflight_prevents_poisonin
                     task: None,
                     segment: None,
                     segment_version: None,
+                    fanout: None,
                 },
                 StationDef {
                     id: "second".to_owned(),
@@ -1451,6 +1461,7 @@ async fn durable_rejection_rolls_back_partial_writes_preflight_prevents_poisonin
                     task: None,
                     segment: None,
                     segment_version: None,
+                    fanout: None,
                 },
                 StationDef {
                     id: "third".to_owned(),
@@ -1463,6 +1474,7 @@ async fn durable_rejection_rolls_back_partial_writes_preflight_prevents_poisonin
                     task: None,
                     segment: None,
                     segment_version: None,
+                    fanout: None,
                 },
             ],
         },

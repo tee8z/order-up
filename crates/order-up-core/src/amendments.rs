@@ -911,6 +911,7 @@ mod tests {
             task: None,
             segment: None,
             segment_version: None,
+            fanout: None,
         };
         assert!(validate_added_station(&st).is_err());
 
@@ -925,6 +926,7 @@ mod tests {
             task: None,
             segment: None,
             segment_version: None,
+            fanout: None,
         };
         assert!(validate_added_station(&ok).is_ok());
     }

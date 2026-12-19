@@ -59,6 +59,7 @@ fn minimal_kind(name: &str, version: i64) -> KeepKindVersionRequest {
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             }],
         },
         sha256: "0".repeat(64),

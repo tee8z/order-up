@@ -38,6 +38,7 @@ fn refit_v1() -> KindDefinition {
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             },
             StationDef {
                 id: "approve".to_owned(),
@@ -50,6 +51,7 @@ fn refit_v1() -> KindDefinition {
                 task: None,
                 segment: None,
                 segment_version: None,
+                fanout: None,
             },
         ],
     }
@@ -69,6 +71,7 @@ fn refit_v2() -> KindDefinition {
         task: None,
         segment: None,
         segment_version: None,
+        fanout: None,
     });
     def
 }
@@ -92,6 +95,7 @@ fn repair_v1() -> KindDefinition {
             task: None,
             segment: None,
             segment_version: None,
+            fanout: None,
         }],
     }
 }

@@ -17,6 +17,7 @@ pub mod config;
 pub mod controller;
 pub mod dead_dep_items;
 pub mod delivery_forecasts;
+pub mod fanout;
 pub mod git_queue;
 pub mod integrity;
 pub mod job_events;
@@ -51,6 +52,10 @@ pub use config::{
 };
 pub use controller::{
     Controller, ControllerDeps, ControllerLock, ExecuteSplitRequest, LaunchEvalRequest, TickReport,
+};
+pub use fanout::{
+    run_fanout, run_fanout_with_control, FanoutControl, FanoutOutcome, FanoutResult, FanoutUnit,
+    UnitOutcome, DEFAULT_TEARDOWN_GRACE,
 };
 pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJobBindStore};
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
