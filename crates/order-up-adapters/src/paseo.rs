@@ -2109,6 +2109,28 @@ impl PaseoCliClient {
         Ok(workspace.workspace_id)
     }
 
+    // A failed "run" can leave an agent behind without returning its ID.
+    // Check labels locally as well as in the CLI before touching any session.
+    async fn failed_watcher_cleanup(&self, run_id: Uuid) -> AdapterResult<()> {
+        let wanted = BTreeMap::from([
+            (LABEL_RUN.to_owned(), run_id.to_string()),
+            (LABEL_WATCHER_RUN.to_owned(), run_id.to_string()),
+            (LABEL_ROLE.to_owned(), "builder-watcher".to_owned()),
+        ]);
+        let sessions = self
+            .query_sessions(&["--global", "--background"], &wanted, &wanted)
+            .await?;
+        let mut failure = None;
+        for id in sessions.iter().filter_map(|s| Uuid::parse_str(&s.id).ok()) {
+            // An agent already in error can reject stop. Still try a non-forced archive.
+            let _ = self.stop_agent(id).await;
+            if let Err(err) = self.archive_agent(id).await {
+                failure = Some(err);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     async fn sessions_with(
         &self,
         scope: &[&str],
@@ -3040,7 +3062,17 @@ impl Paseo for PaseoCliClient {
             args.push("--label".into());
             args.push(format!("{key}={value}"));
         }
-        let payload = self.invoke(args, Duration::from_secs(6 * 60)).await?;
+        let payload = match self.invoke(args, Duration::from_secs(6 * 60)).await {
+            Ok(payload) => payload,
+            Err(err) => {
+                if let Err(cleanup) = self.failed_watcher_cleanup(req.run_id).await {
+                    return Err(AdapterError::unavailable(format!(
+                        "{err}; watcher cleanup failed: {cleanup}"
+                    )));
+                }
+                return Err(err);
+            }
+        };
         let mut agent_id = payload
             .get("agentId")
             .and_then(Value::as_str)

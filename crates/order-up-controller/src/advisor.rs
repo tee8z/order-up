@@ -1443,7 +1443,7 @@ pub fn resolve_run_checkout_dir(state_dir: &Path, run: &RunRow) -> PathBuf {
         .join(run.attempt.to_string())
 }
 
-const DEFAULT_COOK_WORK_ROOT: &str = "/var/lib/order-up-cook/work";
+pub(crate) const DEFAULT_COOK_WORK_ROOT: &str = "/var/lib/order-up-cook/work";
 
 /// Only active in-flight coding/verification runs may invoke `consult_advisor`.
 pub fn ensure_active_run_for_advisor(run: &RunRow) -> Result<()> {
