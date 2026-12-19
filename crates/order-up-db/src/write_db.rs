@@ -15,7 +15,9 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::Value;
 use sole_writer::durable::{Receipt, State as DurableState, SubmitError};
-use sole_writer::{Database, NoopObserver, OpenOptions, WriteError, Writer, WriterObserver};
+use sole_writer::{
+    Database, NoopObserver, OpenOptions, WriteError, WriteOutcome, Writer, WriterObserver,
+};
 use thiserror::Error;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -82,11 +84,37 @@ impl OrderWriteError {
     }
 }
 
+/// Forward telemetry and publish a coalesced invalidation only after commit.
+/// Subscribers always reread authoritative state, including after missed updates.
+struct CommitObserver {
+    inner: Arc<dyn WriterObserver>,
+    commits: tokio::sync::watch::Sender<()>,
+}
+
+impl WriterObserver for CommitObserver {
+    fn on_admitted(&self) {
+        self.inner.on_admitted();
+    }
+    fn on_active_done(&self) {
+        self.inner.on_active_done();
+    }
+    fn on_duration(&self, elapsed: Duration) {
+        self.inner.on_duration(elapsed);
+    }
+    fn on_outcome(&self, outcome: WriteOutcome) {
+        if matches!(outcome, WriteOutcome::Committed) {
+            self.commits.send_replace(());
+        }
+        self.inner.on_outcome(outcome);
+    }
+}
+
 /// Writable handle over order up's `runs.sqlite3` backed by a single [`sole_writer::Database`]
 /// writer task, enforced read-only pool, and durable WAL command journal.
 #[derive(Clone)]
 pub struct OrderUpWriteDb {
     db: Database,
+    commits: tokio::sync::watch::Receiver<()>,
     store: OrderUpWriteStore,
     controller: ControllerStore,
     read: OrderUpReadDb,
@@ -112,7 +140,11 @@ impl OrderUpWriteDb {
         observer: Option<Arc<dyn WriterObserver>>,
     ) -> Result<(Self, Writer)> {
         let queue_wait = options.queue_wait;
-        let observer = observer.unwrap_or_else(|| Arc::new(NoopObserver));
+        let (tx, commits) = tokio::sync::watch::channel(());
+        let observer = Arc::new(CommitObserver {
+            inner: observer.unwrap_or_else(|| Arc::new(NoopObserver)),
+            commits: tx,
+        });
         let commands = Arc::new(OrderUpDurableCommands::default());
         let (db, writer) =
             Database::open_durable(options, run_write_migrations, observer, commands).await?;
@@ -123,6 +155,7 @@ impl OrderUpWriteDb {
         Ok((
             Self {
                 db,
+                commits,
                 store,
                 controller,
                 read,
@@ -130,6 +163,13 @@ impl OrderUpWriteDb {
             },
             writer,
         ))
+    }
+
+    /// Subscribe before reading state so a concurrent commit cannot be missed.
+    pub fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<()> {
+        let mut changes = self.commits.clone();
+        changes.mark_unchanged();
+        changes
     }
 
     /// Returns a [`OrderUpReadDb`] sharing this database's enforced read-only pool and
@@ -2143,13 +2183,19 @@ impl OrderUpWriteDb {
         &self,
         command: DurableSplitCommand,
     ) -> std::result::Result<Receipt, OrderWriteError> {
+        let mut commits = self.subscribe_commits();
         let mut receipt = self.submit_durable_split(command).await?;
         let deadline = tokio::time::Instant::now() + self.queue_wait;
         while receipt.state == DurableState::Queued {
             if tokio::time::Instant::now() >= deadline {
                 return Err(OrderWriteError::Write(WriteError::OutcomeUnknown));
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if !matches!(
+                tokio::time::timeout_at(deadline, commits.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return Err(OrderWriteError::Write(WriteError::OutcomeUnknown));
+            }
             match self.durable_operation_status(receipt.operation_id).await {
                 Ok(Some(next)) => receipt = next,
                 Ok(None) => {}
@@ -2490,7 +2536,14 @@ mod tests {
             Some("https://order-up.example/"),
             datetime!(2026-12-12 10:00:00 UTC),
         );
+        let mut commits = wdb.subscribe_commits();
+        assert!(!commits.has_changed().unwrap());
         assert!(wdb.sync_fleet_meta(meta.clone()).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), commits.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!wdb.subscribe_commits().has_changed().unwrap());
 
         // Same content with newer timestamp is a no-op write.
         let same_later = FleetInstanceMeta::from_registry(

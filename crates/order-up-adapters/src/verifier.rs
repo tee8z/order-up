@@ -1647,7 +1647,12 @@ impl Verifier for KitchenCheckRunner {
         }
 
         let status = loop {
-            let waited = match child.try_wait() {
+            let waited = match tokio::select! {
+                biased;
+                result = child.wait() => result.map(Some),
+                _ = cancel.cancelled() => Ok(None),
+                _ = tokio::time::sleep(limits.poll_interval.min(deadline.saturating_duration_since(Instant::now()))) => Ok(None),
+            } {
                 Ok(w) => w,
                 Err(err) => {
                     return Err(terminate_or_teardown_err(
@@ -1655,7 +1660,7 @@ impl Verifier for KitchenCheckRunner {
                         pid,
                         invocation.transient.as_ref(),
                         &self.argv[0],
-                        "failed while polling process status",
+                        "failed while waiting for process exit",
                         AdapterError::Io(err),
                     )
                     .await);
@@ -1746,11 +1751,6 @@ impl Verifier for KitchenCheckRunner {
                     },
                 )
                 .await);
-            }
-
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = tokio::time::sleep(limits.poll_interval) => {}
             }
         };
 

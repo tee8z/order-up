@@ -443,7 +443,10 @@ pub fn stop_shards(running: &mut [Child]) {
                 let _ = child.wait();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            order_up_gate::wait_for_child_exit(
+                [child.id()],
+                deadline.saturating_duration_since(Instant::now()),
+            );
         }
     }
 }
@@ -1106,7 +1109,14 @@ pub fn run_shards(
                 if all_done {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                order_up_gate::wait_for_child_exit(
+                    running
+                        .iter()
+                        .zip(&codes)
+                        .filter(|(_, code)| code.is_none())
+                        .map(|(child, _)| child.id()),
+                    Duration::from_secs(1),
+                );
             }
 
             let failed: Vec<String> = codes

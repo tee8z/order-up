@@ -373,6 +373,7 @@ pub fn clip(text: &str, limit: usize) -> String {
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
+    let events = crate::events::Events::child(&child);
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -383,7 +384,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process:
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                events.wait(deadline.saturating_duration_since(Instant::now()));
             }
             Err(_) => {
                 let _ = child.kill();

@@ -4294,8 +4294,6 @@ pub(crate) enum LandVerifyResult {
     },
 }
 
-const ENTRY_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CancelWatchMode {
     /// Cancel once every watched entry is terminal (single entries and batches).
@@ -4326,18 +4324,26 @@ impl EntryCancelWatch {
         let watch_cancel = child_cancel.clone();
         let flag = Arc::clone(&entry_cancelled);
         let task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(ENTRY_CANCEL_POLL_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut commits = db.subscribe_commits();
             loop {
+                let retry = match watched_entries_triggered_cancel(&db, &watched_ids, mode).await {
+                    Ok(true) => {
+                        flag.store(true, Ordering::SeqCst);
+                        watch_cancel.cancel();
+                        break;
+                    }
+                    Ok(false) => false,
+                    Err(_) => true,
+                };
                 tokio::select! {
                     _ = watch_cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        if watched_entries_triggered_cancel(&db, &watched_ids, mode).await {
-                            flag.store(true, Ordering::SeqCst);
+                    result = commits.changed() => {
+                        if result.is_err() {
                             watch_cancel.cancel();
                             break;
                         }
                     }
+                    _ = tokio::time::sleep(Duration::from_millis(250)), if retry => {}
                 }
             }
         });
@@ -4376,32 +4382,23 @@ async fn watched_entries_triggered_cancel(
     db: &OrderUpWriteDb,
     watched_ids: &[i64],
     mode: CancelWatchMode,
-) -> bool {
-    if watched_ids.is_empty() {
-        return false;
-    }
-    match mode {
-        CancelWatchMode::AllTerminal => {
-            for &id in watched_ids {
-                match db.get_land_queue_entry(id).await {
-                    Ok(Some(entry)) if entry.state.is_active() => return false,
-                    Ok(Some(_)) | Ok(None) => {}
-                    Err(_) => return false,
+) -> anyhow::Result<bool> {
+    let mut failed = None;
+    for &id in watched_ids {
+        match db.get_land_queue_entry(id).await {
+            Ok(entry) => {
+                let terminal = entry.is_none_or(|row| !row.state.is_active());
+                if terminal == (mode == CancelWatchMode::AnyTerminal) {
+                    return Ok(terminal);
                 }
             }
-            true
-        }
-        CancelWatchMode::AnyTerminal => {
-            for &id in watched_ids {
-                match db.get_land_queue_entry(id).await {
-                    Ok(Some(entry)) if !entry.state.is_active() => return true,
-                    Ok(None) => return true,
-                    Ok(Some(_)) | Err(_) => {}
-                }
-            }
-            false
+            Err(err) => failed = Some(err),
         }
     }
+    if let Some(err) = failed {
+        return Err(err.into());
+    }
+    Ok(!watched_ids.is_empty() && mode == CancelWatchMode::AllTerminal)
 }
 
 /// Neutral dequeue-reason suffix describing automatic known-flaky retries spent.

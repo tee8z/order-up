@@ -156,7 +156,10 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
                 let _ = client.wait();
                 bail!("{client_bin} timed out after 180s");
             }
-            std::thread::sleep(Duration::from_millis(50));
+            order_up_gate::wait_for_child_exit(
+                [client.id()],
+                client_deadline.saturating_duration_since(Instant::now()),
+            );
         };
         let output = client.wait_with_output()?;
         if !output.stderr.is_empty() {
@@ -183,7 +186,10 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
         if srv.try_wait().ok().flatten().is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        order_up_gate::wait_for_child_exit(
+            [srv.id()],
+            stop_deadline.saturating_duration_since(Instant::now()),
+        );
     }
     let _ = srv.try_wait();
 

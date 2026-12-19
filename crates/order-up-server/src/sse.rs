@@ -173,25 +173,27 @@ pub async fn paseo_thread_events(
                     rid: Option<String>,
                     conv: Option<String>| async move {
             let runs = if let Some(id) = rid.as_deref() {
-                match st.db.run_thread_snapshot(id, 0).await {
-                    Ok(Some(snap)) => vec![snap],
-                    _ => Vec::new(),
+                match st.db.run_thread_snapshot(id, 0).await.ok()? {
+                    Some(snap) => vec![snap],
+                    None => Vec::new(),
                 }
             } else {
                 st.db
                     .run_thread_snapshots_for_server(srv.as_deref(), conv.as_deref(), 100)
                     .await
-                    .unwrap_or_default()
+                    .ok()?
             };
-            serde_json::to_string(&serde_json::json!({ "runs": runs })).unwrap_or_default()
+            serde_json::to_string(&serde_json::json!({ "runs": runs })).ok()
         };
-        let mut last = load(
+        let initial = load(
             state.clone(),
             server_filter.clone(),
             run_filter.clone(),
             conv_filter.clone(),
         )
         .await;
+        let mut failed = initial.is_none();
+        let mut last = initial.unwrap_or_else(|| r#"{"runs":[]}"#.to_string());
         let mut seq: u64 = 1;
         if tx
             .send(Ok(SseEvent::default()
@@ -203,12 +205,11 @@ pub async fn paseo_thread_events(
         {
             return;
         }
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
+        // Read-only replicas have no local commit source. A writer-backed
+        // stream needs a timer only to recover from a failed snapshot read.
         loop {
             tokio::select! {
-                _ = interval.tick() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)), if state.writer.is_none() || failed => {}
                 msg = live_rx.recv() => {
                     if !matches!(msg, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
                         break;
@@ -216,13 +217,18 @@ pub async fn paseo_thread_events(
                 }
                 _ = tx.closed() => break,
             }
-            let next = load(
+            let Some(next) = load(
                 state.clone(),
                 server_filter.clone(),
                 run_filter.clone(),
                 conv_filter.clone(),
             )
-            .await;
+            .await
+            else {
+                failed = true;
+                continue;
+            };
+            failed = false;
             if next != last {
                 seq += 1;
                 if tx

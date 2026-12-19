@@ -1134,6 +1134,19 @@ pub struct StageContract {
     pub exclusive: bool,
 }
 
+/// Give an unconfigured job the same share of CPUs as its share of usable RAM.
+pub(crate) fn default_jobs(cores: usize, pool: usize, budget: usize) -> usize {
+    (cores.saturating_mul(budget.min(pool)) / pool.max(1)).max(1)
+}
+
+#[test]
+fn job_width_tracks_memory_share() {
+    assert_eq!(default_jobs(16, 32, 8), 4);
+    assert_eq!(default_jobs(32, 32, 8), 8);
+    assert_eq!(default_jobs(2, 64, 1), 1);
+    assert_eq!(default_jobs(6, 8, 16), 6);
+}
+
 /// Shape a run's budget request from the free pool: `(n_shards, mem_gb, jobs)`.
 pub fn shape_request(
     stage: &StageContract,
@@ -1152,7 +1165,7 @@ pub fn shape_request(
     };
     let jobs_each = stage
         .jobs_per_shard
-        .unwrap_or(SLOT_UNIT_CORES)
+        .unwrap_or_else(|| default_jobs(pool_jobs, pool_mem, mem_per_shard))
         .min(pool_jobs);
     if stage.shardable && !stage.shard_blocked_by {
         let fit = (free_jobs / jobs_each.max(1)).min(free_mem / mem_per_shard.max(1));
@@ -1200,13 +1213,13 @@ pub fn gate_admission(
 ) -> Result<Map<String, Value>> {
     let (cores, total) = resources.unwrap_or_else(host_resources);
     let memory = stage.mem_per_shard_gb;
-    let jobs = stage.jobs_per_shard.unwrap_or(SLOT_UNIT_CORES);
+
     if let Some(m) = memory
         && m < 1
     {
         bail!("Gate memory must be a positive integer in GiB");
     }
-    if jobs < 1 {
+    if stage.jobs_per_shard == Some(0) {
         bail!("Gate jobs must be a positive integer");
     }
     let cores = cores.max(1);
@@ -1225,10 +1238,11 @@ pub fn gate_admission(
     let (mem, cpu) = if lane == "exclusive" {
         (pool, cores)
     } else {
-        (
-            memory.unwrap_or(DEFAULT_UNMEASURED_MEMORY_GB).min(pool),
-            jobs.min(cores),
-        )
+        let mem = memory.unwrap_or(DEFAULT_UNMEASURED_MEMORY_GB).min(pool);
+        let jobs = stage
+            .jobs_per_shard
+            .unwrap_or_else(|| default_jobs(cores, pool, mem));
+        (mem, jobs.min(cores))
     };
 
     let sorted_locks: BTreeSet<&String> = lock_keys.iter().collect();
@@ -2081,7 +2095,7 @@ priority = 50
             None,
         )
         .unwrap();
-        assert_eq!(ordinary.shape, (1, DEFAULT_UNMEASURED_MEMORY_GB, 8));
+        assert_eq!(ordinary.shape, (1, DEFAULT_UNMEASURED_MEMORY_GB, 6));
         assert!(matches!(
             exclusive_gate(31),
             Err(AdmitError::Blocked(msg)) if msg.contains("running gates to finish")

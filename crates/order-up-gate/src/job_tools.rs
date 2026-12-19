@@ -66,6 +66,7 @@ fn run_capture_timeout(
 ) -> std::io::Result<Option<std::process::Output>> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let events = crate::events::Events::child(&child);
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait()? {
@@ -76,7 +77,7 @@ fn run_capture_timeout(
                     let _ = child.wait();
                     return Ok(None);
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                events.wait(deadline.saturating_duration_since(Instant::now()));
             }
         }
     }
@@ -555,6 +556,8 @@ pub fn run_job_wait(args: &[String]) -> i32 {
     } else {
         None
     };
+    let mut changes = crate::events::Events::default();
+    changes.watch(&lab_job_state_dir());
     let sleep_step = Duration::from_secs_f64(interval_s.max(0.05));
 
     loop {
@@ -582,7 +585,7 @@ pub fn run_job_wait(args: &[String]) -> i32 {
             && !unit_active(&unit)
         {
             // Re-read once in case lab-job-run finished writing right as the unit exited.
-            std::thread::sleep(Duration::from_millis(200));
+            changes.wait(Duration::from_millis(200));
             if let Some(data) = read_job_state(&path)
                 && let Some(rc) = data.get("exit_code").and_then(Value::as_i64)
             {
@@ -600,7 +603,9 @@ pub fn run_job_wait(args: &[String]) -> i32 {
             eprintln!("lab-job-wait: timed out waiting for {unit}");
             return 124;
         }
-        std::thread::sleep(sleep_step);
+        changes.wait(deadline.map_or(sleep_step, |end| {
+            sleep_step.min(end.saturating_duration_since(Instant::now()))
+        }));
     }
 }
 

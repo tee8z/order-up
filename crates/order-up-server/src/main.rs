@@ -19,6 +19,7 @@ use sole_writer::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod project_watch;
 mod restore;
 
 const USAGE: &str = "usage:
@@ -165,7 +166,9 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     let mut live_environments = Vec::new();
     let mut header_timeout = DEFAULT_HEADER_READ_TIMEOUT;
     let mut write_capacity = DEFAULT_WRITE_CAPACITY;
-    let mut reader_connections = DEFAULT_READER_MAX_CONNECTIONS;
+    let mut reader_connections = std::thread::available_parallelism()
+        .map(|width| width.get().min(64) as u32)
+        .unwrap_or(DEFAULT_READER_MAX_CONNECTIONS);
     let mut queue_wait = DEFAULT_QUEUE_WAIT;
     let mut lock_wait = DEFAULT_LOCK_WAIT;
     let mut read_write = false;
@@ -664,13 +667,13 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         paseo_cgroup: paseo_cgroup_opt,
     });
 
-    let fallback_registry = match &projects_file {
-        Some(path) => std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| ProjectRegistry::from_toml_str(&raw).ok())
-            .unwrap_or_default(),
-        None => ProjectRegistry::default(),
-    };
+    let mut initial_projects = projects_file
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let fallback_registry = initial_projects
+        .as_deref()
+        .and_then(|raw| ProjectRegistry::from_toml_str(raw).ok())
+        .unwrap_or_default();
 
     if let Some(ref wdb) = writer_db {
         let initial_meta = order_up_core::digest::FleetInstanceMeta::from_registry(
@@ -681,6 +684,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             wdb.now(),
         );
         if let Err(err) = wdb.sync_fleet_meta(initial_meta).await {
+            initial_projects = None;
             eprintln!("order-up-server: warning: cannot persist fleet metadata: {err}");
         }
     }
@@ -806,37 +810,32 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         let alias = host_alias.clone();
         let pub_url = public_url.clone();
         tokio::spawn(async move {
-            let mut last_modified = std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok());
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
+            let mut applied = initial_projects;
             loop {
-                tokio::select! {
-                    () = token.cancelled() => break,
-                    _ = interval.tick() => {
-                        let next_modified = std::fs::metadata(&path)
-                            .ok()
-                            .and_then(|m| m.modified().ok());
-                        if next_modified.is_some() && next_modified != last_modified {
-                            if let Some(reg) = std::fs::read_to_string(&path)
-                                .ok()
-                                .and_then(|raw| ProjectRegistry::from_toml_str(&raw).ok())
-                            {
-                                let meta = order_up_core::digest::FleetInstanceMeta::from_registry(
-                                    &reg,
-                                    owner.as_deref(),
-                                    alias.as_deref(),
-                                    pub_url.as_deref(),
-                                    wdb.now(),
-                                );
-                                if wdb.sync_fleet_meta(meta).await.is_ok() {
-                                    last_modified = next_modified;
-                                }
+                // Subscribe before reading, including on startup. Atomic renames
+                // can preserve mtimes, so compare the actual registry bytes.
+                let changes = project_watch::arm(&path);
+                if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+                    if applied.as_ref() != Some(&raw) {
+                        if let Ok(reg) = ProjectRegistry::from_toml_str(&raw) {
+                            let meta = order_up_core::digest::FleetInstanceMeta::from_registry(
+                                &reg,
+                                owner.as_deref(),
+                                alias.as_deref(),
+                                pub_url.as_deref(),
+                                wdb.now(),
+                            );
+                            if wdb.sync_fleet_meta(meta).await.is_ok() {
+                                applied = Some(raw);
                             }
                         }
                     }
+                }
+                tokio::select! {
+                    () = token.cancelled() => break,
+                    () = changes => {}
+                    // Reconcile after missed events, failed writes or absent mounts.
+                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
             }
         });

@@ -1037,7 +1037,10 @@ fn run_with_timeout(
                 timed_out = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            order_up_gate::wait_for_child_exit(
+                [child.id()],
+                timeout.saturating_sub(start.elapsed()),
+            );
         }
     }
     let out = child.wait_with_output()?;

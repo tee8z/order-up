@@ -337,7 +337,10 @@ fn supervise(
     let cgroup_dir = cfg.payload_unit.as_deref().map(user_app_cgroup_dir);
     let mut log_follower = RedirectedLogFollower::new(started_sys);
 
-    let mut last_marker_check = started - Duration::from_secs(1);
+    let mut events = crate::events::Events::child(&child);
+    if let Some(dir) = marker.and_then(Path::parent) {
+        events.watch(dir);
+    }
     let mut last_log_poll = started;
     let mut last_hung_check = started;
 
@@ -371,19 +374,16 @@ fn supervise(
         }
         let now = Instant::now();
         if let Some(marker_path) = marker
-            && now.saturating_duration_since(last_marker_check) >= Duration::from_millis(200)
+            && marker_path.exists()
         {
-            last_marker_check = now;
-            if marker_path.exists() {
-                let _ = std::fs::remove_file(marker_path);
-                stop_supervised(
-                    &mut child,
-                    cfg.payload_unit.as_deref(),
-                    own_pgroup,
-                    Duration::from_secs(30),
-                );
-                break RunOutcome::Bumped;
-            }
+            let _ = std::fs::remove_file(marker_path);
+            stop_supervised(
+                &mut child,
+                cfg.payload_unit.as_deref(),
+                own_pgroup,
+                Duration::from_secs(30),
+            );
+            break RunOutcome::Bumped;
         }
         if let Some(limit) = cfg.wall_timeout
             && now.saturating_duration_since(started) >= limit
@@ -452,7 +452,14 @@ fn supervise(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let mut next = sampled + Duration::from_secs(1);
+        if cfg.hung_test_timeout.is_some() {
+            next = next.min(last_hung_check + Duration::from_millis(250));
+        }
+        if let Some(timeout) = cfg.wall_timeout {
+            next = next.min(started.checked_add(timeout).unwrap_or(next));
+        }
+        events.wait(next.saturating_duration_since(Instant::now()));
     };
 
     if let Some((rx, handle)) = stdout_done {
@@ -512,7 +519,10 @@ fn run_inherited(
         .spawn()
         .with_context(|| format!("spawning {}", argv[0]))?;
 
-    let mut last_marker_check = Instant::now() - Duration::from_secs(1);
+    let mut events = crate::events::Events::child(&child);
+    if let Some(dir) = marker.and_then(Path::parent) {
+        events.watch(dir);
+    }
     loop {
         if STOPPING.load(Ordering::SeqCst) {
             terminate_child(&mut child, Duration::from_secs(5), false);
@@ -525,16 +535,13 @@ fn run_inherited(
             return Ok(RunOutcome::Exit(code));
         }
         if let Some(marker_path) = marker
-            && last_marker_check.elapsed() >= Duration::from_millis(200)
+            && marker_path.exists()
         {
-            last_marker_check = Instant::now();
-            if marker_path.exists() {
-                let _ = std::fs::remove_file(marker_path);
-                terminate_child(&mut child, Duration::from_secs(30), false);
-                return Ok(RunOutcome::Bumped);
-            }
+            let _ = std::fs::remove_file(marker_path);
+            terminate_child(&mut child, Duration::from_secs(30), false);
+            return Ok(RunOutcome::Bumped);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        events.wait(Duration::from_secs(1));
     }
 }
 
@@ -602,12 +609,13 @@ fn terminate_child(child: &mut std::process::Child, grace: Duration, own_pgroup:
     unsafe {
         libc::kill(target, libc::SIGTERM);
     }
+    let events = crate::events::Events::child(child);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        events.wait(deadline.saturating_duration_since(Instant::now()));
     }
     if own_pgroup {
         // SAFETY: sending SIGKILL to the process group we created via `setpgid(0, 0)`.
@@ -831,7 +839,7 @@ fn value_display(v: Option<&Value>) -> String {
 struct GateArgs {
     project: Option<String>,
     memory_gb: Option<i64>,
-    jobs: i64,
+    jobs: Option<i64>,
     exclusive: bool,
     background: bool,
     isolated: bool,
@@ -866,10 +874,7 @@ fn print_gate_help() {
 }
 
 fn parse_gate_args(args: &[String]) -> std::result::Result<GateArgs, ParseError> {
-    let mut parsed = GateArgs {
-        jobs: 4,
-        ..Default::default()
-    };
+    let mut parsed = GateArgs::default();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -909,9 +914,10 @@ fn parse_gate_args(args: &[String]) -> std::result::Result<GateArgs, ParseError>
             }
             "--jobs" => {
                 let raw = next_val(&mut i)?;
-                parsed.jobs = raw
-                    .parse::<i64>()
-                    .map_err(|_| ParseError::Usage(format!("Invalid --jobs value: {raw}")))?;
+                parsed.jobs = Some(
+                    raw.parse::<i64>()
+                        .map_err(|_| ParseError::Usage(format!("Invalid --jobs value: {raw}")))?,
+                );
             }
             "--exclusive" => parsed.exclusive = true,
             "--background" => parsed.background = true,
@@ -984,7 +990,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
         .filter(|s| !s.is_empty());
     if args.command.is_empty()
         || project_trimmed.is_none()
-        || args.jobs < 1
+        || args.jobs.is_some_and(|n| n < 1)
         || args.memory_gb.is_some_and(|m| m < 1)
     {
         return Ok(GateExit::UsageError(
@@ -1023,15 +1029,22 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
         .memory_gb
         .map(|m| (m as usize).min(pool_mem))
         .unwrap_or(pool_mem);
-    let jobs = (args.jobs as usize).min(cores);
-    let stage = if let Some(mem_gb) = args.memory_gb {
-        StageContract {
-            mem_per_shard_gb: Some(mem_gb as usize),
-            jobs_per_shard: Some(jobs),
-            ..Default::default()
-        }
-    } else {
-        StageContract::default()
+    let jobs = args
+        .jobs
+        .map(|n| (n as usize).min(cores))
+        .unwrap_or_else(|| {
+            let budget = if args.exclusive {
+                pool_mem
+            } else {
+                args.memory_gb
+                    .map_or(crate::slots::DEFAULT_UNMEASURED_MEMORY_GB, |m| m as usize)
+            };
+            crate::slots::default_jobs(cores, pool_mem, budget)
+        });
+    let stage = StageContract {
+        mem_per_shard_gb: args.memory_gb.map(|m| m as usize),
+        jobs_per_shard: Some(jobs),
+        ..Default::default()
     };
     // `--exclusive` is opt-in; unmeasured commands share the host by live RAM.
     let ordinary = !args.exclusive;
@@ -1178,6 +1191,8 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
             queued_fields.insert("project".to_string(), Value::String(project.clone()));
             history::record(&home, "queued", &owner_unit, queued_fields);
 
+            let mut changes = crate::events::Events::default();
+            changes.watch(&home.join(POOL_DIR));
             let mut asked = false;
             let mut reason: Option<String> = None;
 
@@ -1210,7 +1225,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                             f.insert("reason".to_string(), Value::String(msg));
                             history::record(&home, "waiting", &owner_unit, f);
                         }
-                        sleep_interruptible(Duration::from_secs(1));
+                        changes.wait(Duration::from_secs(1));
                         continue;
                     }
                     Err(AdmitError::Blocked(msg)) => {
@@ -1220,7 +1235,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                             f.insert("reason".to_string(), Value::String(msg));
                             history::record(&home, "waiting", &owner_unit, f);
                         }
-                        sleep_interruptible(Duration::from_secs(1));
+                        changes.wait(Duration::from_secs(1));
                         continue;
                     }
                     Err(AdmitError::Fatal(err)) => return Err(err),
@@ -1413,14 +1428,6 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
             Err(err)
         }
         other => other,
-    }
-}
-
-fn sleep_interruptible(duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline && !STOPPING.load(Ordering::SeqCst) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
 }
 

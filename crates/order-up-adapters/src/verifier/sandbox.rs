@@ -1028,7 +1028,8 @@ impl RemoteSandboxVerifier {
             let mut previous: Option<(SandboxPlacement, i64)> = None;
             let mut provisioned = false;
             loop {
-                match self.backend.poll_verifier(&handle).await {
+                let mut cursor = crate::cluster::VerifierCursor::default();
+                match self.backend.observe_verifier(&handle, &mut cursor).await {
                     Ok(SandboxPoll::Finished(result)) => return Ok(result),
                     Err(err @ AdapterError::SandboxLost(_)) => return Err(err),
                     Ok(SandboxPoll::Active(placement)) => {
@@ -1062,7 +1063,25 @@ impl RemoteSandboxVerifier {
                     }
                     Err(_) => {}
                 }
-                tokio::time::sleep(limits.poll_interval.max(Duration::from_secs(1))).await;
+                let retry = limits.poll_interval.max(Duration::from_secs(1));
+                let now = now_ns();
+                let mut next = previous.as_ref().map_or(retry, |(_, last)| {
+                    let due = last.saturating_add(PLACEMENT_REFRESH_NS);
+                    Duration::from_nanos(due.saturating_sub(now).max(0) as u64)
+                });
+                if !provisioned {
+                    next = next.min(Duration::from_nanos(
+                        provision_by.saturating_sub(now).max(0) as u64,
+                    ));
+                }
+                // An overdue observation can fail to persist. Back off instead
+                // of spinning until the journal or API recovers.
+                if next.is_zero() {
+                    next = retry;
+                }
+                self.backend
+                    .wait_for_change(&handle, cursor, retry, next)
+                    .await;
             }
         };
         let result = tokio::select! {
