@@ -223,6 +223,10 @@ To eliminate the in-cluster `buzz-job-receiver` sidecar and relay bind round-tri
 | `ingest_url` | Yes (for direct mode) | Direct `POST /api/v1/job-events` endpoint URL sent to the sandbox. |
 | `developer` | No | Developer identifier sent to `POST /v1/jobs/start`. Defaults to `owner`. |
 | `isolated` | No | Defaults to `true`. Instructs isolated sandboxes to use `buzz-job-git`. |
+| `key_file`, `state_dir` | No | Omit both (the default) to start direct jobs without Nostr `ScopeGrant` signing. Set both only to opt into signed launch scopes through `buzz-job-receiver issue`. |
+
+Direct mode does not need `receiver_cli_path`, `relay_url`, `manager_pubkey`, `chat_owner_pubkey`, or `namespace`.
+The manager bearer token and the scoped `ingest_token` authenticate every launch.
 
 When `sandbox_manager_url` is set, Order Up executes this direct flow:
 
@@ -315,6 +319,12 @@ When quota is full, the pipeline requeues the same attempt with a retry deadline
 
 For branch protection set `status_context` on the target in `projects.toml`. Give only the controller a `GITHUB_TOKEN` with commit status write permission.
 Require that context on the branch. Leave `github_write_enabled` off for a read-only controller that records receipts without publishing statuses.
+
+### Cluster pre-flight admission
+
+The controller samples namespace capacity before each coding start, but the verdict is advisory by default.
+Starts proceed when the snapshot looks saturated, stale, or slow to provision. The resulting `Pending` pod drives the Cluster Autoscaler, and Kubernetes `ResourceQuota` admission stays authoritative.
+To hold coding starts on the pre-flight verdict instead, set `cluster.enforce_preflight_quota = true`.
 
 ### Compare quota decisions
 

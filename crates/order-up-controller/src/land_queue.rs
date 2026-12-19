@@ -7,7 +7,7 @@
 //!   verifies the exact rebased SHA through the credential-free `order-up-verifier`
 //!   (scoped `quick` + `verification`), posts the required commit status, waits for
 //!   GitHub checks, and merges via the normal branch-protected merge API (never `--admin`).
-//! - Optional small-batch mode (`land_batch_size` 2..=4) stacks consecutive queued PRs
+//! - Optional small-batch mode (`land_batch_size` >= 2) stacks consecutive queued PRs
 //!   for one verification run and automatically falls back via binary bisection on failure.
 //! - Dequeues cleanly with structured `reason` + `failing_checks` if a PR receives new
 //!   commits after queueing ("stop pushing once queued"), hits a rebase conflict, fails
@@ -102,9 +102,6 @@ const DEQUEUED_RECONCILE_LIMIT: i64 = 20;
 const DEQUEUED_RECONCILE_MIN_AGE_SECS: i64 = 60;
 const DEQUEUED_RECONCILE_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
 const DEQUEUED_RECONCILE_COOLDOWN: Duration = Duration::from_secs(300);
-
-/// Maximum number of distinct repositories that may run landing tasks concurrently.
-pub const MAX_CONCURRENT_LAND_REPOS: usize = 3;
 
 /// One repository's queued landing work (one or more enrolled targets referencing the same
 /// canonical repository, executed sequentially within the repository task).
@@ -407,8 +404,8 @@ pub async fn run_repository_land_work(
     repo_report
 }
 
-/// Process at most one active landing operation per enrolled repository, running distinct
-/// repositories concurrently up to [`MAX_CONCURRENT_LAND_REPOS`].
+/// Process at most one active landing operation per enrolled repository, running every
+/// distinct repository concurrently (per-repository target-branch serialization stays intact).
 pub async fn process_land_queue_tick(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
@@ -422,7 +419,6 @@ pub async fn process_land_queue_tick(
         return Ok(report);
     }
 
-    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LAND_REPOS));
     let mut join_set = tokio::task::JoinSet::new();
     for work in work_items {
         if cancel.is_cancelled() {
@@ -431,15 +427,10 @@ pub async fn process_land_queue_tick(
         let deps_c = deps.clone();
         let registry_c = registry.clone();
         let cancel_c = cancel.clone();
-        let sem_c = Arc::clone(&sem);
         join_set.spawn(async move {
-            let permit = tokio::select! {
-                _ = cancel_c.cancelled() => return LandQueueTickReport::default(),
-                permit = sem_c.acquire_owned() => permit,
-            };
-            let Ok(_permit) = permit else {
+            if cancel_c.is_cancelled() {
                 return LandQueueTickReport::default();
-            };
+            }
             run_repository_land_work(&deps_c, &registry_c, work, cancel_c).await
         });
     }
@@ -735,8 +726,8 @@ async fn process_target_land_queue(
         }
     }
 
-    // 4. Optional speculative parallel landing lanes (opt-in for Kubernetes / high-capacity
-    //    hosts via `land_speculative_lanes` 2..=8; defaults to 1 on single-host builders).
+    // 4. Optional speculative parallel landing lanes (`land_speculative_lanes` >= 2, no upper
+    //    ceiling; defaults to 4 in remote mode and 1 on single-host builders).
     //    Resumed stack children (`stack_base`) never join batches or trains: they land
     //    serially so their stack boundary is handled by the single-entry path.
     let plannable = plannable_entries(&entries);
@@ -745,7 +736,7 @@ async fn process_target_land_queue(
     let spec_lanes = if named_check {
         1
     } else {
-        deps.config.land_speculative_lanes.clamp(1, 8)
+        deps.config.land_speculative_lanes.max(1)
     };
     if spec_lanes >= 2 {
         let train_indices = plan_speculative_train(&plannable, spec_lanes);
@@ -793,11 +784,11 @@ async fn process_target_land_queue(
         }
     }
 
-    // 5. Plan next serial entry or optional small batch (batch_size 1..=4).
+    // 5. Plan next serial entry or optional small batch (batch_size >= 1, no upper ceiling).
     let batch_size = if named_check {
         1
     } else {
-        deps.config.land_batch_size.clamp(1, 4)
+        deps.config.land_batch_size.max(1)
     };
     let batch_indices = plan_land_batch(&plannable, batch_size);
     if batch_indices.is_empty() {
@@ -2996,7 +2987,7 @@ async fn return_batch_remainder_to_queued(
     Ok(())
 }
 
-/// Optional small-batch landing (`land_batch_size` 2..=4): stacks multiple queued PRs
+/// Optional small-batch landing (`land_batch_size` >= 2): stacks multiple queued PRs
 /// onto latest base, verifies the combined tip ONCE, lands all verified PRs in order
 /// (re-checking base tree, candidate tree, policy hash, and PR head before each merge,
 /// including across GitHub squash-merges), and bisects via `bisect_batch` if the
@@ -5995,7 +5986,7 @@ struct PreparedSpeculativeLane {
     _guard: WorkDirGuard,
 }
 
-/// Opt-in speculative parallel landing lanes (`land_speculative_lanes` 2..=8, designed
+/// Opt-in speculative parallel landing lanes (`land_speculative_lanes` >= 2, designed
 /// for Kubernetes or high-capacity multi-node hosts).
 ///
 /// Builds cumulative stacks (`base + PR_0`, `base + PR_0 + PR_1`, ..., `base + PR_0..PR_{N-1}`),

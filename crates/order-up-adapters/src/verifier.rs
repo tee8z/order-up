@@ -47,12 +47,75 @@ pub const DEFAULT_SYSTEMD_RUN_BIN: &str = "/run/current-system/sw/bin/systemd-ru
 pub const DEFAULT_SYSTEMCTL_BIN: &str = "/run/current-system/sw/bin/systemctl";
 pub const DEFAULT_GATE_CLEANUP_BIN: &str = "/run/current-system/sw/bin/lab-gate-cleanup";
 pub const VERIFIER_SYSTEMD_SLICE: &str = "app.slice";
-/// Memory ceilings applied to transient verifier units in `app.slice` so builds
-/// run outside `order-up-server.service`'s tight 512 MiB cap while staying well
-/// below host exhaustion.
+/// Floor and fallback memory ceilings for transient verifier units in `app.slice`.
+/// The live ceilings scale with host RAM (see [`VerifierMemoryLimits`]); these
+/// values apply when `/proc/meminfo` is unreadable or the host is small.
 pub const VERIFIER_UNIT_MEMORY_HIGH: &str = "16G";
 pub const VERIFIER_UNIT_MEMORY_MAX: &str = "20G";
 pub const VERIFIER_UNIT_MEMORY_SWAP_MAX: &str = "4G";
+/// RAM (GiB) always left to the OS, Paseo, and host services above a verifier unit.
+pub const VERIFIER_HOST_OS_FLOOR_GIB: u64 = 3;
+/// `MemoryHigh` as a percentage of the scaled `MemoryMax`.
+pub const VERIFIER_MEMORY_HIGH_PERCENT: u64 = 85;
+
+/// `MemoryHigh` / `MemoryMax` (GiB) for a transient verifier unit.
+///
+/// `MemoryMax` is host `MemTotal` minus [`VERIFIER_HOST_OS_FLOOR_GIB`], and
+/// `MemoryHigh` is [`VERIFIER_MEMORY_HIGH_PERCENT`] of that. Both never drop
+/// below the 16G / 20G floor, which is also the fallback when RAM is unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifierMemoryLimits {
+    pub high_gib: u64,
+    pub max_gib: u64,
+}
+
+impl VerifierMemoryLimits {
+    /// The 16G / 20G floor and fallback.
+    pub const FALLBACK: Self = Self {
+        high_gib: 16,
+        max_gib: 20,
+    };
+
+    /// Scale from host `MemTotal` in KiB (`None` or `0` means unreadable).
+    pub fn from_host_total_kib(total_kib: Option<u64>) -> Self {
+        let Some(kib) = total_kib.filter(|kib| *kib > 0) else {
+            return Self::FALLBACK;
+        };
+        let max_gib = (kib / (1024 * 1024)).saturating_sub(VERIFIER_HOST_OS_FLOOR_GIB);
+        if max_gib <= Self::FALLBACK.max_gib {
+            return Self::FALLBACK;
+        }
+        let high_gib = (max_gib * VERIFIER_MEMORY_HIGH_PERCENT / 100).max(Self::FALLBACK.high_gib);
+        Self { high_gib, max_gib }
+    }
+
+    /// Scale from `/proc/meminfo` content.
+    pub fn from_meminfo(meminfo: &str) -> Self {
+        let total_kib = meminfo.lines().find_map(|line| {
+            line.strip_prefix("MemTotal:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        });
+        Self::from_host_total_kib(total_kib)
+    }
+
+    /// Read the live host's `/proc/meminfo`.
+    pub fn detect() -> Self {
+        std::fs::read_to_string("/proc/meminfo")
+            .map(|text| Self::from_meminfo(&text))
+            .unwrap_or(Self::FALLBACK)
+    }
+
+    pub fn memory_high(&self) -> String {
+        format!("{}G", self.high_gib)
+    }
+
+    pub fn memory_max(&self) -> String {
+        format!("{}G", self.max_gib)
+    }
+}
 /// Grace added on top of `VerifierLimits::timeout` for systemd's `RuntimeMaxSec` backstop.
 pub const VERIFIER_RUNTIME_BACKSTOP_GRACE_SECS: u64 = 30;
 pub const BROWSER_STAGE_NAME: &str = "order-up-ui-acceptance";
@@ -129,6 +192,7 @@ struct SystemdWrapperEnv<'a> {
     gate_cleanup_bin: Option<&'a str>,
     manager_reachable: bool,
     supervising_service: Option<&'a str>,
+    memory: VerifierMemoryLimits,
 }
 
 /// Generate a unique transient unit name matching `lab-gate-cleanup`'s required
@@ -335,9 +399,9 @@ fn wrap_verifier_argv_with(
     wrapped.push("-p".to_string());
     wrapped.push("MemoryAccounting=yes".to_string());
     wrapped.push("-p".to_string());
-    wrapped.push(format!("MemoryHigh={VERIFIER_UNIT_MEMORY_HIGH}"));
+    wrapped.push(format!("MemoryHigh={}", env.memory.memory_high()));
     wrapped.push("-p".to_string());
-    wrapped.push(format!("MemoryMax={VERIFIER_UNIT_MEMORY_MAX}"));
+    wrapped.push(format!("MemoryMax={}", env.memory.memory_max()));
     wrapped.push("-p".to_string());
     wrapped.push(format!("MemorySwapMax={VERIFIER_UNIT_MEMORY_SWAP_MAX}"));
     wrapped.push("-p".to_string());
@@ -430,6 +494,7 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
             gate_cleanup_bin: Some(&gate_cleanup_bin),
             manager_reachable,
             supervising_service: supervising_service.as_deref(),
+            memory: VerifierMemoryLimits::detect(),
         },
         timeout,
         next_verifier_unit_name,
@@ -3373,7 +3438,65 @@ mod systemd_slice_tests {
             gate_cleanup_bin: Some(RESOLVED_CLEANUP_BIN),
             manager_reachable: true,
             supervising_service,
+            memory: VerifierMemoryLimits::FALLBACK,
         }
+    }
+
+    #[test]
+    fn verifier_memory_limits_scale_with_host_ram_above_the_floor() {
+        const GIB_KIB: u64 = 1024 * 1024;
+        // Unreadable RAM keeps the 16G / 20G fallback.
+        assert_eq!(
+            VerifierMemoryLimits::from_host_total_kib(None),
+            VerifierMemoryLimits::FALLBACK
+        );
+        assert_eq!(
+            VerifierMemoryLimits::from_meminfo("garbage"),
+            VerifierMemoryLimits::FALLBACK
+        );
+        // Small hosts never drop below the floor.
+        assert_eq!(
+            VerifierMemoryLimits::from_host_total_kib(Some(16 * GIB_KIB)),
+            VerifierMemoryLimits::FALLBACK
+        );
+        // A 31 GiB builder: MemoryMax = 31 - 3 = 28G, MemoryHigh = 85% = 23G.
+        let builder = VerifierMemoryLimits::from_meminfo(
+            "MemTotal:       32545708 kB\nMemAvailable:   20000000 kB\n",
+        );
+        assert_eq!(
+            builder,
+            VerifierMemoryLimits {
+                high_gib: 23,
+                max_gib: 28
+            }
+        );
+        assert_eq!(builder.memory_high(), "23G");
+        assert_eq!(builder.memory_max(), "28G");
+        // A 128 GiB host scales well past the old 20G cap.
+        let big = VerifierMemoryLimits::from_host_total_kib(Some(128 * GIB_KIB));
+        assert_eq!(big.max_gib, 125);
+        assert_eq!(big.high_gib, 106);
+        assert!(big.high_gib < big.max_gib);
+    }
+
+    #[test]
+    fn wrapper_applies_scaled_memory_ceilings() {
+        let argv = default_sudo_argv();
+        let inv = wrap_verifier_argv_with(
+            &argv,
+            SystemdWrapperEnv {
+                memory: VerifierMemoryLimits {
+                    high_gib: 23,
+                    max_gib: 28,
+                },
+                ..ready_env(None)
+            },
+            Duration::from_secs(60),
+            || "lab-gate-verifier-scaled.service".to_string(),
+        );
+        assert!(inv.argv.iter().any(|a| a == "MemoryHigh=23G"));
+        assert!(inv.argv.iter().any(|a| a == "MemoryMax=28G"));
+        assert!(!inv.argv.iter().any(|a| a == "MemoryMax=20G"));
     }
 
     #[test]

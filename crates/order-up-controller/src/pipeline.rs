@@ -451,6 +451,8 @@ pub(crate) fn diff_contains_conflict_markers(diff_text: &str) -> bool {
 
 const CODER_EVENT_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const CODER_PERIODIC_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
+/// Short backoff for a coder whose subscription is reserved by another thread.
+const SUBSCRIPTION_BUSY_COOLDOWN_SECS: u64 = 10 * 60;
 
 fn coder_event_poll_tracker() -> &'static Mutex<HashMap<(String, i64), Instant>> {
     static TRACKER: OnceLock<Mutex<HashMap<(String, i64), Instant>>> = OnceLock::new();
@@ -1454,6 +1456,44 @@ impl PipelineContext {
             .filter(order_up_adapters::paseo::ProviderInfo::is_available)
             .map(|p| p.provider)
             .collect())
+    }
+
+    /// Handle a coder that could not start because its subscription is reserved
+    /// elsewhere (`subscription_busy`): place `provider` on a short cooldown and,
+    /// when another coding provider can be selected, queue a bounded automatic
+    /// retry on it. Returns `false` (caller escalates to `needs_you`) only when no
+    /// alternate provider exists or the recovery budget is exhausted.
+    async fn fail_over_subscription_busy(&self, run: &RunRow, provider: &str) -> bool {
+        let policy = self.config.load_agent_policy();
+        let now_unix = self.db.now().unix_timestamp() as f64;
+        let stored_prefs = self.db.setting_value("agents").await.ok().flatten();
+        let prefs = policy.effective_preferences(stored_prefs.as_ref());
+        let Ok(available) = self.available_providers().await else {
+            return false;
+        };
+        let mut cooldowns = self.active_cooldowns(&policy, now_unix).await;
+        cooldowns.insert(provider.to_owned());
+        let alternate = match policy.select_coder(&prefs, &available, &cooldowns) {
+            Ok(actor) if actor.provider != provider => actor.provider,
+            _ => return false,
+        };
+        // Only sideline the busy provider when another one can take the retry, so a
+        // single-provider install is never locked out of its own subscription.
+        let until = now_unix + SUBSCRIPTION_BUSY_COOLDOWN_SECS as f64;
+        if let Err(err) = self
+            .db
+            .set_provider_cooldown(provider.to_owned(), "subscription_busy".to_owned(), until)
+            .await
+        {
+            tracing::warn!(run_id = %run.id, provider, %err, "failed to record subscription_busy cooldown");
+            return false;
+        }
+        let detail = format!(
+            "{provider} subscription is reserved by another thread; retrying on {alternate} ({provider} cooling down for {}m).",
+            SUBSCRIPTION_BUSY_COOLDOWN_SECS / 60
+        );
+        self.try_auto_recover_coder(run, "provider_cooldown", None, &detail)
+            .await
     }
 
     /// Controller-triggered cross-provider retry diagnosis (`LAB-124`).
@@ -2501,7 +2541,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         },
                         env: BTreeMap::new(),
                     };
-                    if !je.key_file.as_os_str().is_empty() {
+                    // Direct HTTP jobs authenticate via the manager bearer token and the
+                    // scoped ingest token; Nostr grant signing is opt-in only.
+                    if je.signs_direct_jobs() {
                         order_up_adapters::buzz::sign_direct_job(
                             self.runner.as_ref(),
                             &crate::job_events::expand_job_events_config(je),
@@ -2815,9 +2857,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     Some("subscription_busy".to_owned()),
                 )
                 .await?;
+            if self
+                .fail_over_subscription_busy(run, &session.provider)
+                .await
+            {
+                return Ok(());
+            }
             self.db.record_run_event(RecordRunEventRequest {
                 run_id: run.id.clone(), stage: "needs_you".to_owned(),
-                summary: format!("{} did not start. Another thread reserved the Claude subscription. Wait for it to finish or select a different provider.", session.provider),
+                summary: format!("{} did not start. Another thread reserved the Claude subscription and no alternate coding provider is available. Wait for it to finish or select a different provider.", session.provider),
                 stamp: None, notice: Some("subscription_busy".to_owned()), emit_outbox: true,
             }).await?;
             return Ok(());
@@ -8416,22 +8464,57 @@ impl SupervisedTask {
     }
 }
 
+/// Per-run lanes: distinct runs execute concurrently; `owns(run_id)` prevents
+/// duplicate dispatch on the same run.
+const PER_RUN_LANES: [&str; 3] = ["verification", "review", "publication"];
+
 /// Supervised Tokio worker lanes replacing Python's `ThreadPoolExecutor` (`StepSupervisor`).
+///
+/// `verification`, `review`, and `publication` steps are keyed per run
+/// (`<lane>:<run_id>`) so distinct runs proceed in parallel; host memory (via
+/// `lab-gate`) and cluster autoscaling bound real throughput. An explicit
+/// `max_verification_workers` still opts into a verification cap.
 pub struct StepSupervisor {
     coding_jobs: BTreeMap<String, SupervisedTask>,
     lane_jobs: BTreeMap<String, SupervisedTask>,
-    max_verification_workers: usize,
-    last_publication: Option<String>,
+    max_verification_workers: Option<usize>,
+}
+
+impl Default for StepSupervisor {
+    fn default() -> Self {
+        Self::unlimited()
+    }
 }
 
 impl StepSupervisor {
-    pub fn new(max_verification_workers: usize) -> Self {
+    /// `None` = unlimited concurrent verification steps; `Some(n)` caps them at `n.max(1)`.
+    pub fn new(max_verification_workers: Option<usize>) -> Self {
         Self {
             coding_jobs: BTreeMap::new(),
             lane_jobs: BTreeMap::new(),
-            max_verification_workers: max_verification_workers.max(1),
-            last_publication: None,
+            max_verification_workers: max_verification_workers.map(|n| n.max(1)),
         }
+    }
+
+    /// Supervisor without any software concurrency cap.
+    pub fn unlimited() -> Self {
+        Self::new(None)
+    }
+
+    fn lane_key(lane: &str, run_id: &str) -> String {
+        if PER_RUN_LANES.contains(&lane) {
+            format!("{lane}:{run_id}")
+        } else {
+            lane.to_owned()
+        }
+    }
+
+    fn active_in_lane(&self, lane: &str) -> usize {
+        let prefix = format!("{lane}:");
+        self.lane_jobs
+            .iter()
+            .filter(|(k, task)| k.starts_with(&prefix) && !task.is_done())
+            .count()
     }
 
     pub fn reap(&mut self) {
@@ -8466,35 +8549,22 @@ impl StepSupervisor {
                 .any(|task| !task.is_done() && task.run_id.as_deref() == Some(run_id))
     }
 
+    /// Whether `lane` refuses new work. Per-run lanes never block distinct runs, except
+    /// `verification` when an explicit `max_verification_workers` cap is reached.
     pub fn busy(&self, lane: &str) -> bool {
         if lane == "verification" {
-            self.lane_jobs
-                .iter()
-                .filter(|(k, task)| k.starts_with("verification:") && !task.is_done())
-                .count()
-                >= self.max_verification_workers
+            self.max_verification_workers
+                .is_some_and(|cap| self.active_in_lane(lane) >= cap)
+        } else if PER_RUN_LANES.contains(&lane) {
+            false
         } else {
             self.lane_jobs.get(lane).is_some_and(|task| !task.is_done())
         }
     }
 
-    pub fn next_publication(&self, pending: &[RunRow]) -> Option<String> {
-        let ids: Vec<&str> = pending
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.stage.as_str(),
-                    "publish_queued" | "publication_attention" | "publication_retry" | "publishing"
-                )
-            })
-            .map(|r| r.id.as_str())
-            .collect();
-        if let Some(ref last) = self.last_publication {
-            if let Some(idx) = ids.iter().position(|&id| id == last) {
-                return Some(ids[(idx + 1) % ids.len()].to_owned());
-            }
-        }
-        ids.first().map(|s| (*s).to_owned())
+    /// Number of active (not yet finished) steps in a per-run lane.
+    pub fn active_lane_steps(&self, lane: &str) -> usize {
+        self.active_in_lane(lane)
     }
 
     pub fn spawn_coder(&mut self, run: RunRow, ctx: PipelineContext, cancel: CancellationToken) {
@@ -8535,18 +8605,11 @@ impl StepSupervisor {
         if self.busy(lane) || self.owns(&run.id) {
             return false;
         }
-        let key = if lane == "verification" {
-            format!("verification:{}", run.target_id)
-        } else {
-            lane.to_owned()
-        };
+        let key = Self::lane_key(lane, &run.id);
         if self.lane_jobs.get(&key).is_some_and(|task| !task.is_done()) {
             return false;
         }
         let run_id = run.id.clone();
-        if lane == "publication" {
-            self.last_publication = Some(run_id.clone());
-        }
         let done = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::clone(&done);
         let wake = Arc::clone(&ctx.wake);
@@ -8714,6 +8777,59 @@ fn is_github_read_only_err(err: &order_up_adapters::AdapterError) -> bool {
 mod tests {
     use super::*;
 
+    fn park_lane(sup: &mut StepSupervisor, lane: &str, run_id: &str) {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        sup.lane_jobs.insert(
+            StepSupervisor::lane_key(lane, run_id),
+            SupervisedTask {
+                run_id: Some(run_id.to_owned()),
+                done: Arc::new(AtomicBool::new(false)),
+                handle,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn step_supervisor_runs_distinct_reviews_publications_and_verifications_in_parallel() {
+        let mut sup = StepSupervisor::unlimited();
+        for lane in ["verification", "review", "publication"] {
+            for n in 0..5 {
+                assert!(!sup.busy(lane), "{lane} must never block a distinct run");
+                park_lane(&mut sup, lane, &format!("{lane}-run-{n}"));
+            }
+            assert_eq!(sup.active_lane_steps(lane), 5);
+            assert!(!sup.busy(lane));
+        }
+        // The same run is never dispatched twice, whatever the lane.
+        assert!(sup.owns("review-run-3"));
+        assert!(sup.owns("publication-run-0"));
+        assert!(!sup.owns("unrelated-run"));
+        assert_eq!(sup.owned_run_ids().len(), 15);
+
+        // An explicit verification cap still opts in.
+        let mut capped = StepSupervisor::new(Some(2));
+        park_lane(&mut capped, "verification", "a");
+        assert!(!capped.busy("verification"));
+        park_lane(&mut capped, "verification", "b");
+        assert!(capped.busy("verification"));
+        // ...without throttling reviews or publications.
+        park_lane(&mut capped, "review", "c");
+        park_lane(&mut capped, "review", "d");
+        assert!(!capped.busy("review"));
+        assert!(!capped.busy("publication"));
+
+        // Non-run background lanes keep single-slot semantics.
+        let mut bg = StepSupervisor::default();
+        assert!(bg.spawn_background("maintenance", std::future::pending::<()>()));
+        assert!(bg.busy("maintenance"));
+        assert!(!bg.spawn_background("maintenance", async {}));
+
+        for sup in [sup, capped, bg] {
+            for task in sup.lane_jobs.values() {
+                task.handle.abort();
+            }
+        }
+    }
     #[test]
     fn replayed_receipts_never_stand_in_for_missing_witness_evidence() {
         let requested = vec!["math::mul_works".to_owned(), "save_persists".to_owned()];

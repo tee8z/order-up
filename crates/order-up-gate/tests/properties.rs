@@ -11,9 +11,8 @@ use order_up_gate::history::{
     shlex_quote,
 };
 use order_up_gate::slots::{
-    BACKGROUND_JOBS, BACKGROUND_MEMORY_GB, MAX_GATES, MAX_SHARDS, SHARED_MAX_GB, SHARED_MAX_JOBS,
-    SHARED_RESERVE_GB, SMALL_JOBS, SMALL_MEMORY_GB, StageContract, conflicts, fits_shared,
-    fnmatchcase, gate_admission, shape_request, small_request, validate_policy,
+    DEFAULT_UNMEASURED_MEMORY_GB, HostMemory, MAX_SHARDS, OS_FLOOR_GB, StageContract, conflicts,
+    fnmatchcase, gate_admission, reserved_gb, shape_request, validate_policy,
 };
 use order_up_gate::watchdog::{
     HungTestDetector, MAX_TIMEOUT_SECONDS, format_duration, parse_duration_seconds,
@@ -159,29 +158,25 @@ proptest! {
     }
 
     #[test]
-    fn fits_shared_never_violates_pool_limits_or_lane_rules(
-        req in arb_claim(),
-        active in prop::collection::vec(arb_claim(), 0..=4),
+    fn admittable_ram_never_exceeds_live_memory_or_the_ledger(
+        total in 1usize..=256,
+        available_frac in 0usize..=256,
+        released in 0usize..=32,
+        active in prop::collection::vec(arb_claim(), 0..=6),
     ) {
-        if fits_shared(&req, &active) {
-            prop_assert!(active.len() < MAX_GATES);
-            prop_assert_ne!(req["lane"].as_str(), Some("exclusive"));
-            let active_mem: usize = active.iter().map(|i| i["mem_gb"].as_u64().unwrap() as usize).sum();
-            let active_jobs: usize = active.iter().map(|i| i["jobs"].as_u64().unwrap() as usize).sum();
-            let req_mem = req["mem_gb"].as_u64().unwrap() as usize;
-            let req_jobs = req["jobs"].as_u64().unwrap() as usize;
-            prop_assert!(active_mem + req_mem <= SHARED_MAX_GB);
-            prop_assert!(active_jobs + req_jobs <= SHARED_MAX_JOBS);
-
-            let bg_active = active.iter().any(|i| i["lane"].as_str() == Some("background"));
-            if req["lane"].as_str() == Some("background") {
-                prop_assert!(!bg_active);
-            }
-            if req["lane"].as_str() == Some("ordinary") && bg_active {
-                prop_assert!(small_request(&req));
-                prop_assert!(req_mem <= SMALL_MEMORY_GB && req_jobs <= SMALL_JOBS);
-            }
+        let host = HostMemory::fixed(24, total, available_frac.min(total));
+        let admittable = host.admittable_gb(&active, released);
+        let ledger = host.pool_gb().saturating_sub(reserved_gb(&active));
+        prop_assert!(admittable <= ledger);
+        prop_assert!(host.pool_gb() <= total.saturating_sub(OS_FLOOR_GB).max(1));
+        if !active.is_empty() {
+            let live = (host.available_gb + released).saturating_sub(OS_FLOOR_GB);
+            prop_assert!(admittable <= live);
         }
+        // More running claims never grow the headroom.
+        let mut more = active.clone();
+        more.push(claim_map(None, "ordinary", 1, 1, Vec::new()));
+        prop_assert!(host.admittable_gb(&more, released) <= ledger);
     }
 
     #[test]
@@ -215,44 +210,41 @@ proptest! {
     }
 
     #[test]
-    fn small_hosts_never_enable_shared_lanes(
-        cores in 1usize..=32,
-        total_mem in 1usize..=SHARED_RESERVE_GB,
-        req_mem in 1usize..=8,
-        req_jobs in 1usize..=8,
+    fn exclusive_is_opt_in_and_budgets_fit_the_host_pool(
+        cores in 1usize..=64,
+        total_mem in 1usize..=256,
+        req_mem in prop::option::of(1usize..=300),
+        req_jobs in 1usize..=128,
         ordinary in any::<bool>(),
         background in any::<bool>(),
     ) {
         let stage = StageContract {
-            mem_per_shard_gb: Some(req_mem),
+            mem_per_shard_gb: req_mem,
             jobs_per_shard: Some(req_jobs),
             ..Default::default()
         };
+        let pool = total_mem.saturating_sub(OS_FLOOR_GB).max(1);
         let res = gate_admission(&stage, ordinary, background, Some((cores, total_mem)), &[]);
-        if background {
+        if background && req_mem.is_none() {
             prop_assert!(res.is_err());
-        } else {
-            let adm = res.unwrap();
-            prop_assert_eq!(adm["lane"].as_str(), Some("exclusive"));
+            return Ok(());
         }
-    }
-
-    #[test]
-    fn background_admission_rejects_oversized_budgets(
-        req_mem in 1usize..=20,
-        req_jobs in 1usize..=20,
-    ) {
-        let stage = StageContract {
-            mem_per_shard_gb: Some(req_mem),
-            jobs_per_shard: Some(req_jobs),
-            ..Default::default()
-        };
-        let res = gate_admission(&stage, false, true, Some((24, 31)), &[]);
-        if req_mem > BACKGROUND_MEMORY_GB || req_jobs > BACKGROUND_JOBS {
-            prop_assert!(res.is_err());
+        let adm = res.unwrap();
+        let lane = adm["lane"].as_str().unwrap();
+        let mem = adm["mem_gb"].as_u64().unwrap() as usize;
+        let jobs = adm["jobs"].as_u64().unwrap() as usize;
+        prop_assert!(mem <= pool);
+        prop_assert!(jobs <= cores);
+        if background {
+            prop_assert_eq!(lane, "background");
+        } else if ordinary {
+            // Unmeasured or oversized commands never auto-upgrade to exclusive.
+            prop_assert_eq!(lane, "ordinary");
+            let wanted = req_mem.unwrap_or(DEFAULT_UNMEASURED_MEMORY_GB);
+            prop_assert_eq!(mem, wanted.min(pool));
         } else {
-            let adm = res.unwrap();
-            prop_assert_eq!(adm["lane"].as_str(), Some("background"));
+            prop_assert_eq!(lane, "exclusive");
+            prop_assert_eq!(mem, pool);
         }
     }
 

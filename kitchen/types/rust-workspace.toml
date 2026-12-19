@@ -49,6 +49,5 @@ always_on = ["rust-toolchain.toml", "flake.nix", "flake.lock"]
 [stages.flake-check]
 name = "Full Linux flake checks"
 trigger = ["extended", "scheduled", "pre-release"]
-argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
+argv = ["nix", "flake", "check", "--no-update-lock-file", "--print-build-logs"]
 hours = 3
-exclusive = true

@@ -259,7 +259,7 @@ proptest! {
             })
             .collect();
         let planned = plan_land_batch(&entries, batch_size);
-        let expected_len = n.min(batch_size.clamp(1, 4));
+        let expected_len = n.min(batch_size.max(1));
         prop_assert_eq!(planned.len(), expected_len);
         for (pos, idx) in planned.iter().enumerate() {
             prop_assert_eq!(*idx, pos);
@@ -357,7 +357,7 @@ proptest! {
             })
             .collect();
         let planned = plan_speculative_train(&entries, max_lanes);
-        prop_assert_eq!(planned.len(), n.min(max_lanes.clamp(1, 8)));
+        prop_assert_eq!(planned.len(), n.min(max_lanes.max(1)));
         for (pos, &idx) in planned.iter().enumerate() {
             prop_assert_eq!(idx, pos);
         }

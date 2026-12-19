@@ -50,14 +50,16 @@ fn default_auto_merge_exclude_paths() -> Vec<String> {
         .collect()
 }
 
+// `0` means unlimited for every size/throughput cap: branch protection, required CI,
+// independent review, and signed commits stay the real merge gates.
 const fn default_max_files_changed() -> usize {
-    10
+    0
 }
 const fn default_max_loc_changed() -> usize {
-    250
+    0
 }
 const fn default_max_merges_per_hour() -> usize {
-    3
+    0
 }
 const fn default_true() -> bool {
     true
@@ -69,7 +71,8 @@ const fn default_true() -> bool {
 /// required CI and independent review pass (subject to Land Queue + GitHub branch
 /// protection). When `enabled = true`, every configured bound is enforced both at
 /// enrollment and immediately before `merge_pr`; non-qualifying PRs stay Open
-/// (Ready for review) for human merge.
+/// (Ready for review) for human merge. `max_files_changed`, `max_loc_changed`, and
+/// `max_merges_per_hour` default to `0` (unlimited); a positive value opts into a cap.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoMergeBounds {
@@ -115,22 +118,22 @@ impl Default for AutoMergeBounds {
 }
 
 impl AutoMergeBounds {
+    /// `max_files_changed` cap, or `None` when `0` (unlimited).
+    pub fn files_changed_cap(&self) -> Option<usize> {
+        (self.max_files_changed > 0).then_some(self.max_files_changed)
+    }
+
+    /// `max_loc_changed` cap, or `None` when `0` (unlimited).
+    pub fn loc_changed_cap(&self) -> Option<usize> {
+        (self.max_loc_changed > 0).then_some(self.max_loc_changed)
+    }
+
+    /// `max_merges_per_hour` cap, or `None` when `0` (unlimited).
+    pub fn merges_per_hour_cap(&self) -> Option<usize> {
+        (self.max_merges_per_hour > 0).then_some(self.max_merges_per_hour)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.max_files_changed == 0 {
-            return Err(OrderUpError::Config(
-                "auto_bounds.max_files_changed must be at least 1".into(),
-            ));
-        }
-        if self.max_loc_changed == 0 {
-            return Err(OrderUpError::Config(
-                "auto_bounds.max_loc_changed must be at least 1".into(),
-            ));
-        }
-        if self.max_merges_per_hour == 0 {
-            return Err(OrderUpError::Config(
-                "auto_bounds.max_merges_per_hour must be at least 1".into(),
-            ));
-        }
         for pat in &self.exclude_paths {
             if pat.trim().is_empty()
                 || pat.starts_with('/')
@@ -362,9 +365,9 @@ pub struct GitQueueEntry {
 }
 
 /// Select the next batch of consecutive `Queued` plain-Git entries targeting the same
-/// `(target, target_ref)`, capped to `max_batch_size.clamp(1, 4)` (matching `plan_land_batch`).
+/// `(target, target_ref)`, capped to `max_batch_size.max(1)` (matching `plan_land_batch`; no upper ceiling).
 pub fn plan_git_batch(entries: &[GitQueueEntry], max_batch_size: usize) -> Vec<usize> {
-    let cap = max_batch_size.clamp(1, 4);
+    let cap = max_batch_size.max(1);
     let Some(first_idx) = entries
         .iter()
         .position(|e| e.state == GitQueueState::Queued)
@@ -402,7 +405,7 @@ pub fn git_coalesce_decision(
     window_secs: u64,
     now: OffsetDateTime,
 ) -> CoalesceDecision {
-    let cap = max_batch_size.clamp(1, 4);
+    let cap = max_batch_size.max(1);
     let window = window_secs.min(MAX_COALESCE_SECS);
     if cap < 2 || window == 0 {
         return CoalesceDecision::Proceed;
@@ -465,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_git_batch_groups_matching_queued_entries_and_caps_at_4() {
+    fn plan_git_batch_groups_matching_queued_entries_without_upper_cap() {
         let entries = vec![
             sample_git_entry(
                 1,
@@ -519,7 +522,9 @@ mod tests {
         ];
         assert_eq!(plan_git_batch(&entries, 1), vec![0]);
         assert_eq!(plan_git_batch(&entries, 3), vec![0, 2, 4]);
-        assert_eq!(plan_git_batch(&entries, 8), vec![0, 2, 4, 5]);
+        assert_eq!(plan_git_batch(&entries, 0), vec![0]);
+        assert_eq!(plan_git_batch(&entries, 4), vec![0, 2, 4, 5]);
+        assert_eq!(plan_git_batch(&entries, 8), vec![0, 2, 4, 5, 6]);
     }
 
     #[test]

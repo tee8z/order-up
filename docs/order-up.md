@@ -48,7 +48,7 @@ Targets with `merge = "approval"` wait for an enrolled approver before queuing.
 When `auto_bounds` is omitted or `enabled = false`, a target with `merge = "review"` can merge any PR that passes independent review, Land Queue verification, and GitHub branch protection.
 Omitting `auto_bounds` preserves the target's canonical digest.
 
-When `auto_bounds.enabled = true`, the controller enforces all ten fail-closed bounds at two checkpoints:
+When `auto_bounds.enabled = true`, the controller enforces every configured fail-closed bound at two checkpoints:
 
 1. During PR enrollment (`enroll_pr` and immediate post-publish `auto_enroll_open_pr`).
 2. Immediately before `merge_pr` (`verify_land_policy_for_merge`).
@@ -58,15 +58,15 @@ The PR stays Open (Ready for review) for human merge, and Order Up records a str
 
 | Bound | Default | Enforcement rule |
 | --- | --- | --- |
-| `max_files_changed` | `10` | Maximum changed files in the controller-computed `base..head` diff (`GitOps::diff_numstat`, GraphQL fallback). |
-| `max_loc_changed` | `250` | Maximum added plus deleted lines from the same `base..head` diff. |
+| `max_files_changed` | `0` (unlimited) | Optional maximum changed files in the controller-computed `base..head` diff (`GitOps::diff_numstat`, GraphQL fallback). `0` disables the cap. |
+| `max_loc_changed` | `0` (unlimited) | Optional maximum added plus deleted lines from the same `base..head` diff. `0` disables the cap. |
 | `exclude_paths` | Built-in denylist | Glob patterns that block auto-merge when matched by any changed path. Fails closed if the file list is truncated. |
 | `require_cross_family_review` | `true` | Requires distinct known model families between coder and reviewer (`infer_model_family`). |
 | `allow_carried_review` | `false` | Blocks carried-forward reviews unless set `true`; requires a fresh review on the exact head SHA. |
 | `require_signed_commits` | `true` | Requires GitHub to verify signatures on every commit in the PR. |
 | `require_zero_unresolved_threads` | `true` | Blocks auto-merge if any review thread is unresolved or thread status is unavailable. |
 | `require_zero_human_calls` | `true` | Blocks auto-merge if the run had human intervention (`needs_you` or an order amendment). |
-| `max_merges_per_hour` | `3` | Per-repository rolling hourly cap on Land Queue merges. |
+| `max_merges_per_hour` | `0` (unlimited) | Optional per-repository rolling hourly cap on Land Queue merges. `0` disables the cap. |
 | `pause_on_main_red` | `true` | Circuit breaker that blocks auto-merge when base branch CI fails or its status is unavailable. |
 
 The default `exclude_paths` denylist blocks these sensitive paths:
