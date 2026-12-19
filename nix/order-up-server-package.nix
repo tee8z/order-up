@@ -17,8 +17,10 @@ rustPlatform.buildRustPackage {
       ../benchmarks/order-up-core
       ../crates
       ../kitchen/agents.toml
+      ../kitchen/kinds
       ../kitchen/projects.toml
       ../kitchen/prompts
+      ../kitchen/tasks
       ../kitchen/types
     ];
   };
