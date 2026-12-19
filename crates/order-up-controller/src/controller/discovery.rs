@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use order_up_adapters::git::{GitOps, VerifiedPrTree};
@@ -24,12 +25,13 @@ use uuid::Uuid;
 use super::{is_builder_reserved, select_watcher_actor, Controller};
 use crate::advisor::{cleanup_auxiliary_paseo_resources, prepare_isolated_review_checkout};
 use crate::config::{AgentPolicy, AgentPreferences};
-use crate::fanout::{run_fanout, FanoutUnit, UnitOutcome};
+use crate::fanout::{run_fanout_with_control, FanoutControl, FanoutUnit, UnitOutcome};
 use crate::monitoring::DiscoveryInputs;
 
 mod queue;
 
 const MAX_PRS: usize = 10;
+const DISCOVERY_TEARDOWN_GRACE: Duration = Duration::from_secs(45);
 type Integrations = BTreeMap<String, String>;
 type RecentMerges<'a> = BTreeMap<u64, &'a FastRunSummary>;
 
@@ -282,21 +284,51 @@ fn select_discovery_actor(
         .collect();
     let cooldowns: BTreeSet<String> = provider_cooldowns.keys().cloned().collect();
     let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+    let enrolled = policy.enrolled_providers();
 
-    let has_recon_routing = prefs.recon.is_some()
-        || policy
-            .defaults
-            .as_ref()
-            .is_some_and(|d| !d.recon.is_empty());
-    if has_recon_routing {
-        if let Ok(recon) = policy.select_recon(prefs, &available, &cooldowns) {
-            if let Ok(mode) = policy.mode_for_role(&recon.provider, "recon") {
-                return Ok((recon.provider, recon.model, mode.to_owned()));
+    let mut configured_recon = Vec::new();
+    let mut seen_configured = BTreeSet::new();
+    if let Some(pin) = prefs.recon.as_deref() {
+        if let Some(mapped) = policy.resolve_provider_name(pin) {
+            if seen_configured.insert(mapped.clone()) {
+                configured_recon.push(mapped);
+            }
+        }
+    }
+    if let Some(ref defs) = policy.defaults {
+        for p in &defs.recon {
+            if let Some(mapped) = policy.resolve_provider_name(p) {
+                if seen_configured.insert(mapped.clone()) {
+                    configured_recon.push(mapped);
+                }
+            }
+        }
+    }
+    for provider in &configured_recon {
+        if !enrolled.contains(provider)
+            || disabled.contains(provider.as_str())
+            || cooldowns.contains(provider)
+            || !available.contains(provider)
+        {
+            continue;
+        }
+        let allow_recon = policy
+            .providers
+            .get(provider)
+            .and_then(|s| s.recon)
+            .unwrap_or(true);
+        if !allow_recon {
+            continue;
+        }
+        if let Some(model) = policy.preferred_recon_model(provider, prefs) {
+            if policy.is_valid_model_choice(provider, &model) {
+                if let Ok(mode) = policy.mode_for_role(provider, "recon") {
+                    return Ok((provider.clone(), model, mode.to_owned()));
+                }
             }
         }
     }
 
-    let enrolled = policy.enrolled_providers();
     let mut candidate_order = Vec::new();
     let mut seen = BTreeSet::new();
     for p in &prefs.order {
@@ -374,134 +406,142 @@ async fn execute_discovery_shards(
         .collect();
 
     let shard_config = Arc::clone(&config);
-    let outcome = run_fanout(units, cancel, move |unit, sibling_cancel| {
-        let paseo = Arc::clone(&paseo);
-        let git = git.clone();
-        let config = Arc::clone(&shard_config);
-        async move {
-            if sibling_cancel.is_cancelled() {
-                return UnitOutcome::Cancelled;
-            }
-            let shard = unit.input;
-            let run_id = Uuid::new_v4();
-            let session = Uuid::new_v4();
-            let source_repo = config.source_repo.clone();
-            let checkout = match tokio::task::spawn_blocking(move || {
-                prepare_isolated_review_checkout(run_id, 1, session, &source_repo)
-            })
-            .await
-            {
-                Ok(Ok(checkout)) => checkout,
-                Ok(Err(err)) => return UnitOutcome::Completed(Err(err)),
-                Err(join_err) => {
-                    return UnitOutcome::Completed(Err(anyhow::anyhow!(
-                        "isolated discovery checkout panicked: {join_err}"
-                    )))
+    let outcome = run_fanout_with_control(
+        units,
+        cancel,
+        DISCOVERY_TEARDOWN_GRACE,
+        move |unit, sibling_cancel| {
+            let paseo = Arc::clone(&paseo);
+            let git = git.clone();
+            let config = Arc::clone(&shard_config);
+            async move {
+                if sibling_cancel.is_cancelled() {
+                    return UnitOutcome::Cancelled;
                 }
-            };
-            if sibling_cancel.is_cancelled() {
-                return UnitOutcome::Cancelled;
-            }
-            let repo = checkout.repo();
-            let head_ok = match git.rev_parse(repo, "HEAD").await {
-                Ok(rev) => rev == config.base,
-                Err(err) => return UnitOutcome::Completed(Err(err.into())),
-            };
-            if !head_ok {
-                return UnitOutcome::Completed(Err(anyhow::anyhow!("unexpected review revision")));
-            }
-            for path in config.scope.values() {
-                let root = repo.join(path);
-                let valid = root
-                    .canonicalize()
-                    .map(|canon| canon == root && (root.is_dir() || root.is_file()))
-                    .unwrap_or(false);
-                if !valid {
+                let shard = unit.input;
+                let run_id = Uuid::new_v4();
+                let session = Uuid::new_v4();
+                let source_repo = config.source_repo.clone();
+                let checkout = match tokio::task::spawn_blocking(move || {
+                    prepare_isolated_review_checkout(run_id, 1, session, &source_repo)
+                })
+                .await
+                {
+                    Ok(Ok(checkout)) => checkout,
+                    Ok(Err(err)) => return UnitOutcome::Completed(Err(err)),
+                    Err(join_err) => {
+                        return UnitOutcome::Completed(Err(anyhow::anyhow!(
+                            "isolated discovery checkout panicked: {join_err}"
+                        )))
+                    }
+                };
+                if sibling_cancel.is_cancelled() {
+                    return UnitOutcome::Cancelled;
+                }
+                let repo = checkout.repo();
+                let head_ok = match git.rev_parse(repo, "HEAD").await {
+                    Ok(rev) => rev == config.base,
+                    Err(err) => return UnitOutcome::Completed(Err(err.into())),
+                };
+                if !head_ok {
                     return UnitOutcome::Completed(Err(anyhow::anyhow!(
-                        "unavailable integration path"
+                        "unexpected review revision"
                     )));
                 }
-            }
+                for path in config.scope.values() {
+                    let root = repo.join(path);
+                    let valid = root
+                        .canonicalize()
+                        .map(|canon| canon == root && (root.is_dir() || root.is_file()))
+                        .unwrap_or(false);
+                    if !valid {
+                        return UnitOutcome::Completed(Err(anyhow::anyhow!(
+                            "unavailable integration path"
+                        )));
+                    }
+                }
 
-            let prompt = shard_prompt(&shard, &config.scope, config.signals.as_deref());
-            let request = LaunchStructuredTurnRequest {
-                run_id,
-                session,
-                role: "discovery".into(),
-                provider: config.provider.clone(),
-                model: config.model.clone(),
-                mode: config.mode.clone(),
-                cwd: repo.to_path_buf(),
-                prompt,
-                title: format!("Integration discovery · {} · #{}", config.target, shard.pr),
-                schema_path: config.schema_path.clone(),
-                wait_timeout: "5m".into(),
-                extra_labels: vec![
-                    ("order-up.target".into(), config.target.clone()),
-                    ("order-up.discovery_pr".into(), shard.pr.to_string()),
-                ],
-                workspace_id: None,
-            };
-
-            let turn = tokio::select! {
-                biased;
-                () = sibling_cancel.cancelled() => None,
-                res = paseo.launch_structured_turn(&request) => Some(res),
-            };
-            let known_agent = turn
-                .as_ref()
-                .and_then(|res| res.as_ref().ok())
-                .and_then(|t| t.agent_id);
-            cleanup_auxiliary_paseo_resources(
-                paseo.as_ref(),
-                run_id,
-                session,
-                known_agent,
-                repo,
-                None,
-            )
-            .await;
-
-            let Some(turn_res) = turn else {
-                return UnitOutcome::Cancelled;
-            };
-            if sibling_cancel.is_cancelled() {
-                return UnitOutcome::Cancelled;
-            }
-
-            let validated: Result<Option<Finding>> = async {
-                let payload = turn_res?.payload;
-                let Some(finding) = parse(payload)? else {
-                    return Ok(None);
+                let prompt = shard_prompt(&shard, &config.scope, config.signals.as_deref());
+                let request = LaunchStructuredTurnRequest {
+                    run_id,
+                    session,
+                    role: "discovery".into(),
+                    provider: config.provider.clone(),
+                    model: config.model.clone(),
+                    mode: config.mode.clone(),
+                    cwd: repo.to_path_buf(),
+                    prompt,
+                    title: format!("Integration discovery · {} · #{}", config.target, shard.pr),
+                    schema_path: config.schema_path.clone(),
+                    wait_timeout: "5m".into(),
+                    extra_labels: vec![
+                        ("order-up.target".into(), config.target.clone()),
+                        ("order-up.discovery_pr".into(), shard.pr.to_string()),
+                    ],
+                    workspace_id: None,
                 };
-                ensure!(finding.pr == shard.pr, "finding PR does not match shard PR");
-                let url = format!(
-                    "https://github.com/{}/pull/{}",
-                    config.repository, finding.pr
-                );
-                let _ = finding.describe(&config.scope, repo, &config.base, &url)?;
-                ensure!(
-                    git.rev_parse(repo, "HEAD").await? == config.base
-                        && git.status_porcelain(repo).await?.is_empty(),
-                    "checkout changed during discovery"
-                );
-                ensure!(
-                    git.pr_touched_file(repo, finding.pr, &finding.original.file)
-                        .await?,
-                    "PR history does not match original file"
-                );
-                let note = finding.decision_note();
-                ensure!(
-                    note.chars().count() <= 500,
-                    "decision exceeds tracker limit"
-                );
-                Ok(Some(finding))
-            }
-            .await;
 
-            UnitOutcome::Completed(validated)
-        }
-    })
+                let turn = tokio::select! {
+                    biased;
+                    () = sibling_cancel.cancelled() => None,
+                    res = paseo.launch_structured_turn(&request) => Some(res),
+                };
+                let known_agent = turn
+                    .as_ref()
+                    .and_then(|res| res.as_ref().ok())
+                    .and_then(|t| t.agent_id);
+                cleanup_auxiliary_paseo_resources(
+                    paseo.as_ref(),
+                    run_id,
+                    session,
+                    known_agent,
+                    repo,
+                    None,
+                )
+                .await;
+
+                let Some(turn_res) = turn else {
+                    return UnitOutcome::Cancelled;
+                };
+                if sibling_cancel.is_cancelled() {
+                    return UnitOutcome::Cancelled;
+                }
+
+                let validated: Result<Option<Finding>> = async {
+                    let payload = turn_res?.payload;
+                    let Some(finding) = parse(payload)? else {
+                        return Ok(None);
+                    };
+                    ensure!(finding.pr == shard.pr, "finding PR does not match shard PR");
+                    let url = format!(
+                        "https://github.com/{}/pull/{}",
+                        config.repository, finding.pr
+                    );
+                    let _ = finding.describe(&config.scope, repo, &config.base, &url)?;
+                    ensure!(
+                        git.rev_parse(repo, "HEAD").await? == config.base
+                            && git.status_porcelain(repo).await?.is_empty(),
+                        "checkout changed during discovery"
+                    );
+                    ensure!(
+                        git.pr_touched_file(repo, finding.pr, &finding.original.file)
+                            .await?,
+                        "PR history does not match original file"
+                    );
+                    let note = finding.decision_note();
+                    ensure!(
+                        note.chars().count() <= 500,
+                        "decision exceeds tracker limit"
+                    );
+                    Ok(Some(finding))
+                }
+                .await;
+
+                UnitOutcome::Completed(validated)
+            }
+        },
+        |_| FanoutControl::Continue,
+    )
     .await;
 
     let mut raw_findings = Vec::new();
@@ -690,24 +730,32 @@ impl Controller {
             return;
         }
         let mut state = self.tick_state.lock().await;
-        if state.shutting_down
-            || state
-                .discovery_task
-                .as_ref()
-                .is_some_and(|t| !t.is_finished())
+        if state
+            .discovery_task
+            .as_ref()
+            .is_some_and(|t| t.is_finished())
         {
+            state.discovery_task = None;
+            state.discovery_cancel = None;
+        }
+        if state.shutting_down || state.discovery_task.is_some() {
             return;
         }
+        let discovery_cancel = CancellationToken::new();
+        let task_cancel = discovery_cancel.child_token();
         let ctrl = self.clone();
         let task = tokio::spawn(async move {
-            if ctrl.discover(inputs).await.is_err() {
+            if ctrl.discover(inputs, task_cancel).await.is_err() {
                 tracing::warn!("Discovery could not read work history or tracker projects");
             }
         });
         if inline {
+            state.discovery_cancel = Some(discovery_cancel);
             drop(state);
             let _ = task.await;
+            self.tick_state.lock().await.discovery_cancel = None;
         } else {
+            state.discovery_cancel = Some(discovery_cancel);
             state.discovery_task = Some(task);
         }
     }
@@ -724,8 +772,8 @@ impl Controller {
         })
     }
 
-    async fn discover(&self, inputs: DiscoveryInputs) -> Result<()> {
-        if !self.discovery_allowed().await? {
+    async fn discover(&self, inputs: DiscoveryInputs, cancel: CancellationToken) -> Result<()> {
+        if cancel.is_cancelled() || !self.discovery_allowed().await? {
             return Ok(());
         }
         let now = self.deps.db.now();
@@ -739,6 +787,9 @@ impl Controller {
         let registry = self.deps.config.load_registry();
         let projects = self.deps.tracker.projects().await?;
         for (target, scope) in inputs.targets {
+            if cancel.is_cancelled() {
+                break;
+            }
             let Some(profile) = registry.targets.get(&target) else {
                 tracing::warn!("Skipping unenrolled discovery target");
                 continue;
@@ -749,7 +800,15 @@ impl Controller {
             let signals = inputs.signals.get(&profile.project);
             let prs = recent(&runs, &target, &profile.repository, now);
             if self
-                .discover_target(&target, profile, project.id, &scope, signals, prs)
+                .discover_target(
+                    &target,
+                    profile,
+                    project.id,
+                    &scope,
+                    signals,
+                    prs,
+                    cancel.child_token(),
+                )
                 .await
                 .is_err()
             {
@@ -760,6 +819,7 @@ impl Controller {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn discover_target(
         &self,
         target: &str,
@@ -768,9 +828,10 @@ impl Controller {
         scope: &Integrations,
         signals: Option<&BTreeSet<String>>,
         mut prs: RecentMerges<'_>,
+        cancel: CancellationToken,
     ) -> Result<()> {
         validate_scope(scope)?;
-        if !self.discovery_allowed().await? {
+        if cancel.is_cancelled() || !self.discovery_allowed().await? {
             return Ok(());
         }
         let db = &self.deps.db;
@@ -804,8 +865,19 @@ impl Controller {
             return Ok(());
         }
         let proposals = self
-            .compare_integrations(target, profile, scope, signals, &prs, &queue)
+            .compare_integrations(
+                target,
+                profile,
+                scope,
+                signals,
+                &prs,
+                &queue,
+                cancel.child_token(),
+            )
             .await?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         for proposal in proposals {
             let Proposal {
                 pr,
@@ -900,6 +972,7 @@ impl Controller {
         shards.into_values().collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn compare_integrations(
         &self,
         target: &str,
@@ -908,6 +981,7 @@ impl Controller {
         signals: Option<&BTreeSet<String>>,
         prs: &RecentMerges<'_>,
         queue: &[VerifiedPrTree],
+        cancel: CancellationToken,
     ) -> Result<Vec<Proposal>> {
         let cfg = &self.deps.config;
         let db = &self.deps.db;
@@ -959,7 +1033,7 @@ impl Controller {
         }
         let schema_path = dir.path().join("schema.json");
         std::fs::write(&schema_path, serde_json::to_vec(&schema())?)?;
-        if !self.discovery_allowed().await? {
+        if cancel.is_cancelled() || !self.discovery_allowed().await? {
             return Ok(Vec::new());
         }
         let shard_config = Arc::new(DiscoveryShardConfig {
@@ -979,7 +1053,7 @@ impl Controller {
             self.deps.git.clone(),
             shard_config,
             shards,
-            CancellationToken::new(),
+            cancel.child_token(),
         )
         .await
     }
@@ -1244,7 +1318,7 @@ mod tests {
                     "claude".into(),
                     ProviderSpec {
                         adapter: Some("claude".into()),
-                        models: vec!["claude-opus-4-6".into(), "claude-sonnet-4-6".into()],
+                        models: vec!["claude-sonnet-4-6".into(), "claude-opus-4-6".into()],
                         review_model: Some("claude-sonnet-4-6".into()),
                         family: Some("anthropic".into()),
                         ..Default::default()
@@ -1288,6 +1362,99 @@ mod tests {
     }
 
     #[test]
+    fn select_discovery_actor_defaults_recon_cooldown_prefers_explicit_recon_model_over_coder_provider(
+    ) {
+        use crate::config::{AgentPolicyDefaults, ProviderSpec};
+
+        let live: Vec<ProviderInfo> = serde_json::from_value(json!([
+            {"provider": "claude", "available": true},
+            {"provider": "codex", "available": true},
+            {"provider": "gemini", "available": true}
+        ]))
+        .unwrap();
+
+        // `defaults.recon` is pinned to `gemini`, while `prefs.order` puts `claude`
+        // (no `recon_model`, coder model in `models`) ahead of `codex` (explicit `recon_model`).
+        let policy = AgentPolicy {
+            default_order: vec!["claude".into(), "codex".into(), "gemini".into()],
+            enrolled: vec!["claude".into(), "codex".into(), "gemini".into()],
+            defaults: Some(AgentPolicyDefaults {
+                coder: vec!["claude".into(), "codex".into()],
+                recon: vec!["gemini".into()],
+                ..Default::default()
+            }),
+            providers: BTreeMap::from([
+                (
+                    "claude".into(),
+                    ProviderSpec {
+                        adapter: Some("claude".into()),
+                        models: vec!["claude-sonnet-4-6".into(), "claude-opus-4-6".into()],
+                        review_model: Some("claude-sonnet-4-6".into()),
+                        family: Some("anthropic".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "codex".into(),
+                    ProviderSpec {
+                        adapter: Some("codex".into()),
+                        models: vec!["gpt-5.4".into(), "gpt-5.4-mini".into()],
+                        review_model: Some("gpt-5.4".into()),
+                        recon_model: Some("gpt-5.4-mini".into()),
+                        family: Some("openai".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "gemini".into(),
+                    ProviderSpec {
+                        adapter: Some("gemini".into()),
+                        models: vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
+                        recon_model: Some("gemini-2.5-flash".into()),
+                        family: Some("google".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let default_prefs = policy.effective_preferences(None);
+        let mut overridden_prefs = default_prefs.clone();
+        // Even if `prefs.models` overrides `claude` to its heavy coder model,
+        // a cooldown on `defaults.recon` must never pick `claude` over `codex`'s `recon_model`.
+        overridden_prefs
+            .models
+            .insert("claude".into(), "claude-opus-4-6".into());
+
+        // Without cooldowns, `defaults.recon` wins.
+        let (provider, model, _) =
+            select_discovery_actor(&policy, &overridden_prefs, &live, &BTreeMap::new()).unwrap();
+        assert_eq!(provider, "gemini");
+        assert_eq!(model, "gemini-2.5-flash");
+
+        // When `defaults.recon` (`gemini`) is on cooldown, must scan for explicit `recon_model`
+        // (`codex`) instead of picking unconfigured coder provider `claude`.
+        let cooldowns = BTreeMap::from([("gemini".into(), "rate_limit".into())]);
+        let (provider, model, mode) =
+            select_discovery_actor(&policy, &overridden_prefs, &live, &cooldowns).unwrap();
+        assert_eq!(provider, "codex");
+        assert_eq!(model, "gpt-5.4-mini");
+        assert_eq!(mode, "read-only");
+
+        // When both `defaults.recon` and explicit `recon_model` providers are on cooldown,
+        // falls back to `select_watcher_actor` (`review_model`), not `models.last()` coder model.
+        let both_cooled = BTreeMap::from([
+            ("gemini".into(), "rate_limit".into()),
+            ("codex".into(), "rate_limit".into()),
+        ]);
+        let (provider, model, mode) =
+            select_discovery_actor(&policy, &default_prefs, &live, &both_cooled).unwrap();
+        assert_eq!(provider, "claude");
+        assert_eq!(model, "claude-sonnet-4-6");
+        assert_eq!(mode, "plan");
+    }
+
+    #[test]
     fn merge_and_deduplicate_findings_orders_by_pr_and_dedups_peers() {
         let mk_loc = |integration: &str, file: &str, line: usize| Location {
             integration: integration.into(),
@@ -1326,11 +1493,18 @@ mod tests {
         assert_eq!(merged[1].peers, vec![mk_loc("c", "src/c/mod.rs", 1)]);
     }
 
+    struct ShardReleaseGate {
+        wait_on: Option<Arc<tokio::sync::Notify>>,
+        notify_next: Option<Arc<tokio::sync::Notify>>,
+    }
+
     struct MockShardPaseo {
         barrier: Option<Arc<tokio::sync::Barrier>>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
         peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
         block_until_cancelled: bool,
+        release_gates: BTreeMap<u64, ShardReleaseGate>,
+        completion_order: Arc<std::sync::Mutex<Vec<u64>>>,
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
         sessions: Arc<std::sync::Mutex<BTreeMap<(Uuid, Uuid), Uuid>>>,
         stopped_agents: Arc<std::sync::Mutex<Vec<Uuid>>>,
@@ -1344,6 +1518,8 @@ mod tests {
                 in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peak_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 block_until_cancelled: false,
+                release_gates: BTreeMap::new(),
+                completion_order: Arc::new(std::sync::Mutex::new(Vec::new())),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 stopped_agents: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1471,14 +1647,16 @@ mod tests {
                 .and_then(|(_, v)| v.parse().ok())
                 .expect("discovery_pr label");
 
-            // Reverse completion order: PR 30 finishes fastest, PR 10 finishes slowest.
-            let delay_ms = match pr {
-                30 => 0,
-                20 => 20,
-                _ => 45,
-            };
-            if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if let Some(gate) = self.release_gates.get(&pr) {
+                if let Some(ref wait_on) = gate.wait_on {
+                    wait_on.notified().await;
+                }
+                self.completion_order.lock().unwrap().push(pr);
+                if let Some(ref notify_next) = gate.notify_next {
+                    notify_next.notify_one();
+                }
+            } else {
+                self.completion_order.lock().unwrap().push(pr);
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
@@ -1602,9 +1780,32 @@ mod tests {
             },
         ];
 
-        let paseo = Arc::new(MockShardPaseo::new(Some(Arc::new(
-            tokio::sync::Barrier::new(3),
-        ))));
+        // Deterministically force reversed completion order: PR 30 -> PR 20 -> PR 10.
+        let after_pr30 = Arc::new(tokio::sync::Notify::new());
+        let after_pr20 = Arc::new(tokio::sync::Notify::new());
+        let mut mock = MockShardPaseo::new(Some(Arc::new(tokio::sync::Barrier::new(3))));
+        mock.release_gates.insert(
+            30,
+            ShardReleaseGate {
+                wait_on: None,
+                notify_next: Some(Arc::clone(&after_pr30)),
+            },
+        );
+        mock.release_gates.insert(
+            20,
+            ShardReleaseGate {
+                wait_on: Some(after_pr30),
+                notify_next: Some(Arc::clone(&after_pr20)),
+            },
+        );
+        mock.release_gates.insert(
+            10,
+            ShardReleaseGate {
+                wait_on: Some(after_pr20),
+                notify_next: None,
+            },
+        );
+        let paseo = Arc::new(mock);
         let git = GitOps::new(Arc::new(TokioCommandRunner::new()));
 
         let proposals =
@@ -1612,8 +1813,13 @@ mod tests {
                 .await
                 .unwrap();
 
-        // All 3 PR shards ran concurrently with zero throttling.
+        // All 3 PR shards ran concurrently with zero throttling and completed out of order.
         assert_eq!(paseo.peak_in_flight.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *paseo.completion_order.lock().unwrap(),
+            vec![30, 20, 10],
+            "shards must complete in deterministic reversed order"
+        );
 
         // Each shard received strictly single-PR scoped context.
         let prompts = paseo.prompts.lock().unwrap().clone();
