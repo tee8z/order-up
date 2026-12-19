@@ -4,6 +4,7 @@
 //! 7-day retention pruning, and fresh remote Builder + Health projections.
 
 use order_up_core::builder::{Activity, Coverage};
+use order_up_db::controller_events::ObserverScope;
 use order_up_db::controller_events::{
     ClusterCapacityObservation, ClusterObservation, ObservedClusterClaim, ObservedClusterSandbox,
 };
@@ -249,7 +250,7 @@ async fn cluster_observation_records_unmanaged_worker_claims_and_skips_externall
         .as_bytes(),
     )
     .unwrap();
-    db.ingest_controller_events(kid, managed_event)
+    db.ingest_controller_events(managed_event.authorize(ObserverScope::owner(kid)).unwrap())
         .await
         .unwrap();
 

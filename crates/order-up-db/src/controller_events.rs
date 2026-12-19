@@ -326,9 +326,39 @@ impl ControllerEvent {
     }
 }
 
+/// A complete, validated request. Only authorization can prepare it for dispatch.
+#[derive(Debug)]
+pub struct DecodedBatch(Vec<ControllerEvent>);
+
+impl DecodedBatch {
+    /// Check every event against the same scope, preserving order for positional receipts.
+    /// The caller checks the token's endpoint capability before decoding.
+    pub fn authorize(self, scope: ObserverScope) -> Result<AuthorizedBatch, EventError> {
+        for event in &self.0 {
+            event.authorize(&scope)?;
+        }
+        Ok(AuthorizedBatch {
+            kitchen_id: scope.kitchen_id,
+            events: self.0,
+        })
+    }
+}
+
+/// The sole writer accepts the checked events and their kitchen as one unit.
+///
+/// ```compile_fail
+/// use order_up_db::controller_events::{AuthorizedBatch, DecodedBatch};
+/// fn skip_scope_check(batch: DecodedBatch) -> AuthorizedBatch { batch }
+/// ```
+#[derive(Debug)]
+pub struct AuthorizedBatch {
+    kitchen_id: String,
+    events: Vec<ControllerEvent>,
+}
+
 /// Decode a request body (`{"events": [...]}` or a bare array) into validated
 /// events. Any bad event refuses the whole batch.
-pub fn decode_batch(body: &[u8]) -> Result<Vec<ControllerEvent>, EventError> {
+pub fn decode_batch(body: &[u8]) -> Result<DecodedBatch, EventError> {
     let value: Value =
         serde_json::from_slice(body).map_err(|e| EventError::Malformed(e.to_string()))?;
     let raw = match value {
@@ -352,7 +382,10 @@ pub fn decode_batch(body: &[u8]) -> Result<Vec<ControllerEvent>, EventError> {
             raw.len()
         )));
     }
-    raw.into_iter().map(decode_event).collect()
+    raw.into_iter()
+        .map(decode_event)
+        .collect::<Result<_, _>>()
+        .map(DecodedBatch)
 }
 
 fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
@@ -1130,73 +1163,89 @@ async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> s
         .await
 }
 
-/// Append each new event and apply its projections inside the caller's
-/// transaction. Every event must already be authorized for `kitchen_id`.
-pub(crate) async fn ingest(
-    conn: &mut SqliteConnection,
-    kitchen_id: &str,
-    events: &[ControllerEvent],
-    received_at_ns: i64,
-) -> Result<BatchAck, order_up_core::OrderUpError> {
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+impl AuthorizedBatch {
+    // Internal collectors build events one at a time and can exceed the HTTP batch cap.
+    fn collected(
+        kitchen_id: String,
+        events: Vec<ControllerEvent>,
+    ) -> Result<Self, order_up_core::OrderUpError> {
+        DecodedBatch(events)
+            .authorize(ObserverScope::owner(kitchen_id))
+            .map_err(|err| order_up_core::OrderUpError::InvalidInput(err.to_string()))
+    }
+
+    /// Append new events and apply projections inside the caller's transaction.
+    pub(crate) async fn ingest(
+        &self,
+        conn: &mut SqliteConnection,
+        received_at_ns: i64,
+    ) -> Result<BatchAck, order_up_core::OrderUpError> {
+        let kitchen_id = self.kitchen_id.as_str();
+        let events = &self.events;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        if stored.as_deref() != Some(kitchen_id)
+            || events.iter().any(|e| e.kitchen_id != kitchen_id)
+        {
+            return Err(order_up_core::OrderUpError::Forbidden(
+                "events must name this kitchen".to_owned(),
+            ));
+        }
+        let mut ack = BatchAck {
+            kitchen_id: kitchen_id.to_owned(),
+            accepted: 0,
+            duplicates: 0,
+            conflicts: 0,
+            events: Vec::with_capacity(events.len()),
+        };
+        for event in events {
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT event_id, payload_hash FROM controller_events
+             WHERE kitchen_id = ? AND repo = ? AND COALESCE(run_id, '') = COALESCE(?, '')
+               AND observer = ? AND source_event_id = ?",
+            )
+            .bind(&event.kitchen_id)
+            .bind(&event.repo)
+            .bind(&event.run_id)
+            .bind(event.observer.as_str())
+            .bind(&event.source_event_id)
             .fetch_optional(&mut *conn)
             .await
             .map_err(db_err)?;
-    if stored.as_deref() != Some(kitchen_id) || events.iter().any(|e| e.kitchen_id != kitchen_id) {
-        return Err(order_up_core::OrderUpError::Forbidden(
-            "events must name this kitchen".to_owned(),
-        ));
+            let (status, projected) = match existing {
+                Some((_, hash)) if hash == event.payload_hash => {
+                    ack.duplicates += 1;
+                    (AckStatus::Duplicate, false)
+                }
+                Some((original, hash)) => {
+                    record_conflict(conn, event, &original, &hash, received_at_ns).await?;
+                    ack.conflicts += 1;
+                    (AckStatus::Conflict, false)
+                }
+                None => {
+                    insert_event(conn, event, received_at_ns).await?;
+                    let projected = project(conn, event).await?;
+                    ack.accepted += 1;
+                    (AckStatus::Accepted, projected)
+                }
+            };
+            ack.events.push(EventAck {
+                event_id: event.event_id.clone(),
+                observer: event.observer,
+                source_event_id: event.source_event_id.clone(),
+                status,
+                projected,
+                job_observation_stored: matches!(
+                    status,
+                    AckStatus::Accepted | AckStatus::Duplicate
+                ) && event.payload.contains_key("job_observation"),
+            });
+        }
+        Ok(ack)
     }
-    let mut ack = BatchAck {
-        kitchen_id: kitchen_id.to_owned(),
-        accepted: 0,
-        duplicates: 0,
-        conflicts: 0,
-        events: Vec::with_capacity(events.len()),
-    };
-    for event in events {
-        let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT event_id, payload_hash FROM controller_events
-             WHERE kitchen_id = ? AND repo = ? AND COALESCE(run_id, '') = COALESCE(?, '')
-               AND observer = ? AND source_event_id = ?",
-        )
-        .bind(&event.kitchen_id)
-        .bind(&event.repo)
-        .bind(&event.run_id)
-        .bind(event.observer.as_str())
-        .bind(&event.source_event_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(db_err)?;
-        let (status, projected) = match existing {
-            Some((_, hash)) if hash == event.payload_hash => {
-                ack.duplicates += 1;
-                (AckStatus::Duplicate, false)
-            }
-            Some((original, hash)) => {
-                record_conflict(conn, event, &original, &hash, received_at_ns).await?;
-                ack.conflicts += 1;
-                (AckStatus::Conflict, false)
-            }
-            None => {
-                insert_event(conn, event, received_at_ns).await?;
-                let projected = project(conn, event).await?;
-                ack.accepted += 1;
-                (AckStatus::Accepted, projected)
-            }
-        };
-        ack.events.push(EventAck {
-            event_id: event.event_id.clone(),
-            observer: event.observer,
-            source_event_id: event.source_event_id.clone(),
-            status,
-            projected,
-            job_observation_stored: matches!(status, AckStatus::Accepted | AckStatus::Duplicate)
-                && event.payload.contains_key("job_observation"),
-        });
-    }
-    Ok(ack)
 }
 
 fn db_err(e: sqlx::Error) -> order_up_core::OrderUpError {
@@ -1983,6 +2032,60 @@ mod tests {
 
     fn decode(v: Value) -> Result<Vec<ControllerEvent>, EventError> {
         decode_batch(serde_json::json!({ "events": [v] }).to_string().as_bytes())
+            .map(|batch| batch.0)
+    }
+
+    #[test]
+    fn wrapped_batch_accepts_the_limit_and_rejects_extra_fields() {
+        let rows: Vec<_> = (0..MAX_BATCH)
+            .map(|id| event(serde_json::json!({"source_event_id": id.to_string()})))
+            .collect();
+        let mut body = serde_json::json!({"events": rows});
+        let decoded = decode_batch(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(decoded.0.len(), MAX_BATCH);
+
+        body["kitchen_id"] = serde_json::json!("elsewhere");
+        assert!(matches!(
+            decode_batch(&serde_json::to_vec(&body).unwrap()),
+            Err(EventError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn internal_collections_exceeding_the_http_limit_still_check_every_kitchen() {
+        let rows: Vec<_> = (0..=MAX_BATCH)
+            .map(|id| {
+                decode_event(event(
+                    serde_json::json!({"source_event_id": id.to_string()}),
+                ))
+                .unwrap()
+            })
+            .collect();
+        let batch = AuthorizedBatch::collected("k".into(), rows).unwrap();
+        assert_eq!(batch.kitchen_id, "k");
+        assert_eq!(batch.events.len(), MAX_BATCH + 1);
+        let mut rows = batch.events;
+        rows.push(decode_event(event(serde_json::json!({"kitchen_id": "elsewhere"}))).unwrap());
+        assert!(matches!(
+            AuthorizedBatch::collected("k".into(), rows),
+            Err(order_up_core::OrderUpError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn authorization_preserves_receipt_order_and_kitchen() {
+        let raw = ["b", "a", "b"].map(|id| event(serde_json::json!({"source_event_id": id})));
+        let batch = decode_batch(&serde_json::to_vec(&raw).unwrap())
+            .unwrap()
+            .authorize(ObserverScope::owner("k".into()))
+            .unwrap();
+        assert_eq!(batch.kitchen_id, "k");
+        let ids: Vec<_> = batch
+            .events
+            .iter()
+            .map(|e| e.source_event_id.as_str())
+            .collect();
+        assert_eq!(ids, ["b", "a", "b"]);
     }
 
     #[test]
@@ -2121,6 +2224,30 @@ mod tests {
         assert_ne!(a[0].payload_hash, c[0].payload_hash);
         let d = decode(event(serde_json::json!({"observer": "verifier"}))).unwrap();
         assert_ne!(a[0].event_id, d[0].event_id);
+    }
+
+    #[test]
+    fn repo_scoped_batches_cannot_report_capacity_or_reference_internal_ids() {
+        let owner = ObserverScope::owner("k".into());
+        let mut scoped = owner.clone();
+        scoped.repo = Some("tee8z/order-up".into());
+        for extra in [
+            serde_json::json!({"interval_id": "gh-job"}),
+            serde_json::json!({"parent_interval_id": "k8s-parent"}),
+            serde_json::json!({"payload": {"claim_uid": "k8s-worker"}}),
+            // A gate would fail decoding before the repository scope is checked.
+            serde_json::json!({"observer": "verifier", "payload": {"capacity": {"slots_total": 1}}}),
+        ] {
+            let raw = serde_json::to_vec(&[event(extra)]).unwrap();
+            assert!(matches!(
+                decode_batch(&raw).unwrap().authorize(scoped.clone()),
+                Err(EventError::Forbidden(_))
+            ));
+            decode_batch(&raw)
+                .unwrap()
+                .authorize(owner.clone())
+                .unwrap();
+        }
     }
 
     #[test]

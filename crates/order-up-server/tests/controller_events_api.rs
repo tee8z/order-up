@@ -352,6 +352,26 @@ async fn scoped_auth_rejects_wrong_kitchen_repo_observer_run_and_bad_schema_with
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // A valid prefix must never reach the writer when a later event is out of scope.
+    let mixed = ["run-1", "run-2"].map(|run| {
+        json!({
+            "schema_version": 1, "observer": "gate", "kind": "start",
+            "source_event_id": run, "interval_id": run, "kitchen_id": kid,
+            "repo": "tee8z/order-up", "run_id": run, "source_time_ns": 1_000,
+        })
+    });
+    let (status, _) = send(
+        &app,
+        post_bearer_json(
+            "order-up.lab.example",
+            "/api/v1/events",
+            &token,
+            &json!(mixed),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Confirm ZERO DB writes occurred across all rejected requests.
     let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM controller_events")
         .fetch_one(db.readers())

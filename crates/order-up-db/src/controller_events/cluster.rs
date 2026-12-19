@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection};
 
-use super::{db_err, decode_event, ingest, sha256_hex, ControllerEvent, SCHEMA_VERSION};
+use super::{db_err, decode_event, sha256_hex, AuthorizedBatch, ControllerEvent, SCHEMA_VERSION};
 
 /// `execution_intervals.provider` marking live cluster Sandboxes/claims observed
 /// from Kubernetes namespace state.
@@ -508,7 +508,9 @@ pub(crate) async fn record(
     }
 
     if !emitter.events.is_empty() {
-        let batch_ack = ingest(conn, &kitchen_id, &emitter.events, now_ns).await?;
+        let batch_ack = AuthorizedBatch::collected(kitchen_id.clone(), emitter.events)?
+            .ingest(conn, now_ns)
+            .await?;
         ack.recorded = batch_ack.accepted;
         ack.already_recorded += batch_ack.duplicates;
     }
