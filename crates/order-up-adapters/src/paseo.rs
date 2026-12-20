@@ -1587,6 +1587,33 @@ pub struct LaunchReviewRequest {
     pub workspace_id: Option<String>,
 }
 
+impl LaunchReviewRequest {
+    /// Remote reviewers cannot read the controller's local --output-schema path.
+    pub(crate) async fn remote_prompt(&self) -> AdapterResult<String> {
+        let schema = tokio::fs::read_to_string(&self.schema_path).await?;
+        let contract: Value = serde_json::from_str(&schema)
+            .map_err(|_| AdapterError::malformed("Invalid review JSON schema"))?;
+        if !contract.is_object() {
+            return Err(AdapterError::malformed("Expected a review schema object"));
+        }
+        let mut guidance = String::new();
+        if let Some(levels) =
+            contract.pointer("/properties/findings/items/properties/severity/enum")
+        {
+            guidance = format!(
+                "For each finding, use only a severity from {levels}. Put the failure scenario and suggested fix in summary. "
+            );
+        }
+        Ok(format!(
+            "{}\n\nReply in this thread with exactly one JSON object in a fenced `{}` block. \
+             Match the JSON Schema below. Include all required fields and omit undeclared keys. \
+             {guidance}Choose one literal value for each enum.\n{schema}",
+            self.prompt,
+            crate::buzz::REVIEW_RESULT_FENCE,
+        ))
+    }
+}
+
 /// Request to run a structured builder-watcher analysis session via `paseo run --output-schema`.
 #[derive(Debug, Clone)]
 pub struct LaunchWatcherRequest {
@@ -2918,15 +2945,10 @@ impl Paseo for PaseoCliClient {
         };
         let prompt = if self.config.remote_mode {
             format!(
-                "[order-up-worker run={} role={}]\n{}\n\n\
-                 Reply with a fenced `{fence}` JSON verdict matching OrderUp's review schema:\n\
-                 ```{fence}\n\
-                 {{\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true,\"verdict\":\"pass|changes|escalate\"}}\n\
-                 ```",
+                "[order-up-worker run={} role={}]\n{}",
                 req.run_id,
                 req.role,
-                req.prompt,
-                fence = crate::buzz::REVIEW_RESULT_FENCE,
+                req.remote_prompt().await?,
             )
         } else {
             req.prompt.clone()

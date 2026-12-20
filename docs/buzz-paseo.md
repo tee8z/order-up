@@ -202,6 +202,12 @@ The remote worker controls its permissions. A review role alone does not enforce
 
 Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz).
 
+### Hosted review format
+
+Paseo and Buzz send the JSON Schema for each review inline. Return one JSON object in an `order-up-review` code block. Include only fields declared in the schema.
+
+Each finding needs a `severity` of `blocker`, `major` or `minor`, plus `file`, `line` and `summary`. Put the failure scenario and suggested fix in `summary`. An invalid response stops the run even when the reviewer reports `pass`.
+
 ### Limit assignments by persona
 
 For auto-discovered providers, add a `roles` array to each entry in the Buzz agents JSON. Use `"roles": ["coder"]` for a worker that implements changes and `"roles": ["reviewer"]` for a reviewer. The other supported roles are `advisor` and `recon`. An empty array disables all four assignments. Unknown role names grant nothing.
