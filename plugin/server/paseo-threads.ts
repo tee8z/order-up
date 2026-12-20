@@ -207,7 +207,7 @@ function stripAndRejectForbiddenKeys(obj: Record<string, unknown>): void {
 }
 
 export interface ReconcileAdapter {
-  inspectParent(agentId: string): Promise<{ exists: boolean; archived: boolean }>;
+  inspectParent(agentId: string): Promise<{ exists: boolean; archived: boolean; turnActive?: boolean }>;
   appendTimeline(
     agentId: string,
     item: { type: "plugin"; id: string; kind: string; version: number; data: Record<string, unknown> },
@@ -251,7 +251,8 @@ export async function reconcileBoundRunSnapshot(
   const pendingNotices: RunThreadEvent[] = [];
   for (const ev of snapshot.events) {
     if (!ev.record_in_history || ev.delivered_to_chat) {
-      if (ev.seq > state.maxSeq) state.maxSeq = ev.seq;
+      // A later progress event must not advance past a deferred history notice.
+      if (pendingNotices.length === 0 && ev.seq > state.maxSeq) state.maxSeq = ev.seq;
       state.ids.add(ev.event_id);
       continue;
     }
@@ -274,6 +275,10 @@ export async function reconcileBoundRunSnapshot(
     await adapter.ack(snapshot.run_id, { parent_unavailable: true, reason });
     return;
   }
+
+  // Paseo folds items before the final assistant reply into the tool summary.
+  // The agent.turn.after hook reconciles again, even if the run hasn't changed.
+  if (parent.turnActive) return;
 
   let cardMessageId: string | undefined;
   if (needsCard) {
@@ -350,7 +355,11 @@ function makePaseoReconcileAdapter(paseo: PaseoApi, env: NodeJS.ProcessEnv = pro
         const refreshed = await ref.refresh();
         const agent = refreshed?.agent;
         if (!agent || agent.id !== agentId) return { exists: false, archived: false };
-        return { exists: true, archived: Boolean(agent.archivedAt) };
+        return {
+          exists: true,
+          archived: Boolean(agent.archivedAt),
+          turnActive: agent.activeTurn === undefined ? agent.status === "running" : agent.activeTurn !== null,
+        };
       } catch {
         return { exists: false, archived: false };
       }

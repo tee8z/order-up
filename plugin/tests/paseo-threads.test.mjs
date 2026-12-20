@@ -138,7 +138,7 @@ test("reconcileBoundRunSnapshot places one card, skips routine notices, records 
   assert.equal(acks.length, 1);
   assert.equal(acks[0].body.card_message_id, "order-up-run-card:11111111-1111-4111-8111-111111111111");
 
-  // Pass 2: worker asks question on attempt 2 -> 1 history notice recorded.
+  // Pass 2: a worker question arrives during a turn, followed by routine progress.
   const snap2 = makeSnapshot({
     binding: { card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111" },
     stage: "needs_you",
@@ -159,8 +159,25 @@ test("reconcileBoundRunSnapshot places one card, skips routine notices, records 
         created: "2026-12-17T20:01:00Z",
       },
     ],
-    latest_seq: 3,
+    latest_seq: 4,
   });
+  snap2.events.push({
+    ...snap1.events[1],
+    seq: 4,
+    event_id: "ev-progress",
+    attempt: 2,
+    kind: "progress",
+    stage: "needs_you",
+  });
+  await reconcileBoundRunSnapshot(snap2, "srv_test123456", {
+    ...adapter,
+    async inspectParent() {
+      return { exists: true, archived: false, turnActive: true };
+    },
+  }, seen);
+  assert.equal(appended.length, 1);
+  assert.equal(acks.length, 1);
+
   await reconcileBoundRunSnapshot(snap2, "srv_test123456", adapter, seen);
   assert.equal(appended.length, 2);
   assert.equal(appended[1].item.kind, RUN_NOTICE_KIND);
@@ -169,6 +186,39 @@ test("reconcileBoundRunSnapshot places one card, skips routine notices, records 
   // Pass 3: replay same snapshot -> zero duplicate notices!
   await reconcileBoundRunSnapshot(snap2, "srv_test123456", adapter, seen);
   assert.equal(appended.length, 2);
+});
+
+test("the live card follows the parent reply even when the worker starts during the turn", async () => {
+  const seen = new Map();
+  const timeline = ["enqueue tool"];
+  const acks = [];
+  let turnActive = true;
+  const adapter = {
+    async inspectParent() {
+      return { exists: true, archived: false, turnActive };
+    },
+    async appendTimeline(agentId, item) {
+      timeline.push(item.kind);
+    },
+    async ack(runId, body) {
+      acks.push(body);
+    },
+  };
+  const reconcile = (snap) => reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  const coding = makeSnapshot({ summary: "Coding session running on Tyr (buzz)." });
+  await reconcile(makeSnapshot({ stage: "queued", summary: "Queued" }));
+  await reconcile(coding);
+  assert.deepEqual(timeline, ["enqueue tool"]);
+  assert.deepEqual(acks, []);
+
+  timeline.push("assistant reply");
+  turnActive = false;
+  await reconcile(coding);
+  await reconcile(coding);
+  assert.deepEqual(timeline, ["enqueue tool", "assistant reply", RUN_CARD_KIND]);
+  assert.deepEqual(acks, [{ card_message_id: `order-up-run-card:${coding.run_id}` }]);
+  assert.equal(presentRunSnapshot(coding).statusLabel, "Coding");
+  assert.equal(presentRunSnapshot(coding).headline, coding.summary);
 });
 
 test("reconcileBoundRunSnapshot marks parent_unavailable without reviving or redirecting archived parent", async () => {
