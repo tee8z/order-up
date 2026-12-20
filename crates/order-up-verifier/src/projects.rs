@@ -28,6 +28,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "approvers",
     "max_rebuilds",
     "worker",
+    "allow_root_agents_md_edits",
     "post_review_comment",
     "auto_open_pr",
     "policy_review",
@@ -216,7 +217,7 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
         }
         let policy = order_up_core::git_queue::MergePolicy::take_from_target(&mut profile.clone())?;
         if policy != Default::default() {
-            obj.insert("merge".to_owned(), serde_json::to_value(policy)?);
+            obj.insert("merge".to_owned(), serde_json::to_value(&policy)?);
         }
         if let Some(raw_method) = profile.get("merge_method") {
             let val = raw_method
@@ -235,12 +236,19 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
                 obj.insert("signoff".to_owned(), Value::Bool(true));
             }
         }
-        if let Some(raw_post_review) = profile.get("post_review_comment") {
-            let val = raw_post_review.as_bool().ok_or_else(|| {
-                anyhow!("Target {key} field post_review_comment must be a boolean")
-            })?;
-            if val {
-                obj.insert("post_review_comment".to_owned(), Value::Bool(true));
+        for field in ["post_review_comment", "allow_root_agents_md_edits"] {
+            if let Some(raw) = profile.get(field) {
+                let value = raw
+                    .as_bool()
+                    .ok_or_else(|| anyhow!("Target {key} field {field} must be a boolean"))?;
+                if value {
+                    if field == "allow_root_agents_md_edits"
+                        && policy.land != order_up_core::git_queue::LandStrategy::Forge
+                    {
+                        bail!("Target {key} requires forge pull requests for {field}");
+                    }
+                    obj.insert(field.to_owned(), Value::Bool(true));
+                }
             }
         }
         if let Some(raw_auto_open) = profile.get("auto_open_pr") {
@@ -616,6 +624,14 @@ branch = "main"
 status_context = "kitchen/verification"
 deployment = "Manual."
 
+[targets.guidance]
+name = "Guidance"
+project = "DOCS"
+repository = "example/guidance"
+branch = "main"
+deployment = "Forge."
+allow_root_agents_md_edits = true
+
 [targets.external]
 name = "External"
 project = "EXT"
@@ -637,13 +653,17 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
         let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
         let ver_reg = load_registry(&path).unwrap();
 
-        for key in ["legacy", "external"] {
+        for key in ["legacy", "external", "guidance"] {
             assert_eq!(
                 core_reg.targets[key].digest(),
                 digest(&ver_reg[key]),
                 "core and verifier digests must match for target `{key}`"
             );
         }
+        let mut strict = core_reg.targets["guidance"].clone();
+        assert!(strict.allow_root_agents_md_edits);
+        strict.allow_root_agents_md_edits = false;
+        assert_ne!(strict.digest(), digest(&ver_reg["guidance"]));
         let mut without_review = core_reg.targets["external"].clone();
         assert!(without_review.policy_review.take().is_some());
         assert_ne!(without_review.digest(), digest(&ver_reg["external"]));

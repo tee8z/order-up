@@ -17312,6 +17312,16 @@ deployment = "Manual merge and rollout."
 
 #[tokio::test]
 async fn auto_open_pr_adopts_sandbox_draft_updates_body_and_marks_ready() {
+    auto_open_sandbox_draft(false, false).await;
+}
+
+#[tokio::test]
+async fn auto_open_pr_posts_review_on_draft_before_promotion() {
+    auto_open_sandbox_draft(true, false).await;
+    auto_open_sandbox_draft(true, true).await;
+}
+
+async fn auto_open_sandbox_draft(post_review: bool, fail_comment: bool) {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     std::fs::write(
         h._tmp.path().join("projects.toml"),
@@ -17326,13 +17336,41 @@ deployment = "Manual merge and rollout."
 "#,
     )
     .unwrap();
-    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    if post_review {
+        let file = h._tmp.path().join("projects.toml");
+        let projects = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            file,
+            format!("{projects}\npost_review_comment = true\nallow_root_agents_md_edits = true\n"),
+        )
+        .unwrap();
+        h.github.fail_comment.store(fail_comment, Ordering::SeqCst);
+    }
+    let base = if post_review {
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "AGENTS.md",
+            "Read README.md.\n",
+            "docs: seed guidance",
+        )
+    } else {
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"])
+    };
     let remote_head = push_file_commit(
         &h.bare_repo,
         "order-up/sandbox-auto-open",
         Some(&base),
-        "src/lib.rs",
-        r#"pub fn add(a: i32, b: i32) -> i32 {
+        if post_review {
+            "AGENTS.md"
+        } else {
+            "src/lib.rs"
+        },
+        if post_review {
+            "Read README.md and the architecture guide.\n"
+        } else {
+            r#"pub fn add(a: i32, b: i32) -> i32 {
     a + b
 }
 
@@ -17349,8 +17387,9 @@ fn existing_test() {
 fn mul_test() {
     assert_eq!(mul(3, 4), 12);
 }
-"#,
-        "feat: add mul from sandbox for auto-open",
+"#
+        },
+        "feat: update sandbox candidate for auto-open",
     );
     let sandbox_pr = "https://github.com/example/demo/pull/77".to_owned();
     *h.github.head_sha.lock().unwrap() = remote_head.clone();
@@ -17361,6 +17400,11 @@ fn mul_test() {
             pr_url: Some(sandbox_pr.clone()),
         });
 
+    if post_review {
+        let mut draft = register_open_pr(&h.github, 77, "order-up/sandbox-auto-open", &remote_head);
+        draft.is_draft = true;
+        h.github.landing_prs.lock().unwrap().insert(77, draft);
+    }
     let queued = h
         .controller
         .handle_rpc(json!({
@@ -17375,7 +17419,24 @@ fn mul_test() {
 
     let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
     assert_eq!(stage, "pr_open", "summary: {summary}");
-    assert!(summary.contains("Pull request open (ready for review):"));
+    if fail_comment {
+        assert!(summary.contains("Review comment not posted"), "{summary}");
+        assert!(h.github.ready_prs.lock().unwrap().is_empty());
+        assert!(h.github.landing_prs.lock().unwrap()[&77].is_draft);
+        close_writer(h.writer).await;
+        return;
+    }
+    if post_review {
+        let comments = h.github.comments.lock().unwrap().clone();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].0, 77);
+        assert!(comments[0].1.contains(&remote_head));
+        assert!(comments[0].1.contains("Independent agent review by"));
+    }
+    assert!(
+        summary.contains("Pull request open (ready for review):"),
+        "{summary}"
+    );
     assert!(
         h.github.created_prs.lock().unwrap().is_empty(),
         "should adopt sandbox PR without calling create_draft_pr"

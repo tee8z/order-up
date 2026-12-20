@@ -61,7 +61,7 @@ use order_up_db::{
 
 use crate::config::{AgentActor, AgentPolicy, ControllerConfig};
 use crate::integrity::{
-    compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_task,
+    compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
     requires_attention, scan_commit_range_secrets, scan_staged_secrets,
 };
 use crate::land_queue::LandConflictContext;
@@ -2360,6 +2360,7 @@ impl PipelineContext {
                         &remote_url,
                         &base,
                         &policy.hash,
+                        profile.allow_root_agents_md_edits,
                         self.enforce_secret_scan,
                     )
                     .await
@@ -2423,6 +2424,7 @@ impl PipelineContext {
                         &repo,
                         &base,
                         &policy.hash,
+                        profile.allow_root_agents_md_edits,
                         self.enforce_secret_scan,
                     )
                     .await
@@ -2692,7 +2694,7 @@ impl PipelineContext {
 
 For isolated jobs, check `buzz-job-git status` first. When available, use it for all GitHub work. The shell cannot read signing keys, GitHub tokens or relay credentials. Do not seek credentials, change permissions or bypass the helper. Use a writable temporary directory for HOME and build caches if needed.
 Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then cd into DIR. For an existing Order Up draft specified by the task, add `--pr NUMBER` to status, checkout and publish. Confirm the repository, branch and head before editing.
-Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Reply here through the harness. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
+Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Return the result through the harness for independent review. Order Up handles the GitHub review comment and ready-for-review transition when configured. A missing gh login or relay key is expected in an isolated job. Never approve your own work or claim the PR is ready based on a private review. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
                 }
                 let mut bind = crate::job_events::PendingJobBind::new(
                     agent_pubkey.clone(),
@@ -3386,15 +3388,26 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             })
             .await?;
 
+        let registry = self.config.load_registry();
+        let profile = registry
+            .targets
+            .get(&run.target_id)
+            .ok_or_else(|| anyhow!("Target `{}` is not enrolled", run.target_id))?;
+        if profile.digest() != run.profile_hash {
+            bail!("Verification policy changed. Queue a new run before packaging.");
+        }
+        let task_kind = run_task_kind(run.task_spec.as_deref());
+        let protected_entries = |entries: &[_]| {
+            protected_diff_entries_for_target(
+                entries,
+                task_kind.as_deref(),
+                profile.allow_root_agents_md_edits,
+            )
+        };
         let (head, tree, published_branch, remote_pr_url) = if let Some(remote) = remote_candidate {
             // Read-only remote candidate path (e.g. Buzz Sandbox): fetch the pushed branch,
             // verify it matches the reported SHA and descends from `session.base`, and check
             // protected paths/secrets without creating local commits or holding Git write creds.
-            let registry = self.config.load_registry();
-            let profile = registry
-                .targets
-                .get(&run.target_id)
-                .ok_or_else(|| anyhow!("Target `{}` is not enrolled", run.target_id))?;
             let remote_url = self.remote_url(&run.target_id, profile);
             let fetched = self
                 .git
@@ -3421,9 +3434,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
             let diff_entries =
                 diff_raw_entries(self.runner.as_ref(), &repo, &session.base, &fetched).await?;
-            let task_kind = run_task_kind(run.task_spec.as_deref());
-            let touched_protected =
-                protected_diff_entries_for_task(&diff_entries, task_kind.as_deref());
+            let touched_protected = protected_entries(&diff_entries);
             if !touched_protected.is_empty() {
                 bail!(
                     "Candidate modified protected policy paths: {}",
@@ -3482,9 +3493,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
                 // Protected path & git file-mode check on staged changes (`--raw --no-renames -z`).
                 let staged_entries = diff_cached_raw_entries(self.runner.as_ref(), &repo).await?;
-                let task_kind = run_task_kind(run.task_spec.as_deref());
-                let touched_protected =
-                    protected_diff_entries_for_task(&staged_entries, task_kind.as_deref());
+                let touched_protected = protected_entries(&staged_entries);
                 if !touched_protected.is_empty() {
                     bail!(
                         "Candidate modified protected policy paths: {}",
@@ -3496,12 +3505,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     scan_staged_secrets(self.runner.as_ref(), &repo).await?;
                 }
 
-                let signoff = self
-                    .config
-                    .load_registry()
-                    .targets
-                    .get(&run.target_id)
-                    .is_some_and(|p| p.signoff);
+                let signoff = profile.signoff;
                 let commit_msg =
                     format!("feat: {}", run.title.chars().take(150).collect::<String>());
                 let mut commit_args = vec![
@@ -3580,9 +3584,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             // commits made directly in the worktree (even when `status --porcelain` was empty).
             let committed_entries =
                 diff_raw_entries(self.runner.as_ref(), &repo, &session.base, &head).await?;
-            let task_kind = run_task_kind(run.task_spec.as_deref());
-            let touched_protected =
-                protected_diff_entries_for_task(&committed_entries, task_kind.as_deref());
+            let touched_protected = protected_entries(&committed_entries);
             if !touched_protected.is_empty() {
                 bail!(
                     "Candidate modified protected policy paths: {}",
@@ -8688,7 +8690,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
         let auto_promote = profile.auto_open_pr && !named_review && !is_bootstrap_task;
 
-        let (pr_url, promoted_ready) = if let Some(found) = existing {
+        let (pr_url, promotion) = if let Some(found) = existing {
             if found.state != PullRequestState::Open {
                 let stage = found.state.as_str().to_ascii_lowercase();
                 let pr_url = found.url.clone();
@@ -8714,8 +8716,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             if run.stage == "publish_queued" {
                 claim_draft().await?;
             }
-            let mut promoted = false;
-            if auto_promote {
+            let promotion = if auto_promote {
                 let repo = self.run_work_dir(&run.id, run.attempt);
                 let (records, evidence_unavailable) = match self
                     .db
@@ -8743,16 +8744,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         evidence_unavailable,
                     )
                     .await;
-                promoted = self
-                    .promote_pr_ready_if_allowed(
-                        &profile.repository,
-                        found.number,
-                        head,
-                        Some(&body_text),
-                    )
-                    .await?;
-            }
-            (found.url, promoted)
+                Some((found.number, Some(body_text)))
+            } else {
+                None
+            };
+            (found.url, promotion)
         } else {
             if run.stage == "publication_attention" {
                 return Ok(()); // Observe-only until owner retries or abandons.
@@ -8937,26 +8933,34 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
                 self.require_buzz_review(&run.id, head).await?;
             }
-            let parsed_number = order_up_adapters::github::parse_pr_url(&created_pr_url)
+            let promotion = order_up_adapters::github::parse_pr_url(&created_pr_url)
                 .ok()
-                .map(|(_, num)| num);
-            let promoted = if auto_promote {
-                if let Some(pr_number) = parsed_number {
-                    self.promote_pr_ready_if_allowed(&profile.repository, pr_number, head, None)
-                        .await?
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            (created_pr_url, promoted)
+                .filter(|(repo, _)| auto_promote && repo.eq_ignore_ascii_case(&profile.repository))
+                .map(|(_, number)| (number, None));
+            (created_pr_url, promotion)
         };
 
+        let promote = || async {
+            match &promotion {
+                Some((number, body)) => {
+                    self.promote_pr_ready_if_allowed(
+                        &profile.repository,
+                        *number,
+                        head,
+                        body.as_deref(),
+                    )
+                    .await
+                }
+                None => Ok(false),
+            }
+        };
+        // A required review comment must be posted while the PR is still a draft.
+        let mut promoted_ready = !profile.post_review_comment && promote().await?;
+        let ready_summary = format!(
+            "Pull request open (ready for review): {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
+        );
         let summary = if promoted_ready {
-            format!(
-                "Pull request open (ready for review): {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
-            )
+            ready_summary.clone()
         } else {
             format!(
                 "Draft pull request: {pr_url}\n\nVerified commit: `{head}`. Use the repository's required merge checks. Production releases require fresh owner approval."
@@ -8975,21 +8979,29 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // A crash after GitHub accepts the comment must not replay it on
         // restart. Finish the durable transition before this optional write.
         if profile.post_review_comment {
-            if let Err(reason) = self
+            let summary = match self
                 .post_passing_review(run, head, profile, &branch, &complete_req.pr_url)
                 .await
             {
-                let summary = format!(
-                    "{}\n\nReview comment not posted. {reason}",
-                    complete_req.summary
-                );
-                if let Err(error) = self
-                    .db
-                    .update_waiting_summary(run.id.clone(), run.attempt, "pr_open".into(), summary)
-                    .await
-                {
-                    tracing::warn!(run_id = %run.id, %error, reason, "failed to record missing review comment");
-                }
+                Err(reason) => format!("{}\n\nReview comment not posted. {reason}", complete_req.summary),
+                Ok(()) if promotion.is_some() => match promote().await {
+                    Ok(true) => {
+                        promoted_ready = true;
+                        ready_summary
+                    }
+                    Ok(false) | Err(_) => format!(
+                        "{}\n\nReview posted. Could not confirm ready status. Check GitHub before retrying manually.",
+                        complete_req.summary
+                    ),
+                },
+                Ok(()) => return Ok(()),
+            };
+            if let Err(error) = self
+                .db
+                .update_waiting_summary(run.id.clone(), run.attempt, "pr_open".into(), summary)
+                .await
+            {
+                tracing::warn!(run_id = %run.id, %error, "failed to record review publication result");
             }
         }
 

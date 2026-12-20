@@ -733,6 +733,16 @@ pub fn protected_diff_entries_for_task(
     entries: &[RawDiffEntry],
     task_kind: Option<&str>,
 ) -> Vec<String> {
+    protected_diff_entries_for_target(entries, task_kind, false)
+}
+
+/// Only the trusted registry can opt a target in. Keep path-only checks strict
+/// for receipt reuse, automatic conflict resolution and unscoped callers.
+pub fn protected_diff_entries_for_target(
+    entries: &[RawDiffEntry],
+    task_kind: Option<&str>,
+    allow_root_agents_md_edits: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let is_skill_consolidate = task_kind == Some(SKILL_CONSOLIDATE_TASK);
@@ -760,6 +770,13 @@ pub fn protected_diff_entries_for_task(
             } else {
                 None
             }
+        } else if allow_root_agents_md_edits
+            && entry.path == "AGENTS.md"
+            && entry.status == "M"
+            && entry.old_mode == "100644"
+            && entry.new_mode == "100644"
+        {
+            None
         } else if is_protected_path(&entry.path) {
             if matches!(entry.new_mode.as_str(), "120000" | "160000") {
                 Some(format!(
@@ -847,6 +864,57 @@ pub async fn diff_cached_raw_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_root_guidance_edits_are_target_scoped_and_regular_file_only() {
+        let entry = RawDiffEntry {
+            old_mode: "100644".into(),
+            new_mode: "100644".into(),
+            status: "M".into(),
+            path: "AGENTS.md".into(),
+        };
+        let edits = std::slice::from_ref(&entry);
+        assert_eq!(
+            protected_diff_entries_for_target(edits, None, false),
+            ["AGENTS.md"]
+        );
+        assert!(protected_diff_entries_for_target(edits, Some("implement"), true).is_empty());
+        assert!(protected_diff_entries_for_target(edits, None, true).is_empty());
+        assert_eq!(
+            protected_diff_entries_for_target(edits, Some(BOOTSTRAP_VERIFICATION_TASK), true),
+            ["AGENTS.md"]
+        );
+        for path in [
+            "src/AGENTS.md",
+            ".agents/skills/a.md",
+            ".github/workflows/ci.yml",
+            ".order-up.toml",
+        ] {
+            let other = RawDiffEntry {
+                path: path.into(),
+                ..entry.clone()
+            };
+            assert_eq!(
+                protected_diff_entries_for_target(&[entry.clone(), other], None, true),
+                [path]
+            );
+        }
+        for (status, old_mode, new_mode) in [
+            ("D", "100644", "000000"),
+            ("A", "000000", "100644"),
+            ("T", "100644", "120000"),
+            ("M", "100644", "100755"),
+            ("T", "160000", "100644"),
+        ] {
+            let other = RawDiffEntry {
+                status: status.into(),
+                old_mode: old_mode.into(),
+                new_mode: new_mode.into(),
+                ..entry.clone()
+            };
+            assert!(!protected_diff_entries_for_target(&[other], None, true).is_empty());
+        }
+    }
 
     #[test]
     fn both_justfile_spellings_require_review() {

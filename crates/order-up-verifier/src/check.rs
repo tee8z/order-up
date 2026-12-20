@@ -21,7 +21,7 @@ use order_up_controller::dead_dep_items::{
     scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git, DeadDependencyItem,
 };
 use order_up_controller::integrity::{
-    is_protected_path, parse_git_diff_raw_z, protected_diff_entries_for_task, RawDiffEntry,
+    is_protected_path, parse_git_diff_raw_z, protected_diff_entries_for_target, RawDiffEntry,
 };
 use order_up_controller::scope::{
     partition_stages_by_scope, resolve_cargo_workspace, resolve_scope_for_scheduled_trigger,
@@ -1608,7 +1608,13 @@ fn checked_policy_revision<'a>(
 ) -> Result<&'a str> {
     let task = request.get("task_kind").and_then(Value::as_str);
     if request.get("policy_revision").is_none() && request.get("reviewed_pr").is_none() {
-        if !protected_diff_entries_for_task(entries, task).is_empty() {
+        if !protected_diff_entries_for_target(
+            entries,
+            task,
+            profile["allow_root_agents_md_edits"] == true,
+        )
+        .is_empty()
+        {
             bail!("Verification policy changes require manual review");
         }
         return Ok(base);
@@ -3464,6 +3470,21 @@ fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn root_guidance_edits_require_the_verifiers_own_target_opt_in() {
+        let entries = parse_git_diff_raw_z(
+            ":100644 100644 a b M\0AGENTS.md\0:100644 100644 a b M\0README.md\0",
+        )
+        .unwrap();
+        let enabled = json!({"allow_root_agents_md_edits":true});
+        let empty = json!({});
+        assert!(checked_policy_revision(&enabled, &empty, "base", "head", &entries).is_err());
+        assert_eq!(
+            checked_policy_revision(&empty, &enabled, "base", "head", &entries).unwrap(),
+            "base"
+        );
+    }
 
     #[test]
     fn reviewed_policy_accepts_only_an_isolated_regular_nix_options_edit() {

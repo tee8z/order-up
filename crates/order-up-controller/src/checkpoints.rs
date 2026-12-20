@@ -28,7 +28,7 @@ use order_up_db::{
 };
 
 use crate::integrity::{
-    diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_task,
+    diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
     scan_commit_range_secrets, scan_staged_secrets,
 };
 
@@ -547,6 +547,7 @@ pub async fn verify_and_restore_local_checkpoint(
     repo: &Path,
     current_base: &str,
     current_stage_hash: &str,
+    allow_root_agents_md_edits: bool,
     enforce_secret_scan: bool,
 ) -> Result<CheckpointRestoreOutcome> {
     let progress: CheckpointProgress = serde_json::from_str(&cp.progress_json).unwrap_or_default();
@@ -757,7 +758,11 @@ pub async fn verify_and_restore_local_checkpoint(
         }
     };
     let task_kind = run_task_kind(run.task_spec.as_deref());
-    let touched_protected = protected_diff_entries_for_task(&staged_entries, task_kind.as_deref());
+    let touched_protected = protected_diff_entries_for_target(
+        &staged_entries,
+        task_kind.as_deref(),
+        allow_root_agents_md_edits,
+    );
     if !touched_protected.is_empty() {
         reset_clean_worktree(runner, repo).await;
         let reason = format!(
@@ -1222,6 +1227,7 @@ pub async fn verify_remote_checkpoint(
     remote_url: &str,
     current_base: &str,
     current_stage_hash: &str,
+    allow_root_agents_md_edits: bool,
     enforce_secret_scan: bool,
 ) -> Result<RemoteRestoreOutcome> {
     let progress: CheckpointProgress = serde_json::from_str(&cp.progress_json).unwrap_or_default();
@@ -1393,7 +1399,11 @@ pub async fn verify_remote_checkpoint(
                     .await
                     .unwrap_or_default();
                 let task_kind = run_task_kind(run.task_spec.as_deref());
-                let protected = protected_diff_entries_for_task(&entries, task_kind.as_deref());
+                let protected = protected_diff_entries_for_target(
+                    &entries,
+                    task_kind.as_deref(),
+                    allow_root_agents_md_edits,
+                );
                 if !protected.is_empty() {
                     let reason = format!(
                         "remote checkpoint branch `{branch}` modified protected policy paths: {}",
@@ -1893,7 +1903,7 @@ mod tests {
         assert_eq!(cp.storage_kind, "local_patch");
 
         let outcome = verify_and_restore_local_checkpoint(
-            &runner, &db, &run, &cp, &repo2, &base_sha, "stage-1", false,
+            &runner, &db, &run, &cp, &repo2, &base_sha, "stage-1", false, false,
         )
         .await
         .unwrap();
@@ -1952,7 +1962,7 @@ mod tests {
             ],
         );
         let rejected = verify_and_restore_local_checkpoint(
-            &runner, &db, &run, &bad_cp, &repo3, &base_sha, "stage-1", false,
+            &runner, &db, &run, &bad_cp, &repo3, &base_sha, "stage-1", false, false,
         )
         .await
         .unwrap();
@@ -2126,6 +2136,7 @@ mod tests {
             &base_sha,
             "stage-r1",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -2155,6 +2166,7 @@ mod tests {
             origin.to_str().unwrap(),
             &base_sha,
             "stage-r1",
+            false,
             false,
         )
         .await
@@ -2213,6 +2225,7 @@ mod tests {
             origin.to_str().unwrap(),
             &base_sha,
             "stage-r1",
+            false,
             false,
         )
         .await

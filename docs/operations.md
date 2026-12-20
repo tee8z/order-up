@@ -17,7 +17,14 @@ Set `post_review_comment = true` on a target in both registries before queuing a
 This applies to newly created drafts and matching open drafts, including drafts recovered after a lost response.
 The controller needs GitHub comment access. A read-only controller leaves publication to an external writer.
 If the run summary reports a missing comment, check the PR for the reviewed commit before posting manually.
-This setting leaves drafts in their current state.
+With `auto_open_pr = true`, the controller posts the review while the PR is a draft, then checks the head again before marking it ready.
+A failed comment leaves the draft for manual follow-up. With `auto_open_pr = false`, publication leaves the PR in draft.
+
+### Review root instructions
+
+Set `allow_root_agents_md_edits = true` in both trusted registries for a forge target to let ordinary jobs propose edits to the existing root `AGENTS.md`.
+The file must stay a non-executable regular file. New files, deletion, nested instruction files and other protected paths retain their existing restrictions.
+Verification and independent review still apply. The default is off. Finish active runs before changing either setting because the target digest changes.
 
 ## Scheduling limits
 
