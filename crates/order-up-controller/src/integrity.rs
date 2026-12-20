@@ -496,6 +496,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "Justfile",
     "Makefile",
     ".cargo/",
+    ".mbx.toml",
     ".github/",
     ".gitmodules",
     "AGENTS.md",
@@ -1062,6 +1063,7 @@ mod tests {
             "flake.nix",
             ".orderup.toml",
             ".kitchen.toml",
+            ".mbx.toml",
             ".agents/hooks/pre-commit",
             ".agents/skills/../escape.md",
         ] {
