@@ -12,12 +12,24 @@ let
   '';
   verifier = import ./verifier.nix {
     inherit pkgs source;
-    inherit (cfg.verifier) projectsFile monitoringFile;
+    inherit (cfg.verifier)
+      projectsFile
+      monitoringFile
+      cacheBackend
+      mbxPackage
+      mbxMaxTotalSize
+      mbxMinFreeSize
+      mbxShareWorkspaceRoot
+      ;
   };
 in {
   imports = [ ./options.nix ./agent-tools.nix ./paseo.nix ./lific.nix ./order-up-cook.nix ./order-up-board.nix ./order-up-server.nix ./autodeploy.nix ];
 
   config = lib.mkIf cfg.enable {
+    assertions = [{
+      assertion = cfg.verifier.cacheBackend != "mbx" || cfg.verifier.mbxPackage != null;
+      message = "services.order-up.verifier.mbxPackage must be set when cacheBackend = \"mbx\".";
+    }];
     environment.etc."lab-agents/AGENTS.md".text = lib.mkAfter ''
 
       ## Builder reservation
