@@ -34,6 +34,7 @@ pub mod paseo_origin;
 pub mod paseo_watch;
 pub mod pipeline;
 pub mod pr_evidence;
+pub mod pr_revise;
 pub mod pr_watch;
 mod quota_shadow;
 pub mod research_fanout;

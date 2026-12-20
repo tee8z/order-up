@@ -20132,3 +20132,402 @@ async fn ambiguous_not_mergeable_on_behind_pr_rebases_instead_of_denied() {
     assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 2);
     close_writer(h.writer).await;
 }
+
+const REVISE_BRANCH: &str = "order-up/pa-3e03eb4f-3e03eb4f";
+
+/// Seed an open controller-owned PR `#number` on `branch` (from the initial
+/// `main`), then advance `main` so the PR is behind. Returns `(initial_main, pr_head)`.
+fn seed_order_up_pr(h: &TestHarness, number: u64, branch: &str) -> (String, String) {
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&initial_main),
+        "docs/notes.md",
+        "Draft notes from the first Order Up run.\n",
+        "docs: draft notes",
+    );
+    git_cmd(
+        &h.bare_repo,
+        &["update-ref", &format!("refs/pull/{number}/head"), &pr_head],
+    );
+    register_open_pr(&h.github, number, branch, &pr_head);
+    (initial_main, pr_head)
+}
+
+fn revise_request(pr_number: u64) -> Value {
+    json!({
+        "action": "enqueue_run",
+        "target_id": "demo",
+        "title": format!("Update PR #{pr_number}"),
+        "instructions": "Add the multiplication helper to the existing PR and keep existing tests green.",
+        "kind": "revise",
+        "pr_number": pr_number,
+    })
+}
+
+#[tokio::test]
+async fn pr_revise_continues_existing_order_up_pr_and_updates_it_in_place() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let (initial_main, pr_head) = seed_order_up_pr(&h, 77, REVISE_BRANCH);
+    let moved_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES.md",
+        "main moved after the PR opened\n",
+        "chore: move main",
+    );
+    let pr_url = "https://github.com/example/demo/pull/77";
+
+    let queued = h.controller.handle_rpc(revise_request(77)).await.unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        run_task_kind(row.task_spec.as_deref()).as_deref(),
+        Some("pr-revise")
+    );
+
+    // queued -> preparing -> coding: the coder starts from the PR head on the PR branch.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "coding", "{}", run.summary);
+    assert_eq!(
+        run.base.as_deref(),
+        Some(initial_main.as_str()),
+        "run base is the PR merge-base so review and verification see the whole PR"
+    );
+    assert_ne!(run.base.as_deref(), Some(moved_main.as_str()));
+    assert_eq!(run.published_branch.as_deref(), Some(REVISE_BRANCH));
+    assert_eq!(run.pr_url.as_deref(), Some(pr_url));
+    let session = h.db.coding_session(&run_id, 1).await.unwrap().unwrap();
+    assert_eq!(session.base, pr_head, "coding starts from the live PR head");
+    let work = h.state_dir.join("work").join(&run_id).join("1");
+    assert!(work.join("docs/notes.md").exists());
+    let prompt = h
+        .paseo
+        .coder_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert!(
+        prompt.contains("Revising existing pull request #77"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("force-push"), "{prompt}");
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "ready", 10).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let head = run.head.clone().unwrap();
+    assert_ne!(head, pr_head);
+    git_cmd(&work, &["merge-base", "--is-ancestor", &pr_head, &head]);
+    let review_prompt = h
+        .paseo
+        .review_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert!(
+        review_prompt.contains(&initial_main),
+        "independent review covers the whole PR from its merge-base: {review_prompt}"
+    );
+
+    h.controller
+        .handle_rpc(json!({ "action": "publish", "run_id": run_id, "head": head }))
+        .await
+        .unwrap();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 5).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.pr_url.as_deref(), Some(pr_url));
+    assert!(
+        h.github.created_prs.lock().unwrap().is_empty(),
+        "a revision updates the existing PR instead of opening a new one"
+    );
+    assert_eq!(
+        git_stdout(
+            &h.bare_repo,
+            &["rev-parse", &format!("refs/heads/{REVISE_BRANCH}")]
+        ),
+        head,
+        "the PR branch fast-forwarded to the verified head"
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+        moved_main,
+        "main is untouched"
+    );
+    assert!(h
+        .github
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(sha, state)| sha == &head && state == "success"));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_revise_rejects_closed_foreign_fork_and_already_owned_prs() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let reject = |req: Value| {
+        let controller = &h.controller;
+        async move { controller.handle_rpc(req).await.unwrap_err().to_string() }
+    };
+
+    let missing = reject(json!({
+        "action": "enqueue_run", "target_id": "demo", "title": "Update PR",
+        "instructions": "Update the docs in the existing pull request please.",
+        "kind": "revise",
+    }))
+    .await;
+    assert!(
+        missing.contains("require `pr_number` or `pr_url`"),
+        "{missing}"
+    );
+
+    seed_order_up_pr(&h, 81, "order-up/closed-81");
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&81)
+        .unwrap()
+        .state = PullRequestState::Closed;
+    let closed = reject(revise_request(81)).await;
+    assert!(closed.contains("is closed"), "{closed}");
+    assert!(closed.contains("Queue a normal run"), "{closed}");
+
+    seed_order_up_pr(&h, 82, "feature/human-82");
+    let human = reject(revise_request(82)).await;
+    assert!(human.contains("not controller-owned"), "{human}");
+
+    seed_order_up_pr(&h, 83, "order-up/fork-83");
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&83)
+        .unwrap()
+        .is_cross_repository = Some(true);
+    let fork = reject(revise_request(83)).await;
+    assert!(fork.contains("fork"), "{fork}");
+
+    let mut wrong_repo = revise_request(84);
+    wrong_repo["pr_url"] = json!("https://github.com/other/demo/pull/84");
+    let wrong_repo = reject(wrong_repo).await;
+    assert!(wrong_repo.contains("does not match target"), "{wrong_repo}");
+
+    // A queued revision owns the PR until it reaches pr_open.
+    seed_order_up_pr(&h, 86, "order-up/owned-86");
+    let first = h.controller.handle_rpc(revise_request(86)).await.unwrap();
+    assert_eq!(first["stage"].as_str(), Some("queued"));
+    let owned = reject(revise_request(86)).await;
+    assert!(owned.contains("already working on PR #86"), "{owned}");
+
+    assert_eq!(
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "rejected revisions never queue a run"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_revise_rechecks_the_pr_before_coding() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_order_up_pr(&h, 88, "order-up/recheck-88");
+    let queued = h.controller.handle_rpc(revise_request(88)).await.unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    // The PR merges after queuing; preparation must refuse instead of coding.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&88)
+        .unwrap()
+        .state = PullRequestState::Merged;
+    let _ = h.controller.run_tick(CancellationToken::new(), true).await;
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_ne!(run.stage, "coding");
+    assert!(
+        run.summary.contains("Cannot revise PR #88 is merged"),
+        "{} {}",
+        run.stage,
+        run.summary
+    );
+    assert!(h.paseo.coder_prompts.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_order_up_pr(&h, 89, "order-up/regress-89");
+
+    // Blocker 3: idempotent retry with the same Paseo submission_id deduplicates
+    // instead of tripping conflicting_revision_owner on the run it just created.
+    let mut req = revise_request(89);
+    req["_verified_paseo_origin"] = json!({
+        "owner": "owner",
+        "server_id": "paseo-test",
+        "conversation_agent_id": "chat-revise-89",
+        "workspace_id": null,
+        "submission_id": "sub-revise-89-dedup"
+    });
+    let first = h.controller.handle_rpc(req.clone()).await.unwrap();
+    assert_eq!(first["deduplicated"], json!(false));
+    let second = h.controller.handle_rpc(req).await.unwrap();
+    assert_eq!(second["deduplicated"], json!(true));
+    assert_eq!(second["run_id"], first["run_id"]);
+    let run_id = first["run_id"].as_str().unwrap().to_owned();
+
+    // Blocker 4: transient failure on set_commit_status after push_branch pushes
+    // the branch moves to publication_attention; an owner retry (`publish` ->
+    // `publication_retry`) sees head_ref_oid == head and must still call
+    // set_commit_status before moving to pr_open.
+    let (stage, summary) = run_until_stage(&h, &run_id, "ready", 15).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let head1 =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head
+            .unwrap();
+    h.github.set_status_fail_calls.lock().unwrap().insert(1);
+    h.controller
+        .handle_rpc(json!({ "action": "publish", "run_id": run_id, "head": head1 }))
+        .await
+        .unwrap();
+    let (stage, summary) = run_until_stage(&h, &run_id, "publication_attention", 5).await;
+    assert_eq!(stage, "publication_attention", "{summary}");
+    assert_eq!(h.github.set_status_calls.load(Ordering::SeqCst), 1);
+    // Simulate GitHub reflecting the pushed head on PR #89; ticking in
+    // publication_attention must remain observe-only until owner retries.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&89)
+        .unwrap()
+        .head_ref_oid = head1.clone();
+    let _ = h.controller.run_tick(CancellationToken::new(), true).await;
+    let paused =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(paused.stage, "publication_attention");
+    assert_eq!(h.github.set_status_calls.load(Ordering::SeqCst), 1);
+    // Owner retries publication: head_ref_oid == head, yet set_commit_status runs!
+    h.controller
+        .handle_rpc(json!({ "action": "publish", "run_id": run_id, "head": head1 }))
+        .await
+        .unwrap();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 10).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    assert_eq!(
+        h.github.set_status_calls.load(Ordering::SeqCst),
+        2,
+        "expected set_commit_status retry even when head_ref_oid == head"
+    );
+
+    // Blocker 1: a pr-revise run in publication_attention whose live PR head
+    // does not match its verified head must remain observe-only across ticks
+    // without clobbering its recorded summary.
+    seed_order_up_pr(&h, 90, "order-up/regress-90");
+    let mut moved_req = revise_request(90);
+    moved_req["title"] = json!("Second revise");
+    let second_run = h.controller.handle_rpc(moved_req).await.unwrap();
+    let run2_id = second_run["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run2_id, "ready", 15).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let expected_summary = "PR moved externally; awaiting owner retry.";
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: run2_id.clone(),
+        stage: "publication_attention".to_owned(),
+        summary: expected_summary.to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    // Ensure live PR head differs from run2's verified head.
+    let other_head = "9".repeat(40);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&90)
+        .unwrap()
+        .head_ref_oid = other_head;
+    let _ = h.controller.run_tick(CancellationToken::new(), true).await;
+    let _ = h.controller.run_tick(CancellationToken::new(), true).await;
+    let after =
+        h.db.read_handle()
+            .run_by_id(&run2_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(after.stage, "publication_attention");
+    assert_eq!(after.summary, expected_summary);
+
+    // Even if PR #90 is closed/merged externally while paused in
+    // publication_attention, ticks stay observe-only without clobbering summary.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&90)
+        .unwrap()
+        .state = PullRequestState::Closed;
+    let _ = h.controller.run_tick(CancellationToken::new(), true).await;
+    let after_closed =
+        h.db.read_handle()
+            .run_by_id(&run2_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(after_closed.stage, "publication_attention");
+    assert_eq!(after_closed.summary, expected_summary);
+
+    close_writer(h.writer).await;
+}

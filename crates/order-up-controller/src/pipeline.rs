@@ -39,9 +39,9 @@ use order_up_core::land_queue::{
     can_carry_forward_review, VerificationReceiptSource, VerificationTier,
 };
 use order_up_core::lessons::{
-    pr_review_inputs, regression_fix_inputs, run_task_kind, skill_consolidate_lesson_ids,
-    skill_consolidate_repeat_rules, BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK,
-    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
+    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, PrReviseInputs,
+    BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::test_health::{
@@ -62,7 +62,7 @@ use order_up_db::{
 use crate::config::{AgentActor, AgentPolicy, ControllerConfig};
 use crate::integrity::{
     compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
-    requires_attention, scan_commit_range_secrets, scan_staged_secrets,
+    requires_attention, scan_commit_range_secrets, scan_staged_secrets, RawDiffEntry,
 };
 use crate::land_queue::LandConflictContext;
 use crate::pr_evidence::{
@@ -97,6 +97,17 @@ struct ReviewRevisionContext {
     decisions_honored: Option<bool>,
     #[serde(default)]
     findings: Vec<ReviewFinding>,
+}
+
+/// Checkout state for a `pr-revise` run prepared from an existing PR head.
+struct PrRevisionCheckout {
+    pr_number: u64,
+    pr_url: String,
+    head_branch: String,
+    /// Live PR head the coder starts from (the coding-session base).
+    pr_head: String,
+    /// Merge-base of the PR head and the target branch (the run base).
+    merge_base: String,
 }
 
 struct CarriedReviewPlan {
@@ -788,6 +799,249 @@ impl PipelineContext {
                 &run.id[..run.id.len().min(8)]
             )
         })
+    }
+
+    /// Re-validate a `pr-revise` run against the live PR, fetch its exact head and
+    /// detach the checkout there. Fails closed if the PR is no longer revisable, its
+    /// branch changed, another in-flight run owns it, or the fetched head differs
+    /// from GitHub's reported head.
+    async fn checkout_pr_revision(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        repo: &Path,
+        remote_url: &str,
+        rv: &PrReviseInputs,
+        target_tip: &str,
+    ) -> Result<PrRevisionCheckout> {
+        let hint = crate::pr_revise::FRESH_RUN_HINT;
+        let info = self
+            .github
+            .inspect_pr_for_landing(&profile.repository, rv.pr_number)
+            .await
+            .with_context(|| format!("inspect pull request #{} for revision", rv.pr_number))?;
+        crate::pr_revise::check_revisable_pr(
+            &info,
+            &profile.repository,
+            &profile.branch,
+            rv.pr_number,
+        )
+        .map_err(|reason| anyhow!("Cannot revise {reason} {hint}"))?;
+        if info.head_ref_name != rv.head_branch {
+            bail!(
+                "PR #{} head branch changed from `{}` to `{}` after this revision was queued. {hint}",
+                rv.pr_number,
+                rv.head_branch,
+                info.head_ref_name
+            );
+        }
+        // Tie-break concurrent submissions: a newer revise run that has not started
+        // coding yields to this one instead of both refusing.
+        let order = (run.created.as_str(), run.id.as_str());
+        let active: Vec<RunRow> = self
+            .db
+            .runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                !(matches!(r.stage.as_str(), "claiming" | "queued" | "preparing")
+                    && pr_revise_inputs(r.task_spec.as_deref()).is_some()
+                    && (r.created.as_str(), r.id.as_str()) > order)
+            })
+            .collect();
+        if let Some(owner) = crate::pr_revise::conflicting_revision_owner(
+            &active,
+            Some(&run.id),
+            &run.target_id,
+            &rv.pr_url,
+            &rv.head_branch,
+        ) {
+            bail!(
+                "Run {} (stage {}) is already working on PR #{}; refusing a concurrent revision.",
+                owner.identifier,
+                owner.stage,
+                rv.pr_number
+            );
+        }
+        let target_git = self.git.for_target(profile);
+        let fetched = target_git
+            .fetch_pull_request(repo, remote_url, rv.pr_number)
+            .await
+            .with_context(|| format!("fetch pull request #{} head ref", rv.pr_number))?;
+        if fetched != info.head_ref_oid {
+            bail!(
+                "Pull request #{} head ref `{fetched}` does not match GitHub head `{}`.",
+                rv.pr_number,
+                info.head_ref_oid
+            );
+        }
+        let branch_head = target_git
+            .fetch_branch(repo, remote_url, &rv.head_branch)
+            .await
+            .with_context(|| format!("fetch PR branch `{}`", rv.head_branch))?;
+        if branch_head != fetched {
+            bail!(
+                "PR branch `{}` points to `{branch_head}`, but PR #{} reports `{fetched}`. Retry once GitHub settles.",
+                rv.head_branch,
+                rv.pr_number
+            );
+        }
+        let merge_base = self.git.merge_base(repo, target_tip, &fetched).await?;
+        self.git.checkout_detach(repo, &fetched).await?;
+        Ok(PrRevisionCheckout {
+            pr_number: rv.pr_number,
+            pr_url: info.url.trim_end_matches('/').to_owned(),
+            head_branch: info.head_ref_name,
+            pr_head: fetched,
+            merge_base,
+        })
+    }
+
+    /// Extra packaging gates for `pr-revise` candidates: the candidate must
+    /// fast-forward the PR head it started from (no rewritten PR commits), and the
+    /// whole PR (`run.base..head`, not just the new commits) must pass the
+    /// protected-path and secret checks.
+    async fn check_pr_revision_candidate(
+        &self,
+        run: &RunRow,
+        repo: &Path,
+        pr_head: &str,
+        head: &str,
+        protected_entries: &(dyn Fn(&[RawDiffEntry]) -> Vec<String> + Sync),
+    ) -> Result<()> {
+        if !self.git.is_ancestor(repo, pr_head, head).await? {
+            bail!(
+                "Revision candidate `{head}` does not build on PR head `{pr_head}`; \
+                 order up never rewrites existing PR commits."
+            );
+        }
+        let run_base = run
+            .base
+            .as_deref()
+            .ok_or_else(|| anyhow!("Revision run is missing its base commit"))?;
+        let whole_pr = diff_raw_entries(self.runner.as_ref(), repo, run_base, head).await?;
+        let touched = protected_entries(&whole_pr);
+        if !touched.is_empty() {
+            bail!(
+                "The revised pull request modifies protected policy paths: {}",
+                touched.join(", ")
+            );
+        }
+        if self.enforce_secret_scan {
+            scan_commit_range_secrets(self.runner.as_ref(), repo, run_base, head).await?;
+        }
+        Ok(())
+    }
+
+    /// Publish a verified `pr-revise` candidate by fast-forwarding the existing
+    /// PR branch. Returns `Ok(true)` when publication should proceed to adopt
+    /// and update the existing PR, or `Ok(false)` when `publication_attention`
+    /// is observe-only while the PR head does not yet match `head`.
+    /// When the branch already points at `head` (a remote worker pushed it, or
+    /// a previous attempt pushed before status reporting failed), skips local
+    /// checkout/push and still applies idempotent commit status. Never
+    /// force-pushes: if the PR moved to a commit that `head` does not descend
+    /// from, publication stops for the owner.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_pr_revision(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        rv: &PrReviseInputs,
+        branch: &str,
+        head: &str,
+        tree: &str,
+        claim_req: &ClaimPublicationRequest,
+    ) -> Result<bool> {
+        if branch != rv.head_branch {
+            bail!(
+                "Revision publication branch `{branch}` differs from PR #{} branch `{}`.",
+                rv.pr_number,
+                rv.head_branch
+            );
+        }
+        if run.stage == "publication_attention" {
+            return Ok(false); // Observe-only until owner retries or abandons.
+        }
+        let info = self
+            .github
+            .inspect_pr_for_landing(&profile.repository, rv.pr_number)
+            .await
+            .with_context(|| format!("inspect pull request #{} before publishing", rv.pr_number))?;
+        crate::pr_revise::check_revisable_pr(
+            &info,
+            &profile.repository,
+            &profile.branch,
+            rv.pr_number,
+        )
+        .map_err(|reason| anyhow!("Cannot publish revision: {reason}"))?;
+        if info.head_ref_name != rv.head_branch {
+            bail!(
+                "PR #{} head branch changed to `{}` during the revision.",
+                rv.pr_number,
+                info.head_ref_name
+            );
+        }
+        if info.head_ref_oid != head {
+            let repo = self.run_work_dir(&run.id, run.attempt);
+            if self.git.rev_parse(&repo, "HEAD").await? != head
+                || self.git.rev_parse(&repo, "HEAD^{tree}").await? != tree
+                || !self.git.status_porcelain(&repo).await?.is_empty()
+            {
+                bail!("Candidate changed after verification. Queue a new run.");
+            }
+            let remote_url = self.remote_url(&run.target_id, profile);
+            let live = self
+                .git
+                .for_target(profile)
+                .fetch_branch(&repo, &remote_url, branch)
+                .await
+                .with_context(|| format!("fetch PR branch `{branch}` before publishing"))?;
+            if !self.git.is_ancestor(&repo, &live, head).await? {
+                bail!(
+                    "PR #{} moved to `{}` since this revision started; refusing to overwrite those commits. \
+                     Queue a new revision from the current PR head.",
+                    rv.pr_number,
+                    &live[..live.len().min(8)]
+                );
+            }
+            if run.stage == "publish_queued" {
+                crate::retry_idempotent_write(|| {
+                    self.db.claim_publication_durable(claim_req.clone())
+                })
+                .await?;
+            }
+            crate::retry_idempotent_write(|| {
+                self.db.resume_publishing(run.id.clone(), head.to_owned())
+            })
+            .await?;
+            self.require_buzz_review(&run.id, head).await?;
+            self.git
+                .push_branch(&repo, head, branch)
+                .await
+                .context("fast-forward the existing PR branch")?;
+        }
+        if let Some(status_context) = profile.effective_status_context() {
+            if let Err(err) = self
+                .github
+                .set_commit_status(
+                    &profile.repository,
+                    head,
+                    "success",
+                    status_context,
+                    "Configured builder checks passed",
+                )
+                .await
+            {
+                let is_remote_ro = self.config.runtime
+                    == order_up_core::config::RuntimeMode::Remote
+                    && is_github_read_only_err(&err);
+                if !is_remote_ro {
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub fn remote_url(&self, target_id: &str, profile: &TargetProfile) -> String {
@@ -2121,12 +2375,27 @@ impl PipelineContext {
         {
             tracing::warn!(%err, "review history scan failed");
         }
+        // `pr-revise`: continue an existing controller-owned PR. The coder starts from
+        // the live PR head (`base` below, recorded as the coding-session base), while
+        // the run base is the PR's merge-base with the target branch so verification,
+        // review, policy and the PR body cover the whole PR rather than only the new commits.
+        let revision = match pr_revise_inputs(run.task_spec.as_deref()) {
+            Some(rv) => Some(
+                self.checkout_pr_revision(run, profile, &repo, &remote_url, &rv, &base)
+                    .await?,
+            ),
+            None => None,
+        };
+        let (run_base, base) = match &revision {
+            Some(rev) => (rev.merge_base.clone(), rev.pr_head.clone()),
+            None => (base.clone(), base),
+        };
         let fallback = self.config.resolve_target_manifest(profile);
         let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
         let policy = plan_from_repo_with_fallback(
             self.runner.as_ref(),
             &repo,
-            &base,
+            &run_base,
             self.config.types_dir.as_deref(),
             fallback_ref,
         )
@@ -2135,11 +2404,28 @@ impl PipelineContext {
         self.db
             .update_run_fields(UpdateRunFieldsRequest {
                 run_id: run.id.clone(),
-                base: Some(base.clone()),
+                base: Some(run_base.clone()),
                 stage_hash: Some(policy.hash.clone()),
+                pr_url: revision.as_ref().map(|r| r.pr_url.clone()),
+                published_branch: revision.as_ref().map(|r| r.head_branch.clone()),
                 ..Default::default()
             })
             .await?;
+        // Adopt the PR branch and URL for the rest of preparation so the branch
+        // name, worker prompt and open-PR revision grant all target the existing PR.
+        let adopted_run;
+        let run = match &revision {
+            Some(rev) => {
+                adopted_run = RunRow {
+                    base: Some(run_base.clone()),
+                    pr_url: Some(rev.pr_url.clone()),
+                    published_branch: Some(rev.head_branch.clone()),
+                    ..run.clone()
+                };
+                &adopted_run
+            }
+            None => run,
+        };
 
         // Branch stage run (no coding agent): freeze head/tree, stage bundle, verify directly.
         if !run.stage_id.is_empty() {
@@ -2378,6 +2664,15 @@ impl PipelineContext {
         } else {
             String::new()
         };
+        if let Some(rev) = &revision {
+            extra_context.push_str(&crate::pr_revise::format_revise_prompt_section(
+                rev.pr_number,
+                &rev.pr_url,
+                &rev.head_branch,
+                &rev.pr_head,
+                is_remote,
+            ));
+        }
         extra_context.push_str(&owner_decisions_note);
         extra_context.push_str(&review_revision_note);
         extra_context.push_str(&land_conflict_note);
@@ -3513,6 +3808,32 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 profile.allow_root_agents_md_edits,
             )
         };
+        let revise = pr_revise_inputs(run.task_spec.as_deref());
+        if let (Some(rv), Some(remote)) = (&revise, &remote_candidate) {
+            if remote.branch != rv.head_branch {
+                bail!(
+                    "Revision of PR #{} must push to its branch `{}`, but the worker reported `{}`. \
+                     Retry and ask the worker to commit on the existing PR branch.",
+                    rv.pr_number,
+                    rv.head_branch,
+                    remote.branch
+                );
+            }
+            if let Some(ref reported_url) = remote.pr_url {
+                let matches_expected = order_up_adapters::github::parse_pr_url(reported_url)
+                    .ok()
+                    .is_some_and(|(repo, num)| {
+                        repo.eq_ignore_ascii_case(&profile.repository) && num == rv.pr_number
+                    });
+                if !matches_expected {
+                    bail!(
+                        "Revision of PR #{} reported mismatched pull request `{reported_url}`; expected `{}`.",
+                        rv.pr_number,
+                        rv.pr_url
+                    );
+                }
+            }
+        }
         let (head, tree, published_branch, remote_pr_url) = if let Some(remote) = remote_candidate {
             // Read-only remote candidate path (e.g. Buzz Sandbox): fetch the pushed branch,
             // verify it matches the reported SHA and descends from `session.base`, and check
@@ -3704,13 +4025,23 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             (head, tree, None, None)
         };
 
+        if revise.is_some() {
+            self.check_pr_revision_candidate(run, &repo, &session.base, &head, &protected_entries)
+                .await?;
+        }
+
+        let pr_url_for_update = if let Some(ref rv) = revise {
+            Some(rv.pr_url.clone())
+        } else {
+            remote_pr_url
+        };
         self.db
             .update_run_fields(UpdateRunFieldsRequest {
                 run_id: run.id.clone(),
                 head: Some(head.clone()),
                 tree: Some(tree),
                 published_branch,
-                pr_url: remote_pr_url,
+                pr_url: pr_url_for_update,
                 ..Default::default()
             })
             .await?;
@@ -8192,10 +8523,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             // Allow one bounded coder revision round on actionable `changes` verdicts
             // (never on `escalate`, out-of-scope, or test-integrity failures).
             if executed.decision == "changes" && !notes.is_empty() {
+                // A `pr-revise` revision replays only the new commits on top of the PR
+                // head (the coding-session base), not the whole PR from the run base.
+                let from_base = match pr_revise_inputs(run.task_spec.as_deref()) {
+                    Some(_) => self
+                        .db
+                        .coding_session(&run.id, run.attempt)
+                        .await?
+                        .map(|c| c.base)
+                        .unwrap_or_else(|| base.to_owned()),
+                    None => base.to_owned(),
+                };
                 let rev_ctx = ReviewRevisionContext {
                     from_attempt: run.attempt,
                     from_head: head.to_owned(),
-                    from_base: base.to_owned(),
+                    from_base,
                     published_branch: run.published_branch.clone(),
                     decisions_honored: executed.parsed.decisions_honored,
                     findings: executed.parsed.findings.clone(),
@@ -8821,6 +9163,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
+        // Serialize a queued owner's stop with adoption of an existing draft
+        // just as we do before pushing a new branch.
+        let claim_req = ClaimPublicationRequest {
+            run_id: run.id.clone(),
+            repository: profile.repository.clone(),
+            base_ref: profile.branch.clone(),
+            branch: branch.clone(),
+            head: head.to_owned(),
+        };
+        let claim_draft = || {
+            crate::retry_idempotent_write(|| self.db.claim_publication_durable(claim_req.clone()))
+        };
+        // `pr-revise`: fast-forward the existing PR branch to the verified head (never
+        // force) so the lookup below adopts and updates the existing PR instead of
+        // opening a new one.
+        let revise = pr_revise_inputs(run.task_spec.as_deref());
+        if let Some(ref rv) = revise {
+            if !self
+                .publish_pr_revision(run, profile, rv, &branch, head, tree, &claim_req)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+
         let mut existing = self
             .github
             .find_branch_pr(&profile.repository, &profile.branch, &branch, head)
@@ -8847,18 +9214,29 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
-        // Serialize a queued owner's stop with adoption of an existing draft
-        // just as we do before pushing a new branch.
-        let claim_req = ClaimPublicationRequest {
-            run_id: run.id.clone(),
-            repository: profile.repository.clone(),
-            base_ref: profile.branch.clone(),
-            branch: branch.clone(),
-            head: head.to_owned(),
-        };
-        let claim_draft = || {
-            crate::retry_idempotent_write(|| self.db.claim_publication_durable(claim_req.clone()))
-        };
+        if let Some(ref rv) = revise {
+            match existing {
+                None => {
+                    bail!(
+                        "Pushed the revision to `{branch}`, but cannot confirm PR #{} at `{}`. \
+                         Refusing to open a new pull request; inspect PR #{} before retrying.",
+                        rv.pr_number,
+                        &head[..head.len().min(8)],
+                        rv.pr_number
+                    );
+                }
+                Some(ref found) if found.number != rv.pr_number => {
+                    bail!(
+                        "Revision expected PR #{} on `{branch}`, but GitHub returned PR #{}. \
+                         Refusing to adopt or update a different pull request.",
+                        rv.pr_number,
+                        found.number
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+
         let is_bootstrap_task =
             run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
         let auto_promote = profile.auto_open_pr && !named_review && !is_bootstrap_task;

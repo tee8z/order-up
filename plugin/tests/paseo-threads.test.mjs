@@ -17,6 +17,8 @@ const {
 } = await import("../shared/paseo-threads.ts");
 const { noticeLabel, noticeTone } = await import("../client/run-notice-label.ts");
 const {
+  ENQUEUE_RUN_TOOL_DESCRIPTION,
+  prTargetedKindError,
   readOriginSecret,
   reconcileBoundRunSnapshot,
   registerPaseoThreads,
@@ -669,4 +671,79 @@ test("landing recovery notices render distinctly and only a needed intervention 
   assert.match(woken[0].prompt, /MERGE_DENIED/);
   await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
   assert.equal(woken.length, 1);
+});
+
+test("order_up_enqueue_run routes PR revisions to kind=revise, reviews to kind=review, and new work to a normal run", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "order-up-enqueue-tool-"));
+  try {
+    const hooks = new Map();
+    const fakeServer = {
+      handle() {},
+      addHook(name, fn) {
+        hooks.set(name, fn);
+        return () => hooks.delete(name);
+      },
+    };
+    const cleanup = registerPaseoThreads(fakeServer, {
+      PASEO_HOME: join(dir, "empty-daemon-home"),
+      ORDER_UP_SERVER_API: "http://127.0.0.1:1",
+      ORDER_UP_PASEO_AGENT_TOOLS: "1",
+    });
+    try {
+      const res = await hooks.get("agent.open.before")(
+        { request: { purpose: "interactive", agentId: "55555555-5555-4555-8555-555555555555", env: {} } },
+        { paseo: {} },
+      );
+      const tool = res.tools.find((t) => t.name === "order_up_enqueue_run");
+      assert.ok(tool, "enqueue tool is exposed to interactive assistants");
+      assert.equal(tool.description, ENQUEUE_RUN_TOOL_DESCRIPTION);
+      assert.match(tool.description, /kind="revise" with pr_number or pr_url/);
+      assert.match(tool.description, /update\/revise\/fix PR #N/);
+      assert.match(tool.description, /never opens a second PR or force-pushes/);
+      assert.match(tool.description, /kind="review"/);
+      assert.match(tool.description, /Normal run \(omit kind\)/);
+      const parsed = tool.input.safeParse({
+        target_id: "demo",
+        title: "Update the docs in PR #111",
+        instructions: "Update the setup docs in the existing PR to match the new flags.",
+        kind: "revise",
+        pr_number: 111,
+      });
+      assert.equal(parsed.success, true);
+      assert.equal(
+        tool.input.safeParse({
+          target_id: "demo",
+          title: "t",
+          instructions: "Update the setup docs in the existing PR to match.",
+          kind: "revise",
+          pr_number: 0,
+        }).success,
+        false,
+      );
+      const missing = await tool.execute(
+        {
+          target_id: "demo",
+          title: "Update PR",
+          instructions: "Update the setup docs in the existing PR to match.",
+          kind: "revise",
+        },
+        { agent: { id: "55555555-5555-4555-8555-555555555555" }, paseo: {} },
+      );
+      assert.equal(missing.isError, true);
+      assert.match(missing.text, /needs pr_number or pr_url/);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("prTargetedKindError only requires a PR reference for revise and review kinds", () => {
+  assert.equal(prTargetedKindError({}), null);
+  assert.equal(prTargetedKindError({ kind: "refit" }), null);
+  assert.equal(prTargetedKindError({ kind: "revise", pr_number: 111 }), null);
+  assert.equal(prTargetedKindError({ kind: "Review", pr_url: "https://github.com/acme/app/pull/1" }), null);
+  assert.match(prTargetedKindError({ kind: "revise" }), /pr_number or pr_url/);
+  assert.match(prTargetedKindError({ kind: "pr-review", pr_url: "  " }), /pr_number or pr_url/);
 });

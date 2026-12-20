@@ -34,6 +34,24 @@ pub struct PrReviewInputs {
     pub pr_url: Option<String>,
 }
 
+/// Task kind identifier for runs that continue an existing controller-owned
+/// pull request (`order-up/*` head branch in the target repository). The run
+/// starts from the PR head, pushes fast-forward commits to the same branch and
+/// updates the existing PR instead of opening a new one.
+pub const PR_REVISE_TASK: &str = "pr-revise";
+
+/// Head branch prefix that marks a pull request as controller-owned.
+pub const ORDER_UP_BRANCH_PREFIX: &str = "order-up/";
+
+/// Inputs extracted from a `pr-revise` `runs.task_spec` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviseInputs {
+    pub pr_number: u64,
+    pub pr_url: String,
+    /// Controller-owned head branch observed when the run was queued.
+    pub head_branch: String,
+}
+
 /// Inputs extracted from a `regression-fix` `runs.task_spec` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegressionFixInputs {
@@ -187,6 +205,40 @@ pub fn pr_review_inputs(task_spec: Option<&str>) -> Option<PrReviewInputs> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     Some(PrReviewInputs { pr_number, pr_url })
+}
+
+/// Extracts [`PrReviseInputs`] from a `pr-revise` `runs.task_spec` payload.
+///
+/// Returns `None` unless the PR number, URL and an `order-up/*` head branch are all present.
+pub fn pr_revise_inputs(task_spec: Option<&str>) -> Option<PrReviseInputs> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(PR_REVISE_TASK) {
+        return None;
+    }
+    let pr_number = inputs
+        .get("pr_number")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)?;
+    let text = |key: &str| {
+        inputs
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let pr_url = text("pr_url")?;
+    let head_branch = text("head_branch").filter(|b| b.starts_with(ORDER_UP_BRANCH_PREFIX))?;
+    Some(PrReviseInputs {
+        pr_number,
+        pr_url,
+        head_branch,
+    })
 }
 
 /// Extracts `inputs.lesson_ids` from a `skill-consolidate` `runs.task_spec` payload.
@@ -1337,5 +1389,41 @@ mod tests {
         assert!(brief
             .markdown
             .contains("- Token-efficiency & setup suggestions: 1"));
+    }
+
+    #[test]
+    fn pr_revise_inputs_requires_number_url_and_controller_branch() {
+        let spec = |inputs: Value| serde_json::json!({ "inputs": inputs }).to_string();
+        let ok = spec(serde_json::json!({
+            "kind": PR_REVISE_TASK,
+            "pr_number": 111,
+            "pr_url": "https://github.com/acme/app/pull/111",
+            "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+        }));
+        assert_eq!(
+            pr_revise_inputs(Some(&ok)),
+            Some(PrReviseInputs {
+                pr_number: 111,
+                pr_url: "https://github.com/acme/app/pull/111".to_owned(),
+                head_branch: "order-up/pa-3e03eb4f-3e03eb4f".to_owned(),
+            })
+        );
+        assert_eq!(run_task_kind(Some(&ok)).as_deref(), Some(PR_REVISE_TASK));
+        assert!(pr_review_inputs(Some(&ok)).is_none());
+
+        for bad in [
+            serde_json::json!({"kind": PR_REVIEW_TASK, "pr_number": 1, "pr_url": "u", "head_branch": "order-up/x"}),
+            serde_json::json!({"kind": PR_REVISE_TASK, "pr_number": 0, "pr_url": "u", "head_branch": "order-up/x"}),
+            serde_json::json!({"kind": PR_REVISE_TASK, "pr_number": 1, "head_branch": "order-up/x"}),
+            serde_json::json!({"kind": PR_REVISE_TASK, "pr_number": 1, "pr_url": "u", "head_branch": "feature/x"}),
+            serde_json::json!({"kind": PR_REVISE_TASK, "pr_number": 1, "pr_url": "u"}),
+        ] {
+            assert!(
+                pr_revise_inputs(Some(&spec(bad.clone()))).is_none(),
+                "{bad}"
+            );
+        }
+        assert!(pr_revise_inputs(None).is_none());
+        assert!(pr_revise_inputs(Some("not json")).is_none());
     }
 }

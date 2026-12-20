@@ -447,11 +447,43 @@ curl -fsS -H 'Content-Type: application/json' -H 'X-Order-Up-Local: 1' \
 | --- | --- | --- | --- |
 | New task | `enqueue_run` | `POST /api/v1/runs` | `run_id` and stage `queued` |
 | Existing coding session | `attach_session` | `POST /api/v1/runs/attach` | `run_id` and stage `coding` |
+| Existing Order Up PR | `enqueue_run` with `kind: "revise"` | `POST /api/v1/runs` | `run_id` and stage `queued` |
+| Read-only PR review | `enqueue_run` with `kind: "review"` | `POST /api/v1/runs` | `run_id` and stage `queued` |
 
 For either operation, pass the JSON body as the `text` argument to `order_up_write`.
 For `attach_session`, add `agent_id` (Paseo agent UUID) and `provider` (registered provider ID) to the example body.
 
 Find the run in Paseo and open its pull request. Confirm GitHub checks and independent cross-family review cover the exact commit, and verify that a restart preserves the run.
+
+### Revise an existing Order Up PR
+
+A normal run always starts from the target branch and opens a new PR.
+To change a PR that Order Up already opened, set `kind` to `"revise"` and add `pr_number` or `pr_url`.
+The assistant tool `order_up_enqueue_run` uses this kind for "update PR #N" requests.
+
+```json
+{"target_id":"demo","title":"Update the docs in PR #111","instructions":"Update the setup steps to match the new flags.","kind":"revise","pr_number":111}
+```
+
+Order Up accepts the request only when all of these conditions are true:
+
+- The PR is open and in the target repository.
+- The PR head branch starts with `order-up/` and is not in a fork.
+- The PR targets the target's configured branch.
+- No other active run is working on the PR. A run in `pr_open` only observes the PR, so it does not block a revision.
+
+Otherwise the request fails with a reason. Queue a normal run instead.
+
+The coder starts from the live PR head and adds commits to the same branch.
+Order Up checks the PR again before coding and fetches the exact head that GitHub reports.
+Packaging rejects a candidate that does not descend from that head.
+Publication fast-forwards the branch and updates the existing PR.
+Order Up never force-pushes a revision and never opens a second PR.
+Automatic Land Queue conflict recovery is off for revision runs, because it force-pushes.
+
+The run base is the merge-base of the PR head and the target branch.
+Verification, independent review, protected-path checks and the secret scan therefore cover the whole PR, not only the new commits.
+A PR that already changes protected paths cannot be revised. Queue a normal run for that work.
 
 ## Merge refusal recovery
 

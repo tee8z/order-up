@@ -6320,7 +6320,12 @@ async fn try_queue_land_conflict_recovery(
         return None;
     }
     let task_kind = run_task_kind(run.task_spec.as_deref());
-    if task_kind.as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK) {
+    // `pr-revise` runs only ever fast-forward an existing PR; automatic conflict
+    // recovery would force-push over commits they did not author.
+    if matches!(
+        task_kind.as_deref(),
+        Some(BOOTSTRAP_VERIFICATION_TASK) | Some(order_up_core::lessons::PR_REVISE_TASK)
+    ) {
         return None;
     }
 
