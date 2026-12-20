@@ -1219,6 +1219,42 @@ fn derive_next_actions(run: &RunRow, pending_question: Option<&RunQuestion>) -> 
     actions
 }
 
+// A verified promotion applies only to this publication. Keep its identity
+// independent of the display text and of the client's event pagination cursor.
+fn promotion_id(run_id: &str, attempt: i64, head: &str, pr_url: &str) -> String {
+    format!("run:{run_id}:att:{attempt}:pr_promoted:{head}:{pr_url}")
+}
+
+pub(crate) async fn record_pr_promotion(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    head: &str,
+    pr_url: &str,
+    summary: String,
+    now: OffsetDateTime,
+) -> Result<()> {
+    if binding_for_run(conn, run_id).await?.is_none() {
+        return Ok(());
+    }
+    append_run_thread_event(
+        conn,
+        &AppendRunThreadEventRequest {
+            run_id: run_id.to_owned(),
+            event_id: promotion_id(run_id, attempt, head, pr_url),
+            attempt,
+            kind: "pr_promoted".into(),
+            stage: "pr_open".into(),
+            summary,
+            payload_json: "{}".into(),
+            record_in_history: false,
+        },
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Assemble the complete [`RunThreadSnapshot`] for a bound run.
 pub async fn run_thread_snapshot(
     conn: &mut SqliteConnection,
@@ -1308,7 +1344,7 @@ pub async fn run_thread_snapshot(
     .map_err(db_err)?
     .flatten();
 
-    let events = thread_events_since(conn, run_id, after_seq, 200).await?;
+    let mut events = thread_events_since(conn, run_id, after_seq, 200).await?;
     let latest_seq: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM run_thread_events WHERE run_id = ?")
             .bind(run_id)
@@ -1317,8 +1353,35 @@ pub async fn run_thread_snapshot(
             .map_err(db_err)?;
 
     let next_actions = derive_next_actions(&run, pending_question.as_ref());
-    // Order Up always opens draft PRs until explicitly merged.
-    let pr_is_draft = run.pr_url.is_some() && !matches!(run.stage.as_str(), "merged" | "done");
+    let mut pr_is_draft = run.pr_url.is_some() && !matches!(run.stage.as_str(), "merged" | "done");
+    // The watcher records a rebase in published_head, keeping the verified SHA in head.
+    let current_head = run
+        .head
+        .as_deref()
+        .filter(|head| run.published_head.as_deref().is_none_or(|tip| tip == *head));
+    if let (Some(head), Some(url)) = (current_head, &run.pr_url) {
+        let promotion: Option<String> = sqlx::query_scalar(
+            "SELECT summary FROM run_thread_events WHERE event_id = ? AND run_id = ? AND kind = 'pr_promoted'",
+        )
+        .bind(promotion_id(run_id, run.attempt, head, url))
+        .bind(run_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if let Some(summary) = promotion {
+            pr_is_draft = false;
+            // The draft notice may still be waiting for the parent turn to finish.
+            for event in &mut events {
+                if event.attempt == run.attempt
+                    && event.stage == "pr_open"
+                    && event.kind == "ready"
+                    && !event.delivered_to_chat
+                {
+                    event.summary.clone_from(&summary);
+                }
+            }
+        }
+    }
 
     Ok(Some(RunThreadSnapshot {
         binding,

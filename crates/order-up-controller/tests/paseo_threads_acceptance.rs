@@ -673,6 +673,7 @@ async fn acceptance_all_six_paseo_thread_exercises() {
     // Draft PR on run1 is distinguished from merged.
     db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
         run_id: run1.clone(),
+        head: Some("a".repeat(40)),
         pr_url: Some("https://github.com/voltagecloud/ghost-kitchen/pull/101".into()),
         ..Default::default()
     })
@@ -696,6 +697,76 @@ async fn acceptance_all_six_paseo_thread_exercises() {
         .unwrap();
     assert!(snap1_pr.pr_is_draft);
     assert_eq!(snap1_pr.stage, "pr_open");
+    let url = snap1_pr.pr_url.clone().unwrap();
+    let ready = format!(
+        "Pull request open (ready for review): {url}\nVerified commit: {}",
+        "a".repeat(40)
+    );
+    for _ in 0..2 {
+        db.record_paseo_pr_promotion(
+            run1.clone(),
+            snap1_pr.attempt,
+            "a".repeat(40),
+            url.clone(),
+            ready.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    let promoted = db
+        .read_handle()
+        .run_thread_snapshot(&run1, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!promoted.pr_is_draft);
+    assert_eq!(promoted.latest_seq, snap1_pr.latest_seq + 1);
+    assert!(promoted
+        .events
+        .iter()
+        .any(|e| e.kind == "ready" && e.summary == ready));
+    assert!(!promoted.events.last().unwrap().record_in_history);
+    let incremental = db
+        .read_handle()
+        .run_thread_snapshot(&run1, promoted.latest_seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!incremental.pr_is_draft);
+    assert!(incremental.events.is_empty());
+    db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run1.clone(),
+        published_head: Some("b".repeat(40)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let rebased = db
+        .read_handle()
+        .run_thread_snapshot(&run1, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rebased.pr_is_draft);
+    assert!(!rebased
+        .events
+        .iter()
+        .any(|e| e.kind == "ready" && e.summary == ready));
+    db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run1.clone(),
+        head: Some("b".repeat(40)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(
+        db.read_handle()
+            .run_thread_snapshot(&run1, 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .pr_is_draft
+    );
 
     // -------------------------------------------------------------------------
     // Exercise 5: Expand closed attempt transcript twice -> read-only, zero
