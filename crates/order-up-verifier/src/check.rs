@@ -557,6 +557,235 @@ pub(crate) fn configure_verifier_rust_defaults(environment: &mut BTreeMap<String
     );
 }
 
+/// Trusted `mr-boxington` (`mbx`) cache backend configuration parsed from the
+/// verifier wrapper or K8s pod template environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MbxVerifierConfig {
+    pub shim_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub linker: Option<String>,
+    pub gc_max_total_size: Option<String>,
+    pub gc_min_free_size: Option<String>,
+    pub share_workspace_root: Option<String>,
+    pub shared_incremental: Option<String>,
+    pub remote_url: Option<String>,
+    pub remote_namespace: Option<String>,
+    pub remote_mode: Option<String>,
+    pub remote_trust_writes: Option<String>,
+    pub remote_token_file: Option<PathBuf>,
+    pub disable_mold: bool,
+    pub explicit_mold: Option<String>,
+}
+
+fn validate_mbx_abs_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(path)
+}
+
+fn validate_mbx_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("s3://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("oci://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        // Plain HTTP is only permitted for loopback test/local endpoints.
+        if !(r.starts_with("127.0.0.1") || r.starts_with("localhost") || r.starts_with("[::1]")) {
+            return None;
+        }
+        r
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+impl MbxVerifierConfig {
+    pub(crate) fn from_env() -> Option<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(mut lookup: F) -> Option<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let non_empty =
+            |val: Option<String>| val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let backend =
+            non_empty(lookup("ORDER_UP_VERIFIER_CACHE_BACKEND")).map(|s| s.to_ascii_lowercase());
+        if let Some(ref b) = backend {
+            if b != "mbx" {
+                return None;
+            }
+        }
+        let raw_remote_url = non_empty(lookup("MBX_REMOTE_URL"));
+        if backend.is_none() && raw_remote_url.is_none() {
+            return None;
+        }
+        let remote_url = match raw_remote_url {
+            Some(raw) => Some(validate_mbx_remote_url(&raw)?),
+            None => None,
+        };
+        let remote_mode = match non_empty(lookup("MBX_REMOTE_MODE")) {
+            Some(mode) if matches!(mode.as_str(), "read-only" | "read-write" | "write-only") => {
+                Some(mode)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        let shim_dir = match non_empty(lookup("ORDER_UP_VERIFIER_MBX_SHIM_DIR")) {
+            Some(raw) => Some(validate_mbx_abs_path(&raw)?),
+            None => None,
+        };
+        let cache_dir = match non_empty(lookup("MBX_CACHE_DIR")) {
+            Some(raw) => Some(validate_mbx_abs_path(&raw)?),
+            None => None,
+        };
+        let remote_token_file = match non_empty(lookup("MBX_REMOTE_TOKEN_FILE")) {
+            Some(raw) => Some(validate_mbx_abs_path(&raw)?),
+            None => None,
+        };
+        Some(Self {
+            shim_dir,
+            cache_dir,
+            linker: non_empty(lookup("MBX_LINKER")),
+            gc_max_total_size: non_empty(lookup("MBX_GC_MAX_TOTAL_SIZE")),
+            gc_min_free_size: non_empty(lookup("MBX_GC_MIN_FREE_SIZE")),
+            share_workspace_root: non_empty(lookup("MBX_SHARE_WORKSPACE_ROOT")),
+            shared_incremental: non_empty(lookup("MBX_SHARED_INCREMENTAL")),
+            remote_url,
+            remote_namespace: non_empty(lookup("MBX_REMOTE_NAMESPACE")),
+            remote_mode,
+            remote_trust_writes: non_empty(lookup("MBX_REMOTE_TRUST_WRITES")),
+            remote_token_file,
+            disable_mold: non_empty(lookup("ORDER_UP_VERIFIER_DISABLE_MOLD")).as_deref()
+                == Some("1"),
+            explicit_mold: non_empty(lookup("ORDER_UP_VERIFIER_MOLD")),
+        })
+    }
+}
+
+/// Configure `mr-boxington` (`mbx`) in the verifier stage environment.
+/// Unsets `RUSTC_WRAPPER` so `mbx` does not defer to `sccache`, pins deterministic
+/// CI/ephemeral-verifier defaults (disabling local incremental state bloat), and
+/// routes native linking through `MBX_LINKER` when `mold` is available.
+pub(crate) fn configure_verifier_mbx(
+    environment: &mut BTreeMap<String, String>,
+    cfg: &MbxVerifierConfig,
+    target_prefix: Option<&str>,
+) {
+    environment.remove("RUSTC_WRAPPER");
+    environment.retain(|k, _| !k.starts_with("SCCACHE_"));
+
+    if let Some(ref shim_dir) = cfg.shim_dir {
+        let shim_str = shim_dir.to_string_lossy().into_owned();
+        environment.insert("ORDER_UP_VERIFIER_MBX_SHIM_DIR".into(), shim_str.clone());
+        let existing = environment.get("PATH").cloned().unwrap_or_default();
+        let already_first = existing.split(':').next() == Some(shim_str.as_str());
+        if !already_first {
+            let new_path = if existing.is_empty() {
+                shim_str
+            } else {
+                format!("{shim_str}:{existing}")
+            };
+            environment.insert("PATH".into(), new_path);
+        }
+    }
+
+    let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| {
+        let home = environment
+            .get("HOME")
+            .cloned()
+            .unwrap_or_else(|| "/var/lib/paseo-kitchen/checks".to_owned());
+        PathBuf::from(home).join(".cache").join("mbx")
+    });
+    let _ = std::fs::create_dir_all(&cache_dir);
+    environment.insert(
+        "MBX_CACHE_DIR".into(),
+        cache_dir.to_string_lossy().into_owned(),
+    );
+    environment.insert("MBX_DISPLAY".into(), "plain".into());
+    environment.insert("MBX_SUMMARY".into(), "ci".into());
+    environment.insert("MBX_SAVINGS".into(), "off".into());
+    environment.insert("MBX_SCHEDULER_ENABLED".into(), "0".into());
+    // Ephemeral verification checkouts are one-shot; avoid writing multi-GiB
+    // private incremental state per checkout while keeping shared store reuse.
+    environment.insert("MBX_LEARNED_INCREMENTAL".into(), "0".into());
+    environment.insert("MBX_EAGER_INCREMENTAL".into(), "0".into());
+    environment.insert(
+        "MBX_SHARED_INCREMENTAL".into(),
+        cfg.shared_incremental.clone().unwrap_or_else(|| "0".into()),
+    );
+
+    let resolved_linker = cfg.linker.clone().or_else(|| {
+        if cfg.disable_mold {
+            return None;
+        }
+        if let Some(ref mold) = cfg.explicit_mold {
+            return Some(format!("path:{mold}"));
+        }
+        let path_env = environment.get("PATH")?;
+        let mold = find_executable_in_path(path_env, "mold")?;
+        Some(format!("path:{}", mold.display()))
+    });
+    if let Some(linker) = resolved_linker {
+        let managed = linker != "system";
+        environment.insert("MBX_LINKER".into(), linker);
+        // Let mbx drive clang + mold directly without duplicating Cargo target
+        // rustflags/linker settings.
+        if managed {
+            if let Some(prefix) = target_prefix {
+                environment.remove(&format!("{prefix}_LINKER"));
+                environment.remove(&format!("{prefix}_RUSTFLAGS"));
+            }
+        }
+    }
+
+    if let Some(ref v) = cfg.gc_max_total_size {
+        environment.insert("MBX_GC_MAX_TOTAL_SIZE".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.gc_min_free_size {
+        environment.insert("MBX_GC_MIN_FREE_SIZE".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.share_workspace_root {
+        environment.insert("MBX_SHARE_WORKSPACE_ROOT".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.remote_url {
+        environment.insert("MBX_REMOTE_URL".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.remote_namespace {
+        environment.insert("MBX_REMOTE_NAMESPACE".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.remote_mode {
+        environment.insert("MBX_REMOTE_MODE".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.remote_trust_writes {
+        environment.insert("MBX_REMOTE_TRUST_WRITES".into(), v.clone());
+    }
+    if let Some(ref v) = cfg.remote_token_file {
+        environment.insert(
+            "MBX_REMOTE_TOKEN_FILE".into(),
+            v.to_string_lossy().into_owned(),
+        );
+    }
+}
+
 /// Best-effort cleanup guard for a per-verifier isolated `sccache` daemon.
 struct SccacheServerGuard {
     sccache_bin: String,
@@ -1029,8 +1258,8 @@ fn configure_verifier_sccache(
 
 /// Merge stage-declared env overrides onto the verifier's base environment.
 /// Preserves explicit `RUSTC_WRAPPER = ""` opt-outs and automatically disables
-/// `RUSTC_WRAPPER` when a stage enables `CARGO_INCREMENTAL` without explicitly
-/// choosing a wrapper (since `sccache` rejects incremental compilation).
+/// `RUSTC_WRAPPER` (and `mbx` via `MBX_DISABLE=1`) when a stage enables
+/// `CARGO_INCREMENTAL` or explicitly opts out of the compiler wrapper.
 fn apply_stage_env(
     base_env: &BTreeMap<String, String>,
     check: &Value,
@@ -1038,22 +1267,32 @@ fn apply_stage_env(
 ) -> BTreeMap<String, String> {
     let mut env = base_env.clone();
     let mut explicit_wrapper = false;
+    let mut explicit_wrapper_opt_out = false;
+    let mut explicit_mbx_disable = false;
     if let Some(stage_env) = check.get("env").and_then(Value::as_object) {
         for (k, v) in stage_env {
             if let Some(s) = v.as_str() {
                 if k == "RUSTC_WRAPPER" {
                     explicit_wrapper = true;
+                    explicit_wrapper_opt_out = s.is_empty();
+                } else if k == "MBX_DISABLE" {
+                    explicit_mbx_disable = true;
                 }
                 env.insert(k.clone(), s.to_owned());
             }
         }
     }
-    if !explicit_wrapper
-        && env
-            .get("CARGO_INCREMENTAL")
-            .is_some_and(|v| !v.is_empty() && v != "0")
-    {
+    let incremental_enabled = env
+        .get("CARGO_INCREMENTAL")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    if !explicit_wrapper && incremental_enabled {
         env.insert("RUSTC_WRAPPER".into(), String::new());
+    }
+    if !explicit_mbx_disable
+        && env.contains_key("MBX_CACHE_DIR")
+        && (explicit_wrapper_opt_out || incremental_enabled)
+    {
+        env.insert("MBX_DISABLE".into(), "1".into());
     }
     env.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
     env
@@ -2179,7 +2418,14 @@ async fn verify_request_inner(
             cargo_home.to_string_lossy().into_owned(),
         );
     }
-    let _sccache_guard = {
+    let _sccache_guard = if let Some(mbx_cfg) = MbxVerifierConfig::from_env() {
+        configure_verifier_mbx(
+            &mut environment,
+            &mbx_cfg,
+            host_linux_cargo_target_env_prefix(),
+        );
+        None
+    } else {
         let sccache_bin = std::env::var("ORDER_UP_VERIFIER_SCCACHE").ok();
         let cache_size = std::env::var("ORDER_UP_VERIFIER_SCCACHE_SIZE").ok();
         let webdav = SccacheWebdavConfig::from_env();
@@ -3662,6 +3908,175 @@ mod tests {
         );
         assert!(!disabled.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"));
         assert!(!disabled.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"));
+    }
+
+    #[test]
+    fn configure_verifier_mbx_local_mode_unsets_sccache_and_sets_ephemeral_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = MbxVerifierConfig::from_lookup(|k| match k {
+            "ORDER_UP_VERIFIER_CACHE_BACKEND" => Some("mbx".into()),
+            "ORDER_UP_VERIFIER_MBX_SHIM_DIR" => Some("/nix/store/mbx/libexec/mbx".into()),
+            "ORDER_UP_VERIFIER_MOLD" => Some("/nix/store/mold/bin/mold".into()),
+            "MBX_GC_MAX_TOTAL_SIZE" => Some("60GiB".into()),
+            "MBX_GC_MIN_FREE_SIZE" => Some("120GiB".into()),
+            _ => None,
+        })
+        .expect("mbx config should activate");
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+        env.insert("PATH".into(), "/run/current-system/sw/bin".into());
+        env.insert(
+            "RUSTC_WRAPPER".into(),
+            "/nix/store/sccache/bin/sccache".into(),
+        );
+        env.insert("SCCACHE_DIR".into(), "/stale/sccache".into());
+        env.insert(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".into(),
+            "clang".into(),
+        );
+        env.insert(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".into(),
+            "-C link-arg=-fuse-ld=mold".into(),
+        );
+
+        configure_verifier_mbx(
+            &mut env,
+            &cfg,
+            Some("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU"),
+        );
+
+        assert!(!env.contains_key("RUSTC_WRAPPER"));
+        assert!(!env.contains_key("SCCACHE_DIR"));
+        assert!(!env.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"));
+        assert!(!env.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/nix/store/mbx/libexec/mbx:/run/current-system/sw/bin")
+        );
+        assert_eq!(
+            env.get("ORDER_UP_VERIFIER_MBX_SHIM_DIR")
+                .map(String::as_str),
+            Some("/nix/store/mbx/libexec/mbx")
+        );
+        assert_eq!(
+            env.get("MBX_CACHE_DIR").map(String::as_str),
+            Some(tmp.path().join(".cache/mbx").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("MBX_LINKER").map(String::as_str),
+            Some("path:/nix/store/mold/bin/mold")
+        );
+        assert_eq!(env.get("MBX_DISPLAY").map(String::as_str), Some("plain"));
+        assert_eq!(env.get("MBX_SUMMARY").map(String::as_str), Some("ci"));
+        assert_eq!(env.get("MBX_SAVINGS").map(String::as_str), Some("off"));
+        assert_eq!(
+            env.get("MBX_SCHEDULER_ENABLED").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("MBX_LEARNED_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("MBX_EAGER_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("MBX_SHARED_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("MBX_GC_MAX_TOTAL_SIZE").map(String::as_str),
+            Some("60GiB")
+        );
+        assert_eq!(
+            env.get("MBX_GC_MIN_FREE_SIZE").map(String::as_str),
+            Some("120GiB")
+        );
+
+        // Stage opting out of wrapper or enabling incremental disables mbx cleanly.
+        let opt_out = apply_stage_env(&env, &json!({ "env": { "RUSTC_WRAPPER": "" } }), 4);
+        assert_eq!(opt_out.get("MBX_DISABLE").map(String::as_str), Some("1"));
+        let inc = apply_stage_env(&env, &json!({ "env": { "CARGO_INCREMENTAL": "1" } }), 4);
+        assert_eq!(inc.get("MBX_DISABLE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn configure_verifier_mbx_remote_mode_validates_urls_and_modes_fail_closed() {
+        let cfg = MbxVerifierConfig::from_lookup(|k| match k {
+            "MBX_REMOTE_URL" => Some("https://mbx-cache.order-up-ci.svc:8443".into()),
+            "MBX_REMOTE_NAMESPACE" => Some("voltagecloud/ghost-kitchen".into()),
+            "MBX_REMOTE_MODE" => Some("read-write".into()),
+            "MBX_REMOTE_TRUST_WRITES" => Some("true".into()),
+            "MBX_REMOTE_TOKEN_FILE" => Some("/run/secrets/mbx/rw-token".into()),
+            "MBX_SHARED_INCREMENTAL" => Some("1".into()),
+            "MBX_LINKER" => Some("path:/usr/bin/mold".into()),
+            _ => None,
+        })
+        .expect("valid remote config should parse");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+        configure_verifier_mbx(
+            &mut env,
+            &cfg,
+            Some("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU"),
+        );
+        assert_eq!(
+            env.get("MBX_REMOTE_URL").map(String::as_str),
+            Some("https://mbx-cache.order-up-ci.svc:8443")
+        );
+        assert_eq!(
+            env.get("MBX_REMOTE_NAMESPACE").map(String::as_str),
+            Some("voltagecloud/ghost-kitchen")
+        );
+        assert_eq!(
+            env.get("MBX_REMOTE_MODE").map(String::as_str),
+            Some("read-write")
+        );
+        assert_eq!(
+            env.get("MBX_REMOTE_TRUST_WRITES").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("MBX_REMOTE_TOKEN_FILE").map(String::as_str),
+            Some("/run/secrets/mbx/rw-token")
+        );
+        assert_eq!(
+            env.get("MBX_SHARED_INCREMENTAL").map(String::as_str),
+            Some("1")
+        );
+
+        // Non-loopback plain HTTP, embedded credentials, and invalid modes fail closed.
+        for bad_url in [
+            "http://mbx-cache.order-up-ci.svc:8080",
+            "https://user:pass@mbx-cache.order-up-ci.svc:8443",
+            "file:///tmp/mbx",
+        ] {
+            assert!(
+                MbxVerifierConfig::from_lookup(|k| match k {
+                    "MBX_REMOTE_URL" => Some(bad_url.into()),
+                    _ => None,
+                })
+                .is_none(),
+                "expected {bad_url} to fail closed"
+            );
+        }
+        assert!(MbxVerifierConfig::from_lookup(|k| match k {
+            "ORDER_UP_VERIFIER_CACHE_BACKEND" => Some("mbx".into()),
+            "MBX_REMOTE_MODE" => Some("admin".into()),
+            _ => None,
+        })
+        .is_none());
+        // Explicit sccache backend overrides MBX_REMOTE_URL.
+        assert!(MbxVerifierConfig::from_lookup(|k| match k {
+            "ORDER_UP_VERIFIER_CACHE_BACKEND" => Some("sccache".into()),
+            "MBX_REMOTE_URL" => Some("https://mbx-cache.order-up-ci.svc:8443".into()),
+            _ => None,
+        })
+        .is_none());
     }
 
     #[test]

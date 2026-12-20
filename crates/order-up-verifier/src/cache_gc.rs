@@ -262,7 +262,36 @@ fn sweep_with_retirement(
             }
         }
     }
+    if apply {
+        run_mbx_gc_if_configured(root);
+    }
     Ok(report)
+}
+
+fn run_mbx_gc_if_configured(root: &Path) {
+    let Ok(mbx_bin) = std::env::var("ORDER_UP_VERIFIER_MBX") else {
+        return;
+    };
+    let mbx_bin = mbx_bin.trim();
+    if mbx_bin.is_empty() {
+        return;
+    }
+    let cache_dir = std::env::var("MBX_CACHE_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".cache").join("mbx"));
+    if !cache_dir.is_dir() {
+        return;
+    }
+    let _ = Command::new(mbx_bin)
+        .arg("gc")
+        .env("MBX_CACHE_DIR", &cache_dir)
+        .env("MBX_DISPLAY", "plain")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn inspect_checkout(
