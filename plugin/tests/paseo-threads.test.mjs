@@ -223,6 +223,7 @@ test("the live card follows the parent reply even when the worker starts during 
 
 test("reconcileBoundRunSnapshot marks parent_unavailable without reviving or redirecting archived parent", async () => {
   const appended = [];
+  const woken = [];
   const acks = [];
   const adapter = {
     async inspectParent() {
@@ -231,14 +232,68 @@ test("reconcileBoundRunSnapshot marks parent_unavailable without reviving or red
     async appendTimeline(agentId, item) {
       appended.push({ agentId, item });
     },
+    async wakeParent(agentId, prompt, options) {
+      woken.push({ agentId, prompt, options });
+    },
     async ack(runId, body) {
       acks.push({ runId, body });
     },
   };
   await reconcileBoundRunSnapshot(makeSnapshot(), "srv_test123456", adapter, new Map());
   assert.equal(appended.length, 0);
+  assert.equal(woken.length, 0);
   assert.equal(acks.length, 1);
   assert.equal(acks[0].body.parent_unavailable, true);
+});
+
+test("reconcileBoundRunSnapshot wakes originating assistant thread once for review_complete and sandbox_failed", async () => {
+  const appended = [];
+  const woken = [];
+  const acks = [];
+  const seen = new Map();
+  const adapter = {
+    async inspectParent() {
+      return { exists: true, archived: false, turnActive: false };
+    },
+    async appendTimeline(agentId, item) {
+      appended.push({ agentId, item });
+    },
+    async wakeParent(agentId, prompt, options) {
+      woken.push({ agentId, prompt, options });
+    },
+    async ack(runId, body) {
+      acks.push({ runId, body });
+    },
+  };
+  const snap = makeSnapshot({
+    binding: { card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111" },
+    stage: "done",
+    pr_url: "https://github.com/voltagecloud/ghost-kitchen/pull/111",
+    events: [
+      {
+        event_id: "ev-review-done",
+        seq: 2,
+        attempt: 1,
+        kind: "review_complete",
+        stage: "done",
+        summary: "Independent review of PR #111: pass.",
+        payload_json: "{}",
+        record_in_history: true,
+        delivered_to_chat: false,
+        created: "2026-12-19T22:00:00Z",
+      },
+    ],
+    latest_seq: 2,
+  });
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  assert.equal(appended.length, 1);
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].options.messageId, "order-up-wake:ev-review-done");
+  assert.match(woken[0].prompt, /review_complete/);
+  assert.match(woken[0].prompt, /pull\/111/);
+  // Replay must not wake again.
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  assert.equal(woken.length, 1);
 });
 
 test("acceptOrderedSnapshot ignores replayed older sequence or earlier attempt", () => {

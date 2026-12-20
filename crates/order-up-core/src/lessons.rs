@@ -22,6 +22,18 @@ pub const REGRESSION_FIX_TASK: &str = "regression-fix";
 /// Task kind identifier for repo-local verification bootstrapping (`.order-up.toml` + `.agents/skills/`).
 pub const BOOTSTRAP_VERIFICATION_TASK: &str = "bootstrap-verification";
 
+/// Task kind identifier for read-only independent pull request review runs
+/// (no coding agent, no branch push, and no commit SHA required).
+pub const PR_REVIEW_TASK: &str = "pr-review";
+
+/// Inputs extracted from a `pr-review` `runs.task_spec` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewInputs {
+    pub pr_number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+}
+
 /// Inputs extracted from a `regression-fix` `runs.task_spec` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegressionFixInputs {
@@ -151,6 +163,30 @@ pub fn run_task_kind(task_spec: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Extracts [`PrReviewInputs`] from a `pr-review` `runs.task_spec` payload.
+pub fn pr_review_inputs(task_spec: Option<&str>) -> Option<PrReviewInputs> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(PR_REVIEW_TASK) {
+        return None;
+    }
+    let pr_number = inputs.get("pr_number").and_then(Value::as_u64)?;
+    if pr_number == 0 {
+        return None;
+    }
+    let pr_url = inputs
+        .get("pr_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(PrReviewInputs { pr_number, pr_url })
 }
 
 /// Extracts `inputs.lesson_ids` from a `skill-consolidate` `runs.task_spec` payload.

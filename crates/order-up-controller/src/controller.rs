@@ -43,7 +43,7 @@ use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRun
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
     rule_promotions, run_task_kind, skill_consolidate_lesson_ids, ConsolidationBrief,
-    BOOTSTRAP_VERIFICATION_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::workstreams::PaseoDecisionChat;
 use order_up_core::{format_utc_seconds, OrderUpError};
@@ -5753,20 +5753,75 @@ impl Controller {
         let title = req_str(request, "title")?.trim().to_owned();
         let instructions = req_str(request, "instructions")?.trim().to_owned();
         let requested_identifier = request.get("identifier").and_then(Value::as_str);
-        let task_spec = match request.get("task").filter(|v| !v.is_null()) {
-            Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
-            None => None,
+        let requested_kind = request
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_review_only = requested_kind.is_some_and(|k| {
+            k.eq_ignore_ascii_case("review") || k.eq_ignore_ascii_case(PR_REVIEW_TASK)
+        });
+        let task_spec = if is_review_only {
+            let registry = self.deps.config.load_registry();
+            let profile = registry
+                .targets
+                .get(&target_id)
+                .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+            let pr_url_raw = request
+                .get("pr_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let pr_number_raw = request.get("pr_number").and_then(Value::as_u64);
+            let (pr_number, pr_url) = if let Some(url) = pr_url_raw {
+                let (repo, num) = order_up_adapters::github::parse_pr_url(url)
+                    .map_err(|err| anyhow!("Invalid pr_url for review-only run: {err}"))?;
+                if !repo.eq_ignore_ascii_case(&profile.repository) {
+                    bail!(
+                        "pr_url repository `{repo}` does not match target `{target_id}` repository `{}`.",
+                        profile.repository
+                    );
+                }
+                if let Some(explicit) = pr_number_raw {
+                    if explicit != num {
+                        bail!("pr_number ({explicit}) does not match pr_url (#{num}).");
+                    }
+                }
+                (num, url.to_owned())
+            } else if let Some(num) = pr_number_raw.filter(|&n| n > 0) {
+                (
+                    num,
+                    format!("https://github.com/{}/pull/{num}", profile.repository),
+                )
+            } else {
+                bail!(
+                    "Review-only runs require `pr_number` or `pr_url` for the target repository."
+                );
+            };
+            Some(
+                json!({
+                    "inputs": {
+                        "kind": PR_REVIEW_TASK,
+                        "pr_number": pr_number,
+                        "pr_url": pr_url,
+                    }
+                })
+                .to_string(),
+            )
+        } else {
+            match request.get("task").filter(|v| !v.is_null()) {
+                Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
+                None => None,
+            }
         };
-        let default_kind = if task_spec.is_some() {
+        let default_kind = if is_review_only {
+            "review"
+        } else if task_spec.is_some() {
             "repair"
         } else {
             "refit"
         };
-        let attach_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let attach_kind = requested_kind
             .map(ToOwned::to_owned)
             .or_else(|| Some(default_kind.to_owned()));
 
