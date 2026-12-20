@@ -64,6 +64,14 @@ For an existing Order Up draft, use the same `--pr NUMBER` on status, checkout a
 Keep the token, signing key and relay identity out of the tools shell.
 A successful publish reports the verified branch, full commit and draft URL. Order Up checks that result independently.
 
+For ordinary isolated direct jobs, the controller sends the base commit, target-effective protected paths, and `allow_root_agents_md_edits` flag to the Git helper in `ORDER_UP_PUBLISH_POLICY`.
+Upgraded helpers check the full proposed tree before signing. The controller still checks the fetched branch, including jobs on older images.
+Leave independent review to Order Up. The isolated shell cannot run the provider for `buzz-subagent review`.
+
+If an ordinary job already published a protected edit, the controller keeps the rejected draft number and head separately from accepted candidates.
+On Retry it checks the draft, repository, branch, base and commit before asking the worker to repair the same PR.
+If the draft moved, inspect it before starting more work. A rejected draft never authorizes edits to a ready PR.
+
 When the manager supplies model families and a Claude account is already in use, automatic placement prefers another eligible vendor.
 Explicit pins and disabled providers still apply. The manager makes the final admission decision.
 An exact subscription refusal on an otherwise unanswered turn requires attention. It does not trigger another request for a report or a credential cooldown.
