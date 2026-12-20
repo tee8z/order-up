@@ -1323,6 +1323,13 @@ impl ControllerStore {
         {
             return Ok(false);
         }
+        // A PR resumed for verification alone must return changes to its owner.
+        let resumed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM rounds WHERE run_id = ? AND attempt = ? AND kind = 'pr_resume')",
+        ).bind(&req.run_id).bind(req.from_attempt).fetch_one(&mut *conn).await.map_err(db_err)?;
+        if resumed {
+            return Ok(false);
+        }
         let prior_revisions: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'review_revision'",
         )
@@ -1590,6 +1597,87 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Recheck the retained candidate without creating a new coding attempt.
+    /// The caller inspected GitHub outside the writer. Reject concurrent changes.
+    pub async fn resume_pr_verification(
+        &self,
+        conn: &mut SqliteConnection,
+        expected: &RunRow,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let current = self.read.run_by_id(conn, &expected.id).await?;
+        if current.as_ref() != Some(expected) {
+            return Err(OrderUpError::Conflict(
+                "Run changed. Refresh before resuming.".into(),
+            ));
+        }
+        // A failed review response is recoverable. Never clear an owner's
+        // decision, a cancellation, a failed check or an actual review verdict.
+        if expected.stage != "needs_you"
+            || !expected.summary.starts_with("Invalid structured review:")
+            || expected.is_cancelled()
+            || expected.feedback_parent.is_some()
+            || !expected.stage_id.is_empty()
+            || expected.head.is_none()
+            || expected.tree.is_none()
+            || expected.base.is_none()
+            || expected.pr_url.is_none()
+            || expected.published_head.is_some()
+        {
+            return Err(OrderUpError::InvalidInput("Only a retained draft interrupted by an invalid review response can resume verification.".into()));
+        }
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2
+                AND head = ?3 AND kind = 'quick' AND outcome = 'pass')
+             AND NOT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2
+                AND kind IN ('review', 'pr_resume'))",
+        )
+        .bind(&expected.id)
+        .bind(expected.attempt)
+        .bind(&expected.head)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if !eligible {
+            return Err(OrderUpError::Conflict(
+                "Missing passing quick check, already reviewed or already resumed.".into(),
+            ));
+        }
+        let stamp = format_utc_seconds(now);
+        self.record_round(
+            conn,
+            &RecordRoundRequest {
+                run_id: expected.id.clone(),
+                attempt: expected.attempt,
+                round: 1,
+                kind: "pr_resume".into(),
+                head: expected.head.clone(),
+                started: stamp.clone(),
+                finished: Some(stamp),
+                outcome: Some("queued".into()),
+                detail: None,
+                reviewer_provider: None,
+            },
+        )
+        .await?;
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: expected.id.clone(),
+                stage: "verification_queued".into(),
+                summary:
+                    "Rechecking the retained PR commit and requesting a fresh independent review."
+                        .into(),
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            },
+            now,
+        )
+        .await?;
         Ok(())
     }
 

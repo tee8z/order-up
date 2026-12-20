@@ -643,6 +643,127 @@ impl Controller {
         }))
     }
 
+    /// Paseo may request work on an existing reviewed target. In particular,
+    /// a chat request never acts as an operator's approval on an approval target.
+    pub(super) async fn rpc_paseo_pr(&self, action: &str, req: &Value) -> Result<Value> {
+        ensure!(
+            req.as_object().is_some_and(|obj| obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "action" | "run_id" | "head"))),
+            "Only run_id and head are accepted"
+        );
+        let head = req_str(req, "head")?;
+        ensure!(
+            head.len() == 40 && head.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Provide the full commit SHA"
+        );
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(req_str(req, "run_id")?)
+            .await?
+            .context("Run not found")?;
+        let profile = self
+            .git_target(&run.target_id)
+            .context("Target not enrolled")?;
+        ensure!(
+            !profile.uses_git_queue() && profile.merge.mode == MergeMode::Review,
+            "Paseo PR actions require a forge target with review-based merging"
+        );
+        ensure!(
+            run.head.as_deref() == Some(head)
+                && !run.is_cancelled()
+                && run.profile_hash == profile.digest(),
+            "Run, policy or source head changed"
+        );
+        let cfg = &self.deps.config;
+        if cfg.runtime == order_up_core::config::RuntimeMode::Remote {
+            ensure!(
+                cfg.github_write_enabled && cfg.remote_ci_require_checks,
+                "Hosted PR actions require GitHub writes and required CI checks"
+            );
+        }
+        ensure!(
+            !self.git_paused().await?,
+            "Execution is on hold or the builder is reserved"
+        );
+        match action {
+            "publish_pr" if run.stage != "pr_open" => {
+                self.buzz_intake().require_review(&run.id, head).await?;
+                let message = self.deps.db.queue_publish(run.id, head.to_owned()).await?;
+                Ok(json!({"message":message,"status":"publication_queued","head":head}))
+            }
+            "merge_pr" => {
+                ensure!(
+                    !cfg.land_dry_run,
+                    "Landing is in dry-run mode. No live merge was requested."
+                );
+                let id = self.enroll_git(&run, head, false).await?.context(
+                    "Controller policy requires human intervention. Check the Land Queue.",
+                )?;
+                Ok(json!({"status":"queued","id":id,"head":head,"pr_url":run.pr_url}))
+            }
+            "publish_pr" | "resume_pr" => {
+                let url = run
+                    .pr_url
+                    .as_deref()
+                    .context("Use the original run with an existing draft PR")?;
+                let (repo, number) = parse_pr_url(url)?;
+                ensure!(
+                    repo.eq_ignore_ascii_case(&profile.repository),
+                    "PR repository changed"
+                );
+                let pr = self
+                    .deps
+                    .github
+                    .inspect_pr_for_landing(&repo, number)
+                    .await?;
+                ensure!(
+                    pr.state == PullRequestState::Open
+                        && pr.is_draft
+                        && pr.number == number
+                        && pr.is_cross_repository == Some(false)
+                        && pr.url == url
+                        && pr.base_ref_name == profile.branch
+                        && pr.head_ref_oid == head
+                        && run.published_branch.as_deref() == Some(pr.head_ref_name.as_str()),
+                    "Draft, branch or commit changed. Refresh the original run."
+                );
+                if action == "publish_pr" {
+                    Self::exact_proof(&self.deps.db, &run, &profile, head).await?;
+                    let pipeline = self.pipeline_context();
+                    if profile.post_review_comment {
+                        pipeline
+                            .post_passing_review(&run, head, &profile, &pr.head_ref_name, url)
+                            .await
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    let current = self.deps.db.read_handle().run_by_id(&run.id).await?;
+                    ensure!(
+                        current.as_ref() == Some(&run) && !self.git_paused().await?,
+                        "Run changed or paused before promotion"
+                    );
+                    self.deps.github.mark_pr_ready(&repo, number, head).await?;
+                    self.deps
+                        .db
+                        .record_paseo_pr_promotion(
+                            run.id.clone(),
+                            run.attempt,
+                            head.to_owned(),
+                            pr.url.clone(),
+                            format!("Pull request open (ready for review): {url}"),
+                        )
+                        .await?;
+                    return Ok(json!({"status":"ready_for_review","head":head,"pr_url":pr.url}));
+                }
+                self.deps.db.resume_pr_verification(run).await?;
+                Ok(json!({"status":"verification_queued","head":head,"pr_url":pr.url}))
+            }
+            _ => bail!("Unsupported PR action"),
+        }
+    }
+
     pub(super) async fn rpc_git_enqueue(&self, req: &Value) -> Result<Value> {
         ensure!(
             req.as_object().is_some_and(|obj| obj

@@ -447,6 +447,27 @@ For `attach_session`, add `agent_id` (Paseo agent UUID) and `provider` (register
 
 Find the run in Paseo and open its pull request. Confirm GitHub checks and independent cross-family review cover the exact commit, and verify that a restart preserves the run.
 
+## Complete an existing PR from Paseo
+
+The loopback endpoint `POST /api/v1/rpc` accepts `publish_pr`, `merge_pr` and
+`resume_pr` as actions. Supply only `action`, the original `run_id` and the
+full candidate SHA in `head`. The controller derives the repository, branch,
+PR and owner from its own records. Hosted controllers require GitHub writes
+and required CI checks. These actions apply to forge targets using review
+mode. They cannot act as an enrolled approver.
+
+- `publish_pr` queues a verified candidate for publication, retries a
+  publication awaiting attention or promotes an existing verified draft.
+  Promotion can write to GitHub even when merge simulation is enabled.
+- `merge_pr` requests landing with the controller's existing verification
+  and review evidence. It refuses dry-run mode. Inspect the Land Queue and
+  the forge for the final outcome.
+- `resume_pr` can recheck a retained draft once after an invalid review
+  response. It requires a passing quick check and the same open draft,
+  branch, commit and target policy. Verification and independent review run
+  again on the same attempt. Changes requested during that review go back
+  to the owner. A failed review verdict needs a separate decision.
+
 ## Troubleshoot a stalled run
 
 | Symptom | What to check |

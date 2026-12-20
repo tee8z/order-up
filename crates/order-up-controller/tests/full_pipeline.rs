@@ -18894,3 +18894,145 @@ async fn scheduled_dreams_respects_hold_opt_out_global_disable_inline_and_prunin
     );
     close_writer(h_reserved.writer).await;
 }
+#[tokio::test]
+async fn paseo_pr_actions_bind_the_reviewed_head_and_queue_without_approving() {
+    let h = landing_harness("merge='review'", false).await;
+    let (id, head) = reviewed_run(&h).await;
+    for request in [
+        json!({"action":"publish_pr","run_id":id,"head":"0".repeat(40)}),
+        json!({"action":"merge_pr","run_id":id,"head":head}),
+        json!({"action":"publish_pr","run_id":id,"head":head,"owner":"operator"}),
+        json!({"action":"resume_pr","run_id":id,"head":head}),
+    ] {
+        assert!(h.controller.handle_rpc(request).await.is_err());
+    }
+    let publish = json!({"action":"publish_pr","run_id":id,"head":head});
+    let response = h.controller.handle_rpc(publish.clone()).await.unwrap();
+    assert_eq!(response["status"], "publication_queued");
+    let (stage, summary) = run_until_stage(&h, &id, "pr_open", 10).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let branch = run.published_branch.unwrap();
+    let mut draft = register_open_pr(&h.github, 42, &branch, &head);
+    draft.is_draft = true;
+    let reference = format!("refs/heads/{branch}");
+    git_stdout(&h.bare_repo, &["update-ref", &reference, "refs/heads/main"]);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(42, draft.clone());
+    assert!(h.controller.handle_rpc(publish.clone()).await.is_err());
+    git_stdout(&h.bare_repo, &["update-ref", &reference, &head]);
+    let merge = json!({"action":"merge_pr","run_id":id,"head":head});
+    assert!(h.controller.handle_rpc(merge.clone()).await.is_err());
+    let response = h.controller.handle_rpc(publish).await.unwrap();
+    assert_eq!(response["status"], "ready_for_review");
+    let response = h.controller.handle_rpc(merge).await.unwrap();
+    assert_eq!(response["status"], "queued");
+    let entries = h.db.active_land_queue().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].queued_head, head);
+    assert_eq!(entries[0].queued_by, "controller");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_never_impersonate_an_approver() {
+    let h = landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (id, head, _) = reviewed_pr(&h).await;
+    for action in ["merge_pr", "resume_pr", "publish_pr"] {
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":action,"run_id":id,"head":head}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("review-based merging"));
+    }
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_resume_requires_a_retained_draft_and_keeps_the_attempt() {
+    let h = landing_harness("merge='review'", false).await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let branch = "order-up/retained";
+    let head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&base),
+        "tests/ok.rs",
+        "#[test] fn ok() {}",
+        "test: cover retained draft",
+    );
+    let mut draft = register_open_pr(&h.github, 77, branch, &head);
+    draft.is_draft = true;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(77, draft.clone());
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: head.clone(),
+            branch: branch.into(),
+            pr_url: Some(draft.url.clone()),
+        });
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "verification_queued", 10).await;
+    assert_eq!(stage, "verification_queued", "{summary}");
+    let request = json!({"action":"resume_pr","run_id":id,"head":head});
+    assert!(h.controller.handle_rpc(request.clone()).await.is_err());
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.into(),
+        stage: "needs_you".into(),
+        summary: "Invalid structured review: unknown field".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert_eq!(run.head.as_ref(), Some(&head));
+    assert!(h.controller.handle_rpc(request.clone()).await.is_err());
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: id.into(),
+        attempt: run.attempt,
+        round: 1,
+        kind: "quick".into(),
+        head: Some(head.clone()),
+        started: run.updated.clone(),
+        finished: Some(run.updated.clone()),
+        outcome: Some("pass".into()),
+        detail: None,
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    draft.is_cross_repository = Some(true);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(77, draft.clone());
+    assert!(h.controller.handle_rpc(request.clone()).await.is_err());
+    draft.is_cross_repository = Some(false);
+    h.github.landing_prs.lock().unwrap().insert(77, draft);
+    let result = h.controller.handle_rpc(request.clone()).await.unwrap();
+    assert_eq!(result["status"], "verification_queued");
+    assert!(h.controller.handle_rpc(request).await.is_err());
+    let (stage, summary) = run_until_stage(&h, id, "ready", 12).await;
+    assert_eq!(stage, "ready", "{summary}");
+    let current = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert_eq!(current.attempt, run.attempt);
+    assert_eq!(current.head, run.head);
+    assert_eq!(current.agent_id, run.agent_id);
+    close_writer(h.writer).await;
+}

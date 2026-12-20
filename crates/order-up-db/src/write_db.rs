@@ -518,6 +518,16 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn resume_pr_verification(
+        &self,
+        expected: RunRow,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .resume_pr_verification(conn, &expected, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn queue_publish(
         &self,
         run_id: String,
