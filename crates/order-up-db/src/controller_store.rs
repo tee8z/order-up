@@ -1606,6 +1606,7 @@ impl ControllerStore {
         &self,
         conn: &mut SqliteConnection,
         expected: &RunRow,
+        observer: Option<&crate::paseo_threads::ResumeObserver>,
         now: OffsetDateTime,
     ) -> Result<()> {
         let current = self.read.run_by_id(conn, &expected.id).await?;
@@ -1663,6 +1664,7 @@ impl ControllerStore {
             },
         )
         .await?;
+        crate::paseo_threads::record_pr_resume(conn, expected, observer, now).await?;
         self.record_run_event(
             conn,
             &RecordRunEventRequest {

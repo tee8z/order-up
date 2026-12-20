@@ -1408,6 +1408,59 @@ pub async fn run_thread_snapshot(
     }))
 }
 
+/// Verified interactive conversation requesting a fresh review of an existing PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeObserver {
+    pub owner: String,
+    pub server_id: String,
+    pub agent_id: String,
+}
+
+fn resume_marker(run_id: &str, attempt: i64) -> String {
+    format!("run:{run_id}:att:{attempt}:pr_resume")
+}
+
+/// Recovery keeps the coding attempt. Mark a new sequence of stages so the old
+/// verification and needs_input events cannot suppress the new ones.
+pub(crate) async fn record_pr_resume(
+    conn: &mut SqliteConnection,
+    run: &RunRow,
+    observer: Option<&ResumeObserver>,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let Some(binding) = binding_for_run(conn, &run.id).await? else {
+        return Ok(());
+    };
+    let mut payload = serde_json::json!({});
+    if let Some(chat) = observer {
+        if binding.owner != chat.owner || binding.paseo_server_id != chat.server_id {
+            return Err(OrderUpError::InvalidInput(
+                "The requesting conversation does not belong to this run's owner and server."
+                    .into(),
+            ));
+        }
+        if chat.agent_id != binding.conversation_agent_id {
+            payload = serde_json::json!({"observer_agent_id": chat.agent_id});
+        }
+    }
+    append_run_thread_event(
+        conn,
+        &AppendRunThreadEventRequest {
+            run_id: run.id.clone(),
+            event_id: resume_marker(&run.id, run.attempt),
+            attempt: run.attempt,
+            kind: "pr_resume".into(),
+            stage: "verification_queued".into(),
+            summary: "Resumed review of the existing draft.".into(),
+            payload_json: payload.to_string(),
+            record_in_history: false,
+        },
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Automatically emit a sequenced `run_thread_events` row if `run_id` has a
 /// Paseo conversation binding. Safe to call inside existing `sole_writer`
 /// transitions (no-op for unbound runs).
@@ -1420,15 +1473,19 @@ pub async fn maybe_record_bound_stage_event(
     notice: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<()> {
-    let bound: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM run_paseo_bindings WHERE run_id = ? LIMIT 1")
-            .bind(run_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
-    if bound.is_none() {
+    let Some(resume): Option<Option<String>> = sqlx::query_scalar(
+        "SELECT e.payload_json FROM run_paseo_bindings b
+         LEFT JOIN run_thread_events e ON e.run_id = b.run_id AND e.event_id = ?
+         WHERE b.run_id = ?",
+    )
+    .bind(resume_marker(run_id, attempt))
+    .bind(run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    else {
         return Ok(());
-    }
+    };
     let (kind, record_in_history) = classify_stage_thread_event(stage, notice);
     // Avoid generating a duplicate generic `needs_input` history notice when an
     // explicit `question` event already exists for this attempt.
@@ -1446,7 +1503,12 @@ pub async fn maybe_record_bound_stage_event(
         }
     }
     let discriminator = notice.unwrap_or(stage);
-    let event_id = format!("run:{run_id}:att:{attempt}:{kind}:{discriminator}");
+    let prefix = if resume.is_some() {
+        resume_marker(run_id, attempt)
+    } else {
+        format!("run:{run_id}:att:{attempt}")
+    };
+    let event_id = format!("{prefix}:{kind}:{discriminator}");
     let _ = append_run_thread_event(
         conn,
         &AppendRunThreadEventRequest {
@@ -1462,5 +1524,25 @@ pub async fn maybe_record_bound_stage_event(
         now,
     )
     .await?;
+    // Acknowledge the requesting chat independently. The original binding, question
+    // routing and delivery flags remain owned by the submitting conversation.
+    let needs_notice = TERMINAL_STAGES.contains(&stage) || stage == "publication_attention";
+    if let Some(payload) = resume.filter(|p| needs_notice && p != "{}") {
+        append_run_thread_event(
+            conn,
+            &AppendRunThreadEventRequest {
+                run_id: run_id.to_owned(),
+                event_id: format!("{prefix}:notice:{stage}"),
+                attempt,
+                kind: "pr_resume_notice".into(),
+                stage: stage.to_owned(),
+                summary: String::new(),
+                payload_json: payload,
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
+    }
     Ok(())
 }

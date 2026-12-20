@@ -12,6 +12,7 @@ const {
   RUN_NOTICE_KIND,
   acceptOrderedSnapshot,
   presentRunSnapshot,
+  presentResumedPr,
   resolvePlainReplyTarget,
 } = await import("../shared/paseo-threads.ts");
 const {
@@ -294,6 +295,125 @@ test("reconcileBoundRunSnapshot wakes originating assistant thread once for revi
   // Replay must not wake again.
   await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
   assert.equal(woken.length, 1);
+});
+
+function resumedDraft() {
+  const snapshot = makeSnapshot({
+    binding: { parent_unavailable: true, card_message_id: "old-card" },
+    stage: "needs_you", pr_url: "https://github.com/acme/example/pull/125", pr_is_draft: true,
+    checks_status: "pass", review_status: "changes", summary: "Private review notes",
+    latest_seq: 13,
+  });
+  const observer = "33333333-3333-4333-8333-333333333333";
+  const marker = `run:${snapshot.run_id}:att:1:pr_resume`;
+  const event = (seq, kind, stage, suffix) => ({
+    run_id: snapshot.run_id, seq, event_id: marker + suffix, attempt: 1, kind, stage,
+    record_in_history: false, delivered_to_chat: false, summary: "",
+    payload_json: JSON.stringify({ observer_agent_id: observer }), created: snapshot.updated,
+  });
+  snapshot.events = [
+    { ...event(10, "needs_input", "needs_you", ":old"), event_id: "old", record_in_history: true,
+      summary: "Invalid structured review", delivered_to_chat: true },
+    event(11, "pr_resume", "verification_queued", ""),
+    { ...event(12, "needs_input", "needs_you", ":needs_input:needs_you"), record_in_history: true },
+    event(13, "pr_resume_notice", "needs_you", ":notice:needs_you"),
+  ];
+  return { snapshot, observer };
+}
+
+test("a verified second chat gets one read-only card and its own notice after a same-attempt review", async () => {
+  const { snapshot, observer } = resumedDraft();
+  const calls = [], acks = [];
+  let active = true;
+  const adapter = {
+    async inspectParent(id) {
+      assert.equal(id, observer);
+      return { exists: true, archived: false, turnActive: active };
+    },
+    async appendTimeline(id, item) { calls.push({ id, item }); },
+    async ack(id, body) { acks.push(body); },
+    async wakeParent() { assert.fail("observers cannot wake an agent"); },
+  };
+  const seen = new Map();
+  const sync = () => reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, seen);
+  await sync();
+  assert.deepEqual(calls, []);
+  active = false;
+  await sync();
+  await sync();
+  assert.deepEqual(calls.map(({ id, item }) => [id, item.kind]), [
+    [observer, RUN_CARD_KIND], [observer, RUN_NOTICE_KIND],
+  ]);
+  assert.equal(calls[0].item.data.readOnly, true);
+  assert.match(calls[0].item.data.title, /PR #125/);
+  assert.match(calls[1].item.data.summary, /requested changes/);
+  assert.doesNotMatch(JSON.stringify(calls), /Private review notes|Invalid structured review/);
+  assert.deepEqual(acks[0], { delivered_event_ids: [snapshot.events[1].event_id, snapshot.events[3].event_id] });
+  for (const i of [1, 3]) snapshot.events[i].delivered_to_chat = true;
+  seen.clear();
+  await sync();
+  assert.equal(calls.length, 2);
+  assert.equal(snapshot.events[2].delivered_to_chat, false);
+  assert.equal(presentResumedPr({ ...snapshot, stage: "checking" }).statusLabel, "Checking");
+});
+
+test("a resumed review skips foreign servers, archived observers and stale results", async () => {
+  const { snapshot } = resumedDraft();
+  const seen = new Map();
+  const calls = [];
+  let archived = true;
+  const adapter = {
+    async inspectParent() { return { exists: true, archived }; },
+    async appendTimeline(_, item) { calls.push(item); },
+    async ack() {},
+  };
+  const sync = (server = snapshot.binding.paseo_server_id) =>
+    reconcileBoundRunSnapshot(snapshot, server, adapter, seen);
+  await sync();
+  archived = false;
+  await sync("foreign");
+  await sync(null);
+  snapshot.attempt++;
+  await sync();
+  assert.equal(calls.length, 0);
+  snapshot.attempt--;
+  snapshot.stage = "checking";
+  await sync();
+  assert.deepEqual(calls.map((item) => item.kind), [RUN_CARD_KIND]);
+  snapshot.stage = "merged";
+  snapshot.events[3].stage = "merged";
+  snapshot.events[3].event_id = snapshot.events[1].event_id + ":notice:merged";
+  await sync();
+  assert.equal(calls[1].data.kind, "merged");
+  assert.equal(calls[1].data.summary, "The pull request merged.");
+});
+
+test("a busy requester never blocks the original chat, and delivery retries preserve the same card", async () => {
+  const { snapshot, observer } = resumedDraft();
+  snapshot.binding.parent_unavailable = false;
+  const owner = snapshot.binding.conversation_agent_id;
+  const calls = [], acks = [], seen = new Map();
+  let busy = true, lost = true;
+  const adapter = {
+    async inspectParent(id) { return { exists: true, archived: false, turnActive: id === observer && busy }; },
+    async appendTimeline(id, item) { calls.push([id, item.kind]); },
+    async ack(_, body) {
+      if (!busy && lost) {
+        lost = false;
+        throw new Error("acknowledgement lost");
+      }
+      acks.push(body.delivered_event_ids);
+    },
+  };
+  const sync = () => reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, seen);
+  await sync();
+  assert.deepEqual(calls, [[owner, RUN_NOTICE_KIND]]);
+  assert.deepEqual(acks, [[snapshot.events[2].event_id]]);
+  busy = false;
+  await sync();
+  await sync();
+  assert.deepEqual(calls.slice(1), [[observer, RUN_CARD_KIND], [observer, RUN_NOTICE_KIND]]);
+  assert.deepEqual(acks[1], [snapshot.events[1].event_id, snapshot.events[3].event_id]);
 });
 
 test("acceptOrderedSnapshot ignores replayed older sequence or earlier attempt", () => {

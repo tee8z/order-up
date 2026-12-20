@@ -18955,6 +18955,15 @@ async fn paseo_pr_actions_never_impersonate_an_approver() {
 
 #[tokio::test]
 async fn paseo_pr_actions_resume_requires_a_retained_draft_and_keeps_the_attempt() {
+    check_pr_resume(false).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_resume_reports_a_fresh_finding_to_the_requesting_chat() {
+    check_pr_resume(true).await;
+}
+
+async fn check_pr_resume(from_other_chat: bool) {
     let h = landing_harness("merge='review'", false).await;
     let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
     let branch = "order-up/retained";
@@ -18979,11 +18988,23 @@ async fn paseo_pr_actions_resume_requires_a_retained_draft_and_keeps_the_attempt
             branch: branch.into(),
             pr_url: Some(draft.url.clone()),
         });
-    let queued = h
-        .controller
-        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
-        .await
-        .unwrap();
+    let first_chat = Uuid::new_v4().to_string();
+    let other_chat = Uuid::new_v4().to_string();
+    let origin = |chat: &str| {
+        json!({
+            "owner":"owner","server_id":"paseo-test","conversation_agent_id":chat,
+            "workspace_id":null,"submission_id":"test-resume"
+        })
+    };
+    let submit = if from_other_chat {
+        json!({
+            "action":"enqueue_run", "target_id":"demo", "title":"Retained PR",
+            "instructions":"Fix the existing PR.", "_verified_paseo_origin":origin(&first_chat)
+        })
+    } else {
+        json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"})
+    };
+    let queued = h.controller.handle_rpc(submit).await.unwrap();
     let id = queued["run_id"].as_str().unwrap();
     let (stage, summary) = run_until_stage(&h, id, "verification_queued", 10).await;
     assert_eq!(stage, "verification_queued", "{summary}");
@@ -19025,14 +19046,70 @@ async fn paseo_pr_actions_resume_requires_a_retained_draft_and_keeps_the_attempt
     assert!(h.controller.handle_rpc(request.clone()).await.is_err());
     draft.is_cross_repository = Some(false);
     h.github.landing_prs.lock().unwrap().insert(77, draft);
+    let mut request = request;
+    let expected_stage = if from_other_chat {
+        request["_verified_paseo_origin"] = origin(&other_chat);
+        let mut wrong = request.clone();
+        wrong["_verified_paseo_origin"]["server_id"] = json!("another-server");
+        assert!(h.controller.handle_rpc(wrong).await.is_err());
+        *h.paseo.review_verdict.lock().unwrap() = Some(json!({
+            "verdict": "changes",
+            "findings": [{"severity":"major","file":"src/lib.rs","line":3,"summary":"Cap the retry delay."}],
+            "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":""},
+            "within_task_scope": true
+        }));
+        "needs_you"
+    } else {
+        "ready"
+    };
     let result = h.controller.handle_rpc(request.clone()).await.unwrap();
     assert_eq!(result["status"], "verification_queued");
     assert!(h.controller.handle_rpc(request).await.is_err());
-    let (stage, summary) = run_until_stage(&h, id, "ready", 12).await;
-    assert_eq!(stage, "ready", "{summary}");
+    let (stage, summary) = run_until_stage(&h, id, expected_stage, 12).await;
+    assert_eq!(stage, expected_stage, "{summary}");
     let current = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
     assert_eq!(current.attempt, run.attempt);
     assert_eq!(current.head, run.head);
     assert_eq!(current.agent_id, run.agent_id);
+    if !from_other_chat {
+        close_writer(h.writer).await;
+        return;
+    }
+    // A second delivery of this verdict must not produce a third notice.
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.into(),
+        stage: stage.clone(),
+        summary: summary.clone(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let snap =
+        h.db.read_handle()
+            .run_thread_snapshot(id, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(snap.binding.conversation_agent_id, first_chat);
+    let needs: Vec<_> = snap
+        .events
+        .iter()
+        .filter(|e| e.kind == "needs_input")
+        .collect();
+    assert_eq!(needs.len(), 2);
+    assert_ne!(needs[0].event_id, needs[1].event_id);
+    assert!(
+        needs[1].summary.contains("Cap the retry delay."),
+        "{summary}"
+    );
+    for kind in ["pr_resume", "pr_resume_notice"] {
+        let receipts: Vec<_> = snap.events.iter().filter(|e| e.kind == kind).collect();
+        assert_eq!(receipts.len(), 1);
+        assert!(!receipts[0].record_in_history);
+        let payload: serde_json::Value = serde_json::from_str(&receipts[0].payload_json).unwrap();
+        assert_eq!(payload["observer_agent_id"], other_chat);
+    }
     close_writer(h.writer).await;
 }

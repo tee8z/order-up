@@ -831,8 +831,12 @@ pub async fn backfill_runs(
 pub async fn controller_rpc(
     _actor: Actor,
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
+    if payload["action"] == "resume_pr" {
+        return dispatch_bound_run_intake(state, headers, payload, "resume_pr").await;
+    }
     let Some(controller) = state.controller.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1023,7 +1027,13 @@ pub async fn reply_run_question(
     };
     obj.insert("action".to_owned(), serde_json::json!("reply_run_question"));
     obj.insert("run_id".to_owned(), serde_json::json!(id));
-    controller_rpc(actor, State(state), Json(payload)).await
+    controller_rpc(
+        actor,
+        State(state),
+        axum::http::HeaderMap::new(),
+        Json(payload),
+    )
+    .await
 }
 
 #[derive(Debug, Default, Deserialize)]

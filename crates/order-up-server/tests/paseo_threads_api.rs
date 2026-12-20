@@ -376,6 +376,22 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
         assert_eq!(st, StatusCode::FORBIDDEN, "{label} body={body}");
     }
 
+    // PR recovery must verify the same interactive origin, before processing the PR.
+    let resume = json!({"action":"resume_pr","run_id":"missing","head":"a".repeat(40)});
+    let (st, _) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &resume,
+            &[
+                (HEADER_ORIGIN_CONTEXT, &ctx_b64),
+                (HEADER_ORIGIN_PROOF, &"0".repeat(64)),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
     // 5. Valid signed submission binds to live parent and deduplicates on retry.
     let (live_ctx, live_proof) = sign_origin_context(
         &OriginContextPayload {

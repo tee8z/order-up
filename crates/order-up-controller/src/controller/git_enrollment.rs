@@ -647,9 +647,12 @@ impl Controller {
     /// a chat request never acts as an operator's approval on an approval target.
     pub(super) async fn rpc_paseo_pr(&self, action: &str, req: &Value) -> Result<Value> {
         ensure!(
-            req.as_object().is_some_and(|obj| obj
-                .keys()
-                .all(|k| matches!(k.as_str(), "action" | "run_id" | "head"))),
+            req.as_object()
+                .is_some_and(|obj| obj.keys().all(|k| matches!(
+                    k.as_str(),
+                    "action" | "run_id" | "head"
+                ) || (action == "resume_pr"
+                    && k == crate::paseo_origin::INTERNAL_ORIGIN_FIELD))),
             "Only run_id and head are accepted"
         );
         let head = req_str(req, "head")?;
@@ -757,7 +760,20 @@ impl Controller {
                         .await?;
                     return Ok(json!({"status":"ready_for_review","head":head,"pr_url":pr.url}));
                 }
-                self.deps.db.resume_pr_verification(run).await?;
+                let origin = req
+                    .get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD)
+                    .map(|v| {
+                        serde_json::from_value::<crate::paseo_origin::VerifiedPaseoOrigin>(
+                            v.clone(),
+                        )
+                    })
+                    .transpose()?;
+                let observer = origin.map(|o| order_up_db::paseo_threads::ResumeObserver {
+                    owner: o.owner,
+                    server_id: o.server_id,
+                    agent_id: o.conversation_agent_id,
+                });
+                self.deps.db.resume_pr_verification(run, observer).await?;
                 Ok(json!({"status":"verification_queued","head":head,"pr_url":pr.url}))
             }
             _ => bail!("Unsupported PR action"),

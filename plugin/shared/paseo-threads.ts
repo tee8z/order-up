@@ -12,6 +12,7 @@ export const runCardItemDataSchema = z.object({
   targetId: z.string().max(128).default(""),
   title: z.string().max(240).default("Order Up task"),
   submissionId: z.string().max(128).optional(),
+  readOnly: z.boolean().optional(),
 });
 
 export type RunCardItemData = z.infer<typeof runCardItemDataSchema>;
@@ -270,6 +271,14 @@ export function presentRunSnapshot(snapshot: RunThreadSnapshot): CardPresentatio
         headline: snapshot.summary || "Running repository verification checks.",
         prBadge: null,
       };
+    case "checking":
+      return {
+        statusLabel: "Checking",
+        tone: "active",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "Running verification and independent review.",
+        prBadge: snapshot.pr_is_draft ? "Draft PR" : null,
+      };
     case "review_queued":
     case "reviewing":
       return {
@@ -336,6 +345,21 @@ export function presentRunSnapshot(snapshot: RunThreadSnapshot): CardPresentatio
         prBadge: null,
       };
   }
+}
+
+/** A second chat follows the PR without copying worker output or owner questions. */
+export function presentResumedPr(snapshot: RunThreadSnapshot): CardPresentation {
+  const view = presentRunSnapshot({ ...snapshot, pending_question: null, summary: "" });
+  if (snapshot.stage === "needs_you" && snapshot.review_status === "changes") {
+    return { ...view, headline: "The reviewer requested changes. Address the findings before merging." };
+  }
+  if (snapshot.stage === "merged") {
+    return { ...view, headline: "The pull request merged." };
+  }
+  if (snapshot.stage === "closed" || snapshot.stage === "done") {
+    return { ...view, headline: "Order Up finished this run.", prBadge: null };
+  }
+  return view;
 }
 
 /**

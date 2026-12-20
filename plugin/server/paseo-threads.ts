@@ -25,6 +25,7 @@ import {
   orderUpThreadRunSnapshot,
   orderUpThreadRunSubscribe,
   runThreadSnapshotSchema,
+  presentResumedPr,
   type RunThreadEvent,
   type RunThreadSnapshot,
 } from "../shared/paseo-threads";
@@ -272,6 +273,55 @@ export function formatAssistantWakePrompt(
   return lines.join("\n");
 }
 
+// A resume receipt is written by the controller after verifying the signed
+// interactive chat. It never transfers the original card or wakes a second agent.
+async function reconcileResumedPr(
+  snapshot: RunThreadSnapshot,
+  adapter: ReconcileAdapter,
+  seen: Set<string>,
+) {
+  const { run_id: runId, attempt, events, binding } = snapshot;
+  const markerId = `run:${runId}:att:${attempt}:pr_resume`;
+  const marker = events.find((ev) => ev.event_id === markerId && ev.kind === "pr_resume");
+  if (!marker || marker.run_id !== runId || marker.attempt !== attempt) return;
+  const pending = events.filter((ev) =>
+    ev.run_id === runId && ev.attempt === attempt && !ev.delivered_to_chat &&
+    (ev === marker || (ev.kind === "pr_resume_notice" && ev.event_id.startsWith(markerId + ":notice:") &&
+      ev.seq > marker.seq && ev.stage === snapshot.stage)),
+  );
+  if (!pending.length) return;
+  const observer = z.object({ observer_agent_id: z.string().uuid() }).safeParse(JSON.parse(marker.payload_json));
+  if (!observer.success) return;
+  const agentId = observer.data.observer_agent_id;
+  if (agentId === binding.conversation_agent_id) return;
+  const chat = await adapter.inspectParent(agentId);
+  if (!chat.exists || chat.archived || chat.turnActive) return;
+
+  const pr = snapshot.pr_url?.match(/\/pull\/(\d+)$/)?.[1];
+  const title = pr ? `PR #${pr} · ${snapshot.identifier}` : snapshot.identifier;
+  const common = { runId, title, targetId: snapshot.target_id };
+  for (const ev of pending) {
+    const id = `order-up-follow:${ev.event_id}`;
+    if (!seen.has(id)) {
+      const card = ev === marker;
+      await adapter.appendTimeline(agentId, {
+        type: "plugin", id,
+        kind: card ? RUN_CARD_KIND : RUN_NOTICE_KIND,
+        version: card ? RUN_CARD_VERSION : RUN_NOTICE_VERSION,
+        data: card ? { ...common, identifier: snapshot.identifier, readOnly: true } : {
+          ...common, eventId: ev.event_id, seq: ev.seq, attempt, stage: ev.stage,
+          kind: ev.stage === "needs_you" ? "needs_input" : ev.stage,
+          summary: presentResumedPr(snapshot).headline,
+          prUrl: snapshot.pr_url, prIsDraft: snapshot.pr_is_draft,
+          checksStatus: snapshot.checks_status, reviewStatus: snapshot.review_status,
+        },
+      });
+      seen.add(id);
+    }
+  }
+  await adapter.ack(runId, { delivered_event_ids: pending.map((ev) => ev.event_id) });
+}
+
 /**
  * Pure, testable reconciliation step for one bound run snapshot:
  * - Never revives or redirects if the parent conversation is archived/deleted/inaccessible.
@@ -287,14 +337,20 @@ export async function reconcileBoundRunSnapshot(
 ): Promise<void> {
   const { binding } = snapshot;
   if (localServerId && binding.paseo_server_id !== localServerId) return;
-  if (binding.parent_unavailable) return;
-
   const state = seenEventsByRun.get(snapshot.run_id) ?? {
     maxSeq: 0,
     ids: new Set<string>(),
     cardPlaced: Boolean(binding.card_message_id),
   };
   seenEventsByRun.set(snapshot.run_id, state);
+  if (localServerId) {
+    try {
+      await reconcileResumedPr(snapshot, adapter, state.ids);
+    } catch {
+      // A failed receipt stays pending and must not block delivery to the original chat.
+    }
+  }
+  if (binding.parent_unavailable) return;
 
   const needsCard = !binding.card_message_id && !state.cardPlaced;
   const pendingNotices: RunThreadEvent[] = [];
