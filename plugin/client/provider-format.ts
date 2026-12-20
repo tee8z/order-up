@@ -17,6 +17,19 @@ const KNOWN_FAMILY_NAMES: Readonly<Record<string, string>> = {
   openai: "OpenAI",
 };
 
+export function providerModelSummary(
+  info: { allow_coder?: boolean; allow_review?: boolean } | undefined,
+  coding: string | null,
+  review: string | null,
+): string[] {
+  const parts: string[] = [];
+  if (info?.allow_coder !== false && coding) parts.push(`Coding: ${coding}`);
+  if (info?.allow_review !== false && review && (parts.length === 0 || review !== coding)) {
+    parts.push(`Review: ${review}`);
+  }
+  return parts;
+}
+
 export function bareProviderName(provider: string): string {
   return provider.trim().replace(/^kitchen-/, "");
 }

@@ -48,6 +48,7 @@ export const providerInfoEntry = z.object({
   review_model: z.string().nullish(),
   advisor_model: z.string().nullish(),
   recon_model: z.string().nullish(),
+  allow_coder: z.boolean().optional(),
   allow_review: z.boolean().optional(),
   allow_advisor: z.boolean().optional(),
   allow_recon: z.boolean().optional(),

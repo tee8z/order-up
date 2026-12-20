@@ -17,6 +17,7 @@ import {
   providerDisplayName,
   providerFamilyLabel,
   providerLiveStatusSpec,
+  providerModelSummary,
   type LiveStatusTone,
 } from "./provider-format";
 import {
@@ -1929,8 +1930,7 @@ function HostInbox({
                       isCatalog && selectedModel && !pinned.includes(selectedModel) && !selectedFamily,
                     );
                     const modelSummaryParts = [
-                      codingModel ? `Coding: ${codingModel}` : null,
-                      reviewModel && reviewModel !== codingModel ? `Review: ${reviewModel}` : null,
+                      ...providerModelSummary(info, codingModel, reviewModel),
                       info?.adapter ? `adapter: ${info.adapter}` : null,
                     ].filter(Boolean);
 
@@ -2087,7 +2087,7 @@ function HostInbox({
                               onPress={() => changeProvider("prefer", provider)}
                             />
                           )}
-                          {enabled && prefs.coder !== provider && (
+                          {enabled && info?.allow_coder !== false && prefs.coder !== provider && (
                             <ActionBtn
                               label={`Use ${displayName} for coding`}
                               onPress={() => changeProvider("coder", provider)}

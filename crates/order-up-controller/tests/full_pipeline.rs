@@ -9838,6 +9838,49 @@ async fn hosted_report_requests_skip_unstarted_held_and_expired_requests() {
 }
 
 #[tokio::test]
+async fn hosted_persona_roles_gate_automatic_and_manual_assignments() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |config| {
+            config.runtime = order_up_core::config::RuntimeMode::Remote;
+            let path = config.state.join("agents.json");
+            std::fs::write(
+                &path,
+                r#"[
+                {"id":"claude","label":"Tyr (Claude)"},
+                {"id":"codex","label":"Brokkr (Codex)"}
+            ]"#,
+            )
+            .unwrap();
+            config.buzz_agents_file = Some(path);
+        },
+    )
+    .await;
+    let snap = h.controller.providers_snapshot(false).await;
+    let agents = &snap["agents"];
+    assert_eq!(agents["provider_info"]["claude"]["allow_coder"], false);
+    assert_eq!(agents["provider_info"]["codex"]["allow_review"], false);
+    assert_eq!(agents["effective_coder"]["provider"], "codex");
+    assert_eq!(agents["effective_reviewer"]["provider"], "claude");
+    for request in [
+        json!({"action":"agents","operation":"coder","provider":"claude"}),
+        json!({"action":"agents","coder":"claude"}),
+    ] {
+        let error = h.controller.handle_rpc(request).await.unwrap_err();
+        assert!(
+            error.to_string().contains("not enabled for implementation"),
+            "{error}"
+        );
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
