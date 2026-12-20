@@ -220,7 +220,9 @@ async fn main() -> ExitCode {
         "coder-launch" => match run_coder_launch_cli(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("Line Cook launch refused: {e:#}");
+                let msg = format!("{e:#}");
+                coder_launch::log_launch_refusal(&msg);
+                eprintln!("Line Cook launch refused: {msg}");
                 ExitCode::from(1)
             }
         },

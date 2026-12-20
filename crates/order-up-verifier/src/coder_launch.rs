@@ -718,10 +718,90 @@ pub fn run_coder_launch(
     Err(anyhow!("exec {} failed: {err}", cfg.bwrap))
 }
 
+const MAX_REFUSAL_LOG_CHARS: usize = 512;
+
+/// Sanitize a launcher refusal message for single-line syslog output by collapsing
+/// ASCII control characters (including newlines and NULs) and bounding length.
+pub fn sanitize_refusal_message(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !out.is_empty() && !prev_space {
+                if chars >= MAX_REFUSAL_LOG_CHARS {
+                    break;
+                }
+                out.push(' ');
+                chars += 1;
+                prev_space = true;
+            }
+        } else {
+            if chars >= MAX_REFUSAL_LOG_CHARS {
+                break;
+            }
+            out.push(mapped);
+            chars += 1;
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim_end().to_owned();
+    if trimmed.is_empty() {
+        "unknown launch refusal".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Record a non-secret Line Cook launch refusal in syslog (`order-up-cook-launch`)
+/// so callers that drain helper stderr (such as Paseo's OpenCode v2 runtime) still
+/// leave an actionable diagnostic in `journalctl`.
+pub fn log_launch_refusal(message: &str) {
+    let clean = sanitize_refusal_message(message);
+    let Ok(c_msg) = CString::new(clean) else {
+        return;
+    };
+    // SAFETY: static NUL-terminated ident and format strings; `c_msg` is a valid CString
+    // passed as `%s` (never as a format string), and `closelog` balances `openlog`.
+    unsafe {
+        libc::openlog(
+            c"order-up-cook-launch".as_ptr(),
+            libc::LOG_PID,
+            libc::LOG_USER,
+        );
+        libc::syslog(
+            libc::LOG_ERR,
+            c"Line Cook launch refused: %s".as_ptr(),
+            c_msg.as_ptr(),
+        );
+        libc::closelog();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sanitize_refusal_message_collapses_controls_and_bounds_length() {
+        assert_eq!(
+            sanitize_refusal_message(
+                "No API key stored for openrouter;\n\trun order-up-cook-login openrouter\0"
+            ),
+            "No API key stored for openrouter; run order-up-cook-login openrouter"
+        );
+        assert_eq!(
+            sanitize_refusal_message("  \n\t\0  "),
+            "unknown launch refusal"
+        );
+        let long = "a".repeat(800);
+        assert_eq!(
+            sanitize_refusal_message(&long).chars().count(),
+            MAX_REFUSAL_LOG_CHARS
+        );
+    }
 
     #[test]
     fn workspace_mounts_binds_browser_channel_past_git_overlay() {
