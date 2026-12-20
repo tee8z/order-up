@@ -491,9 +491,9 @@ impl BuzzSettings {
                     family: Some(agent.family.clone()),
                     model_families: BTreeMap::new(),
                     catalog: false,
-                    review: Some(true),
                     ..Default::default()
-                },
+                }
+                .with_buzz_roles(legacy_buzz_roles(name, "")),
             );
         }
         Some(AgentPolicy {
@@ -528,6 +528,42 @@ pub struct BuzzPaseoAgentEntry {
     /// Optional advertised model IDs (defaults to `["buzz"]` matching `providers.mjs`).
     #[serde(default)]
     pub models: Vec<String>,
+    /// When present, only these roles are eligible for automatic or pinned assignments.
+    #[serde(default)]
+    pub roles: Option<Vec<AgentRole>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentRole {
+    #[serde(alias = "implement")]
+    Coder,
+    #[serde(alias = "review")]
+    Reviewer,
+    Advisor,
+    Recon,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Older Buzz rosters expose only a display label and a slug (often with a
+/// public-key suffix). Match whole tokens so e.g. "satyr" stays unrestricted.
+fn legacy_buzz_roles(id: &str, label: &str) -> Option<&'static [AgentRole]> {
+    let names = format!("{id} {label}").to_ascii_lowercase();
+    let mut tokens = names.split(|c: char| !c.is_ascii_alphanumeric());
+    for token in tokens.clone() {
+        match token {
+            "tyr" | "loki" | "forseti" | "heimdall" | "reviewer" => {
+                return Some(&[AgentRole::Reviewer])
+            }
+            "frigg" | "manager" => return Some(&[]),
+            _ => {}
+        }
+    }
+    if tokens.any(|t| matches!(t, "brokkr" | "bifrost" | "coder" | "implementer")) {
+        return Some(&[AgentRole::Coder]);
+    }
+    None
 }
 
 /// Infer vendor family for cross-model independent review when not explicitly declared.
@@ -593,6 +629,10 @@ pub fn parse_buzz_paseo_agents_policy(
         } else {
             entry.models
         };
+        let roles = entry
+            .roles
+            .as_deref()
+            .or_else(|| legacy_buzz_roles(&id, &entry.label));
         enrolled.push(id.clone());
         providers.insert(
             id,
@@ -603,9 +643,9 @@ pub fn parse_buzz_paseo_agents_policy(
                 family: Some(family),
                 model_families: BTreeMap::new(),
                 catalog: false,
-                review: Some(true),
                 ..Default::default()
-            },
+            }
+            .with_buzz_roles(roles),
         );
     }
     if enrolled.is_empty() {
@@ -1175,11 +1215,36 @@ pub struct ProviderSpec {
     #[serde(default)]
     pub catalog: bool,
     #[serde(default)]
+    pub coder: Option<bool>,
+    #[serde(default)]
     pub review: Option<bool>,
     #[serde(default)]
     pub advisor: Option<bool>,
     #[serde(default)]
     pub recon: Option<bool>,
+}
+
+impl ProviderSpec {
+    pub(crate) fn allows(&self, role: AgentRole) -> bool {
+        match role {
+            AgentRole::Coder => self.coder,
+            AgentRole::Reviewer => self.review,
+            AgentRole::Advisor => self.advisor.or(self.review),
+            AgentRole::Recon => self.recon,
+            AgentRole::Unknown => Some(false),
+        }
+        .unwrap_or(true)
+    }
+
+    fn with_buzz_roles(mut self, roles: Option<&[AgentRole]>) -> Self {
+        if let Some(roles) = roles {
+            self.coder = Some(roles.contains(&AgentRole::Coder));
+            self.review = Some(roles.contains(&AgentRole::Reviewer));
+            self.advisor = Some(roles.contains(&AgentRole::Advisor));
+            self.recon = Some(roles.contains(&AgentRole::Recon));
+        }
+        self
+    }
 }
 
 fn is_valid_family_id(value: &str) -> bool {
@@ -1848,9 +1913,23 @@ impl AgentPolicy {
     /// approves tool requests without asking); `accept-edits` still prompts for
     /// commands and stalls unattended kitchen runs.
     pub fn mode_for_role(&self, provider: &str, role: &str) -> Result<&'static str> {
+        let required = match role {
+            "implement" => AgentRole::Coder,
+            "review" | "second-review" => AgentRole::Reviewer,
+            "advisor" => AgentRole::Advisor,
+            "recon" => AgentRole::Recon,
+            _ => bail!("Invalid agent role: {role}"),
+        };
+        if self
+            .providers
+            .get(provider)
+            .is_some_and(|spec| !spec.allows(required))
+        {
+            bail!("Provider {provider} is not enabled for role {role}");
+        }
         let adapter = self.adapter_name(provider);
-        match role {
-            "implement" => Ok(match adapter {
+        if required == AgentRole::Coder {
+            Ok(match adapter {
                 "paseo-buzz" => "",
                 "claude" => "bypassPermissions",
                 "codex" => "workspace-write",
@@ -1858,8 +1937,9 @@ impl AgentPolicy {
                 "antigravity" => "full-access",
                 "gemini" => "yolo",
                 _ => "workspace-write",
-            }),
-            "review" | "second-review" | "advisor" | "recon" => Ok(match adapter {
+            })
+        } else {
+            Ok(match adapter {
                 "paseo-buzz" => "",
                 "claude" => "plan",
                 "codex" => "read-only",
@@ -1867,8 +1947,7 @@ impl AgentPolicy {
                 "antigravity" => "plan",
                 "gemini" => "plan",
                 _ => "read-only",
-            }),
-            _ => bail!("Invalid agent role: {role}"),
+            })
         }
     }
 
@@ -1913,6 +1992,7 @@ impl AgentPolicy {
         };
         for provider in candidates {
             if !enrolled.contains(provider)
+                || !self.providers[provider].allows(AgentRole::Coder)
                 || disabled.contains(provider)
                 || cooldowns.contains(provider)
                 || !available_providers.contains(provider)
@@ -1926,7 +2006,10 @@ impl AgentPolicy {
                 });
             }
         }
-        Err(anyhow!("No reviewed coding provider is available"))
+        if let Some(pin) = &prefs.coder {
+            bail!("Pinned coding provider {pin} is unavailable or ineligible for implementation");
+        }
+        bail!("No eligible coding provider is available for implementation")
     }
 
     /// Select an independent reviewer preferring `other-provider` (different model
@@ -1959,12 +2042,7 @@ impl AgentPolicy {
             {
                 continue;
             }
-            let allow_review = self
-                .providers
-                .get(provider)
-                .and_then(|s| s.review)
-                .unwrap_or(true);
-            if !allow_review {
+            if !self.providers[provider].allows(AgentRole::Reviewer) {
                 continue;
             }
             if let Some(model) = self.preferred_review_model(provider, prefs) {
@@ -2230,12 +2308,7 @@ impl AgentPolicy {
             {
                 continue;
             }
-            let allow_advisor = self
-                .providers
-                .get(provider)
-                .and_then(|s| s.advisor.or(s.review))
-                .unwrap_or(true);
-            if !allow_advisor {
+            if !self.providers[provider].allows(AgentRole::Advisor) {
                 continue;
             }
             if let Some(model) = self.preferred_advisor_model(provider, prefs) {
@@ -2316,12 +2389,7 @@ impl AgentPolicy {
             {
                 continue;
             }
-            let allow_recon = self
-                .providers
-                .get(provider)
-                .and_then(|s| s.recon)
-                .unwrap_or(true);
-            if !allow_recon {
+            if !self.providers[provider].allows(AgentRole::Recon) {
                 continue;
             }
             if let Some(model) = self.preferred_recon_model(provider, prefs) {
@@ -2693,18 +2761,79 @@ review_model = "gemini-2.5-pro"
         let coder = policy
             .select_coder(&prefs, &avail, &BTreeSet::new())
             .expect("coder");
-        for role in ["implement", "review", "second-review", "advisor", "recon"] {
+        assert_eq!(policy.mode_for_role("bifrost", "implement").unwrap(), "");
+        for role in ["review", "second-review"] {
             assert_eq!(policy.mode_for_role("tyr", role).unwrap(), "");
         }
-        assert!(policy.mode_for_role("tyr", "unknown").is_err());
-        assert_eq!(coder.provider, "tyr");
+        for role in ["implement", "advisor", "recon", "unknown"] {
+            assert!(policy.mode_for_role("tyr", role).is_err());
+        }
+        assert_eq!(coder.provider, "bifrost");
         assert_eq!(coder.model, "buzz");
         let (reviewer, ind) = policy
-            .select_reviewer(&prefs, &avail, &BTreeSet::new(), &coder, Some("anthropic"))
+            .select_reviewer(&prefs, &avail, &BTreeSet::new(), &coder, None)
             .expect("reviewer");
-        assert_eq!(reviewer.provider, "bifrost");
+        assert_eq!(reviewer.provider, "tyr");
         assert_eq!(reviewer.model, "buzz");
         assert_eq!(ind, ReviewIndependence::OtherProvider);
+    }
+
+    #[test]
+    fn hosted_roles_filter_pins_cooldowns_and_idle_fallback() {
+        let roster = r#"[
+            {"id":"tyr-deadbeef","label":"Quality"},
+            {"id":"audit","label":"Quality Reviewer"},
+            {"id":"brokkr-1234abcd","label":"Brokkr"},
+            {"id":"ops","label":"Operations","roles":["advisor","recon"]},
+            {"id":"unassigned","label":"Unassigned","roles":[]},
+            {"id":"future","label":"Future","roles":["unknown-role"]},
+            {"id":"backup","label":"Backup","roles":["coder"]}
+        ]"#;
+        let policy = parse_buzz_paseo_agents_policy(roster, &BTreeMap::new()).unwrap();
+        let available = policy.enrolled_providers();
+        let mut prefs = policy.effective_preferences(None);
+        let none = BTreeSet::new();
+        let coder = policy.select_coder(&prefs, &available, &none).unwrap();
+        assert_eq!(coder.provider, "brokkr-1234abcd");
+        let busy = [coder.provider.clone()];
+        let backup =
+            policy.prefer_idle_coder(coder.clone(), &prefs, &available, &none, &busy, false);
+        assert_eq!(backup.provider, "backup");
+        let cooldowns = BTreeSet::from([coder.provider.clone(), backup.provider]);
+        assert!(policy.select_coder(&prefs, &available, &cooldowns).is_err());
+        assert_eq!(
+            policy
+                .select_recon(&prefs, &available, &none)
+                .unwrap()
+                .provider,
+            "ops"
+        );
+        let (advisor, _) = policy
+            .select_advisor(&prefs, &available, &none, &coder, None, false)
+            .unwrap();
+        assert_eq!(advisor.provider, "ops");
+        prefs.coder = Some("tyr-deadbeef".into());
+        assert!(policy.select_coder(&prefs, &available, &none).is_err());
+        prefs.reviewer = Some(coder.provider.clone());
+        assert!(policy
+            .select_reviewer(&prefs, &available, &none, &coder, None)
+            .is_err());
+    }
+
+    #[test]
+    fn explicit_roles_override_legacy_names_without_matching_substrings() {
+        let roster = r#"[
+            {"id":"tyr","label":"Tyr","roles":["implement"]},
+            {"id":"satyr","label":"General"},
+            {"id":"custom","label":"Brokkr","roles":["review"]}
+        ]"#;
+        let policy = parse_buzz_paseo_agents_policy(roster, &BTreeMap::new()).unwrap();
+        assert!(policy.mode_for_role("tyr", "implement").is_ok());
+        assert!(policy.mode_for_role("tyr", "review").is_err());
+        assert!(policy.mode_for_role("satyr", "implement").is_ok());
+        assert!(policy.mode_for_role("satyr", "review").is_ok());
+        assert!(policy.mode_for_role("custom", "implement").is_err());
+        assert!(policy.mode_for_role("custom", "second-review").is_ok());
     }
 
     #[test]
@@ -2841,7 +2970,18 @@ advisor = false
         assert_eq!(recon.model, "gemini-4-flash");
 
         assert_eq!(policy.mode_for_role("claude", "advisor").unwrap(), "plan");
-        assert_eq!(policy.mode_for_role("codex", "recon").unwrap(), "read-only");
+        assert!(policy.mode_for_role("codex", "recon").is_err());
+        assert!(policy.mode_for_role("gemini", "advisor").is_err());
+        assert_eq!(
+            policy.mode_for_role(&recon.provider, "recon").unwrap(),
+            "plan"
+        );
+        let mut enabled = policy.clone();
+        enabled.providers.get_mut("codex").unwrap().recon = Some(true);
+        assert_eq!(
+            enabled.mode_for_role("codex", "recon").unwrap(),
+            "read-only"
+        );
 
         // Unknown coder family fails closed when require_other_family = true.
         let unknown_coder = AgentActor {

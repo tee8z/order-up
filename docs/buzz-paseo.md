@@ -202,6 +202,14 @@ The remote worker controls its permissions. A review role alone does not enforce
 
 Omit the `buzz` block when using Paseo providers. Adding it selects the [direct Buzz CLI adapter](operations.md#remote-paseo-daemon-mode-buzz).
 
+### Limit assignments by persona
+
+For auto-discovered providers, add a `roles` array to each entry in the Buzz agents JSON. Use `"roles": ["coder"]` for a worker that implements changes and `"roles": ["reviewer"]` for a reviewer. The other supported roles are `advisor` and `recon`. An empty array disables all four assignments. Unknown role names grant nothing.
+
+An explicit list takes precedence over legacy name matching. For older rosters, Order Up checks whole words in provider IDs and display labels, including IDs with public-key suffixes. It recognizes Brokkr and Bifrost as coders, Tyr, Loki, Forseti and Heimdall as reviewers, and Frigg as a manager outside the assignment pool. Unrecognized names retain their previous eligibility. Set explicit roles for custom specialists.
+
+When using an explicit `agents.toml` policy, set `coder = false` on each provider that cannot implement changes. Use the existing `review`, `advisor` and `recon` flags for the other roles. A pin cannot override a role restriction. If a previously pinned coder becomes ineligible, clear the pin or select an eligible worker.
+
 ### Direct sandbox-manager job start and HTTP job events
 
 To eliminate the in-cluster `buzz-job-receiver` sidecar and `buzz-job-receiver bind`, configure `job_events` with `sandbox_manager_url`, `sandbox_manager_token_file`, and `ingest_url`.

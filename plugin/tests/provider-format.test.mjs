@@ -16,6 +16,7 @@ const {
   providerHeaderFamilyLabel,
   interactiveProviderStatus,
   providerLiveStatusSpec,
+  providerModelSummary,
 } = await import("../client/provider-format.ts");
 
 test("providerDisplayName prefers explicit label and formats bare/isolated names", () => {
@@ -142,4 +143,11 @@ test("normalizedProviderDisplayName, providerHeaderFamilyLabel, and cleanActiveS
     cleanActiveSessionTitle("Run eval suite", "raw prompt", "LAB-145", "abcdef123456"),
     "Run eval suite",
   );
+});
+
+test("providerModelSummary shows only eligible roles even with a shared model", () => {
+  assert.deepEqual(providerModelSummary({ allow_coder: false }, "buzz", "buzz"), ["Review: buzz"]);
+  assert.deepEqual(providerModelSummary({ allow_review: false }, "a", "b"), ["Coding: a"]);
+  assert.deepEqual(providerModelSummary(undefined, "a", "a"), ["Coding: a"]);
+  assert.deepEqual(providerModelSummary(undefined, "a", "b"), ["Coding: a", "Review: b"]);
 });

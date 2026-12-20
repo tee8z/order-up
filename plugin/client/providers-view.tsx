@@ -31,6 +31,7 @@ import {
   providerFamilyLabel,
   providerHeaderFamilyLabel,
   providerLiveStatusSpec,
+  providerModelSummary,
   type LiveStatusTone,
 } from "./provider-format";
 
@@ -780,7 +781,8 @@ export function ProvidersView({
 
         const perf = findModelPerformance(perfRows, provider, codingModel);
         const isOpen = Boolean(expandedProviders[provider]);
-        const roleTab = pickerRole[provider] ?? "coding";
+        const reviewOnly = info?.allow_coder === false && info?.allow_review !== false;
+        const roleTab = reviewOnly ? "review" : pickerRole[provider] ?? "coding";
         const query = (modelQuery[provider] ?? "").trim();
         const modelCount = isCatalog ? Math.max(catalog.length, pinned.length) : pinned.length;
 
@@ -879,8 +881,7 @@ export function ProvidersView({
             <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 4 }}>
               {[
                 `id: ${provider}`,
-                codingModel ? `Coding: ${codingModel}` : null,
-                reviewModel && reviewModel !== codingModel ? `Review: ${reviewModel}` : null,
+                ...providerModelSummary(info, codingModel, reviewModel),
                 info?.advisor_model && info.advisor_model !== codingModel
                   ? `Advisor: ${info.advisor_model}`
                   : null,
@@ -929,7 +930,7 @@ export function ProvidersView({
                       c={c}
                     />
                   )}
-                  {enabled && prefs.coder !== provider && (
+                  {enabled && info?.allow_coder !== false && prefs.coder !== provider && (
                     <ActionChip
                       label="Pin Coding"
                       disabled={mutateAgent.isPending}
@@ -1003,12 +1004,14 @@ export function ProvidersView({
                   }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <ActionChip
-                      label="Coding model"
-                      selected={roleTab === "coding"}
-                      onPress={() => setPickerRole((prev) => ({ ...prev, [provider]: "coding" }))}
-                      c={c}
-                    />
+                    {!reviewOnly && (
+                      <ActionChip
+                        label={info?.allow_coder === false ? "Default model" : "Coding model"}
+                        selected={roleTab === "coding"}
+                        onPress={() => setPickerRole((prev) => ({ ...prev, [provider]: "coding" }))}
+                        c={c}
+                      />
+                    )}
                     {info?.allow_review !== false && (
                       <ActionChip
                         label="Review model"

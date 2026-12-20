@@ -62,7 +62,7 @@ use crate::builder_watcher::{
     validate_remediation, watcher_verdict_schema, BuilderWatcherState, RemediationCheck,
     WakeupTrigger, WatcherActionRecord, WatcherMode, WatcherRunRecord, BUILDER_WATCHER_SETTING_KEY,
 };
-use crate::config::{ControllerConfig, RemoteVerifier};
+use crate::config::{AgentRole, ControllerConfig, RemoteVerifier};
 use crate::land_queue::{
     order_repositories_fairly, plan_idle_repository_land_work, process_land_queue_tick,
     reconcile_dequeued_entries, reconcile_dequeued_entries_now, run_repository_land_work,
@@ -3428,6 +3428,14 @@ impl Controller {
                                 ));
                             }
                         }
+                        let validate_pin = |provider: &str, role, purpose: &str| {
+                            if !policy_for_tx.providers[provider].allows(role) {
+                                return Err(order_up_core::OrderUpError::InvalidInput(
+                                    format!("This provider is not enabled for {purpose}"),
+                                ));
+                            }
+                            Ok(())
+                        };
                         if let Some(op) = req_clone.get("operation").and_then(Value::as_str) {
                             let raw_provider = req_clone
                                 .get("provider")
@@ -3499,6 +3507,7 @@ impl Controller {
                                                     .to_owned(),
                                             ));
                                         }
+                                        validate_pin(p, AgentRole::Coder, "implementation")?;
                                     }
                                     prefs.coder = provider;
                                 }
@@ -3510,17 +3519,7 @@ impl Controller {
                                                     .to_owned(),
                                             ));
                                         }
-                                        if policy_for_tx
-                                            .providers
-                                            .get(p)
-                                            .and_then(|s| s.review)
-                                            == Some(false)
-                                        {
-                                            return Err(order_up_core::OrderUpError::InvalidInput(
-                                                "This provider is not enabled for reviews"
-                                                    .to_owned(),
-                                            ));
-                                        }
+                                        validate_pin(p, AgentRole::Reviewer, "reviews")?;
                                     }
                                     prefs.reviewer = provider;
                                 }
@@ -3532,17 +3531,7 @@ impl Controller {
                                                     .to_owned(),
                                             ));
                                         }
-                                        if policy_for_tx
-                                            .providers
-                                            .get(p)
-                                            .and_then(|s| s.advisor.or(s.review))
-                                            == Some(false)
-                                        {
-                                            return Err(order_up_core::OrderUpError::InvalidInput(
-                                                "This provider is not enabled for advisor consultations"
-                                                    .to_owned(),
-                                            ));
-                                        }
+                                        validate_pin(p, AgentRole::Advisor, "advisor consultations")?;
                                     }
                                     prefs.advisor = provider;
                                 }
@@ -3554,17 +3543,7 @@ impl Controller {
                                                     .to_owned(),
                                             ));
                                         }
-                                        if policy_for_tx
-                                            .providers
-                                            .get(p)
-                                            .and_then(|s| s.recon)
-                                            == Some(false)
-                                        {
-                                            return Err(order_up_core::OrderUpError::InvalidInput(
-                                                "This provider is not enabled for recon"
-                                                    .to_owned(),
-                                            ));
-                                        }
+                                        validate_pin(p, AgentRole::Recon, "recon")?;
                                     }
                                     prefs.recon = provider;
                                 }
@@ -3634,24 +3613,36 @@ impl Controller {
                                     .as_str()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                                if let Some(p) = &prefs.coder {
+                                    validate_pin(p, AgentRole::Coder, "implementation")?;
+                                }
                             }
                             if let Some(r) = req_clone.get("reviewer") {
                                 prefs.reviewer = r
                                     .as_str()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                                if let Some(p) = &prefs.reviewer {
+                                    validate_pin(p, AgentRole::Reviewer, "reviews")?;
+                                }
                             }
                             if let Some(a) = req_clone.get("advisor") {
                                 prefs.advisor = a
                                     .as_str()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                                if let Some(p) = &prefs.advisor {
+                                    validate_pin(p, AgentRole::Advisor, "advisor consultations")?;
+                                }
                             }
                             if let Some(rc) = req_clone.get("recon") {
                                 prefs.recon = rc
                                     .as_str()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
+                                if let Some(p) = &prefs.recon {
+                                    validate_pin(p, AgentRole::Recon, "recon")?;
+                                }
                             }
                             if let Some(ord) = req_clone.get("order").and_then(Value::as_array) {
                                 prefs.order = ord
@@ -3936,9 +3927,10 @@ impl Controller {
                     "review_model": review_model,
                     "advisor_model": advisor_model,
                     "recon_model": recon_model,
-                    "allow_review": spec.review.unwrap_or(true),
-                    "allow_advisor": spec.advisor.or(spec.review).unwrap_or(true),
-                    "allow_recon": spec.recon.unwrap_or(true),
+                    "allow_coder": spec.allows(AgentRole::Coder),
+                    "allow_review": spec.allows(AgentRole::Reviewer),
+                    "allow_advisor": spec.allows(AgentRole::Advisor),
+                    "allow_recon": spec.allows(AgentRole::Recon),
                     "status": status,
                     "available": is_avail,
                     "error_detail": error_detail,
