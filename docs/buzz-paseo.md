@@ -474,6 +474,15 @@ mode. They cannot act as an enrolled approver.
   again on the same attempt. Changes requested during that review go back
   to the owner. A failed review verdict needs a separate decision.
 
+### Follow a resumed pull request
+
+When you resume a draft from a different verified Paseo conversation on the same server, Order Up adds a read-only card after your assistant finishes its turn.
+The card follows verification, independent review and publication. The chat gets a notice when the run needs attention or finishes.
+The original chat keeps its controls and worker history. An archived chat stays archived.
+
+The daemon supplies the signed conversation identity. Keep using the original run ID and commit. Do not add a chat ID to the request.
+Recovery keeps the same attempt. A new review result can therefore appear after a formatting error without starting another coding worker.
+
 ## Troubleshoot a stalled run
 
 | Symptom | What to check |

@@ -521,9 +521,10 @@ impl OrderUpWriteDb {
     pub async fn resume_pr_verification(
         &self,
         expected: RunRow,
+        observer: Option<crate::paseo_threads::ResumeObserver>,
     ) -> std::result::Result<(), OrderWriteError> {
         self.controller
-            .resume_pr_verification(conn, &expected, now)
+            .resume_pr_verification(conn, &expected, observer.as_ref(), now)
             .await
     }
 

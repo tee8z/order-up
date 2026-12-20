@@ -16,6 +16,7 @@ import {
   orderUpThreadRunSnapshot,
   orderUpThreadRunSubscribe,
   presentRunSnapshot,
+  presentResumedPr,
   runCardItemDataSchema,
   runNoticeItemDataSchema,
   type AttemptTranscript,
@@ -124,7 +125,7 @@ function AttemptRow({
 }
 
 function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
-  const { runId, targetId, title } = item.data;
+  const { runId, targetId, title, readOnly } = item.data;
   const fetchSnapshot = useRpc(orderUpThreadRunSnapshot);
   const submitReply = useRpc(orderUpThreadRunReply);
   const cancelRun = useRpc(orderUpThreadRunCancel);
@@ -171,14 +172,14 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
   const { colors } = theme;
   const muted = { color: colors.foregroundMuted };
   const text = { color: colors.foreground };
-  const view = snapshot ? presentRunSnapshot(snapshot) : null;
+  const view = snapshot ? (readOnly ? presentResumedPr(snapshot) : presentRunSnapshot(snapshot)) : null;
   const color = toneColor(view?.tone ?? "active", colors);
-  const displayTitle = snapshot?.title || title || "Order Up task";
+  const displayTitle = readOnly ? title : snapshot?.title || title || "Order Up task";
   const displayTarget = snapshot?.target_id || targetId || "Order Up";
-  const pendingQ = snapshot?.pending_question && snapshot.stage === "needs_you" ? snapshot.pending_question : null;
+  const pendingQ = !readOnly && snapshot?.pending_question && snapshot.stage === "needs_you" ? snapshot.pending_question : null;
   const prUrl = snapshot?.pr_url ?? null;
-  const canRetry = snapshot?.next_actions.includes("retry") ?? false;
-  const canCancel = snapshot?.next_actions.includes("cancel") ?? false;
+  const canRetry = !readOnly && (snapshot?.next_actions.includes("retry") ?? false);
+  const canCancel = !readOnly && (snapshot?.next_actions.includes("cancel") ?? false);
 
   const sendReply = () => {
     if (!snapshot || !pendingQ || actionBusy) return;
@@ -265,7 +266,7 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
         <Text style={[styles.detail, text]}>{view.headline}</Text>
       ) : null}
 
-      {snapshot?.binding.parent_unavailable ? (
+      {!readOnly && snapshot?.binding.parent_unavailable ? (
         <Text style={[styles.secondary, muted]}>
           {snapshot.binding.parent_unavailable_reason || "Retained in Order Up and Inbox."}
         </Text>
@@ -379,21 +380,23 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
           </Pressable>
         ) : null}
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded: showAttempts }}
-          onPress={() => setShowAttempts((prev) => !prev)}
-          style={({ pressed }) => [styles.action, { opacity: pressed ? 0.65 : 1 }]}
-        >
-          <Text style={[styles.actionText, muted]}>
-            View attempts{snapshot?.attempts.length ? ` (${snapshot.attempts.length})` : ""}
-          </Text>
-          <Icon
-            name={showAttempts ? "ChevronUp" : "ChevronDown"}
-            size={15}
-            color={colors.foregroundMuted}
-          />
-        </Pressable>
+        {!readOnly ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showAttempts }}
+            onPress={() => setShowAttempts((prev) => !prev)}
+            style={({ pressed }) => [styles.action, { opacity: pressed ? 0.65 : 1 }]}
+          >
+            <Text style={[styles.actionText, muted]}>
+              View attempts{snapshot?.attempts.length ? ` (${snapshot.attempts.length})` : ""}
+            </Text>
+            <Icon
+              name={showAttempts ? "ChevronUp" : "ChevronDown"}
+              size={15}
+              color={colors.foregroundMuted}
+            />
+          </Pressable>
+        ) : null}
 
         {canCancel ? (
           <Pressable
@@ -413,7 +416,7 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
         </Text>
       ) : null}
 
-      {showAttempts ? (
+      {!readOnly && showAttempts ? (
         <View style={styles.attemptsList}>
           {snapshot && snapshot.attempts.length > 0 ? (
             snapshot.attempts.map((session) => (
@@ -438,7 +441,7 @@ function RunNoticeCard({ item, theme }: PluginTimelineItemProps<RunNoticeItemDat
     item.data;
   const { colors } = theme;
   const label =
-    kind === "question"
+    kind === "question" || kind === "needs_input"
       ? "Needs your input"
       : kind === "ready"
         ? prIsDraft
@@ -456,7 +459,7 @@ function RunNoticeCard({ item, theme }: PluginTimelineItemProps<RunNoticeItemDat
   const color =
     kind === "ready" || kind === "merged"
       ? colors.statusSuccess
-      : kind === "question" || kind === "worker_missing_result" || kind === "background_workspace_error"
+      : kind === "question" || kind === "needs_input" || kind === "worker_missing_result" || kind === "background_workspace_error"
         ? colors.statusWarning
         : kind === "failed"
           ? colors.statusDanger
