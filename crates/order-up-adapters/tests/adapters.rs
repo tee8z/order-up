@@ -962,6 +962,35 @@ fn paseo_provider_failure_classification_and_labels() {
 }
 
 #[test]
+fn hosted_finding_format_keeps_the_review_gate_strict() {
+    let valid = json!({
+        "verdict": "pass",
+        "findings": [{"severity":"minor", "file":"src/lib.rs", "line":5, "summary":"Clarify the error message."}],
+        "within_task_scope":true,
+        "test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":""}
+    });
+    assert_eq!(evaluate_verdict(&valid, &[]).unwrap().1, "pass");
+    for level in ["major", "blocker"] {
+        let mut verdict = valid.clone();
+        verdict["findings"][0]["severity"] = json!(level);
+        assert_eq!(evaluate_verdict(&verdict, &[]).unwrap().1, "escalate");
+    }
+    for level in ["low", "info"] {
+        let mut verdict = valid.clone();
+        verdict["findings"][0]["severity"] = json!(level);
+        assert!(evaluate_verdict(&verdict, &[]).is_err());
+    }
+    for key in ["fix", "failure_scenario"] {
+        let mut verdict = valid.clone();
+        verdict["findings"][0][key] = json!("unexpected field");
+        assert!(evaluate_verdict(&verdict, &[]).is_err());
+    }
+    let mut extra = valid;
+    extra["agentId"] = json!("reviewer");
+    assert!(evaluate_verdict(&extra, &[]).is_err());
+}
+
+#[test]
 fn paseo_verdict_recovery_and_escalation_rules() {
     let prompt = "Review this patch carefully.";
     let schema = verdict_schema(&[]);
@@ -2135,6 +2164,10 @@ async fn watcher_reuses_only_its_background_workspace_across_runs() {
 
 #[tokio::test]
 async fn structured_review_and_turn_use_background_workspaces_and_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("review.json");
+    let schema = verdict_schema_with_decisions(&[], true);
+    std::fs::write(&schema_path, schema.to_string()).unwrap();
     let review_req = LaunchReviewRequest {
         run_id: Uuid::new_v4(),
         session: Uuid::new_v4(),
@@ -2146,7 +2179,7 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         cwd: "/tmp/.tmpEval1".into(),
         prompt: "Review diff".into(),
         title: "order up reviewer eval".into(),
-        schema_path: "/tmp/schema.json".into(),
+        schema_path: schema_path.clone(),
         wait_timeout: "5m".into(),
         extra_env: vec![],
         workspace_id: None,
@@ -2216,6 +2249,15 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         .unwrap();
     let calls = hosted_runner.calls();
     assert_eq!(calls.len(), 2);
+    let args = &calls[1].args;
+    let prompt = args.iter().find(|arg| arg.contains("Review diff")).unwrap();
+    assert!(prompt.contains("`order-up-review`"));
+    assert!(prompt.contains(&schema.to_string()));
+    assert!(prompt.contains(r#"["blocker","major","minor"]"#));
+    assert!(!prompt.contains("pass|changes|escalate"));
+    assert!(!args
+        .iter()
+        .any(|arg| arg == "--output-schema" || arg.contains(schema_path.to_str().unwrap())));
     assert_eq!(&calls[0].args[..2], ["workspace", "create"]);
     assert!(calls[0].args.iter().any(|arg| arg == "--background"));
     assert!(calls[1]

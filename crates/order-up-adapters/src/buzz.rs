@@ -1876,18 +1876,13 @@ impl Paseo for BuzzRelayClient {
         let agent = self.agent_for_provider(&req.provider)?;
         let prompt = format!(
             "order up independent review `{title}` (run `{run}`, session `{session}`, commit `{head}`, model `{model}`).\n\n\
-             {body}\n\n\
-             Reply in this thread with a fenced `{fence}` JSON verdict matching OrderUp's review schema:\n\
-             ```{fence}\n\
-             {{\"findings\":[],\"test_integrity\":{{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"}},\"within_task_scope\":true,\"decisions_honored\":true,\"verdict\":\"pass|changes|escalate\"}}\n\
-             ```",
+             {body}",
             title = req.title,
             run = req.run_id,
             session = req.session,
             head = req.head,
             model = req.model,
-            body = req.prompt,
-            fence = REVIEW_RESULT_FENCE,
+            body = req.remote_prompt().await?,
         );
         let event_id = self
             .send_message(&self.config.channel_id, Some(&agent.pubkey), None, &prompt)
@@ -2296,6 +2291,8 @@ mod tests {
         }
 
         let review_session = Uuid::new_v4();
+        let schema = crate::paseo::verdict_schema(&[]);
+        std::fs::write(tmp.path().join("schema.json"), schema.to_string()).unwrap();
         let verdict = reloaded
             .launch_structured_review(&LaunchReviewRequest {
                 run_id,
@@ -2333,6 +2330,8 @@ mod tests {
         assert!(calls[0].0.contains(&"--mention".to_owned()));
         assert!(calls[1].0.contains(&"thread".to_owned()));
         assert!(calls[2].0.contains(&"--mention".to_owned()));
+        assert!(calls[2].1.contains("`order-up-review`"));
+        assert!(calls[2].1.contains(&schema.to_string()));
         assert!(calls[4].1.contains("Ready for review"));
     }
 
