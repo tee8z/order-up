@@ -258,6 +258,11 @@ The same process supports a separate PR that edits only the existing
 (Git mode `100644`). Any other change in that diff, including a manifest or
 documentation edit, blocks verification. Other protected paths stay blocked.
 
+For tee8z/order-up PR #154 on `main`, the reviewed diff must instead edit
+exactly `nix/options.nix`, `nix/order-up.nix` and `nix/verifier.nix`.
+All three must stay regular files with mode `100644`. Remove this temporary
+rule after the PR lands. The same approval and verification steps apply.
+
 1. Update the branch to the current base. Have an independent reviewer inspect
    the exact commits, including every command and script that both policies run.
 2. After approval, the registry operator records the PR number and full lowercase

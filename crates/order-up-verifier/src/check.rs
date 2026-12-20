@@ -1638,7 +1638,25 @@ fn checked_policy_revision<'a>(
         "Verification policy changes require manual review (invalid request or stale approval)"
     );
 
-    check_reviewed_diff(entries)?;
+    // Temporary for the reviewed mbx module change. Retire after #154 lands.
+    if profile["repository"] == "tee8z/order-up" && profile["branch"] == "main" && review.pr == 154
+    {
+        let paths = ["nix/options.nix", "nix/order-up.nix", "nix/verifier.nix"];
+        ensure!(
+            entries.len() == paths.len()
+                && paths.iter().all(|&path| {
+                    entries.iter().any(|entry| {
+                        entry.path == path
+                            && entry.status == "M"
+                            && entry.old_mode == "100644"
+                            && entry.new_mode == "100644"
+                    })
+                }),
+            "Verification policy changes require manual review (unexpected mbx files or modes)"
+        );
+    } else {
+        check_reviewed_diff(entries)?;
+    }
     Ok(if revision == Some(head) { head } else { base })
 }
 
@@ -3484,6 +3502,55 @@ mod tests {
             checked_policy_revision(&empty, &enabled, "base", "head", &entries).unwrap(),
             "base"
         );
+    }
+
+    #[test]
+    fn reviewed_policy_requires_exact_order_up_mbx_files_and_approval() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let profile = json!({"repository":"tee8z/order-up","branch":"main",
+            "policy_review":{"pr":154,"base":base,"head":head}});
+        let req =
+            json!({"reviewed_pr":154,"phase":"verification","tier":"full","policy_revision":head});
+        let raw = concat!(
+            ":100644 100644 a b M\0nix/verifier.nix\0",
+            ":100644 100644 a b M\0nix/order-up.nix\0",
+            ":100644 100644 a b M\0nix/options.nix\0"
+        );
+        let entries = parse_git_diff_raw_z(raw).unwrap();
+        let check = |request: &Value, profile: &Value, diff: &[RawDiffEntry]| {
+            checked_policy_revision(request, profile, &base, &head, diff)
+        };
+        assert_eq!(check(&req, &profile, &entries).unwrap(), head);
+        assert!(check(&json!({}), &profile, &entries).is_err());
+        assert!(check(&req, &json!({}), &entries).is_err());
+        assert!(check(&req, &profile, &entries[2..]).is_err());
+        for field in ["repository", "branch"] {
+            let mut other = profile.clone();
+            other[field] = json!("other");
+            assert!(check(&req, &other, &entries).is_err());
+        }
+        for field in ["base", "head"] {
+            let mut stale = profile.clone();
+            stale["policy_review"][field] = json!("c".repeat(40));
+            assert!(check(&req, &stale, &entries).is_err());
+        }
+        let mut other = profile.clone();
+        let mut request = req.clone();
+        other["policy_review"]["pr"] = json!(155);
+        request["reviewed_pr"] = json!(155);
+        assert!(check(&request, &other, &entries).is_err());
+        for invalid in [
+            format!("{raw}:100644 100644 a b M\0README.md\0"),
+            raw.replace("nix/verifier.nix", "nix/options.nix"),
+            raw.replace("nix/order-up.nix", "nix/other.nix"),
+            raw.replacen("100644 100644", "100644 100755", 1),
+            raw.replacen("100644 100644 a b M", "000000 100644 a b A", 1),
+            raw.replacen("100644 100644 a b M", "120000 100644 a b T", 1),
+        ] {
+            let diff = parse_git_diff_raw_z(&invalid).unwrap();
+            assert!(check(&req, &profile, &diff).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
