@@ -644,6 +644,30 @@ impl GitOps {
         self.rev_parse(repo, "FETCH_HEAD").await
     }
 
+    /// Fetch a remote pull request head ref (`refs/pull/<n>/head`) into `FETCH_HEAD` and return its commit SHA.
+    pub async fn fetch_pull_request(
+        &self,
+        repo: &Path,
+        remote_url: &str,
+        pr_number: u64,
+    ) -> AdapterResult<String> {
+        let refspec = format!("refs/pull/{pr_number}/head");
+        self.run_git(
+            repo,
+            &[
+                "fetch",
+                "--no-auto-maintenance",
+                "--no-tags",
+                "--no-recurse-submodules",
+                remote_url,
+                &refspec,
+            ],
+            Duration::from_secs(180),
+        )
+        .await?;
+        self.rev_parse(repo, "FETCH_HEAD").await
+    }
+
     /// Compute the stable logical change identity (`git patch-id --stable`) of `base..head`.
     /// Returns an empty string if the diff is empty.
     pub async fn patch_id(&self, repo: &Path, base: &str, head: &str) -> AdapterResult<String> {

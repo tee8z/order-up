@@ -267,6 +267,8 @@ pub fn classify_stage_thread_event(stage: &str, notice: Option<&str>) -> (&'stat
     match notice {
         Some("worker_missing_result") => return ("worker_missing_result", true),
         Some("background_workspace_error") => return ("background_workspace_error", true),
+        Some("sandbox_failed") => return ("sandbox_failed", true),
+        Some("review_complete") => return ("review_complete", true),
         Some("question") => return ("question", true),
         Some("review_changes") | Some("review_revision") => return ("review_changes", false),
         Some("retry") => return ("retry", false),

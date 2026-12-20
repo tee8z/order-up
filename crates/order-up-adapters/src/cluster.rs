@@ -184,6 +184,52 @@ impl SandboxSummary {
             && !terminal_pod_phase(self.pod_phase.as_deref())
             && (self.operating_mode.as_deref() != Some("Suspended") || self.pod_name.is_some())
     }
+
+    /// Returns a human-readable failure reason when the Sandbox or its Pod has
+    /// already ended or entered a fatal startup/crash state, so Order Up does
+    /// not wait for a 40+ minute coding window timeout on a dead worker.
+    pub fn fatal_failure_reason(&self) -> Option<String> {
+        if self.lifecycle.as_deref() == Some("ended") {
+            return Some(
+                self.ended_reason
+                    .clone()
+                    .unwrap_or_else(|| "ended".to_owned()),
+            );
+        }
+        if self.pod_phase.as_deref() == Some("Failed") {
+            return Some(
+                self.waiting_reason
+                    .clone()
+                    .unwrap_or_else(|| "pod_failed".to_owned()),
+            );
+        }
+        if self.container_state.as_deref() == Some("terminated")
+            && self.waiting_reason.as_deref() != Some("Completed")
+            && self.pod_phase.as_deref() != Some("Succeeded")
+        {
+            return Some(
+                self.waiting_reason
+                    .clone()
+                    .unwrap_or_else(|| "container_terminated".to_owned()),
+            );
+        }
+        if self.container_state.as_deref() == Some("waiting") {
+            if let Some(reason) = self.waiting_reason.as_deref() {
+                if matches!(
+                    reason,
+                    "CrashLoopBackOff"
+                        | "ImagePullBackOff"
+                        | "ErrImagePull"
+                        | "CreateContainerConfigError"
+                        | "CreateContainerError"
+                        | "InvalidImageName"
+                ) {
+                    return Some(reason.to_owned());
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Observed state of one headless worker `SandboxClaim` (`extensions.agents.x-k8s.io/v1beta1`).
@@ -847,10 +893,11 @@ impl SandboxControl for KubernetesClusterClient {
 
     async fn checkpoint_status(&self, session_id: &str) -> AdapterResult<Option<SandboxSummary>> {
         let snap = self.snapshot().await?;
-        Ok(snap
-            .sandboxes
-            .into_iter()
-            .find(|s| s.session_id.as_deref() == Some(session_id)))
+        Ok(snap.sandboxes.into_iter().find(|s| {
+            s.session_id.as_deref() == Some(session_id)
+                || s.name == session_id
+                || s.thread_root.as_deref() == Some(session_id)
+        }))
     }
 }
 
@@ -1595,7 +1642,11 @@ pub fn build_cluster_snapshot_with_metrics(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         };
-        let initial_uid = ann("buzz.block.xyz/initial-pod-uid");
+        let ann_compat = |suffix: &str| {
+            ann(&format!("sandbox.voltage.cloud/{suffix}"))
+                .or_else(|| ann(&format!("buzz.block.xyz/{suffix}")))
+        };
+        let initial_uid = ann_compat("initial-pod-uid");
         if initial_uid
             .as_ref()
             .and_then(|uid| pods_by_uid.get(uid))
@@ -1650,12 +1701,15 @@ pub fn build_cluster_snapshot_with_metrics(
                 });
             let (cstate, wreason) = match agent_cs.and_then(|c| c.get("state")) {
                 Some(st) if st.get("running").is_some() => (Some("running".to_owned()), None),
-                Some(st) if st.get("terminated").is_some() => (
-                    Some("terminated".to_owned()),
-                    st.pointer("/terminated/reason")
+                Some(st) if st.get("terminated").is_some() => {
+                    let exit = st.pointer("/terminated/exitCode").and_then(Value::as_i64);
+                    let reason = st
+                        .pointer("/terminated/reason")
                         .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                ),
+                        .map(ToOwned::to_owned)
+                        .or_else(|| exit.filter(|&c| c != 0).map(|c| format!("exit_{c}")));
+                    (Some("terminated".to_owned()), reason)
+                }
                 Some(st) if st.get("waiting").is_some() => (
                     Some("waiting".to_owned()),
                     st.pointer("/waiting/reason")
@@ -1663,21 +1717,65 @@ pub fn build_cluster_snapshot_with_metrics(
                         .map(ToOwned::to_owned),
                 ),
                 _ => {
-                    let unscheduled_reason = p
-                        .pointer("/status/conditions")
+                    // Check init containers (including the native `tools` sidecar) for fatal startup states.
+                    let init_fatal = p
+                        .pointer("/status/initContainerStatuses")
                         .and_then(Value::as_array)
-                        .and_then(|conds| {
-                            conds.iter().find(|c| {
-                                c.get("type").and_then(Value::as_str) == Some("PodScheduled")
-                                    && c.get("status").and_then(Value::as_str) == Some("False")
+                        .and_then(|arr| {
+                            arr.iter().find_map(|c| {
+                                let st = c.get("state")?;
+                                if let Some(reason) =
+                                    st.pointer("/waiting/reason").and_then(Value::as_str)
+                                {
+                                    if matches!(
+                                        reason,
+                                        "CrashLoopBackOff"
+                                            | "ImagePullBackOff"
+                                            | "ErrImagePull"
+                                            | "CreateContainerConfigError"
+                                            | "CreateContainerError"
+                                            | "InvalidImageName"
+                                    ) {
+                                        return Some((
+                                            Some("waiting".to_owned()),
+                                            Some(reason.to_owned()),
+                                        ));
+                                    }
+                                }
+                                if let Some(code) =
+                                    st.pointer("/terminated/exitCode").and_then(Value::as_i64)
+                                {
+                                    if code != 0 {
+                                        let reason = st
+                                            .pointer("/terminated/reason")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                            .unwrap_or_else(|| format!("init_exit_{code}"));
+                                        return Some((Some("terminated".to_owned()), Some(reason)));
+                                    }
+                                }
+                                None
                             })
-                        })
-                        .and_then(|c| c.get("reason").and_then(Value::as_str))
-                        .map(ToOwned::to_owned);
-                    if unscheduled_reason.is_some() {
-                        (Some("waiting".to_owned()), unscheduled_reason)
+                        });
+                    if let Some(pair) = init_fatal {
+                        pair
                     } else {
-                        (None, None)
+                        let unscheduled_reason = p
+                            .pointer("/status/conditions")
+                            .and_then(Value::as_array)
+                            .and_then(|conds| {
+                                conds.iter().find(|c| {
+                                    c.get("type").and_then(Value::as_str) == Some("PodScheduled")
+                                        && c.get("status").and_then(Value::as_str) == Some("False")
+                                })
+                            })
+                            .and_then(|c| c.get("reason").and_then(Value::as_str))
+                            .map(ToOwned::to_owned);
+                        if unscheduled_reason.is_some() {
+                            (Some("waiting".to_owned()), unscheduled_reason)
+                        } else {
+                            (None, None)
+                        }
                     }
                 }
             };
@@ -1686,7 +1784,7 @@ pub fn build_cluster_snapshot_with_metrics(
             (None, None, None, None, None)
         };
 
-        let checkpoint_source = ann("buzz.block.xyz/checkpoint-source");
+        let checkpoint_source = ann_compat("checkpoint-source");
         if checkpoint_source.as_deref() == Some("quarantine") {
             warnings.push(format!("sandbox/{name}: checkpoint quarantined"));
         }
@@ -1698,17 +1796,17 @@ pub fn build_cluster_snapshot_with_metrics(
 
         sandboxes.push(SandboxSummary {
             name,
-            session_id: ann("buzz.block.xyz/session-id"),
-            channel_id: ann("buzz.block.xyz/channel-id"),
-            thread_root: ann("buzz.block.xyz/thread-root"),
-            agent_pubkey: ann("buzz.block.xyz/agent-pubkey-full"),
+            session_id: ann_compat("job-session-id").or_else(|| ann_compat("session-id")),
+            channel_id: ann_compat("channel-id"),
+            thread_root: ann_compat("thread-root"),
+            agent_pubkey: ann_compat("agent-pubkey-full"),
             operating_mode: sb
                 .pointer("/spec/operatingMode")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
-            lifecycle: ann("buzz.block.xyz/lifecycle"),
-            ended_reason: ann("buzz.block.xyz/ended-reason"),
-            checkpoint: ann("buzz.block.xyz/checkpoint"),
+            lifecycle: ann_compat("lifecycle"),
+            ended_reason: ann_compat("ended-reason"),
+            checkpoint: ann_compat("checkpoint"),
             checkpoint_source,
             pod_name,
             pod_phase,
@@ -3509,5 +3607,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn voltage_sandbox_annotations_and_fatal_pod_failures_are_decoded() {
+        let raw_sandboxes = vec![json!({
+            "metadata": {
+                "name": "sb-tyr-crash",
+                "annotations": {
+                    "sandbox.voltage.cloud/job-session-id": "ou-sess-123",
+                    "sandbox.voltage.cloud/session-id": "gen-abc",
+                    "sandbox.voltage.cloud/channel-id": "00000000-0000-4000-8000-000000000001",
+                    "sandbox.voltage.cloud/thread-root": "a".repeat(64),
+                    "sandbox.voltage.cloud/agent-pubkey-full": "b".repeat(64),
+                    "sandbox.voltage.cloud/initial-pod-uid": "pod-uid-9",
+                }
+            },
+            "spec": { "operatingMode": "Running" }
+        })];
+        let raw_pods = vec![json!({
+            "metadata": {
+                "name": "sb-tyr-crash",
+                "uid": "pod-uid-9",
+                "ownerReferences": [{ "kind": "Sandbox", "name": "sb-tyr-crash" }]
+            },
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "agent",
+                    "state": { "terminated": { "exitCode": 1, "reason": "Error" } }
+                }]
+            }
+        })];
+        let snap = build_cluster_snapshot(
+            "buzz-agent-staging-dev1",
+            "2026-12-19T22:00:00Z".into(),
+            &raw_sandboxes,
+            &[],
+            &raw_pods,
+            &[],
+            None,
+        );
+        assert_eq!(snap.sandboxes.len(), 1);
+        let sb = &snap.sandboxes[0];
+        assert_eq!(sb.session_id.as_deref(), Some("ou-sess-123"));
+        assert_eq!(sb.pod_phase.as_deref(), Some("Failed"));
+        assert_eq!(sb.fatal_failure_reason().as_deref(), Some("Error"));
     }
 }

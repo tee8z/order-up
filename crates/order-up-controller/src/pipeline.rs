@@ -39,9 +39,9 @@ use order_up_core::land_queue::{
     can_carry_forward_review, VerificationReceiptSource, VerificationTier,
 };
 use order_up_core::lessons::{
-    regression_fix_inputs, run_task_kind, skill_consolidate_lesson_ids,
-    skill_consolidate_repeat_rules, BOOTSTRAP_VERIFICATION_TASK, REGRESSION_FIX_TASK,
-    SKILL_CONSOLIDATE_TASK,
+    pr_review_inputs, regression_fix_inputs, run_task_kind, skill_consolidate_lesson_ids,
+    skill_consolidate_repeat_rules, BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK,
+    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::test_health::{
@@ -2172,6 +2172,63 @@ impl PipelineContext {
             return Ok(());
         }
 
+        // Read-only pull request review run (no coding agent, no branch push, no verification gate):
+        // resolve the exact PR head commit, detach HEAD to it, and advance straight to `review_queued`.
+        if let Some(pr_review) = pr_review_inputs(run.task_spec.as_deref()) {
+            let pr_url_ref = pr_review.pr_url.clone().unwrap_or_else(|| {
+                format!(
+                    "https://github.com/{}/pull/{}",
+                    profile.repository, pr_review.pr_number
+                )
+            });
+            let viewed = self.github.view_pr(&pr_url_ref).await.with_context(|| {
+                format!(
+                    "inspect pull request #{}: {}",
+                    pr_review.pr_number, pr_url_ref
+                )
+            })?;
+            let fetched = self
+                .git
+                .for_target(profile)
+                .fetch_pull_request(&repo, &remote_url, pr_review.pr_number)
+                .await
+                .with_context(|| format!("fetch pull request #{} head ref", pr_review.pr_number))?;
+            if !viewed.head_ref_oid.is_empty() && fetched != viewed.head_ref_oid {
+                bail!(
+                    "Pull request #{} head ref `{fetched}` does not match GitHub head `{}`.",
+                    pr_review.pr_number,
+                    viewed.head_ref_oid
+                );
+            }
+            self.git.checkout_detach(&repo, &fetched).await?;
+            let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
+            self.db
+                .update_run_fields(UpdateRunFieldsRequest {
+                    run_id: run.id.clone(),
+                    base: Some(base.clone()),
+                    head: Some(fetched.clone()),
+                    tree: Some(tree),
+                    pr_url: Some(viewed.url.clone()),
+                    ..Default::default()
+                })
+                .await?;
+            self.db
+                .record_run_event(RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "review_queued".to_owned(),
+                    summary: format!(
+                        "Prepared PR #{} (`{}`) for read-only independent review.",
+                        pr_review.pr_number,
+                        &fetched[..fetched.len().min(8)]
+                    ),
+                    stamp: None,
+                    notice: None,
+                    emit_outbox: false,
+                })
+                .await?;
+            return Ok(());
+        }
+
         // Implementation run: verify stage manifest declares a verification gate,
         // except for `bootstrap-verification` which is specifically allowed to
         // onboard a repository that does not yet have a verification manifest.
@@ -2988,6 +3045,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         {
             return Ok(false);
         }
+        // Never ask a dead/crashed Sandbox pod for a missing final report.
+        if self.is_remote_runtime() {
+            if let Some(ref sc) = self.sandbox_control {
+                if let Ok(Some(sb)) = sc.checkpoint_status(&session.session).await {
+                    if sb.fatal_failure_reason().is_some() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
         // Commit the idempotency key before any network call. It is unique per
         // run and attempt, even across concurrent polls and controller restarts.
         let claimed = self
@@ -3216,21 +3283,53 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             bail!("Coding session ended with an error. Inspect the Paseo thread.");
         }
         if status != "idle" {
-            // Early Voltage/Buzz Sandbox tombstone detection: if the K8s Sandbox
-            // already ended (e.g. spot eviction `lost` or `replaced`), capture its
-            // S3 checkpoint immediately instead of waiting for the 45m deadline.
+            // Early Voltage/Buzz Sandbox failure/tombstone detection: if the K8s Sandbox
+            // already ended or its Pod crashed/stalled in a fatal state (e.g. `Failed`,
+            // `Error`, `OOMKilled`, `CrashLoopBackOff`, `ImagePullBackOff`), fail fast
+            // and capture any S3 checkpoint immediately instead of waiting for the 45m deadline.
             if self.is_remote_runtime() {
                 if let Some(ref sc) = self.sandbox_control {
                     if let Ok(Some(sb)) = sc.checkpoint_status(&session.session).await {
-                        if sb.lifecycle.as_deref() == Some("ended") {
+                        if let Some(ended_reason) = sb.fatal_failure_reason() {
                             self.ingest_coder_attempt_events(run, agent_id, true).await;
-                            let ended_reason =
-                                sb.ended_reason.as_deref().unwrap_or("ended").to_owned();
                             let err_msg = format!(
-                                "Remote Buzz sandbox `{}` ended prematurely (reason={ended_reason}, checkpoint_source={}).",
+                                "Remote Buzz sandbox `{}` failed or ended prematurely (reason={ended_reason}, pod_phase={}, checkpoint_source={}).",
                                 sb.name,
+                                sb.pod_phase.as_deref().unwrap_or("unknown"),
                                 sb.checkpoint_source.as_deref().unwrap_or("none")
                             );
+                            let _ = self
+                                .db
+                                .update_worker_session_by_agent(
+                                    run.id.clone(),
+                                    run.attempt,
+                                    "implement".to_owned(),
+                                    agent_id.to_string(),
+                                    "failed".to_owned(),
+                                    Some("sandbox_failed".to_owned()),
+                                )
+                                .await;
+                            let _ = self
+                                .db
+                                .append_attempt_events(
+                                    run.id.clone(),
+                                    run.attempt,
+                                    vec![RecordAttemptEventRequest {
+                                        ts: None,
+                                        source: "controller".to_owned(),
+                                        kind: "error".to_owned(),
+                                        tool_name: Some("sandbox".to_owned()),
+                                        target: Some(session.provider.clone()),
+                                        status: Some("fail".to_owned()),
+                                        summary: err_msg.clone(),
+                                        digest: None,
+                                        source_event_id: format!(
+                                            "coder:sandbox_failed:{}:{}",
+                                            run.attempt, sb.name
+                                        ),
+                                    }],
+                                )
+                                .await;
                             let cp_id = crate::checkpoints::capture_remote_checkpoint(
                                 &self.db,
                                 crate::checkpoints::RemoteCheckpointCaptureParams {
@@ -3263,7 +3362,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             {
                                 return Ok(());
                             }
-                            bail!("{err_msg}");
+                            self.db
+                                .record_run_event(RecordRunEventRequest {
+                                    run_id: run.id.clone(),
+                                    stage: "needs_you".to_owned(),
+                                    summary: err_msg,
+                                    stamp: None,
+                                    notice: Some("sandbox_failed".to_owned()),
+                                    emit_outbox: true,
+                                })
+                                .await?;
+                            return Ok(());
                         }
                     }
                 }
@@ -6079,11 +6188,30 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     ) -> Result<PreparedReviewPlan> {
         let owner_decisions = self.owner_decisions_for_run(run).await?;
         let has_owner_decisions = !owner_decisions.is_empty();
-        let coding = self
-            .db
-            .coding_session(&run.id, run.attempt)
-            .await?
-            .ok_or_else(|| anyhow!("The signed candidate has no matching coding assignment."))?;
+        let is_pr_review =
+            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(PR_REVIEW_TASK);
+        let coding = match self.db.coding_session(&run.id, run.attempt).await? {
+            Some(row) => row,
+            None if is_pr_review => {
+                let stored_prefs = self.db.setting_value("agents").await?;
+                order_up_db::CodingSessionRow {
+                    run_id: run.id.clone(),
+                    attempt: run.attempt,
+                    session: "pr-review".to_owned(),
+                    base: base.to_owned(),
+                    bundle: String::new(),
+                    provider: "external".to_owned(),
+                    model: "pr-author".to_owned(),
+                    preferences: stored_prefs
+                        .and_then(|v| serde_json::to_string(&v).ok())
+                        .unwrap_or_else(|| "{}".to_owned()),
+                    deadline: 0.0,
+                    agent_id: None,
+                    coder_family: None,
+                }
+            }
+            None => bail!("The signed candidate has no matching coding assignment."),
+        };
         let author = AgentActor {
             provider: coding.provider.clone(),
             model: coding.model.clone(),
@@ -6209,8 +6337,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         carried: &CarriedReviewPlan,
     ) -> Result<()> {
         // Fail-closed: never record a carried review without passing verification on `head`.
-        self.assert_exact_verification_pass(run, base, head, tree)
-            .await?;
+        if run_task_kind(run.task_spec.as_deref()).as_deref() != Some(PR_REVIEW_TASK) {
+            self.assert_exact_verification_pass(run, base, head, tree)
+                .await?;
+        }
         let now_stamp = format_utc_seconds(self.db.now());
         self.db
             .record_round(RecordRoundRequest {
@@ -8007,6 +8137,45 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             bail!("Candidate changed during review.");
         }
 
+        // Read-only PR review runs complete directly with their structured verdict
+        // and findings — never requiring verification receipts, coder revisions, or PR publication.
+        if let Some(pr_review) = pr_review_inputs(run.task_spec.as_deref()) {
+            let pr_label = run
+                .pr_url
+                .as_deref()
+                .or(pr_review.pr_url.as_deref())
+                .unwrap_or("PR");
+            let mut summary = format!(
+                "Independent review of PR #{} ({pr_label}, head `{}`) by {} / {}: **{}** ({} finding(s)).",
+                pr_review.pr_number,
+                &head[..head.len().min(8)],
+                executed.reviewer.provider,
+                executed.reviewer.model,
+                executed.decision,
+                executed.parsed.findings.len(),
+            );
+            if !executed.parsed.findings.is_empty() {
+                summary.push_str("\n\nFindings:\n");
+                for f in &executed.parsed.findings {
+                    summary.push_str(&format!(
+                        "- [{}] {}:{} — {}\n",
+                        f.severity, f.file, f.line, f.summary
+                    ));
+                }
+            }
+            self.db
+                .record_run_event(RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "done".to_owned(),
+                    summary,
+                    stamp: None,
+                    notice: Some("review_complete".to_owned()),
+                    emit_outbox: true,
+                })
+                .await?;
+            return Ok(());
+        }
+
         if executed.decision != "pass" {
             let mut notes: Vec<String> = Vec::new();
             if executed.parsed.decisions_honored == Some(false) {
@@ -8083,8 +8252,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         // Fail-closed join invariant: never advance past verify+review unless exact
         // passing verification evidence exists for this exact `(run, attempt, head, tree)`.
-        self.assert_exact_verification_pass(run, base, head, tree)
-            .await?;
+        if run_task_kind(run.task_spec.as_deref()).as_deref() != Some(PR_REVIEW_TASK) {
+            self.assert_exact_verification_pass(run, base, head, tree)
+                .await?;
+        }
 
         let _ = self
             .db
@@ -8357,8 +8528,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .ok_or_else(|| anyhow!("Run missing candidate tree"))?;
         let repo = self.run_work_dir(&run.id, run.attempt);
 
-        self.assert_exact_verification_pass(run, base, head, tree)
-            .await?;
+        if run_task_kind(run.task_spec.as_deref()).as_deref() != Some(PR_REVIEW_TASK) {
+            self.assert_exact_verification_pass(run, base, head, tree)
+                .await?;
+        }
 
         match self.prepare_review_plan(run, base, head, &repo).await? {
             PreparedReviewPlan::CarryForward(carried) => {

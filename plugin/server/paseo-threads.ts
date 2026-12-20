@@ -212,6 +212,17 @@ export interface ReconcileAdapter {
     agentId: string,
     item: { type: "plugin"; id: string; kind: string; version: number; data: Record<string, unknown> },
   ): Promise<void>;
+  /**
+   * Optional active wakeup prompt delivered into the originating Paseo
+   * assistant conversation on actionable or terminal run events (ready,
+   * review_complete, question, failed, sandbox_failed, needs_input, etc.).
+   * Deduplicated via `messageId`.
+   */
+  wakeParent?(
+    agentId: string,
+    prompt: string,
+    options: { messageId: string },
+  ): Promise<void>;
   ack(
     runId: string,
     body: {
@@ -221,6 +232,44 @@ export interface ReconcileAdapter {
       reason?: string;
     },
   ): Promise<void>;
+}
+
+const WAKE_EVENT_KINDS = new Set([
+  "ready",
+  "merged",
+  "failed",
+  "cancelled",
+  "needs_input",
+  "question",
+  "worker_missing_result",
+  "background_workspace_error",
+  "sandbox_failed",
+  "review_complete",
+]);
+
+/**
+ * Format a structured wake prompt for the originating Paseo Personal Assistant
+ * thread when a bound Order Up run hits an actionable or terminal event.
+ */
+export function formatAssistantWakePrompt(
+  snapshot: RunThreadSnapshot,
+  ev: RunThreadEvent,
+  payload: Record<string, unknown>,
+): string | null {
+  if (!WAKE_EVENT_KINDS.has(ev.kind)) return null;
+  const lines = [
+    `[Order Up] Run ${snapshot.identifier} (${snapshot.title}) — ${ev.kind} (stage: ${ev.stage}, attempt ${ev.attempt})`,
+    ev.summary,
+  ];
+  if (snapshot.pr_url) {
+    lines.push(`PR: ${snapshot.pr_url}${snapshot.pr_is_draft ? " (draft)" : ""}`);
+  }
+  if (ev.kind === "question" && typeof payload.question_id === "string" && payload.question_id) {
+    lines.push(
+      `Question ID: ${payload.question_id} (run_id=${snapshot.run_id}, attempt=${ev.attempt}). Ask the developer or call order_up_reply_question when answered.`,
+    );
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -334,6 +383,12 @@ export async function reconcileBoundRunSnapshot(
         reviewStatus: snapshot.review_status,
       },
     });
+    const wakePrompt = formatAssistantWakePrompt(snapshot, ev, payload);
+    if (wakePrompt && typeof adapter.wakeParent === "function") {
+      await adapter.wakeParent(binding.conversation_agent_id, wakePrompt, {
+        messageId: `order-up-wake:${ev.event_id}`,
+      });
+    }
     state.ids.add(ev.event_id);
     if (ev.seq > state.maxSeq) state.maxSeq = ev.seq;
     deliveredIds.push(ev.event_id);
@@ -370,6 +425,11 @@ function makePaseoReconcileAdapter(paseo: PaseoApi, env: NodeJS.ProcessEnv = pro
         throw new Error("Paseo client does not support plugin timeline items.");
       }
       await ref.timeline.append(item as never);
+    },
+    async wakeParent(agentId, prompt, { messageId }) {
+      const ref = paseo.agents.ref(agentId);
+      if (typeof ref.send !== "function") return;
+      await ref.send(prompt, { messageId });
     },
     async ack(runId, body) {
       await orderUpPost(`/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}/ack`, body, {
@@ -480,8 +540,11 @@ function createThreadReconciler(env: NodeJS.ProcessEnv = process.env) {
         const base = resolveServerApi(env);
         const serverId = paseo ? await readLocalServerId(paseo, env) : null;
         const qs = serverId ? `?server_id=${encodeURIComponent(serverId)}` : "";
+        const sseHeaders: Record<string, string> = { accept: "text/event-stream" };
+        const token = env.ORDER_UP_API_TOKEN?.trim() || env.ORDERUP_API_TOKEN?.trim();
+        if (token) sseHeaders[LOCAL_API_TOKEN_HEADER] = token;
         const response = await fetch(`${base}/api/v1/paseo/threads/events${qs}`, {
-          headers: { accept: "text/event-stream" },
+          headers: sseHeaders,
           redirect: "error",
           signal: stop.signal,
         });
@@ -574,13 +637,15 @@ function buildOrderUpAgentTools(
   const enqueueTool = defineAgentTool({
     name: "order_up_enqueue_run",
     description:
-      "Submit a scoped coding task to Order Up bound to THIS Paseo conversation. Order Up runs coding, retries, and independent review in a background workspace and updates one live card in this conversation. Reuse the same submission_id only when retrying after an uncertain/dropped response; omit submission_id for a fresh submission.",
+      "Submit a scoped coding task or read-only PR review to Order Up bound to THIS Paseo conversation. For implementation work, Order Up runs coding, retries, and independent review in a background workspace. For reviewing an existing PR without making code changes, set kind=\"review\" and supply pr_number or pr_url — Order Up runs a read-only independent reviewer and reports the verdict back to this chat without expecting a pushed branch or commit SHA. Reuse the same submission_id only when retrying after an uncertain/dropped response; omit submission_id for a fresh submission.",
     input: z.object({
       target_id: z.string().trim().min(1).max(128),
       title: z.string().trim().min(1).max(240),
       instructions: z.string().trim().min(20).max(65_536),
       identifier: z.string().trim().max(64).optional(),
       kind: z.string().trim().max(64).optional(),
+      pr_number: z.number().int().positive().optional(),
+      pr_url: z.string().trim().min(1).max(512).optional(),
       submission_id: z.string().trim().min(8).max(128).optional(),
     }),
     async execute(input, { agent, paseo }) {
@@ -687,10 +752,13 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
       while (!context.signal.aborted) {
         try {
           const base = resolveServerApi(env);
+          const sseHeaders: Record<string, string> = { accept: "text/event-stream" };
+          const token = env.ORDER_UP_API_TOKEN?.trim() || env.ORDERUP_API_TOKEN?.trim();
+          if (token) sseHeaders[LOCAL_API_TOKEN_HEADER] = token;
           const response = await fetch(
             `${base}/api/v1/paseo/threads/events?run_id=${encodeURIComponent(runId)}`,
             {
-              headers: { accept: "text/event-stream" },
+              headers: sseHeaders,
               redirect: "error",
               signal: context.signal,
             },
@@ -872,6 +940,10 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
     },
   );
 
+  const stopCreateHook = server.addHook("agent.create.after", async (_payload, { paseo }) => {
+    reconciler.attach(paseo);
+  });
+
   const stopTurnHook = server.addHook("agent.turn.after", async (_payload, { paseo }) => {
     reconciler.attach(paseo);
     void reconciler.reconcileNow();
@@ -879,6 +951,7 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
 
   return () => {
     stopOpenHook();
+    stopCreateHook();
     stopTurnHook();
     reconciler.close();
   };
