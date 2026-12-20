@@ -2429,6 +2429,21 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn record_paseo_pr_promotion(
+        &self,
+        run_id: String,
+        attempt: i64,
+        head: String,
+        pr_url: String,
+        summary: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::paseo_threads::record_pr_promotion(
+            conn, &run_id, attempt, &head, &pr_url, summary, now,
+        )
+        .await?)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn append_run_thread_event(
         &self,
         req: crate::paseo_threads::AppendRunThreadEventRequest,

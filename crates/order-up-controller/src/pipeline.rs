@@ -8987,7 +8987,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 Ok(()) if promotion.is_some() => match promote().await {
                     Ok(true) => {
                         promoted_ready = true;
-                        ready_summary
+                        ready_summary.clone()
                     }
                     Ok(false) | Err(_) => format!(
                         "{}\n\nReview posted. Could not confirm ready status. Check GitHub before retrying manually.",
@@ -9002,6 +9002,22 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await
             {
                 tracing::warn!(run_id = %run.id, %error, "failed to record review publication result");
+            }
+        }
+
+        if promoted_ready {
+            if let Err(error) = self
+                .db
+                .record_paseo_pr_promotion(
+                    run.id.clone(),
+                    run.attempt,
+                    head.to_owned(),
+                    complete_req.pr_url.clone(),
+                    ready_summary,
+                )
+                .await
+            {
+                tracing::warn!(run_id = %run.id, %error, "failed to record PR promotion on the Paseo card");
             }
         }
 
