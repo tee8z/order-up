@@ -1909,9 +1909,13 @@ impl AgentPolicy {
 
     /// Return the Paseo mode for a role. An empty string selects a modeless
     /// provider. The Buzz ACP bridge delegates execution to its remote worker.
-    /// Antigravity coders use Paseo's synthetic unattended `full-access` mode (it
-    /// approves tool requests without asking); `accept-edits` still prompts for
-    /// commands and stalls unattended kitchen runs.
+    ///
+    /// Built-in Paseo `antigravity` plugin coders use its synthetic unattended
+    /// `full-access` mode (which maps to native `default` + auto-accept).
+    /// Isolated `kitchen-*` Antigravity cooks register via `extends = "acp"`
+    /// with `options.auto_accept = true` and managed settings, so they expose
+    /// only `agy acp`'s native modes (`default`, `accept-edits`, `auto`, `plan`)
+    /// and use `"default"` directly.
     pub fn mode_for_role(&self, provider: &str, role: &str) -> Result<&'static str> {
         let required = match role {
             "implement" => AgentRole::Coder,
@@ -1934,7 +1938,13 @@ impl AgentPolicy {
                 "claude" => "bypassPermissions",
                 "codex" => "workspace-write",
                 "opencode" => "build",
-                "antigravity" => "full-access",
+                "antigravity" => {
+                    if provider.starts_with(ISOLATED_PREFIX) {
+                        "default"
+                    } else {
+                        "full-access"
+                    }
+                }
                 "gemini" => "yolo",
                 _ => "workspace-write",
             })
@@ -2627,17 +2637,25 @@ review_model = "gemini-2.5-pro"
         assert_eq!(prefs.coder.as_deref(), Some("kitchen-claude"));
         assert_eq!(prefs.reviewer, None);
 
-        // Adapter modes cover Antigravity and Gemini cleanly.
+        // Adapter modes cover isolated ACP Antigravity cooks, built-in Antigravity, and Gemini cleanly.
         assert_eq!(
             policy
                 .mode_for_role("kitchen-antigravity", "implement")
                 .unwrap(),
-            "full-access"
+            "default"
         );
         assert_eq!(
             policy
                 .mode_for_role("kitchen-antigravity", "review")
                 .unwrap(),
+            "plan"
+        );
+        assert_eq!(
+            policy.mode_for_role("antigravity", "implement").unwrap(),
+            "full-access"
+        );
+        assert_eq!(
+            policy.mode_for_role("antigravity", "review").unwrap(),
             "plan"
         );
         assert_eq!(
