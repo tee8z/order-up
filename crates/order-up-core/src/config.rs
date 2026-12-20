@@ -410,6 +410,9 @@ pub struct TargetProfile {
     pub merge_method: Option<MergeMethod>,
     #[serde(default)]
     pub merge: MergePolicy,
+    /// Allow edits to the existing regular root AGENTS.md in reviewed pull requests.
+    #[serde(default)]
+    pub allow_root_agents_md_edits: bool,
     /// Post the passing independent agent review summary as a GitHub PR comment on publication.
     #[serde(default)]
     pub post_review_comment: bool,
@@ -488,6 +491,9 @@ impl TargetProfile {
         if let Some(review) = &self.policy_review {
             map.insert("policy_review", serde_json::json!(review));
         }
+        if self.allow_root_agents_md_edits {
+            map.insert("allow_root_agents_md_edits", serde_json::Value::Bool(true));
+        }
         if self.post_review_comment {
             map.insert("post_review_comment", serde_json::Value::Bool(true));
         }
@@ -504,6 +510,11 @@ impl TargetProfile {
 
     pub fn validate(&self, key: &str) -> Result<()> {
         self.merge.validate()?;
+        if self.allow_root_agents_md_edits && self.merge.land != LandStrategy::Forge {
+            return Err(OrderUpError::Config(
+                "allow_root_agents_md_edits requires forge pull requests".into(),
+            ));
+        }
         if let Some(review) = &self.policy_review {
             review.validate()?;
         }

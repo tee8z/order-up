@@ -452,6 +452,7 @@ mod tests {
                 ..MergePolicy::default()
             },
             post_review_comment: false,
+            allow_root_agents_md_edits: false,
             auto_open_pr: true,
             policy_review: None,
             required_actions_checks: None,
