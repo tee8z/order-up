@@ -745,6 +745,39 @@ in
         default = ../kitchen/monitoring.toml;
         description = "Reviewed, non-secret monitoring configuration copied into the verifier package.";
       };
+      cacheBackend = lib.mkOption {
+        type = lib.types.enum [ "sccache" "mbx" ];
+        default = "sccache";
+        description = ''
+          Rust build cache backend for `order-up-expo`. `"sccache"` uses the
+          per-run UDS `sccache` daemon; `"mbx"` routes Cargo (including inside
+          `nix develop --command`) through `mr-boxington` (`mbx`) with hardlink
+          deduplication and bounded GC.
+        '';
+      };
+      mbxPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = ''
+          Package providing `bin/mbx` and `libexec/mbx/cargo` when
+          `services.order-up.verifier.cacheBackend = "mbx"`.
+        '';
+      };
+      mbxMaxTotalSize = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "60GiB";
+        description = "Optional `MBX_GC_MAX_TOTAL_SIZE` budget for the isolated verifier `mbx` store.";
+      };
+      mbxMinFreeSize = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "120GiB";
+        description = "Optional `MBX_GC_MIN_FREE_SIZE` free-space floor for the isolated verifier `mbx` store.";
+      };
+      mbxShareWorkspaceRoot = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Set `MBX_SHARE_WORKSPACE_ROOT=1` to map checkout roots to a placeholder for higher cross-checkout workspace crate reuse.";
+      };
     };
     board = {
       enable = lib.mkOption {
