@@ -54,13 +54,13 @@ use order_up_db::{
 };
 
 use crate::builder_watcher::{
-    apply_planned_remediation_to_snapshot, build_watcher_prompt, collect_diagnostic_snapshot,
-    decide_ai_wakeup, default_gate_history_dir, default_gate_pool_dir, escalation_needs_you_items,
-    evaluate_tripwire, file_proposed_issues, format_rfc3339, is_builder_reserved,
-    parse_watcher_verdict, reconcile_escalations_with_tracker, record_escalations,
-    select_watcher_actor, validate_remediation, watcher_verdict_schema, BuilderWatcherState,
-    RemediationCheck, WakeupTrigger, WatcherActionRecord, WatcherMode, WatcherRunRecord,
-    BUILDER_WATCHER_SETTING_KEY,
+    apply_planned_remediation_to_snapshot, apply_resolved_escalations, build_watcher_prompt,
+    collect_diagnostic_snapshot, compute_alert_signature, decide_ai_wakeup,
+    default_gate_history_dir, default_gate_pool_dir, escalation_needs_you_items, evaluate_tripwire,
+    file_proposed_issues, format_rfc3339, is_builder_reserved, parse_watcher_verdict,
+    reconcile_escalations_with_tracker, record_escalations, select_watcher_actor,
+    validate_remediation, watcher_verdict_schema, BuilderWatcherState, RemediationCheck,
+    WakeupTrigger, WatcherActionRecord, WatcherMode, WatcherRunRecord, BUILDER_WATCHER_SETTING_KEY,
 };
 use crate::config::{ControllerConfig, RemoteVerifier};
 use crate::land_queue::{
@@ -7462,12 +7462,19 @@ impl Controller {
             self.maybe_spawn_disk_pressure_worktree_sweep().await;
         }
 
-        let Some(trigger) = decide_ai_wakeup(&state, &alerts, force, now) else {
+        let alert_signature = compute_alert_signature(&snap, &alerts);
+        let Some(trigger) =
+            decide_ai_wakeup(&state, &alerts, alert_signature.as_deref(), force, now)
+        else {
             let stamp = now_stamp.clone();
+            let clear_healthy = alerts.is_empty();
             return self
                 .update_builder_watcher_atomic(move |cur| {
                     cur.last_tripwire_at = Some(stamp.clone());
-                    cur.last_status = Some("healthy".to_owned());
+                    if clear_healthy {
+                        cur.last_status = Some("healthy".to_owned());
+                        cur.last_alert_signature = None;
+                    }
                     cur.last_error = None;
                     cur.prune_history(now);
                 })
@@ -7517,7 +7524,7 @@ impl Controller {
             .join(format!("builder-watcher-schema-{watcher_run_uuid}.json"));
         std::fs::write(&schema_path, serde_json::to_vec(&watcher_verdict_schema())?)?;
 
-        let prompt = build_watcher_prompt(&snap, &alerts, &trigger, state.config.mode);
+        let prompt = build_watcher_prompt(&snap, &alerts, &trigger, &state, now);
         let session_result = self
             .deps
             .paseo
@@ -7692,6 +7699,11 @@ impl Controller {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        // Auto-dismiss any open escalations the watcher verified have cleared.
+        let (resolved_fps, resolved_agents_to_archive) =
+            apply_resolved_escalations(&mut working_state, &verdict.resolved_fingerprints, now);
+        let resolved_fp_set: BTreeSet<String> = resolved_fps.iter().cloned().collect();
+
         // Tier 2: Escalate anything the watcher cannot safely fix to the owner in Paseo.
         let prev_open_fps: BTreeSet<String> = working_state
             .open_escalations()
@@ -7752,6 +7764,8 @@ impl Controller {
             paseo_agent_id,
         };
         let summary_copy = verdict.summary;
+        let resolved_for_merge = resolved_fp_set.clone();
+        let sig_for_merge = alert_signature.clone();
 
         // Atomically merge pass outputs onto the latest DB state so concurrent `configure`
         // or `dismiss_escalation` edits made during the LLM call are preserved.
@@ -7766,6 +7780,7 @@ impl Controller {
                 cur.last_status = Some(run_status.clone());
                 cur.last_summary = Some(summary_copy.clone());
                 cur.last_error = None;
+                cur.last_alert_signature = sig_for_merge.clone();
                 for (k, v) in &new_cooldowns {
                     cur.action_cooldowns.insert(k.clone(), v.clone());
                 }
@@ -7773,6 +7788,14 @@ impl Controller {
                     .extend(new_remediation_stamps.iter().cloned());
                 for (k, v) in &new_filed {
                     cur.filed_fingerprints.insert(k.clone(), v.clone());
+                }
+                if !resolved_for_merge.is_empty() {
+                    for esc in &mut cur.active_escalations {
+                        if !esc.dismissed && resolved_for_merge.contains(&esc.fingerprint) {
+                            esc.dismissed = true;
+                            esc.dismissed_at = Some(now_stamp.clone());
+                        }
+                    }
                 }
                 for esc in &new_escalations {
                     cur.active_escalations
@@ -7784,8 +7807,24 @@ impl Controller {
             })
             .await?;
 
-        // Immediately refresh `order_up_board` when an escalation was raised so Paseo notifies right away.
-        if !escalations_raised.is_empty() {
+        // Archive Paseo threads for escalations resolved by the watcher, unless another
+        // still-open escalation references the same session.
+        if !resolved_agents_to_archive.is_empty() {
+            let still_open_agents: BTreeSet<&str> = saved
+                .open_escalations()
+                .filter_map(|e| e.paseo_agent_id.as_deref())
+                .collect();
+            for aid_str in resolved_agents_to_archive {
+                if !still_open_agents.contains(aid_str.as_str()) {
+                    if let Ok(aid) = Uuid::parse_str(&aid_str) {
+                        let _ = self.deps.paseo.archive_agent(aid).await;
+                    }
+                }
+            }
+        }
+
+        // Immediately refresh `order_up_board` when escalations change so Paseo notifies right away.
+        if !escalations_raised.is_empty() || !resolved_fps.is_empty() {
             let _ = self.refresh_workstreams_board(now).await;
         }
         Ok(saved)
