@@ -321,6 +321,18 @@ function resumedDraft() {
   return { snapshot, observer };
 }
 
+test("the read-only card follows a draft through promotion without showing the original summary", () => {
+  const { snapshot } = resumedDraft();
+  const draft = { ...snapshot, stage: "pr_open", review_status: "pass" };
+  const open = { ...draft, pr_is_draft: false };
+  assert.equal(presentResumedPr(draft).prBadge, "Draft PR");
+  assert.match(presentResumedPr(draft).headline, /draft PR/);
+  assert.equal(presentResumedPr(open).prBadge, "Open PR");
+  assert.equal(presentResumedPr(open).headline, "The PR is open for review.");
+  assert.equal(presentRunSnapshot(open).headline, open.summary);
+  assert.equal(presentResumedPr({ ...open, stage: "ready", pr_url: null }).headline, "Ready to open a draft PR.");
+});
+
 test("a verified second chat gets one read-only card and its own notice after a same-attempt review", async () => {
   const { snapshot, observer } = resumedDraft();
   const calls = [], acks = [];

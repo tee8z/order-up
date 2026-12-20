@@ -304,7 +304,11 @@ export function presentRunSnapshot(snapshot: RunThreadSnapshot): CardPresentatio
         statusLabel: "Ready for review",
         tone: "success",
         subtitle: statusParts || attemptTag,
-        headline: snapshot.summary || (snapshot.pr_url ? "The draft PR is open for review (not merged)." : "Ready to open a draft PR."),
+        headline: snapshot.summary || (
+          !snapshot.pr_url ? "Ready to open a draft PR."
+            : snapshot.pr_is_draft ? "The draft PR is open for review."
+            : "The PR is open for review."
+        ),
         prBadge: snapshot.pr_url ? (snapshot.pr_is_draft ? "Draft PR" : "Open PR") : null,
       };
     case "merged":
