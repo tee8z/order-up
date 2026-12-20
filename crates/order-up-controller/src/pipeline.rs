@@ -9221,7 +9221,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(())
     }
 
-    async fn post_passing_review(
+    pub(crate) async fn post_passing_review(
         &self,
         run: &RunRow,
         head: &str,

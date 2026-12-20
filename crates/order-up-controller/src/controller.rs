@@ -3353,6 +3353,7 @@ impl Controller {
                 }
                 Ok(json!({ "message": "Retry queued." }))
             }
+            "publish_pr" | "merge_pr" | "resume_pr" => self.rpc_paseo_pr(action, &request).await,
             "publish" => {
                 let run_id = req_str(&request, "run_id")?;
                 let head = req_str(&request, "head")?;
@@ -3742,6 +3743,9 @@ impl Controller {
                     | "cancel"
                     | "retry"
                     | "publish"
+                    | "publish_pr"
+                    | "merge_pr"
+                    | "resume_pr"
                     | "release_coder_slot"
                     | "abandon_publication"
                     | "enqueue"
