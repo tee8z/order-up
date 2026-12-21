@@ -1,8 +1,8 @@
 import { createDiscussionAgent, discussionRoot, matchesDiscussion } from "./discussion-workspace";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -16,6 +16,48 @@ const discussions = discussionRoot();
 const intakeDir = join(homedir(), ".local/state/order-up/intake");
 const topicId = (plan: string, key: string) =>
   createHash("sha256").update(JSON.stringify([plan, key])).digest("hex");
+
+const SYSTEM_MCP_DIRS = ["/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin"];
+
+function isExecutableRegularFile(candidate: string): boolean {
+  if (!isAbsolute(candidate)) return false;
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveLificMcpCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  systemDirs: readonly string[] = SYSTEM_MCP_DIRS,
+): string {
+  const configured = env.ORDER_UP_LIFIC_MCP?.trim();
+  if (configured) return configured;
+
+  const pathDirs = (env.PATH?.split(delimiter) ?? []).filter(
+    (dir) => dir.length > 0 && isAbsolute(dir),
+  );
+  // Prefer preapproved system-installed helpers ahead of PATH so a writable
+  // PATH entry cannot shadow or hijack the Lific MCP helper.
+  for (const dir of systemDirs) {
+    for (const name of ["order-up-lific-mcp", "lab-lific-mcp"]) {
+      const candidate = join(dir, name);
+      if (isExecutableRegularFile(candidate)) return candidate;
+    }
+  }
+  for (const dir of pathDirs) {
+    for (const name of ["order-up-lific-mcp", "lab-lific-mcp"]) {
+      const candidate = join(dir, name);
+      if (isExecutableRegularFile(candidate)) return candidate;
+    }
+  }
+  throw new Error(
+    "Lific MCP helper not found: install an executable order-up-lific-mcp (or lab-lific-mcp) in system bin/PATH or set ORDER_UP_LIFIC_MCP.",
+  );
+}
 
 async function atomic(path: string, value: string) {
   const temp = path + "." + randomUUID();
@@ -135,15 +177,25 @@ async function readBoard(env: NodeJS.ProcessEnv = process.env) {
       });
     }
   }
+  return result;
+}
+
+async function syncOpenedEvidence(result: Board) {
   await mkdir(discussions, { recursive: true, mode: 0o700 });
   const opened = new Set(await readdir(discussions));
   for (const row of walk(result.nodes)) {
     const id = topicId(result.plan, row.key);
-    if (opened.has(id)) {
-      await atomic(join(discussions, id, "evidence.json"), evidence(result, row));
+    if (!opened.has(id)) continue;
+    const next = evidence(result, row);
+    const target = join(discussions, id, "evidence.json");
+    const existing = await readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (existing !== next) {
+      await atomic(target, next);
     }
   }
-  return result;
 }
 
 let nextTitleRefresh = 0;
@@ -174,7 +226,10 @@ export async function snapshot() {
   if (cached && Date.now() - Date.parse(cached.observed) < 15_000) return cached;
   void nameWorkspaces(undefined, env);
   pending ??= readBoard(env)
-    .then((result) => (cached = result))
+    .then(async (result) => {
+      await syncOpenedEvidence(result);
+      return (cached = result);
+    })
     .catch(() => {
       throw new Error("Could not refresh order up from this builder.");
     })
@@ -332,16 +387,13 @@ async function openTopic(
     return { agentId: previous.agent.id };
   }
   if (!current || !row) throw new Error("This step is unavailable. Refresh Workstreams.");
+  const mcpCommand = resolveLificMcpCommand(process.env);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await atomic(join(dir, "evidence.json"), evidence(current, row));
-  const mcpCommand =
-    process.env.ORDER_UP_LIFIC_MCP?.trim() ||
-    (existsSync("/run/current-system/sw/bin/order-up-lific-mcp")
-      ? "/run/current-system/sw/bin/order-up-lific-mcp"
-      : existsSync("/run/current-system/sw/bin/lab-lific-mcp")
-        ? "/run/current-system/sw/bin/lab-lific-mcp"
-        : "order-up-lific-mcp");
-  const topicProvider = process.env.ORDER_UP_TOPIC_PROVIDER?.trim() || "codex/gpt-6.2-sol";
+  const topicProvider =
+    process.env.ORDER_UP_TOPIC_PROVIDER?.trim() ||
+    process.env.ORDER_UP_DECISION_PROVIDER?.trim() ||
+    "codex/gpt-6.2-sol";
   const request = {
     title: row.title + " · order up",
     config: {

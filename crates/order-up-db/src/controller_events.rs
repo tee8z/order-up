@@ -1543,6 +1543,11 @@ impl AuthorizedBatch {
                 }
                 None => {
                     insert_event(conn, event, received_at_ns).await?;
+                    if event.observer == Observer::Gate && event.kind == EventKind::Point {
+                        job_observations::flush_pending_in_tx(conn, &event.kitchen_id)
+                            .await
+                            .map_err(db_err)?;
+                    }
                     let projected = project(conn, event).await?;
                     ack.accepted += 1;
                     (AckStatus::Accepted, projected)

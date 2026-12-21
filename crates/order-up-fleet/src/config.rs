@@ -185,11 +185,14 @@ impl AuthPolicyConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read auth policy {}", path.display()))?;
+        Self::parse_str(path, &raw)
+    }
+
+    pub fn parse_str(path: &Path, raw: &str) -> Result<Self> {
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            serde_json::from_str(&raw)
-                .with_context(|| format!("invalid JSON in {}", path.display()))
+            serde_json::from_str(raw).with_context(|| format!("invalid JSON in {}", path.display()))
         } else {
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))
+            toml::from_str(raw).with_context(|| format!("invalid TOML in {}", path.display()))
         }
     }
 }
