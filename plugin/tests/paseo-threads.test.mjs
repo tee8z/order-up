@@ -15,6 +15,7 @@ const {
   presentResumedPr,
   resolvePlainReplyTarget,
 } = await import("../shared/paseo-threads.ts");
+const { noticeLabel, noticeTone } = await import("../client/run-notice-label.ts");
 const {
   readOriginSecret,
   reconcileBoundRunSnapshot,
@@ -627,4 +628,45 @@ test("agent.open.before signs with ORDER_UP_ORIGIN_SECRET_FILE and strips secret
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("landing recovery notices render distinctly and only a needed intervention wakes the chat", async () => {
+  assert.equal(noticeLabel("landing_recovery"), "Landing recovery in progress");
+  assert.equal(noticeLabel("landing_attention"), "Landing needs attention");
+  assert.equal(noticeTone("landing_attention"), "warning");
+  assert.equal(noticeTone("landing_recovery"), "muted");
+  assert.equal(noticeLabel("ready", true), "Draft PR ready for review");
+  const appended = [];
+  const woken = [];
+  const adapter = {
+    async inspectParent() { return { exists: true, archived: false, turnActive: false }; },
+    async appendTimeline(agentId, item) { appended.push(item); },
+    async wakeParent(agentId, prompt, options) { woken.push({ prompt, options }); },
+    async ack() {},
+  };
+  const event = (seq, kind, history, summary) => ({
+    event_id: `ev-${seq}`, seq, attempt: 1, kind, stage: "pr_open", summary,
+    payload_json: "{}", record_in_history: history, delivered_to_chat: false,
+    created: "2026-12-21T00:00:00Z",
+  });
+  const snap = makeSnapshot({
+    binding: { card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111" },
+    stage: "pr_open",
+    pr_url: "https://github.com/voltagecloud/ghost-kitchen/pull/125",
+    events: [
+      event(2, "landing_recovery", false, "Base moved; rebasing, reverifying and re-waiting (1/5)."),
+      event(3, "landing_attention", true, "MERGE_DENIED: forbidden"),
+    ],
+    latest_seq: 3,
+  });
+  const seen = new Map();
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  const notices = appended.filter((i) => i.kind === RUN_NOTICE_KIND);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].data.kind, "landing_attention");
+  assert.equal(woken.length, 1);
+  assert.match(woken[0].prompt, /landing_attention/);
+  assert.match(woken[0].prompt, /MERGE_DENIED/);
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  assert.equal(woken.length, 1);
 });

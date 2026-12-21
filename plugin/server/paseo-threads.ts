@@ -246,6 +246,7 @@ const WAKE_EVENT_KINDS = new Set([
   "background_workspace_error",
   "sandbox_failed",
   "review_complete",
+  "landing_attention",
 ]);
 
 /**

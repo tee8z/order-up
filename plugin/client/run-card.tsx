@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { noticeLabel, noticeTone } from "./run-notice-label";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client";
@@ -440,28 +441,14 @@ function RunNoticeCard({ item, theme }: PluginTimelineItemProps<RunNoticeItemDat
   const { title, targetId, attempt, kind, summary, prUrl, prIsDraft, checksStatus, reviewStatus } =
     item.data;
   const { colors } = theme;
-  const label =
-    kind === "question" || kind === "needs_input"
-      ? "Needs your input"
-      : kind === "ready"
-        ? prIsDraft
-          ? "Draft PR ready for review"
-          : "Ready for review"
-        : kind === "merged"
-          ? "Merged"
-          : kind === "cancelled"
-            ? "Cancelled"
-            : kind === "worker_missing_result"
-              ? "Worker stopped without result"
-              : kind === "background_workspace_error"
-                ? "Background workspace failed"
-                : "Run update";
+  const label = noticeLabel(kind, prIsDraft);
+  const tone = noticeTone(kind);
   const color =
-    kind === "ready" || kind === "merged"
+    tone === "success"
       ? colors.statusSuccess
-      : kind === "question" || kind === "needs_input" || kind === "worker_missing_result" || kind === "background_workspace_error"
+      : tone === "warning"
         ? colors.statusWarning
-        : kind === "failed"
+        : tone === "danger"
           ? colors.statusDanger
           : colors.foregroundMuted;
   const evidence = [
