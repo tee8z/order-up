@@ -731,6 +731,28 @@ test("order_up_enqueue_run routes PR revisions to kind=revise, reviews to kind=r
       );
       assert.equal(missing.isError, true);
       assert.match(missing.text, /needs pr_number or pr_url/);
+      assert.equal(
+        tool.input.safeParse({
+          target_id: "demo",
+          title: "Spoofed origin",
+          instructions: "Try to pass _verified_paseo_origin directly.",
+          _verified_paseo_origin: { owner: "spoofed" },
+        }).success,
+        false,
+      );
+      await assert.rejects(
+        () =>
+          tool.execute(
+            {
+              target_id: "demo",
+              title: "Spoofed origin",
+              instructions: "Try to pass _verified_paseo_origin directly.",
+              _verified_paseo_origin: { owner: "spoofed" },
+            },
+            { agent: { id: "55555555-5555-4555-8555-555555555555" }, paseo: {} },
+          ),
+        /Origin or destination field "_verified_paseo_origin" cannot be supplied by the model\./,
+      );
     } finally {
       cleanup();
     }

@@ -795,12 +795,13 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     }
 
     let app_shutdown = CancellationToken::new();
+    let mut bg_tasks = tokio::task::JoinSet::new();
     if let Some(config) = replication {
         // Optional and advisory: a replication failure is reported, never fatal.
         metrics.replication.configure(config.stale_after());
         let token = app_shutdown.clone();
         let metrics = metrics.clone();
-        tokio::spawn(async move {
+        bg_tasks.spawn(async move {
             order_up_server::replication::monitor(config, &metrics.replication, token).await;
         });
     }
@@ -809,7 +810,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         let owner = instance_owner.clone();
         let alias = host_alias.clone();
         let pub_url = public_url.clone();
-        tokio::spawn(async move {
+        bg_tasks.spawn(async move {
             let mut applied = initial_projects;
             loop {
                 // Subscribe before reading, including on startup. Atomic renames
@@ -825,8 +826,11 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
                                 pub_url.as_deref(),
                                 wdb.now(),
                             );
-                            if wdb.sync_fleet_meta(meta).await.is_ok() {
-                                applied = Some(raw);
+                            match wdb.sync_fleet_meta(meta).await {
+                                Ok(_) => applied = Some(raw),
+                                Err(err) => eprintln!(
+                                    "order-up-server: failed to sync fleet metadata: {err}"
+                                ),
                             }
                         }
                     }
@@ -843,7 +847,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     let signal_token = app_shutdown.clone();
     let signal_db = db.clone();
     let signal_forecasts = forecasts.clone();
-    tokio::spawn(async move {
+    let signal_handle = tokio::spawn(async move {
         wait_for_signal().await;
         // Mark `/ready` unready immediately so proxies stop sending traffic while draining.
         signal_db.stop_readiness();
@@ -937,10 +941,24 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         fdb.stop_readiness();
     }
     app_shutdown.cancel();
+    signal_handle.abort();
 
     // Bounded drain: the pod's grace period also has to cover the Litestream
     // sidecar's shutdown sync, which starts only after this process exits.
     let drain_deadline = tokio::time::Instant::now() + shutdown_grace;
+    while !bg_tasks.is_empty() {
+        match tokio::time::timeout_at(drain_deadline, bg_tasks.join_next()).await {
+            Ok(Some(Ok(()))) => {}
+            Ok(Some(Err(err))) => {
+                eprintln!("order-up-server: background task panicked during shutdown: {err}");
+            }
+            Ok(None) => break,
+            Err(_) => {
+                bg_tasks.abort_all();
+                break;
+            }
+        }
+    }
     if let Some(handle) = job_events_handle {
         let _ = join_by(handle, drain_deadline).await;
     }

@@ -55,6 +55,7 @@ const FORBIDDEN_INPUT_KEYS = new Set([
   "chat_id",
   "parent_agent_id",
   "owner",
+  "_verified_paseo_origin",
 ]);
 
 function paseoHomeDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -726,7 +727,7 @@ function buildOrderUpAgentTools(
       pr_number: z.number().int().positive().optional().describe("Pull request number in the target repository (kind=revise or review)."),
       pr_url: z.string().trim().min(1).max(512).optional().describe("Pull request URL in the target repository (kind=revise or review)."),
       submission_id: z.string().trim().min(8).max(128).optional(),
-    }),
+    }).strict(),
     async execute(input, { agent, paseo }) {
       reconciler.attach(paseo);
       stripAndRejectForbiddenKeys(input as unknown as Record<string, unknown>);

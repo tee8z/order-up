@@ -400,6 +400,21 @@ where
     F: Fn(AppState) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(String, String), String>> + Send + 'static,
 {
+    let live_rx = state.subscribe_live();
+    stream_fragments_with_rx(state, active, poll_every, live_rx, render_fn)
+}
+
+fn stream_fragments_with_rx<F, Fut>(
+    state: AppState,
+    active: NavItem,
+    poll_every: Duration,
+    mut live_rx: tokio::sync::broadcast::Receiver<()>,
+    render_fn: F,
+) -> Response
+where
+    F: Fn(AppState) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(String, String), String>> + Send + 'static,
+{
     let Some(permit) = state.try_acquire_sse_permit() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -408,7 +423,6 @@ where
             .into_response();
     };
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
-    let mut live_rx = state.subscribe_live();
     tokio::spawn(async move {
         let _permit = permit;
         let mut last_fp: Option<String> = None;
@@ -428,7 +442,10 @@ where
                 tokio::select! {
                     _ = interval.tick() => false,
                     msg = live_rx.recv() => {
-                        matches!(msg, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
+                        match msg {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                     _ = tx.closed() => break,
                 }
@@ -474,4 +491,104 @@ where
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use http_body_util::BodyExt;
+    use order_up_board::source::Host;
+    use order_up_board::units::Units;
+    use order_up_board::web::Config as BuilderConfig;
+    use order_up_core::config::{Limits, ProjectRegistry};
+    use order_up_db::OrderUpWriteDb;
+    use tokio::sync::broadcast;
+
+    use crate::state::ServerMetrics;
+
+    #[tokio::test]
+    async fn stream_fragments_exits_when_live_channel_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (writer, writer_task) =
+            OrderUpWriteDb::open(&db_path, order_up_db::DEFAULT_WRITE_CAPACITY, None)
+                .await
+                .unwrap();
+        let db = writer.read_handle();
+        drop(writer);
+        drop(writer_task);
+
+        let state = AppState {
+            db,
+            writer: None,
+            controller: None,
+            api_write_token: None,
+            forecasts: None,
+            builder: Arc::new(BuilderConfig {
+                home: tmp.path().to_path_buf(),
+                policy: tmp.path().join("missing-policy.toml"),
+                units: Units::Fixed {
+                    states: HashMap::new(),
+                    memory: HashMap::new(),
+                },
+                host: Some(Host {
+                    cores: 4,
+                    mem_total_gb: 16,
+                }),
+                now: Some(1_700_000_000.0),
+                allowed_hosts: vec![],
+                paseo_url: None,
+                paseo_cgroup: None,
+            }),
+            logs_dir: None,
+            bundled_benchmarks: None,
+            projects_file: None,
+            fallback_registry: ProjectRegistry::default(),
+            limits: Limits::default(),
+            live_environments: vec![],
+            allowed_hosts: vec![],
+            paseo_url: None,
+            host_alias: None,
+            public_url: None,
+            fleet: None,
+            fixed_now: None,
+            metrics: Arc::new(ServerMetrics::default()),
+        };
+
+        let (live_tx, live_rx) = broadcast::channel::<()>(1);
+        let render_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&render_calls);
+        let response = stream_fragments_with_rx(
+            state,
+            NavItem::Orders,
+            Duration::from_secs(60),
+            live_rx,
+            move |_| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(("<div>ok</div>".to_owned(), "fp-1".to_owned()))
+                }
+            },
+        );
+        let mut body = response.into_body();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("initial fragment arrives promptly");
+        assert!(first.is_some());
+
+        // Closing the broadcast sender must terminate the SSE task rather than busy-looping.
+        drop(live_tx);
+        let next = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("stream closes promptly after live_tx drop");
+        assert!(next.is_none());
+        assert_eq!(render_calls.load(Ordering::SeqCst), 1);
+    }
 }
