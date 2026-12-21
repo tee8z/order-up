@@ -19169,15 +19169,24 @@ async fn paseo_pr_actions_never_impersonate_an_approver() {
 
 #[tokio::test]
 async fn paseo_pr_actions_resume_requires_a_retained_draft_and_keeps_the_attempt() {
-    check_pr_resume(false).await;
+    check_pr_resume(false, "Invalid structured review: unknown field").await;
 }
 
 #[tokio::test]
 async fn paseo_pr_actions_resume_reports_a_fresh_finding_to_the_requesting_chat() {
-    check_pr_resume(true).await;
+    check_pr_resume(
+        true,
+        "Hosted review interrupted: worker pickup unconfirmed.",
+    )
+    .await;
 }
 
-async fn check_pr_resume(from_other_chat: bool) {
+#[tokio::test]
+async fn retry_of_legacy_paseo_envelope_requires_an_explicit_resume() {
+    check_pr_resume(true, "Invalid structured review: unknown field `agentId`").await;
+}
+
+async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
     let h = landing_harness("merge='review'", false).await;
     let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
     let branch = "order-up/retained";
@@ -19227,7 +19236,7 @@ async fn check_pr_resume(from_other_chat: bool) {
     h.db.record_run_event(RecordRunEventRequest {
         run_id: id.into(),
         stage: "needs_you".into(),
-        summary: "Invalid structured review: unknown field".into(),
+        summary: interruption.into(),
         stamp: None,
         notice: None,
         emit_outbox: false,
@@ -19260,6 +19269,20 @@ async fn check_pr_resume(from_other_chat: bool) {
     assert!(h.controller.handle_rpc(request.clone()).await.is_err());
     draft.is_cross_repository = Some(false);
     h.github.landing_prs.lock().unwrap().insert(77, draft);
+    let retry = json!({"action":"retry","run_id":id});
+    // A transport failure may leave the original worker active. A generic
+    // retry must never start a new coder or automatically repeat the review.
+    if from_other_chat {
+        let card =
+            h.db.read_handle()
+                .run_thread_snapshot(id, 0)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(!card.next_actions.iter().any(|action| action == "retry"));
+        let err = h.controller.handle_rpc(retry.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("resume_pr"), "{err}");
+    }
     let mut request = request;
     let expected_stage = if from_other_chat {
         request["_verified_paseo_origin"] = origin(&other_chat);
@@ -19276,7 +19299,12 @@ async fn check_pr_resume(from_other_chat: bool) {
     } else {
         "ready"
     };
-    let result = h.controller.handle_rpc(request.clone()).await.unwrap();
+    let action = if from_other_chat {
+        request.clone()
+    } else {
+        retry
+    };
+    let result = h.controller.handle_rpc(action).await.unwrap();
     assert_eq!(result["status"], "verification_queued");
     assert!(h.controller.handle_rpc(request).await.is_err());
     let (stage, summary) = run_until_stage(&h, id, expected_stage, 12).await;

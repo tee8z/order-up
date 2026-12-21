@@ -168,7 +168,25 @@ pub struct RunRow {
     pub order_id: Option<String>,
 }
 
+/// Stable prefix persisted in run summaries for hosted review transport failures.
+pub const REVIEW_INTERRUPTED: &str = "Hosted review interrupted: ";
+
 impl RunRow {
+    /// A draft without a verdict must keep its candidate on retry. The writer
+    /// separately verifies the quick check and the one-resume limit.
+    pub fn retained_review_interruption(&self) -> bool {
+        self.stage == "needs_you"
+            && self.pr_url.is_some()
+            && (self.summary.starts_with("Invalid structured review:")
+                || self.summary.starts_with(REVIEW_INTERRUPTED))
+    }
+
+    pub fn review_pickup_uncertain(&self) -> bool {
+        self.summary.starts_with(REVIEW_INTERRUPTED)
+            // Older adapters reported a Paseo envelope as a schema error.
+            || self.summary.starts_with("Invalid structured review: unknown field `agentId`")
+    }
+
     pub fn effective_attempt(&self) -> i64 {
         if self.attempt == 0 {
             1

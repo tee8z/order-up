@@ -545,11 +545,20 @@ mode. They cannot act as an enrolled approver.
   by a merge refusal (a legacy `MERGE_FAILED` entry or an exhausted merge
   retry budget), the same request recovers it: see
   [Merge refusal recovery](#merge-refusal-recovery).
-- `resume_pr` can recheck a retained draft once after an invalid review
-  response. It requires a passing quick check and the same open draft,
-  branch, commit and target policy. Verification and independent review run
+- `resume_pr` can recheck a retained draft once after an invalid verdict
+  or an interrupted hosted review. It requires a passing quick check and
+  the same task, open draft, branch, commit and target policy. Verification and independent review run
   again on the same attempt. Changes requested during that review go back
   to the owner. A failed review verdict needs a separate decision.
+
+When a verdict fails schema validation, `retry` uses that same check on the
+draft. It never sends the retained draft back to the coder for this failure.
+If Paseo lost contact, pickup is uncertain, or the previous controller reported
+an unexpected `agentId`, check the original Buzz thread first.
+The worker could still be running. Use `resume_pr` with the original run ID
+and full commit only after ruling out an active review.
+If the one resume has already run, inspect the draft and worker history before
+deciding on a separate review.
 
 ### Follow a resumed pull request
 

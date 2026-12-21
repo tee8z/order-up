@@ -2163,6 +2163,84 @@ async fn watcher_reuses_only_its_background_workspace_across_runs() {
 }
 
 #[tokio::test]
+async fn hosted_review_distinguishes_paseo_errors_from_verdicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("review.json");
+    std::fs::write(
+        &schema_path,
+        verdict_schema_with_decisions(&[], false).to_string(),
+    )
+    .unwrap();
+    let req = LaunchReviewRequest {
+        run_id: Uuid::new_v4(),
+        session: Uuid::new_v4(),
+        role: "review".into(),
+        head: "a".repeat(40),
+        provider: "helper".into(),
+        model: "buzz".into(),
+        mode: String::new(),
+        cwd: dir.path().into(),
+        prompt: "Review diff".into(),
+        title: "review".into(),
+        schema_path,
+        wait_timeout: "5m".into(),
+        extra_env: vec![],
+        workspace_id: Some("wks_review".into()),
+    };
+    let id = Uuid::new_v4();
+    let verdict = "```order-up-review\n{\"verdict\":\"pass\"}\n```";
+    let client = |output: &str, agent: Uuid, text: &str| {
+        let runner = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(json!({"agentId":id,"output":output}).to_string()),
+            MockCommandRunner::ok_stdout(
+                json!({"agentId":agent,"items":[
+                    {"type":"assistant_message","text":text}
+                ]})
+                .to_string(),
+            ),
+        ]);
+        PaseoCliClient::new(runner, PaseoConfig::hosted("/tmp/home"))
+    };
+    for (output, text) in [
+        (
+            "[System Error] Worker pickup unconfirmed after 180s. private detail",
+            verdict,
+        ),
+        (
+            "",
+            "[System Error] worker did not pick up the prompt within 180s. private detail",
+        ),
+    ] {
+        let err = client(output, id, text)
+            .launch_structured_review(&req)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AdapterError::Unavailable { .. }));
+        assert!(err.to_string().contains("worker pickup unconfirmed"));
+        assert!(!err.to_string().contains("private detail"));
+    }
+    for (agent, text) in [(id, "no verdict"), (Uuid::new_v4(), verdict)] {
+        let err = client("", agent, text)
+            .launch_structured_review(&req)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Hosted review interrupted:"),
+            "{err}"
+        );
+    }
+    for (output, text) in [(verdict, ""), ("", verdict)] {
+        assert_eq!(
+            client(output, id, text)
+                .launch_structured_review(&req)
+                .await
+                .unwrap(),
+            json!({"verdict":"pass"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn structured_review_and_turn_use_background_workspaces_and_queries() {
     let dir = tempfile::tempdir().unwrap();
     let schema_path = dir.path().join("review.json");

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use order_up_core::assumptions::{parse_assumptions, Assumption, MAX_ASSUMPTIONS};
+use order_up_core::model::REVIEW_INTERRUPTED;
 pub use order_up_core::usage::{SessionChurnStats, SessionUsage};
 use order_up_core::usage::{EFFICIENCY_CATEGORIES, EFFICIENCY_IMPACTS, EFFICIENCY_RATINGS};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -1888,6 +1889,41 @@ pub fn parse_remote_coder_from_logs(items: &[Value]) -> crate::buzz::CoderThread
     crate::buzz::parse_coder_reply(&events, ASSISTANT_KEY)
 }
 
+// Only expose known diagnostics. A worker error may include private prompt text.
+fn review_system_error(text: &str) -> Option<AdapterError> {
+    let message = text
+        .trim_start()
+        .strip_prefix("[System Error]")?
+        .trim_start();
+    let reason = if message.starts_with("worker did not pick up the prompt")
+        || message.starts_with("Worker pickup unconfirmed")
+    {
+        "worker pickup unconfirmed. Check the Buzz thread before resuming this draft."
+    } else if message.starts_with("lost contact with the agent") {
+        "lost contact with the reviewer. Check the Buzz thread before resuming this draft."
+    } else {
+        "Paseo reported a worker error. Check the review session before resuming."
+    };
+    Some(AdapterError::unavailable(format!(
+        "{REVIEW_INTERRUPTED}{reason}"
+    )))
+}
+
+fn remote_review_result(items: &[Value]) -> AdapterResult<Value> {
+    if let Some(err) = items
+        .iter()
+        .rev()
+        .find(|item| item["type"] == "assistant_message")
+        .and_then(|item| item["text"].as_str())
+        .and_then(review_system_error)
+    {
+        return Err(err);
+    }
+    parse_remote_review_from_logs(items).ok_or_else(|| AdapterError::malformed(
+        format!("{REVIEW_INTERRUPTED}no attributable structured verdict. Check the review session before resuming.")
+    ))
+}
+
 /// Parse remote structured review verdict (`order-up-review` fenced JSON) from
 /// Paseo `assistant_message` timeline items.
 pub fn parse_remote_review_from_logs(items: &[Value]) -> Option<Value> {
@@ -2655,16 +2691,10 @@ impl Paseo for PaseoCliClient {
             }
             match recover_verdict(&logs.items, &query.prompt, &query.browser_criteria) {
                 Ok(verdict) => recovered = Some(verdict),
-                Err(_) if self.config.remote_mode => {
-                    if let Some(verdict) = parse_remote_review_from_logs(&logs.items) {
-                        recovered = Some(verdict);
-                    } else {
-                        return Ok(Some(ObservedSession::Conflict(
-                            "The finished remote reviewer has no attributable structured verdict"
-                                .into(),
-                        )));
-                    }
-                }
+                Err(_) if self.config.remote_mode => match remote_review_result(&logs.items) {
+                    Ok(verdict) => recovered = Some(verdict),
+                    Err(err) => return Ok(Some(ObservedSession::Conflict(err.to_string()))),
+                },
                 Err(_) => {
                     return Ok(Some(ObservedSession::Conflict(
                         "The finished reviewer has no attributable structured verdict".into(),
@@ -3031,30 +3061,42 @@ impl Paseo for PaseoCliClient {
             .unwrap_or_else(|| Duration::from_secs(16 * 60))
             .max(Duration::from_secs(16 * 60));
         let raw = self.invoke(args, cmd_timeout).await?;
-        if self.config.remote_mode {
-            if let Some(text) = raw
-                .get("output")
-                .or_else(|| raw.get("text"))
-                .or_else(|| raw.get("result"))
-                .and_then(Value::as_str)
-            {
-                if let Some(verdict) =
-                    crate::buzz::extract_fenced_json(text, crate::buzz::REVIEW_RESULT_FENCE)
-                {
-                    return Ok(verdict);
-                }
+        if !self.config.remote_mode
+            || (raw.get("agentId").is_none() && raw.get("verdict").is_some())
+        {
+            return Ok(raw);
+        }
+        for text in ["output", "text", "result"]
+            .iter()
+            .filter_map(|key| raw[*key].as_str())
+        {
+            if let Some(err) = review_system_error(text) {
+                return Err(err);
             }
-            if let Some(id_str) = raw.get("agentId").and_then(Value::as_str) {
-                if let Ok(agent_id) = Uuid::parse_str(id_str) {
-                    if let Ok(logs) = self.agent_logs(agent_id, 50).await {
-                        if let Some(verdict) = parse_remote_review_from_logs(&logs.items) {
-                            return Ok(verdict);
-                        }
-                    }
-                }
+            if let Some(verdict) =
+                crate::buzz::extract_fenced_json(text, crate::buzz::REVIEW_RESULT_FENCE)
+            {
+                return Ok(verdict);
             }
         }
-        Ok(raw)
+        // The CLI envelope is transport metadata, never a review verdict.
+        let agent_id = raw["agentId"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(|| {
+                AdapterError::malformed(format!(
+                    "{REVIEW_INTERRUPTED}missing verdict and reviewer identity."
+                ))
+            })?;
+        let logs = self.agent_logs(agent_id, 50).await.map_err(|_| AdapterError::unavailable(
+            format!("{REVIEW_INTERRUPTED}could not read the reviewer timeline. Check the session before resuming.")
+        ))?;
+        if logs.agent_id.as_deref() != Some(agent_id.to_string().as_str()) {
+            return Err(AdapterError::malformed(format!(
+                "{REVIEW_INTERRUPTED}review timeline identity mismatch."
+            )));
+        }
+        remote_review_result(&logs.items)
     }
 
     async fn launch_builder_watcher(
