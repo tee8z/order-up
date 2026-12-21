@@ -5025,11 +5025,7 @@ impl Controller {
         let comments = self.deps.tracker.comments(issue.id, 50).await?;
         let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
         let enriched_issue = self.enrich_issue_json(&issue, true, &chats);
-        let all_runs = self.deps.db.read_handle().all_runs().await?;
-        let runs: Vec<_> = all_runs
-            .into_iter()
-            .filter(|r| r.issue_id == issue_id)
-            .collect();
+        let runs = self.deps.db.read_handle().runs_for_issue(issue_id).await?;
         let log = runs
             .first()
             .and_then(|r| {
@@ -7271,14 +7267,10 @@ impl Controller {
             .deps
             .db
             .read_handle()
-            .all_runs()
+            .latest_run_id_for_pr_url(&info.url)
             .await
             .ok()
-            .and_then(|runs| {
-                runs.into_iter()
-                    .find(|r| r.pr_url.as_deref() == Some(info.url.as_str()))
-                    .map(|r| r.id)
-            });
+            .flatten();
 
         let queued_by = request
             .get("queued_by")
