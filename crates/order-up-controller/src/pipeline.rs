@@ -671,15 +671,111 @@ const CODER_EVENT_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const CODER_PERIODIC_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
 /// Short backoff for a coder whose subscription is reserved by another thread.
 const SUBSCRIPTION_BUSY_COOLDOWN_SECS: u64 = 10 * 60;
+const MAX_ATTEMPT_POLL_TRACKER: usize = 4096;
 
-fn coder_event_poll_tracker() -> &'static Mutex<HashMap<(String, i64), Instant>> {
-    static TRACKER: OnceLock<Mutex<HashMap<(String, i64), Instant>>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(HashMap::new()))
+/// Bounded, self-pruning poll throttle keyed by `(run_id, attempt)`.
+/// Prunes expired timestamps and evicts the oldest entry FIFO at capacity so
+/// long-lived controllers never leak unbounded poll tracking state.
+#[derive(Debug)]
+struct AttemptPollTracker {
+    cap: usize,
+    entries: HashMap<(String, i64), Instant>,
+    order: std::collections::VecDeque<((String, i64), Instant)>,
 }
 
-fn coder_checkpoint_poll_tracker() -> &'static Mutex<HashMap<(String, i64), Instant>> {
-    static TRACKER: OnceLock<Mutex<HashMap<(String, i64), Instant>>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(HashMap::new()))
+impl AttemptPollTracker {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn record_with_prune(
+        &mut self,
+        key: (String, i64),
+        now: Instant,
+        prune_interval: Option<Duration>,
+    ) {
+        if let Some(interval) = prune_interval {
+            self.prune_expired(now, interval);
+        }
+        self.entries.insert(key.clone(), now);
+        self.order.push_back((key, now));
+        while self.entries.len() > self.cap {
+            let Some((oldest_key, oldest_ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&oldest_key) == Some(&oldest_ts) {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|(k, ts)| self.entries.get(k) == Some(ts));
+        }
+    }
+
+    /// Allow the first poll immediately, then throttle until `interval` elapses.
+    /// Expired entries are semantically identical to absent entries, so they are
+    /// pruned opportunistically.
+    fn allow_and_record(&mut self, key: (String, i64), now: Instant, interval: Duration) -> bool {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < interval)
+        {
+            return false;
+        }
+        self.record_with_prune(key, now, Some(interval));
+        true
+    }
+
+    /// Arm the timer on the first poll (returning `false`), then allow once
+    /// `interval` has elapsed and reset the timer.
+    ///
+    /// Never age-prunes armed entries at `interval`: a due entry means "fire
+    /// now", whereas an absent entry means "arm without firing". Entries are
+    /// removed explicitly when attempts end and bounded independently by `cap`.
+    fn arm_or_allow(&mut self, key: (String, i64), now: Instant, interval: Duration) -> bool {
+        match self.entries.get(&key) {
+            Some(prev) if now.saturating_duration_since(*prev) < interval => false,
+            Some(_) => {
+                self.record_with_prune(key, now, None);
+                true
+            }
+            None => {
+                self.record_with_prune(key, now, None);
+                false
+            }
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant, interval: Duration) {
+        while let Some((_, oldest_ts)) = self.order.front() {
+            if now.saturating_duration_since(*oldest_ts) < interval {
+                break;
+            }
+            let (oldest_key, oldest_ts) = self.order.pop_front().expect("checked front");
+            if self.entries.get(&oldest_key) == Some(&oldest_ts) {
+                self.entries.remove(&oldest_key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &(String, i64)) {
+        self.entries.remove(key);
+    }
+}
+
+fn coder_event_poll_tracker() -> &'static Mutex<AttemptPollTracker> {
+    static TRACKER: OnceLock<Mutex<AttemptPollTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER)))
+}
+
+fn coder_checkpoint_poll_tracker() -> &'static Mutex<AttemptPollTracker> {
+    static TRACKER: OnceLock<Mutex<AttemptPollTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER)))
 }
 
 /// Deterministic SHA-256 digest binding a verifier stage receipt to its exact
@@ -729,6 +825,14 @@ pub(crate) fn stage_receipt_extra(
         }
         None => base_extra.to_owned(),
     }
+}
+
+/// Explicit task kind dispatched by `step_queued_to_coding`.
+#[derive(Debug)]
+enum QueuedTaskKind {
+    StageRun,
+    ReadOnlyPrReview(order_up_core::lessons::PrReviewInputs),
+    Implement,
 }
 
 /// Shared dependencies injected into every pipeline worker step.
@@ -1161,13 +1265,9 @@ impl PipelineContext {
             let mut guard = coder_event_poll_tracker()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if let Some(prev) = guard.get(&key) {
-                if now.duration_since(*prev) < CODER_EVENT_POLL_INTERVAL {
-                    return;
-                }
+            if !guard.allow_and_record(key, Instant::now(), CODER_EVENT_POLL_INTERVAL) {
+                return;
             }
-            guard.insert(key, now);
         } else {
             let mut guard = coder_event_poll_tracker()
                 .lock()
@@ -1515,17 +1615,10 @@ impl PipelineContext {
             let mut guard = coder_checkpoint_poll_tracker()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if let Some(prev) = guard.get(&key) {
-                if now.duration_since(*prev) < CODER_PERIODIC_CHECKPOINT_INTERVAL {
-                    return;
-                }
-            } else {
-                // Start the 10-minute timer on the first running poll rather than immediately.
-                guard.insert(key, now);
+            // Start the 10-minute timer on the first running poll rather than immediately.
+            if !guard.arm_or_allow(key, Instant::now(), CODER_PERIODIC_CHECKPOINT_INTERVAL) {
                 return;
             }
-            guard.insert(key, now);
         }
         let _ = self
             .capture_checkpoint_best_effort(
@@ -1684,7 +1777,10 @@ impl PipelineContext {
             return false;
         }
         let patch_path = repo.join(".git").join("order-up-prior-revision.patch");
-        if std::fs::write(&patch_path, &diff_out.stdout).is_err() {
+        if tokio::fs::write(&patch_path, &diff_out.stdout)
+            .await
+            .is_err()
+        {
             return false;
         }
         let check_ok = run_checked(
@@ -1722,7 +1818,7 @@ impl PipelineContext {
         } else {
             false
         };
-        let _ = std::fs::remove_file(&patch_path);
+        let _ = tokio::fs::remove_file(&patch_path).await;
         applied
     }
 
@@ -1808,7 +1904,10 @@ impl PipelineContext {
             return false;
         }
         let patch_path = repo.join(".git").join("order-up-land-conflict.patch");
-        if std::fs::write(&patch_path, &diff_out.stdout).is_err() {
+        if tokio::fs::write(&patch_path, &diff_out.stdout)
+            .await
+            .is_err()
+        {
             return false;
         }
         // `git apply --3way` returns non-zero when conflict markers are written to the working
@@ -1848,7 +1947,7 @@ impl PipelineContext {
             .with_timeout(Duration::from_secs(15)),
         )
         .await;
-        let _ = std::fs::remove_file(&patch_path);
+        let _ = tokio::fs::remove_file(&patch_path).await;
         self.git
             .status_porcelain(repo)
             .await
@@ -2360,6 +2459,194 @@ impl PipelineContext {
         Ok(transitioned)
     }
 
+    /// Explicit task dispatch classification for `step_queued_to_coding`,
+    /// replacing nested `if !run.stage_id.is_empty()` / `if let Some(pr_review)`
+    /// branches with one upfront decision.
+    fn classify_queued_task(run: &RunRow) -> QueuedTaskKind {
+        if !run.stage_id.is_empty() {
+            QueuedTaskKind::StageRun
+        } else if let Some(pr_review) = pr_review_inputs(run.task_spec.as_deref()) {
+            QueuedTaskKind::ReadOnlyPrReview(pr_review)
+        } else {
+            QueuedTaskKind::Implement
+        }
+    }
+
+    /// Pre-launch crash-restart adoption: if the controller crashed mid-`preparing`
+    /// after recording `coding_sessions` and launching a Paseo worker, adopt that live
+    /// session directly into `coding` instead of wiping the checkout or starting a duplicate.
+    async fn try_adopt_existing_coding_session(&self, run: &RunRow, repo: &Path) -> Result<bool> {
+        let Some(existing) = self.db.coding_session(&run.id, run.attempt).await? else {
+            return Ok(false);
+        };
+        let Ok(existing_session_uuid) = Uuid::parse_str(&existing.session) else {
+            return Ok(false);
+        };
+        let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
+        let Ok(Some(ObservedSession::Found { id: agent_id, .. })) = self
+            .paseo
+            .find_coder(&FindSessionQuery {
+                run_id: run_uuid,
+                session: existing_session_uuid,
+                role: "implement".to_owned(),
+                provider: existing.provider.clone(),
+                model: existing.model.clone(),
+                expected_cwd: repo.to_path_buf(),
+                for_cleanup: false,
+            })
+            .await
+        else {
+            return Ok(false);
+        };
+        let saved_ws = self
+            .db
+            .read_handle()
+            .paseo_binding_for_run(&run.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| b.background_workspace_id);
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "implement".to_owned(),
+                session_uuid: existing.session.clone(),
+                agent_id: Some(agent_id.to_string()),
+                workspace_id: saved_ws,
+                provider: existing.provider.clone(),
+                model: existing.model.clone(),
+                status: "running".to_owned(),
+                outcome: None,
+            })
+            .await;
+        self.db
+            .mark_coding_started(
+                run.id.clone(),
+                run.attempt,
+                agent_id.to_string(),
+                RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "coding".to_owned(),
+                    summary: format!(
+                        "Adopted existing coding session on {} ({}) after restart.",
+                        existing.provider, existing.model
+                    ),
+                    stamp: None,
+                    notice: None,
+                    emit_outbox: true,
+                },
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Branch stage run (no coding agent): freeze head/tree, stage bundle, verify directly.
+    async fn prepare_stage_run(
+        &self,
+        effective_run: &RunRow,
+        repo: &Path,
+        base: &str,
+        policy: &order_up_policy::stages::StagePlan,
+    ) -> Result<()> {
+        if effective_run.stage_hash.as_deref() != Some(policy.hash.as_str()) {
+            bail!("Stage policy changed before stage run started.");
+        }
+        let tree = self.git.rev_parse(repo, "HEAD^{tree}").await?;
+        self.db
+            .update_run_fields(UpdateRunFieldsRequest {
+                run_id: effective_run.id.clone(),
+                head: Some(base.to_owned()),
+                tree: Some(tree),
+                ..Default::default()
+            })
+            .await?;
+        let bundle_name = format!(
+            "{}-{}-candidate.bundle",
+            effective_run.id, effective_run.attempt
+        );
+        self.git
+            .create_bundle_atomic(repo, &self.inputs_dir, &bundle_name)
+            .await?;
+        self.db
+            .record_run_event(RecordRunEventRequest {
+                run_id: effective_run.id.clone(),
+                stage: "verification_queued".to_owned(),
+                summary: format!("Stage `{}` prepared at `{base}`.", effective_run.stage_id),
+                stamp: None,
+                notice: None,
+                emit_outbox: false,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Read-only pull request review run (no coding agent, no branch push, no verification gate):
+    /// resolve the exact PR head commit, detach HEAD to it, and advance straight to `review_queued`.
+    async fn prepare_readonly_pr_review(
+        &self,
+        effective_run: &RunRow,
+        profile: &TargetProfile,
+        repo: &Path,
+        remote_url: &str,
+        base: &str,
+        pr_review: &order_up_core::lessons::PrReviewInputs,
+    ) -> Result<()> {
+        let pr_url_ref = pr_review.pr_url.clone().unwrap_or_else(|| {
+            format!(
+                "https://github.com/{}/pull/{}",
+                profile.repository, pr_review.pr_number
+            )
+        });
+        let viewed = self.github.view_pr(&pr_url_ref).await.with_context(|| {
+            format!(
+                "inspect pull request #{}: {}",
+                pr_review.pr_number, pr_url_ref
+            )
+        })?;
+        let fetched = self
+            .git
+            .for_target(profile)
+            .fetch_pull_request(repo, remote_url, pr_review.pr_number)
+            .await
+            .with_context(|| format!("fetch pull request #{} head ref", pr_review.pr_number))?;
+        if !viewed.head_ref_oid.is_empty() && fetched != viewed.head_ref_oid {
+            bail!(
+                "Pull request #{} head ref `{fetched}` does not match GitHub head `{}`.",
+                pr_review.pr_number,
+                viewed.head_ref_oid
+            );
+        }
+        self.git.checkout_detach(repo, &fetched).await?;
+        let tree = self.git.rev_parse(repo, "HEAD^{tree}").await?;
+        self.db
+            .update_run_fields(UpdateRunFieldsRequest {
+                run_id: effective_run.id.clone(),
+                base: Some(base.to_owned()),
+                head: Some(fetched.clone()),
+                tree: Some(tree),
+                pr_url: Some(viewed.url.clone()),
+                ..Default::default()
+            })
+            .await?;
+        self.db
+            .record_run_event(RecordRunEventRequest {
+                run_id: effective_run.id.clone(),
+                stage: "review_queued".to_owned(),
+                summary: format!(
+                    "Prepared PR #{} (`{}`) for read-only independent review.",
+                    pr_review.pr_number,
+                    &fetched[..fetched.len().min(8)]
+                ),
+                stamp: None,
+                notice: None,
+                emit_outbox: false,
+            })
+            .await?;
+        Ok(())
+    }
+
     /// `queued -> preparing -> coding` (or `verification_queued` for branch stage runs).
     async fn step_queued_to_coding(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
         let registry = self.config.load_registry();
@@ -2372,71 +2659,11 @@ impl PipelineContext {
         }
 
         let repo = self.run_work_dir(&run.id, run.attempt);
-        // Pre-launch crash-restart adoption: if the controller crashed mid-`preparing`
-        // after recording `coding_sessions` and launching a Paseo worker, adopt that live
-        // session directly into `coding` instead of wiping the checkout or starting a duplicate.
-        if run.stage_id.is_empty() {
-            if let Some(existing) = self.db.coding_session(&run.id, run.attempt).await? {
-                if let Ok(existing_session_uuid) = Uuid::parse_str(&existing.session) {
-                    let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-                    if let Ok(Some(ObservedSession::Found { id: agent_id, .. })) = self
-                        .paseo
-                        .find_coder(&FindSessionQuery {
-                            run_id: run_uuid,
-                            session: existing_session_uuid,
-                            role: "implement".to_owned(),
-                            provider: existing.provider.clone(),
-                            model: existing.model.clone(),
-                            expected_cwd: repo.clone(),
-                            for_cleanup: false,
-                        })
-                        .await
-                    {
-                        let saved_ws = self
-                            .db
-                            .read_handle()
-                            .paseo_binding_for_run(&run.id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|b| b.background_workspace_id);
-                        let _ = self
-                            .db
-                            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                                run_id: run.id.clone(),
-                                attempt: run.attempt,
-                                role: "implement".to_owned(),
-                                session_uuid: existing.session.clone(),
-                                agent_id: Some(agent_id.to_string()),
-                                workspace_id: saved_ws,
-                                provider: existing.provider.clone(),
-                                model: existing.model.clone(),
-                                status: "running".to_owned(),
-                                outcome: None,
-                            })
-                            .await;
-                        self.db
-                            .mark_coding_started(
-                                run.id.clone(),
-                                run.attempt,
-                                agent_id.to_string(),
-                                RecordRunEventRequest {
-                                    run_id: run.id.clone(),
-                                    stage: "coding".to_owned(),
-                                    summary: format!(
-                                        "Adopted existing coding session on {} ({}) after restart.",
-                                        existing.provider, existing.model
-                                    ),
-                                    stamp: None,
-                                    notice: None,
-                                    emit_outbox: true,
-                                },
-                            )
-                            .await?;
-                        return Ok(());
-                    }
-                }
-            }
+        let task_kind = Self::classify_queued_task(run);
+        if !matches!(task_kind, QueuedTaskKind::StageRun)
+            && self.try_adopt_existing_coding_session(run, &repo).await?
+        {
+            return Ok(());
         }
 
         self.db
@@ -2450,8 +2677,8 @@ impl PipelineContext {
             })
             .await?;
 
-        if repo.exists() {
-            std::fs::remove_dir_all(&repo)?;
+        if tokio::fs::try_exists(&repo).await.unwrap_or(false) {
+            tokio::fs::remove_dir_all(&repo).await?;
         }
         let remote_url = self.remote_url(&run.target_id, profile);
         self.git
@@ -2510,106 +2737,30 @@ impl PipelineContext {
             .await?;
         // Adopt the PR branch and URL for the rest of preparation so the branch
         // name, worker prompt and open-PR revision grant all target the existing PR.
-        let adopted_run;
+        let effective_run_owned;
         let run = match &revision {
             Some(rev) => {
-                adopted_run = RunRow {
+                effective_run_owned = RunRow {
                     base: Some(run_base.clone()),
                     pr_url: Some(rev.pr_url.clone()),
                     published_branch: Some(rev.head_branch.clone()),
                     ..run.clone()
                 };
-                &adopted_run
+                &effective_run_owned
             }
             None => run,
         };
 
-        // Branch stage run (no coding agent): freeze head/tree, stage bundle, verify directly.
-        if !run.stage_id.is_empty() {
-            if run.stage_hash.as_deref() != Some(policy.hash.as_str()) {
-                bail!("Stage policy changed before stage run started.");
+        match task_kind {
+            QueuedTaskKind::StageRun => {
+                return self.prepare_stage_run(run, &repo, &base, &policy).await;
             }
-            let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
-            self.db
-                .update_run_fields(UpdateRunFieldsRequest {
-                    run_id: run.id.clone(),
-                    head: Some(base.clone()),
-                    tree: Some(tree),
-                    ..Default::default()
-                })
-                .await?;
-            let bundle_name = format!("{}-{}-candidate.bundle", run.id, run.attempt);
-            self.git
-                .create_bundle_atomic(&repo, &self.inputs_dir, &bundle_name)
-                .await?;
-            self.db
-                .record_run_event(RecordRunEventRequest {
-                    run_id: run.id.clone(),
-                    stage: "verification_queued".to_owned(),
-                    summary: format!("Stage `{}` prepared at `{base}`.", run.stage_id),
-                    stamp: None,
-                    notice: None,
-                    emit_outbox: false,
-                })
-                .await?;
-            return Ok(());
-        }
-
-        // Read-only pull request review run (no coding agent, no branch push, no verification gate):
-        // resolve the exact PR head commit, detach HEAD to it, and advance straight to `review_queued`.
-        if let Some(pr_review) = pr_review_inputs(run.task_spec.as_deref()) {
-            let pr_url_ref = pr_review.pr_url.clone().unwrap_or_else(|| {
-                format!(
-                    "https://github.com/{}/pull/{}",
-                    profile.repository, pr_review.pr_number
-                )
-            });
-            let viewed = self.github.view_pr(&pr_url_ref).await.with_context(|| {
-                format!(
-                    "inspect pull request #{}: {}",
-                    pr_review.pr_number, pr_url_ref
-                )
-            })?;
-            let fetched = self
-                .git
-                .for_target(profile)
-                .fetch_pull_request(&repo, &remote_url, pr_review.pr_number)
-                .await
-                .with_context(|| format!("fetch pull request #{} head ref", pr_review.pr_number))?;
-            if !viewed.head_ref_oid.is_empty() && fetched != viewed.head_ref_oid {
-                bail!(
-                    "Pull request #{} head ref `{fetched}` does not match GitHub head `{}`.",
-                    pr_review.pr_number,
-                    viewed.head_ref_oid
-                );
+            QueuedTaskKind::ReadOnlyPrReview(ref pr_review) => {
+                return self
+                    .prepare_readonly_pr_review(run, profile, &repo, &remote_url, &base, pr_review)
+                    .await;
             }
-            self.git.checkout_detach(&repo, &fetched).await?;
-            let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
-            self.db
-                .update_run_fields(UpdateRunFieldsRequest {
-                    run_id: run.id.clone(),
-                    base: Some(base.clone()),
-                    head: Some(fetched.clone()),
-                    tree: Some(tree),
-                    pr_url: Some(viewed.url.clone()),
-                    ..Default::default()
-                })
-                .await?;
-            self.db
-                .record_run_event(RecordRunEventRequest {
-                    run_id: run.id.clone(),
-                    stage: "review_queued".to_owned(),
-                    summary: format!(
-                        "Prepared PR #{} (`{}`) for read-only independent review.",
-                        pr_review.pr_number,
-                        &fetched[..fetched.len().min(8)]
-                    ),
-                    stamp: None,
-                    notice: None,
-                    emit_outbox: false,
-                })
-                .await?;
-            return Ok(());
+            QueuedTaskKind::Implement => {}
         }
 
         // Implementation run: verify stage manifest declares a verification gate,
@@ -6908,13 +7059,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
         let owner_decisions_note = format_owner_decisions_section(&plan.owner_decisions, true);
         let schema_path = repo.join(".git").join("order-up-review-schema.json");
-        std::fs::write(
+        tokio::fs::write(
             &schema_path,
             serde_json::to_vec(&ordered_review_schema(&verdict_schema_with_decisions(
                 &[],
                 has_owner_decisions,
             )))?,
-        )?;
+        )
+        .await?;
 
         let mode = plan
             .policy
@@ -7126,7 +7278,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             "order-up-specialist-{}-schema.json",
                             assignment.lens.as_str()
                         ));
-                        let schema_write_error = std::fs::write(&sp_schema_path, &schema_bytes)
+                        let schema_write_error = tokio::fs::write(&sp_schema_path, &schema_bytes)
+                            .await
                             .err()
                             .map(|err| format!("Failed writing specialist schema: {err}"));
                         let sp_prompt = crate::review_fanout::specialist_review_prompt(
@@ -9599,7 +9752,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .join(&run.id)
                 .join("pr-body.md");
             if let Some(parent) = body_path.parent() {
-                std::fs::create_dir_all(parent)?;
+                tokio::fs::create_dir_all(parent).await?;
             }
             let body_text = self
                 .render_run_pr_body(
@@ -9612,7 +9765,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     evidence_unavailable,
                 )
                 .await;
-            std::fs::write(&body_path, body_text)?;
+            tokio::fs::write(&body_path, body_text).await?;
 
             // The draft API takes a branch name. A successful push does not
             // guarantee that it still points at the reviewed commit.
@@ -11243,5 +11396,58 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(!review_unit_triggers_early_escalation(
             &ReviewFanoutUnitOutput::Specialist(sp_err)
         ));
+    }
+
+    #[test]
+    fn attempt_poll_tracker_enforces_intervals_prunes_expired_and_bounds_capacity() {
+        let mut tracker = AttemptPollTracker::new(3);
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(60);
+
+        // `allow_and_record`: allows first poll immediately, throttles within interval.
+        assert!(tracker.allow_and_record(("r1".into(), 1), t0, interval));
+        assert!(!tracker.allow_and_record(
+            ("r1".into(), 1),
+            t0 + Duration::from_secs(10),
+            interval
+        ));
+        assert!(tracker.allow_and_record(("r2".into(), 1), t0 + Duration::from_secs(1), interval));
+        assert!(tracker.allow_and_record(("r3".into(), 1), t0 + Duration::from_secs(2), interval));
+        assert_eq!(tracker.entries.len(), 3);
+
+        // Inserting a 4th key evicts oldest (r1) while keeping r2 and r3 throttled.
+        assert!(tracker.allow_and_record(("r4".into(), 1), t0 + Duration::from_secs(3), interval));
+        assert_eq!(tracker.entries.len(), 3);
+        assert!(!tracker.allow_and_record(
+            ("r2".into(), 1),
+            t0 + Duration::from_secs(10),
+            interval
+        ));
+        assert!(tracker.allow_and_record(("r1".into(), 1), t0 + Duration::from_secs(10), interval));
+
+        // `arm_or_allow`: arms on first poll (false), fires once interval elapses (true).
+        let mut checkpoint = AttemptPollTracker::new(4);
+        assert!(!checkpoint.arm_or_allow(("c1".into(), 1), t0, interval));
+        assert!(!checkpoint.arm_or_allow(("c1".into(), 1), t0 + Duration::from_secs(59), interval));
+        assert!(checkpoint.arm_or_allow(("c1".into(), 1), t0 + Duration::from_secs(60), interval));
+        assert!(!checkpoint.arm_or_allow(("c1".into(), 1), t0 + Duration::from_secs(61), interval));
+
+        // Two-attempt checkpoint regression: firing attempt A when both A and B are
+        // due must NOT prune B before B is polled (otherwise B would re-arm and miss).
+        let mut two = AttemptPollTracker::new(4);
+        assert!(!two.arm_or_allow(("a".into(), 1), t0, interval));
+        assert!(!two.arm_or_allow(("b".into(), 1), t0, interval));
+        let due = t0 + interval;
+        assert!(
+            two.arm_or_allow(("a".into(), 1), due, interval),
+            "attempt A must fire when due"
+        );
+        assert!(
+            two.arm_or_allow(("b".into(), 1), due, interval),
+            "attempt B must still fire when polled after A"
+        );
+        // Subsequent immediate polls remain throttled until the next interval.
+        assert!(!two.arm_or_allow(("a".into(), 1), due + Duration::from_secs(1), interval));
+        assert!(!two.arm_or_allow(("b".into(), 1), due + Duration::from_secs(1), interval));
     }
 }
