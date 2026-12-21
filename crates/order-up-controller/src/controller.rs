@@ -43,7 +43,8 @@ use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRun
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
     rule_promotions, run_task_kind, skill_consolidate_lesson_ids, ConsolidationBrief,
-    BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK, PR_REVISE_TASK, REGRESSION_FIX_TASK,
+    SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::workstreams::PaseoDecisionChat;
 use order_up_core::{format_utc_seconds, OrderUpError};
@@ -5729,6 +5730,103 @@ impl Controller {
         Ok((outcome, identifier))
     }
 
+    /// Resolve `(pr_number, pr_url)` for a PR-targeted run from `pr_url` and/or
+    /// `pr_number`, requiring the PR to be in the target repository.
+    fn requested_pr_ref(
+        &self,
+        request: &Value,
+        target_id: &str,
+        label: &str,
+    ) -> Result<(u64, String)> {
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        let pr_url_raw = request
+            .get("pr_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pr_number_raw = request.get("pr_number").and_then(Value::as_u64);
+        if let Some(url) = pr_url_raw {
+            let (repo, num) = order_up_adapters::github::parse_pr_url(url)
+                .map_err(|err| anyhow!("Invalid pr_url for {label} run: {err}"))?;
+            if !repo.eq_ignore_ascii_case(&profile.repository) {
+                bail!(
+                    "pr_url repository `{repo}` does not match target `{target_id}` repository `{}`.",
+                    profile.repository
+                );
+            }
+            if let Some(explicit) = pr_number_raw {
+                if explicit != num {
+                    bail!("pr_number ({explicit}) does not match pr_url (#{num}).");
+                }
+            }
+            Ok((num, url.trim_end_matches('/').to_owned()))
+        } else if let Some(num) = pr_number_raw.filter(|&n| n > 0) {
+            Ok((
+                num,
+                format!("https://github.com/{}/pull/{num}", profile.repository),
+            ))
+        } else {
+            bail!("{label} runs require `pr_number` or `pr_url` for the target repository.");
+        }
+    }
+
+    /// Validate a `kind: "revise"` request against the live PR and build its
+    /// `pr-revise` task spec. The pipeline re-checks the PR before coding.
+    async fn revise_task_spec(&self, request: &Value, target_id: &str) -> Result<String> {
+        let hint = crate::pr_revise::FRESH_RUN_HINT;
+        let (pr_number, pr_url) = self
+            .requested_pr_ref(request, target_id, "Revise")
+            .map_err(|err| anyhow!("{err} {hint}"))?;
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        let info = self
+            .deps
+            .github
+            .inspect_pr_for_landing(&profile.repository, pr_number)
+            .await
+            .map_err(|err| anyhow!("Cannot inspect PR #{pr_number} for revision: {err}"))?;
+        crate::pr_revise::check_revisable_pr(
+            &info,
+            &profile.repository,
+            &profile.branch,
+            pr_number,
+        )
+        .map_err(|reason| anyhow!("Cannot revise {reason} {hint}"))?;
+        let active = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        if let Some(owner) = crate::pr_revise::conflicting_revision_owner(
+            &active,
+            None,
+            target_id,
+            &pr_url,
+            &info.head_ref_name,
+        ) {
+            bail!(
+                "Run {} (`{}`, stage {}) is already working on PR #{pr_number}. \
+                 Wait for it to reach pr_open or cancel it before queuing a revision.",
+                owner.identifier,
+                &owner.id[..owner.id.len().min(8)],
+                owner.stage
+            );
+        }
+        Ok(json!({
+            "inputs": {
+                "kind": PR_REVISE_TASK,
+                "pr_number": pr_number,
+                "pr_url": pr_url,
+                "head_branch": info.head_ref_name,
+                "queued_head": info.head_ref_oid,
+            }
+        })
+        .to_string())
+    }
+
     /// Direct trackerless intake for PA / orchestrator-submitted runs (`POST /api/v1/runs`
     /// or `action: "enqueue_run"`). Requires no Lific issue; runs enter `queued` directly
     /// with a unique synthetic negative `issue_id`.
@@ -5757,43 +5855,44 @@ impl Controller {
         let is_review_only = requested_kind.is_some_and(|k| {
             k.eq_ignore_ascii_case("review") || k.eq_ignore_ascii_case(PR_REVIEW_TASK)
         });
-        let task_spec = if is_review_only {
-            let registry = self.deps.config.load_registry();
-            let profile = registry
-                .targets
-                .get(&target_id)
-                .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
-            let pr_url_raw = request
-                .get("pr_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let pr_number_raw = request.get("pr_number").and_then(Value::as_u64);
-            let (pr_number, pr_url) = if let Some(url) = pr_url_raw {
-                let (repo, num) = order_up_adapters::github::parse_pr_url(url)
-                    .map_err(|err| anyhow!("Invalid pr_url for review-only run: {err}"))?;
-                if !repo.eq_ignore_ascii_case(&profile.repository) {
-                    bail!(
-                        "pr_url repository `{repo}` does not match target `{target_id}` repository `{}`.",
-                        profile.repository
-                    );
-                }
-                if let Some(explicit) = pr_number_raw {
-                    if explicit != num {
-                        bail!("pr_number ({explicit}) does not match pr_url (#{num}).");
-                    }
-                }
-                (num, url.to_owned())
-            } else if let Some(num) = pr_number_raw.filter(|&n| n > 0) {
-                (
-                    num,
-                    format!("https://github.com/{}/pull/{num}", profile.repository),
+        let is_revise = requested_kind.is_some_and(|k| {
+            k.eq_ignore_ascii_case("revise") || k.eq_ignore_ascii_case(PR_REVISE_TASK)
+        });
+        if let Some(ref origin) = verified_origin {
+            if let Some(existing) = self
+                .deps
+                .db
+                .read_handle()
+                .paseo_binding_by_submission(
+                    &origin.owner,
+                    &origin.server_id,
+                    &origin.conversation_agent_id,
+                    &origin.submission_id,
                 )
-            } else {
-                bail!(
-                    "Review-only runs require `pr_number` or `pr_url` for the target repository."
-                );
-            };
+                .await?
+            {
+                if let Some(run) = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .run_by_id(&existing.run_id)
+                    .await?
+                {
+                    return Ok(json!({
+                        "run_id": run.id,
+                        "identifier": run.identifier,
+                        "target_id": run.target_id,
+                        "stage": run.stage,
+                        "order_id": run.order_id,
+                        "deduplicated": true,
+                        "paseo_binding": existing,
+                        "message": "Submission already queued for this conversation.",
+                    }));
+                }
+            }
+        }
+        let task_spec = if is_review_only {
+            let (pr_number, pr_url) = self.requested_pr_ref(request, &target_id, "Review-only")?;
             Some(
                 json!({
                     "inputs": {
@@ -5804,6 +5903,8 @@ impl Controller {
                 })
                 .to_string(),
             )
+        } else if is_revise {
+            Some(self.revise_task_spec(request, &target_id).await?)
         } else {
             match request.get("task").filter(|v| !v.is_null()) {
                 Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
@@ -5812,12 +5913,15 @@ impl Controller {
         };
         let default_kind = if is_review_only {
             "review"
-        } else if task_spec.is_some() {
+        } else if task_spec.is_some() && !is_revise {
             "repair"
         } else {
             "refit"
         };
+        // A revision is ordinary implementation work on an existing PR, so it
+        // joins the default work-order kind rather than an unregistered "revise" kind.
         let attach_kind = requested_kind
+            .filter(|_| !is_revise)
             .map(ToOwned::to_owned)
             .or_else(|| Some(default_kind.to_owned()));
 

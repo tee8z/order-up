@@ -176,6 +176,7 @@ The explicit remote path leaves source branches intact and makes no forge API ca
 ## Review and approve
 
 Use a normal run or attach a coding session through `/api/v1/runs/attach`.
+To add commits to an open Order Up PR, queue a run with `kind: "revise"` and `pr_number`. See [Revise an existing Order Up PR](buzz-paseo.md#revise-an-existing-order-up-pr).
 For an explicit remote, a branch alone cannot enter the queue.
 The controller verifies the stored run, verification identity, coding assignment, review session, and effective verdict.
 Carried reviews do not qualify.

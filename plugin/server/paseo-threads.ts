@@ -687,27 +687,51 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** Description for `order_up_enqueue_run`; tells the assistant which run kind fits a request. */
+export const ENQUEUE_RUN_TOOL_DESCRIPTION =
+  "Submit work to Order Up bound to THIS Paseo conversation. Order Up runs coding, retries, verification and independent review in a background workspace and updates one live card in this chat. Pick the kind: " +
+  "(1) Normal run (omit kind): new work. Order Up starts from the current default branch and opens a new PR. " +
+  '(2) kind="revise" with pr_number or pr_url: for "update/revise/fix PR #N" requests on an existing Order Up PR (head branch order-up/*, same repository, open). Order Up starts from that PR\'s current head, adds commits to the same branch and updates the same PR; it never opens a second PR or force-pushes. It rejects closed PRs, forks, non-order-up branches and PRs another active run is still working on. If rejected, queue a normal run instead. ' +
+  '(3) kind="review" with pr_number or pr_url: read-only independent review of a PR; no code changes, no branch push, verdict reported back to this chat. ' +
+  "Reuse the same submission_id only when retrying after an uncertain/dropped response; omit submission_id for a fresh submission.";
+
+/** PR-targeted kinds need a PR reference; return a user-facing error when it is missing. */
+export function prTargetedKindError(input: { kind?: string; pr_number?: number; pr_url?: string }): string | null {
+  const kind = input.kind?.trim().toLowerCase();
+  const prTargeted = kind === "revise" || kind === "pr-revise" || kind === "review" || kind === "pr-review";
+  if (!prTargeted || input.pr_number || input.pr_url?.trim()) return null;
+  return `kind="${input.kind}" needs pr_number or pr_url for a pull request in the target repository.`;
+}
+
 function buildOrderUpAgentTools(
   reconciler: ReturnType<typeof createThreadReconciler>,
   env: NodeJS.ProcessEnv = process.env,
 ) {
   const enqueueTool = defineAgentTool({
     name: "order_up_enqueue_run",
-    description:
-      "Submit a scoped coding task or read-only PR review to Order Up bound to THIS Paseo conversation. For implementation work, Order Up runs coding, retries, and independent review in a background workspace. For reviewing an existing PR without making code changes, set kind=\"review\" and supply pr_number or pr_url — Order Up runs a read-only independent reviewer and reports the verdict back to this chat without expecting a pushed branch or commit SHA. Reuse the same submission_id only when retrying after an uncertain/dropped response; omit submission_id for a fresh submission.",
+    description: ENQUEUE_RUN_TOOL_DESCRIPTION,
     input: z.object({
       target_id: z.string().trim().min(1).max(128),
       title: z.string().trim().min(1).max(240),
       instructions: z.string().trim().min(20).max(65_536),
       identifier: z.string().trim().max(64).optional(),
-      kind: z.string().trim().max(64).optional(),
-      pr_number: z.number().int().positive().optional(),
-      pr_url: z.string().trim().min(1).max(512).optional(),
+      kind: z
+        .string()
+        .trim()
+        .max(64)
+        .optional()
+        .describe(
+          'Omit for a normal run off the default branch. "revise" continues an existing Order Up PR (order-up/* branch) with new commits; "review" runs a read-only review of a PR. Both need pr_number or pr_url.',
+        ),
+      pr_number: z.number().int().positive().optional().describe("Pull request number in the target repository (kind=revise or review)."),
+      pr_url: z.string().trim().min(1).max(512).optional().describe("Pull request URL in the target repository (kind=revise or review)."),
       submission_id: z.string().trim().min(8).max(128).optional(),
     }),
     async execute(input, { agent, paseo }) {
       reconciler.attach(paseo);
       stripAndRejectForbiddenKeys(input as unknown as Record<string, unknown>);
+      const prKindError = prTargetedKindError(input);
+      if (prKindError) return { isError: true, text: prKindError };
       const secret = await readOriginSecret(env);
       const identity = await readKitchenIdentity(env);
       const serverId = (await readLocalServerId(paseo, env)) ?? identity.serverId;

@@ -1386,6 +1386,26 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn paseo_binding_by_submission(
+        &self,
+        owner: &str,
+        paseo_server_id: &str,
+        conversation_agent_id: &str,
+        submission_id: &str,
+    ) -> Result<Option<crate::paseo_threads::RunPaseoBinding>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::lookup_binding_by_submission(
+            snap.conn(),
+            owner,
+            paseo_server_id,
+            conversation_agent_id,
+            submission_id,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
     pub async fn paseo_bindings_for_server(
         &self,
         paseo_server_id: Option<&str>,
