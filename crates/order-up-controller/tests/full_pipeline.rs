@@ -19244,6 +19244,9 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
     .await
     .unwrap();
     let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    let mut read_only = run.clone();
+    read_only.task_spec = Some(json!({"inputs":{"kind":"pr-review"}}).to_string());
+    assert!(!read_only.retained_review_interruption());
     assert_eq!(run.head.as_ref(), Some(&head));
     assert!(h.controller.handle_rpc(request.clone()).await.is_err());
     h.db.record_round(order_up_db::RecordRoundRequest {

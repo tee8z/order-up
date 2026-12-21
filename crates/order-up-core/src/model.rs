@@ -177,6 +177,8 @@ impl RunRow {
     pub fn retained_review_interruption(&self) -> bool {
         self.stage == "needs_you"
             && self.pr_url.is_some()
+            && crate::lessons::run_task_kind(self.task_spec.as_deref()).as_deref()
+                != Some(crate::lessons::PR_REVIEW_TASK)
             && (self.summary.starts_with("Invalid structured review:")
                 || self.summary.starts_with(REVIEW_INTERRUPTED))
     }

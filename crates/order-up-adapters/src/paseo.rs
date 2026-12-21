@@ -3060,7 +3060,20 @@ impl Paseo for PaseoCliClient {
             .map(|secs| Duration::from_secs(secs.saturating_add(60)))
             .unwrap_or_else(|| Duration::from_secs(16 * 60))
             .max(Duration::from_secs(16 * 60));
-        let raw = self.invoke(args, cmd_timeout).await?;
+        let raw = self.invoke(args, cmd_timeout).await.map_err(|err| {
+            if self.config.remote_mode {
+                AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}Paseo did not confirm completion. Check the review session before resuming."))
+            } else {
+                err
+            }
+        })?;
+        if self.config.remote_mode
+            && raw
+                .get("status")
+                .is_some_and(|s| s != "completed" && s != "idle")
+        {
+            return Err(AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}Paseo did not confirm completion. Check the review session before resuming.")));
+        }
         if !self.config.remote_mode
             || (raw.get("agentId").is_none() && raw.get("verdict").is_some())
         {

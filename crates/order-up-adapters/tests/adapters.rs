@@ -2189,6 +2189,27 @@ async fn hosted_review_distinguishes_paseo_errors_from_verdicts() {
     };
     let id = Uuid::new_v4();
     let verdict = "```order-up-review\n{\"verdict\":\"pass\"}\n```";
+    for result in [
+        MockCommandRunner::ok_stdout(
+            json!({"agentId":id,"status":"timeout","output": verdict}).to_string(),
+        ),
+        MockCommandRunner::ok_stdout(json!({"agentId":id,"status":"error"}).to_string()),
+        Err(AdapterError::unavailable("transport failure")),
+    ] {
+        let runner = MockCommandRunner::new(vec![
+            result,
+            MockCommandRunner::ok_stdout(
+                json!({"agentId":id,"items":[{"type":"assistant_message","text":verdict}]})
+                    .to_string(),
+            ),
+        ]);
+        let client = PaseoCliClient::new(runner, PaseoConfig::hosted("/tmp/home"));
+        let err = client.launch_structured_review(&req).await.unwrap_err();
+        assert!(
+            err.to_string().starts_with("Hosted review interrupted:"),
+            "{err}"
+        );
+    }
     let client = |output: &str, agent: Uuid, text: &str| {
         let runner = MockCommandRunner::new(vec![
             MockCommandRunner::ok_stdout(json!({"agentId":id,"output":output}).to_string()),
