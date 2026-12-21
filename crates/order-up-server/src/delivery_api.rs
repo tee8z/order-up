@@ -172,9 +172,9 @@ pub async fn delivery_times(
     match &req.kind {
         DeliveryRequestKind::Inbox(inbox) => {
             if let Some(issue_id) = inbox.issue_id {
-                match state.db.all_runs().await {
-                    Ok(all) => {
-                        for run in all.into_iter().filter(|r| r.issue_id == issue_id) {
+                match state.db.runs_for_issue(issue_id).await {
+                    Ok(runs) => {
+                        for run in runs {
                             issue_refs.insert(run.identifier);
                             if let Some(pr) = run.pr_url.as_deref().and_then(canonical_pr_url) {
                                 extra_pr_urls.insert(pr);

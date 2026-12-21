@@ -1027,6 +1027,28 @@ impl OrderUpReadDb {
         self.store.active_runs_in_stages(&mut conn, stages).await
     }
 
+    /// Return all runs belonging to `issue_id`, ordered newest-first.
+    pub async fn runs_for_issue(&self, issue_id: i64) -> Result<Vec<RunRow>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.runs_for_issue(&mut conn, issue_id).await
+    }
+
+    /// Return the newest run ID linked to `pr_url`, if any.
+    pub async fn latest_run_id_for_pr_url(&self, pr_url: &str) -> Result<Option<String>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.latest_run_id_for_pr_url(&mut conn, pr_url).await
+    }
+
     /// Delivery ledger for a set of issue refs (`delivery_times.py::read_ledger`).
     pub async fn delivery_ledger(
         &self,
@@ -1713,6 +1735,88 @@ mod active_runs_tests {
         ids.sort();
         assert_eq!(ids, vec!["run-pr-open", "run-ready"]);
         assert!(rdb.active_runs_in_stages(&[]).await.unwrap().is_empty());
+        rdb.close().await;
+    }
+
+    #[tokio::test]
+    async fn runs_for_issue_and_latest_run_id_for_pr_url_return_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("runs.sqlite3");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        crate::migrations::MIGRATOR.run(&pool).await.unwrap();
+
+        let seed = [
+            (
+                "run-old",
+                42i64,
+                "2026-01-01T00:00:00Z",
+                Some("https://github.com/example/repo/pull/7"),
+            ),
+            (
+                "run-new",
+                42i64,
+                "2026-01-02T00:00:00Z",
+                Some("https://github.com/example/repo/pull/7"),
+            ),
+            (
+                "run-new-tie",
+                42i64,
+                "2026-01-02T00:00:00Z",
+                Some("https://github.com/example/repo/pull/7"),
+            ),
+            (
+                "run-other",
+                99i64,
+                "2026-01-03T00:00:00Z",
+                Some("https://github.com/example/repo/pull/8"),
+            ),
+        ];
+        for (id, issue_id, created, pr_url) in seed {
+            sqlx::query(
+                "INSERT INTO runs \
+                 (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, \
+                  created, updated, summary, pr_url, cancel, target_id, profile_hash, stage_id, stage_hash) \
+                 VALUES (?, ?, ?, 'title', 'instr', 'fp', 'done', 1, ?, ?, '', ?, 0, 'order-up', 'ph', '', '')",
+            )
+            .bind(id)
+            .bind(issue_id)
+            .bind(format!("LAB-{issue_id}"))
+            .bind(created)
+            .bind(created)
+            .bind(pr_url)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let rdb = OrderUpReadDb::open(&db_path).await.unwrap();
+        let issue_runs: Vec<String> = rdb
+            .runs_for_issue(42)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(issue_runs, vec!["run-new-tie", "run-new", "run-old"]);
+        assert!(rdb.runs_for_issue(999).await.unwrap().is_empty());
+
+        assert_eq!(
+            rdb.latest_run_id_for_pr_url("https://github.com/example/repo/pull/7")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("run-new-tie")
+        );
+        assert_eq!(
+            rdb.latest_run_id_for_pr_url("https://github.com/example/repo/pull/999")
+                .await
+                .unwrap(),
+            None
+        );
         rdb.close().await;
     }
 }

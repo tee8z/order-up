@@ -762,6 +762,41 @@ impl OrderUpReadStore {
         rows.iter().map(Self::decode_run_row).collect()
     }
 
+    /// Return all runs belonging to `issue_id`, ordered newest-first.
+    pub async fn runs_for_issue(
+        &self,
+        conn: &mut SqliteConnection,
+        issue_id: i64,
+    ) -> Result<Vec<RunRow>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            run_columns!(),
+            " FROM runs WHERE issue_id = ? ORDER BY created DESC, rowid DESC"
+        ))
+        .bind(issue_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(Self::decode_run_row).collect()
+    }
+
+    /// Return the newest run ID linked to `pr_url`, if any.
+    pub async fn latest_run_id_for_pr_url(
+        &self,
+        conn: &mut SqliteConnection,
+        pr_url: &str,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT id FROM runs WHERE pr_url = ? ORDER BY created DESC, rowid DESC LIMIT 1",
+        )
+        .bind(pr_url)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        row.map(|r| r.try_get::<String, _>(0).map_err(db_err))
+            .transpose()
+    }
+
     pub async fn latest_run_per_issue(&self, conn: &mut SqliteConnection) -> Result<Vec<RunRow>> {
         let rows = sqlx::query(concat!(
             "SELECT ",
