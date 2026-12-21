@@ -84,6 +84,15 @@ impl OrderWriteError {
     }
 }
 
+/// Result returned by a caller-supplied coder selection closure inside
+/// [`OrderUpWriteDb::begin_coding_assignment_selecting`].
+pub struct CodingAssignmentSelection<T> {
+    pub model: (String, String),
+    pub session: RecordCodingSessionRequest,
+    pub round: RecordRoundRequest,
+    pub output: T,
+}
+
 /// Forward telemetry and publish a coalesced invalidation only after commit.
 /// Subscribers always reread authoritative state, including after missed updates.
 struct CommitObserver {
@@ -655,24 +664,41 @@ impl OrderUpWriteDb {
         &self,
         model: (String, String),
         session: RecordCodingSessionRequest,
-        mut round: RecordRoundRequest,
+        round: RecordRoundRequest,
     ) -> std::result::Result<i64, OrderWriteError> {
-        let stamp = format_utc_seconds(now);
-        if round.started.is_empty() {
-            round.started = stamp.clone();
-        }
-        if round.finished.is_none() {
-            round.finished = Some(stamp);
-        }
-        self.controller.remember_models(conn, &[model]).await?;
-        self.controller
-            .record_coding_session(conn, &session)
-            .await?;
-        let round_id = self.controller.record_round(conn, &round).await?;
-        self.controller
-            .record_start(conn, &session.run_id, now)
+        let round_id = self
+            .controller
+            .commit_coding_assignment(conn, model, &session, round, now)
             .await?;
         Ok(round_id)
+    }
+
+    /// Atomically queries currently occupied coder providers on the writer connection,
+    /// invokes `select` to pick an idle coder, and records model memory, coding session,
+    /// assignment round, and daily start inside one sole-writer transaction.
+    #[sole_writer::write(conn, now)]
+    pub async fn begin_coding_assignment_selecting<T, F>(
+        &self,
+        select: F,
+    ) -> std::result::Result<(i64, T), OrderWriteError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&[String]) -> order_up_core::Result<CodingAssignmentSelection<T>>
+            + Send
+            + 'static,
+    {
+        let busy = self.controller.occupied_coder_providers(conn).await?;
+        let CodingAssignmentSelection {
+            model,
+            session,
+            round,
+            output,
+        } = select(&busy)?;
+        let round_id = self
+            .controller
+            .commit_coding_assignment(conn, model, &session, round, now)
+            .await?;
+        Ok((round_id, output))
     }
 
     /// Atomically binds the launched Paseo agent ID onto the coding session and moves the
@@ -1560,13 +1586,6 @@ impl OrderUpWriteDb {
     ) -> order_up_core::Result<Vec<PendingCoderCleanupRow>> {
         self.controller
             .pending_coder_cleanups(self.db.readers())
-            .await
-    }
-
-    /// Providers assigned to current coding attempts or awaiting slot cleanup.
-    pub async fn occupied_coder_providers(&self) -> order_up_core::Result<Vec<String>> {
-        self.controller
-            .occupied_coder_providers(self.db.readers())
             .await
     }
 
@@ -2646,6 +2665,101 @@ mod tests {
         );
         // Ensure TARGET_REPOSITORIES_SETTING_KEY is populated.
         let _ = TARGET_REPOSITORIES_SETTING_KEY;
+
+        shutdown.cancel();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn begin_coding_assignment_selecting_observes_prior_assignment_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("runs.sqlite3");
+        let (wdb, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let handle = tokio::spawn(async move { writer.run(token).await });
+
+        let mut run_ids = Vec::new();
+        for idx in 1..=2 {
+            let inserted = wdb
+                .insert_run(InsertRunRequest {
+                    run_id: None,
+                    issue_id: idx,
+                    identifier: format!("SEL-{idx}"),
+                    title: format!("Concurrent run {idx}"),
+                    instructions: "Select an idle coder".to_owned(),
+                    fingerprint: format!("fp-sel-{idx}"),
+                    target_id: "order-up".to_owned(),
+                    profile_hash: "ph-sel".to_owned(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: "preparing".to_owned(),
+                    initial_summary: String::new(),
+                })
+                .await
+                .unwrap();
+            run_ids.push(inserted.run_id);
+        }
+
+        let assign = |db: OrderUpWriteDb, run_id: String| async move {
+            let (_round_id, chosen) = db
+                .begin_coding_assignment_selecting(move |busy| {
+                    let provider = if busy.iter().any(|p| p == "claude") {
+                        "codex".to_owned()
+                    } else {
+                        "claude".to_owned()
+                    };
+                    let model = if provider == "claude" {
+                        "claude-opus".to_owned()
+                    } else {
+                        "gpt-5.4".to_owned()
+                    };
+                    Ok(CodingAssignmentSelection {
+                        model: (provider.clone(), model.clone()),
+                        session: RecordCodingSessionRequest {
+                            run_id: run_id.clone(),
+                            attempt: 1,
+                            session: format!("sess-{run_id}"),
+                            base: "a".repeat(40),
+                            bundle: "/tmp/b".to_owned(),
+                            provider: provider.clone(),
+                            model,
+                            preferences_json: "{}".to_owned(),
+                            deadline_unix: 2_000_000_000.0,
+                            agent_id: None,
+                            coder_family: None,
+                        },
+                        round: RecordRoundRequest {
+                            run_id,
+                            attempt: 1,
+                            round: 1,
+                            kind: "coder_assignment".to_owned(),
+                            head: None,
+                            started: String::new(),
+                            finished: None,
+                            outcome: Some("assigned".to_owned()),
+                            detail: None,
+                            reviewer_provider: None,
+                        },
+                        output: provider,
+                    })
+                })
+                .await
+                .unwrap();
+            chosen
+        };
+
+        let (p1, p2) = tokio::join!(
+            assign(wdb.clone(), run_ids[0].clone()),
+            assign(wdb.clone(), run_ids[1].clone())
+        );
+        let mut chosen = vec![p1, p2];
+        chosen.sort();
+        assert_eq!(chosen, vec!["claude", "codex"]);
 
         shutdown.cancel();
         let _ = handle.await;

@@ -9,6 +9,7 @@
 //! Default off: nothing here is constructed unless the operator sets `land_dry_run`.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -84,30 +85,38 @@ impl Default for DryRunOptions {
 #[derive(Debug, Clone, Default)]
 pub struct DryRunLedger {
     events: Arc<Mutex<Vec<DryRunEvent>>>,
+    simulated_landings: Arc<AtomicUsize>,
 }
 
 impl DryRunLedger {
     fn push(&self, event: DryRunEvent) {
         tracing::info!(?event, "order-up land dry-run");
-        self.events.lock().expect("dry-run ledger").push(event);
+        let is_simulated_landing = matches!(event, DryRunEvent::SimulatedLanding { .. });
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        events.push(event);
+        if is_simulated_landing {
+            self.simulated_landings.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn events(&self) -> Vec<DryRunEvent> {
-        self.events.lock().expect("dry-run ledger").clone()
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn simulated_landings(&self) -> usize {
-        self.events()
-            .iter()
-            .filter(|e| matches!(e, DryRunEvent::SimulatedLanding { .. }))
-            .count()
+        self.simulated_landings.load(Ordering::Acquire)
     }
 
     pub fn refusals(&self) -> Vec<RefusalReason> {
-        self.events()
-            .into_iter()
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
             .filter_map(|e| match e {
-                DryRunEvent::Refused { reason, .. } => Some(reason),
+                DryRunEvent::Refused { reason, .. } => Some(*reason),
                 _ => None,
             })
             .collect()
@@ -123,9 +132,10 @@ pub struct LandingLockGuard {
 
 impl Drop for LandingLockGuard {
     fn drop(&mut self) {
-        if let Ok(mut held) = self.held.lock() {
-            held.remove(&self.repository);
-        }
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.repository);
     }
 }
 
@@ -154,7 +164,7 @@ impl DryRunGitHub {
     /// Take the repository landing lock, as a concurrent lander would hold it.
     pub fn try_hold_landing_lock(&self, repository: &str) -> Option<LandingLockGuard> {
         let key = repository.to_ascii_lowercase();
-        let mut held = self.locks.lock().expect("dry-run locks");
+        let mut held = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         held.insert(key.clone()).then(|| LandingLockGuard {
             held: Arc::clone(&self.locks),
             repository: key,
@@ -745,5 +755,41 @@ mod tests {
             .collect();
         assert_eq!(ops, ["set_commit_status", "comment_pr", "update_pr_base"]);
         assert_eq!(forge.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ledger_recovers_from_poison_and_tracks_atomic_simulated_landings() {
+        let forge = FakeForge::with(approved_pr());
+        let g = guard(&forge, DryRunOptions::default());
+        let ledger = g.ledger();
+        let poisoned_events = Arc::clone(&ledger.events);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_events.lock().unwrap();
+            panic!("poison ledger");
+        })
+        .join();
+        let poisoned_locks = Arc::clone(&g.locks);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_locks.lock().unwrap();
+            panic!("poison locks");
+        })
+        .join();
+
+        ledger.push(DryRunEvent::SimulatedLanding {
+            repository: "example/demo".into(),
+            number: 7,
+            head: HEAD.into(),
+            response_lost: false,
+        });
+        assert_eq!(ledger.simulated_landings(), 1);
+        assert_eq!(ledger.events().len(), 1);
+        assert!(ledger.refusals().is_empty());
+
+        let hold = g
+            .try_hold_landing_lock("example/demo")
+            .expect("poisoned lock map must recover");
+        assert!(g.try_hold_landing_lock("example/demo").is_none());
+        drop(hold);
+        assert!(g.try_hold_landing_lock("example/demo").is_some());
     }
 }

@@ -3701,7 +3701,10 @@ impl ControllerStore {
             .collect())
     }
 
-    pub async fn occupied_coder_providers(&self, pool: &sqlx::SqlitePool) -> Result<Vec<String>> {
+    pub(crate) async fn occupied_coder_providers(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<Vec<String>> {
         sqlx::query_scalar(
             "SELECT c.provider FROM coding_sessions c
              JOIN runs r ON r.id = c.run_id AND r.attempt = c.attempt
@@ -3710,9 +3713,31 @@ impl ControllerStore {
              SELECT p.provider FROM pending_coder_cleanup p
              WHERE NOT EXISTS (SELECT 1 FROM released_coder_slots s WHERE s.session = p.session)",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(db_err)
+    }
+
+    pub(crate) async fn commit_coding_assignment(
+        &self,
+        conn: &mut SqliteConnection,
+        model: (String, String),
+        session: &RecordCodingSessionRequest,
+        mut round: RecordRoundRequest,
+        now: OffsetDateTime,
+    ) -> Result<i64> {
+        let stamp = format_utc_seconds(now);
+        if round.started.is_empty() {
+            round.started = stamp.clone();
+        }
+        if round.finished.is_none() {
+            round.finished = Some(stamp);
+        }
+        self.remember_models(conn, &[model]).await?;
+        self.record_coding_session(conn, session).await?;
+        let round_id = self.record_round(conn, &round).await?;
+        self.record_start(conn, &session.run_id, now).await?;
+        Ok(round_id)
     }
 
     pub async fn coding_slots_used(&self, pool: &sqlx::SqlitePool) -> Result<usize> {

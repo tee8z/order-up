@@ -61,8 +61,6 @@ impl Controller {
             );
         }
 
-        // Serialize local description writers. GitHub's body PATCH has no expected-head parameter.
-        let _guard = self.draft_edit_lock.lock().await;
         let head = req_str(req, "head")?;
         let db = &self.deps.db;
         let run = db
@@ -104,6 +102,11 @@ impl Controller {
             return Ok(json!({"pr_url":url,"head":head,"body":body,
                 "body_sha256":format!("{:x}",Sha256::digest(body.as_bytes()))}));
         }
+        // Serialize local description writers per PR. GitHub's body PATCH has no expected-head parameter.
+        let _guard = self
+            .draft_edit_locks
+            .lock((repo.to_ascii_lowercase(), number))
+            .await;
         let cfg = &self.deps.config;
         ensure!(
             cfg.runtime != RuntimeMode::Remote

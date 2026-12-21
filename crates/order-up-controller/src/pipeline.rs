@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -208,6 +208,44 @@ enum ReviewFanoutUnitOutput {
     Specialist(crate::review_fanout::SpecialistOutcome),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ReviewSessionTerminal {
+    None = 0,
+    Done = 1,
+    Failed = 2,
+    Cancelled = 3,
+}
+
+impl ReviewSessionTerminal {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Done,
+            2 => Self::Failed,
+            3 => Self::Cancelled,
+            _ => Self::None,
+        }
+    }
+
+    fn from_status(status: &str) -> Self {
+        match status {
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::None,
+        }
+    }
+
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Done => Some("done"),
+            Self::Failed => Some("failed"),
+            Self::Cancelled => Some("cancelled"),
+        }
+    }
+}
+
 struct ReviewUnitTracker<'a> {
     paseo: &'a dyn Paseo,
     db: &'a OrderUpWriteDb,
@@ -220,7 +258,7 @@ struct ReviewUnitTracker<'a> {
     provider: &'a str,
     model: &'a str,
     sibling_cancel: &'a CancellationToken,
-    session_states: &'a Mutex<BTreeMap<Uuid, &'static str>>,
+    session_state: &'a AtomicU8,
 }
 
 impl ReviewUnitTracker<'_> {
@@ -247,10 +285,8 @@ impl ReviewUnitTracker<'_> {
             "sibling_cancelled",
         )
         .await;
-        self.session_states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(self.session, "cancelled");
+        self.session_state
+            .store(ReviewSessionTerminal::Cancelled as u8, Ordering::Release);
         crate::fanout::UnitOutcome::Cancelled
     }
 
@@ -275,10 +311,10 @@ impl ReviewUnitTracker<'_> {
                 outcome: outcome.map(ToOwned::to_owned),
             })
             .await;
-        self.session_states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(self.session, status);
+        self.session_state.store(
+            ReviewSessionTerminal::from_status(status) as u8,
+            Ordering::Release,
+        );
     }
 }
 
@@ -1037,13 +1073,65 @@ const SUBSCRIPTION_BUSY_COOLDOWN_SECS: u64 = 10 * 60;
 const MAX_ATTEMPT_POLL_TRACKER: usize = 4096;
 
 /// Bounded, self-pruning poll throttle keyed by `(run_id, attempt)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AttemptPollKey {
+    run_id: Arc<str>,
+    attempt: i64,
+}
+
+trait AttemptKeyLookup {
+    fn run_id(&self) -> &str;
+    fn attempt(&self) -> i64;
+}
+
+impl AttemptKeyLookup for AttemptPollKey {
+    fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    fn attempt(&self) -> i64 {
+        self.attempt
+    }
+}
+
+impl AttemptKeyLookup for (&str, i64) {
+    fn run_id(&self) -> &str {
+        self.0
+    }
+
+    fn attempt(&self) -> i64 {
+        self.1
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn AttemptKeyLookup + 'a> for AttemptPollKey {
+    fn borrow(&self) -> &(dyn AttemptKeyLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn AttemptKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.attempt() == other.attempt() && self.run_id() == other.run_id()
+    }
+}
+
+impl Eq for dyn AttemptKeyLookup + '_ {}
+
+impl std::hash::Hash for dyn AttemptKeyLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.run_id().hash(state);
+        self.attempt().hash(state);
+    }
+}
+
 /// Prunes expired timestamps and evicts the oldest entry FIFO at capacity so
 /// long-lived controllers never leak unbounded poll tracking state.
 #[derive(Debug)]
 struct AttemptPollTracker {
     cap: usize,
-    entries: HashMap<(String, i64), Instant>,
-    order: std::collections::VecDeque<((String, i64), Instant)>,
+    entries: HashMap<AttemptPollKey, Instant>,
+    order: std::collections::VecDeque<(AttemptPollKey, Instant)>,
 }
 
 impl AttemptPollTracker {
@@ -1055,15 +1143,33 @@ impl AttemptPollTracker {
         }
     }
 
+    fn get(&self, run_id: &str, attempt: i64) -> Option<&Instant> {
+        let pair = (run_id, attempt);
+        let lookup: &dyn AttemptKeyLookup = &pair;
+        self.entries.get(lookup)
+    }
+
     fn record_with_prune(
         &mut self,
-        key: (String, i64),
+        run_id: &str,
+        attempt: i64,
         now: Instant,
         prune_interval: Option<Duration>,
     ) {
         if let Some(interval) = prune_interval {
             self.prune_expired(now, interval);
         }
+        let key = {
+            let pair = (run_id, attempt);
+            let lookup: &dyn AttemptKeyLookup = &pair;
+            match self.entries.get_key_value(lookup) {
+                Some((existing, _)) => existing.clone(),
+                None => AttemptPollKey {
+                    run_id: Arc::from(run_id),
+                    attempt,
+                },
+            }
+        };
         self.entries.insert(key.clone(), now);
         self.order.push_back((key, now));
         while self.entries.len() > self.cap {
@@ -1082,15 +1188,20 @@ impl AttemptPollTracker {
     /// Allow the first poll immediately, then throttle until `interval` elapses.
     /// Expired entries are semantically identical to absent entries, so they are
     /// pruned opportunistically.
-    fn allow_and_record(&mut self, key: (String, i64), now: Instant, interval: Duration) -> bool {
+    fn allow_and_record(
+        &mut self,
+        run_id: &str,
+        attempt: i64,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
         if self
-            .entries
-            .get(&key)
+            .get(run_id, attempt)
             .is_some_and(|prev| now.saturating_duration_since(*prev) < interval)
         {
             return false;
         }
-        self.record_with_prune(key, now, Some(interval));
+        self.record_with_prune(run_id, attempt, now, Some(interval));
         true
     }
 
@@ -1100,15 +1211,21 @@ impl AttemptPollTracker {
     /// Never age-prunes armed entries at `interval`: a due entry means "fire
     /// now", whereas an absent entry means "arm without firing". Entries are
     /// removed explicitly when attempts end and bounded independently by `cap`.
-    fn arm_or_allow(&mut self, key: (String, i64), now: Instant, interval: Duration) -> bool {
-        match self.entries.get(&key) {
+    fn arm_or_allow(
+        &mut self,
+        run_id: &str,
+        attempt: i64,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        match self.get(run_id, attempt) {
             Some(prev) if now.saturating_duration_since(*prev) < interval => false,
             Some(_) => {
-                self.record_with_prune(key, now, None);
+                self.record_with_prune(run_id, attempt, now, None);
                 true
             }
             None => {
-                self.record_with_prune(key, now, None);
+                self.record_with_prune(run_id, attempt, now, None);
                 false
             }
         }
@@ -1126,19 +1243,33 @@ impl AttemptPollTracker {
         }
     }
 
-    fn remove(&mut self, key: &(String, i64)) {
-        self.entries.remove(key);
+    fn remove(&mut self, run_id: &str, attempt: i64) {
+        let pair = (run_id, attempt);
+        let lookup: &dyn AttemptKeyLookup = &pair;
+        self.entries.remove(lookup);
     }
 }
 
-fn coder_event_poll_tracker() -> &'static Mutex<AttemptPollTracker> {
-    static TRACKER: OnceLock<Mutex<AttemptPollTracker>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER)))
+/// Per-controller attempt poll throttling shared across pipeline workers,
+/// consolidating coder event ingestion and periodic checkpoint cadence under one lock.
+#[derive(Debug)]
+pub(crate) struct CoderPollTrackers {
+    events: AttemptPollTracker,
+    checkpoints: AttemptPollTracker,
 }
 
-fn coder_checkpoint_poll_tracker() -> &'static Mutex<AttemptPollTracker> {
-    static TRACKER: OnceLock<Mutex<AttemptPollTracker>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER)))
+impl CoderPollTrackers {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER),
+            checkpoints: AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER),
+        }
+    }
+
+    fn remove_attempt(&mut self, run_id: &str, attempt: i64) {
+        self.checkpoints.remove(run_id, attempt);
+        self.events.remove(run_id, attempt);
+    }
 }
 
 /// Deterministic SHA-256 digest binding a verifier stage receipt to its exact
@@ -1201,8 +1332,8 @@ enum QueuedTaskKind {
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
-    pub(crate) draft_edit_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) hosted_assignment_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) draft_edit_locks: Arc<crate::controller::KeyedAsyncLocks<(String, u64)>>,
+    pub(crate) coder_poll_trackers: Arc<Mutex<CoderPollTrackers>>,
     pub(crate) review_authority:
         Option<Arc<dyn crate::controller::buzz_intake::hosted::review::ReviewAuthority>>,
     pub config: ControllerConfig,
@@ -1624,19 +1755,25 @@ impl PipelineContext {
         agent_id: Uuid,
         force: bool,
     ) {
-        let key = (run.id.clone(), run.attempt);
         if !force {
-            let mut guard = coder_event_poll_tracker()
+            let mut guard = self
+                .coder_poll_trackers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !guard.allow_and_record(key, Instant::now(), CODER_EVENT_POLL_INTERVAL) {
+            if !guard.events.allow_and_record(
+                &run.id,
+                run.attempt,
+                Instant::now(),
+                CODER_EVENT_POLL_INTERVAL,
+            ) {
                 return;
             }
         } else {
-            let mut guard = coder_event_poll_tracker()
+            self.coder_poll_trackers
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.remove(&key);
+                .unwrap_or_else(|e| e.into_inner())
+                .events
+                .remove(&run.id, run.attempt);
         }
 
         let tail = if force { 200 } else { 100 };
@@ -1919,14 +2056,10 @@ impl PipelineContext {
             return Ok(false);
         }
 
-        coder_checkpoint_poll_tracker()
+        self.coder_poll_trackers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(run.id.clone(), run.attempt));
-        coder_event_poll_tracker()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(run.id.clone(), run.attempt));
+            .remove_attempt(&run.id, run.attempt);
 
         if let Err(err) = self.paseo.stop_agent(agent_id).await {
             tracing::warn!(
@@ -1974,13 +2107,18 @@ impl PipelineContext {
         if self.is_remote_runtime() {
             return;
         }
-        let key = (run.id.clone(), run.attempt);
         {
-            let mut guard = coder_checkpoint_poll_tracker()
+            let mut guard = self
+                .coder_poll_trackers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             // Start the 10-minute timer on the first running poll rather than immediately.
-            if !guard.arm_or_allow(key, Instant::now(), CODER_PERIODIC_CHECKPOINT_INTERVAL) {
+            if !guard.checkpoints.arm_or_allow(
+                &run.id,
+                run.attempt,
+                Instant::now(),
+                CODER_PERIODIC_CHECKPOINT_INTERVAL,
+            ) {
                 return;
             }
         }
@@ -3146,12 +3284,13 @@ impl PipelineContext {
         let now_unix = now.unix_timestamp() as f64;
         let available = self.available_providers().await?;
         let cooldowns = self.active_cooldowns(&agent_policy, now_unix).await;
-        let mut actor = agent_policy.select_coder(&prefs, &available, &cooldowns)?;
+        let actor = agent_policy.select_coder(&prefs, &available, &cooldowns)?;
         // Concurrent checkouts can finish together. Keep the occupancy read and
-        // assignment write together, leaving Paseo calls outside the lock.
+        // assignment write atomic inside one sole-writer transaction, leaving
+        // Paseo calls outside the DB transaction.
         let hosted =
             self.is_remote_runtime() && agent_policy.adapter_name(&actor.provider) == "paseo-buzz";
-        // Read external occupancy outside the assignment lock. This is only
+        // Read external occupancy outside the transaction. This is only
         // a preference and never authorizes a launch.
         let claude_active = if hosted && self.config.job_events.is_some() && prefs.coder.is_none() {
             match &self.sandbox_control {
@@ -3161,66 +3300,117 @@ impl PipelineContext {
         } else {
             false
         };
-        let assignment_guard = if hosted {
-            Some(self.hosted_assignment_lock.lock().await)
-        } else {
-            None
-        };
-        if hosted && prefs.coder.is_none() {
-            let busy = self.db.occupied_coder_providers().await?;
-            actor = agent_policy.prefer_idle_coder(
-                actor,
-                &prefs,
-                &available,
-                &cooldowns,
-                &busy,
-                claude_active,
-            );
-        }
 
         let session_uuid = Uuid::new_v4();
         let deadline_unix = now_unix + order_up_db::harness::CODING_WINDOW_SECONDS as f64;
-        let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
+        let preferences_json = serde_json::to_string(&prefs)?;
+        let bundle_str = bundle_path.to_string_lossy().into_owned();
+        let session_str = session_uuid.to_string();
 
-        let assignment_detail = json!({
-            "assignment_version": 1,
-            "role": "implement",
-            "coder": { "provider": actor.provider, "model": actor.model },
-            "session": session_uuid.to_string(),
-            "coder_family": coder_family,
-        });
-        self.db
-            .begin_coding_assignment(
-                (actor.provider.clone(), actor.model.clone()),
-                RecordCodingSessionRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    session: session_uuid.to_string(),
-                    base: base.clone(),
-                    bundle: bundle_path.to_string_lossy().into_owned(),
-                    provider: actor.provider.clone(),
-                    model: actor.model.clone(),
-                    preferences_json: serde_json::to_string(&prefs)?,
-                    deadline_unix,
-                    agent_id: None,
-                    coder_family: coder_family.clone(),
-                },
-                RecordRoundRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    round: 1,
-                    kind: "coder_assignment".to_owned(),
-                    head: None,
-                    started: String::new(),
-                    finished: None,
-                    outcome: Some("assigned".to_owned()),
-                    detail: Some(serde_json::to_string(&assignment_detail)?),
-                    reviewer_provider: None,
-                },
-            )
-            .await?;
-        drop(assignment_guard);
+        let actor = if hosted && prefs.coder.is_none() {
+            let agent_policy_c = agent_policy.clone();
+            let prefs_c = prefs.clone();
+            let available_c = available.clone();
+            let cooldowns_c = cooldowns.clone();
+            let base_c = base.clone();
+            let run_id_c = run.id.clone();
+            let attempt = run.attempt;
+            let (_, chosen) = self
+                .db
+                .begin_coding_assignment_selecting(move |busy| {
+                    let chosen = agent_policy_c.prefer_idle_coder(
+                        actor,
+                        &prefs_c,
+                        &available_c,
+                        &cooldowns_c,
+                        busy,
+                        claude_active,
+                    );
+                    let coder_family =
+                        agent_policy_c.model_family_for(&chosen.provider, &chosen.model);
+                    let assignment_detail = json!({
+                        "assignment_version": 1,
+                        "role": "implement",
+                        "coder": { "provider": chosen.provider, "model": chosen.model },
+                        "session": session_str,
+                        "coder_family": coder_family,
+                    });
+                    let detail = serde_json::to_string(&assignment_detail)
+                        .map_err(|err| order_up_core::OrderUpError::InvalidData(err.to_string()))?;
+                    Ok(order_up_db::write_db::CodingAssignmentSelection {
+                        model: (chosen.provider.clone(), chosen.model.clone()),
+                        session: RecordCodingSessionRequest {
+                            run_id: run_id_c.clone(),
+                            attempt,
+                            session: session_str,
+                            base: base_c,
+                            bundle: bundle_str,
+                            provider: chosen.provider.clone(),
+                            model: chosen.model.clone(),
+                            preferences_json,
+                            deadline_unix,
+                            agent_id: None,
+                            coder_family,
+                        },
+                        round: RecordRoundRequest {
+                            run_id: run_id_c,
+                            attempt,
+                            round: 1,
+                            kind: "coder_assignment".to_owned(),
+                            head: None,
+                            started: String::new(),
+                            finished: None,
+                            outcome: Some("assigned".to_owned()),
+                            detail: Some(detail),
+                            reviewer_provider: None,
+                        },
+                        output: chosen,
+                    })
+                })
+                .await?;
+            chosen
+        } else {
+            let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
+            let assignment_detail = json!({
+                "assignment_version": 1,
+                "role": "implement",
+                "coder": { "provider": actor.provider, "model": actor.model },
+                "session": session_str,
+                "coder_family": coder_family,
+            });
+            self.db
+                .begin_coding_assignment(
+                    (actor.provider.clone(), actor.model.clone()),
+                    RecordCodingSessionRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        session: session_str,
+                        base: base.clone(),
+                        bundle: bundle_str,
+                        provider: actor.provider.clone(),
+                        model: actor.model.clone(),
+                        preferences_json,
+                        deadline_unix,
+                        agent_id: None,
+                        coder_family,
+                    },
+                    RecordRoundRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        round: 1,
+                        kind: "coder_assignment".to_owned(),
+                        head: None,
+                        started: String::new(),
+                        finished: None,
+                        outcome: Some("assigned".to_owned()),
+                        detail: Some(serde_json::to_string(&assignment_detail)?),
+                        reviewer_provider: None,
+                    },
+                )
+                .await?;
+            actor
+        };
 
         if cancel.is_cancelled() {
             return Ok(());
@@ -4129,10 +4319,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
         if status == "error" {
             self.ingest_coder_attempt_events(run, agent_id, true).await;
-            coder_checkpoint_poll_tracker()
+            self.coder_poll_trackers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&(run.id.clone(), run.attempt));
+                .checkpoints
+                .remove(&run.id, run.attempt);
             if let Ok(Some(failure)) = self.paseo.wait_provider_failure(agent_id).await {
                 let policy = self.config.load_agent_policy();
                 let until =
@@ -4356,10 +4547,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         // Snapshot coder tool/event log and token telemetry BEFORE session cleanup
         // (Paseo clears `LastUsage` once a session transitions to `closed`).
-        coder_checkpoint_poll_tracker()
+        self.coder_poll_trackers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(run.id.clone(), run.attempt));
+            .checkpoints
+            .remove(&run.id, run.attempt);
         self.ingest_coder_attempt_events(run, agent_id, true).await;
         // A worker can finish a tool call and then ask for input. A request for a
         // missing report would send a second turn asking it to fail that attempt.
@@ -6238,15 +6430,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 .await?;
                             let verify_cancel = cancel.child_token();
                             let review_cancel = cancel.child_token();
-                            let active_review_sessions =
-                                Arc::new(Mutex::new(vec![ActiveReviewSession {
-                                    session: fresh_plan.review_session,
-                                    role: "review".to_owned(),
-                                    provider: fresh_plan.reviewer.provider.clone(),
-                                    model: fresh_plan.reviewer.model.clone(),
-                                }]));
-                            let review_workspace_slot: Arc<Mutex<Option<String>>> =
-                                Arc::new(Mutex::new(None));
+                            let mut active_review_sessions = vec![ActiveReviewSession {
+                                session: fresh_plan.review_session,
+                                role: "review".to_owned(),
+                                provider: fresh_plan.reviewer.provider.clone(),
+                                model: fresh_plan.reviewer.model.clone(),
+                            }];
+                            let mut review_workspace_slot: Option<String> = None;
 
                             let (verify_res, review_res, verif_elapsed_u64) = {
                                 let verify_fut = self.run_verification_phase(
@@ -6262,8 +6452,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     head,
                                     &repo,
                                     &fresh_plan,
-                                    Arc::clone(&active_review_sessions),
-                                    Arc::clone(&review_workspace_slot),
+                                    Some(&mut active_review_sessions),
+                                    Some(&mut review_workspace_slot),
                                     review_cancel.clone(),
                                 );
                                 tokio::pin!(verify_fut);
@@ -6350,22 +6540,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 (verify_res, review_res, elapsed)
                             };
 
-                            let sessions_snapshot = active_review_sessions
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            let review_ws_snapshot = review_workspace_slot
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-
                             if cancel.is_cancelled() {
                                 if review_res.is_none() {
                                     self.cleanup_cancelled_review_sessions(
                                         run,
                                         run_uuid,
-                                        &sessions_snapshot,
-                                        review_ws_snapshot.as_deref(),
+                                        &active_review_sessions,
+                                        review_workspace_slot.as_deref(),
                                         "cancelled",
                                     )
                                     .await;
@@ -6468,8 +6649,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             self.cleanup_cancelled_review_sessions(
                                                 run,
                                                 run_uuid,
-                                                &sessions_snapshot,
-                                                review_ws_snapshot.as_deref(),
+                                                &active_review_sessions,
+                                                review_workspace_slot.as_deref(),
                                                 "ci_failed",
                                             )
                                             .await;
@@ -6511,8 +6692,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             self.cleanup_cancelled_review_sessions(
                                                 run,
                                                 run_uuid,
-                                                &sessions_snapshot,
-                                                review_ws_snapshot.as_deref(),
+                                                &active_review_sessions,
+                                                review_workspace_slot.as_deref(),
                                                 "verify_error",
                                             )
                                             .await;
@@ -6586,8 +6767,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         self.cleanup_cancelled_review_sessions(
                                             run,
                                             run_uuid,
-                                            &sessions_snapshot,
-                                            review_ws_snapshot.as_deref(),
+                                            &active_review_sessions,
+                                            review_workspace_slot.as_deref(),
                                             "review_error",
                                         )
                                         .await;
@@ -7414,8 +7595,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         head: &str,
         repo: &Path,
         plan: &FreshReviewPlan,
-        active_sessions: Arc<Mutex<Vec<ActiveReviewSession>>>,
-        workspace_slot: Arc<Mutex<Option<String>>>,
+        mut active_sessions: Option<&mut Vec<ActiveReviewSession>>,
+        workspace_slot: Option<&mut Option<String>>,
         cancel: CancellationToken,
     ) -> Result<FreshReviewOutcome> {
         let has_owner_decisions = !plan.owner_decisions.is_empty();
@@ -7533,7 +7714,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 return Ok(FreshReviewOutcome::BackgroundWorkspaceError(err_msg));
             }
         };
-        *workspace_slot.lock().unwrap_or_else(|e| e.into_inner()) = review_workspace_id.clone();
+        if let Some(slot) = workspace_slot {
+            *slot = review_workspace_id.clone();
+        }
 
         let request = LaunchReviewRequest {
             run_id: run_uuid,
@@ -7595,11 +7778,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 provider: actor.provider.clone(),
                 model: actor.model.clone(),
             };
-            upfront_sessions.push(second_active.clone());
-            active_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(second_active);
+            if let Some(sessions) = active_sessions.as_deref_mut() {
+                sessions.push(second_active.clone());
+            }
+            upfront_sessions.push(second_active);
             let idx = units.len();
             units.push(crate::fanout::FanoutUnit::new(
                 idx,
@@ -7680,11 +7862,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             provider: plan.reviewer.provider.clone(),
                             model: specialist_model.clone(),
                         };
-                        upfront_sessions.push(sp_active.clone());
-                        active_sessions
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(sp_active);
+                        if let Some(sessions) = active_sessions.as_deref_mut() {
+                            sessions.push(sp_active.clone());
+                        }
+                        upfront_sessions.push(sp_active);
                         let idx = units.len();
                         units.push(crate::fanout::FanoutUnit::new(
                             idx,
@@ -7723,8 +7904,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await;
         }
 
-        let session_states: Arc<Mutex<BTreeMap<Uuid, &'static str>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+        let session_states: Arc<[AtomicU8]> = (0..upfront_sessions.len())
+            .map(|_| AtomicU8::new(ReviewSessionTerminal::None as u8))
+            .collect();
 
         let fanout_outcome = crate::fanout::run_fanout_with_control(
             units,
@@ -7738,6 +7920,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let ws_id = review_workspace_id.clone();
                 let session_states = Arc::clone(&session_states);
                 async move {
+                    let session_state = &session_states[unit.index];
                     match unit.input {
                         ReviewFanoutUnitInput::Primary {
                             request,
@@ -7760,7 +7943,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 provider: &provider,
                                 model: &model,
                                 sibling_cancel: &sibling_cancel,
-                                session_states: &session_states,
+                                session_state,
                             };
                             run_primary_review_unit(
                                 &tracker,
@@ -7792,7 +7975,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 provider: &provider,
                                 model: &model,
                                 sibling_cancel: &sibling_cancel,
-                                session_states: &session_states,
+                                session_state,
                             };
                             run_second_review_unit(
                                 &tracker,
@@ -7824,7 +8007,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 provider: &provider,
                                 model: &model,
                                 sibling_cancel: &sibling_cancel,
-                                session_states: &session_states,
+                                session_state,
                             };
                             run_specialist_review_unit(
                                 &tracker,
@@ -7854,10 +8037,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // (`cancel`, `owner_decisions` drift, `Second` error/panic, teardown timeout,
         // or completion raced with `PromoteEarly`) so no row remains stuck in `running`
         // or diverges from `cancelled_keys`.
-        let recorded_states = session_states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let cancelled_key_set: BTreeSet<&str> = fanout_outcome
             .cancelled_keys
             .iter()
@@ -7868,8 +8047,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         } else {
             "sibling_cancelled"
         };
-        for active in &upfront_sessions {
-            let recorded = recorded_states.get(&active.session).copied();
+        for (idx, active) in upfront_sessions.iter().enumerate() {
+            let recorded =
+                ReviewSessionTerminal::from_u8(session_states[idx].load(Ordering::Acquire))
+                    .as_str();
             if cancelled_key_set.contains(active.role.as_str()) {
                 if cancel.is_cancelled() || fanout_outcome.promoted_early {
                     if recorded != Some("cancelled") {
@@ -8950,24 +9131,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         },
                     )
                     .await?;
-                let active_sessions = Arc::new(Mutex::new(vec![ActiveReviewSession {
-                    session: plan.review_session,
-                    role: "review".to_owned(),
-                    provider: plan.reviewer.provider.clone(),
-                    model: plan.reviewer.model.clone(),
-                }]));
-                let workspace_slot = Arc::new(Mutex::new(None));
                 match self
-                    .execute_fresh_review(
-                        run,
-                        base,
-                        head,
-                        &repo,
-                        &plan,
-                        active_sessions,
-                        workspace_slot,
-                        cancel,
-                    )
+                    .execute_fresh_review(run, base, head, &repo, &plan, None, None, cancel)
                     .await?
                 {
                     FreshReviewOutcome::Completed(executed) => {
@@ -9545,11 +9710,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         };
 
         // With review comments enabled, pr_open becomes visible before the body
-        // update and promotion. Serialize that whole window with chat edits.
-        let draft_guard = if promotion.is_some() {
-            Some(self.draft_edit_lock.lock().await)
-        } else {
-            None
+        // update and promotion. Serialize that whole window per PR with chat edits.
+        let draft_guard = match promotion.as_ref() {
+            Some((number, _)) => Some(
+                self.draft_edit_locks
+                    .lock((profile.repository.to_ascii_lowercase(), *number))
+                    .await,
+            ),
+            None => None,
         };
         let promote = || async {
             match &promotion {
@@ -11137,49 +11305,84 @@ diff --git a/src/lib.rs b/src/lib.rs
         let interval = Duration::from_secs(60);
 
         // `allow_and_record`: allows first poll immediately, throttles within interval.
-        assert!(tracker.allow_and_record(("r1".into(), 1), t0, interval));
-        assert!(!tracker.allow_and_record(
-            ("r1".into(), 1),
-            t0 + Duration::from_secs(10),
-            interval
-        ));
-        assert!(tracker.allow_and_record(("r2".into(), 1), t0 + Duration::from_secs(1), interval));
-        assert!(tracker.allow_and_record(("r3".into(), 1), t0 + Duration::from_secs(2), interval));
+        assert!(tracker.allow_and_record("r1", 1, t0, interval));
+        assert!(!tracker.allow_and_record("r1", 1, t0 + Duration::from_secs(10), interval));
+        assert!(tracker.allow_and_record("r2", 1, t0 + Duration::from_secs(1), interval));
+        assert!(tracker.allow_and_record("r3", 1, t0 + Duration::from_secs(2), interval));
         assert_eq!(tracker.entries.len(), 3);
 
         // Inserting a 4th key evicts oldest (r1) while keeping r2 and r3 throttled.
-        assert!(tracker.allow_and_record(("r4".into(), 1), t0 + Duration::from_secs(3), interval));
+        assert!(tracker.allow_and_record("r4", 1, t0 + Duration::from_secs(3), interval));
         assert_eq!(tracker.entries.len(), 3);
-        assert!(!tracker.allow_and_record(
-            ("r2".into(), 1),
-            t0 + Duration::from_secs(10),
-            interval
-        ));
-        assert!(tracker.allow_and_record(("r1".into(), 1), t0 + Duration::from_secs(10), interval));
+        assert!(!tracker.allow_and_record("r2", 1, t0 + Duration::from_secs(10), interval));
+        assert!(tracker.allow_and_record("r1", 1, t0 + Duration::from_secs(10), interval));
+
+        // Borrowed `(&str, i64)` removal clears the tracked attempt cleanly.
+        tracker.remove("r1", 1);
+        assert!(tracker.allow_and_record("r1", 1, t0 + Duration::from_secs(11), interval));
 
         // `arm_or_allow`: arms on first poll (false), fires once interval elapses (true).
         let mut checkpoint = AttemptPollTracker::new(4);
-        assert!(!checkpoint.arm_or_allow(("c1".into(), 1), t0, interval));
-        assert!(!checkpoint.arm_or_allow(("c1".into(), 1), t0 + Duration::from_secs(59), interval));
-        assert!(checkpoint.arm_or_allow(("c1".into(), 1), t0 + Duration::from_secs(60), interval));
-        assert!(!checkpoint.arm_or_allow(("c1".into(), 1), t0 + Duration::from_secs(61), interval));
+        assert!(!checkpoint.arm_or_allow("c1", 1, t0, interval));
+        assert!(!checkpoint.arm_or_allow("c1", 1, t0 + Duration::from_secs(59), interval));
+        assert!(checkpoint.arm_or_allow("c1", 1, t0 + Duration::from_secs(60), interval));
+        assert!(!checkpoint.arm_or_allow("c1", 1, t0 + Duration::from_secs(61), interval));
 
         // Two-attempt checkpoint regression: firing attempt A when both A and B are
         // due must NOT prune B before B is polled (otherwise B would re-arm and miss).
         let mut two = AttemptPollTracker::new(4);
-        assert!(!two.arm_or_allow(("a".into(), 1), t0, interval));
-        assert!(!two.arm_or_allow(("b".into(), 1), t0, interval));
+        assert!(!two.arm_or_allow("a", 1, t0, interval));
+        assert!(!two.arm_or_allow("b", 1, t0, interval));
         let due = t0 + interval;
         assert!(
-            two.arm_or_allow(("a".into(), 1), due, interval),
+            two.arm_or_allow("a", 1, due, interval),
             "attempt A must fire when due"
         );
         assert!(
-            two.arm_or_allow(("b".into(), 1), due, interval),
+            two.arm_or_allow("b", 1, due, interval),
             "attempt B must still fire when polled after A"
         );
         // Subsequent immediate polls remain throttled until the next interval.
-        assert!(!two.arm_or_allow(("a".into(), 1), due + Duration::from_secs(1), interval));
-        assert!(!two.arm_or_allow(("b".into(), 1), due + Duration::from_secs(1), interval));
+        assert!(!two.arm_or_allow("a", 1, due + Duration::from_secs(1), interval));
+        assert!(!two.arm_or_allow("b", 1, due + Duration::from_secs(1), interval));
+
+        // Merged `CoderPollTrackers::remove_attempt` clears both event and checkpoint entries.
+        let mut merged = CoderPollTrackers::new();
+        assert!(merged.events.allow_and_record("m1", 2, t0, interval));
+        assert!(!merged.checkpoints.arm_or_allow("m1", 2, t0, interval));
+        merged.remove_attempt("m1", 2);
+        assert!(merged
+            .events
+            .allow_and_record("m1", 2, t0 + Duration::from_secs(1), interval));
+        assert!(!merged.checkpoints.arm_or_allow(
+            "m1",
+            2,
+            t0 + interval + Duration::from_secs(1),
+            interval
+        ));
+    }
+
+    #[test]
+    fn review_session_terminal_atomic_round_trips_all_states() {
+        for (status, expected) in [
+            ("done", Some("done")),
+            ("failed", Some("failed")),
+            ("cancelled", Some("cancelled")),
+            ("unknown", None),
+        ] {
+            let slot = AtomicU8::new(ReviewSessionTerminal::None as u8);
+            assert_eq!(
+                ReviewSessionTerminal::from_u8(slot.load(Ordering::Acquire)).as_str(),
+                None
+            );
+            slot.store(
+                ReviewSessionTerminal::from_status(status) as u8,
+                Ordering::Release,
+            );
+            assert_eq!(
+                ReviewSessionTerminal::from_u8(slot.load(Ordering::Acquire)).as_str(),
+                expected
+            );
+        }
     }
 }

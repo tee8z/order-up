@@ -852,7 +852,7 @@ fn sweep_single_repo_blocking(
     repo_path: &Path,
     opts: &PruneOptions,
     runtime: &Arc<WorktreeHygieneRuntime>,
-    seen_common_dirs: &Mutex<BTreeSet<PathBuf>>,
+    seen_common_dirs: &mut BTreeSet<PathBuf>,
 ) -> SingleRepoSweepOutcome {
     let mut out = SingleRepoSweepOutcome {
         skipped_duplicate: false,
@@ -868,22 +868,15 @@ fn sweep_single_repo_blocking(
 
     let _common_dir_guard = if let Ok((light, _)) = discover_repo_lightweight(repo_path) {
         let common_dir = fs::canonicalize(&light.git_common_dir).unwrap_or(light.git_common_dir);
-        {
-            let seen = seen_common_dirs.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.contains(&common_dir) {
-                out.skipped_duplicate = true;
-                return out;
-            }
+        if seen_common_dirs.contains(&common_dir) {
+            out.skipped_duplicate = true;
+            return out;
         }
         let Some(cg) = runtime.try_acquire_common_dir(common_dir.clone()) else {
             out.skipped_in_flight = true;
             return out;
         };
-        let mut seen = seen_common_dirs.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.insert(common_dir) {
-            out.skipped_duplicate = true;
-            return out;
-        }
+        seen_common_dirs.insert(common_dir);
         Some(cg)
     } else {
         None
@@ -953,7 +946,7 @@ pub async fn run_hygiene_sweep(
 
     let checkouts = resolve_enrolled_checkouts(config, registry);
     let opts = config.worktree_hygiene.to_prune_options();
-    let seen_common_dirs = Arc::new(Mutex::new(BTreeSet::new()));
+    let mut seen_common_dirs = BTreeSet::new();
     let mut report = WorktreeSweepReport::default();
 
     for checkout in checkouts {
@@ -969,16 +962,17 @@ pub async fn run_hygiene_sweep(
         let label = checkout.label;
         let opts_c = opts.clone();
         let runtime_c = Arc::clone(runtime);
-        let seen_c = Arc::clone(&seen_common_dirs);
 
         let join_res = tokio::task::spawn_blocking(move || {
             let _in_flight = guard;
-            sweep_single_repo_blocking(&path, &opts_c, &runtime_c, &seen_c)
+            let sub = sweep_single_repo_blocking(&path, &opts_c, &runtime_c, &mut seen_common_dirs);
+            (seen_common_dirs, sub)
         })
         .await;
 
         match join_res {
-            Ok(sub) => {
+            Ok((returned_seen, sub)) => {
+                seen_common_dirs = returned_seen;
                 if sub.skipped_in_flight {
                     report.repos_skipped_in_flight += 1;
                     tracing::debug!(
@@ -1026,8 +1020,9 @@ pub async fn run_hygiene_sweep(
                     target = %label,
                     trigger = trigger.as_str(),
                     error = %join_err,
-                    "order-up worktree hygiene: repo sweep task panicked"
+                    "order-up worktree hygiene: repo sweep task panicked; stopping sweep to preserve partial report"
                 );
+                break;
             }
         }
     }
