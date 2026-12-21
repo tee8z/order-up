@@ -50,6 +50,26 @@ For the export bug, the proposed skill might tell agents to check the saved curs
 The [consolidation prompt](../kitchen/prompts/skill-consolidate-v1.txt) keeps personal preferences separate and treats lesson text as untrusted input.
 It asks the agent to propose changes to verification policy separately.
 
+## Dream history index
+
+Scheduled dreams and on-demand consolidation rebuild a local SQLite full-text index for the target.
+The refresh runs even below the lesson threshold. Previews skip it.
+No extra model calls are required.
+
+The index covers scrubbed controller and verifier events, lessons linked to matching runs, verification receipts and queue failure metadata.
+It includes consolidated lessons. Historical lessons do not override current instructions.
+Use [history search](observability.md#search-recent-runs) to find and read citations.
+
+Keep the private `dreams-<hash>.sqlite3` files beside the controller database out of replication and source control.
+Each refresh reads a snapshot in batches and replaces the target’s file after a successful build.
+Allow disk space for both generations during refresh.
+Search rechecks citations against live rows. Deleted records disappear from results immediately and from the index on the next successful rebuild.
+
+If the controller logs `dream history refresh failed`, check free space and directory permissions.
+The previous file remains available. Missing or unreadable files leave recent history searchable.
+The next sweep or on-demand consolidation retries the rebuild.
+Disabling scheduled dreams stops automatic refreshes and leaves existing files in place.
+
 ## Lesson freshness
 
 The historical lesson list keeps all records.

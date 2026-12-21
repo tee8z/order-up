@@ -20,6 +20,8 @@ serde_json.workspace = true
 order-up-core = { path = "../order-up-core" }
 sole-writer = { workspace = true, features = ["macros", "durable"] }
 sqlx = { workspace = true, features = ["macros", "migrate"] }
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -29,5 +31,4 @@ uuid.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["macros", "durable", "test-support"] }
-tempfile.workspace = true
 tokio-util.workspace = true
