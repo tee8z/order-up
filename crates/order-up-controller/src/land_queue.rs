@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -140,10 +140,16 @@ const MAX_DEQUEUED_RECONCILE_CACHE: usize = 4096;
 /// oldest entry FIFO when at capacity so memory stays bounded across long-lived
 /// controller processes.
 #[derive(Debug)]
-struct DequeuedReconcileThrottle {
+pub(crate) struct DequeuedReconcileThrottle {
     cap: usize,
     entries: HashMap<i64, Instant>,
     order: VecDeque<(i64, Instant)>,
+}
+
+impl Default for DequeuedReconcileThrottle {
+    fn default() -> Self {
+        Self::new(MAX_DEQUEUED_RECONCILE_CACHE)
+    }
 }
 
 impl DequeuedReconcileThrottle {
@@ -201,17 +207,14 @@ impl DequeuedReconcileThrottle {
     }
 }
 
-fn dequeued_reconcile_cache() -> &'static Mutex<DequeuedReconcileThrottle> {
-    static CACHE: OnceLock<Mutex<DequeuedReconcileThrottle>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(DequeuedReconcileThrottle::new(MAX_DEQUEUED_RECONCILE_CACHE)))
-}
-
 /// Reconcile recent `dequeued` entries against GitHub so PRs merged or closed outside
-/// the land queue transition cleanly to `merged` / `cancelled` instead of lingering as stale alerts.
-pub async fn reconcile_dequeued_entries(
+/// the land queue transition cleanly to `merged` / `cancelled` instead of lingering as stale alerts,
+/// reusing a caller-owned cooldown table across ticks.
+pub(crate) async fn reconcile_dequeued_entries_with_throttle(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
     cancel: CancellationToken,
+    throttle: &mut DequeuedReconcileThrottle,
 ) -> Result<usize> {
     reconcile_dequeued_entries_with_policy(
         deps,
@@ -219,18 +222,19 @@ pub async fn reconcile_dequeued_entries(
         cancel,
         DEQUEUED_RECONCILE_MIN_AGE_SECS,
         DEQUEUED_RECONCILE_COOLDOWN,
+        Some(throttle),
     )
     .await
 }
 
-/// Immediate unthrottled variant of [`reconcile_dequeued_entries`] for deterministic tests.
+/// Immediate unthrottled dequeued-entry reconciliation for deterministic tests and manual syncs.
 #[doc(hidden)]
 pub async fn reconcile_dequeued_entries_now(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
     cancel: CancellationToken,
 ) -> Result<usize> {
-    reconcile_dequeued_entries_with_policy(deps, registry, cancel, 0, Duration::ZERO).await
+    reconcile_dequeued_entries_with_policy(deps, registry, cancel, 0, Duration::ZERO, None).await
 }
 
 async fn reconcile_dequeued_entries_with_policy(
@@ -239,6 +243,7 @@ async fn reconcile_dequeued_entries_with_policy(
     cancel: CancellationToken,
     min_age_secs: i64,
     cooldown: Duration,
+    throttle: Option<&mut DequeuedReconcileThrottle>,
 ) -> Result<usize> {
     let entries = deps
         .db
@@ -250,7 +255,7 @@ async fn reconcile_dequeued_entries_with_policy(
         cancel,
         min_age_secs,
         cooldown,
-        dequeued_reconcile_cache(),
+        throttle,
         Instant::now,
         |repo, pr_number| {
             let github = Arc::clone(&deps.github);
@@ -275,7 +280,7 @@ async fn reconcile_dequeued_entries_loop<C, I, IFut, A, AFut>(
     cancel: CancellationToken,
     min_age_secs: i64,
     cooldown: Duration,
-    throttle: &Mutex<DequeuedReconcileThrottle>,
+    mut throttle: Option<&mut DequeuedReconcileThrottle>,
     mut clock: C,
     mut inspect_pr: I,
     mut apply_transition: A,
@@ -308,9 +313,10 @@ where
             }
         }
         if !cooldown.is_zero() {
-            let mut cache = throttle.lock().unwrap_or_else(|e| e.into_inner());
-            if !cache.allow_and_record(entry.id, clock(), cooldown) {
-                continue;
+            if let Some(cache) = throttle.as_deref_mut() {
+                if !cache.allow_and_record(entry.id, clock(), cooldown) {
+                    continue;
+                }
             }
         }
 
@@ -345,8 +351,9 @@ where
         if let Some((new_state, rebased_head, reason)) = transition {
             if apply_transition(entry.id, new_state, rebased_head, reason).await {
                 reconciled += 1;
-                let mut cache = throttle.lock().unwrap_or_else(|e| e.into_inner());
-                cache.remove(entry.id);
+                if let Some(cache) = throttle.as_deref_mut() {
+                    cache.remove(entry.id);
+                }
             }
         }
     }
@@ -502,14 +509,31 @@ pub async fn run_repository_land_work(
     repo_report
 }
 
-/// Process at most one active landing operation per enrolled repository, running every
-/// distinct repository concurrently (per-repository target-branch serialization stays intact).
+/// Single-tick integration-test entry point using an isolated per-call throttle.
+/// Production [`crate::Controller`] ticks call [`process_land_queue_tick_with_throttle`]
+/// with the controller-owned [`DequeuedReconcileThrottle`].
+#[doc(hidden)]
 pub async fn process_land_queue_tick(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
     cancel: CancellationToken,
 ) -> Result<LandQueueTickReport> {
-    let _ = reconcile_dequeued_entries(deps, registry, cancel.clone()).await;
+    let mut throttle = DequeuedReconcileThrottle::default();
+    process_land_queue_tick_with_throttle(deps, registry, cancel, Some(&mut throttle)).await
+}
+
+/// Controller-owned variant reusing a persistent cooldown throttle across inline ticks.
+/// Passing `None` skips dequeued reconciliation when a background reconcile task is already active.
+pub(crate) async fn process_land_queue_tick_with_throttle(
+    deps: &LandQueueDeps,
+    registry: &ProjectRegistry,
+    cancel: CancellationToken,
+    throttle: Option<&mut DequeuedReconcileThrottle>,
+) -> Result<LandQueueTickReport> {
+    if let Some(throttle) = throttle {
+        let _ = reconcile_dequeued_entries_with_throttle(deps, registry, cancel.clone(), throttle)
+            .await;
+    }
     let work_items =
         plan_idle_repository_land_work(deps, registry, &InFlightLandFilter::default()).await?;
     let mut report = LandQueueTickReport::default();
@@ -6630,9 +6654,13 @@ async fn reset_non_settled_entries(deps: &LandQueueDeps, entries: &[LandQueueEnt
     }
 }
 
-/// `lane_index -> (log_path, retry_command)` shared between lane tasks and the dequeue step.
-type LaneFailureExtras =
-    std::sync::Arc<std::sync::Mutex<BTreeMap<usize, (Option<String>, Option<String>, u32)>>>;
+/// Failure card metadata returned directly from a failing speculative lane task.
+#[derive(Default)]
+struct LaneFailureExtra {
+    log_path: Option<String>,
+    retry_command: Option<String>,
+    flaky_retries: u32,
+}
 
 /// Verified metadata captured from a passing speculative lane task.
 struct SpeculativePassMeta {
@@ -6642,9 +6670,6 @@ struct SpeculativePassMeta {
     passed_stages: Vec<String>,
     scope_json: String,
 }
-
-/// `lane_index -> SpeculativePassMeta` shared between lane tasks and receipt recording.
-type LanePassMetaMap = Arc<Mutex<HashMap<usize, SpeculativePassMeta>>>;
 
 struct PreparedSpeculativeLane {
     lane_id: i64,
@@ -6968,13 +6993,8 @@ async fn process_speculative_train(
     // verification finished still cancels downstream verifiers promptly.
     let lane_tokens: Vec<CancellationToken> =
         (0..lanes.len()).map(|_| cancel.child_token()).collect();
-    // Per-lane `(log_path, retry_command)` for failure cards (outcome type lives in core).
-    let lane_failure_extras: LaneFailureExtras = std::sync::Arc::default();
-    let lane_pass_meta: LanePassMetaMap = Arc::default();
     let mut join_set = tokio::task::JoinSet::new();
     for lane in &lanes {
-        let extras_c = lane_failure_extras.clone();
-        let pass_meta_c = lane_pass_meta.clone();
         let deps_c = deps.clone();
         let profile_c = profile.clone();
         let entry_c = lane.entry.clone();
@@ -6986,7 +7006,7 @@ async fn process_speculative_train(
         let watched_entry_ids: Vec<i64> = lanes[..=lane_idx].iter().map(|l| l.entry.id).collect();
         join_set.spawn(async move {
             if token_c.is_cancelled() {
-                return (lane_idx, SpeculativeLaneOutcome::Cancelled);
+                return (lane_idx, SpeculativeLaneOutcome::Cancelled, None, None);
             }
             match verify_land_commit(
                 &deps_c,
@@ -7010,26 +7030,27 @@ async fn process_speculative_train(
                     scope_json,
                 }) => {
                     if token_c.is_cancelled() {
-                        (lane_idx, SpeculativeLaneOutcome::Cancelled)
+                        (lane_idx, SpeculativeLaneOutcome::Cancelled, None, None)
                     } else {
                         let mut passed_stages = quick_stages;
                         passed_stages.extend(verif_stages);
-                        if let Ok(mut m) = pass_meta_c.lock() {
-                            m.insert(
-                                lane_idx,
-                                SpeculativePassMeta {
-                                    policy_hash,
-                                    tree_sha,
-                                    changed_paths,
-                                    passed_stages,
-                                    scope_json,
-                                },
-                            );
-                        }
-                        (lane_idx, SpeculativeLaneOutcome::Passed)
+                        (
+                            lane_idx,
+                            SpeculativeLaneOutcome::Passed,
+                            Some(SpeculativePassMeta {
+                                policy_hash,
+                                tree_sha,
+                                changed_paths,
+                                passed_stages,
+                                scope_json,
+                            }),
+                            None,
+                        )
                     }
                 }
-                Ok(LandVerifyResult::Cancelled) => (lane_idx, SpeculativeLaneOutcome::Cancelled),
+                Ok(LandVerifyResult::Cancelled) => {
+                    (lane_idx, SpeculativeLaneOutcome::Cancelled, None, None)
+                }
                 Ok(LandVerifyResult::Failed {
                     stage,
                     tail,
@@ -7039,19 +7060,30 @@ async fn process_speculative_train(
                     ..
                 }) => {
                     if token_c.is_cancelled() {
-                        (lane_idx, SpeculativeLaneOutcome::Cancelled)
+                        (lane_idx, SpeculativeLaneOutcome::Cancelled, None, None)
                     } else {
-                        if let Ok(mut m) = extras_c.lock() {
-                            m.insert(lane_idx, (log_path, retry_command, flaky_retries));
-                        }
-                        (lane_idx, SpeculativeLaneOutcome::Failed { stage, tail })
+                        (
+                            lane_idx,
+                            SpeculativeLaneOutcome::Failed { stage, tail },
+                            None,
+                            Some(LaneFailureExtra {
+                                log_path,
+                                retry_command,
+                                flaky_retries,
+                            }),
+                        )
                     }
                 }
                 Err(err) => {
                     if token_c.is_cancelled() {
-                        (lane_idx, SpeculativeLaneOutcome::Cancelled)
+                        (lane_idx, SpeculativeLaneOutcome::Cancelled, None, None)
                     } else {
-                        (lane_idx, SpeculativeLaneOutcome::Errored(err.to_string()))
+                        (
+                            lane_idx,
+                            SpeculativeLaneOutcome::Errored(err.to_string()),
+                            None,
+                            None,
+                        )
                     }
                 }
             }
@@ -7060,9 +7092,11 @@ async fn process_speculative_train(
 
     let mut outcomes: Vec<SpeculativeLaneOutcome> =
         vec![SpeculativeLaneOutcome::Cancelled; lanes.len()];
+    // Per-lane failure card metadata populated directly from lane task return values.
+    let mut lane_failure_extras: BTreeMap<usize, LaneFailureExtra> = BTreeMap::new();
     while let Some(joined) = join_set.join_next().await {
-        let (idx, outcome) = match joined {
-            Ok(pair) => pair,
+        let (idx, outcome, verified_meta, failure_extra) = match joined {
+            Ok(tuple) => tuple,
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -7071,10 +7105,12 @@ async fn process_speculative_train(
                 continue;
             }
         };
+        if let Some(extra) = failure_extra {
+            lane_failure_extras.insert(idx, extra);
+        }
         outcomes[idx] = outcome.clone();
         match &outcome {
             SpeculativeLaneOutcome::Passed => {
-                let verified_meta = lane_pass_meta.lock().ok().and_then(|mut m| m.remove(&idx));
                 let drift = match verified_meta.as_ref() {
                     Some(meta) => {
                         meta.policy_hash != base_policy.hash
@@ -7246,11 +7282,11 @@ async fn process_speculative_train(
         let mut failing_checks = vec![format!("stage:{stage}")];
         let failed_tests_for_card = failed_tests.clone();
         failing_checks.extend(failed_tests);
-        let (log_path, retry_command, flaky_retries) = lane_failure_extras
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&bad_idx).cloned())
-            .unwrap_or_default();
+        let LaneFailureExtra {
+            log_path,
+            retry_command,
+            flaky_retries,
+        } = lane_failure_extras.remove(&bad_idx).unwrap_or_default();
         let mut summary =
             format!("VERIFICATION_FAILED: stage `{stage}` failed on speculative lane #{bad_idx}.");
         summary.push_str(&flaky_retry_note(flaky_retries));
@@ -7736,6 +7772,7 @@ pub(crate) async fn run_standalone_pr_verify(
 #[cfg(test)]
 mod sandbox_phase_tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn land_identity_survives_restart_but_separates_lanes_and_flaky_retries() {
@@ -8423,12 +8460,12 @@ paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
     }
 
     #[tokio::test]
-    async fn dequeued_reconcile_throttle_interleaved_passes_use_monotonic_admission_time() {
+    async fn dequeued_reconcile_throttle_uses_per_entry_monotonic_admission_time() {
         use order_up_adapters::github::LandingChecksSummary;
         use std::sync::atomic::{AtomicU64, Ordering};
-        use tokio::sync::Notify;
+        use std::sync::Mutex;
 
-        let throttle = Arc::new(Mutex::new(DequeuedReconcileThrottle::new(2)));
+        let mut throttle = DequeuedReconcileThrottle::new(2);
         let base_instant = Instant::now();
         let clock_secs = Arc::new(AtomicU64::new(0));
         let cooldown = Duration::from_secs(60);
@@ -8481,59 +8518,57 @@ deployment = "None"
             unresolved_review_threads: None,
         };
 
-        let pass_a_entered_pr1 = Arc::new(Notify::new());
-        let release_pass_a = Arc::new(Notify::new());
         let inspected = Arc::new(Mutex::new(Vec::<u64>::new()));
 
-        // Pass A starts at t=0s with [entry 1, entry 3] and pauses while awaiting PR #101.
-        let throttle_a = Arc::clone(&throttle);
+        // Pass 1 starts at t=0s with [entry 1, entry 3]. Inspecting PR #101 takes 70s,
+        // so entry 3 is sampled at t=70s (pruning expired entry 1 at t=0s).
         let clock_a = Arc::clone(&clock_secs);
-        let reg_a = registry.clone();
-        let entered_a = Arc::clone(&pass_a_entered_pr1);
-        let release_a = Arc::clone(&release_pass_a);
+        let clock_a_inspect = Arc::clone(&clock_secs);
         let inspected_a = Arc::clone(&inspected);
-        let entries_a = vec![mk_recent(1, 101), mk_recent(3, 103)];
-        let pass_a = tokio::spawn(async move {
-            reconcile_dequeued_entries_loop(
-                entries_a,
-                &reg_a,
-                CancellationToken::new(),
-                0,
-                cooldown,
-                &throttle_a,
-                move || base_instant + Duration::from_secs(clock_a.load(Ordering::Acquire)),
-                move |_repo, pr| {
-                    let entered = Arc::clone(&entered_a);
-                    let release = Arc::clone(&release_a);
-                    let inspected = Arc::clone(&inspected_a);
-                    async move {
-                        inspected.lock().unwrap().push(pr);
-                        if pr == 101 {
-                            entered.notify_one();
-                            release.notified().await;
-                        }
-                        Ok(open_pr(pr))
-                    }
-                },
-                |_, _, _, _| async { false },
-            )
-            .await
-        });
-
-        // Wait until Pass A has admitted entry 1 at t=0s and is awaiting GitHub.
-        pass_a_entered_pr1.notified().await;
-
-        // Advance clock to t=65s (entry 1 is now expired past 60s cooldown) and run Pass B for entry 2.
-        clock_secs.store(65, Ordering::Release);
-        let clock_b = Arc::clone(&clock_secs);
-        let inspected_b = Arc::clone(&inspected);
         reconcile_dequeued_entries_loop(
-            vec![mk_recent(2, 102)],
+            vec![mk_recent(1, 101), mk_recent(3, 103)],
             &registry,
             CancellationToken::new(),
             0,
             cooldown,
-            &throttle,
+            Some(&mut throttle),
+            move || base_instant + Duration::from_secs(clock_a.load(Ordering::Acquire)),
+            move |_repo, pr| {
+                let inspected = Arc::clone(&inspected_a);
+                let clock = Arc::clone(&clock_a_inspect);
+                async move {
+                    inspected.lock().unwrap().push(pr);
+                    if pr == 101 {
+                        clock.store(70, Ordering::Release);
+                    }
+                    Ok(open_pr(pr))
+                }
+            },
+            |_, _, _, _| async { false },
+        )
+        .await;
+
+        assert_eq!(
+            throttle.entries.get(&3).copied(),
+            Some(base_instant + Duration::from_secs(70)),
+            "Pass 1 must sample current clock time per entry for entry 3"
+        );
+        assert!(
+            !throttle.entries.contains_key(&1),
+            "expired entry 1 must be pruned when entry 3 is recorded at t=70s"
+        );
+
+        // Pass 2 at t=75s admits entry 2 while keeping live entry 3 throttled.
+        clock_secs.store(75, Ordering::Release);
+        let clock_b = Arc::clone(&clock_secs);
+        let inspected_b = Arc::clone(&inspected);
+        reconcile_dequeued_entries_loop(
+            vec![mk_recent(2, 102), mk_recent(3, 103)],
+            &registry,
+            CancellationToken::new(),
+            0,
+            cooldown,
+            Some(&mut throttle),
             move || base_instant + Duration::from_secs(clock_b.load(Ordering::Acquire)),
             move |_repo, pr| {
                 let inspected = Arc::clone(&inspected_b);
@@ -8546,21 +8581,8 @@ deployment = "None"
         )
         .await;
 
-        // Advance clock to t=70s and let Pass A resume to process entry 3.
-        // Because Pass A samples the clock under the mutex per entry, entry 3 is
-        // recorded at t=70s, expired entry 1 is pruned, and live entry 2 is preserved.
-        clock_secs.store(70, Ordering::Release);
-        release_pass_a.notify_one();
-        pass_a.await.unwrap();
-
-        assert_eq!(
-            throttle.lock().unwrap().entries.get(&3).copied(),
-            Some(base_instant + Duration::from_secs(70)),
-            "resumed Pass A must record current clock time for entry 3"
-        );
-
-        // Pass C at t=75s must keep live entry 2 throttled (no redundant GitHub inspect).
-        clock_secs.store(75, Ordering::Release);
+        // Pass 3 at t=80s keeps live entry 2 throttled (no redundant GitHub inspect).
+        clock_secs.store(80, Ordering::Release);
         let clock_c = Arc::clone(&clock_secs);
         let inspected_c = Arc::clone(&inspected);
         reconcile_dequeued_entries_loop(
@@ -8569,7 +8591,7 @@ deployment = "None"
             CancellationToken::new(),
             0,
             cooldown,
-            &throttle,
+            Some(&mut throttle),
             move || base_instant + Duration::from_secs(clock_c.load(Ordering::Acquire)),
             move |_repo, pr| {
                 let inspected = Arc::clone(&inspected_c);
@@ -8584,8 +8606,8 @@ deployment = "None"
 
         assert_eq!(
             *inspected.lock().unwrap(),
-            vec![101, 102, 103],
-            "live entry 2 (PR #102) must remain throttled after Pass A resumes"
+            vec![101, 103, 102],
+            "live entries 2 and 3 must remain throttled across subsequent passes"
         );
     }
 }

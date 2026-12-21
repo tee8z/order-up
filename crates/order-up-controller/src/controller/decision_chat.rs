@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
+
 use anyhow::{bail, Result};
 use order_up_adapters::tracker::{Issue, WaitRecord};
 use order_up_adapters::AdapterError;
 use order_up_core::workstreams::{PaseoDecisionChat, PASEO_DECISION_CHATS};
+use order_up_core::OrderUpError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -132,6 +135,19 @@ fn validate_non_empty<'a>(raw: &'a str, field: &str) -> Result<&'a str> {
     }
 }
 
+fn decode_decision_chats(
+    prev: Option<serde_json::Value>,
+) -> order_up_core::Result<Vec<PaseoDecisionChat>> {
+    prev.map(serde_json::from_value)
+        .transpose()
+        .map(|chats| chats.unwrap_or_default())
+        .map_err(|err| OrderUpError::InvalidData(err.to_string()))
+}
+
+fn encode_decision_chats(chats: &[PaseoDecisionChat]) -> order_up_core::Result<serde_json::Value> {
+    serde_json::to_value(chats).map_err(|err| OrderUpError::InvalidData(err.to_string()))
+}
+
 impl Controller {
     pub(super) fn decision_calls(
         &self,
@@ -180,48 +196,63 @@ impl Controller {
         Ok(rows)
     }
 
-    async fn save_decision_chats(&self, chats: &[PaseoDecisionChat]) -> Result<()> {
+    pub(super) async fn remove_decision_chat(&self, issue_id: i64, wait_id: i64) -> Result<()> {
         self.deps
             .db
-            .set_setting(
-                PASEO_DECISION_CHATS.to_owned(),
-                serde_json::to_value(chats)?,
-            )
+            .update_setting_atomic(PASEO_DECISION_CHATS.to_owned(), move |prev| {
+                let mut chats = decode_decision_chats(prev)?;
+                chats.retain(|chat| (chat.issue_id, chat.wait_id) != (issue_id, wait_id));
+                Ok((encode_decision_chats(&chats)?, ()))
+            })
             .await?;
         Ok(())
     }
 
-    pub(super) async fn remove_decision_chat(&self, issue_id: i64, wait_id: i64) -> Result<()> {
-        let mut chats = self.deps.db.read_handle().paseo_decision_chats().await?;
-        let before = chats.len();
-        chats.retain(|chat| (chat.issue_id, chat.wait_id) != (issue_id, wait_id));
-        if chats.len() != before {
-            self.save_decision_chats(&chats).await?;
-        }
-        Ok(())
-    }
-
     pub(super) async fn prune_decision_chats(&self) -> Result<()> {
-        let _guard = self.decision_chats_lock.lock().await;
-        let mut chats = self.deps.db.read_handle().paseo_decision_chats().await?;
-        if chats.is_empty() {
+        let initial = self.deps.db.read_handle().paseo_decision_chats().await?;
+        if initial.is_empty() {
             return Ok(());
         }
         let issues = self.deps.tracker.issues().await?;
-        let before = chats.len();
-        chats.retain(|chat| {
-            issues
-                .iter()
-                .find(|issue| issue.id == chat.issue_id)
-                .is_some_and(|issue| {
-                    self.decision_calls(issue, std::slice::from_ref(chat))
-                        .iter()
-                        .any(|call| call.agent_id == Some(chat.agent_id))
-                })
-        });
-        if chats.len() != before {
-            self.save_decision_chats(&chats).await?;
+        let stale: BTreeSet<(i64, i64, String, Uuid)> = initial
+            .into_iter()
+            .filter(|chat| {
+                !issues
+                    .iter()
+                    .find(|issue| issue.id == chat.issue_id)
+                    .is_some_and(|issue| {
+                        self.decision_calls(issue, std::slice::from_ref(chat))
+                            .iter()
+                            .any(|call| call.agent_id == Some(chat.agent_id))
+                    })
+            })
+            .map(|chat| {
+                (
+                    chat.issue_id,
+                    chat.wait_id,
+                    chat.request_hash,
+                    chat.agent_id,
+                )
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
         }
+        self.deps
+            .db
+            .update_setting_atomic(PASEO_DECISION_CHATS.to_owned(), move |prev| {
+                let mut chats = decode_decision_chats(prev)?;
+                chats.retain(|chat| {
+                    !stale.contains(&(
+                        chat.issue_id,
+                        chat.wait_id,
+                        chat.request_hash.clone(),
+                        chat.agent_id,
+                    ))
+                });
+                Ok((encode_decision_chats(&chats)?, ()))
+            })
+            .await?;
         Ok(())
     }
 
@@ -232,11 +263,11 @@ impl Controller {
         let issue_id = validate_positive_id(request.issue_id, "issue_id")?;
         let wait_id = validate_positive_id(request.wait_id, "wait_id")?;
         let agent_id = request.agent_id;
-        let hash = validate_non_empty(&request.request_hash, "request_hash")?;
+        let hash = validate_non_empty(&request.request_hash, "request_hash")?.to_owned();
         let delivered = request.delivered;
         let missing = request.missing;
         let previous_agent_id = request.previous_agent_id;
-        let _guard = self.decision_chats_lock.lock().await;
+        let _wait_guard = self.decision_wait_locks.lock((issue_id, wait_id)).await;
         let issue = self.deps.tracker.issue(issue_id, None).await?;
         if !self
             .decision_calls(&issue, &[])
@@ -245,44 +276,61 @@ impl Controller {
         {
             bail!("The Paseo decision question is no longer current.");
         }
-        let mut chats = self.deps.db.read_handle().paseo_decision_chats().await?;
-        let current = chats.iter_mut().find(|other| {
-            other.issue_id == issue_id && other.wait_id == wait_id && other.request_hash == hash
-        });
-        if missing {
-            let Some(current) = current.filter(|current| current.agent_id == agent_id) else {
-                bail!("The current decision chat link changed.");
-            };
-            if current.delivered {
-                current.delivered = false;
-                self.save_decision_chats(&chats).await?;
-            }
-            return Ok(LinkDecisionChatResponse { linked: true });
-        }
-        match (current, delivered) {
-            (Some(current), _)
-                if current.agent_id == agent_id && (current.delivered || !delivered) =>
-            {
-                return Ok(LinkDecisionChatResponse { linked: true })
-            }
-            (Some(current), true) if current.agent_id == agent_id => current.delivered = true,
-            (_, true) => bail!("The current decision chat link changed."),
-            (current, false) => {
-                if current.map(|current| current.agent_id) != previous_agent_id {
-                    bail!("The current decision chat link changed.");
-                }
-                chats.retain(|other| (other.issue_id, other.wait_id) != (issue_id, wait_id));
-                chats.push(PaseoDecisionChat {
-                    issue_id,
-                    issue_ref: issue.identifier,
-                    wait_id,
-                    request_hash: hash.to_owned(),
-                    agent_id,
-                    delivered: false,
+        let issue_ref = issue.identifier;
+        self.deps
+            .db
+            .update_setting_atomic(PASEO_DECISION_CHATS.to_owned(), move |prev| {
+                let mut chats = decode_decision_chats(prev)?;
+                let current = chats.iter_mut().find(|other| {
+                    other.issue_id == issue_id
+                        && other.wait_id == wait_id
+                        && other.request_hash == hash
                 });
-            }
-        }
-        self.save_decision_chats(&chats).await?;
+                if missing {
+                    let Some(current) = current.filter(|current| current.agent_id == agent_id)
+                    else {
+                        return Err(OrderUpError::Conflict(
+                            "The current decision chat link changed.".to_owned(),
+                        ));
+                    };
+                    current.delivered = false;
+                    return Ok((encode_decision_chats(&chats)?, ()));
+                }
+                match (current, delivered) {
+                    (Some(current), _)
+                        if current.agent_id == agent_id && (current.delivered || !delivered) =>
+                    {
+                        return Ok((encode_decision_chats(&chats)?, ()));
+                    }
+                    (Some(current), true) if current.agent_id == agent_id => {
+                        current.delivered = true;
+                    }
+                    (_, true) => {
+                        return Err(OrderUpError::Conflict(
+                            "The current decision chat link changed.".to_owned(),
+                        ));
+                    }
+                    (current, false) => {
+                        if current.map(|current| current.agent_id) != previous_agent_id {
+                            return Err(OrderUpError::Conflict(
+                                "The current decision chat link changed.".to_owned(),
+                            ));
+                        }
+                        chats
+                            .retain(|other| (other.issue_id, other.wait_id) != (issue_id, wait_id));
+                        chats.push(PaseoDecisionChat {
+                            issue_id,
+                            issue_ref,
+                            wait_id,
+                            request_hash: hash,
+                            agent_id,
+                            delivered: false,
+                        });
+                    }
+                }
+                Ok((encode_decision_chats(&chats)?, ()))
+            })
+            .await?;
         Ok(LinkDecisionChatResponse { linked: true })
     }
 
@@ -298,7 +346,7 @@ impl Controller {
         if answer.is_empty() || answer.len() > 2_000 {
             bail!("Enter a decision of at most 2,000 bytes.");
         }
-        let _guard = self.decision_chats_lock.lock().await;
+        let _guard = self.decision_wait_locks.lock((issue_id, wait_id)).await;
         let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
         let projects = self.deps.tracker.projects().await?;
         let issue = self.deps.tracker.issue(issue_id, Some(&projects)).await?;

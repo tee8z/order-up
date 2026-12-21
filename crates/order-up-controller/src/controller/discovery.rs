@@ -729,39 +729,43 @@ impl Controller {
             tracing::warn!("Discovery accepts at most three targets per triage");
             return;
         }
-        let mut state = self.tick_state.lock().await;
-        if state
-            .discovery_task
-            .as_ref()
-            .is_some_and(|t| t.is_finished())
-        {
-            state.discovery_task = None;
-            state.discovery_cancel = None;
-        }
-        if state.shutting_down || state.discovery_task.is_some() {
-            return;
-        }
-        let discovery_cancel = CancellationToken::new();
-        let task_cancel = discovery_cancel.child_token();
-        let ctrl = self.clone();
-        let task = tokio::spawn(async move {
-            if ctrl.discover(inputs, task_cancel).await.is_err() {
-                tracing::warn!("Discovery could not read work history or tracker projects");
+        let inline_task = {
+            let mut state = self.lock_tick_state();
+            if state
+                .discovery_task
+                .as_ref()
+                .is_some_and(|t| t.is_finished())
+            {
+                state.discovery_task = None;
+                state.discovery_cancel = None;
             }
-        });
-        if inline {
+            if self.is_shutting_down() || state.discovery_task.is_some() {
+                return;
+            }
+            let discovery_cancel = CancellationToken::new();
+            let task_cancel = discovery_cancel.child_token();
+            let ctrl = self.clone();
+            let task = tokio::spawn(async move {
+                if ctrl.discover(inputs, task_cancel).await.is_err() {
+                    tracing::warn!("Discovery could not read work history or tracker projects");
+                }
+            });
             state.discovery_cancel = Some(discovery_cancel);
-            drop(state);
+            if inline {
+                Some(task)
+            } else {
+                state.discovery_task = Some(task);
+                None
+            }
+        };
+        if let Some(task) = inline_task {
             let _ = task.await;
-            self.tick_state.lock().await.discovery_cancel = None;
-        } else {
-            state.discovery_cancel = Some(discovery_cancel);
-            state.discovery_task = Some(task);
+            self.lock_tick_state().discovery_cancel = None;
         }
     }
 
     async fn discovery_allowed(&self) -> Result<bool> {
-        if self.tick_state.lock().await.shutting_down
+        if self.is_shutting_down()
             || is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await
         {
             return Ok(false);

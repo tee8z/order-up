@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -66,9 +66,10 @@ use crate::builder_watcher::{
 };
 use crate::config::{AgentRole, ControllerConfig, RemoteVerifier};
 use crate::land_queue::{
-    order_repositories_fairly, plan_idle_repository_land_work, process_land_queue_tick,
-    reconcile_dequeued_entries, reconcile_dequeued_entries_now, run_repository_land_work,
-    run_standalone_pr_verify, InFlightLandFilter, LandQueueDeps, PrVerifyOutcome,
+    order_repositories_fairly, plan_idle_repository_land_work,
+    process_land_queue_tick_with_throttle, reconcile_dequeued_entries_now,
+    reconcile_dequeued_entries_with_throttle, run_repository_land_work, run_standalone_pr_verify,
+    DequeuedReconcileThrottle, InFlightLandFilter, LandQueueDeps, PrVerifyOutcome,
 };
 use crate::metrics_export::{render_monitoring_snapshot, write_atomic, DEFAULT_METRICS_PATH};
 use crate::monitoring::{issue_needs_owner, triage_with_discovery, TriageSchedule};
@@ -77,7 +78,9 @@ use crate::paseo_watch::{
     load_paseo_watch_state, persist_paseo_watch_outcome, watch_paseo_releases, PaseoWatchOutcome,
     DEFAULT_PASEO_NPM_URL, PASEO_WATCH_BACKOFF_SECS,
 };
-use crate::pipeline::{clip_lesson_summary, sandbox_status, PipelineContext, StepSupervisor};
+use crate::pipeline::{
+    clip_lesson_summary, sandbox_status, CoderPollTrackers, PipelineContext, StepSupervisor,
+};
 use crate::pr_watch::{watch_abandoned_publication, watch_open_prs};
 use crate::quota_shadow::{self, Candidate, ShadowBackend};
 use crate::rollout_receipts::{collect_rollouts, load_sources, resolve_rollout_commits};
@@ -384,14 +387,14 @@ struct TickState {
     git_queue_task: Option<tokio::task::JoinHandle<()>>,
     pr_verify_tasks: BTreeMap<(String, u64, String), InFlightPrVerifyTask>,
     cancelled_pr_verify_handles: Vec<tokio::task::JoinHandle<()>>,
-    land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<()>>,
+    land_dequeued_reconcile_throttle: Option<DequeuedReconcileThrottle>,
+    land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<DequeuedReconcileThrottle>>,
     next_builder_watcher: Option<Instant>,
     builder_watcher_task: Option<tokio::task::JoinHandle<()>>,
     discovery_cancel: Option<CancellationToken>,
     discovery_task: Option<tokio::task::JoinHandle<()>>,
     next_paseo_watch_unix: Option<i64>,
     paseo_watch_task: Option<tokio::task::JoinHandle<()>>,
-    shutting_down: bool,
     next_worktree_hygiene_unix: Option<i64>,
     last_disk_pressure_spawn_unix: Option<i64>,
     next_worktree_disk_check: Option<Instant>,
@@ -566,11 +569,43 @@ const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFIER_READY_TTL: Duration = Duration::from_secs(120);
 const VERIFIER_NOT_READY_TTL: Duration = Duration::from_secs(15);
 
-struct CachedProviders {
-    observed_at: Instant,
-    providers: Vec<ProviderInfo>,
+/// Per-key async serialization backed by a weak map so idle keys self-evict
+/// automatically once the last holder or waiter drops its guard.
+pub(crate) struct KeyedAsyncLocks<K> {
+    active: std::sync::Mutex<BTreeMap<K, Weak<Mutex<()>>>>,
 }
 
+impl<K: Ord> Default for KeyedAsyncLocks<K> {
+    fn default() -> Self {
+        Self {
+            active: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<K: Ord> KeyedAsyncLocks<K> {
+    pub(crate) async fn lock(&self, key: K) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, entry| entry.strong_count() != 0);
+            if let Some(existing) = active.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                active.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        lock.lock_owned().await
+    }
+}
+
+struct CachedProviders {
+    observed_at: Instant,
+    providers: Arc<[ProviderInfo]>,
+}
+
+#[derive(Clone, Copy)]
 struct CachedVerifierReady {
     observed_at: Instant,
     ready: bool,
@@ -578,7 +613,7 @@ struct CachedVerifierReady {
 
 struct CachedModelCatalog {
     observed_at: Instant,
-    models: Option<Vec<ProviderModel>>,
+    models: Option<Arc<[ProviderModel]>>,
 }
 
 /// Unified Rust order up controller sharing `OrderUpWriteDb` (`sole-writer`)
@@ -587,15 +622,16 @@ struct CachedModelCatalog {
 pub struct Controller {
     review_authority: Option<Arc<dyn buzz_intake::hosted::review::ReviewAuthority>>,
     deps: Arc<ControllerDeps>,
-    tick_state: Arc<Mutex<TickState>>,
-    live_providers_cache: Arc<Mutex<Option<CachedProviders>>>,
-    model_catalog_cache: Arc<Mutex<BTreeMap<String, CachedModelCatalog>>>,
-    verifier_ready_cache: Arc<Mutex<Option<CachedVerifierReady>>>,
+    tick_state: Arc<std::sync::Mutex<TickState>>,
+    shutting_down: Arc<AtomicBool>,
+    live_providers_cache: Arc<watch::Sender<Option<Arc<CachedProviders>>>>,
+    model_catalog_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedModelCatalog>>>,
+    verifier_ready_cache: Arc<watch::Sender<Option<CachedVerifierReady>>>,
     watcher_run_lock: Arc<Mutex<()>>,
-    hosted_assignment_lock: Arc<Mutex<()>>,
-    decision_chats_lock: Arc<Mutex<()>>,
+    decision_wait_locks: Arc<KeyedAsyncLocks<(i64, i64)>>,
     eval_run_active: Arc<AtomicBool>,
-    draft_edit_lock: Arc<Mutex<()>>,
+    draft_edit_locks: Arc<KeyedAsyncLocks<(String, u64)>>,
+    coder_poll_trackers: Arc<std::sync::Mutex<CoderPollTrackers>>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
     job_binds: Arc<crate::job_events::PendingJobBindStore>,
     direct_sandbox_manager: Option<Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
@@ -811,7 +847,7 @@ impl Controller {
             land_dry_run_github,
             review_authority: None,
             deps: Arc::new(deps),
-            tick_state: Arc::new(Mutex::new(TickState {
+            tick_state: Arc::new(std::sync::Mutex::new(TickState {
                 supervisor: StepSupervisor::unlimited(),
                 station_cursor: String::new(),
                 offer_cursor: String::new(),
@@ -830,6 +866,7 @@ impl Controller {
                 git_queue_task: None,
                 pr_verify_tasks: BTreeMap::new(),
                 cancelled_pr_verify_handles: Vec::new(),
+                land_dequeued_reconcile_throttle: Some(DequeuedReconcileThrottle::default()),
                 land_dequeued_reconcile_task: None,
                 next_builder_watcher: None,
                 builder_watcher_task: None,
@@ -837,7 +874,6 @@ impl Controller {
                 discovery_task: None,
                 next_paseo_watch_unix: None,
                 paseo_watch_task: None,
-                shutting_down: false,
                 next_worktree_hygiene_unix: None,
                 last_disk_pressure_spawn_unix: None,
                 next_worktree_disk_check: None,
@@ -850,18 +886,48 @@ impl Controller {
                 next_dreams_check_unix: None,
                 capacity_ledger: ReservationLedger::default(),
             })),
-            live_providers_cache: Arc::new(Mutex::new(None)),
-            model_catalog_cache: Arc::new(Mutex::new(BTreeMap::new())),
-            verifier_ready_cache: Arc::new(Mutex::new(None)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            live_providers_cache: Arc::new(watch::channel(None).0),
+            model_catalog_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            verifier_ready_cache: Arc::new(watch::channel(None).0),
             watcher_run_lock: Arc::new(Mutex::new(())),
-            hosted_assignment_lock: Arc::new(Mutex::new(())),
-            decision_chats_lock: Arc::new(Mutex::new(())),
+            decision_wait_locks: Arc::new(KeyedAsyncLocks::default()),
             eval_run_active: Arc::new(AtomicBool::new(false)),
-            draft_edit_lock: Arc::new(Mutex::new(())),
+            draft_edit_locks: Arc::new(KeyedAsyncLocks::default()),
+            coder_poll_trackers: Arc::new(std::sync::Mutex::new(CoderPollTrackers::new())),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
             direct_sandbox_manager,
             wake: Arc::new(Notify::new()),
+        }
+    }
+
+    fn lock_tick_state(&self) -> std::sync::MutexGuard<'_, TickState> {
+        self.tick_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    async fn reclaim_finished_land_reconcile_throttle(&self) {
+        let finished = {
+            let mut st = self.lock_tick_state();
+            if st
+                .land_dequeued_reconcile_task
+                .as_ref()
+                .is_some_and(|h| h.is_finished())
+            {
+                st.land_dequeued_reconcile_task.take()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = finished {
+            // Only restore a fresh default throttle when a failed/panicked/aborted
+            // background join confirms the previous owned throttle was lost.
+            let restored = handle.await.unwrap_or_default();
+            self.lock_tick_state().land_dequeued_reconcile_throttle = Some(restored);
         }
     }
 
@@ -902,32 +968,37 @@ impl Controller {
         provider_cooldowns
     }
 
-    async fn live_paseo_providers(&self, force_refresh: bool) -> (bool, Vec<ProviderInfo>) {
+    async fn live_paseo_providers(&self, force_refresh: bool) -> (bool, Arc<[ProviderInfo]>) {
         if !force_refresh {
-            let guard = self.live_providers_cache.lock().await;
-            if let Some(ref cached) = *guard {
+            let cached = (*self.live_providers_cache.borrow())
+                .as_ref()
+                .map(Arc::clone);
+            if let Some(cached) = cached {
                 if cached.observed_at.elapsed() < LIVE_PROVIDERS_TTL {
-                    return (true, cached.providers.clone());
+                    return (true, Arc::clone(&cached.providers));
                 }
             }
         }
         match self.deps.paseo.providers().await {
             Ok(list) => {
-                let mut guard = self.live_providers_cache.lock().await;
-                *guard = Some(CachedProviders {
-                    observed_at: Instant::now(),
-                    providers: list.clone(),
-                });
-                (true, list)
+                let providers: Arc<[ProviderInfo]> = Arc::from(list);
+                self.live_providers_cache
+                    .send_replace(Some(Arc::new(CachedProviders {
+                        observed_at: Instant::now(),
+                        providers: Arc::clone(&providers),
+                    })));
+                (true, providers)
             }
             Err(_) => {
-                let guard = self.live_providers_cache.lock().await;
-                if let Some(ref cached) = *guard {
+                let cached = (*self.live_providers_cache.borrow())
+                    .as_ref()
+                    .map(Arc::clone);
+                if let Some(cached) = cached {
                     if cached.observed_at.elapsed() < LIVE_PROVIDERS_MAX_STALE {
-                        return (true, cached.providers.clone());
+                        return (true, Arc::clone(&cached.providers));
                     }
                 }
-                (false, Vec::new())
+                (false, Arc::from([]))
             }
         }
     }
@@ -936,31 +1007,52 @@ impl Controller {
         &self,
         provider: &str,
         force_refresh: bool,
-    ) -> Option<Vec<ProviderModel>> {
+    ) -> Option<Arc<[ProviderModel]>> {
         if !force_refresh {
-            if let Some(cached) = self.model_catalog_cache.lock().await.get(provider) {
+            let cache = self
+                .model_catalog_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(provider) {
                 if cached.observed_at.elapsed() < MODEL_CATALOG_TTL {
                     return cached.models.clone();
                 }
             }
         }
 
-        let models = tokio::time::timeout(
+        let models: Option<Arc<[ProviderModel]>> = tokio::time::timeout(
             MODEL_CATALOG_TIMEOUT,
             self.deps.paseo.provider_models(provider),
         )
         .await
         .ok()
         .and_then(Result::ok)
-        .filter(|models| !models.is_empty());
-        self.model_catalog_cache.lock().await.insert(
+        .filter(|models| !models.is_empty())
+        .map(Arc::from);
+        self.cache_model_catalog(provider, models.clone(), Instant::now());
+        models
+    }
+
+    fn cache_model_catalog(
+        &self,
+        provider: &str,
+        models: Option<Arc<[ProviderModel]>>,
+        now: Instant,
+    ) {
+        let mut cache = self
+            .model_catalog_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, cached| {
+            now.saturating_duration_since(cached.observed_at) < MODEL_CATALOG_TTL
+        });
+        cache.insert(
             provider.to_owned(),
             CachedModelCatalog {
-                observed_at: Instant::now(),
-                models: models.clone(),
+                observed_at: now,
+                models,
             },
         );
-        models
     }
 
     async fn stored_model_catalog(&self, provider: &str) -> Vec<ProviderModel> {
@@ -1090,8 +1182,8 @@ impl Controller {
 
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
-            hosted_assignment_lock: self.hosted_assignment_lock.clone(),
-            draft_edit_lock: self.draft_edit_lock.clone(),
+            draft_edit_locks: Arc::clone(&self.draft_edit_locks),
+            coder_poll_trackers: Arc::clone(&self.coder_poll_trackers),
             review_authority: self.review_authority.clone(),
             config: self.deps.config.clone(),
             db: self.deps.db.clone(),
@@ -1255,7 +1347,7 @@ impl Controller {
         cancel: CancellationToken,
     ) -> Result<()> {
         let _lock = lock.into();
-        self.tick_state.lock().await.shutting_down = false;
+        self.shutting_down.store(false, Ordering::Release);
         let pause = Duration::from_secs(self.deps.config.tick_seconds.max(1));
         while !cancel.is_cancelled() {
             if let Err(err) = self.run_tick(cancel.clone(), false).await {
@@ -1296,8 +1388,8 @@ impl Controller {
             eval_run_cancel,
             mut eval_run_tasks,
         ) = {
-            let mut st = self.tick_state.lock().await;
-            st.shutting_down = true;
+            let mut st = self.lock_tick_state();
+            self.shutting_down.store(true, Ordering::Release);
             if let Some((ref sweep_cancel, _)) = st.worktree_hygiene_task {
                 sweep_cancel.cancel();
             }
@@ -1342,7 +1434,8 @@ impl Controller {
             let _ = handle.await;
         }
         if let Some(handle) = land_reconcile_task {
-            let _ = handle.await;
+            let restored = handle.await.unwrap_or_default();
+            self.lock_tick_state().land_dequeued_reconcile_throttle = Some(restored);
         }
         if let Some(handle) = watcher_task {
             let _ = handle.await;
@@ -1354,7 +1447,7 @@ impl Controller {
             handle.abort();
             let _ = handle.await;
         }
-        let worktree_hygiene_task = self.tick_state.lock().await.worktree_hygiene_task.take();
+        let worktree_hygiene_task = self.lock_tick_state().worktree_hygiene_task.take();
         if let Some((sweep_cancel, handle)) = worktree_hygiene_task {
             sweep_cancel.cancel();
             let _ = handle.await;
@@ -1377,7 +1470,7 @@ impl Controller {
     #[doc(hidden)]
     pub async fn drain_nightly_sweep_task(&self) {
         let handle = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             st.nightly_sweep_cancel.take();
             st.nightly_sweep_task.take()
         };
@@ -1389,7 +1482,7 @@ impl Controller {
     /// Returns the currently cached next scheduled nightly check timestamp (for tests).
     #[doc(hidden)]
     pub async fn next_nightly_check_unix(&self) -> Option<i64> {
-        self.tick_state.lock().await.next_nightly_check_unix
+        self.lock_tick_state().next_nightly_check_unix
     }
 
     async fn record_nightly_sweep_failure(&self, summary: &str, interval: i64) {
@@ -1413,7 +1506,7 @@ impl Controller {
                 ))
             }
         };
-        self.tick_state.lock().await.next_nightly_check_unix = Some(until);
+        self.lock_tick_state().next_nightly_check_unix = Some(until);
     }
 
     /// Execute one fleet-wide scheduled nightly sweep pass directly (useful for
@@ -1462,7 +1555,7 @@ impl Controller {
             now_secs,
             interval,
         );
-        self.tick_state.lock().await.next_nightly_check_unix =
+        self.lock_tick_state().next_nightly_check_unix =
             next_due.or_else(|| Some(now_secs.saturating_add(interval)));
         Ok(outcomes)
     }
@@ -1470,7 +1563,7 @@ impl Controller {
     /// Returns the currently cached next scheduled dreams check timestamp (for tests).
     #[doc(hidden)]
     pub async fn next_dreams_check_unix(&self) -> Option<i64> {
-        self.tick_state.lock().await.next_dreams_check_unix
+        self.lock_tick_state().next_dreams_check_unix
     }
 
     /// Returns whether direct (non-dedicated-project) intake is allowed in this process.
@@ -1502,7 +1595,7 @@ impl Controller {
             is_builder_reserved(self.deps.config.builder_slot_helper.as_deref()).await
         };
         if hold_active || builder_reserved {
-            self.tick_state.lock().await.next_dreams_check_unix = Some(now_secs.saturating_add(60));
+            self.lock_tick_state().next_dreams_check_unix = Some(now_secs.saturating_add(60));
             return Ok(Vec::new());
         }
 
@@ -1645,7 +1738,7 @@ impl Controller {
         let next_due = state
             .next_due_unix(&registry, now_secs)
             .or_else(|| Some(now_secs.saturating_add(DEFAULT_DREAMS_INTERVAL_SECS as i64)));
-        self.tick_state.lock().await.next_dreams_check_unix = next_due;
+        self.lock_tick_state().next_dreams_check_unix = next_due;
         Ok(outcomes)
     }
 
@@ -1660,7 +1753,7 @@ impl Controller {
             nightly_cancel,
             nightly_task,
         ) = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             (
                 std::mem::take(&mut st.land_queue_tasks),
                 st.land_dequeued_reconcile_task.take(),
@@ -1677,7 +1770,8 @@ impl Controller {
             let _ = task.handle.await;
         }
         if let Some(handle) = land_reconcile_task {
-            let _ = handle.await;
+            let restored = handle.await.unwrap_or_default();
+            self.lock_tick_state().land_dequeued_reconcile_throttle = Some(restored);
         }
         if let Some(handle) = paseo_watch_task {
             handle.abort();
@@ -1697,7 +1791,7 @@ impl Controller {
     /// (used by deterministic tests).
     #[doc(hidden)]
     pub async fn drain_worktree_hygiene_tasks(&self) {
-        let sweep_task = self.tick_state.lock().await.worktree_hygiene_task.take();
+        let sweep_task = self.lock_tick_state().worktree_hygiene_task.take();
         if let Some((_sweep_cancel, handle)) = sweep_task {
             let _ = handle.await;
         }
@@ -1731,7 +1825,7 @@ impl Controller {
         )
         .await?;
         if let Some(state) = updated {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             st.next_worktree_hygiene_unix = Some(state.next_sweep_unix);
             if let Some(last_dp) = state.last_disk_pressure_sweep_unix {
                 st.last_disk_pressure_spawn_unix = Some(
@@ -1747,7 +1841,7 @@ impl Controller {
     #[doc(hidden)]
     pub async fn drain_pr_verify_tasks(&self) {
         let (tasks, cancelled) = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             (
                 std::mem::take(&mut st.pr_verify_tasks),
                 std::mem::take(&mut st.cancelled_pr_verify_handles),
@@ -1763,7 +1857,7 @@ impl Controller {
 
     /// Snapshot currently active `order-up-pr verify` background jobs for API inspection.
     pub async fn active_pr_verify_jobs(&self, repo_filter: Option<&str>) -> Vec<Value> {
-        let mut st = self.tick_state.lock().await;
+        let mut st = self.lock_tick_state();
         st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
         let repo_f = repo_filter.map(str::trim).filter(|s| !s.is_empty());
         st.pr_verify_tasks
@@ -1792,7 +1886,7 @@ impl Controller {
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
             let mut health_msg = self.health().await.message;
-            health_msg.push_str(&self.tick_state.lock().await.pairing_table);
+            health_msg.push_str(&self.lock_tick_state().pairing_table);
             if let Ok(Some((day, discovery))) = triage_with_discovery(
                 self.deps.tracker.as_ref(),
                 &sched,
@@ -1849,7 +1943,7 @@ impl Controller {
         // 1. Reap completed workers, checkpoint any expiring coding sessions,
         // and settle owner cancellations / expired coders.
         let owned = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             st.supervisor.reap();
             st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
             st.cancelled_pr_verify_handles.retain(|h| !h.is_finished());
@@ -1876,7 +1970,7 @@ impl Controller {
 
         // 4. Rollout receipts (every 60s, or always on first tick).
         let should_collect_rollouts = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             let due = st.next_rollout_read.is_none_or(|t| mono >= t);
             if due {
                 st.next_rollout_read = Some(mono + Duration::from_secs(60));
@@ -1908,7 +2002,7 @@ impl Controller {
 
         // 5. Prometheus textfile metrics export (every 30s).
         let should_write_metrics = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             let due = st.next_metrics.is_none_or(|t| mono >= t);
             if due {
                 st.next_metrics = Some(mono + Duration::from_secs(30));
@@ -1944,7 +2038,7 @@ impl Controller {
             .await
             {
                 Ok((text, table)) => {
-                    self.tick_state.lock().await.pairing_table = table;
+                    self.lock_tick_state().pairing_table = table;
                     if let Err(err) = write_atomic(&path, &text) {
                         tracing::warn!(
                             path = %path.display(),
@@ -1965,7 +2059,7 @@ impl Controller {
         // 5b. Remote Kubernetes cluster metrics persistence (every 30s).
         if let Some(ref cap) = self.deps.cluster_capacity {
             let should_poll_cluster = {
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 let due = st.next_cluster_metrics.is_none_or(|t| mono >= t);
                 if due {
                     st.next_cluster_metrics = Some(mono + Duration::from_secs(30));
@@ -2000,7 +2094,7 @@ impl Controller {
 
         // 7. Open PR watch & abandoned-publication watch.
         let should_watch_prs = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             let due = st.next_pr_watch.is_none_or(|t| mono >= t);
             if due {
                 st.next_pr_watch = Some(mono + Duration::from_secs(300));
@@ -2027,7 +2121,7 @@ impl Controller {
         }
 
         let should_watch_pub = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             let due = st.next_pub_watch.is_none_or(|t| mono >= t);
             if due {
                 st.next_pub_watch = Some(mono + Duration::from_secs(60));
@@ -2048,7 +2142,7 @@ impl Controller {
 
         // 8. Refresh stored workstreams board & announce newly-entering Needs You items.
         let should_refresh_board = {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             let due = st.next_board_refresh.is_none_or(|t| mono >= t);
             if due {
                 st.next_board_refresh = Some(mono + Duration::from_secs(60));
@@ -2066,13 +2160,13 @@ impl Controller {
 
         // 9. Offer tick & station tick.
         let (offer_cursor, station_cursor) = {
-            let st = self.tick_state.lock().await;
+            let st = self.lock_tick_state();
             (st.offer_cursor.clone(), st.station_cursor.clone())
         };
         match self.deps.db.run_offer_tick(offer_cursor, 25).await {
             Ok(off) => {
                 report.offers_created = off.offers_created;
-                self.tick_state.lock().await.offer_cursor = off.next_cursor;
+                self.lock_tick_state().offer_cursor = off.next_cursor;
             }
             Err(err) => {
                 tracing::warn!(error = %err, "order-up-controller: offer tick failed");
@@ -2090,7 +2184,7 @@ impl Controller {
         {
             Ok(st_out) => {
                 report.stations_visited = st_out.visited;
-                self.tick_state.lock().await.station_cursor = st_out.next_cursor;
+                self.lock_tick_state().station_cursor = st_out.next_cursor;
             }
             Err(err) => {
                 tracing::warn!(error = %err, "order-up-controller: station tick failed");
@@ -2118,9 +2212,44 @@ impl Controller {
                 .and_then(|v| v.get("enabled").and_then(Value::as_bool))
                 .unwrap_or(false);
             if !hold_enabled && self.verifier_ready().await {
+                self.reclaim_finished_land_reconcile_throttle().await;
+                struct ThrottleReturnGuard<'a> {
+                    controller: &'a Controller,
+                    throttle: Option<DequeuedReconcileThrottle>,
+                }
+                impl Drop for ThrottleReturnGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(throttle) = self.throttle.take() {
+                            self.controller
+                                .lock_tick_state()
+                                .land_dequeued_reconcile_throttle = Some(throttle);
+                        }
+                    }
+                }
+                // Treat an empty throttle slot as in-use (owned by another inline
+                // or background reconciliation) and skip duplicate reconciliation.
+                let inline_throttle = {
+                    let mut st = self.lock_tick_state();
+                    if st.land_dequeued_reconcile_task.is_some() {
+                        None
+                    } else {
+                        st.land_dequeued_reconcile_throttle.take()
+                    }
+                };
+                let mut throttle_guard = ThrottleReturnGuard {
+                    controller: self,
+                    throttle: inline_throttle,
+                };
                 let reg = self.deps.config.load_registry();
                 let land_deps = self.land_queue_deps();
-                match process_land_queue_tick(&land_deps, &reg, cancel.clone()).await {
+                match process_land_queue_tick_with_throttle(
+                    &land_deps,
+                    &reg,
+                    cancel.clone(),
+                    throttle_guard.throttle.as_mut(),
+                )
+                .await
+                {
                     Ok(land_out) => {
                         report.land_merged = land_out.merged;
                         report.land_dequeued = land_out.dequeued;
@@ -2131,16 +2260,10 @@ impl Controller {
                 }
             }
         } else {
+            self.reclaim_finished_land_reconcile_throttle().await;
             let (in_flight, reconcile_due, next_by_repo, last_dispatched) = {
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
-                if st
-                    .land_dequeued_reconcile_task
-                    .as_ref()
-                    .is_some_and(|h| h.is_finished())
-                {
-                    st.land_dequeued_reconcile_task = None;
-                }
                 let mut filter = InFlightLandFilter::default();
                 for (repo, task) in &st.land_queue_tasks {
                     filter.repos.insert(repo.clone());
@@ -2148,6 +2271,7 @@ impl Controller {
                     filter.entries.extend(task.entry_ids.iter().copied());
                 }
                 let rec_due = st.land_dequeued_reconcile_task.is_none()
+                    && st.land_dequeued_reconcile_throttle.is_some()
                     && st.next_land_queue.is_none_or(|t| mono >= t);
                 if rec_due {
                     st.next_land_queue = Some(mono + Duration::from_secs(15));
@@ -2187,28 +2311,30 @@ impl Controller {
                     .unwrap_or(false);
                 if !hold_enabled {
                     if reconcile_due {
-                        let mut st = self.tick_state.lock().await;
-                        if st
-                            .land_dequeued_reconcile_task
-                            .as_ref()
-                            .is_some_and(|h| h.is_finished())
-                        {
-                            st.land_dequeued_reconcile_task = None;
-                        }
+                        self.reclaim_finished_land_reconcile_throttle().await;
+                        let mut st = self.lock_tick_state();
                         if st.land_dequeued_reconcile_task.is_none() {
-                            let deps_c = land_deps.clone();
-                            let reg_c = reg.clone();
-                            let rec_cancel = cancel.clone();
-                            let handle = tokio::spawn(async move {
-                                let _ =
-                                    reconcile_dequeued_entries(&deps_c, &reg_c, rec_cancel).await;
-                            });
-                            st.land_dequeued_reconcile_task = Some(handle);
+                            if let Some(mut throttle) = st.land_dequeued_reconcile_throttle.take() {
+                                let deps_c = land_deps.clone();
+                                let reg_c = reg.clone();
+                                let rec_cancel = cancel.clone();
+                                let handle = tokio::spawn(async move {
+                                    let _ = reconcile_dequeued_entries_with_throttle(
+                                        &deps_c,
+                                        &reg_c,
+                                        rec_cancel,
+                                        &mut throttle,
+                                    )
+                                    .await;
+                                    throttle
+                                });
+                                st.land_dequeued_reconcile_task = Some(handle);
+                            }
                         }
                     }
                     if !due_work.is_empty() && self.verifier_ready().await {
                         order_repositories_fairly(&mut due_work, &last_dispatched);
-                        let mut st = self.tick_state.lock().await;
+                        let mut st = self.lock_tick_state();
                         st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
                         for work in due_work {
                             let overlaps_in_flight =
@@ -2265,7 +2391,7 @@ impl Controller {
             let should_check_watcher = if inline_steps {
                 true
             } else {
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 if st
                     .builder_watcher_task
                     .as_ref()
@@ -2299,7 +2425,7 @@ impl Controller {
                             tracing::warn!(error = %err, "order-up-controller: builder watcher task failed");
                         }
                     });
-                    self.tick_state.lock().await.builder_watcher_task = Some(handle);
+                    self.lock_tick_state().builder_watcher_task = Some(handle);
                 }
             }
         }
@@ -2316,7 +2442,7 @@ impl Controller {
         {
             let now_secs = now.unix_timestamp();
             let maybe_due = {
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 if st
                     .paseo_watch_task
                     .as_ref()
@@ -2329,7 +2455,7 @@ impl Controller {
             };
             if maybe_due {
                 let state = load_paseo_watch_state(&self.deps.db).await;
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 if st
                     .paseo_watch_task
                     .as_ref()
@@ -2365,7 +2491,7 @@ impl Controller {
             let cooldown_secs = DEFAULT_DISK_PRESSURE_COOLDOWN_SECS as i64;
             let interval_secs = self.deps.config.worktree_hygiene.effective_interval_secs() as i64;
             let (periodic_maybe_due, check_disk_now) = {
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 if st
                     .worktree_hygiene_task
                     .as_ref()
@@ -2373,7 +2499,7 @@ impl Controller {
                 {
                     st.worktree_hygiene_task = None;
                 }
-                if st.shutting_down || st.worktree_hygiene_task.is_some() {
+                if self.is_shutting_down() || st.worktree_hygiene_task.is_some() {
                     (false, false)
                 } else {
                     let periodic = st.next_worktree_hygiene_unix.is_none_or(|t| {
@@ -2403,7 +2529,7 @@ impl Controller {
             };
             if periodic_maybe_due || disk_pressure {
                 let state = load_worktree_hygiene_state(&self.deps.db).await;
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 if st
                     .worktree_hygiene_task
                     .as_ref()
@@ -2411,7 +2537,7 @@ impl Controller {
                 {
                     st.worktree_hygiene_task = None;
                 }
-                if !st.shutting_down {
+                if !self.is_shutting_down() {
                     if let Some(trigger) = state.due_trigger(
                         now_secs,
                         &self.deps.config.worktree_hygiene,
@@ -2458,7 +2584,7 @@ impl Controller {
             let now_secs = now.unix_timestamp();
             let interval_secs = self.deps.config.nightly_interval_secs.min(i64::MAX as u64) as i64;
             let maybe_due = {
-                let mut st = self.tick_state.lock().await;
+                let mut st = self.lock_tick_state();
                 if st
                     .nightly_sweep_task
                     .as_ref()
@@ -2467,7 +2593,7 @@ impl Controller {
                     st.nightly_sweep_task = None;
                     st.nightly_sweep_cancel = None;
                 }
-                !st.shutting_down
+                !self.is_shutting_down()
                     && st.nightly_sweep_task.is_none()
                     && st.next_nightly_check_unix.is_none_or(|t| now_secs >= t)
             };
@@ -2492,14 +2618,14 @@ impl Controller {
                     self.verifier_ready().await
                 };
                 if hold_active || builder_reserved || !verifier_ok {
-                    let mut st = self.tick_state.lock().await;
+                    let mut st = self.lock_tick_state();
                     st.next_nightly_check_unix = Some(now_secs.saturating_add(60));
                 } else {
                     let mut state = crate::nightly::load_nightly_sweep_state(&self.deps.db).await;
                     if let Some(backoff_until) =
                         state.sweep_backoff_active_until(now_secs, interval_secs)
                     {
-                        let mut st = self.tick_state.lock().await;
+                        let mut st = self.lock_tick_state();
                         st.next_nightly_check_unix = Some(backoff_until);
                     } else {
                         let cfg_for_reg = self.deps.config.clone();
@@ -2526,7 +2652,7 @@ impl Controller {
                                     .targets
                                     .keys()
                                     .any(|tid| state.is_target_due(tid, now_secs, interval_secs));
-                                let mut st = self.tick_state.lock().await;
+                                let mut st = self.lock_tick_state();
                                 if st
                                     .nightly_sweep_task
                                     .as_ref()
@@ -2535,7 +2661,7 @@ impl Controller {
                                     st.nightly_sweep_task = None;
                                     st.nightly_sweep_cancel = None;
                                 }
-                                if !st.shutting_down {
+                                if !self.is_shutting_down() {
                                     if any_due {
                                         if st.nightly_sweep_task.is_none() {
                                             st.next_nightly_check_unix =
@@ -2592,8 +2718,8 @@ impl Controller {
         {
             let now_secs = now.unix_timestamp();
             let maybe_due = {
-                let st = self.tick_state.lock().await;
-                !st.shutting_down && st.next_dreams_check_unix.is_none_or(|t| now_secs >= t)
+                let st = self.lock_tick_state();
+                !self.is_shutting_down() && st.next_dreams_check_unix.is_none_or(|t| now_secs >= t)
             };
             if maybe_due {
                 if let Err(err) = self.run_dreams_sweep_now().await {
@@ -2601,12 +2727,9 @@ impl Controller {
                         error = %err,
                         "order-up-controller: scheduled dreams sweep failed"
                     );
-                    self.tick_state.lock().await.next_dreams_check_unix = Some(
-                        now_secs.saturating_add(DreamsSweepState::error_backoff_secs(
-                            1,
-                            DEFAULT_DREAMS_INTERVAL_SECS,
-                        )),
-                    );
+                    self.lock_tick_state().next_dreams_check_unix = Some(now_secs.saturating_add(
+                        DreamsSweepState::error_backoff_secs(1, DEFAULT_DREAMS_INTERVAL_SECS),
+                    ));
                 }
             }
         }
@@ -2639,7 +2762,7 @@ impl Controller {
         let cooldown_secs = DEFAULT_DISK_PRESSURE_COOLDOWN_SECS as i64;
         let interval_secs = cfg.effective_interval_secs() as i64;
         {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             if st
                 .worktree_hygiene_task
                 .as_ref()
@@ -2647,7 +2770,7 @@ impl Controller {
             {
                 st.worktree_hygiene_task = None;
             }
-            if st.shutting_down || st.worktree_hygiene_task.is_some() {
+            if self.is_shutting_down() || st.worktree_hygiene_task.is_some() {
                 return;
             }
             let dp_cooldown = st
@@ -2664,7 +2787,7 @@ impl Controller {
         let Some(trigger) = state.due_trigger(now_secs, cfg, true) else {
             return;
         };
-        let mut st = self.tick_state.lock().await;
+        let mut st = self.lock_tick_state();
         if st
             .worktree_hygiene_task
             .as_ref()
@@ -2672,7 +2795,7 @@ impl Controller {
         {
             st.worktree_hygiene_task = None;
         }
-        if st.shutting_down || st.worktree_hygiene_task.is_some() {
+        if self.is_shutting_down() || st.worktree_hygiene_task.is_some() {
             return;
         }
         let in_memory_blocked = match trigger {
@@ -2775,7 +2898,7 @@ impl Controller {
         let now_unix = self.deps.db.now().unix_timestamp();
         match persist_paseo_watch_outcome(&self.deps.db, now_unix, err_msg).await {
             Ok(updated) => {
-                self.tick_state.lock().await.next_paseo_watch_unix = Some(updated.next_run_unix);
+                self.lock_tick_state().next_paseo_watch_unix = Some(updated.next_run_unix);
             }
             Err(err) => {
                 tracing::warn!(
@@ -3009,7 +3132,7 @@ impl Controller {
         inline_steps: bool,
     ) -> Result<Vec<String>> {
         let mut dispatched = Vec::new();
-        let owned = self.tick_state.lock().await.supervisor.owned_run_ids();
+        let owned = self.lock_tick_state().supervisor.owned_run_ids();
         let all_waiting = self.deps.db.runs_in_stages(WAITING_STAGES).await?;
         let mut active_coders = Vec::new();
         let mut remaining = Vec::new();
@@ -3032,11 +3155,9 @@ impl Controller {
             if inline_steps {
                 let _ = ctx.step_run(&run, cancel.clone()).await;
             } else {
-                self.tick_state.lock().await.supervisor.spawn_coder(
-                    run,
-                    ctx.clone(),
-                    cancel.clone(),
-                );
+                self.lock_tick_state()
+                    .supervisor
+                    .spawn_coder(run, ctx.clone(), cancel.clone());
             }
         }
         if remaining.is_empty() {
@@ -3131,9 +3252,7 @@ impl Controller {
                             let fetched = cap.snapshot().await.map_err(|err| err.to_string());
                             if let Ok(ref snap) = fetched {
                                 let observed = snap.observed_claims();
-                                self.tick_state
-                                    .lock()
-                                    .await
+                                self.lock_tick_state()
                                     .capacity_ledger
                                     .reconcile(&observed, now_unix_i64);
                             }
@@ -3155,9 +3274,7 @@ impl Controller {
                         ttl_secs: 120,
                     };
                     let outcome = self
-                        .tick_state
-                        .lock()
-                        .await
+                        .lock_tick_state()
                         .capacity_ledger
                         .reserve(&view, request.clone());
                     if shadow_queue.len() < quota_shadow::MAX_BATCH {
@@ -3202,11 +3319,7 @@ impl Controller {
                         {
                             ticket.released = true;
                         }
-                        self.tick_state
-                            .lock()
-                            .await
-                            .capacity_ledger
-                            .release(&run.id);
+                        self.lock_tick_state().capacity_ledger.release(&run.id);
                     }
                     let _ = self
                         .deps
@@ -3229,13 +3342,11 @@ impl Controller {
                 let _ = ctx.step_run(&run, cancel.clone()).await;
             } else if is_coder_start {
                 dispatched.push(run.id.clone());
-                self.tick_state.lock().await.supervisor.spawn_coder(
-                    run,
-                    ctx.clone(),
-                    cancel.clone(),
-                );
+                self.lock_tick_state()
+                    .supervisor
+                    .spawn_coder(run, ctx.clone(), cancel.clone());
             } else if let Some(l) = lane {
-                let started = self.tick_state.lock().await.supervisor.spawn_lane(
+                let started = self.lock_tick_state().supervisor.spawn_lane(
                     l,
                     run.clone(),
                     ctx.clone(),
@@ -3263,28 +3374,26 @@ impl Controller {
         ready_ttl: Duration,
         not_ready_ttl: Duration,
     ) -> bool {
-        {
-            let guard = self.verifier_ready_cache.lock().await;
-            if let Some(ref cached) = *guard {
-                let ttl = if cached.ready {
-                    ready_ttl
-                } else {
-                    not_ready_ttl
-                };
-                if cached.observed_at.elapsed() < ttl {
-                    return cached.ready;
-                }
+        let cached = *self.verifier_ready_cache.borrow();
+        if let Some(cached) = cached {
+            let ttl = if cached.ready {
+                ready_ttl
+            } else {
+                not_ready_ttl
+            };
+            if cached.observed_at.elapsed() < ttl {
+                return cached.ready;
             }
         }
         let ready = matches!(
             self.deps.verifier.probe("kitchen-verifier").await,
             Ok(Some(v)) if v == json!({ "protocol": 2, "stages": true })
         );
-        let mut guard = self.verifier_ready_cache.lock().await;
-        *guard = Some(CachedVerifierReady {
-            observed_at: Instant::now(),
-            ready,
-        });
+        self.verifier_ready_cache
+            .send_replace(Some(CachedVerifierReady {
+                observed_at: Instant::now(),
+                ready,
+            }));
         ready
     }
 
@@ -3939,7 +4048,7 @@ impl Controller {
         let mut provider_info = serde_json::Map::new();
         let enrolled_set = policy.enrolled_providers();
 
-        let mut live_catalogs: BTreeMap<String, Vec<ProviderModel>> = BTreeMap::new();
+        let mut live_catalogs: BTreeMap<String, Arc<[ProviderModel]>> = BTreeMap::new();
         if fetch_live_catalogs {
             let mut catalog_requests = tokio::task::JoinSet::new();
             for (provider, spec) in &policy.providers {
@@ -3963,13 +4072,16 @@ impl Controller {
                 }
             }
         } else {
-            let cache = self.model_catalog_cache.lock().await;
+            let cache = self
+                .model_catalog_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (provider, spec) in &policy.providers {
                 if spec.catalog && enrolled_set.contains(provider) {
                     if let Some(cached) = cache.get(provider) {
                         if cached.observed_at.elapsed() < MODEL_CATALOG_TTL {
                             if let Some(ref models) = cached.models {
-                                live_catalogs.insert(provider.clone(), models.clone());
+                                live_catalogs.insert(provider.clone(), Arc::clone(models));
                             }
                         }
                     }
@@ -3985,7 +4097,7 @@ impl Controller {
                 if enrolled_set.contains(provider) {
                     let models = match live_catalogs.remove(provider) {
                         Some(models) => models,
-                        None => self.stored_model_catalog(provider).await,
+                        None => Arc::from(self.stored_model_catalog(provider).await),
                     };
                     if policy.adapter_name(provider) == "antigravity" {
                         let ids = models
@@ -3999,7 +4111,7 @@ impl Controller {
                             }
                         }
                     }
-                    catalog_models.insert(provider.clone(), json!(models));
+                    catalog_models.insert(provider.clone(), json!(&*models));
                 }
             }
             if let Ok(Some(val)) = self
@@ -4352,7 +4464,7 @@ impl Controller {
     {
         let (created_tx, created_rx) = tokio::sync::oneshot::channel();
         {
-            let mut st = self.tick_state.lock().await;
+            let mut st = self.lock_tick_state();
             while let Some(res) = st.eval_run_tasks.try_join_next() {
                 if let Err(err) = res {
                     if !err.is_cancelled() {
@@ -4360,7 +4472,7 @@ impl Controller {
                     }
                 }
             }
-            if st.shutting_down {
+            if self.is_shutting_down() {
                 drop(guard);
                 return Err(order_up_core::OrderUpError::Conflict(
                     "controller is shutting down".to_owned(),
@@ -4480,7 +4592,7 @@ impl Controller {
         }
         let guard = EvalRunGuard::try_acquire(&self.eval_run_active)
             .ok_or_else(|| EvalBlocker::RunInProgress.conflict())?;
-        if self.tick_state.lock().await.shutting_down {
+        if self.is_shutting_down() {
             return Err(order_up_core::OrderUpError::Conflict(
                 "controller is shutting down".to_owned(),
             ));
@@ -5591,7 +5703,6 @@ impl Controller {
     }
 
     async fn rpc_clear_wait(&self, request: &Value) -> Result<Value> {
-        let _guard = self.decision_chats_lock.lock().await;
         let issue_id = request
             .get("issue_id")
             .and_then(Value::as_i64)
@@ -5600,6 +5711,7 @@ impl Controller {
             .get("wait_id")
             .and_then(Value::as_i64)
             .ok_or_else(|| anyhow!("Missing wait_id"))?;
+        let _guard = self.decision_wait_locks.lock((issue_id, wait_id)).await;
         let issue = self.deps.tracker.issue(issue_id, None).await?;
         let owner = self.deps.config.owner.as_str();
         let allowed = !owner.is_empty()
@@ -7307,9 +7419,7 @@ impl Controller {
 
         match outcome {
             EnqueueLandOutcome::Queued(entry) => {
-                self.tick_state
-                    .lock()
-                    .await
+                self.lock_tick_state()
                     .next_land_queue_by_repo
                     .remove(&profile.repository.to_ascii_lowercase());
                 Ok(json!({
@@ -7513,7 +7623,7 @@ impl Controller {
         }
 
         let key = (target_id.clone(), pr_number, info.head_ref_oid.clone());
-        let mut st = self.tick_state.lock().await;
+        let mut st = self.lock_tick_state();
         st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
         st.cancelled_pr_verify_handles.retain(|h| !h.is_finished());
         if let Some(existing) = st.pr_verify_tasks.get(&key) {
@@ -8381,7 +8491,7 @@ impl Controller {
                     })
                     .await?;
                 // Reset next tripwire timer so enabling takes effect promptly.
-                self.tick_state.lock().await.next_builder_watcher = None;
+                self.lock_tick_state().next_builder_watcher = None;
                 let msg = if updated.config.enabled {
                     format!(
                         "Builder watcher enabled ({} mode).",
@@ -8405,34 +8515,37 @@ impl Controller {
                         "message": "Builder watcher review finished.",
                     }));
                 }
-                let mut st = self.tick_state.lock().await;
-                if st
-                    .builder_watcher_task
-                    .as_ref()
-                    .is_some_and(|h| h.is_finished())
-                {
-                    st.builder_watcher_task = None;
-                }
-                if st.builder_watcher_task.is_some() {
-                    drop(st);
-                    let state = self.load_builder_watcher_state().await;
-                    return Ok(json!({
-                        "builder_watcher": state,
-                        "message": "Builder watcher review is already running.",
-                    }));
-                }
-                let ctrl = self.clone();
-                let handle = tokio::spawn(async move {
-                    if let Err(err) = ctrl.run_builder_watcher_pass(true).await {
-                        tracing::warn!(error = %err, "order-up-controller: manual builder watcher run failed");
+                let already_running = {
+                    let mut st = self.lock_tick_state();
+                    if st
+                        .builder_watcher_task
+                        .as_ref()
+                        .is_some_and(|h| h.is_finished())
+                    {
+                        st.builder_watcher_task = None;
                     }
-                });
-                st.builder_watcher_task = Some(handle);
-                drop(st);
+                    if st.builder_watcher_task.is_some() {
+                        true
+                    } else {
+                        let ctrl = self.clone();
+                        let handle = tokio::spawn(async move {
+                            if let Err(err) = ctrl.run_builder_watcher_pass(true).await {
+                                tracing::warn!(error = %err, "order-up-controller: manual builder watcher run failed");
+                            }
+                        });
+                        st.builder_watcher_task = Some(handle);
+                        false
+                    }
+                };
                 let state = self.load_builder_watcher_state().await;
+                let message = if already_running {
+                    "Builder watcher review is already running."
+                } else {
+                    "Builder watcher review started."
+                };
                 Ok(json!({
                     "builder_watcher": state,
-                    "message": "Builder watcher review started.",
+                    "message": message,
                 }))
             }
             "dismiss_escalation" => {
@@ -8745,9 +8858,9 @@ impl Controller {
         let policy = self.deps.config.load_agent_policy();
         let (_, providers) = self.live_paseo_providers(false).await;
         let available: BTreeSet<String> = providers
-            .into_iter()
+            .iter()
             .filter(|p| p.is_available())
-            .map(|p| p.provider)
+            .map(|p| p.provider.clone())
             .collect();
         let now_unix = self.deps.db.now().unix_timestamp() as f64;
         let mut cooldowns = BTreeSet::new();
@@ -9375,44 +9488,67 @@ mod paseo_selector_tests {
         let (_tmp, controller, db, writer_cancel, writer_handle) =
             build_eval_lifecycle_test_controller().await;
 
-        // Case 1: Caller is cancelled while waiting on a contended `tick_state` lock ->
+        // Case 1a: Caller drops launch future before its first poll ->
         // no initial row is persisted and the CAS guard is released cleanly.
         {
-            use std::future::Future;
-            use std::task::{Context, Poll, Waker};
-
-            let lock_guard = controller.tick_state.lock().await;
             let guard = super::EvalRunGuard::try_acquire(&controller.eval_run_active)
                 .expect("eval guard must acquire");
-            let initial = sample_running_eval_request("eval-cancel-before-lock");
-            let mut launch_fut = Box::pin(controller.spawn_supervised_eval_run_with_grace(
-                "eval-cancel-before-lock".to_owned(),
+            let initial = sample_running_eval_request("eval-cancel-before-poll");
+            let launch_fut = Box::pin(controller.spawn_supervised_eval_run_with_grace(
+                "eval-cancel-before-poll".to_owned(),
                 "Benchmark",
                 initial,
                 guard,
                 Duration::from_millis(50),
                 |_| async { unreachable!("worker must never start when launch is cancelled") },
             ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(
-                matches!(launch_fut.as_mut().poll(&mut cx), Poll::Pending),
-                "launch must park on contended tick_state lock"
-            );
-            // Cancel/drop while parked on `tick_state`.
             drop(launch_fut);
-            drop(lock_guard);
         }
         assert!(
             !controller.eval_run_active.load(Ordering::Acquire),
-            "guard must be released when launch is cancelled waiting on tick_state"
+            "guard must be released when launch is dropped before polling"
         );
         assert!(
             db.read_handle()
-                .eval_run_detail("eval-cancel-before-lock")
+                .eval_run_detail("eval-cancel-before-poll")
                 .await
                 .unwrap()
                 .is_none(),
             "no running row may be persisted before supervisor registration"
+        );
+
+        // Case 1b: Controller is shutting down when launch runs ->
+        // conflict returned immediately, guard released, no row persisted.
+        {
+            controller.shutting_down.store(true, Ordering::Release);
+            let guard = super::EvalRunGuard::try_acquire(&controller.eval_run_active)
+                .expect("eval guard must acquire");
+            let initial = sample_running_eval_request("eval-cancel-shutting-down");
+            let err = controller
+                .spawn_supervised_eval_run_with_grace(
+                    "eval-cancel-shutting-down".to_owned(),
+                    "Benchmark",
+                    initial,
+                    guard,
+                    Duration::from_millis(50),
+                    |_| async { unreachable!("worker must never start during shutdown") },
+                )
+                .await
+                .expect_err("launch during shutdown must fail with Conflict");
+            assert!(matches!(err, order_up_core::OrderUpError::Conflict(_)));
+            controller.shutting_down.store(false, Ordering::Release);
+        }
+        assert!(
+            !controller.eval_run_active.load(Ordering::Acquire),
+            "guard must be released when launch fails due to shutdown"
+        );
+        assert!(
+            db.read_handle()
+                .eval_run_detail("eval-cancel-shutting-down")
+                .await
+                .unwrap()
+                .is_none(),
+            "no running row may be persisted when launch fails due to shutdown"
         );
 
         // Case 2: Caller drops the launch future immediately after supervisor registration ->
@@ -9535,6 +9671,133 @@ mod paseo_selector_tests {
             serde_json::json!(true)
         );
         assert!(detail.run.error_message.is_none());
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn keyed_async_locks_isolate_distinct_keys_serialize_same_key_and_evict_idle_entries() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let locks = Arc::new(super::KeyedAsyncLocks::<(String, u64)>::default());
+        let g1 = locks.lock(("o/r".to_owned(), 1)).await;
+
+        // Distinct key acquires immediately without waiting on ("o/r", 1).
+        let g2 = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.lock(("o/r".to_owned(), 2)),
+        )
+        .await
+        .expect("distinct key must not block");
+
+        // Same key waits until g1 is released.
+        let entered = Arc::new(Notify::new());
+        let acquired = Arc::new(Notify::new());
+        let locks_c = Arc::clone(&locks);
+        let entered_c = Arc::clone(&entered);
+        let acquired_c = Arc::clone(&acquired);
+        let waiter = tokio::spawn(async move {
+            entered_c.notify_one();
+            let _g = locks_c.lock(("o/r".to_owned(), 1)).await;
+            acquired_c.notify_one();
+        });
+        entered.notified().await;
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), acquired.notified())
+                .await
+                .is_err(),
+            "same key must wait while lock is held"
+        );
+        drop(g1);
+        tokio::time::timeout(Duration::from_secs(1), acquired.notified())
+            .await
+            .expect("same key must proceed once guard drops");
+        waiter.await.unwrap();
+        drop(g2);
+
+        // Next lock call prunes idle Weak entries so the map stays bounded.
+        let _g3 = locks.lock(("o/r".to_owned(), 3)).await;
+        let active_len = locks.active.lock().unwrap().len();
+        assert_eq!(active_len, 1, "idle weak entries must self-evict");
+    }
+
+    #[tokio::test]
+    async fn controller_caches_share_arc_snapshots_and_prune_expired_catalog_entries() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let (_tmp, controller, _db, writer_cancel, writer_handle) =
+            build_eval_lifecycle_test_controller().await;
+
+        let seeded: Arc<[super::ProviderInfo]> = Arc::from(
+            serde_json::from_value::<Vec<super::ProviderInfo>>(serde_json::json!([
+                { "provider": "codex", "available": true }
+            ]))
+            .unwrap(),
+        );
+        controller
+            .live_providers_cache
+            .send_replace(Some(Arc::new(super::CachedProviders {
+                observed_at: Instant::now(),
+                providers: Arc::clone(&seeded),
+            })));
+
+        let (ok1, providers1) = controller.live_paseo_providers(false).await;
+        let (ok2, providers2) = controller.live_paseo_providers(false).await;
+        assert!(ok1 && ok2);
+        assert!(
+            Arc::ptr_eq(&seeded, &providers1) && Arc::ptr_eq(&providers1, &providers2),
+            "cached live_paseo_providers hit must share Arc<[ProviderInfo]> without Vec clone"
+        );
+
+        // Seed verifier readiness cache and verify lock-free watch hit within TTL.
+        controller
+            .verifier_ready_cache
+            .send_replace(Some(super::CachedVerifierReady {
+                observed_at: Instant::now(),
+                ready: true,
+            }));
+        assert!(controller.verifier_ready().await);
+
+        // Insert a stale catalog entry and confirm a fresh write prunes it and shares Arc on hit.
+        let stale_at = Instant::now();
+        controller.model_catalog_cache.lock().unwrap().insert(
+            "stale-provider".to_owned(),
+            super::CachedModelCatalog {
+                observed_at: stale_at,
+                models: None,
+            },
+        );
+        let write_now = stale_at + super::MODEL_CATALOG_TTL + Duration::from_secs(5);
+        let fresh_models: Arc<[super::ProviderModel]> = Arc::from(vec![super::ProviderModel {
+            id: "gpt-5.4".to_owned(),
+            label: "GPT-5.4".to_owned(),
+        }]);
+        controller.cache_model_catalog(
+            "fresh-provider",
+            Some(Arc::clone(&fresh_models)),
+            write_now,
+        );
+        let hit = controller
+            .live_model_catalog("fresh-provider", false)
+            .await
+            .expect("cached model catalog hit");
+        assert!(
+            Arc::ptr_eq(&fresh_models, &hit),
+            "cached live_model_catalog hit must share Arc<[ProviderModel]> without Vec clone"
+        );
+        {
+            let cache = controller.model_catalog_cache.lock().unwrap();
+            assert!(
+                !cache.contains_key("stale-provider"),
+                "expired model_catalog_cache entries must be pruned on write"
+            );
+            assert!(cache.contains_key("fresh-provider"));
+        }
 
         writer_cancel.cancel();
         let _ = writer_handle.await;

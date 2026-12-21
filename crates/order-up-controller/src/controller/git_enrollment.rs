@@ -1080,7 +1080,6 @@ impl Controller {
                 Ok(json!({"status":"queued","id":id,"head":head,"pr_url":run.pr_url}))
             }
             "publish_pr" | "resume_pr" => {
-                let _guard = self.draft_edit_lock.lock().await;
                 let url = run
                     .pr_url
                     .as_deref()
@@ -1090,6 +1089,10 @@ impl Controller {
                     repo.eq_ignore_ascii_case(&profile.repository),
                     "PR repository changed"
                 );
+                let _guard = self
+                    .draft_edit_locks
+                    .lock((repo.to_ascii_lowercase(), number))
+                    .await;
                 let pr = self
                     .deps
                     .github
@@ -1246,26 +1249,31 @@ impl Controller {
     }
 
     pub(super) async fn dispatch_git_queue(&self, cancel: CancellationToken, inline: bool) {
-        let mut state = self.tick_state.lock().await;
-        if state.shutting_down
-            || state
-                .git_queue_task
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
-        {
-            return;
-        }
-        let controller = self.clone();
-        let work = async move {
-            if let Err(err) = controller.git_tick(cancel).await {
-                tracing::warn!(error=%err,"The Pass Git tick failed");
+        let inline_work = {
+            let mut state = self.lock_tick_state();
+            if self.is_shutting_down()
+                || state
+                    .git_queue_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+            {
+                return;
+            }
+            let controller = self.clone();
+            let work = async move {
+                if let Err(err) = controller.git_tick(cancel).await {
+                    tracing::warn!(error=%err,"The Pass Git tick failed");
+                }
+            };
+            if inline {
+                Some(work)
+            } else {
+                state.git_queue_task = Some(tokio::spawn(work));
+                None
             }
         };
-        if inline {
-            drop(state);
+        if let Some(work) = inline_work {
             work.await;
-        } else {
-            state.git_queue_task = Some(tokio::spawn(work));
         }
     }
 
