@@ -19853,3 +19853,33 @@ async fn concurrent_recovery_requests_revive_one_entry_and_spend_one_recovery() 
     assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn auto_merge_bounds_are_reevaluated_after_a_base_advance_and_a_fresh_review_still_lands() {
+    let h = landing_harness(
+        "\n[targets.demo.merge]\nland='forge'\nmode='review'\n[targets.demo.merge.auto_bounds]\nenabled=true\nallow_carried_review=false\nrequire_cross_family_review=false\n",
+        false,
+    )
+    .await;
+    assert!(h.controller.config().load_registry().targets["demo"]
+        .merge
+        .active_auto_bounds()
+        .is_some());
+    let (_run, _head, _branch) = reviewed_pr(&h).await;
+    advance_main(&h.bare_repo, 1);
+    h.db.mutations()
+        .clock()
+        .pin(Some(OffsetDateTime::now_utc()));
+    let bare = h.bare_repo.clone();
+    script_merge(&h, move || {
+        advance_main(&bare, 2);
+        pending_check_refusal()
+    });
+    tick_n(&h, 5).await;
+    let entry = land_entry(&h, 42).await;
+    // The exact-head, non-carried review satisfies allow_carried_review=false on every
+    // pass, including the final pre-merge evaluation after the second rebase.
+    assert_eq!(entry.state, LandQueueState::Merged, "{entry:?}");
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 2);
+    close_writer(h.writer).await;
+}
