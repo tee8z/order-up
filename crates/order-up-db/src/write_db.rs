@@ -1160,6 +1160,19 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn requeue_dequeued_land_entry(
+        &self,
+        id: i64,
+        queued_head: String,
+        rebased_head: String,
+        reason: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .requeue_dequeued_land_entry(conn, id, &queued_head, &rebased_head, &reason, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn reconcile_dequeued_land_entry(
         &self,
         id: i64,

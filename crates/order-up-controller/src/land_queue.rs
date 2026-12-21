@@ -58,11 +58,13 @@ use order_up_db::{
     UpdateLandQueueStateRequest,
 };
 
+use self::merge_recovery::MergeFailure;
 use crate::config::ControllerConfig;
 use crate::stages::{glob_match, plan_from_repo_with_fallback};
 use crate::worktree_hygiene::{spawn_post_merge_prune, WorktreeHygieneRuntime};
 
 mod fast_forward;
+pub(crate) mod merge_recovery;
 
 fn to_pr_merge_method(method: MergeMethod) -> PrMergeMethod {
     match method {
@@ -982,6 +984,9 @@ pub(crate) async fn clear_entry_transient_state(db: &OrderUpWriteDb, entry_id: i
     let _ = db.delete_setting(exec_error_setting_key(entry_id)).await;
     let _ = db.delete_setting(pending_push_setting_key(entry_id)).await;
     let _ = db.delete_setting(batch_waiting_receipt_key(entry_id)).await;
+    let _ = db
+        .delete_setting(format!("land_merge_recovery:{entry_id}"))
+        .await;
 }
 
 async fn load_exec_error_count(deps: &LandQueueDeps, entry: &LandQueueEntry) -> Result<u32> {
@@ -1788,6 +1793,12 @@ async fn advance_waiting_checks(
     entry: &LandQueueEntry,
 ) -> Result<AdvanceOutcome> {
     let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+    // A refused merge backs off durably, so a restart or a fast tick cannot hammer GitHub.
+    if let Ok(recovery) = merge_recovery::load(deps, entry.id).await {
+        if recovery.next_at > deps.db.now().unix_timestamp() {
+            return Ok(AdvanceOutcome::Waiting);
+        }
+    }
     let info = deps
         .github
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
@@ -1961,6 +1972,15 @@ async fn advance_waiting_checks(
         )
         .await
         {
+            let transient = err.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<AdapterError>(),
+                    Some(AdapterError::Unavailable { .. } | AdapterError::Timeout { .. })
+                )
+            });
+            if transient {
+                return Ok(handle_merge_refusal(deps, profile, entry, expected_head, err).await);
+            }
             dequeue_entry(
                 deps,
                 entry,
@@ -2029,21 +2049,289 @@ async fn advance_waiting_checks(
             clear_batch_waiting_receipt(deps, entry.id).await;
             clear_exec_error_count(deps, entry.id).await;
             clear_pending_push_head(deps, entry.id).await;
+            if let Ok(recovery) = merge_recovery::load(deps, entry.id).await {
+                if recovery.retries + recovery.advances > 0 {
+                    merge_recovery::emit_event(
+                        &deps.db,
+                        entry,
+                        "merged",
+                        format!(
+                            "Merged `{}` after {} merge retries and {} base advances.",
+                            &expected_head[..expected_head.len().min(8)],
+                            recovery.retries,
+                            recovery.advances
+                        ),
+                        false,
+                    )
+                    .await;
+                }
+            }
+            merge_recovery::clear(deps, entry.id).await;
             Ok(AdvanceOutcome::Merged)
         }
-        Err(err) => {
-            dequeue_entry(
+        Err(err) => Ok(handle_merge_refusal(deps, profile, entry, expected_head, err.into()).await),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
+}
+
+/// Decide what a refused (or ambiguous) merge means. Always re-reads GitHub first so a merge
+/// that actually happened is reconciled instead of dequeued, then classifies the refusal:
+/// pending checks and transient errors retry with persisted backoff, a moved base re-enters
+/// the normal rebase/verify/wait cycle, and denials or exhausted budgets dequeue with context.
+async fn handle_merge_refusal(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    err: anyhow::Error,
+) -> AdvanceOutcome {
+    let scrubbed = scrub_secrets(&format!("{err:#}"));
+    let mut failure = merge_recovery::classify_merge_error(&err);
+    let live = deps
+        .github
+        .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+        .await
+        .ok();
+    if let Some(info) = live {
+        // Reconcile an ambiguous outcome, and let every external change (merged, closed,
+        // draft, retargeted, new head, failed checks) settle through the normal waiting
+        // rules. Mergeability is handled below so a conflict gets the rebase remediation.
+        let conflicting = info.mergeable.eq_ignore_ascii_case("CONFLICTING");
+        let mut settled = info;
+        settled.mergeable = "UNKNOWN".to_owned();
+        match validate_waiting_pr_info(deps, profile, entry, expected_head, settled).await {
+            Ok(WaitingPrStatus::Settled(outcome)) => return outcome,
+            Ok(WaitingPrStatus::PendingChecks) if failure == MergeFailure::Ambiguous => {
+                failure = MergeFailure::PendingChecks;
+            }
+            _ => {}
+        }
+        if conflicting && failure != MergeFailure::Denied {
+            failure = MergeFailure::Conflict;
+        } else if failure == MergeFailure::Ambiguous {
+            failure = MergeFailure::Denied;
+        }
+    } else if failure == MergeFailure::Ambiguous {
+        failure = MergeFailure::Transient;
+    }
+
+    let mut recovery = match merge_recovery::load(deps, entry.id).await {
+        Ok(state) => state,
+        Err(db_err) => {
+            tracing::warn!(entry_id = entry.id, error = %db_err, "order-up land queue: cannot read merge recovery state; dequeuing fail-closed");
+            return fail_merge(
                 deps,
                 entry,
+                expected_head,
                 FailureKind::Other,
-                format!("MERGE_FAILED: {err}"),
-                Vec::new(),
-                true,
+                format!(
+                    "{} {scrubbed} (recovery state unreadable; dequeued fail-closed)",
+                    merge_recovery::EXHAUSTED_PREFIX
+                ),
+                0,
+                None,
             )
             .await;
-            Ok(AdvanceOutcome::Dequeued)
+        }
+    };
+    let now = deps.db.now().unix_timestamp();
+    if recovery.first_at == 0 {
+        recovery.first_at = now;
+    }
+    recovery.note_head(expected_head);
+    recovery.last_kind = format!("{failure:?}");
+    recovery.last_error = scrubbed.chars().take(400).collect();
+
+    match failure {
+        MergeFailure::CheckFailed => {
+            return fail_merge(
+                deps,
+                entry,
+                expected_head,
+                FailureKind::ChecksFailed,
+                format!(
+                    "CHECKS_FAILED: GitHub reports a required check failed on {}: {scrubbed}",
+                    short(expected_head)
+                ),
+                recovery.retries + recovery.advances,
+                None,
+            )
+            .await;
+        }
+        MergeFailure::Denied => {
+            return fail_merge(
+                deps,
+                entry,
+                expected_head,
+                FailureKind::Other,
+                format!("{} {scrubbed}", merge_recovery::DENIED_PREFIX),
+                recovery.retries + recovery.advances,
+                Some("GitHub refused the controller's merge on permission, branch-protection or review policy. The queue never bypasses these. Ask a repository admin to fix the policy or merge manually; do not re-queue until then.".to_owned()),
+            )
+            .await;
+        }
+        MergeFailure::Other => {
+            return fail_merge(
+                deps,
+                entry,
+                expected_head,
+                FailureKind::Other,
+                format!("{} {scrubbed}", merge_recovery::LEGACY_PREFIX),
+                recovery.retries + recovery.advances,
+                None,
+            )
+            .await;
+        }
+        MergeFailure::PendingChecks | MergeFailure::Transient => {
+            recovery.retries += 1;
+            if recovery.retries > merge_recovery::MAX_MERGE_RETRIES {
+                return exhaust_merge(deps, entry, expected_head, &recovery, &scrubbed).await;
+            }
+            recovery.next_at = now + merge_recovery::MergeRecovery::backoff_secs(recovery.retries);
+            if let Err(db_err) = merge_recovery::store(deps, entry.id, &recovery).await {
+                tracing::warn!(entry_id = entry.id, error = %db_err, "order-up land queue: cannot persist merge retry; dequeuing fail-closed");
+                return exhaust_merge(deps, entry, expected_head, &recovery, &scrubbed).await;
+            }
+            let reason = format!(
+                "Merge of `{}` refused ({:?}); waiting and retrying ({}/{}): {scrubbed}",
+                short(expected_head),
+                failure,
+                recovery.retries,
+                merge_recovery::MAX_MERGE_RETRIES
+            );
+            let still_active = hold_waiting(
+                deps,
+                entry,
+                expected_head,
+                LandQueueState::WaitingChecks,
+                reason.clone(),
+            )
+            .await;
+            if still_active {
+                merge_recovery::emit_event(&deps.db, entry, "retry", reason, false).await;
+            }
+            AdvanceOutcome::Waiting
+        }
+        MergeFailure::BaseMoved | MergeFailure::Conflict | MergeFailure::Ambiguous => {
+            recovery.advances += 1;
+            if recovery.advances > merge_recovery::MAX_BASE_ADVANCES {
+                return exhaust_merge(deps, entry, expected_head, &recovery, &scrubbed).await;
+            }
+            recovery.next_at = 0;
+            if let Err(db_err) = merge_recovery::store(deps, entry.id, &recovery).await {
+                tracing::warn!(entry_id = entry.id, error = %db_err, "order-up land queue: cannot persist base advance; dequeuing fail-closed");
+                return exhaust_merge(deps, entry, expected_head, &recovery, &scrubbed).await;
+            }
+            // Re-enter the normal cycle: lease-guarded rebase onto the new base, renewed
+            // verification, then a wait for the required checks of the updated SHA.
+            let reason = format!(
+                "Base moved or merge refused for `{}` ({:?}); rebasing, reverifying and re-waiting ({}/{}): {scrubbed}",
+                short(expected_head),
+                failure,
+                recovery.advances,
+                merge_recovery::MAX_BASE_ADVANCES
+            );
+            let still_active = hold_waiting(
+                deps,
+                entry,
+                expected_head,
+                LandQueueState::Queued,
+                reason.clone(),
+            )
+            .await;
+            if still_active {
+                merge_recovery::emit_event(&deps.db, entry, "advance", reason, false).await;
+                AdvanceOutcome::Requeued
+            } else {
+                AdvanceOutcome::Waiting
+            }
         }
     }
+}
+
+/// Return the entry to `state` (from `merging`) keeping the head it was verified at.
+async fn hold_waiting(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    state: LandQueueState,
+    reason: String,
+) -> bool {
+    deps.db
+        .update_land_queue_state(UpdateLandQueueStateRequest {
+            id: entry.id,
+            state,
+            rebased_head: Some(expected_head.to_owned()),
+            patch_id: None,
+            reason: Some(reason),
+            failing_checks: Some(Vec::new()),
+            batch_id: if state == LandQueueState::Queued {
+                Some(None)
+            } else {
+                None
+            },
+            failure_card: None,
+        })
+        .await
+        .unwrap_or(false)
+}
+
+async fn exhaust_merge(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    recovery: &merge_recovery::MergeRecovery,
+    scrubbed: &str,
+) -> AdvanceOutcome {
+    let spent = recovery.retries.saturating_sub(1) + recovery.advances.saturating_sub(1);
+    let notes = format!(
+        "Spent {} merge retries and {} base advances over heads [{}]; last refusal ({}): {}. Recover with the Paseo merge request for this run (same PR, gates restored) or fix the cause and re-queue.",
+        recovery.retries,
+        recovery.advances,
+        recovery.lineage.iter().map(|h| short(h)).collect::<Vec<_>>().join(" -> "),
+        recovery.last_kind,
+        recovery.last_error
+    );
+    fail_merge(
+        deps,
+        entry,
+        expected_head,
+        FailureKind::Other,
+        format!(
+            "{} merge retry budget spent for {}: {scrubbed}",
+            merge_recovery::EXHAUSTED_PREFIX,
+            short(expected_head)
+        ),
+        spent,
+        Some(notes),
+    )
+    .await
+}
+
+async fn fail_merge(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    kind: FailureKind,
+    reason: String,
+    retries: u32,
+    notes: Option<String>,
+) -> AdvanceOutcome {
+    let mut card = FailureCard::new(kind, reason.clone(), requeue_command_for(entry));
+    card.head = Some(expected_head.to_owned());
+    card.retries = retries;
+    card.notes = notes;
+    let failing = if kind == FailureKind::ChecksFailed {
+        vec!["required checks".to_owned()]
+    } else {
+        Vec::new()
+    };
+    dequeue_entry_with_card(deps, entry, reason.clone(), failing, true, card).await;
+    merge_recovery::emit_event(&deps.db, entry, "dequeued", reason, true).await;
+    AdvanceOutcome::Dequeued
 }
 
 async fn process_single_entry(
@@ -5454,6 +5742,7 @@ async fn dequeue_entry_with_card(
         clear_exec_error_count(deps, entry.id).await;
         clear_pending_push_head(deps, entry.id).await;
         clear_batch_waiting_receipt(deps, entry.id).await;
+        merge_recovery::clear(deps, entry.id).await;
         let _ = deps
             .db
             .invalidate_speculative_lanes_for_entry(entry.id, format!("Dequeued: {reason}"))

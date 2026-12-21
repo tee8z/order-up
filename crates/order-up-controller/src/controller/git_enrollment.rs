@@ -643,6 +643,165 @@ impl Controller {
         }))
     }
 
+    /// Idempotent, authorized recovery of an open PR whose landing was dequeued by a merge
+    /// refusal (including legacy `MERGE_FAILED` entries such as Ghost Kitchen #125).
+    ///
+    /// Returns `Ok(None)` when the run has no dequeued landing to recover so the ordinary
+    /// enrollment proceeds. It refuses, with an explanation, anything it cannot prove safe:
+    /// the original run evidence and authorization are revalidated, the live PR head must be
+    /// the controller's own recorded rebase of the reviewed head with an unchanged patch, and
+    /// the same queue row is revived so no duplicate run, PR or entry appears. The queue then
+    /// re-runs its normal gates (rebase with lease, verification, required checks, merge).
+    async fn recover_dequeued_landing(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        head: &str,
+    ) -> Result<Option<Value>> {
+        use crate::land_queue::merge_recovery as recovery;
+        let Some(url) = run.pr_url.as_deref() else {
+            return Ok(None);
+        };
+        let (repo, number) = parse_pr_url(url)?;
+        let Some(entry) = self.deps.db.latest_land_entry_for_pr(&repo, number).await? else {
+            return Ok(None);
+        };
+        if entry.run_id.as_deref() != Some(run.id.as_str()) || entry.queued_head != head {
+            return Ok(None);
+        }
+        let status = |state: &str| {
+            json!({"status": state, "id": entry.id, "head": head, "pr_url": url,
+                   "live_head": entry.rebased_head})
+        };
+        if entry.state.is_active() {
+            return Ok(Some(status("queued")));
+        }
+        match entry.state {
+            order_up_core::land_queue::LandQueueState::Merged => return Ok(Some(status("merged"))),
+            order_up_core::land_queue::LandQueueState::Dequeued => {}
+            _ => return Ok(None),
+        }
+        let reason = entry
+            .failure_card
+            .as_ref()
+            .map(|c| c.summary.as_str())
+            .unwrap_or(entry.reason.as_str());
+        ensure!(
+            recovery::recoverable_reason(reason),
+            "Unsafe to recover: the landing was dequeued for a reason that needs a fix or new \
+             review first ({}). Address it and request the merge again.",
+            order_up_core::land_queue::scrub_secrets(reason)
+        );
+        let rebased = entry
+            .rebased_head
+            .clone()
+            .context("Unsafe to recover: no controller rebase was recorded for this entry")?;
+        let patch_id = entry
+            .patch_id
+            .clone()
+            .context("Unsafe to recover: no patch identity was recorded for this entry")?;
+        ensure!(
+            !self.git_paused().await?,
+            "Execution is on hold or the builder is reserved"
+        );
+        let used = recovery::recovery_requests(&self.deps.db, entry.id).await;
+        ensure!(
+            used < recovery::MAX_RECOVERY_REQUESTS,
+            "Recovery limit reached ({used} of {}). A person must inspect the PR and queue it again.",
+            recovery::MAX_RECOVERY_REQUESTS
+        );
+        // Original run evidence and the enrollment authorization, exactly as the merge gate
+        // will recheck them; stale review or verification fails here with its own message.
+        Self::exact_proof(&self.deps.db, run, profile, head).await?;
+        crate::controller::verify_land_policy(&self.deps.db, profile, &entry).await?;
+        let info = self
+            .deps
+            .github
+            .inspect_pr_for_landing(&repo, number)
+            .await?;
+        ensure!(
+            info.url == url
+                && info.state == PullRequestState::Open
+                && !info.is_draft
+                && info.is_cross_repository == Some(false)
+                && info.base_ref_name == profile.branch
+                && info.head_ref_name == entry.branch,
+            "Unsafe to recover: the PR is not open, ready, same-repository and on the target branch"
+        );
+        ensure!(
+            info.head_ref_oid == rebased,
+            "Unsafe to recover: the PR head {} is not the controller's recorded rebase {}. \
+             Someone changed the branch, so it needs renewed verification and independent review.",
+            &info.head_ref_oid[..info.head_ref_oid.len().min(8)],
+            &rebased[..rebased.len().min(8)]
+        );
+        // Patch equivalence: the live head must carry exactly the reviewed patch.
+        let work_dir = self
+            .deps
+            .config
+            .state
+            .join("land-recovery")
+            .join(&entry.target_id)
+            .join(format!("entry-{}", entry.id));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let remote_url = self
+            .deps
+            .config
+            .repositories
+            .get(&entry.target_id)
+            .cloned()
+            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+        let git = self.deps.git.clone();
+        let proven = async {
+            git.prepare_checkout(
+                &self.deps.config.state,
+                &entry.target_id,
+                &profile.repository,
+                &profile.branch,
+                &remote_url,
+                &work_dir,
+            )
+            .await?;
+            let fetched = git
+                .fetch_branch(&work_dir, &remote_url, &entry.branch)
+                .await?;
+            let base = git.merge_base(&work_dir, "HEAD", &fetched).await?;
+            let live_patch = git.patch_id(&work_dir, &base, &fetched).await?;
+            Ok::<_, anyhow::Error>((fetched, live_patch))
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let (fetched, live_patch) = proven?;
+        ensure!(
+            fetched == rebased && live_patch == patch_id,
+            "Unsafe to recover: the branch content no longer matches the reviewed patch. \
+             It needs renewed verification and independent review."
+        );
+        let note = format!(
+            "Recovering landing of `{}` (reviewed `{}`, controller rebase `{}`); requeued same PR, gates restored: rebase, verify, required checks, merge.",
+            url,
+            &head[..8],
+            &rebased[..8]
+        );
+        if !self
+            .deps
+            .db
+            .requeue_dequeued_land_entry(entry.id, head.to_owned(), rebased.clone(), note.clone())
+            .await?
+        {
+            let current = self.deps.db.latest_land_entry_for_pr(&repo, number).await?;
+            if current.is_some_and(|e| e.id == entry.id && e.state.is_active()) {
+                return Ok(Some(status("queued")));
+            }
+            bail!("The landing changed while recovering. Refresh the run and try again.");
+        }
+        recovery::store_recovery_requests(&self.deps.db, entry.id, used + 1).await?;
+        recovery::emit_event(&self.deps.db, &entry, "recovered", note, false).await;
+        let mut out = status("recovery_queued");
+        out["recovery"] = json!(used + 1);
+        Ok(Some(out))
+    }
+
     /// Paseo may request work on an existing reviewed target. In particular,
     /// a chat request never acts as an operator's approval on an approval target.
     pub(super) async fn rpc_paseo_pr(&self, action: &str, req: &Value) -> Result<Value> {
@@ -702,6 +861,10 @@ impl Controller {
                     !cfg.land_dry_run,
                     "Landing is in dry-run mode. No live merge was requested."
                 );
+                if let Some(recovered) = self.recover_dequeued_landing(&run, &profile, head).await?
+                {
+                    return Ok(recovered);
+                }
                 let id = self.enroll_git(&run, head, false).await?.context(
                     "Controller policy requires human intervention. Check the Land Queue.",
                 )?;

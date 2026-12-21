@@ -4754,6 +4754,46 @@ impl ControllerStore {
         Ok(rows.iter().map(land_queue_from_row).collect())
     }
 
+    /// Compare-and-set revival of a `dequeued` row back to `queued` for authorized
+    /// recovery. The row keeps its id, heads and patch id so provenance is preserved
+    /// and no duplicate entry is created. Returns `false` when the row is no longer
+    /// the newest entry for its PR, is not dequeued, its heads moved, or another
+    /// entry for the PR is already active.
+    pub async fn requeue_dequeued_land_entry(
+        &self,
+        conn: &mut SqliteConnection,
+        id: i64,
+        queued_head: &str,
+        rebased_head: &str,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let stamp = format_utc_seconds(now);
+        let res = sqlx::query(
+            "UPDATE land_queue
+             SET state = 'queued', reason = ?, failing_checks = '[]', failure_card = NULL,
+                 batch_id = NULL, updated_at = ?
+             WHERE id = ? AND state = 'dequeued' AND queued_head = ? AND rebased_head = ?
+               AND id = (SELECT MAX(l.id) FROM land_queue l
+                         WHERE lower(l.repository) = lower(land_queue.repository)
+                           AND l.pr_number = land_queue.pr_number)
+               AND NOT EXISTS (SELECT 1 FROM land_queue o
+                               WHERE lower(o.repository) = lower(land_queue.repository)
+                                 AND o.pr_number = land_queue.pr_number AND o.id != land_queue.id
+                                 AND o.state IN ('queued', 'rebasing', 'verifying',
+                                                 'waiting_checks', 'merging', 'blocked'))",
+        )
+        .bind(reason)
+        .bind(&stamp)
+        .bind(id)
+        .bind(queued_head)
+        .bind(rebased_head)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Transitions a `dequeued` land-queue row to `merged` or `cancelled` once GitHub confirms
     /// the PR was merged or closed outside the queue.
     pub async fn reconcile_dequeued_land_entry(

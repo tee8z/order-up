@@ -1372,6 +1372,8 @@ impl Verifier for MockVerifier {
 }
 
 type AfterMergeHook = Arc<dyn Fn(u64) + Send + Sync>;
+/// One scripted `merge_pr` attempt: may mutate the fake forge, then optionally refuse.
+type MergeScript = Box<dyn FnMut() -> Option<AdapterError> + Send>;
 
 enum DraftRace {
     AfterStatus(String),
@@ -1412,6 +1414,8 @@ struct MockGitHub {
     inspect_pr_refusal_calls: Mutex<BTreeMap<usize, String>>,
     inspect_pr_transient_calls: Mutex<BTreeMap<usize, String>>,
     after_merge: Mutex<Option<AfterMergeHook>>,
+    merge_script: Mutex<std::collections::VecDeque<MergeScript>>,
+    merge_attempts: AtomicUsize,
 }
 
 impl MockGitHub {
@@ -1449,6 +1453,8 @@ impl MockGitHub {
             inspect_pr_refusal_calls: Mutex::new(BTreeMap::new()),
             inspect_pr_transient_calls: Mutex::new(BTreeMap::new()),
             after_merge: Mutex::new(None),
+            merge_script: Mutex::new(std::collections::VecDeque::new()),
+            merge_attempts: AtomicUsize::new(0),
         }
     }
 
@@ -1754,6 +1760,13 @@ impl GitHub for MockGitHub {
         expected_head: &str,
         method: PrMergeMethod,
     ) -> AdapterResult<()> {
+        self.merge_attempts.fetch_add(1, Ordering::SeqCst);
+        let scripted = self.merge_script.lock().unwrap().pop_front();
+        if let Some(mut step) = scripted {
+            if let Some(err) = step() {
+                return Err(err);
+            }
+        }
         self.merge_methods.lock().unwrap().push(method);
         let bare = self.bare_repo_for(repository);
         let mut prs = self.landing_prs.lock().unwrap();
@@ -19111,5 +19124,515 @@ async fn check_pr_resume(from_other_chat: bool) {
         let payload: serde_json::Value = serde_json::from_str(&receipts[0].payload_json).unwrap();
         assert_eq!(payload["observer_agent_id"], other_chat);
     }
+    close_writer(h.writer).await;
+}
+
+// ---- Land Queue merge-refusal recovery (Ghost Kitchen #125 class) ----
+
+fn pending_check_refusal() -> Option<AdapterError> {
+    Some(AdapterError::refused(
+        Some(405),
+        "GitHub HTTP 405: Required status check \"CI Result\" is expected.",
+    ))
+}
+
+fn script_merge(h: &TestHarness, step: impl FnMut() -> Option<AdapterError> + Send + 'static) {
+    h.github
+        .merge_script
+        .lock()
+        .unwrap()
+        .push_back(Box::new(step));
+}
+
+/// Reviewed Paseo-style run with an open PR whose base then advances, so the queue must rebase.
+async fn recovery_scenario() -> (TestHarness, String, String) {
+    let h = landing_harness("merge='review'", false).await;
+    let (id, head, _branch) = reviewed_pr(&h).await;
+    push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "NOTES.md",
+        "main moved\n",
+        "docs: move main",
+    );
+    (h, id, head)
+}
+
+fn advance_main(bare: &Path, n: usize) {
+    push_file_commit(
+        bare,
+        "main",
+        None,
+        &format!("MOVED-{n}.md"),
+        "main advanced\n",
+        &format!("docs: advance main {n}"),
+    );
+}
+
+/// Run ticks with the pinned clock moved far enough past any backoff each time.
+async fn tick_n(h: &TestHarness, ticks: usize) {
+    for _ in 0..ticks {
+        let now = h.db.now() + time::Duration::seconds(400);
+        h.db.mutations().clock().pin(Some(now));
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+}
+
+async fn merge_recovery_state(h: &TestHarness, id: i64) -> Option<Value> {
+    h.db.setting_value(&format!("land_merge_recovery:{id}"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn merge_pending_required_check_waits_with_persisted_backoff_then_merges() {
+    let (h, _run, _head) = recovery_scenario().await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(OffsetDateTime::now_utc()));
+    for _ in 0..2 {
+        script_merge(&h, pending_check_refusal);
+    }
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::WaitingChecks, "{entry:?}");
+    assert!(
+        entry.reason.contains("waiting and retrying (1/"),
+        "{}",
+        entry.reason
+    );
+    let state = merge_recovery_state(&h, entry.id).await.expect("persisted");
+    assert_eq!(state["retries"], 1);
+    let attempts = h.github.merge_attempts.load(Ordering::SeqCst);
+    // The persisted backoff stops an immediate re-poll (a restart reads the same state).
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), attempts);
+    tick_n(&h, 4).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Merged, "{entry:?}");
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+    assert!(merge_recovery_state(&h, entry.id).await.is_none());
+    close_writer(h.writer).await;
+}
+
+async fn thread_event_kinds(h: &TestHarness, run_id: &str) -> Vec<(String, String)> {
+    let mut conn = h.db.readers().acquire().await.unwrap();
+    order_up_db::paseo_threads::thread_events_since(&mut conn, run_id, 0, 200)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.kind, e.summary))
+        .collect()
+}
+
+#[tokio::test]
+async fn merge_refused_after_base_advance_rebases_reverifies_and_lands_the_same_entry() {
+    let (h, run, head) = recovery_scenario().await;
+    let prs_before = h.github.created_prs.lock().unwrap().len();
+    h.db.mutations()
+        .clock()
+        .pin(Some(OffsetDateTime::now_utc()));
+    let bare = h.bare_repo.clone();
+    // Main advances after our rebase and before the merge is submitted, twice in a row.
+    for n in 0..2 {
+        let bare = bare.clone();
+        script_merge(&h, move || {
+            advance_main(&bare, n);
+            Some(AdapterError::conflict(
+                Some(409),
+                "GitHub HTTP 409: Head branch was modified. Review and try the merge again.",
+            ))
+        });
+    }
+    tick_n(&h, 1).await;
+    let first = land_entry(&h, 42).await;
+    assert_eq!(first.state, LandQueueState::Queued, "{first:?}");
+    assert_eq!(first.queued_head, head, "reviewed head is preserved");
+    let first_rebased = first.rebased_head.clone().unwrap();
+    assert_ne!(first_rebased, head);
+    tick_n(&h, 4).await;
+    let done = land_entry(&h, 42).await;
+    assert_eq!(done.state, LandQueueState::Merged, "{done:?}");
+    assert_eq!(done.id, first.id, "no duplicate queue entry");
+    assert_ne!(
+        done.rebased_head.unwrap(),
+        first_rebased,
+        "rebased again onto the new base"
+    );
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+    assert_eq!(h.github.created_prs.lock().unwrap().len(), prs_before);
+    let kinds = thread_event_kinds(&h, &run).await;
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, s)| k == "landing_recovery" && s.contains("rebasing")),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(_, s)| s.contains("after 0 merge retries and 2 base advances")),
+        "{kinds:?}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn repeated_base_advances_are_bounded_and_dequeue_with_lineage_context() {
+    let (h, _run, _head) = recovery_scenario().await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(OffsetDateTime::now_utc()));
+    for n in 0..10 {
+        let bare = h.bare_repo.clone();
+        script_merge(&h, move || {
+            advance_main(&bare, n);
+            Some(AdapterError::conflict(
+                Some(409),
+                "Base branch was modified",
+            ))
+        });
+    }
+    tick_n(&h, 12).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued, "{entry:?}");
+    assert!(
+        entry.reason.starts_with("MERGE_RECOVERY_EXHAUSTED:"),
+        "{}",
+        entry.reason
+    );
+    let card = entry.failure_card.expect("card");
+    let notes = card.notes.unwrap();
+    assert!(
+        notes.contains("5 base advances") || notes.contains("6 base advances"),
+        "{notes}"
+    );
+    assert!(notes.contains(" -> "), "lineage recorded: {notes}");
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 6);
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(merge_recovery_state(&h, entry.id).await.is_none());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn transient_github_errors_retry_with_a_bound_then_dequeue_with_context() {
+    let (h, _run, _head) = recovery_scenario().await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(OffsetDateTime::now_utc()));
+    for _ in 0..20 {
+        script_merge(&h, || {
+            Some(AdapterError::unavailable_status(502, None, "bad gateway"))
+        });
+    }
+    tick_n(&h, 16).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued, "{entry:?}");
+    assert!(
+        entry.reason.starts_with("MERGE_RECOVERY_EXHAUSTED:"),
+        "{}",
+        entry.reason
+    );
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 13);
+    let notes = entry.failure_card.unwrap().notes.unwrap();
+    assert!(notes.contains("13 merge retries"), "{notes}");
+    assert!(
+        notes.contains("Recover with the Paseo merge request"),
+        "{notes}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn merge_refusal_for_a_really_failing_check_dequeues_for_ci_remediation() {
+    // A required check that really failed is normal CI remediation.
+    let (h, _run, _head) = recovery_scenario().await;
+    script_merge(&h, || {
+        Some(AdapterError::refused(
+            Some(405),
+            "GitHub HTTP 405: Required status check \"CI Result\" is failing.",
+        ))
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued);
+    assert_eq!(
+        entry.failure_card.unwrap().kind,
+        order_up_core::land_queue::FailureKind::ChecksFailed
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn merge_refusal_for_permission_denial_is_never_bypassed_and_carries_context() {
+    let (h, _run, _head) = recovery_scenario().await;
+    script_merge(&h, || {
+        Some(AdapterError::refused(
+            Some(403),
+            "GitHub HTTP 403: Resource not accessible by integration",
+        ))
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued);
+    assert!(
+        entry.reason.starts_with("MERGE_DENIED:"),
+        "{}",
+        entry.reason
+    );
+    assert!(entry
+        .failure_card
+        .unwrap()
+        .notes
+        .unwrap()
+        .contains("never bypasses"));
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn merge_refusal_with_an_external_push_needs_renewed_verification() {
+    let (h, _run, _head) = recovery_scenario().await;
+    let bare = h.bare_repo.clone();
+    script_merge(&h, move || {
+        let branch = {
+            let out = git_stdout(
+                &bare,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    "refs/heads/order-up",
+                ],
+            );
+            out.lines().next().unwrap().to_owned()
+        };
+        push_file_commit(
+            &bare,
+            &branch,
+            None,
+            "external.txt",
+            "x",
+            "feat: external push",
+        );
+        Some(AdapterError::conflict(
+            Some(409),
+            "Head branch was modified",
+        ))
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued);
+    assert_eq!(
+        entry.failure_card.unwrap().kind,
+        order_up_core::land_queue::FailureKind::PushedAfterQueue
+    );
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn ambiguous_merge_outcome_is_reconciled_with_github_not_dequeued() {
+    let (h, _run, _head) = recovery_scenario().await;
+    let github = h.github.clone();
+    script_merge(&h, move || {
+        // GitHub merged, but the response was lost.
+        github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&42)
+            .unwrap()
+            .state = PullRequestState::Merged;
+        Some(AdapterError::unavailable("connection reset"))
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Merged, "{entry:?}");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn github_reported_conflict_goes_through_normal_rebase_remediation() {
+    let (h, _run, _head) = recovery_scenario().await;
+    let github = h.github.clone();
+    script_merge(&h, move || {
+        github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&42)
+            .unwrap()
+            .mergeable = "CONFLICTING".into();
+        Some(AdapterError::refused(
+            Some(405),
+            "GitHub HTTP 405: Pull Request is not mergeable",
+        ))
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Queued, "{entry:?}");
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .mergeable = "MERGEABLE".into();
+    tick_n(&h, 3).await;
+    assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Merged);
+    close_writer(h.writer).await;
+}
+
+async fn dequeue_with_legacy_failure() -> (TestHarness, String, String, i64) {
+    let (h, run, head) = recovery_scenario().await;
+    // Legacy builds dequeued every refusal as `MERGE_FAILED`; an unclassified one still does.
+    script_merge(&h, || {
+        Some(AdapterError::malformed("unclassified merge refusal"))
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued, "{entry:?}");
+    assert!(
+        entry.reason.starts_with("MERGE_FAILED:"),
+        "{}",
+        entry.reason
+    );
+    assert!(entry.rebased_head.is_some() && entry.patch_id.is_some());
+    let id = entry.id;
+    (h, run, head, id)
+}
+
+#[tokio::test]
+async fn paseo_recovers_a_legacy_dequeued_pr_idempotently_without_new_runs_or_prs() {
+    let (h, run, head, id) = dequeue_with_legacy_failure().await;
+    let prs_before = h.github.created_prs.lock().unwrap().len();
+    let runs_before =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap()
+            .len();
+    let request = json!({"action":"merge_pr","run_id":run,"head":head});
+    let first = h.controller.handle_rpc(request.clone()).await.unwrap();
+    assert_eq!(first["status"], "recovery_queued", "{first}");
+    assert_eq!(first["id"], id);
+    let second = h.controller.handle_rpc(request.clone()).await.unwrap();
+    assert_eq!(
+        second["status"], "queued",
+        "duplicate request is idempotent"
+    );
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].state, LandQueueState::Queued);
+    tick_n(&h, 3).await;
+    let done = land_entry(&h, 42).await;
+    assert_eq!(done.state, LandQueueState::Merged, "{done:?}");
+    assert_eq!(done.id, id);
+    assert_eq!(h.github.created_prs.lock().unwrap().len(), prs_before);
+    assert_eq!(
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap()
+            .len(),
+        runs_before
+    );
+    let third = h.controller.handle_rpc(request).await.unwrap();
+    assert_eq!(third["status"], "merged");
+    let kinds = thread_event_kinds(&h, &run).await;
+    assert!(
+        kinds.iter().any(|(_, s)| s.contains("gates restored")),
+        "{kinds:?}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_recovery_refuses_an_externally_changed_branch() {
+    let (h, run, head, _id) = dequeue_with_legacy_failure().await;
+    let branch = git_stdout(
+        &h.bare_repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/order-up",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    push_file_commit(
+        &h.bare_repo,
+        &branch,
+        None,
+        "late.txt",
+        "unreviewed",
+        "feat: late change",
+    );
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Unsafe to recover"), "{err}");
+    assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Dequeued);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_recovery_refuses_a_policy_denial() {
+    let (h, run, head) = recovery_scenario().await;
+    script_merge(&h, || {
+        Some(AdapterError::refused(
+            Some(403),
+            "GitHub HTTP 403: forbidden",
+        ))
+    });
+    tick_n(&h, 1).await;
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Unsafe to recover"), "{err}");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_recovery_requests_are_bounded_per_entry() {
+    let (h, run, head, _id) = dequeue_with_legacy_failure().await;
+    for _ in 0..3 {
+        let ok = h
+            .controller
+            .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "recovery_queued");
+        script_merge(&h, || {
+            Some(AdapterError::malformed("unclassified merge refusal"))
+        });
+        tick_n(&h, 1).await;
+        assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Dequeued);
+    }
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Recovery limit"), "{err}");
     close_writer(h.writer).await;
 }

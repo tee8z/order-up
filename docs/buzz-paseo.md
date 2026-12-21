@@ -453,6 +453,38 @@ For `attach_session`, add `agent_id` (Paseo agent UUID) and `provider` (register
 
 Find the run in Paseo and open its pull request. Confirm GitHub checks and independent cross-family review cover the exact commit, and verify that a restart preserves the run.
 
+## Merge refusal recovery
+
+A refused GitHub merge no longer dequeues a verified PR unconditionally. The
+Land Queue re-reads the PR and classifies the refusal:
+
+| Refusal | Behavior |
+| --- | --- |
+| Required check expected or pending, or a transient GitHub error | Stays in `waiting_checks`. Retries back off from 15 s to 300 s, up to 12 times. |
+| Base moved, head modified by the controller's own rebase, or GitHub reports a conflict | Returns to `queued`. The normal cycle runs again: rebase with lease, renewed verification, wait for the required checks of the new SHA, merge. Up to 5 advances. |
+| A required check failed | Dequeued as `checks_failed`. |
+| Permission, branch protection or review policy refusal | Dequeued as `MERGE_DENIED` with context. Nothing bypasses it. |
+| PR merged, closed, drafted, retargeted or pushed to by someone else | Settled by the existing rules. An external push dequeues as `pushed_after_queue` and needs new verification and review. |
+| Unrecognized refusal | Dequeued as `MERGE_FAILED`, as before. |
+
+The retry ledger (`land_merge_recovery:<entry id>`) records counts, the next
+attempt time and the head lineage in the database, so it survives restarts.
+Exhausted budgets dequeue as `MERGE_RECOVERY_EXHAUSTED` with the spent counts,
+heads and last refusal on the failure card. Each step appears as a
+`landing_recovery` event on the run's Paseo card, and a dequeue as a
+`landing_attention` event.
+
+A `merge_pr` request for a run whose entry was dequeued as `MERGE_FAILED` or
+`MERGE_RECOVERY_EXHAUSTED` recovers it in place. The controller revalidates
+the original run evidence and enrollment authorization, requires the live PR
+head to equal the controller's recorded rebase, and requires the patch
+identity to match the reviewed patch. It then revives the same queue entry, so
+no run, PR or entry is duplicated, and the queue reruns every gate. A repeat
+request while the entry is active returns `queued`. A request after the merge
+returns `merged`. Each entry accepts three recoveries. Anything else is
+refused with an explanation: other dequeue reasons, an externally changed
+branch, a changed patch, stale review or policy.
+
 ## Complete an existing PR from Paseo
 
 The loopback endpoint `POST /api/v1/rpc` accepts `publish_pr`, `merge_pr` and
@@ -467,7 +499,10 @@ mode. They cannot act as an enrolled approver.
   Promotion can write to GitHub even when merge simulation is enabled.
 - `merge_pr` requests landing with the controller's existing verification
   and review evidence. It refuses dry-run mode. Inspect the Land Queue and
-  the forge for the final outcome.
+  the forge for the final outcome. If the PR's landing was already dequeued
+  by a merge refusal (a legacy `MERGE_FAILED` entry or an exhausted merge
+  retry budget), the same request recovers it: see
+  [Merge refusal recovery](#merge-refusal-recovery).
 - `resume_pr` can recheck a retained draft once after an invalid review
   response. It requires a passing quick check and the same open draft,
   branch, commit and target policy. Verification and independent review run
