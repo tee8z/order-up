@@ -1494,6 +1494,19 @@ impl GitHub for HttpGitHubClient {
         verify_mark_pr_ready_response(&mutated)
     }
 
+    async fn draft_body(
+        &self,
+        repo: &str,
+        number: u64,
+        branch: &str,
+        base: &str,
+        head: &str,
+    ) -> AdapterResult<String> {
+        let path = format!("repos/{repo}/pulls/{number}");
+        let pr = self.get_json(&path).await?;
+        crate::github::checked_draft_body(&pr, repo, number, branch, base, head)
+    }
+
     async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {
         self.require_write("update pull request body")?;
         self.send_write_request(
@@ -2103,6 +2116,9 @@ mod tests {
         let pr_head_q = pr_head.clone();
         let mutations_q = mutations.clone();
         let last_body_p = last_body.clone();
+        let last_body_get = last_body.clone();
+        let head_get = pr_head.clone();
+        let draft_get = is_draft.clone();
 
         let app = Router::new()
             .route(
@@ -2154,6 +2170,16 @@ mod tests {
                             payload["body"].as_str().unwrap_or("").to_owned();
                         Json(json!({ "number": 42 }))
                     }
+                }).get(move |headers: AxumHeaderMap| {
+                    let head=head_get.lock().unwrap().clone();
+                    let body=last_body_get.lock().unwrap().clone();
+                    let draft=draft_get.load(Ordering::SeqCst);
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer read-tok");
+                        Json(json!({"number":42,"state":"open","draft":draft,"body":body,
+                            "head":{"repo":{"full_name":"example/app"},"ref":"order-up/example","sha":head},
+                            "base":{"repo":{"full_name":"example/app"},"ref":"main"}}))
+                    }
                 }),
             );
 
@@ -2199,6 +2225,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*last_body.lock().unwrap(), "## Verification\nPassed");
+        let read_draft =
+            || rw_client.draft_body("example/app", 42, "order-up/example", "main", &head);
+        assert_eq!(read_draft().await.unwrap(), "## Verification\nPassed");
+        for (branch, base, sha) in [
+            ("other", "main", &head),
+            ("order-up/example", "other", &head),
+            ("order-up/example", "main", &other_head),
+        ] {
+            assert!(rw_client
+                .draft_body("example/app", 42, branch, base, sha)
+                .await
+                .unwrap_err()
+                .is_refused());
+        }
+        is_draft.store(false, Ordering::SeqCst);
+        assert!(read_draft().await.unwrap_err().is_refused());
+        is_draft.store(true, Ordering::SeqCst);
 
         // TOCTOU: mismatched head SHA fails closed without invoking mutation.
         let err = rw_client

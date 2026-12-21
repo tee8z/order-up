@@ -834,8 +834,13 @@ pub async fn controller_rpc(
     headers: axum::http::HeaderMap,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
-    if payload["action"] == "resume_pr" {
-        return dispatch_bound_run_intake(state, headers, payload, "resume_pr").await;
+    if let Some(
+        action
+        @ ("resume_pr" | "draft_description" | "edit_draft_description" | "link_replacement"),
+    ) = payload["action"].as_str()
+    {
+        let action = action.to_owned();
+        return dispatch_bound_run_intake(state, headers, payload, &action).await;
     }
     let Some(controller) = state.controller.as_ref() else {
         return (

@@ -609,7 +609,22 @@ pub trait GitHub: Send + Sync {
         expected_head_sha: &str,
     ) -> AdapterResult<()>;
 
-    /// Replace a pull request's description body with controller-generated evidence.
+    /// Read the current draft description only if the assigned PR still matches.
+    async fn draft_body(
+        &self,
+        _repo: &str,
+        _number: u64,
+        _branch: &str,
+        _base: &str,
+        _head: &str,
+    ) -> AdapterResult<String> {
+        Err(AdapterError::refused(
+            None,
+            "Draft descriptions are unavailable",
+        ))
+    }
+
+    /// Replace a pull request's description body.
     async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()>;
 
     /// Post a concise status/dequeue notice comment on a PR.
@@ -625,6 +640,38 @@ pub trait GitHub: Send + Sync {
         _head: &str,
     ) -> AdapterResult<CommitChecksReport> {
         Ok(CommitChecksReport::default())
+    }
+}
+
+pub(crate) fn checked_draft_body(
+    pr: &Value,
+    repo: &str,
+    number: u64,
+    branch: &str,
+    base: &str,
+    head: &str,
+) -> AdapterResult<String> {
+    if pr["number"] != number
+        || pr["state"] != "open"
+        || pr["draft"] != true
+        || ["head", "base"].iter().any(|&side| {
+            pr[side]["repo"]["full_name"]
+                .as_str()
+                .is_none_or(|name| !name.eq_ignore_ascii_case(repo))
+        })
+        || pr["head"]["ref"] != branch
+        || pr["base"]["ref"] != base
+        || pr["head"]["sha"] != head
+    {
+        return Err(AdapterError::refused(
+            None,
+            "Draft, branch or commit changed. Refresh the run.",
+        ));
+    }
+    match pr.get("body") {
+        Some(Value::String(body)) => Ok(body.clone()),
+        Some(Value::Null) => Ok(String::new()),
+        _ => Err(AdapterError::malformed("Missing PR description")),
     }
 }
 
@@ -2517,6 +2564,21 @@ impl GitHub for GhCliClient {
             )
             .await?;
         verify_mark_pr_ready_response(&mutated)
+    }
+
+    async fn draft_body(
+        &self,
+        repo: &str,
+        number: u64,
+        branch: &str,
+        base: &str,
+        head: &str,
+    ) -> AdapterResult<String> {
+        let path = format!("repos/{repo}/pulls/{number}");
+        let pr = self
+            .run_gh_json(vec!["api".into(), path], self.default_timeout, None)
+            .await?;
+        crate::github::checked_draft_body(&pr, repo, number, branch, base, head)
     }
 
     async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {

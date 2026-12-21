@@ -716,7 +716,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export const ENQUEUE_RUN_TOOL_DESCRIPTION =
   "Submit work to Order Up bound to THIS Paseo conversation. Order Up runs coding, retries, verification and independent review in a background workspace and updates one live card in this chat. Pick the kind: " +
   "(1) Normal run (omit kind): new work. Order Up starts from the current default branch and opens a new PR. " +
-  '(2) kind="revise" with pr_number or pr_url: for "update/revise/fix PR #N" requests on an existing Order Up PR (head branch order-up/*, same repository, open). Order Up starts from that PR\'s current head, adds commits to the same branch and updates the same PR; it never opens a second PR or force-pushes. It rejects closed PRs, forks, non-order-up branches and PRs another active run is still working on. If rejected, queue a normal run instead. ' +
+  '(2) kind="revise" with pr_number or pr_url: for "update/revise/fix PR #N" requests that need code changes on an existing Order Up PR (head branch order-up/*, same repository, open). Order Up starts from that PR\'s current head, adds commits to the same branch and updates the same PR; it never opens a second PR or force-pushes. It rejects closed PRs, forks, non-order-up branches and PRs another active run is still working on. For description-only edits use draft_description and edit_draft_description when available. Do not queue a coding job for PR text. ' +
   '(3) kind="review" with pr_number or pr_url: read-only independent review of a PR; no code changes, no branch push, verdict reported back to this chat. ' +
   "Reuse the same submission_id only when retrying after an uncertain/dropped response; omit submission_id for a fresh submission.";
 

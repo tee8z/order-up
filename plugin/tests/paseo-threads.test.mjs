@@ -445,6 +445,16 @@ test("acceptOrderedSnapshot ignores replayed older sequence or earlier attempt",
   assert.equal(acceptOrderedSnapshot(current, newer), newer);
 });
 
+test("superseded and closed runs never claim their drafts merged", () => {
+  const closed = makeSnapshot({ stage: "closed", pr_url: "https://github.com/example/app/pull/5" });
+  assert.equal(presentRunSnapshot(closed).statusLabel, "Closed");
+  const replaced = presentRunSnapshot({ ...closed, superseded_by: "replacement", summary: "Superseded by PA-6." });
+  assert.equal(replaced.statusLabel, "Superseded");
+  assert.equal(replaced.tone, "muted");
+  assert.equal(replaced.prBadge, null);
+  assert.equal(replaced.headline, "Superseded by PA-6.");
+});
+
 test("presentRunSnapshot distinguishes draft PR from merge and formats checks/review", () => {
   const draft = presentRunSnapshot(
     makeSnapshot({
