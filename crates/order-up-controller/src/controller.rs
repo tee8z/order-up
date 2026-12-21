@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -397,8 +398,92 @@ struct TickState {
     next_nightly_check_unix: Option<i64>,
     nightly_sweep_cancel: Option<CancellationToken>,
     nightly_sweep_task: Option<tokio::task::JoinHandle<()>>,
+    eval_run_cancel: Option<CancellationToken>,
+    eval_run_tasks: tokio::task::JoinSet<()>,
     next_dreams_check_unix: Option<i64>,
     capacity_ledger: ReservationLedger,
+}
+
+/// Lock-free CAS soft-lock guard ensuring single-flight on-demand eval launches
+/// without a `Semaphore`. Dropping the guard (on normal completion, early return,
+/// cancellation, or panic) atomically releases the slot.
+struct EvalRunGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl EvalRunGuard {
+    fn try_acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for EvalRunGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+/// Pure dispatch classification for a waiting run before quota/capacity/lane checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchKind {
+    Ignored,
+    ActiveCoderPoll,
+    CoderStart,
+    StageStart,
+    Verification,
+    Lane(&'static str),
+    Other,
+}
+
+impl DispatchKind {
+    fn is_start(self) -> bool {
+        matches!(self, Self::CoderStart | Self::StageStart)
+    }
+
+    fn is_heavy(self) -> bool {
+        matches!(self, Self::StageStart | Self::Verification)
+    }
+
+    fn lane(self) -> Option<&'static str> {
+        match self {
+            Self::StageStart | Self::Verification => Some("verification"),
+            Self::Lane(name) => Some(name),
+            Self::Ignored | Self::ActiveCoderPoll | Self::CoderStart | Self::Other => None,
+        }
+    }
+}
+
+fn classify_pending_run(
+    run: &order_up_core::model::RunRow,
+    owned: &HashSet<String>,
+) -> DispatchKind {
+    if owned.contains(&run.id) || run.stage == "ready" {
+        return DispatchKind::Ignored;
+    }
+    if run.is_cancelled()
+        && !matches!(
+            run.stage.as_str(),
+            "publishing" | "publication_attention" | "publication_retry"
+        )
+    {
+        return DispatchKind::Ignored;
+    }
+    match run.stage.as_str() {
+        "coding" => DispatchKind::ActiveCoderPoll,
+        "queued" if run.stage_id.is_empty() => DispatchKind::CoderStart,
+        "queued" => DispatchKind::StageStart,
+        "verification_queued" => DispatchKind::Verification,
+        "review_queued" => DispatchKind::Lane("review"),
+        "publish_queued" | "publication_attention" | "publication_retry" | "publishing" => {
+            DispatchKind::Lane("publication")
+        }
+        _ => DispatchKind::Other,
+    }
 }
 
 /// Result of evaluating one due target during a scheduled dreams (`skill-consolidate`) sweep.
@@ -508,7 +593,7 @@ pub struct Controller {
     watcher_run_lock: Arc<Mutex<()>>,
     hosted_assignment_lock: Arc<Mutex<()>>,
     decision_chats_lock: Arc<Mutex<()>>,
-    eval_run_semaphore: Arc<Semaphore>,
+    eval_run_active: Arc<AtomicBool>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
     job_binds: Arc<crate::job_events::PendingJobBindStore>,
     direct_sandbox_manager: Option<Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
@@ -758,6 +843,8 @@ impl Controller {
                 next_nightly_check_unix: None,
                 nightly_sweep_cancel: None,
                 nightly_sweep_task: None,
+                eval_run_cancel: None,
+                eval_run_tasks: tokio::task::JoinSet::new(),
                 next_dreams_check_unix: None,
                 capacity_ledger: ReservationLedger::default(),
             })),
@@ -767,7 +854,7 @@ impl Controller {
             watcher_run_lock: Arc::new(Mutex::new(())),
             hosted_assignment_lock: Arc::new(Mutex::new(())),
             decision_chats_lock: Arc::new(Mutex::new(())),
-            eval_run_semaphore: Arc::new(Semaphore::new(1)),
+            eval_run_active: Arc::new(AtomicBool::new(false)),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
             direct_sandbox_manager,
@@ -1177,7 +1264,13 @@ impl Controller {
             }
         }
 
-        // Drain supervised worker tasks cleanly before closing sole-writer.
+        self.shutdown_background_tasks().await;
+        Ok(())
+    }
+
+    /// Mark `shutting_down`, cancel all supervised background tasks, and drain
+    /// them cleanly before closing sole-writer.
+    async fn shutdown_background_tasks(&self) {
         // Mark `shutting_down` first and await `watcher_task` before taking
         // `worktree_hygiene_task` so builder-watcher cannot race a new sweep
         // past drain, then shut down worktree hygiene cooperatively without
@@ -1196,6 +1289,8 @@ impl Controller {
             paseo_watch_task,
             nightly_sweep_cancel,
             nightly_sweep_task,
+            eval_run_cancel,
+            mut eval_run_tasks,
         ) = {
             let mut st = self.tick_state.lock().await;
             st.shutting_down = true;
@@ -1215,12 +1310,17 @@ impl Controller {
                 st.paseo_watch_task.take(),
                 st.nightly_sweep_cancel.take(),
                 st.nightly_sweep_task.take(),
+                st.eval_run_cancel.take(),
+                std::mem::take(&mut st.eval_run_tasks),
             )
         };
         if let Some(tok) = discovery_cancel {
             tok.cancel();
         }
         if let Some(tok) = nightly_sweep_cancel {
+            tok.cancel();
+        }
+        if let Some(tok) = eval_run_cancel {
             tok.cancel();
         }
         if let Some(task) = git_queue_task {
@@ -1259,7 +1359,13 @@ impl Controller {
         if let Some(handle) = nightly_sweep_task {
             let _ = handle.await;
         }
-        Ok(())
+        while let Some(res) = eval_run_tasks.join_next().await {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    tracing::error!(error = %err, "order-up: eval run supervisor task panicked during shutdown");
+                }
+            }
+        }
     }
 
     /// Await any currently spawned background scheduled nightly sweep task cleanly
@@ -2901,40 +3007,32 @@ impl Controller {
         let mut dispatched = Vec::new();
         let owned = self.tick_state.lock().await.supervisor.owned_run_ids();
         let all_waiting = self.deps.db.runs_in_stages(WAITING_STAGES).await?;
-        let pending: Vec<_> = all_waiting
-            .into_iter()
-            .filter(|r| {
-                !owned.contains(&r.id)
-                    && r.stage != "ready"
-                    && (!r.is_cancelled()
-                        || matches!(
-                            r.stage.as_str(),
-                            "publishing" | "publication_attention" | "publication_retry"
-                        ))
-            })
-            .collect();
-        if pending.is_empty() {
+        let mut active_coders = Vec::new();
+        let mut remaining = Vec::new();
+        for run in all_waiting {
+            match classify_pending_run(&run, &owned) {
+                DispatchKind::Ignored => {}
+                DispatchKind::ActiveCoderPoll => active_coders.push(run),
+                kind => remaining.push((run, kind)),
+            }
+        }
+        if active_coders.is_empty() && remaining.is_empty() {
             return Ok(dispatched);
         }
 
         let ctx = self.pipeline_context();
 
         // Always poll active coding runs even when execution hold is active.
-        let mut remaining = Vec::new();
-        for run in pending {
-            if run.stage == "coding" {
-                dispatched.push(run.id.clone());
-                if inline_steps {
-                    let _ = ctx.step_run(&run, cancel.clone()).await;
-                } else {
-                    self.tick_state.lock().await.supervisor.spawn_coder(
-                        run,
-                        ctx.clone(),
-                        cancel.clone(),
-                    );
-                }
+        for run in active_coders {
+            dispatched.push(run.id.clone());
+            if inline_steps {
+                let _ = ctx.step_run(&run, cancel.clone()).await;
             } else {
-                remaining.push(run);
+                self.tick_state.lock().await.supervisor.spawn_coder(
+                    run,
+                    ctx.clone(),
+                    cancel.clone(),
+                );
             }
         }
         if remaining.is_empty() {
@@ -2952,7 +3050,7 @@ impl Controller {
                 .as_ref()
                 .and_then(|v| v.get("reason").and_then(Value::as_str))
                 .unwrap_or("The builder is reserved.");
-            for run in remaining {
+            for (run, _) in remaining {
                 let _ = self
                     .deps
                     .db
@@ -2992,13 +3090,11 @@ impl Controller {
         let mut cached_cluster_snap: Option<std::result::Result<ClusterSnapshot, String>> = None;
         let now_unix_i64 = now.unix_timestamp();
         let cluster_policy = ClusterCapacityPolicy::default();
-        for run in remaining {
-            let is_start = run.stage == "queued";
-            let is_coder_start = is_start && run.stage_id.is_empty();
-            let is_heavy =
-                run.stage == "verification_queued" || (is_start && !run.stage_id.is_empty());
+        for (run, kind) in remaining {
+            let is_start = kind.is_start();
+            let is_coder_start = kind == DispatchKind::CoderStart;
 
-            if is_heavy
+            if kind.is_heavy()
                 && deferrals
                     .get(&(run.id.clone(), run.attempt))
                     .is_some_and(|&until| until > now_unix)
@@ -3122,18 +3218,7 @@ impl Controller {
                 }
             }
 
-            let lane = if is_heavy {
-                Some("verification")
-            } else if run.stage == "review_queued" {
-                Some("review")
-            } else if matches!(
-                run.stage.as_str(),
-                "publish_queued" | "publication_attention" | "publication_retry" | "publishing"
-            ) {
-                Some("publication")
-            } else {
-                None
-            };
+            let lane = kind.lane();
 
             if inline_steps {
                 dispatched.push(run.id.clone());
@@ -4201,10 +4286,161 @@ impl Controller {
         } else if is_builder_reserved(config.builder_slot_helper.as_deref()).await {
             return Ok(Some(EvalBlocker::BuilderReserved));
         }
-        Ok(
-            (self.eval_run_semaphore.available_permits() == 0)
-                .then_some(EvalBlocker::RunInProgress),
-        )
+        Ok(self
+            .eval_run_active
+            .load(Ordering::Acquire)
+            .then_some(EvalBlocker::RunInProgress))
+    }
+
+    /// Bounded grace window given to an in-flight eval/benchmark worker after
+    /// controller shutdown cancels its token before aborting it and persisting
+    /// a terminal `failed` record. Review eval receives its full teardown budget
+    /// (`reviewer_eval::EVAL_TEARDOWN_GRACE`, 45s) plus headroom to finish
+    /// archiving Paseo agents/workspaces/projects and returning its terminal record.
+    const BENCHMARK_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+    const REVIEW_EVAL_SHUTDOWN_HEADROOM: Duration = Duration::from_secs(15);
+
+    fn eval_shutdown_grace(kind: EvalKind) -> Duration {
+        match kind {
+            EvalKind::ReviewEval => {
+                crate::reviewer_eval::EVAL_TEARDOWN_GRACE + Self::REVIEW_EVAL_SHUTDOWN_HEADROOM
+            }
+            EvalKind::Benchmark => Self::BENCHMARK_SHUTDOWN_GRACE,
+        }
+    }
+
+    /// Spawn a supervised single-flight eval/benchmark task inside `TickState::eval_run_tasks`
+    /// with a linked cancellation token so controller shutdown cancels, bounds cleanup grace,
+    /// and joins the worker instead of detaching it. Initial row persistence runs under
+    /// supervisor ownership so cancelling the caller mid-handoff never strands a `running` row.
+    async fn spawn_supervised_eval_run<F, Fut>(
+        &self,
+        run_id: String,
+        label: &'static str,
+        initial: RecordEvalRunRequest,
+        guard: EvalRunGuard,
+        make_worker: F,
+    ) -> std::result::Result<EvalRunRecord, order_up_core::OrderUpError>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<RecordEvalRunRequest>> + Send + 'static,
+    {
+        let grace = Self::eval_shutdown_grace(initial.kind);
+        self.spawn_supervised_eval_run_with_grace(run_id, label, initial, guard, grace, make_worker)
+            .await
+    }
+
+    async fn spawn_supervised_eval_run_with_grace<F, Fut>(
+        &self,
+        run_id: String,
+        label: &'static str,
+        initial: RecordEvalRunRequest,
+        guard: EvalRunGuard,
+        shutdown_grace: Duration,
+        make_worker: F,
+    ) -> std::result::Result<EvalRunRecord, order_up_core::OrderUpError>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<RecordEvalRunRequest>> + Send + 'static,
+    {
+        let (created_tx, created_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut st = self.tick_state.lock().await;
+            while let Some(res) = st.eval_run_tasks.try_join_next() {
+                if let Err(err) = res {
+                    if !err.is_cancelled() {
+                        tracing::error!(error = %err, "order-up: completed eval task panicked");
+                    }
+                }
+            }
+            if st.shutting_down {
+                drop(guard);
+                return Err(order_up_core::OrderUpError::Conflict(
+                    "controller is shutting down".to_owned(),
+                ));
+            }
+            let cancel = CancellationToken::new();
+            st.eval_run_cancel = Some(cancel.clone());
+
+            let controller = self.clone();
+            st.eval_run_tasks.spawn(async move {
+                let _guard = guard;
+                let created_row = match controller.deps.db.record_eval_run(initial.clone()).await {
+                    Ok(row) => row,
+                    Err(err) => {
+                        let _ = created_tx
+                            .send(Err(order_up_core::OrderUpError::Database(err.to_string())));
+                        return;
+                    }
+                };
+                let _ = created_tx.send(Ok(created_row));
+
+                let make_failed = |message: String| {
+                    let mut failed = initial.clone();
+                    failed.status = EvalRunStatus::Failed;
+                    failed.error_message = Some(message);
+                    failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
+                    failed
+                };
+
+                let resolve_outcome =
+                    |outcome: Option<
+                        std::result::Result<Result<RecordEvalRunRequest>, tokio::task::JoinError>,
+                    >| match outcome {
+                        Some(Ok(Ok(record))) => record,
+                        Some(Ok(Err(err))) => make_failed(format!("{err:#}")),
+                        Some(Err(join_err)) => make_failed(format!(
+                            "{label} worker terminated abnormally: {join_err}"
+                        )),
+                        None => make_failed(format!("{label} worker exited without result")),
+                    };
+
+                let final_record = if cancel.is_cancelled() {
+                    make_failed("Controller is shutting down".to_owned())
+                } else {
+                    let mut worker_set = tokio::task::JoinSet::new();
+                    worker_set.spawn(make_worker(cancel.clone()));
+                    tokio::select! {
+                        res = worker_set.join_next() => resolve_outcome(res),
+                        () = cancel.cancelled() => {
+                            match tokio::time::timeout(shutdown_grace, worker_set.join_next()).await {
+                                Ok(res) => resolve_outcome(res),
+                                Err(_elapsed) => {
+                                    tracing::warn!(
+                                        eval_run_id = %run_id,
+                                        grace_ms = shutdown_grace.as_millis() as u64,
+                                        "{label} worker did not exit within shutdown grace; aborting"
+                                    );
+                                    worker_set.abort_all();
+                                    let _ = worker_set.join_next().await;
+                                    make_failed(format!(
+                                        "{label} aborted during controller shutdown"
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if let Err(err) = crate::retry_idempotent_write(|| {
+                    controller.deps.db.record_eval_run(final_record.clone())
+                })
+                .await
+                {
+                    tracing::warn!(
+                        eval_run_id = %run_id,
+                        error = %err,
+                        "failed to persist terminal {label} record"
+                    );
+                }
+            });
+        }
+
+        created_rx.await.map_err(|_| {
+            order_up_core::OrderUpError::Database(format!(
+                "{label} supervisor exited before persisting initial row"
+            ))
+        })?
     }
 
     pub async fn benchmark_verifier_blocker(&self) -> Option<EvalBlocker> {
@@ -4235,11 +4471,13 @@ impl Controller {
         if let Some(blocker) = self.eval_blocker().await? {
             return Err(blocker.conflict());
         }
-        let permit = self
-            .eval_run_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| EvalBlocker::RunInProgress.conflict())?;
+        let guard = EvalRunGuard::try_acquire(&self.eval_run_active)
+            .ok_or_else(|| EvalBlocker::RunInProgress.conflict())?;
+        if self.tick_state.lock().await.shutting_down {
+            return Err(order_up_core::OrderUpError::Conflict(
+                "controller is shutting down".to_owned(),
+            ));
+        }
 
         let run_id = Uuid::new_v4().to_string();
         let now_stamp = format_utc_seconds(self.deps.db.now());
@@ -4360,13 +4598,6 @@ impl Controller {
                     finished_at: None,
                     trials: Vec::new(),
                 };
-                let created_row = self
-                    .deps
-                    .db
-                    .record_eval_run(initial.clone())
-                    .await
-                    .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?;
-
                 let params = crate::reviewer_eval::ReviewEvalParams {
                     baseline_provider,
                     baseline_model,
@@ -4376,13 +4607,14 @@ impl Controller {
                     case_id,
                     challenger_instructions,
                 };
-                let controller = self.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let worker_controller = controller.clone();
-                    let worker_run_id = run_id.clone();
-                    let worker = tokio::spawn(async move {
-                        let cancel = CancellationToken::new();
+                let worker_controller = self.clone();
+                let worker_run_id = run_id.clone();
+                self.spawn_supervised_eval_run(
+                    run_id,
+                    "Review eval",
+                    initial,
+                    guard,
+                    move |cancel| async move {
                         crate::reviewer_eval::execute_controller_review_eval(
                             Arc::clone(&worker_controller.deps.paseo),
                             &params,
@@ -4391,39 +4623,10 @@ impl Controller {
                             &cancel,
                         )
                         .await
-                    });
-                    let final_record = match worker.await {
-                        Ok(Ok(execution)) => execution.record,
-                        Ok(Err(err)) => {
-                            let mut failed = initial;
-                            failed.status = EvalRunStatus::Failed;
-                            failed.error_message = Some(format!("{err:#}"));
-                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
-                            failed
-                        }
-                        Err(join_err) => {
-                            let mut failed = initial;
-                            failed.status = EvalRunStatus::Failed;
-                            failed.error_message = Some(format!(
-                                "Review eval worker terminated abnormally: {join_err}"
-                            ));
-                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
-                            failed
-                        }
-                    };
-                    if let Err(err) = crate::retry_idempotent_write(|| {
-                        controller.deps.db.record_eval_run(final_record.clone())
-                    })
-                    .await
-                    {
-                        tracing::warn!(
-                            eval_run_id = %run_id,
-                            error = %err,
-                            "failed to persist terminal review_eval record"
-                        );
-                    }
-                });
-                Ok(created_row)
+                        .map(|execution| execution.record)
+                    },
+                )
+                .await
             }
             EvalKind::Benchmark => {
                 let slug = req
@@ -4606,23 +4809,16 @@ impl Controller {
                     finished_at: None,
                     trials: Vec::new(),
                 };
-                let created_row = self
-                    .deps
-                    .db
-                    .record_eval_run(initial.clone())
-                    .await
-                    .map_err(|e| order_up_core::OrderUpError::Database(e.to_string()))?;
-
-                let controller = self.clone();
-                let resolved_target_id = target_id.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let worker_controller = controller.clone();
-                    let worker_run_id = run_id.clone();
-                    let worker_target_id = resolved_target_id.clone();
-                    let worker_repository = resolved_repository.clone();
-                    let worker = tokio::spawn(async move {
-                        let cancel = CancellationToken::new();
+                let worker_controller = self.clone();
+                let worker_run_id = run_id.clone();
+                let worker_target_id = target_id.clone();
+                let worker_repository = resolved_repository.clone();
+                self.spawn_supervised_eval_run(
+                    run_id,
+                    "Benchmark",
+                    initial,
+                    guard,
+                    move |cancel| async move {
                         crate::benchmark::runner::run_suite(
                             &suite,
                             &opts,
@@ -4642,39 +4838,9 @@ impl Controller {
                                 worker_repository.as_deref(),
                             )
                         })
-                    });
-                    let final_record = match worker.await {
-                        Ok(Ok(record)) => record,
-                        Ok(Err(err)) => {
-                            let mut failed = initial;
-                            failed.status = EvalRunStatus::Failed;
-                            failed.error_message = Some(format!("{err:#}"));
-                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
-                            failed
-                        }
-                        Err(join_err) => {
-                            let mut failed = initial;
-                            failed.status = EvalRunStatus::Failed;
-                            failed.error_message = Some(format!(
-                                "Benchmark worker terminated abnormally: {join_err}"
-                            ));
-                            failed.finished_at = Some(format_utc_seconds(controller.deps.db.now()));
-                            failed
-                        }
-                    };
-                    if let Err(err) = crate::retry_idempotent_write(|| {
-                        controller.deps.db.record_eval_run(final_record.clone())
-                    })
-                    .await
-                    {
-                        tracing::warn!(
-                            eval_run_id = %run_id,
-                            error = %err,
-                            "failed to persist terminal benchmark record"
-                        );
-                    }
-                });
-                Ok(created_row)
+                    },
+                )
+                .await
             }
         }
     }
@@ -8944,5 +9110,434 @@ mod paseo_selector_tests {
         let start_mode = SplitExecutionMode::Start(valid);
         assert!(!start_mode.is_retry());
         assert!(SplitExecutionMode::Retry.is_retry());
+    }
+
+    #[test]
+    fn eval_run_guard_is_single_flight_and_releases_on_drop() {
+        use super::EvalRunGuard;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let active = Arc::new(AtomicBool::new(false));
+        let guard = EvalRunGuard::try_acquire(&active).expect("first acquire must succeed");
+        assert!(active.load(Ordering::Acquire));
+        assert!(
+            EvalRunGuard::try_acquire(&active).is_none(),
+            "second concurrent acquire must be rejected"
+        );
+        drop(guard);
+        assert!(!active.load(Ordering::Acquire));
+        assert!(
+            EvalRunGuard::try_acquire(&active).is_some(),
+            "acquire must succeed again after drop"
+        );
+    }
+
+    #[test]
+    fn classify_pending_run_routes_all_stages_and_respects_ownership_and_cancel() {
+        use super::{classify_pending_run, DispatchKind};
+        use std::collections::HashSet;
+        let mk =
+            |id: &str, stage: &str, stage_id: &str, cancel: i64| order_up_core::model::RunRow {
+                id: id.to_owned(),
+                issue_id: 1,
+                identifier: "LAB-1".to_owned(),
+                title: "t".to_owned(),
+                instructions: "i".to_owned(),
+                fingerprint: "fp".to_owned(),
+                stage: stage.to_owned(),
+                attempt: 1,
+                created: "2026-01-01T00:00:00Z".to_owned(),
+                updated: "2026-01-01T00:00:00Z".to_owned(),
+                head: None,
+                tree: None,
+                agent_id: None,
+                summary: String::new(),
+                pr_url: None,
+                cancel,
+                base: None,
+                target_id: "demo".to_owned(),
+                profile_hash: String::new(),
+                stage_id: stage_id.to_owned(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                published_head: None,
+                published_branch: None,
+                order_id: None,
+            };
+        let owned: HashSet<String> = ["owned-run".to_owned()].into_iter().collect();
+
+        assert_eq!(
+            classify_pending_run(&mk("owned-run", "coding", "", 0), &owned),
+            DispatchKind::Ignored
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r1", "ready", "", 0), &owned),
+            DispatchKind::Ignored
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r2", "coding", "", 0), &owned),
+            DispatchKind::ActiveCoderPoll
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r3", "queued", "", 0), &owned),
+            DispatchKind::CoderStart
+        );
+        let stage_start = classify_pending_run(&mk("r4", "queued", "smoke", 0), &owned);
+        assert_eq!(stage_start, DispatchKind::StageStart);
+        assert!(stage_start.is_start() && stage_start.is_heavy());
+        assert_eq!(stage_start.lane(), Some("verification"));
+
+        let verif = classify_pending_run(&mk("r5", "verification_queued", "", 0), &owned);
+        assert_eq!(verif, DispatchKind::Verification);
+        assert!(!verif.is_start() && verif.is_heavy());
+        assert_eq!(verif.lane(), Some("verification"));
+
+        assert_eq!(
+            classify_pending_run(&mk("r6", "review_queued", "", 0), &owned),
+            DispatchKind::Lane("review")
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r7", "publish_queued", "", 0), &owned),
+            DispatchKind::Lane("publication")
+        );
+        // Cancelled runs are ignored except publication stages that still close out.
+        assert_eq!(
+            classify_pending_run(&mk("r8", "queued", "", 1), &owned),
+            DispatchKind::Ignored
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r9", "publish_queued", "", 1), &owned),
+            DispatchKind::Ignored
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r10", "publishing", "", 1), &owned),
+            DispatchKind::Lane("publication")
+        );
+        assert_eq!(
+            classify_pending_run(&mk("r11", "publication_retry", "", 1), &owned),
+            DispatchKind::Lane("publication")
+        );
+    }
+
+    async fn build_eval_lifecycle_test_controller() -> (
+        tempfile::TempDir,
+        super::Controller,
+        order_up_db::OrderUpWriteDb,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 8, None)
+            .await
+            .unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+        let projects_file = tmp.path().join("projects.toml");
+        std::fs::write(
+            &projects_file,
+            "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test target.\"\n",
+        )
+        .unwrap();
+        let mut cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": tmp.path().join("state"),
+            "runtime": "remote",
+            "owner": "tee8z",
+            "projects_file": projects_file,
+            "remote_paseo_cwd": "/home/paseo/assistant",
+        }))
+        .unwrap();
+        cfg.github_write_enabled = false;
+        let deps = super::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        (
+            tmp,
+            super::Controller::new(deps),
+            db,
+            writer_cancel,
+            writer_handle,
+        )
+    }
+
+    fn sample_running_eval_request(run_id: &str) -> super::RecordEvalRunRequest {
+        super::RecordEvalRunRequest {
+            id: Some(run_id.to_owned()),
+            kind: super::EvalKind::Benchmark,
+            suite_slug: "order-up-core".to_owned(),
+            suite_version: Some("1".to_owned()),
+            suite_hash: None,
+            title: "Test eval".to_owned(),
+            status: super::EvalRunStatus::Running,
+            trigger_source: "api".to_owned(),
+            baseline_provider: None,
+            baseline_model: None,
+            challenger_provider: None,
+            challenger_model: None,
+            target_id: Some("demo".to_owned()),
+            repository: Some("example/demo".to_owned()),
+            repeats: 1,
+            total_trials: 0,
+            passed_trials: 0,
+            failed_trials: 0,
+            error_trials: 0,
+            false_holds: 0,
+            defects_passed: 0,
+            blocker_misses: 0,
+            total_elapsed_ms: 0,
+            total_tokens: 0,
+            summary_json: serde_json::json!({}),
+            error_message: None,
+            created_at: Some("2026-12-21T00:00:00Z".to_owned()),
+            finished_at: None,
+            trials: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn eval_run_shutdown_aborts_unresponsive_worker_after_grace_and_persists_terminal_row() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let (_tmp, controller, db, writer_cancel, writer_handle) =
+            build_eval_lifecycle_test_controller().await;
+        let run_id = "eval-unresponsive-shutdown".to_owned();
+        let initial = sample_running_eval_request(&run_id);
+        let guard = super::EvalRunGuard::try_acquire(&controller.eval_run_active)
+            .expect("eval guard must acquire");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let created = controller
+            .spawn_supervised_eval_run_with_grace(
+                run_id.clone(),
+                "Benchmark",
+                initial,
+                guard,
+                Duration::from_millis(50),
+                move |_ignored_cancel| async move {
+                    let _ = started_tx.send(());
+                    // Intentionally ignore the cancellation token forever.
+                    std::future::pending::<anyhow::Result<super::RecordEvalRunRequest>>().await
+                },
+            )
+            .await
+            .expect("launch must persist initial row");
+        assert_eq!(created.status, super::EvalRunStatus::Running);
+        started_rx.await.expect("worker must start");
+
+        // Shutdown must bound cleanup grace, abort the unresponsive worker, persist terminal failure, and return promptly.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            controller.shutdown_background_tasks(),
+        )
+        .await
+        .expect("shutdown must not hang on unresponsive eval worker");
+
+        assert!(
+            !controller.eval_run_active.load(Ordering::Acquire),
+            "single-flight CAS flag must be released after aborted shutdown"
+        );
+        let detail = db
+            .read_handle()
+            .eval_run_detail(&run_id)
+            .await
+            .unwrap()
+            .expect("eval row must exist");
+        assert_eq!(detail.run.status, super::EvalRunStatus::Failed);
+        assert!(
+            detail
+                .run
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("aborted during controller shutdown"),
+            "unexpected error_message: {:?}",
+            detail.run.error_message
+        );
+        assert!(detail.run.finished_at.is_some());
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn eval_run_cancelled_launch_during_handoff_never_strands_running_row() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let (_tmp, controller, db, writer_cancel, writer_handle) =
+            build_eval_lifecycle_test_controller().await;
+
+        // Case 1: Caller is cancelled while waiting on a contended `tick_state` lock ->
+        // no initial row is persisted and the CAS guard is released cleanly.
+        {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+
+            let lock_guard = controller.tick_state.lock().await;
+            let guard = super::EvalRunGuard::try_acquire(&controller.eval_run_active)
+                .expect("eval guard must acquire");
+            let initial = sample_running_eval_request("eval-cancel-before-lock");
+            let mut launch_fut = Box::pin(controller.spawn_supervised_eval_run_with_grace(
+                "eval-cancel-before-lock".to_owned(),
+                "Benchmark",
+                initial,
+                guard,
+                Duration::from_millis(50),
+                |_| async { unreachable!("worker must never start when launch is cancelled") },
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(launch_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "launch must park on contended tick_state lock"
+            );
+            // Cancel/drop while parked on `tick_state`.
+            drop(launch_fut);
+            drop(lock_guard);
+        }
+        assert!(
+            !controller.eval_run_active.load(Ordering::Acquire),
+            "guard must be released when launch is cancelled waiting on tick_state"
+        );
+        assert!(
+            db.read_handle()
+                .eval_run_detail("eval-cancel-before-lock")
+                .await
+                .unwrap()
+                .is_none(),
+            "no running row may be persisted before supervisor registration"
+        );
+
+        // Case 2: Caller drops the launch future immediately after supervisor registration ->
+        // the supervisor still owns the persisted row and drives it to a terminal state.
+        let run_id = "eval-cancel-after-spawn".to_owned();
+        let initial = sample_running_eval_request(&run_id);
+        let mut completed = initial.clone();
+        completed.status = super::EvalRunStatus::Completed;
+        completed.finished_at = Some("2026-12-21T00:01:00Z".to_owned());
+        let (worker_started_tx, worker_started_rx) = tokio::sync::oneshot::channel();
+        let (allow_finish_tx, allow_finish_rx) = tokio::sync::oneshot::channel();
+        let guard = super::EvalRunGuard::try_acquire(&controller.eval_run_active)
+            .expect("eval guard must re-acquire");
+
+        {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+
+            let mut launch_fut = Box::pin(controller.spawn_supervised_eval_run_with_grace(
+                run_id.clone(),
+                "Benchmark",
+                initial,
+                guard,
+                Duration::from_millis(50),
+                move |_cancel| async move {
+                    let _ = worker_started_tx.send(());
+                    let _ = allow_finish_rx.await;
+                    Ok(completed)
+                },
+            ));
+            // Single poll acquires the uncontended lock, registers the supervisor, and parks on `created_rx`.
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(launch_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "launch must park awaiting supervisor creation ack"
+            );
+            drop(launch_fut);
+        }
+        worker_started_rx
+            .await
+            .expect("registered supervisor must persist initial row and start worker");
+        let _ = allow_finish_tx.send(());
+
+        controller.shutdown_background_tasks().await;
+        assert!(!controller.eval_run_active.load(Ordering::Acquire));
+        let detail = db
+            .read_handle()
+            .eval_run_detail(&run_id)
+            .await
+            .unwrap()
+            .expect("eval row must exist");
+        assert_eq!(detail.run.status, super::EvalRunStatus::Completed);
+        assert!(detail.run.finished_at.is_some());
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn eval_run_shutdown_preserves_review_eval_teardown_grace_for_cooperative_cleanup() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        assert!(
+            super::Controller::eval_shutdown_grace(super::EvalKind::ReviewEval)
+                >= crate::reviewer_eval::EVAL_TEARDOWN_GRACE + Duration::from_secs(15),
+            "review_eval shutdown grace must cover full 45s teardown window plus record headroom"
+        );
+
+        let (_tmp, controller, db, writer_cancel, writer_handle) =
+            build_eval_lifecycle_test_controller().await;
+        let run_id = "eval-review-cooperative-cleanup".to_owned();
+        let mut initial = sample_running_eval_request(&run_id);
+        initial.kind = super::EvalKind::ReviewEval;
+        let mut cancelled_record = initial.clone();
+        cancelled_record.status = super::EvalRunStatus::Cancelled;
+        cancelled_record.summary_json = serde_json::json!({ "cleaned_up": true });
+        cancelled_record.finished_at = Some("2026-12-21T00:00:10Z".to_owned());
+
+        let guard = super::EvalRunGuard::try_acquire(&controller.eval_run_active)
+            .expect("eval guard must acquire");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        controller
+            .spawn_supervised_eval_run(
+                run_id.clone(),
+                "Review eval",
+                initial,
+                guard,
+                move |cancel| async move {
+                    let _ = started_tx.send(());
+                    cancel.cancelled().await;
+                    // Cooperative teardown exceeds 5s (e.g., archiving Paseo agents/workspaces)
+                    // while staying well within review_eval's 45s+ teardown budget.
+                    tokio::time::sleep(Duration::from_millis(5200)).await;
+                    Ok(cancelled_record)
+                },
+            )
+            .await
+            .expect("launch must persist initial row");
+        started_rx.await.expect("worker must start");
+
+        controller.shutdown_background_tasks().await;
+        assert!(
+            !controller.eval_run_active.load(Ordering::Acquire),
+            "single-flight CAS flag must be released after cooperative teardown"
+        );
+        let detail = db
+            .read_handle()
+            .eval_run_detail(&run_id)
+            .await
+            .unwrap()
+            .expect("eval row must exist");
+        assert_eq!(
+            detail.run.status,
+            super::EvalRunStatus::Cancelled,
+            "supervisor must allow cooperative review-eval cleanup past 5s instead of aborting"
+        );
+        assert_eq!(
+            detail.run.summary_json["cleaned_up"],
+            serde_json::json!(true)
+        );
+        assert!(detail.run.error_message.is_none());
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
     }
 }
