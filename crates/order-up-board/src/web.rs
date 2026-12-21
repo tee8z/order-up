@@ -313,9 +313,16 @@ fn normalize_phase(phase: &mut crate::board::Phase) {
 }
 
 fn normalize_item(item: &mut crate::board::Item) {
-    quantize_minutes(&mut item.minutes);
-    quantize_minutes(&mut item.queued_minutes);
-    quantize_gb(&mut item.memory_gb);
+    match &mut item.state {
+        crate::board::GateItemState::Running(run) => {
+            quantize_minutes(&mut run.minutes);
+            quantize_minutes(&mut run.queued_minutes);
+            quantize_gb(&mut run.memory_gb);
+        }
+        crate::board::GateItemState::Waiting(wait) => {
+            quantize_minutes(&mut wait.minutes);
+        }
+    }
     for phase in &mut item.phases {
         normalize_phase(phase);
     }

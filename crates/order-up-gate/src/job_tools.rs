@@ -2,7 +2,7 @@
 //!
 //! Ports `nix/lab-job-run.py`, `nix/lab-job-wait.py`, and `nix/paseo-handoff.py`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use regex::Regex;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use time::{
     OffsetDateTime,
     format_description::{FormatItem, well_known::Rfc3339},
@@ -19,6 +19,129 @@ use time::{
 };
 
 use crate::builder_slot::home_dir;
+
+/// Lifecycle state persisted in `~/.local/state/lab-job/<NAME>.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabJobState {
+    Running,
+    Succeeded,
+    Failed,
+    Aborted,
+    Cancelled,
+    Canceled,
+}
+
+impl LabJobState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::Cancelled => "cancelled",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Aborted | Self::Cancelled | Self::Canceled
+        )
+    }
+
+    pub const fn is_finished_with_exit(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed)
+    }
+}
+
+/// Typed status record persisted atomically by `lab-job-run` and read by
+/// `lab-job-wait`, `reconcile_and_prune_job_states`, and `paseo-handoff`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabJobStatus {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub unit: String,
+    pub state: LabJobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(default)]
+    pub notify_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Unrecognized extension fields preserved verbatim across reconciliation rewrites.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl LabJobStatus {
+    pub fn running(
+        name: impl Into<String>,
+        unit: impl Into<String>,
+        cwd: impl Into<String>,
+        started_at: impl Into<String>,
+        notify_agent: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            unit: unit.into(),
+            state: LabJobState::Running,
+            exit_code: None,
+            cwd: Some(cwd.into()),
+            started_at: Some(started_at.into()),
+            finished_at: None,
+            duration_s: None,
+            notify_agent,
+            summary: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub fn finish(
+        mut self,
+        exit_code: i32,
+        finished_at: impl Into<String>,
+        duration_s: f64,
+        summary: impl Into<String>,
+    ) -> Self {
+        self.state = if exit_code == 0 {
+            LabJobState::Succeeded
+        } else {
+            LabJobState::Failed
+        };
+        self.exit_code = Some(exit_code);
+        self.finished_at = Some(finished_at.into());
+        self.duration_s = Some(duration_s);
+        self.summary = Some(summary.into());
+        self
+    }
+
+    pub fn mark_aborted(&mut self, finished_at: &str) {
+        self.state = LabJobState::Aborted;
+        self.finished_at = Some(finished_at.to_owned());
+        if self.summary.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            self.summary = Some("unit no longer active (reconciled)".to_owned());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GateHistoryRecord {
+    caller: Option<String>,
+    owner: Option<String>,
+    #[serde(default)]
+    at: f64,
+}
 
 const TAIL_LINES: usize = 25;
 const MAX_SUMMARY_CHARS: usize = 1800;
@@ -47,7 +170,7 @@ fn lab_job_state_dir() -> PathBuf {
     xdg_state_base().join("lab-job")
 }
 
-fn write_status_atomic(path: &Path, payload: &Value) -> std::io::Result<()> {
+fn write_status_atomic(path: &Path, payload: &LabJobStatus) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -164,17 +287,14 @@ fn find_gate_worker_units(unit: &str, started_ts: f64) -> Vec<String> {
             if !line.contains(&caller) {
                 continue;
             }
-            let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            let Ok(rec) = serde_json::from_str::<GateHistoryRecord>(line) else {
                 continue;
             };
-            let rec_caller = rec.get("caller").and_then(Value::as_str);
-            let owner = rec.get("owner").and_then(Value::as_str);
-            let at = rec.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-            if rec_caller == Some(caller.as_str())
-                && let Some(owner_str) = owner
-                && at >= started_ts - 5.0
+            if rec.caller.as_deref() == Some(caller.as_str())
+                && let Some(owner_str) = rec.owner
+                && rec.at >= started_ts - 5.0
             {
-                owners.push(owner_str.to_string());
+                owners.push(owner_str);
             }
         }
     }
@@ -294,17 +414,14 @@ pub fn run_job_run(args: &[String]) -> i32 {
 
     let state_dir = lab_job_state_dir();
     let status_path = state_dir.join(format!("{name}.json"));
-    let _ = write_status_atomic(
-        &status_path,
-        &json!({
-            "name": name,
-            "unit": unit,
-            "state": "running",
-            "cwd": cwd,
-            "started_at": started_iso,
-            "notify_agent": notify_agent_opt,
-        }),
+    let running_status = LabJobStatus::running(
+        name.as_str(),
+        unit.as_str(),
+        cwd,
+        started_iso.as_str(),
+        notify_agent_opt.clone(),
     );
+    let _ = write_status_atomic(&status_path, &running_status);
     reconcile_and_prune_job_states(
         &state_dir,
         Some(name),
@@ -335,21 +452,8 @@ pub fn run_job_run(args: &[String]) -> i32 {
     let _ = std::io::stdout().flush();
 
     let summary = collect_summary(&unit, &since, started_ts);
-    let _ = write_status_atomic(
-        &status_path,
-        &json!({
-            "name": name,
-            "unit": unit,
-            "state": if exit_code == 0 { "succeeded" } else { "failed" },
-            "exit_code": exit_code,
-            "cwd": cwd,
-            "started_at": started_iso,
-            "finished_at": finished_iso,
-            "duration_s": duration_s,
-            "notify_agent": notify_agent_opt,
-            "summary": summary,
-        }),
-    );
+    let finished_status = running_status.finish(exit_code, finished_iso, duration_s, &summary);
+    let _ = write_status_atomic(&status_path, &finished_status);
 
     if let Some(agent_id) = notify_agent_opt
         .as_deref()
@@ -359,13 +463,6 @@ pub fn run_job_run(args: &[String]) -> i32 {
         notify_paseo(agent_id, &unit, exit_code, &summary);
     }
     exit_code
-}
-
-fn is_terminal_job_state(state: &str) -> bool {
-    matches!(
-        state,
-        "succeeded" | "failed" | "aborted" | "cancelled" | "canceled"
-    )
 }
 
 /// Reconcile orphaned `state: "running"` job files whose systemd unit is no
@@ -406,43 +503,26 @@ pub fn reconcile_and_prune_job_states<F>(
         let Some(mut payload) = read_job_state(&path) else {
             continue;
         };
-        let state = payload
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if state == "running" {
+        if payload.state == LabJobState::Running {
             if age < STALE_RUNNING_GRACE {
                 continue;
             }
-            let unit = payload
-                .get("unit")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("lab-job-{stem}"));
+            let unit = if payload.unit.is_empty() {
+                format!("lab-job-{stem}")
+            } else {
+                payload.unit.clone()
+            };
             if !is_unit_active(&unit) {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("state".to_string(), json!("aborted"));
-                    obj.insert("finished_at".to_string(), json!(now_iso));
-                    let missing_summary = obj
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty());
-                    if missing_summary {
-                        obj.insert(
-                            "summary".to_string(),
-                            json!("unit no longer active (reconciled)"),
-                        );
-                    }
-                }
+                payload.mark_aborted(now_iso);
                 let _ = write_status_atomic(&path, &payload);
             }
-        } else if is_terminal_job_state(state) && age >= TERMINAL_RETENTION {
+        } else if payload.state.is_terminal() && age >= TERMINAL_RETENTION {
             let _ = std::fs::remove_file(&path);
         }
     }
 }
 
-fn read_job_state(path: &Path) -> Option<Value> {
+fn read_job_state(path: &Path) -> Option<LabJobStatus> {
     let content = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
 }
@@ -563,16 +643,13 @@ pub fn run_job_wait(args: &[String]) -> i32 {
     loop {
         let state = read_job_state(&path);
         if let Some(ref data) = state
-            && matches!(
-                data.get("state").and_then(Value::as_str),
-                Some("succeeded" | "failed")
-            )
-            && let Some(rc) = data.get("exit_code").and_then(Value::as_i64)
+            && data.state.is_finished_with_exit()
+            && let Some(rc) = data.exit_code
         {
             if let Ok(pretty) = serde_json::to_string_pretty(data) {
                 println!("{pretty}");
             }
-            return rc as i32;
+            return rc;
         }
         if state.is_none() && !unit_active(&unit) {
             eprintln!("lab-job-wait: no state file or active unit for {unit}");
@@ -580,19 +657,18 @@ pub fn run_job_wait(args: &[String]) -> i32 {
         }
         if state
             .as_ref()
-            .and_then(|d| d.get("state").and_then(Value::as_str))
-            == Some("running")
+            .is_some_and(|d| d.state == LabJobState::Running)
             && !unit_active(&unit)
         {
             // Re-read once in case lab-job-run finished writing right as the unit exited.
             changes.wait(Duration::from_millis(200));
             if let Some(data) = read_job_state(&path)
-                && let Some(rc) = data.get("exit_code").and_then(Value::as_i64)
+                && let Some(rc) = data.exit_code
             {
                 if let Ok(pretty) = serde_json::to_string_pretty(&data) {
                     println!("{pretty}");
                 }
-                return rc as i32;
+                return rc;
             }
             eprintln!("lab-job-wait: {unit} became inactive without recording an exit code");
             return 1;
@@ -647,27 +723,21 @@ fn recent_jobs(limit: usize) -> Vec<String> {
 
     let mut lines = Vec::new();
     for (_, path) in files {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(data) = read_job_state(&path) else {
             continue;
         };
-        let Ok(data) = serde_json::from_str::<Value>(&content) else {
-            continue;
+        let unit = if data.unit.is_empty() {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            data.unit
         };
-        let unit = data
-            .get("unit")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-        let state = data.get("state").and_then(Value::as_str).unwrap_or("?");
-        let suffix = match data.get("exit_code") {
-            Some(Value::Number(n)) => format!(" exit={n}"),
-            _ => String::new(),
+        let suffix = match data.exit_code {
+            Some(rc) => format!(" exit={rc}"),
+            None => String::new(),
         };
-        lines.push(format!("- {unit}: {state}{suffix}"));
+        lines.push(format!("- {unit}: {}{suffix}", data.state.as_str()));
     }
     lines
 }
@@ -1112,34 +1182,50 @@ mod tests {
     fn reconcile_and_prune_handles_stale_running_and_old_terminal_files() {
         let dir = tempfile::tempdir().unwrap();
         let now = SystemTime::now();
-        let write = |name: &str, state: &str, age: Duration| {
+        let write = |name: &str, state: LabJobState, age: Duration| {
             let path = dir.path().join(format!("{name}.json"));
-            write_status_atomic(
-                &path,
-                &json!({
-                    "name": name,
-                    "unit": format!("lab-job-{name}"),
-                    "state": state,
-                    "started_at": "2026-12-01T00:00:00Z",
-                }),
-            )
-            .unwrap();
+            let status = LabJobStatus {
+                name: name.to_string(),
+                unit: format!("lab-job-{name}"),
+                state,
+                exit_code: None,
+                cwd: None,
+                started_at: Some("2026-12-01T00:00:00Z".to_string()),
+                finished_at: None,
+                duration_s: None,
+                notify_agent: None,
+                summary: None,
+                extra: BTreeMap::new(),
+            };
+            write_status_atomic(&path, &status).unwrap();
             let ts = now.checked_sub(age).unwrap();
             let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             file.set_modified(ts).unwrap();
             path
         };
 
-        let stale_dead = write("stale-dead", "running", Duration::from_secs(300));
-        let stale_active = write("stale-active", "running", Duration::from_secs(300));
-        let fresh_running = write("fresh-running", "running", Duration::from_secs(10));
-        let skipped = write("current", "running", Duration::from_secs(300));
+        let stale_dead = write("stale-dead", LabJobState::Running, Duration::from_secs(300));
+        let stale_active = write(
+            "stale-active",
+            LabJobState::Running,
+            Duration::from_secs(300),
+        );
+        let fresh_running = write(
+            "fresh-running",
+            LabJobState::Running,
+            Duration::from_secs(10),
+        );
+        let skipped = write("current", LabJobState::Running, Duration::from_secs(300));
         let old_done = write(
             "old-done",
-            "succeeded",
+            LabJobState::Succeeded,
             TERMINAL_RETENTION + Duration::from_secs(60),
         );
-        let recent_done = write("recent-done", "failed", Duration::from_secs(3600));
+        let recent_done = write(
+            "recent-done",
+            LabJobState::Failed,
+            Duration::from_secs(3600),
+        );
 
         reconcile_and_prune_job_states(
             dir.path(),
@@ -1149,21 +1235,106 @@ mod tests {
             |unit| unit == "lab-job-stale-active",
         );
 
-        let dead_json = read_job_state(&stale_dead).unwrap();
-        assert_eq!(dead_json["state"], "aborted");
-        assert_eq!(dead_json["finished_at"], "2026-12-12T00:00:00Z");
+        let dead = read_job_state(&stale_dead).unwrap();
+        assert_eq!(dead.state, LabJobState::Aborted);
+        assert_eq!(dead.finished_at.as_deref(), Some("2026-12-12T00:00:00Z"));
+        assert!(dead.summary.as_deref().unwrap().contains("reconciled"));
+
+        assert_eq!(
+            read_job_state(&stale_active).unwrap().state,
+            LabJobState::Running
+        );
+        assert_eq!(
+            read_job_state(&fresh_running).unwrap().state,
+            LabJobState::Running
+        );
+        assert_eq!(
+            read_job_state(&skipped).unwrap().state,
+            LabJobState::Running
+        );
+        assert!(!old_done.exists());
+        assert!(recent_done.exists());
+    }
+
+    #[test]
+    fn reconcile_preserves_unrecognized_extension_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = dir.path().join("ext-dead.json");
+        let raw = serde_json::json!({
+            "name": "ext-dead",
+            "unit": "lab-job-ext-dead",
+            "state": "running",
+            "started_at": "2026-12-01T00:00:00Z",
+            "owner_pid": 4242,
+            "extension_meta": { "trace_id": "abc-123", "retry": 2 }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let ts = now.checked_sub(Duration::from_secs(300)).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(ts).unwrap();
+
+        reconcile_and_prune_job_states(dir.path(), None, now, "2026-12-12T00:00:00Z", |_| false);
+
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["state"], "aborted");
+        assert_eq!(rewritten["finished_at"], "2026-12-12T00:00:00Z");
         assert!(
-            dead_json["summary"]
+            rewritten["summary"]
                 .as_str()
                 .unwrap()
                 .contains("reconciled")
         );
+        assert_eq!(rewritten["owner_pid"], 4242);
+        assert_eq!(
+            rewritten["extension_meta"],
+            serde_json::json!({ "trace_id": "abc-123", "retry": 2 })
+        );
+    }
 
-        assert_eq!(read_job_state(&stale_active).unwrap()["state"], "running");
-        assert_eq!(read_job_state(&fresh_running).unwrap()["state"], "running");
-        assert_eq!(read_job_state(&skipped).unwrap()["state"], "running");
-        assert!(!old_done.exists());
-        assert!(recent_done.exists());
+    #[test]
+    fn lab_job_status_wire_json_round_trips_and_rejects_unknown_states() {
+        let running = LabJobStatus::running(
+            "check",
+            "lab-job-check",
+            "/workspace",
+            "2026-12-21T00:00:00Z",
+            Some("agent-1".to_string()),
+        );
+        let running_val = serde_json::to_value(&running).unwrap();
+        assert_eq!(running_val["state"], "running");
+        assert_eq!(running_val["unit"], "lab-job-check");
+        assert_eq!(running_val["notify_agent"], "agent-1");
+        assert!(running_val.get("exit_code").is_none());
+        assert!(running_val.get("finished_at").is_none());
+        assert!(running_val.get("summary").is_none());
+
+        let done = running.finish(0, "2026-12-21T00:01:00Z", 60.0, "all passed");
+        let done_val = serde_json::to_value(&done).unwrap();
+        assert_eq!(done_val["state"], "succeeded");
+        assert_eq!(done_val["exit_code"], 0);
+        assert_eq!(done_val["duration_s"], 60.0);
+        assert_eq!(done_val["summary"], "all passed");
+        let decoded: LabJobStatus = serde_json::from_value(done_val).unwrap();
+        assert_eq!(decoded, done);
+
+        let failed = LabJobStatus::running("x", "lab-job-x", "/w", "2026-12-21T00:00:00Z", None)
+            .finish(101, "2026-12-21T00:00:05Z", 5.0, "compile error");
+        assert_eq!(failed.state, LabJobState::Failed);
+        assert_eq!(failed.exit_code, Some(101));
+        assert!(failed.state.is_terminal());
+        assert!(failed.state.is_finished_with_exit());
+        assert!(!LabJobState::Running.is_terminal());
+        assert!(!LabJobState::Aborted.is_finished_with_exit());
+        assert!(LabJobState::Aborted.is_terminal());
+
+        assert!(
+            serde_json::from_str::<LabJobStatus>(
+                r#"{"name":"x","unit":"lab-job-x","state":"mystery"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

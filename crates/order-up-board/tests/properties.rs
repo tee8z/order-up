@@ -147,7 +147,7 @@ proptest! {
 
         // Waiting queue must be sorted by priority descending with contiguous 1-based positions.
         for (idx, item) in built.waiting.iter().enumerate() {
-            prop_assert_eq!(item.queue_position, Some(idx + 1));
+            prop_assert_eq!(item.queue_position(), Some(idx + 1));
             if idx > 0 {
                 prop_assert!(built.waiting[idx - 1].priority >= item.priority);
             }

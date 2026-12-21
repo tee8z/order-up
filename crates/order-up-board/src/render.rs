@@ -200,7 +200,7 @@ fn fragment_with_options(board: &Board, link_runs: bool) -> Markup {
                 }
                 ul class="queue-list stale-list" {
                     @for item in &board.stale {
-                        li class="queue-item stale-item" { (work(item, item.was_running, link_runs)) }
+                        li class="queue-item stale-item" { (work(item, item.is_running(), link_runs)) }
                     }
                 }
             }
@@ -665,13 +665,13 @@ fn pipeline_graph(
                                 div class="graph-slots" aria-hidden="true" {
                                     span class="slot-pip exclusive" {
                                         "Bridged · 100% range"
-                                        @if let Some(mins) = items.first().and_then(|i| i.minutes) {
+                                        @if let Some(mins) = items.first().and_then(|i| i.minutes()) {
                                             " · " (coarse_age(mins))
                                         }
                                     }
                                 }
                                 span class="andon-sub" {
-                                    @if let Some(used) = items.first().and_then(|i| i.memory_gb) {
+                                    @if let Some(used) = items.first().and_then(|i| i.memory_gb()) {
                                         (gb(used)) " live / " (board.pool_gb) " GiB"
                                     } @else {
                                         (board.pool_gb) " GiB"
@@ -694,7 +694,7 @@ fn pipeline_graph(
                                                 span class="slot-pip occupied" title=(format!("Slot {}: {}", idx + 1, item.project)) {
                                                     (mini_burner_svg(BurnerState::Firing))
                                                     "S" (idx + 1)
-                                                    @if let Some(mins) = item.minutes {
+                                                    @if let Some(mins) = item.minutes() {
                                                         " " (coarse_age(mins))
                                                     }
                                                 }
@@ -927,9 +927,9 @@ fn collect_flow_threads<'a>(board: &'a Board) -> Vec<FlowThreadRow<'a>> {
                         &item.project,
                     ),
                     queue_pos: None,
-                    queue_minutes: item.queued_minutes,
+                    queue_minutes: item.queued_minutes(),
                     gate_label: Some("Whole builder".to_string()),
-                    gate_minutes: item.minutes,
+                    gate_minutes: item.minutes(),
                     exclusive: true,
                     phases: &item.phases,
                     run: item.run.as_deref(),
@@ -967,9 +967,9 @@ fn collect_flow_threads<'a>(board: &'a Board) -> Vec<FlowThreadRow<'a>> {
                             &item.project,
                         ),
                         queue_pos: None,
-                        queue_minutes: item.queued_minutes,
+                        queue_minutes: item.queued_minutes(),
                         gate_label: Some(format!("Slot {}", idx + 1)),
-                        gate_minutes: item.minutes,
+                        gate_minutes: item.minutes(),
                         exclusive: false,
                         phases: &item.phases,
                         run: item.run.as_deref(),
@@ -1008,7 +1008,7 @@ fn collect_flow_threads<'a>(board: &'a Board) -> Vec<FlowThreadRow<'a>> {
                 &item.project,
             ),
             queue_pos: Some(idx + 1),
-            queue_minutes: item.queued_minutes.or(item.minutes),
+            queue_minutes: item.queued_minutes().or_else(|| item.minutes()),
             gate_label: None,
             gate_minutes: None,
             exclusive: item.lane == "exclusive",
@@ -1479,7 +1479,7 @@ fn layout(board: &Board, link_runs: bool) -> Markup {
                                             p class="lane-name" { "Slot " (index + 1) }
                                         }
                                         div class="lane-head-right" {
-                                            @if let Some(minutes) = item.minutes {
+                                            @if let Some(minutes) = item.minutes() {
                                                 span class="age-chip running" { "firing " (duration(minutes)) }
                                             }
                                             (paseo_links(item.paseo_app_url.as_deref(), item.paseo_url.as_deref()))
@@ -1614,7 +1614,7 @@ fn work_slot(item: &Item, link_runs: bool) -> Markup {
             }
             p class="numbers" {
                 @if let Some(budget) = item.budget_gb {
-                    @if let Some(used) = item.memory_gb {
+                    @if let Some(used) = item.memory_gb() {
                         span class="mem-reading" {
                             (gauge_meter(used, budget))
                             " " strong { (gb(used)) " live" }
@@ -1668,7 +1668,7 @@ fn work(item: &Item, running: bool, link_runs: bool) -> Markup {
                     span class="title" { (item.title) }
                 }
                 div class="work-head-right" {
-                    @if let Some(minutes) = item.minutes {
+                    @if let Some(minutes) = item.minutes() {
                         @if item.stale {
                             span class="age-chip bad" {
                                 "stale · "
@@ -1704,7 +1704,7 @@ fn work(item: &Item, running: bool, link_runs: bool) -> Markup {
             }
             p class="numbers" {
                 @if let (Some(budget), true) = (item.budget_gb, running || item.lane != "exclusive") {
-                    @if let Some(used) = item.memory_gb {
+                    @if let Some(used) = item.memory_gb() {
                         span class="mem-reading" {
                             (gauge_meter(used, budget))
                             " " (gb(used)) " of " (gb(budget)) " GiB"
@@ -1718,7 +1718,7 @@ fn work(item: &Item, running: bool, link_runs: bool) -> Markup {
                 }
             }
             @if !item.phases.is_empty() { (phases(&item.phases)) }
-            @if let Some(reason) = &item.reason { p class="reason" { "Waits for: " (reason) } }
+            @if let Some(reason) = item.reason() { p class="reason" { "Waits for: " (reason) } }
             @if item.stale {
                 p class="callout bad" { "Its gate unit has stopped. lab-gate removes this record at the next admission." }
             }
@@ -1741,11 +1741,11 @@ fn waiting_row(board: &Board, index: usize, item: &Item, link_runs: bool) -> Mar
         .filter(|c| !c.eq_ignore_ascii_case("normal"));
 
     // Prefer precomputed display_reason from board.rs; fall back cleanly for synthetic fixtures.
-    let shown_reason: Option<String> = item.display_reason.clone().or_else(|| {
+    let shown_reason: Option<String> = item.display_reason().map(str::to_string).or_else(|| {
         if is_head {
             if let (true, Some(summary)) = (board.gate_blocked, board.next_wait_summary.as_deref())
             {
-                match item.reason.as_deref() {
+                match item.reason() {
                     Some(r)
                         if r != GENERIC_OLDER_WAIT
                             && r != "The capacity pool cannot fit this run now"
@@ -1757,18 +1757,17 @@ fn waiting_row(board: &Board, index: usize, item: &Item, link_runs: bool) -> Mar
                     _ => Some(summary.to_string()),
                 }
             } else {
-                item.reason.clone()
+                item.reason().map(str::to_string)
             }
         } else {
-            item.reason
-                .as_deref()
+            item.reason()
                 .filter(|r| *r != GENERIC_OLDER_WAIT)
                 .map(str::to_string)
         }
     });
     let show_priority = item.priority != 50;
 
-    let wait_urgency = match item.minutes {
+    let wait_urgency = match item.minutes() {
         Some(m) if m >= 30.0 => "age-chip bad",
         Some(m) if m >= 10.0 => "age-chip warn",
         _ => "age-chip",
@@ -1841,7 +1840,7 @@ fn waiting_row(board: &Board, index: usize, item: &Item, link_runs: bool) -> Mar
                             }
                         }
                     }
-                    @if let Some(minutes) = item.minutes {
+                    @if let Some(minutes) = item.minutes() {
                         span class=(wait_urgency) { "waiting " (duration(minutes)) }
                     }
                     (paseo_links(item.paseo_app_url.as_deref(), item.paseo_url.as_deref()))
@@ -2146,7 +2145,7 @@ fn short(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::WorkAgent;
+    use crate::board::{GateItemState, RunningGateItem, WaitingGateItem, WorkAgent};
 
     fn item(title: &str) -> Item {
         Item {
@@ -2171,13 +2170,11 @@ mod tests {
             attention_reason: None,
             run: None,
             owner: Some("lab-gate-a.service".into()),
-            minutes: Some(65.4),
-            queued_minutes: Some(1.5),
-            memory_gb: Some(21.3),
-            reason: None,
-            queue_position: None,
-            display_reason: None,
-            was_running: true,
+            state: GateItemState::Running(RunningGateItem {
+                minutes: Some(65.4),
+                queued_minutes: Some(1.5),
+                memory_gb: Some(21.3),
+            }),
             stale: false,
             phases: vec![
                 Phase {
@@ -2199,7 +2196,7 @@ mod tests {
     fn board(layout: Layout, waiting: Vec<Item>) -> Board {
         let queue_oldest_minutes = waiting
             .iter()
-            .filter_map(|item| item.minutes)
+            .filter_map(|item| item.minutes())
             .reduce(f64::max);
         Board {
             now: 1_796_688_000.0 + 3_723.0,
@@ -2406,15 +2403,18 @@ mod tests {
     #[test]
     fn waiting_gates_suppress_boilerplate_and_show_truthful_blocked_slot() {
         let mut waiter = item("clippy");
-        waiter.reason = Some("Both gate slots are occupied".into());
-        waiter.minutes = Some(53.0);
-        waiter.memory_gb = None;
+        waiter.state = GateItemState::Waiting(WaitingGateItem {
+            minutes: Some(53.0),
+            reason: Some("Both gate slots are occupied".into()),
+            queue_position: None,
+            display_reason: None,
+        });
         waiter.phases.clear();
         let mut shared = waiter.clone();
         shared.lane = "ordinary".into();
         shared.budget_gb = Some(4.0);
         shared.jobs = Some(2);
-        shared.reason = Some(GENERIC_OLDER_WAIT.into());
+        shared.state.as_waiting_mut().unwrap().reason = Some(GENERIC_OLDER_WAIT.into());
         let mut single = shared.clone();
         single.jobs = Some(1);
         let layout = Layout::Shared {
@@ -2426,7 +2426,10 @@ mod tests {
         };
         let mut stopped = item("old gate");
         stopped.stale = true;
-        stopped.was_running = false;
+        stopped.state = GateItemState::Waiting(WaitingGateItem {
+            minutes: Some(65.4),
+            ..WaitingGateItem::default()
+        });
         let mut shown = board(layout, vec![waiter, shared, single]);
         shown.gate_blocked = true;
         shown.gate_full = true;
@@ -2548,13 +2551,15 @@ mod tests {
         active_item.run = Some("run-abc-123".into());
         active_item.budget_gb = Some(6.0);
         active_item.jobs = Some(6);
-        active_item.memory_gb = Some(3.2);
+        active_item.state.as_running_mut().unwrap().memory_gb = Some(3.2);
 
         let mut waiter = item("vm-gate");
         waiter.lane = "exclusive".into();
         waiter.run = Some("run-excl-99".into());
-        waiter.minutes = Some(8.0);
-        waiter.memory_gb = None;
+        waiter.state = GateItemState::Waiting(WaitingGateItem {
+            minutes: Some(8.0),
+            ..WaitingGateItem::default()
+        });
 
         let mut shown = board(
             Layout::Shared {
