@@ -560,6 +560,33 @@ and full commit only after ruling out an active review.
 If the one resume has already run, inspect the draft and worker history before
 deciding on a separate review.
 
+### Correct draft text and retire replaced work
+
+These loopback RPC actions require the signed Paseo conversation that started
+the run. The assistant supplies run IDs. The controller looks up the target
+and PR and retains its existing GitHub credentials.
+
+1. Read `draft_description` with `run_id` and full `head` from the run that
+   recorded the draft's current commit. For a revised PR this can be a later
+   run. The response includes the description and its `body_sha256`.
+2. Call `edit_draft_description` with the same fields, `body_sha256`, a unique
+   literal `old_text` excerpt and its replacement `new_text`. The controller
+   checks the draft, branch, base, repository, policy, head and body, edits
+   the excerpt, then reads the result back. A concurrent GitHub edit can still
+   race the write. After any uncertain result, read the draft again before
+   deciding whether another edit is needed. Verification and review stay unchanged.
+3. When a new implementation replaces a stopped run on a different PR, call
+   `link_replacement` with the stopped `run_id`, its `attempt` and `replacement_run_id` in the
+   same conversation and target. Link each stopped run separately. A link
+   applies to the stopped attempt and takes effect on confirmed merge.
+   The same operation works after the replacement has merged.
+
+After a confirmed merge, stopped implementation runs for the same PR in the
+same chat move to history automatically. The original card shows **Superseded**
+and points to the merged work. Order Up preserves the prior result in the
+thread event and leaves active runs, pending questions and independent reviews
+alone. This operation never closes a PR on GitHub.
+
 ### Follow a resumed pull request
 
 When you resume a draft from a different verified Paseo conversation on the same server, Order Up adds a read-only card after your assistant finishes its turn.

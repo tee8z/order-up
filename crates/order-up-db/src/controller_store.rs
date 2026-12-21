@@ -1069,6 +1069,9 @@ impl ControllerStore {
                 .map_err(db_err)?;
         }
 
+        if req.stage == "merged" {
+            crate::replacements::settle(conn, &run, &stamp, now).await?;
+        }
         if req.stage == "cancelled" {
             let _ = crate::paseo_threads::supersede_pending_questions(
                 conn,

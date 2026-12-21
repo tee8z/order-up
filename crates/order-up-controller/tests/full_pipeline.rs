@@ -48,6 +48,8 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "full_pipeline/draft_actions.rs"]
+mod draft_actions;
 #[path = "full_pipeline/fanout_review.rs"]
 mod fanout_review;
 #[path = "full_pipeline/parallel_notify.rs"]
@@ -1875,6 +1877,35 @@ impl GitHub for MockGitHub {
             .unwrap()
             .push((number, expected_head_sha.to_owned()));
         Ok(())
+    }
+
+    async fn draft_body(
+        &self,
+        repo: &str,
+        number: u64,
+        branch: &str,
+        base: &str,
+        head: &str,
+    ) -> AdapterResult<String> {
+        let prs = self.landing_prs.lock().unwrap();
+        let draft = prs.get(&number).unwrap();
+        if !draft.is_draft
+            || draft.head_ref_oid != head
+            || draft.head_ref_name != branch
+            || draft.base_ref_name != base
+            || repo != "example/demo"
+        {
+            return Err(AdapterError::refused(None, "Draft changed"));
+        }
+        Ok(self
+            .updated_pr_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == number)
+            .map(|(_, body)| body.clone())
+            .unwrap_or_else(|| "Guide\nWait for #5\nChecks passed".into()))
     }
 
     async fn update_pr_body(

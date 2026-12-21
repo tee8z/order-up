@@ -29,6 +29,7 @@ pub mod health;
 pub mod history;
 pub mod migrations;
 pub mod paseo_threads;
+mod replacements;
 pub mod review_escapes;
 pub mod sandbox_receipts;
 pub mod store;

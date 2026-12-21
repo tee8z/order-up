@@ -91,6 +91,7 @@ mod auto_bounds;
 pub mod buzz_intake;
 mod decision_chat;
 mod discovery;
+mod draft_actions;
 mod git_enrollment;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
@@ -594,6 +595,7 @@ pub struct Controller {
     hosted_assignment_lock: Arc<Mutex<()>>,
     decision_chats_lock: Arc<Mutex<()>>,
     eval_run_active: Arc<AtomicBool>,
+    draft_edit_lock: Arc<Mutex<()>>,
     worktree_hygiene: Arc<WorktreeHygieneRuntime>,
     job_binds: Arc<crate::job_events::PendingJobBindStore>,
     direct_sandbox_manager: Option<Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
@@ -855,6 +857,7 @@ impl Controller {
             hosted_assignment_lock: Arc::new(Mutex::new(())),
             decision_chats_lock: Arc::new(Mutex::new(())),
             eval_run_active: Arc::new(AtomicBool::new(false)),
+            draft_edit_lock: Arc::new(Mutex::new(())),
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
             direct_sandbox_manager,
@@ -1088,6 +1091,7 @@ impl Controller {
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
             hosted_assignment_lock: self.hosted_assignment_lock.clone(),
+            draft_edit_lock: self.draft_edit_lock.clone(),
             review_authority: self.review_authority.clone(),
             config: self.deps.config.clone(),
             db: self.deps.db.clone(),
@@ -3469,6 +3473,9 @@ impl Controller {
                 Ok(json!({ "message": "Retry queued." }))
             }
             "publish_pr" | "merge_pr" | "resume_pr" => self.rpc_paseo_pr(action, &request).await,
+            "draft_description" | "edit_draft_description" | "link_replacement" => {
+                Box::pin(self.rpc_draft_action(action, &request)).await
+            }
             "publish" => {
                 let run_id = req_str(&request, "run_id")?;
                 let head = req_str(&request, "head")?;

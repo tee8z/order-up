@@ -1201,6 +1201,7 @@ enum QueuedTaskKind {
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
+    pub(crate) draft_edit_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) hosted_assignment_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) review_authority:
         Option<Arc<dyn crate::controller::buzz_intake::hosted::review::ReviewAuthority>>,
@@ -9543,6 +9544,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             (created_pr_url, promotion)
         };
 
+        // With review comments enabled, pr_open becomes visible before the body
+        // update and promotion. Serialize that whole window with chat edits.
+        let draft_guard = if promotion.is_some() {
+            Some(self.draft_edit_lock.lock().await)
+        } else {
+            None
+        };
         let promote = || async {
             match &promotion {
                 Some((number, body)) => {
@@ -9624,6 +9632,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
+        drop(draft_guard);
         if promoted_ready
             && !profile.uses_git_queue()
             && profile.merge.mode != order_up_core::git_queue::MergeMode::Manual

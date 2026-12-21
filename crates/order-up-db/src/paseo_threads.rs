@@ -179,6 +179,8 @@ pub struct RunThreadSnapshot {
     pub summary: String,
     pub pr_url: Option<String>,
     pub pr_is_draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub published_branch: Option<String>,
     pub checks_status: Option<String>,
     pub review_status: Option<String>,
@@ -1356,7 +1358,8 @@ pub async fn run_thread_snapshot(
             .map_err(db_err)?;
 
     let next_actions = derive_next_actions(&run, pending_question.as_ref());
-    let mut pr_is_draft = run.pr_url.is_some() && !matches!(run.stage.as_str(), "merged" | "done");
+    let mut pr_is_draft =
+        run.pr_url.is_some() && !matches!(run.stage.as_str(), "merged" | "done" | "closed");
     // The watcher records a rebase in published_head, keeping the verified SHA in head.
     let current_head = run
         .head
@@ -1387,6 +1390,7 @@ pub async fn run_thread_snapshot(
     }
 
     Ok(Some(RunThreadSnapshot {
+        superseded_by: crate::replacements::replacement_id(conn, &run).await?,
         binding,
         run_id: run.id,
         identifier: run.identifier,

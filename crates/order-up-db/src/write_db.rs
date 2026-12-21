@@ -2378,6 +2378,16 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn link_replacement(
+        &self,
+        old_id: String,
+        attempt: i64,
+        new_id: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(crate::replacements::link(conn, &old_id, attempt, &new_id, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn insert_run_with_paseo_binding(
         &self,
         run_req: InsertRunRequest,

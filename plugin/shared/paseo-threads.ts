@@ -109,6 +109,7 @@ export const runThreadSnapshotSchema = z.object({
   summary: z.string(),
   pr_url: z.string().nullable(),
   pr_is_draft: z.boolean(),
+  superseded_by: z.string().optional(),
   published_branch: z.string().nullable(),
   checks_status: z.string().nullable(),
   review_status: z.string().nullable(),
@@ -334,9 +335,16 @@ export function presentRunSnapshot(snapshot: RunThreadSnapshot): CardPresentatio
         ),
         prBadge: snapshot.pr_url ? (snapshot.pr_is_draft ? "Draft PR" : "Open PR") : null,
       };
+    case "closed":
+      return {
+        statusLabel: snapshot.superseded_by ? "Superseded" : "Closed",
+        tone: "muted",
+        subtitle: attemptTag,
+        headline: snapshot.summary || "This run is closed.",
+        prBadge: null,
+      };
     case "merged":
     case "done":
-    case "closed":
       return {
         statusLabel: snapshot.stage === "merged" ? "Merged" : "Done",
         tone: "success",

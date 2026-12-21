@@ -34,3 +34,9 @@ Production releases require separate approval.
 If the plugin is read-only, check `/ready` on the configured host. The server must report `controller` for managed runs.
 If Lific cannot confirm a ticket, inspect `~/.local/state/order-up/intake/` before submitting again.
 For workstream overrides, use `~/.config/order-up/order-up.json`. Keep the plan identifier stable to preserve discussion links.
+
+## Draft corrections and replacements
+
+The original conversation can correct draft text without a coding run.
+After a merge, the card labels replaced attempts **Superseded** and keeps their history.
+See [draft corrections and replacement runs](../docs/buzz-paseo.md#correct-draft-text-and-retire-replaced-work) for the controller operations.

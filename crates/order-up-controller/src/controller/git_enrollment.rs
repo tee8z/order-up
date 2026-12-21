@@ -1080,6 +1080,7 @@ impl Controller {
                 Ok(json!({"status":"queued","id":id,"head":head,"pr_url":run.pr_url}))
             }
             "publish_pr" | "resume_pr" => {
+                let _guard = self.draft_edit_lock.lock().await;
                 let url = run
                     .pr_url
                     .as_deref()
@@ -1191,7 +1192,7 @@ impl Controller {
         Ok(json!({"message":"Removed from The Pass."}))
     }
 
-    async fn git_paused(&self) -> Result<bool> {
+    pub(super) async fn git_paused(&self) -> Result<bool> {
         git_queue::paused(
             &self.deps.db,
             self.deps.config.builder_slot_helper.as_deref(),
