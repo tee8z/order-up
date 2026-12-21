@@ -96,11 +96,30 @@ struct Speaker {
     content: String,
 }
 
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+enum TaskOperation {
+    Enqueue,
+    Lific,
+}
+
+impl TryFrom<String> for TaskOperation {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "order-up.enqueue.v1" => Ok(Self::Enqueue),
+            "order-up.enqueue.lific.v1" => Ok(Self::Lific),
+            _ => Err("unknown Order Up task operation"),
+        }
+    }
+}
+
 // Signed task payload. Ordinary thread text never implies an instruction.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Task {
-    operation: String,
+    operation: TaskOperation,
     channel: Uuid,
     root: String,
     owner: String,
@@ -139,18 +158,7 @@ impl Hosted<'_> {
     }
 
     async fn channel(&self) -> Result<()> {
-        let decision = relay::command(
-            self,
-            &"0".repeat(64),
-            None,
-            serde_json::json!("channel"),
-            Uuid::new_v4(),
-        )
-        .await;
-        ensure!(
-            decision.is_some_and(|value| value["allowed"] == true),
-            "channel access denied"
-        );
+        ensure!(relay::channel(self).await, "channel access denied");
         Ok(())
     }
 
@@ -187,8 +195,8 @@ impl Hosted<'_> {
         let task = self.signed_task(id).await?;
         ensure!(
             match approval {
-                None => task.operation == "order-up.enqueue.v1",
-                Some(a) => task.operation == "order-up.enqueue.lific.v1" && a.matches(&task),
+                None => task.operation == TaskOperation::Enqueue,
+                Some(a) => task.operation == TaskOperation::Lific && a.matches(&task),
             },
             "unapproved operation"
         );
