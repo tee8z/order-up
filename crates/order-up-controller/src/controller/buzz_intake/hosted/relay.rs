@@ -45,41 +45,123 @@ impl Grants for Relay<'_> {
     }
 }
 
+/// Explicit outcome for one hosted Buzz relay intake pass so rejections and
+/// failures are surfaced in structured logs and tests instead of collapsing
+/// silently into `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiveOutcome {
+    NotEnrolled,
+    ScopeMismatch { target: String, repository: String },
+    NoPendingCandidate,
+    ClaimDeclined,
+    TakeDeclined,
+    PilotApprovalRejected { handoff_id: String },
+    AdmitFailed { handoff_id: String, error: String },
+    Admitted { handoff_id: String, run_id: String },
+}
+
 impl BuzzIntake<'_> {
     /// One native scheduler callback. The relay returns a success to exactly
     /// one take. Never retry an uncertain take or synthesize it from a lookup.
     pub async fn receive_one(&self, runner: &dyn CommandRunner) -> Option<()> {
+        match self.receive_one_outcome(runner).await {
+            ReceiveOutcome::Admitted { handoff_id, run_id } => {
+                tracing::info!(
+                    handoff_id = %handoff_id,
+                    run_id = %run_id,
+                    "hosted buzz intake admitted run"
+                );
+                Some(())
+            }
+            ReceiveOutcome::NotEnrolled | ReceiveOutcome::NoPendingCandidate => None,
+            ReceiveOutcome::ScopeMismatch { target, repository } => {
+                tracing::warn!(
+                    target = %target,
+                    repository = %repository,
+                    "hosted buzz intake skipped: enrolled scope does not match configured owner/target"
+                );
+                None
+            }
+            ReceiveOutcome::ClaimDeclined => {
+                tracing::debug!("hosted buzz intake: reviewer claim declined");
+                None
+            }
+            ReceiveOutcome::TakeDeclined => {
+                tracing::debug!("hosted buzz intake: relay take declined");
+                None
+            }
+            ReceiveOutcome::PilotApprovalRejected { handoff_id } => {
+                tracing::warn!(
+                    handoff_id = %handoff_id,
+                    "hosted buzz intake rejected: pilot approval check failed"
+                );
+                None
+            }
+            ReceiveOutcome::AdmitFailed { handoff_id, error } => {
+                tracing::warn!(
+                    handoff_id = %handoff_id,
+                    error = %error,
+                    "hosted buzz intake failed during admission"
+                );
+                None
+            }
+        }
+    }
+
+    /// Execute one native scheduler intake pass and return its typed outcome.
+    pub async fn receive_one_outcome(&self, runner: &dyn CommandRunner) -> ReceiveOutcome {
         let placeholder = "0".repeat(64);
-        let scope = enrolled(&placeholder)?;
-        if scope.owner != self.config.owner
-            || self
-                .config
-                .load_registry()
+        let Some(scope) = enrolled(&placeholder) else {
+            return ReceiveOutcome::NotEnrolled;
+        };
+        let registry = self.config.load_registry();
+        let target_matches = scope.owner == self.config.owner
+            && registry
                 .targets
-                .get(&scope.target)?
-                .repository
-                != scope.repository
-        {
-            return None;
+                .get(&scope.target)
+                .is_some_and(|profile| profile.repository == scope.repository);
+        if !target_matches {
+            return ReceiveOutcome::ScopeMismatch {
+                target: scope.target,
+                repository: scope.repository,
+            };
         }
         let relay = Relay(runner);
-        let candidate = relay.pending(scope).await?;
-        let claimed = candidate.claim(self, &relay).await?;
-        let original = claimed.take(&relay).await?;
+        let Some(candidate) = relay.pending(scope).await else {
+            return ReceiveOutcome::NoPendingCandidate;
+        };
+        let Some(claimed) = candidate.claim(self, &relay).await else {
+            return ReceiveOutcome::ClaimDeclined;
+        };
+        let Some(original) = claimed.take(&relay).await else {
+            return ReceiveOutcome::TakeDeclined;
+        };
         let host = relay.host(&original.scope);
-        let id = &original.handoff_id;
+        let id = original.handoff_id.clone();
         let approval = if pilot_enabled() {
-            Some(pilot_approval(self.config, &host, id, true).await?)
+            let Some(approved) = pilot_approval(self.config, &host, &id, true).await else {
+                return ReceiveOutcome::PilotApprovalRejected { handoff_id: id };
+            };
+            Some(approved)
         } else {
             None
         };
-        self.admit(
-            &Authority(&host, original.delivery_id, approval.as_ref()),
-            id,
-        )
-        .await
-        .ok()?;
-        Some(())
+        match self
+            .admit(
+                &Authority(&host, original.delivery_id, approval.as_ref()),
+                &id,
+            )
+            .await
+        {
+            Ok(run_id) => ReceiveOutcome::Admitted {
+                handoff_id: id,
+                run_id,
+            },
+            Err(err) => ReceiveOutcome::AdmitFailed {
+                handoff_id: id,
+                error: format!("{err:#}"),
+            },
+        }
     }
 
     /// Public reconciliation cannot start a run, even on an explicit miss.
@@ -335,5 +417,120 @@ deployment="Draft only."
             std::fs::write(&projects, invalid).unwrap();
             assert!(pinned_approval(&config, task(), 1).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn hosted_and_lific_outcomes_distinguish_refusal_reasons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 4, None)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                let _ = writer.run(cancel).await;
+            }
+        });
+        let projects = tmp.path().join("projects.toml");
+        std::fs::write(
+            &projects,
+            "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test.\"\n",
+        )
+        .unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "state": tmp.path(),
+                "owner": "operator",
+                "projects_file": projects,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = crate::ControllerConfig::from_json_file(&cfg_path).unwrap();
+        let intake = BuzzIntake::new(&config, &db);
+        let valid_id = "a".repeat(64);
+
+        assert_eq!(
+            intake
+                .hosted_outcome(None, Delivery::Original, &valid_id)
+                .await,
+            HostedOutcome::Disabled
+        );
+
+        let scope = Scope {
+            community: Uuid::new_v4(),
+            destination: Uuid::new_v4(),
+            owner_key: "b".repeat(64),
+            gateway: "c".repeat(64),
+            channel: Uuid::new_v4(),
+            root: "d".repeat(64),
+            owner: "operator".into(),
+            target: "demo".into(),
+            repository: "example/demo".into(),
+        };
+        struct DummyGrants;
+        #[async_trait::async_trait]
+        impl Grants for DummyGrants {
+            async fn current(&self, _r: &Request) -> Option<Permit> {
+                None
+            }
+        }
+        let runner = order_up_adapters::command::TokioCommandRunner::new();
+        let grants = DummyGrants;
+        let host = Hosted {
+            originals: None,
+            scope: &scope,
+            runner: &runner,
+            grants: &grants,
+        };
+
+        assert_eq!(
+            intake
+                .hosted_outcome(Some(&host), Delivery::Replay, &valid_id)
+                .await,
+            HostedOutcome::UnsupportedDelivery
+        );
+        assert_eq!(
+            intake
+                .hosted_outcome(Some(&host), Delivery::Original, "not-a-hex-id")
+                .await,
+            HostedOutcome::InvalidRequest
+        );
+        assert_eq!(
+            intake
+                .hosted_outcome(Some(&host), Delivery::Original, &valid_id)
+                .await,
+            HostedOutcome::OriginalNotFound
+        );
+
+        let approval = LificApproval {
+            origin: "https://lific.example.test".into(),
+            project_key: "DEMO".into(),
+            branch: "main".into(),
+            project: 1,
+            issue: 1,
+            seq: 1,
+            title: "t".into(),
+            work: "w".into(),
+        };
+        assert_eq!(
+            intake
+                .lific_outcome(&host, Delivery::Import, &valid_id, &approval)
+                .await,
+            LificOutcome::InvalidRequest
+        );
+        assert_eq!(
+            intake
+                .lific_outcome(&host, Delivery::Original, &valid_id, &approval)
+                .await,
+            LificOutcome::OriginalNotFound
+        );
+
+        cancel.cancel();
+        let _ = writer_handle.await;
     }
 }
