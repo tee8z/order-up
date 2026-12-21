@@ -2100,6 +2100,7 @@ async fn handle_merge_refusal(
         // draft, retargeted, new head, failed checks) settle through the normal waiting
         // rules. Mergeability is handled below so a conflict gets the rebase remediation.
         let conflicting = info.mergeable.eq_ignore_ascii_case("CONFLICTING");
+        let behind = info.merge_state_status.eq_ignore_ascii_case("BEHIND");
         let mut settled = info;
         settled.mergeable = "UNKNOWN".to_owned();
         match validate_waiting_pr_info(deps, profile, entry, expected_head, settled).await {
@@ -2113,6 +2114,13 @@ async fn handle_merge_refusal(
             failure = MergeFailure::Conflict;
         } else if failure == MergeFailure::Ambiguous {
             failure = MergeFailure::Denied;
+        }
+        // Pending checks can hide a base that advanced after our rebase: waiting on the old
+        // head would never converge, so detect the advance and rebase again.
+        if failure == MergeFailure::PendingChecks
+            && (behind || base_advanced_past_head(deps, profile, entry, expected_head).await)
+        {
+            failure = MergeFailure::BaseMoved;
         }
     } else if failure == MergeFailure::Ambiguous {
         failure = MergeFailure::Transient;
@@ -2250,6 +2258,55 @@ async fn handle_merge_refusal(
             }
         }
     }
+}
+
+/// Whether the target branch tip is no longer an ancestor of the verified head. Probe
+/// failures answer `false`: the GitHub `BEHIND` signal and the retry bound still apply.
+async fn base_advanced_past_head(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+) -> bool {
+    let remote_url = deps
+        .config
+        .repositories
+        .get(&entry.target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+    let work_dir = deps
+        .config
+        .state
+        .join("land")
+        .join(&entry.target_id)
+        .join(format!("entry-{}-probe", entry.id));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    let _guard = WorkDirGuard(work_dir.clone());
+    let probe = async {
+        deps.git
+            .prepare_checkout(
+                &deps.config.state,
+                &entry.target_id,
+                &profile.repository,
+                &profile.branch,
+                &remote_url,
+                &work_dir,
+            )
+            .await?;
+        let base_tip = deps.git.rev_parse(&work_dir, "HEAD").await?;
+        let fetched = deps
+            .git
+            .fetch_branch(&work_dir, &remote_url, &entry.branch)
+            .await?;
+        if fetched != expected_head {
+            return Ok::<_, anyhow::Error>(false);
+        }
+        Ok(!deps
+            .git
+            .is_ancestor(&work_dir, &base_tip, expected_head)
+            .await?)
+    };
+    probe.await.unwrap_or(false)
 }
 
 /// Return the entry to `state` (from `merging`) keeping the head it was verified at.

@@ -19589,7 +19589,18 @@ async fn paseo_recovery_refuses_an_externally_changed_branch() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Unsafe to recover"), "{err}");
+    assert!(err.to_string().contains("independent review"), "{err}");
     assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Dequeued);
+    // The moved head has no reviewed run evidence, so it cannot be merged through the run.
+    let moved = git_stdout(
+        &h.bare_repo,
+        &["rev-parse", &format!("refs/heads/{branch}")],
+    );
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":moved}))
+        .await
+        .is_err());
     close_writer(h.writer).await;
 }
 
@@ -19634,5 +19645,211 @@ async fn paseo_recovery_requests_are_bounded_per_entry() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Recovery limit"), "{err}");
+    close_writer(h.writer).await;
+}
+
+async fn restart(h: TestHarness) -> TestHarness {
+    close_writer(h.writer).await;
+    let (wdb, writer) = OrderUpWriteDb::open(&h.db_path, 32, None).await.unwrap();
+    let db = Arc::new(wdb);
+    let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+    let deps = ControllerDeps {
+        config: h.controller.config().clone(),
+        db: db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: h.verifier.clone(),
+        git: GitOps::new(runner.clone()),
+        runner,
+        channels: vec![h._channel.clone()],
+        inputs_dir: h.state_dir.join("inputs"),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    };
+    TestHarness {
+        controller: Controller::new(deps),
+        db,
+        writer,
+        ..h
+    }
+}
+
+#[tokio::test]
+async fn merge_recovery_budget_and_backoff_survive_a_controller_restart() {
+    let (h, _run, _head) = recovery_scenario().await;
+    let t0 = OffsetDateTime::now_utc();
+    h.db.mutations().clock().pin(Some(t0));
+    for _ in 0..3 {
+        script_merge(&h, pending_check_refusal);
+    }
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let before = land_entry(&h, 42).await;
+    assert_eq!(before.state, LandQueueState::WaitingChecks);
+    let ledger = merge_recovery_state(&h, before.id).await.unwrap();
+    assert_eq!(ledger["retries"], 1);
+    let attempts = h.github.merge_attempts.load(Ordering::SeqCst);
+
+    // A brand-new controller on the reopened persistent database.
+    let h = restart(h).await;
+    h.db.mutations().clock().pin(Some(t0));
+    let reloaded = merge_recovery_state(&h, before.id).await.unwrap();
+    assert_eq!(reloaded, ledger, "ledger reloaded from disk");
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.github.merge_attempts.load(Ordering::SeqCst),
+        attempts,
+        "backoff still holds after restart"
+    );
+    tick_n(&h, 1).await;
+    assert_eq!(
+        merge_recovery_state(&h, before.id).await.unwrap()["retries"],
+        2,
+        "budget continues, not reset"
+    );
+    tick_n(&h, 3).await;
+    assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Merged);
+    assert_eq!(land_entry(&h, 42).await.id, before.id);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expected_check_405_after_a_new_base_advance_rebases_instead_of_waiting() {
+    let (h, run, _head) = recovery_scenario().await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(OffsetDateTime::now_utc()));
+    let bare = h.bare_repo.clone();
+    // The 405 "CI Result is expected" arrives after the final pre-submit check, with main
+    // newly advanced and GitHub still reporting the (old head's) checks as pending.
+    script_merge(&h, move || {
+        advance_main(&bare, 7);
+        pending_check_refusal()
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Queued, "{entry:?}");
+    assert!(entry.reason.contains("Base moved"), "{}", entry.reason);
+    assert_eq!(
+        merge_recovery_state(&h, entry.id).await.unwrap()["advances"],
+        1
+    );
+    let advanced_from = entry.rebased_head.clone().unwrap();
+    tick_n(&h, 3).await;
+    let done = land_entry(&h, 42).await;
+    assert_eq!(done.state, LandQueueState::Merged, "{done:?}");
+    assert_ne!(done.rebased_head.unwrap(), advanced_from);
+    let kinds = thread_event_kinds(&h, &run).await;
+    assert!(
+        kinds
+            .iter()
+            .any(|(_, s)| s.contains("0 merge retries and 1 base advances")),
+        "{kinds:?}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expected_check_405_with_genuinely_failed_checks_goes_to_ci_remediation() {
+    let (h, _run, _head) = recovery_scenario().await;
+    let github = h.github.clone();
+    script_merge(&h, move || {
+        github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&42)
+            .unwrap()
+            .checks
+            .failed
+            .push("CI Result".to_owned());
+        pending_check_refusal()
+    });
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued, "{entry:?}");
+    let card = entry.failure_card.unwrap();
+    assert_eq!(
+        card.kind,
+        order_up_core::land_queue::FailureKind::ChecksFailed
+    );
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_recovery_rejects_stale_policy_evidence() {
+    let (h, run, head, _id) = dequeue_with_legacy_failure().await;
+    // The target policy changed after the review and verification: their evidence is stale.
+    let path = h.controller.config().projects_file.clone().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("kitchen/verification"));
+    std::fs::write(
+        &path,
+        text.replace("kitchen/verification", "kitchen/policy-changed"),
+    )
+    .unwrap();
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("policy or source head changed"),
+        "{err}"
+    );
+    assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Dequeued);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn concurrent_recovery_requests_revive_one_entry_and_spend_one_recovery() {
+    let (h, run, head, id) = dequeue_with_legacy_failure().await;
+    let request = json!({"action":"merge_pr","run_id":run,"head":head});
+    let (a, b, c) = tokio::join!(
+        h.controller.handle_rpc(request.clone()),
+        h.controller.handle_rpc(request.clone()),
+        h.controller.handle_rpc(request.clone()),
+    );
+    let statuses: Vec<String> = [a, b, c]
+        .into_iter()
+        .map(|r| r.unwrap()["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        statuses.iter().filter(|s| *s == "recovery_queued").count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(
+        statuses
+            .iter()
+            .all(|s| s == "recovery_queued" || s == "queued"),
+        "{statuses:?}"
+    );
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        h.db.setting_value(&format!("land_merge_recovery_requests:{id}"))
+            .await
+            .unwrap(),
+        Some(json!(1))
+    );
+    tick_n(&h, 3).await;
+    assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Merged);
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
     close_writer(h.writer).await;
 }

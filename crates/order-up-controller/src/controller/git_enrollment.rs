@@ -742,8 +742,7 @@ impl Controller {
             .state
             .join("land-recovery")
             .join(&entry.target_id)
-            .join(format!("entry-{}", entry.id));
-        let _ = std::fs::remove_dir_all(&work_dir);
+            .join(format!("entry-{}-{}", entry.id, Uuid::new_v4()));
         let remote_url = self
             .deps
             .config

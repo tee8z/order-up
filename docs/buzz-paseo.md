@@ -472,7 +472,10 @@ attempt time and the head lineage in the database, so it survives restarts.
 Exhausted budgets dequeue as `MERGE_RECOVERY_EXHAUSTED` with the spent counts,
 heads and last refusal on the failure card. Each step appears as a
 `landing_recovery` event on the run's Paseo card, and a dequeue as a
-`landing_attention` event.
+`landing_attention` event. Only `landing_attention` wakes the originating chat.
+A refusal that arrives while GitHub still reports pending checks is treated as a
+moved base when the target tip is no longer an ancestor of the verified head
+or GitHub reports the PR as behind.
 
 A `merge_pr` request for a run whose entry was dequeued as `MERGE_FAILED` or
 `MERGE_RECOVERY_EXHAUSTED` recovers it in place. The controller revalidates
