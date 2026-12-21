@@ -18022,6 +18022,8 @@ async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_roo
             prompts[0].contains("buzz-job-git"),
             "isolated direct launch should still include buzz-job-git instructions"
         );
+        assert!(prompts[0].contains("**/AGENTS.md"));
+        assert!(prompts[0].contains("Skip `buzz-subagent review`"));
         bind_marker_nonce(&prompts[0])
     };
     let root1 = "e".repeat(64);
@@ -18047,6 +18049,16 @@ async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_roo
     );
     assert!(!first.job_events.allow_open_revision);
     assert!(first.job_events.isolated);
+    let policy: serde_json::Value =
+        serde_json::from_str(&first.env["ORDER_UP_PUBLISH_POLICY"]).unwrap();
+    assert_eq!(
+        policy["base"],
+        git_stdout(&h.bare_repo, &["rev-parse", "main"])
+    );
+    assert!(policy["protected_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("AGENTS.md")));
     assert_eq!(first.job_events.scope.run, run_id);
     assert_eq!(first.job_events.scope.attempt, "1");
     assert_eq!(first.job_events.repository.as_deref(), Some("example/demo"));
@@ -18112,6 +18124,7 @@ async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_roo
     let nonce2 = {
         let prompts = h.paseo.coder_prompts.lock().unwrap();
         assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("--pr 42"));
         bind_marker_nonce(&prompts[1])
     };
     assert_ne!(nonce1, nonce2);
@@ -18214,6 +18227,194 @@ fn direct_job_events_config(token_file: &Path) -> order_up_adapters::buzz::BuzzJ
         ),
         developer: Some("tee8z".to_owned()),
     }
+}
+
+#[tokio::test]
+async fn isolated_retry_recovers_only_the_same_rejected_draft() {
+    for still_draft in [true, false] {
+        check_rejected_draft_retry(still_draft).await;
+    }
+}
+
+async fn check_rejected_draft_retry(still_draft: bool) {
+    let dir = TempDir::new().unwrap();
+    let roster = dir.path().join("agents.json");
+    let channel = Uuid::new_v4().to_string();
+    std::fs::write(
+        &roster,
+        json!([
+            {"id":"codex", "label":"Codex", "agent":"a".repeat(64), "channel":channel},
+            {"id":"claude", "label":"Claude", "agent":"b".repeat(64), "channel":channel}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let token = dir.path().join("manager.token");
+    std::fs::write(&token, "direct-manager-secret").unwrap();
+    let mut h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.buzz_agents_file = Some(roster.clone());
+            cfg.job_events = Some(direct_job_events_config(&token));
+        },
+    )
+    .await;
+    h.controller = h.controller.with_direct_sandbox_manager(Arc::new(
+        order_up_adapters::buzz::MockDirectSandboxManagerClient::new(),
+    ));
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action":"queue", "issue_id":92, "seq":1, "target_id":"demo"
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let branch = format!("order-up/pa-{0}-{0}", &id[..8]);
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        &branch,
+        Some(&base),
+        "AGENTS.md",
+        "docs",
+        "docs: update guidance",
+    );
+    let mut draft = register_open_pr(&h.github, 111, &branch, &head);
+    draft.is_draft = true;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(111, draft.clone());
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head,
+            branch,
+            pr_url: Some(draft.url.clone()),
+        });
+    let (stage, summary) = run_until_stage(&h, id, "needs_you", 10).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(summary.contains("protected policy paths"), "{summary}");
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert!(run.head.is_none() && run.pr_url.is_none() && run.published_branch.is_none());
+    assert_eq!(
+        h.db.rounds_for_run_kind(id, "rejected_draft")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    draft.is_draft = still_draft;
+    h.github.landing_prs.lock().unwrap().insert(111, draft);
+    h.controller
+        .handle_rpc(json!({"action":"retry", "run_id":id}))
+        .await
+        .unwrap();
+    if still_draft {
+        let (stage, summary) = run_until_stage(&h, id, "coding", 10).await;
+        assert_eq!(stage, "coding", "{summary}");
+        assert!(h.paseo.coder_prompts.lock().unwrap()[1].contains("--pr 111"));
+    } else {
+        let (stage, summary) = run_until_stage(&h, id, "needs_you", 10).await;
+        assert_eq!(stage, "needs_you", "{summary}");
+        assert!(summary.contains("Rejected draft #111 changed"), "{summary}");
+        assert_eq!(h.paseo.coder_prompts.lock().unwrap().len(), 1);
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn isolated_allow_root_agents_md_edits_reflected_in_prompt_and_policy() {
+    let dir = TempDir::new().unwrap();
+    let roster = dir.path().join("buzz-agents.json");
+    let token = dir.path().join("manager.token");
+    let channel_id = Uuid::new_v4().to_string();
+    let agent_pk = "a".repeat(64);
+    std::fs::write(
+        &roster,
+        serde_json::to_vec(&json!([
+            {"id":"codex","label":"Codex","agent":agent_pk,"channel":channel_id},
+            {"id":"claude","label":"Claude","agent":"b".repeat(64),"channel":channel_id}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&token, "secret\n").unwrap();
+    let je = direct_job_events_config(&token);
+    let mut h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.buzz_agents_file = Some(roster.clone());
+            cfg.job_events = Some(je.clone());
+        },
+    )
+    .await;
+    let file = h._tmp.path().join("projects.toml");
+    let projects = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{projects}\nallow_root_agents_md_edits = true\n"),
+    )
+    .unwrap();
+    let mock_manager = Arc::new(order_up_adapters::buzz::MockDirectSandboxManagerClient::new());
+    let manager: Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient> =
+        mock_manager.clone();
+    h.controller = h.controller.with_direct_sandbox_manager(manager.clone());
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue", "issue_id":92, "seq":1, "target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "coding", 10).await;
+    assert_eq!(stage, "coding", "{summary}");
+    let prompt = h.paseo.coder_prompts.lock().unwrap()[0].clone();
+    assert!(
+        prompt.contains("regular modifications to root AGENTS.md are allowed"),
+        "{prompt}"
+    );
+    let nonce = bind_marker_nonce(&prompt);
+    h.controller
+        .job_bind_store()
+        .bind_thread(
+            &TokioCommandRunner::new(),
+            &je,
+            Some(&manager),
+            order_up_controller::BindThreadRequest {
+                nonce,
+                agent: agent_pk,
+                channel_id,
+                thread_root: "e".repeat(64),
+            },
+        )
+        .await
+        .unwrap();
+    let started = mock_manager.start_calls();
+    assert_eq!(started.len(), 1);
+    let policy_raw = started[0]
+        .env
+        .get("ORDER_UP_PUBLISH_POLICY")
+        .expect("ORDER_UP_PUBLISH_POLICY env");
+    let policy: Value = serde_json::from_str(policy_raw).unwrap();
+    assert_eq!(policy["allow_root_agents_md_edits"], json!(true));
+    let paths = policy["protected_paths"].as_array().unwrap();
+    assert!(!paths.iter().any(|p| p.as_str() == Some("AGENTS.md")));
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]

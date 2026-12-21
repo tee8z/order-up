@@ -63,6 +63,7 @@ use crate::config::{AgentActor, AgentPolicy, ControllerConfig};
 use crate::integrity::{
     compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
     requires_attention, scan_commit_range_secrets, scan_staged_secrets, RawDiffEntry,
+    PROTECTED_PATHS,
 };
 use crate::land_queue::LandConflictContext;
 use crate::pr_evidence::{
@@ -108,6 +109,13 @@ struct PrRevisionCheckout {
     pr_head: String,
     /// Merge-base of the PR head and the target branch (the run base).
     merge_base: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RejectedDraft {
+    number: u64,
+    branch: String,
+    head: String,
 }
 
 struct CarriedReviewPlan {
@@ -1042,6 +1050,93 @@ impl PipelineContext {
             }
         }
         Ok(true)
+    }
+
+    // A rejected draft is recovery evidence only. In particular, never give it
+    // run.pr_url, which authorizes revisions of non-draft PRs in direct jobs.
+    async fn remember_rejected_draft(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        remote: &order_up_adapters::paseo::RemoteCandidateRef,
+    ) -> Result<()> {
+        let Some((repo, number)) = remote
+            .pr_url
+            .as_deref()
+            .and_then(|url| order_up_adapters::github::parse_pr_url(url).ok())
+        else {
+            return Ok(());
+        };
+        // Ghost Kitchen assigns a branch from the run UUID even for tracker
+        // issues whose identifier differs from the personal-assistant label.
+        let short = &run.id[..run.id.len().min(8)];
+        if !repo.eq_ignore_ascii_case(&profile.repository)
+            || run.pr_url.is_some()
+            || !remote.branch.starts_with("order-up/")
+            || (remote.branch != Self::run_branch_name(run)
+                && remote.branch != format!("order-up/pa-{short}-{short}"))
+        {
+            return Ok(());
+        }
+        let stamp = format_utc_seconds(self.db.now());
+        self.db
+            .record_round(RecordRoundRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                round: 1,
+                kind: "rejected_draft".into(),
+                head: Some(remote.head.clone()),
+                started: stamp.clone(),
+                finished: Some(stamp),
+                outcome: Some("protected_paths".into()),
+                detail: Some(serde_json::to_string(&RejectedDraft {
+                    number,
+                    branch: remote.branch.clone(),
+                    head: remote.head.clone(),
+                })?),
+                reviewer_provider: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn rejected_draft_for_retry(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+    ) -> Result<Option<RejectedDraft>> {
+        if run.attempt <= 1 || run.pr_url.is_some() {
+            return Ok(None);
+        }
+        let rounds = self
+            .db
+            .rounds_for_run_kind(&run.id, "rejected_draft")
+            .await?;
+        let Some(saved) = rounds.last() else {
+            return Ok(None);
+        };
+        let prior: RejectedDraft = serde_json::from_str(
+            saved
+                .detail
+                .as_deref()
+                .context("Missing rejected draft identity")?,
+        )?;
+        let number = prior.number;
+        let draft = self
+            .github
+            .inspect_pr_for_landing(&profile.repository, number)
+            .await?;
+        if draft.number != number
+            || draft.state != PullRequestState::Open
+            || !draft.is_draft
+            || draft.is_cross_repository != Some(false)
+            || draft.base_ref_name != profile.branch
+            || draft.head_ref_name != prior.branch
+            || draft.head_ref_oid != prior.head
+        {
+            bail!("Rejected draft #{number} changed. Inspect the PR before retrying.");
+        }
+        Ok(Some(prior))
     }
 
     pub fn remote_url(&self, target_id: &str, profile: &TargetProfile) -> String {
@@ -3015,7 +3110,29 @@ impl PipelineContext {
             ));
         }
 
+        let ordinary = !matches!(
+            task_kind.as_deref(),
+            Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK)
+        );
+        let protected_policy_paths: Vec<&str> = PROTECTED_PATHS
+            .iter()
+            .copied()
+            .filter(|path| !(profile.allow_root_agents_md_edits && *path == "AGENTS.md"))
+            .collect();
         let mut prompt = self.build_coder_prompt(run, &flaky_note, &extra_context);
+        if ordinary {
+            if profile.allow_root_agents_md_edits {
+                prompt.push_str(&format!(
+                    "\n\nRead but do not change protected paths (including deletions and renames): {} and nested **/AGENTS.md (regular modifications to root AGENTS.md are allowed by this target). Check the complete diff against the base before handing off. Report any needed policy edits separately.",
+                    protected_policy_paths.join(", ")
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "\n\nRead but do not change protected paths (including deletions and renames): {} and **/AGENTS.md. Check the complete diff against the base before handing off. Report any needed policy edits separately.",
+                    protected_policy_paths.join(", ")
+                ));
+            }
+        }
         prompt.push_str(
             "\n\nOn success, disclose assumptions in your final reply as a JSON array in a fenced \
              `order-up-assumptions` block before any result block. Omit it if empty. ",
@@ -3041,9 +3158,26 @@ impl PipelineContext {
                     Some(run.target_id.as_str()),
                     &profile.repository,
                 );
+                let mut repair = None;
                 if je.isolated {
+                    if ordinary {
+                        repair = self.rejected_draft_for_retry(run, profile).await?;
+                    }
+                    if let Some(prior) = &repair {
+                        prompt.push_str(&format!(
+                            "\n\nRepair draft #{0} on `{1}`. Use `--pr {0}` for buzz-job-git status, checkout and publish. Restore protected paths to the base revision and preserve intended changes. Do not create a new PR.",
+                            prior.number, prior.branch
+                        ));
+                    } else if let Some(url) = &run.pr_url {
+                        let (repo, number) = order_up_adapters::github::parse_pr_url(url)?;
+                        if !repo.eq_ignore_ascii_case(&profile.repository) {
+                            bail!("Existing PR belongs to a different repository.");
+                        }
+                        prompt.push_str(&format!("\n\nUpdate the existing PR using `--pr {number}` for status, checkout and publish."));
+                    }
                     prompt.push_str(r#"
 
+The isolated shell has no provider credentials. Skip `buzz-subagent review` and leave independent review to Order Up after verification.
 For isolated jobs, check `buzz-job-git status` first. When available, use it for all GitHub work. The shell cannot read signing keys, GitHub tokens or relay credentials. Do not seek credentials, change permissions or bypass the helper. Use a writable temporary directory for HOME and build caches if needed.
 Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then cd into DIR. For an existing Order Up draft specified by the task, add `--pr NUMBER` to status, checkout and publish. Confirm the repository, branch and head before editing.
 Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Return the result through the harness for independent review. Order Up handles the GitHub review comment and ready-for-review transition when configured. A missing gh login or relay key is expected in an isolated job. Never approve your own work or claim the PR is ready based on a private review. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
@@ -3127,7 +3261,20 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             allow_open_revision,
                             isolated: je.isolated,
                         },
-                        env: BTreeMap::new(),
+                        env: if je.isolated && ordinary {
+                            BTreeMap::from([(
+                                "ORDER_UP_PUBLISH_POLICY".to_owned(),
+                                json!({
+                                    "base": run_base,
+                                    "protected_paths": protected_policy_paths,
+                                    "allow_root_agents_md_edits": profile.allow_root_agents_md_edits,
+                                    "repair": repair,
+                                })
+                                .to_string(),
+                            )])
+                        } else {
+                            BTreeMap::new()
+                        },
                     });
                 }
                 let nonce = match self.job_binds.register(bind) {
@@ -3866,6 +4013,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 diff_raw_entries(self.runner.as_ref(), &repo, &session.base, &fetched).await?;
             let touched_protected = protected_entries(&diff_entries);
             if !touched_protected.is_empty() {
+                let ordinary = !matches!(
+                    task_kind.as_deref(),
+                    Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK)
+                );
+                if ordinary {
+                    self.remember_rejected_draft(run, profile, &remote).await?;
+                }
                 bail!(
                     "Candidate modified protected policy paths: {}",
                     touched_protected.join(", ")
