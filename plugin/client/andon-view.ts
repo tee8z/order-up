@@ -255,8 +255,10 @@ export function encodeAgentGroup(agent: {
   const orderUpTitle = decodeLabel(agent.labels["order-up.title"]);
   const role = agent.labels["order-up.role"] || agent.labels["kitchen.role"];
   const isRunWorker = Boolean(
-    runId && (agent.labels["order-up.session"] || agent.labels["kitchen.session"]) &&
-    (role === "implement" || role === "review" || role === "second-review"),
+    runId &&
+      (agent.labels["order-up.session"] || agent.labels["kitchen.session"]) &&
+      role &&
+      role !== "builder-watcher",
   );
   // Omit ticking lastActivityAt while actively streaming so token output does not churn the board.
   const stableActivity =
@@ -336,7 +338,7 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         issueRef,
         projectLabel,
         orderUpTitle,
-        isRunWorker,
+        isRunWorker: Boolean(isRunWorker),
       });
     } catch {
       // Ignore malformed group keys.
@@ -357,6 +359,15 @@ export function activeBuilderAgentIds(
     }
   }
   return ids;
+}
+
+// Drop stale cached board data while the controller board query is in an error state
+// so mid-session controller outages fall back to surfacing finished worker threads.
+export function liveBoardData<T>(query: {
+  readonly data?: T | null;
+  readonly isError?: boolean;
+}): T | null {
+  return query.isError ? null : (query.data ?? null);
 }
 
 // Whether a live Paseo agent genuinely needs a person right now.

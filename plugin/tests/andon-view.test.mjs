@@ -16,6 +16,7 @@ const {
   formatAge,
   formatMinutes,
   isAgentWaitingOnOwner,
+  liveBoardData,
   sidebarAttentionCount,
 } = await import("../client/andon-view.ts");
 
@@ -55,6 +56,7 @@ const agent = (id, workspaceId, extra = {}) => ({
   issueRef: null,
   projectLabel: null,
   orderUpTitle: null,
+  isRunWorker: false,
   ...extra,
 });
 
@@ -818,17 +820,26 @@ test("witness alerts surface thrashing/hung in AT THE PASS with sidebar parity, 
 });
 
 test("worker completions leave decisions to the run on both Now and the sidebar", () => {
-  const thread = (id, role, reason = "finished", runId = id) => ({
+  const thread = (id, role, reason = "finished", runId = id, labelsOverride = null) => ({
     key: encodeAgentGroup(agent(id, "ws", {
       requiresAttention: true,
       attentionReason: reason,
-      labels: role ? { "order-up.run": runId, "order-up.role": role, "order-up.session": id } : {},
+      labels: labelsOverride ?? (role ? { "order-up.run": runId, "order-up.role": role, "order-up.session": id } : {}),
     })),
   });
   const agents = decodeAgents([
     thread("coder", "implement", "finished", "merged"),
     thread("reviewer", "review", "finished", "merged"),
     thread("second", "second-review"),
+    thread("specialist", "review_specialist:security", "finished", "merged"),
+    thread("advisor", "advisor", "finished", "merged"),
+    thread("recon", "recon", "finished", "merged"),
+    thread("legacy", null, "finished", "merged", {
+      "kitchen.run": "merged", "kitchen.role": "review", "kitchen.session": "legacy",
+    }),
+    thread("no-session", null, "finished", "merged", {
+      "order-up.run": "merged", "order-up.role": "review",
+    }),
     thread("question", "implement", "finished", "blocked"),
     thread("chat", null),
     thread("watcher", "builder-watcher"),
@@ -845,14 +856,15 @@ test("worker completions leave decisions to the run on both Now and the sidebar"
   const input = { board, builder: null, agents, projects: [], workspaces: [], nowMs: NOW };
   const model = buildAndonBoard(input);
   assert.deepEqual(model.attention.map(card => card.agentId).sort(),
-    ["chat", "error", "permission", "question", "watcher"]);
+    ["chat", "error", "no-session", "permission", "question", "watcher"]);
   assert.equal(model.attention.find(card => card.agentId === "question").reason, "Which repository?");
-  assert.equal(sidebarAttentionCount(input), 5);
-  for (const unavailable of [null, { ...board, pending: true }]) {
+  assert.equal(sidebarAttentionCount(input), 6);
+  for (const unavailable of [null, { ...board, pending: true }, liveBoardData({ data: board, isError: true })]) {
     const fallback = { ...input, board: unavailable };
     assert.equal(buildAndonBoard(fallback).needsYouCount, agents.length);
     assert.equal(sidebarAttentionCount(fallback), agents.length);
   }
+  assert.equal(liveBoardData({ data: board, isError: false }), board);
 });
 
 test("a stopped run counts prior attempts, not the attempt limit", () => {
