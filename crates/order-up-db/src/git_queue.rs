@@ -13,8 +13,9 @@ pub(crate) fn decode(row: SqliteRow) -> Result<GitQueueEntry> {
         id: row.try_get("id")?,
         request: serde_json::from_str(row.try_get("request")?)
             .map_err(|e| OrderUpError::InvalidData(e.to_string()))?,
-        state: serde_json::from_value(serde_json::json!(state))
-            .map_err(|e| OrderUpError::InvalidData(e.to_string()))?,
+        state: GitQueueState::parse(state).ok_or_else(|| {
+            OrderUpError::InvalidData(format!("Unknown git_queue state: {state}"))
+        })?,
         candidate: row.try_get("candidate")?,
         base: row.try_get("base")?,
         receipt: row.try_get("receipt")?,
@@ -76,16 +77,16 @@ pub(crate) async fn advance(
     if changed == 1 && entry.state == GitQueueState::Merged {
         // delivery_transition writes the landed SHA exactly once, even after
         // a crash between a successful push and this acknowledgement.
-        let proof: serde_json::Value = serde_json::from_str(&entry.request.review_receipt)
-            .map_err(|e| OrderUpError::InvalidData(e.to_string()))?;
+        let proof = entry.request.parse_review_receipt()?;
+        let attempt = proof.attempt_i64()?;
         sqlx::query(
             "UPDATE runs SET stage='merged', updated=?, head=?, summary='Landed by The Pass'
              WHERE id=? AND attempt=? AND target_id=? AND head=? AND stage != 'merged'",
         )
         .bind(now)
         .bind(entry.candidate)
-        .bind(proof["run_id"].as_str())
-        .bind(proof["attempt"].as_i64())
+        .bind(&proof.run_id)
+        .bind(attempt)
         .bind(entry.request.target)
         .bind(entry.request.source_head)
         .execute(conn)

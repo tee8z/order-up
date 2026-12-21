@@ -1,8 +1,11 @@
 //! Deployment-owned Git landing policy and durable branch queue state.
+use std::num::NonZeroU64;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 pub use crate::land_queue::{bisect_batch, CoalesceDecision, MAX_COALESCE_SECS};
 use crate::{OrderUpError, Result};
@@ -256,6 +259,368 @@ impl MergePolicy {
     }
 }
 
+/// Exact verification identity recorded on a passing full verification round.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationIdentity {
+    pub base: Option<String>,
+    pub fingerprint: String,
+    pub profile_hash: String,
+    pub stage_hash: Option<String>,
+    pub target_id: String,
+    pub tree: Option<String>,
+}
+
+/// Typed review proof serialized into [`GitEnqueue::review_receipt`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReviewReceiptProof {
+    pub run_id: String,
+    pub attempt: NonZeroU64,
+    pub head: String,
+    pub profile_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+impl ReviewReceiptProof {
+    /// Attempt number as stored in SQLite (`runs.attempt`).
+    pub fn attempt_i64(&self) -> Result<i64> {
+        i64::try_from(self.attempt.get())
+            .map_err(|_| OrderUpError::InvalidData("Review receipt attempt overflows i64".into()))
+    }
+
+    /// True iff this proof binds a non-empty run to the exact source head and profile digest.
+    pub fn matches_enqueue(&self, source_head: &str, profile_digest: &str) -> bool {
+        !self.run_id.is_empty() && self.head == source_head && self.profile_hash == profile_digest
+    }
+}
+
+/// Decision recorded in an enrollment approval proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Pending,
+    Approve,
+    Decline,
+}
+
+/// Persisted human or agent approval proof serialized into [`GitEnqueue::approval`]
+/// and the `git-approval:*` settings record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalProof {
+    pub head: String,
+    pub approver: String,
+    pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Value>,
+}
+
+impl ApprovalProof {
+    /// Construct an explicit human operator approval for `head`.
+    pub fn human_approved(approver: impl Into<String>, head: impl Into<String>) -> Self {
+        Self {
+            head: head.into(),
+            approver: approver.into(),
+            decision: ApprovalDecision::Approve,
+            session: None,
+            provider: None,
+            model: None,
+            verdict: None,
+        }
+    }
+
+    /// Construct an in-flight agent approval record before launching the review session.
+    pub fn pending_agent(
+        head: impl Into<String>,
+        approver: impl Into<String>,
+        session: Uuid,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            head: head.into(),
+            approver: approver.into(),
+            decision: ApprovalDecision::Pending,
+            session: Some(session),
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            verdict: None,
+        }
+    }
+
+    /// Resolve a pending approval record with the final decision and structured verdict.
+    pub fn resolve(mut self, approved: bool, verdict: Value) -> Self {
+        self.decision = if approved {
+            ApprovalDecision::Approve
+        } else {
+            ApprovalDecision::Decline
+        };
+        self.verdict = Some(verdict);
+        self
+    }
+
+    /// True iff this proof records an explicit approval matching `head` and `approver`.
+    pub fn is_approved_for(&self, head: &str, approver: &str) -> bool {
+        self.decision == ApprovalDecision::Approve && self.head == head && self.approver == approver
+    }
+}
+
+/// Batch metadata carried on a passed multi-branch verification receipt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchReceiptInfo {
+    pub tip: String,
+    pub is_batch: bool,
+}
+
+/// Mutually exclusive verification outcomes persisted in [`GitQueueEntry::receipt`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GitVerificationOutcome {
+    WorkerPassed,
+    VerifiedPassed {
+        tree: String,
+        policy: String,
+        quick: Vec<String>,
+        verification: Vec<String>,
+        batch: Option<BatchReceiptInfo>,
+    },
+    Failed {
+        stage: String,
+        log: Option<String>,
+    },
+}
+
+/// Verification receipt persisted in `git_queue.receipt` before landing or failing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "RawGitVerificationReceipt",
+    into = "RawGitVerificationReceipt"
+)]
+pub struct GitVerificationReceipt {
+    pub head: String,
+    pub base: String,
+    pub outcome: GitVerificationOutcome,
+}
+
+impl GitVerificationReceipt {
+    pub fn worker_passed(head: impl Into<String>, base: impl Into<String>) -> Self {
+        Self {
+            head: head.into(),
+            base: base.into(),
+            outcome: GitVerificationOutcome::WorkerPassed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verified_passed(
+        head: impl Into<String>,
+        base: impl Into<String>,
+        tree: impl Into<String>,
+        policy: impl Into<String>,
+        quick: Vec<String>,
+        verification: Vec<String>,
+        batch: Option<BatchReceiptInfo>,
+    ) -> Self {
+        Self {
+            head: head.into(),
+            base: base.into(),
+            outcome: GitVerificationOutcome::VerifiedPassed {
+                tree: tree.into(),
+                policy: policy.into(),
+                quick,
+                verification,
+                batch,
+            },
+        }
+    }
+
+    pub fn failed(
+        head: impl Into<String>,
+        base: impl Into<String>,
+        stage: impl Into<String>,
+        log: Option<String>,
+    ) -> Self {
+        Self {
+            head: head.into(),
+            base: base.into(),
+            outcome: GitVerificationOutcome::Failed {
+                stage: stage.into(),
+                log,
+            },
+        }
+    }
+
+    /// True iff this receipt proves verification passed for the exact `(candidate, base)` pair.
+    pub fn permits_landing(&self, candidate: &str, base: &str) -> bool {
+        self.head == candidate
+            && self.base == base
+            && matches!(
+                self.outcome,
+                GitVerificationOutcome::WorkerPassed
+                    | GitVerificationOutcome::VerifiedPassed { .. }
+            )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGitVerificationReceipt {
+    head: String,
+    base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<bool>,
+    passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quick: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<String>,
+}
+
+impl From<GitVerificationReceipt> for RawGitVerificationReceipt {
+    fn from(value: GitVerificationReceipt) -> Self {
+        let mut raw = Self {
+            head: value.head,
+            base: value.base,
+            batch_tip: None,
+            batch: None,
+            passed: true,
+            worker: None,
+            tree: None,
+            policy: None,
+            quick: None,
+            verification: None,
+            stage: None,
+            log: None,
+        };
+        match value.outcome {
+            GitVerificationOutcome::WorkerPassed => {
+                raw.worker = Some(true);
+            }
+            GitVerificationOutcome::VerifiedPassed {
+                tree,
+                policy,
+                quick,
+                verification,
+                batch,
+            } => {
+                raw.tree = Some(tree);
+                raw.policy = Some(policy);
+                raw.quick = Some(quick);
+                raw.verification = Some(verification);
+                if let Some(info) = batch {
+                    raw.batch_tip = Some(info.tip);
+                    raw.batch = Some(info.is_batch);
+                }
+            }
+            GitVerificationOutcome::Failed { stage, log } => {
+                raw.passed = false;
+                raw.stage = Some(stage);
+                raw.log = log;
+            }
+        }
+        raw
+    }
+}
+
+impl TryFrom<RawGitVerificationReceipt> for GitVerificationReceipt {
+    type Error = String;
+
+    fn try_from(raw: RawGitVerificationReceipt) -> std::result::Result<Self, Self::Error> {
+        let outcome = if raw.passed {
+            if raw.stage.is_some() || raw.log.is_some() {
+                return Err("passed receipt cannot carry failure stage or log".into());
+            }
+            match raw.worker {
+                Some(true) => {
+                    if raw.tree.is_some()
+                        || raw.policy.is_some()
+                        || raw.quick.is_some()
+                        || raw.verification.is_some()
+                        || raw.batch_tip.is_some()
+                        || raw.batch.is_some()
+                    {
+                        return Err("worker receipt cannot carry local verification fields".into());
+                    }
+                    GitVerificationOutcome::WorkerPassed
+                }
+                Some(false) => {
+                    return Err("passed receipt cannot set worker=false".into());
+                }
+                None => {
+                    let batch = match (raw.batch_tip, raw.batch) {
+                        (None, None) => None,
+                        (Some(tip), Some(is_batch)) => Some(BatchReceiptInfo { tip, is_batch }),
+                        _ => {
+                            return Err("batch_tip and batch must both be present or absent".into())
+                        }
+                    };
+                    let tree = raw
+                        .tree
+                        .ok_or_else(|| "passed local receipt requires tree".to_string())?;
+                    let policy = raw
+                        .policy
+                        .ok_or_else(|| "passed local receipt requires policy".to_string())?;
+                    let quick = raw
+                        .quick
+                        .ok_or_else(|| "passed local receipt requires quick stages".to_string())?;
+                    let verification = raw.verification.ok_or_else(|| {
+                        "passed local receipt requires verification stages".to_string()
+                    })?;
+                    GitVerificationOutcome::VerifiedPassed {
+                        tree,
+                        policy,
+                        quick,
+                        verification,
+                        batch,
+                    }
+                }
+            }
+        } else {
+            if raw.worker.is_some()
+                || raw.tree.is_some()
+                || raw.policy.is_some()
+                || raw.quick.is_some()
+                || raw.verification.is_some()
+                || raw.batch_tip.is_some()
+                || raw.batch.is_some()
+            {
+                return Err("failed receipt cannot carry passing verification fields".into());
+            }
+            let stage = raw
+                .stage
+                .ok_or_else(|| "failed receipt requires stage".to_string())?;
+            GitVerificationOutcome::Failed {
+                stage,
+                log: raw.log,
+            }
+        };
+        Ok(Self {
+            head: raw.head,
+            base: raw.base,
+            outcome,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GitEnqueue {
     pub target: String,
@@ -268,18 +633,38 @@ pub struct GitEnqueue {
 }
 
 impl GitEnqueue {
+    /// Decode the typed review receipt bound to this enrollment request.
+    pub fn parse_review_receipt(&self) -> Result<ReviewReceiptProof> {
+        let proof: ReviewReceiptProof = serde_json::from_str(&self.review_receipt)
+            .map_err(|e| OrderUpError::InvalidData(format!("Invalid review receipt: {e}")))?;
+        if proof.run_id.is_empty() {
+            return Err(OrderUpError::InvalidData(
+                "Review receipt missing run_id".into(),
+            ));
+        }
+        Ok(proof)
+    }
+
+    /// Decode the optional approval proof bound to this enrollment request.
+    pub fn parse_approval(&self) -> Result<Option<ApprovalProof>> {
+        self.approval
+            .as_deref()
+            .map(|text| {
+                serde_json::from_str::<ApprovalProof>(text)
+                    .map_err(|e| OrderUpError::InvalidData(format!("Invalid approval proof: {e}")))
+            })
+            .transpose()
+    }
+
     /// Recheck trusted enrollment and recorded proof immediately before each effect.
     /// RPC callers supply neither the proof nor the principal.
     pub fn permits(&self, profile: &crate::config::TargetProfile) -> bool {
-        let Ok(review) = serde_json::from_str::<Value>(&self.review_receipt) else {
+        let Ok(review) = self.parse_review_receipt() else {
             return false;
         };
         if self.target_ref != profile.branch
             || self.source_ref == self.target_ref
-            || review["head"] != self.source_head
-            || review["profile_hash"] != profile.digest()
-            || review["run_id"].as_str().is_none_or(str::is_empty)
-            || review["attempt"].as_u64().is_none_or(|n| n == 0)
+            || !review.matches_enqueue(&self.source_head, &profile.digest())
         {
             return false;
         }
@@ -288,15 +673,9 @@ impl GitEnqueue {
             MergeMode::Review => true,
             MergeMode::Approval => {
                 profile.merge.approvers.contains(&self.enqueued_by)
-                    && self
-                        .approval
-                        .as_deref()
-                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                        .is_some_and(|proof| {
-                            proof["head"] == self.source_head
-                                && proof["approver"] == self.enqueued_by
-                                && proof["decision"] == "approve"
-                        })
+                    && self.parse_approval().ok().flatten().is_some_and(|proof| {
+                        proof.is_approved_for(&self.source_head, &self.enqueued_by)
+                    })
             }
         }
     }
@@ -317,6 +696,21 @@ pub enum GitQueueState {
 }
 
 impl GitQueueState {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "queued" => Some(Self::Queued),
+            "building" => Some(Self::Building),
+            "verifying" => Some(Self::Verifying),
+            "landing" => Some(Self::Landing),
+            "merged" => Some(Self::Merged),
+            "stale" => Some(Self::Stale),
+            "needs_you" => Some(Self::NeedsYou),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -362,6 +756,129 @@ pub struct GitQueueEntry {
     pub receipt: Option<String>,
     pub rebuilds: u32,
     pub enqueued_at: String,
+}
+
+impl GitQueueEntry {
+    /// Decode the optional verification receipt persisted on this entry.
+    pub fn parse_receipt(&self) -> Result<Option<GitVerificationReceipt>> {
+        self.receipt
+            .as_deref()
+            .map(|text| {
+                serde_json::from_str::<GitVerificationReceipt>(text).map_err(|e| {
+                    OrderUpError::InvalidData(format!("Invalid verification receipt: {e}"))
+                })
+            })
+            .transpose()
+    }
+
+    /// Encode and store a typed verification receipt on this entry.
+    pub fn set_receipt(&mut self, receipt: &GitVerificationReceipt) -> Result<()> {
+        self.receipt = Some(
+            serde_json::to_string(receipt).map_err(|e| OrderUpError::InvalidData(e.to_string()))?,
+        );
+        Ok(())
+    }
+}
+
+/// A `Landing` queue entry whose enrollment and review proof have been verified
+/// against the live [`crate::config::TargetProfile`], awaiting receipt binding.
+///
+/// ```compile_fail
+/// use order_up_core::git_queue::AuthorizedLanding;
+/// fn premature(auth: AuthorizedLanding<'_>) { let _ = auth.candidate(); }
+/// ```
+#[derive(Debug)]
+pub struct AuthorizedLanding<'a> {
+    entry: &'a GitQueueEntry,
+    proof: ReviewReceiptProof,
+}
+
+impl<'a> AuthorizedLanding<'a> {
+    /// Authorize a `Landing` queue entry against the current target profile.
+    pub fn authorize(
+        entry: &'a GitQueueEntry,
+        profile: &crate::config::TargetProfile,
+    ) -> Result<Self> {
+        if entry.state != GitQueueState::Landing {
+            return Err(OrderUpError::InvalidInput(
+                "Inactive Git queue entry".into(),
+            ));
+        }
+        if !entry.request.permits(profile) {
+            return Err(OrderUpError::InvalidInput(
+                "Review, approval or enrollment changed".into(),
+            ));
+        }
+        let proof = entry.request.parse_review_receipt()?;
+        Ok(Self { entry, proof })
+    }
+
+    /// Validated review proof bound to this authorized entry.
+    pub fn proof(&self) -> &ReviewReceiptProof {
+        &self.proof
+    }
+
+    /// Bind this authorized entry to the live `current_base` SHA by validating its
+    /// persisted [`GitVerificationReceipt`].
+    pub fn verify_receipt(self, current_base: &'a str) -> Result<VerifiedLanding<'a>> {
+        let candidate = self
+            .entry
+            .candidate
+            .as_deref()
+            .ok_or_else(|| OrderUpError::InvalidData("Missing candidate".into()))?;
+        let receipt = self
+            .entry
+            .parse_receipt()?
+            .ok_or_else(|| OrderUpError::InvalidData("Missing verification receipt".into()))?;
+        if self.entry.base.as_deref() != Some(current_base)
+            || !receipt.permits_landing(candidate, current_base)
+        {
+            return Err(OrderUpError::InvalidData(
+                "Verification receipt changed".into(),
+            ));
+        }
+        Ok(VerifiedLanding {
+            entry: self.entry,
+            proof: self.proof,
+            candidate,
+            base: current_base,
+            receipt,
+        })
+    }
+}
+
+/// Linear proof token that a queue entry is in `Landing`, permitted by live
+/// enrollment policy, and backed by a passing [`GitVerificationReceipt`] for
+/// the exact `(candidate, base)` pair.
+#[derive(Debug)]
+pub struct VerifiedLanding<'a> {
+    entry: &'a GitQueueEntry,
+    proof: ReviewReceiptProof,
+    candidate: &'a str,
+    base: &'a str,
+    receipt: GitVerificationReceipt,
+}
+
+impl<'a> VerifiedLanding<'a> {
+    pub fn candidate(&self) -> &'a str {
+        self.candidate
+    }
+
+    pub fn base(&self) -> &'a str {
+        self.base
+    }
+
+    pub fn source_head(&self) -> &'a str {
+        &self.entry.request.source_head
+    }
+
+    pub fn proof(&self) -> &ReviewReceiptProof {
+        &self.proof
+    }
+
+    pub fn receipt(&self) -> &GitVerificationReceipt {
+        &self.receipt
+    }
 }
 
 /// Select the next batch of consecutive `Queued` plain-Git entries targeting the same
@@ -578,5 +1095,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn git_queue_state_parse_round_trips_all_variants() {
+        use GitQueueState::*;
+        for state in [
+            Queued, Building, Verifying, Landing, Merged, Stale, NeedsYou, Failed, Cancelled,
+        ] {
+            assert_eq!(GitQueueState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(GitQueueState::parse("unknown"), None);
+        assert_eq!(GitQueueState::parse("Queued"), None);
+    }
+
+    #[test]
+    fn review_receipt_and_approval_proof_enforce_invariants() {
+        let head = "a".repeat(40);
+        let proof = ReviewReceiptProof {
+            run_id: "run-1".into(),
+            attempt: NonZeroU64::new(2).unwrap(),
+            head: head.clone(),
+            profile_hash: "digest-1".into(),
+            verification: None,
+            detail: None,
+        };
+        let encoded = serde_json::to_string(&proof).unwrap();
+        let decoded: ReviewReceiptProof = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, proof);
+        assert!(decoded.matches_enqueue(&head, "digest-1"));
+        assert!(!decoded.matches_enqueue(&"b".repeat(40), "digest-1"));
+        assert_eq!(decoded.attempt_i64().unwrap(), 2);
+
+        // Zero or negative attempt must fail deserialization.
+        assert!(serde_json::from_str::<ReviewReceiptProof>(
+            r#"{"run_id":"r","attempt":0,"head":"a","profile_hash":"p"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ReviewReceiptProof>(
+            r#"{"run_id":"r","attempt":-1,"head":"a","profile_hash":"p"}"#
+        )
+        .is_err());
+
+        // Approval proof states: pending and decline never approve; approve requires exact match.
+        let pending = ApprovalProof::pending_agent(
+            head.clone(),
+            "agent:second",
+            Uuid::new_v4(),
+            "claude",
+            "opus",
+        );
+        assert!(!pending.is_approved_for(&head, "agent:second"));
+        let declined = pending
+            .clone()
+            .resolve(false, serde_json::json!({"verdict": "fail"}));
+        assert_eq!(declined.decision, ApprovalDecision::Decline);
+        assert!(!declined.is_approved_for(&head, "agent:second"));
+        let approved = pending.resolve(true, serde_json::json!({"verdict": "pass"}));
+        assert_eq!(approved.decision, ApprovalDecision::Approve);
+        assert!(approved.is_approved_for(&head, "agent:second"));
+        assert!(!approved.is_approved_for(&"b".repeat(40), "agent:second"));
+        assert!(!approved.is_approved_for(&head, "agent:other"));
+    }
+
+    #[test]
+    fn git_verification_receipt_preserves_wire_json_and_rejects_contradictions() {
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        let tip = "c".repeat(40);
+
+        let worker = GitVerificationReceipt::worker_passed(&head, &base);
+        let worker_json: Value = serde_json::to_value(&worker).unwrap();
+        assert_eq!(
+            worker_json,
+            serde_json::json!({"head": head, "base": base, "passed": true, "worker": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<GitVerificationReceipt>(worker_json).unwrap(),
+            worker
+        );
+        assert!(worker.permits_landing(&head, &base));
+        assert!(!worker.permits_landing(&tip, &base));
+
+        let batch = GitVerificationReceipt::verified_passed(
+            &head,
+            &base,
+            "tree1",
+            "policy1",
+            vec!["fmt".into()],
+            vec!["unit".into()],
+            Some(BatchReceiptInfo {
+                tip: tip.clone(),
+                is_batch: true,
+            }),
+        );
+        let batch_json: Value = serde_json::to_value(&batch).unwrap();
+        assert_eq!(batch_json["batch"], true);
+        assert_eq!(batch_json["batch_tip"], tip);
+        assert_eq!(batch_json["passed"], true);
+        assert_eq!(
+            serde_json::from_value::<GitVerificationReceipt>(batch_json).unwrap(),
+            batch
+        );
+        assert!(batch.permits_landing(&head, &base));
+
+        let failed = GitVerificationReceipt::failed(&head, &base, "unit", Some("/tmp/log".into()));
+        let failed_json: Value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(
+            failed_json,
+            serde_json::json!({"head": head, "base": base, "passed": false, "stage": "unit", "log": "/tmp/log"})
+        );
+        assert_eq!(
+            serde_json::from_value::<GitVerificationReceipt>(failed_json).unwrap(),
+            failed
+        );
+        assert!(!failed.permits_landing(&head, &base));
+
+        // Contradictory wire shapes must be rejected.
+        assert!(
+            serde_json::from_value::<GitVerificationReceipt>(serde_json::json!({
+                "head": head, "base": base, "passed": true, "stage": "unit"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<GitVerificationReceipt>(serde_json::json!({
+                "head": head, "base": base, "passed": false, "worker": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<GitVerificationReceipt>(serde_json::json!({
+                "head": head, "base": base, "passed": false
+            }))
+            .is_err()
+        );
+        // Incomplete passing receipt without local proof fields or worker=true must be rejected.
+        assert!(
+            serde_json::from_value::<GitVerificationReceipt>(serde_json::json!({
+                "head": head, "base": base, "passed": true
+            }))
+            .is_err()
+        );
     }
 }
