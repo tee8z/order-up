@@ -733,6 +733,7 @@ impl FleetWarehouse {
             stage: String,
             attempt: i64,
             merged: bool,
+            merged_pr_urls: Vec<String>,
             passed_expeditor: bool,
             failed_expeditor_rounds: u64,
             review_recorded: bool,
@@ -759,7 +760,7 @@ impl FleetWarehouse {
             let mut binds = base_binds.clone();
             binds.push(cutoff.to_owned());
             let sql = format!(
-                "SELECT dev, id, target_id, repository, stage, attempt
+                "SELECT dev, id, target_id, repository, stage, attempt, pr_url
                  FROM read_parquet({run_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                  WHERE repository IS NOT NULL
                    AND lower(repository) IN ({in_placeholders})
@@ -776,6 +777,8 @@ impl FleetWarehouse {
                 let repository: String = row.get(3)?;
                 let stage: String = row.get(4)?;
                 let attempt: i64 = row.get::<_, i64>(5).unwrap_or(1).max(1);
+                let pr_url: Option<String> = row.get(6)?;
+                let merged_pr_urls = pr_url.filter(|_| stage == "merged").into_iter().collect();
                 let merged = matches!(stage.as_str(), "merged" | "done");
                 let key = (dev, repository.to_ascii_lowercase(), id);
                 runs_map.insert(
@@ -786,6 +789,7 @@ impl FleetWarehouse {
                         stage,
                         attempt,
                         merged,
+                        merged_pr_urls,
                         ..Default::default()
                     },
                 );
@@ -805,7 +809,7 @@ impl FleetWarehouse {
         // Transitions: merged + historical human Calls (`needs_you`, `ready`, `publication_attention`).
         if let Some(tr_files) = self.table_files("run_transitions", sources) {
             let sql = format!(
-                "SELECT dev, lower(repository), run_id, stage
+                "SELECT dev, lower(repository), run_id, stage, pr_url
                  FROM read_parquet({tr_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                  WHERE repository IS NOT NULL
                    AND lower(repository) IN ({in_placeholders})
@@ -819,6 +823,7 @@ impl FleetWarehouse {
                 if let Some(acc) = runs_map.get_mut(&key) {
                     if stage == "merged" {
                         acc.merged = true;
+                        acc.merged_pr_urls.extend(row.get::<_, Option<String>>(4)?);
                     }
                     if matches!(
                         stage.as_str(),
@@ -833,7 +838,7 @@ impl FleetWarehouse {
         // Land queue merged evidence.
         if let Some(lq_files) = self.table_files("land_queue", sources) {
             let sql = format!(
-                "SELECT dev, lower(repository), run_id
+                "SELECT dev, lower(repository), run_id, pr_url
                  FROM read_parquet({lq_files}, hive_partitioning=true, hive_types_autocast=false, union_by_name=true)
                  WHERE repository IS NOT NULL
                    AND run_id IS NOT NULL
@@ -847,6 +852,7 @@ impl FleetWarehouse {
                 let key = (row.get(0)?, row.get(1)?, row.get(2)?);
                 if let Some(acc) = runs_map.get_mut(&key) {
                     acc.merged = true;
+                    acc.merged_pr_urls.extend(row.get::<_, Option<String>>(3)?);
                 }
             }
         }
@@ -1097,6 +1103,7 @@ impl FleetWarehouse {
                     repository: acc.repository,
                     stage: acc.stage,
                     merged: acc.merged,
+                    merged_pr_urls: acc.merged_pr_urls,
                     passed_expeditor: acc.passed_expeditor,
                     review_recorded: acc.review_recorded,
                     passed_sous_chef: acc.passed_sous_chef,

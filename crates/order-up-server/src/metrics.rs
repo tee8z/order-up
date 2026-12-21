@@ -463,6 +463,22 @@ fn append_autonomy_metrics(
          order_up_autonomy_verified_loc_total {}\n",
         m.verified_merged_runs, m.verified_loc,
     ));
+    body.push_str(&format!(
+        "# HELP order_up_autonomy_merged_prs Distinct PRs with explicit merge evidence over 30d.\n\
+         # TYPE order_up_autonomy_merged_prs gauge\n\
+         order_up_autonomy_merged_prs {}\n\
+         # HELP order_up_autonomy_runs_with_reported_cost Non-cancelled terminal runs reporting positive spend over 30d.\n\
+         # TYPE order_up_autonomy_runs_with_reported_cost gauge\n\
+         order_up_autonomy_runs_with_reported_cost {}\n",
+        m.merged_prs, m.runs_with_reported_cost,
+    ));
+    if let Some(cost) = m.reported_cost_per_merged_pr_usd {
+        body.push_str(&format!(
+            "# HELP order_up_autonomy_reported_cost_per_merged_pr_usd Reported session spend per distinct merged PR over 30d.\n\
+             # TYPE order_up_autonomy_reported_cost_per_merged_pr_usd gauge\n\
+             order_up_autonomy_reported_cost_per_merged_pr_usd {cost:.4}\n"
+        ));
+    }
     if let Some(score) = m.verified_autonomy_score {
         body.push_str(&format!(
             "# HELP order_up_autonomy_score Composite Verified Autonomy score (verified_merge_rate * first_pass_yield * unassisted_rate) over 30d.\n\

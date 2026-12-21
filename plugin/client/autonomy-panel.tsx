@@ -68,6 +68,13 @@ export function VerifiedAutonomyPanel({
         </Text>
       </View>
 
+      {typeof m.reported_cost_per_merged_pr_usd === "number" && (
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginBottom: 8 }}>
+          ${m.reported_cost_per_merged_pr_usd.toFixed(4)} per merged PR · {m.merged_prs} PRs ·{" "}
+          {m.runs_with_reported_cost}/{m.terminal_runs} runs reported spend
+        </Text>
+      )}
+
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
         <View
           style={{

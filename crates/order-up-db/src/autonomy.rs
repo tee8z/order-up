@@ -94,6 +94,7 @@ struct RunAccum {
     stage: String,
     attempt: i64,
     merged: bool,
+    merged_pr_urls: Vec<String>,
     passed_expeditor: bool,
     failed_expeditor_rounds: u64,
     review_recorded: bool,
@@ -148,14 +149,14 @@ pub async fn verified_autonomy_from_db(
 
     let has_order_id = has_column(conn, "runs", "order_id").await?;
     let runs_sql = if has_order_id {
-        "SELECT id, target_id, stage, attempt, order_id
+        "SELECT id, target_id, stage, attempt, pr_url, order_id
          FROM runs
          WHERE updated >= ?
            AND stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
            AND (? IS NULL OR target_id = ?)
          ORDER BY updated DESC"
     } else {
-        "SELECT id, target_id, stage, attempt, NULL AS order_id
+        "SELECT id, target_id, stage, attempt, pr_url, NULL AS order_id
          FROM runs
          WHERE updated >= ?
            AND stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
@@ -178,6 +179,8 @@ pub async fn verified_autonomy_from_db(
         let stage: String = row.try_get("stage").map_err(db_err)?;
         let attempt: i64 = row.try_get("attempt").map_err(db_err)?;
         let order_id: Option<String> = row.try_get("order_id").map_err(db_err)?;
+        let pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
+        let merged_pr_urls = pr_url.filter(|_| stage == "merged").into_iter().collect();
         let merged = matches!(stage.as_str(), "merged" | "done");
         if let Some(oid) = order_id.as_deref().filter(|s| !s.is_empty()) {
             order_to_runs
@@ -192,6 +195,7 @@ pub async fn verified_autonomy_from_db(
                 stage,
                 attempt: attempt.max(1),
                 merged,
+                merged_pr_urls,
                 ..Default::default()
             },
         );
@@ -242,7 +246,7 @@ pub async fn verified_autonomy_from_db(
 
     if has_table(conn, "delivery_events").await? {
         let rows = sqlx::query(
-            "SELECT de.run_id, de.stage
+            "SELECT de.run_id, de.stage, de.pr_url
              FROM delivery_events de
              INNER JOIN runs r ON r.id = de.run_id
              WHERE r.updated >= ?
@@ -260,6 +264,8 @@ pub async fn verified_autonomy_from_db(
             if let Some(acc) = runs_by_id.get_mut(&run_id) {
                 if stage == "merged" {
                     acc.merged = true;
+                    acc.merged_pr_urls
+                        .extend(row.try_get::<Option<String>, _>("pr_url").map_err(db_err)?);
                 }
                 if matches!(
                     stage.as_str(),
@@ -274,7 +280,7 @@ pub async fn verified_autonomy_from_db(
     // 2. Land queue merged evidence (when a PR merged via The Pass).
     if has_table(conn, "land_queue").await? {
         let rows = sqlx::query(
-            "SELECT lq.run_id
+            "SELECT lq.run_id, lq.pr_url
              FROM land_queue lq
              INNER JOIN runs r ON r.id = lq.run_id
              WHERE lq.state = 'merged'
@@ -291,6 +297,8 @@ pub async fn verified_autonomy_from_db(
             if let Ok(Some(run_id)) = row.try_get::<Option<String>, _>("run_id") {
                 if let Some(acc) = runs_by_id.get_mut(&run_id) {
                     acc.merged = true;
+                    acc.merged_pr_urls
+                        .extend(row.try_get::<Option<String>, _>("pr_url").map_err(db_err)?);
                 }
             }
         }
@@ -659,6 +667,7 @@ pub async fn verified_autonomy_from_db(
             repository,
             stage: acc.stage,
             merged: acc.merged,
+            merged_pr_urls: acc.merged_pr_urls,
             passed_expeditor: acc.passed_expeditor,
             review_recorded: acc.review_recorded,
             passed_sous_chef: acc.passed_sous_chef,
@@ -702,6 +711,37 @@ mod tests {
             .await
             .expect("run migrations");
         conn
+    }
+
+    #[tokio::test]
+    async fn autonomy_requires_merge_evidence_for_done_runs_and_retains_historical_pr_identity() {
+        let mut conn = setup_db().await;
+        let now = OffsetDateTime::from_unix_timestamp(1_797_500_000).unwrap();
+        let stamp = format_utc_seconds(now);
+        let repos = BTreeMap::from([("alpha".to_owned(), "org/alpha".to_owned())]);
+        sqlx::query(
+            "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, pr_url)
+             VALUES ('r', 1, 'A-1', 'Fix', '', 'fp', 'done', 1, ?, ?, 'alpha', 'https://github.com/org/alpha/pull/7')",
+        )
+        .bind(&stamp).bind(&stamp).execute(&mut conn).await.unwrap();
+        let report = verified_autonomy_from_db(&mut conn, &repos, 30, None, now)
+            .await
+            .unwrap();
+        assert_eq!(report.overall.merged_prs, 0);
+
+        sqlx::query("UPDATE runs SET stage = 'merged' WHERE id = 'r'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runs SET stage = 'done', pr_url = NULL WHERE id = 'r'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let report = verified_autonomy_from_db(&mut conn, &repos, 30, None, now)
+            .await
+            .unwrap();
+        assert_eq!(report.overall.merged_prs, 1);
+        assert_eq!(report.overall.reported_cost_per_merged_pr_usd, None);
     }
 
     #[tokio::test]
@@ -803,6 +843,13 @@ mod tests {
         .await
         .unwrap();
 
+        // Multiple runs and historical delivery records can refer to one PR.
+        sqlx::query("UPDATE runs SET pr_url = 'https://github.com/tee8z/order-up/pull/7' WHERE id IN ('r1','r2')")
+            .execute(&mut conn).await.unwrap();
+
+        sqlx::query("UPDATE delivery_events SET pr_url = 'https://github.com/tee8z/order-up/pull/7' WHERE run_id = 'r1' AND stage = 'merged'")
+            .execute(&mut conn).await.unwrap();
+
         let mut repos = BTreeMap::new();
         repos.insert("order-up".to_owned(), "tee8z/order-up".to_owned());
 
@@ -813,6 +860,9 @@ mod tests {
         let m = &report.overall;
         assert_eq!(m.terminal_runs, 2);
         assert_eq!(m.verified_merged_runs, 2);
+        assert_eq!(m.merged_prs, 1);
+        assert_eq!(m.runs_with_reported_cost, 2);
+        assert_eq!(m.reported_cost_per_merged_pr_usd, Some(1.0));
         assert_eq!(m.first_pass_merged_runs, 1);
         assert_eq!(m.assisted_verified_runs, 1);
         // Verified LOC: r1 (70+30=100) + r2 final attempt (45+15=60) = 160 (NOT 210!)

@@ -176,6 +176,12 @@ fn render_verified_autonomy_section(
                 "LOC uses each merged run's final Line Cook diff; tokens and sandbox-minutes sum all attempts and review rounds."
             }
             (stat_strip(&autonomy_stats))
+            p class="muted small" {
+                "Reported cost per merged PR: "
+                (m.reported_cost_per_merged_pr_usd.map(|cost| format!("${cost:.4}")).unwrap_or_else(|| "—".to_owned()))
+                " · Distinct merged PRs: " (m.merged_prs)
+                " · Runs reporting spend: " (m.runs_with_reported_cost) "/" (m.terminal_runs)
+            }
 
             @if !autonomy.by_repository.is_empty() {
                 h3 class="section-title" { "By repository" }
