@@ -710,10 +710,6 @@ impl Controller {
             "Recovery limit reached ({used} of {}). A person must inspect the PR and queue it again.",
             recovery::MAX_RECOVERY_REQUESTS
         );
-        // Original run evidence and the enrollment authorization, exactly as the merge gate
-        // will recheck them; stale review or verification fails here with its own message.
-        Self::exact_proof(&self.deps.db, run, profile, head).await?;
-        crate::controller::verify_land_policy(&self.deps.db, profile, &entry).await?;
         let info = self
             .deps
             .github
@@ -731,10 +727,38 @@ impl Controller {
         ensure!(
             info.head_ref_oid == rebased,
             "Unsafe to recover: the PR head {} is not the controller's recorded rebase {}. \
-             Someone changed the branch, so it needs renewed verification and independent review.",
+             Someone changed the branch, so it needs renewed verification and independent review \
+             (request a fresh review with kind=\"review\" on PR #{number}).",
             &info.head_ref_oid[..info.head_ref_oid.len().min(8)],
             &rebased[..rebased.len().min(8)]
         );
+        // Original run evidence, enrollment authorization, and automatic merge bounds,
+        // exactly as the merge gate will recheck them; stale review, policy, or bounds
+        // fail here with actionable guidance to request a fresh review on the current head.
+        Self::exact_proof(&self.deps.db, run, profile, head)
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "{err}. Request a fresh independent review on the current PR head \
+                     (kind=\"review\", pr_number={number}) before merging."
+                )
+            })?;
+        verify_land_policy_for_merge(
+            &self.deps.config,
+            &self.deps.db,
+            self.deps.github.as_ref(),
+            &self.deps.git,
+            profile,
+            &entry,
+            &info,
+        )
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "{err}. Request a fresh independent review on the current PR head \
+                 (kind=\"review\", pr_number={number}) or merge manually after review."
+            )
+        })?;
         // Patch equivalence: the live head must carry exactly the reviewed patch.
         let work_dir = self
             .deps
@@ -774,30 +798,38 @@ impl Controller {
         ensure!(
             fetched == rebased && live_patch == patch_id,
             "Unsafe to recover: the branch content no longer matches the reviewed patch. \
-             It needs renewed verification and independent review."
+             Request a fresh independent review on the current PR head \
+             (kind=\"review\", pr_number={number})."
         );
+        let prior_failure = order_up_core::land_queue::scrub_secrets(reason);
         let note = format!(
-            "Recovering landing of `{}` (reviewed `{}`, controller rebase `{}`); requeued same PR, gates restored: rebase, verify, required checks, merge.",
+            "Recovering landing of `{}` (reviewed `{}`, controller rebase `{}`) after prior failure ({prior_failure}); requeued same PR, gates restored: rebase, verify, required checks, merge.",
             url,
             &head[..8],
             &rebased[..8]
         );
-        if !self
+        let Some(next_count) = self
             .deps
             .db
-            .requeue_dequeued_land_entry(entry.id, head.to_owned(), rebased.clone(), note.clone())
+            .requeue_dequeued_land_entry(
+                entry.id,
+                head.to_owned(),
+                rebased.clone(),
+                note.clone(),
+                recovery::MAX_RECOVERY_REQUESTS,
+            )
             .await?
-        {
+        else {
             let current = self.deps.db.latest_land_entry_for_pr(&repo, number).await?;
             if current.is_some_and(|e| e.id == entry.id && e.state.is_active()) {
                 return Ok(Some(status("queued")));
             }
             bail!("The landing changed while recovering. Refresh the run and try again.");
-        }
-        recovery::store_recovery_requests(&self.deps.db, entry.id, used + 1).await?;
+        };
         recovery::emit_event(&self.deps.db, &entry, "recovered", note, false).await;
         let mut out = status("recovery_queued");
-        out["recovery"] = json!(used + 1);
+        out["recovery"] = json!(next_count);
+        out["prior_failure"] = json!(prior_failure);
         Ok(Some(out))
     }
 

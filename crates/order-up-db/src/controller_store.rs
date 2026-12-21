@@ -4551,7 +4551,13 @@ impl ControllerStore {
         }
         let rebased_head: Option<String> =
             req.rebased_head.clone().or_else(|| row.get("rebased_head"));
-        let patch_id: Option<String> = req.patch_id.clone().or_else(|| row.get("patch_id"));
+        // Preserve the originally recorded patch_id write-once across successive
+        // rebases so later re-verification passes cannot overwrite reviewed identity.
+        let existing_patch_id: Option<String> = row
+            .get::<Option<String>, _>("patch_id")
+            .filter(|s| !s.is_empty());
+        let patch_id: Option<String> =
+            existing_patch_id.or_else(|| req.patch_id.clone().filter(|s| !s.is_empty()));
         let reason: String = req.reason.clone().unwrap_or_else(|| row.get("reason"));
         let failing_checks_json: String = match &req.failing_checks {
             Some(list) => serde_json::to_string(list).unwrap_or_else(|_| "[]".into()),
@@ -4755,10 +4761,15 @@ impl ControllerStore {
     }
 
     /// Compare-and-set revival of a `dequeued` row back to `queued` for authorized
-    /// recovery. The row keeps its id, heads and patch id so provenance is preserved
-    /// and no duplicate entry is created. Returns `false` when the row is no longer
-    /// the newest entry for its PR, is not dequeued, its heads moved, or another
-    /// entry for the PR is already active.
+    /// recovery, atomically enforcing and incrementing the durable recovery counter
+    /// in the same SQLite transaction so a crash cannot separate them.
+    ///
+    /// Returns:
+    /// - `Ok(Some(new_count))` when the row was revived and the counter incremented,
+    /// - `Ok(None)` when the CAS did not match (no longer newest, not dequeued,
+    ///   heads moved, or another entry is active),
+    /// - `Err(OrderUpError::InvalidInput(_))` when `max_recoveries` was already reached.
+    #[allow(clippy::too_many_arguments)]
     pub async fn requeue_dequeued_land_entry(
         &self,
         conn: &mut SqliteConnection,
@@ -4766,8 +4777,27 @@ impl ControllerStore {
         queued_head: &str,
         rebased_head: &str,
         reason: &str,
+        max_recoveries: u32,
         now: OffsetDateTime,
-    ) -> Result<bool> {
+    ) -> Result<Option<u32>> {
+        let requests_key = format!("land_merge_recovery_requests:{id}");
+        let raw_used: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+                .bind(&requests_key)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        let used: u32 = raw_used
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        if used >= max_recoveries {
+            return Err(OrderUpError::InvalidInput(format!(
+                "Recovery limit reached ({used} of {max_recoveries}). A person must inspect the PR and queue it again."
+            )));
+        }
         let stamp = format_utc_seconds(now);
         let res = sqlx::query(
             "UPDATE land_queue
@@ -4791,7 +4821,13 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let next_count = used + 1;
+        self.set_setting(conn, &requests_key, &json!(next_count))
+            .await?;
+        Ok(Some(next_count))
     }
 
     /// Transitions a `dequeued` land-queue row to `merged` or `cancelled` once GitHub confirms

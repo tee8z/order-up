@@ -479,14 +479,21 @@ or GitHub reports the PR as behind.
 
 A `merge_pr` request for a run whose entry was dequeued as `MERGE_FAILED` or
 `MERGE_RECOVERY_EXHAUSTED` recovers it in place. The controller revalidates
-the original run evidence and enrollment authorization, requires the live PR
-head to equal the controller's recorded rebase, and requires the patch
-identity to match the reviewed patch. It then revives the same queue entry, so
-no run, PR or entry is duplicated, and the queue reruns every gate. A repeat
-request while the entry is active returns `queued`. A request after the merge
-returns `merged`. Each entry accepts three recoveries. Anything else is
-refused with an explanation: other dequeue reasons, an externally changed
-branch, a changed patch, stale review or policy.
+the original run evidence, enrollment authorization and automatic merge bounds,
+requires the live PR head to equal the controller's recorded rebase, and
+requires the patch identity to match the originally reviewed patch. The queue
+also preserves that original reviewed patch identity across successive rebases
+and stops the merge with a `landing_attention` notice if a rebase alters the
+resulting patch. Recovery increments its counter atomically with the requeue
+and keeps the prior failure visible in the entry reason and Paseo event. It
+then revives the same queue entry, so no run, PR or entry is duplicated, and
+the queue reruns every gate. A repeat request while the entry is active returns
+`queued`. A request after the merge returns `merged`. Each entry accepts three
+recoveries. Anything else is refused with an explanation: other dequeue
+reasons, an externally changed branch, a changed patch, stale review, changed
+policy or exceeded auto-merge bounds. When an already-promoted PR stops for
+review, policy or patch drift, request a fresh independent review on its
+current head with `enqueue_run` (`kind: "review"` and `pr_number`).
 
 ## Complete an existing PR from Paseo
 

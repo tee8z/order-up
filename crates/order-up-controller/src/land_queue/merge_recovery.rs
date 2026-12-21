@@ -94,7 +94,7 @@ pub(crate) fn classify_merge_error(err: &anyhow::Error) -> MergeFailure {
         || text.contains("base branch was modified")
         || text.contains("not up to date")
         || text.contains("out of date")
-        || text.contains("head sha didn't match")
+        || (text.contains("head sha") && text.contains("didn't match"))
         || text.contains("behind the base")
     {
         return MergeFailure::BaseMoved;
@@ -103,8 +103,14 @@ pub(crate) fn classify_merge_error(err: &anyhow::Error) -> MergeFailure {
         return MergeFailure::Conflict;
     }
     if text.contains("forbidden")
-        || text.contains("403")
-        || text.contains("401")
+        || text.contains("http 403")
+        || text.contains("http 401")
+        || text.contains("status 403")
+        || text.contains("status 401")
+        || text.contains("\"status\":\"403\"")
+        || text.contains("\"status\": \"403\"")
+        || text.contains("\"status\":\"401\"")
+        || text.contains("\"status\": \"401\"")
         || text.contains("resource not accessible")
         || text.contains("must have admin")
         || text.contains("not permitted")
@@ -206,16 +212,6 @@ pub(crate) async fn recovery_requests(db: &order_up_db::OrderUpWriteDb, entry_id
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0)
-}
-
-pub(crate) async fn store_recovery_requests(
-    db: &order_up_db::OrderUpWriteDb,
-    entry_id: i64,
-    count: u32,
-) -> anyhow::Result<()> {
-    db.set_setting(requests_key(entry_id), json!(count))
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to persist recovery request count: {e}"))
 }
 
 /// Whether a dequeued entry's recorded reason is one this module may safely recover from.
@@ -331,6 +327,22 @@ mod tests {
         assert_eq!(
             classify_merge_error(&anyhow::anyhow!("something else")),
             MergeFailure::Other
+        );
+        // An unrelated substring like "403" or "401" inside a commit SHA must not
+        // misclassify an unrecognized or non-denied refusal as MergeFailure::Denied.
+        assert_eq!(
+            classify_merge_error(&refused(
+                405,
+                "Merge refused for commit deadbeef40301234567890abcdef401012345678"
+            )),
+            MergeFailure::Other
+        );
+        assert_eq!(
+            classify_merge_error(&refused(
+                405,
+                "Head SHA deadbeef40301234567890abcdef401012345678 didn't match"
+            )),
+            MergeFailure::BaseMoved
         );
     }
 

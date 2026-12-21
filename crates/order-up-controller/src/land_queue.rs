@@ -1981,16 +1981,70 @@ async fn advance_waiting_checks(
             if transient {
                 return Ok(handle_merge_refusal(deps, profile, entry, expected_head, err).await);
             }
+            let reason = err.to_string();
             dequeue_entry(
                 deps,
                 entry,
                 FailureKind::Other,
-                err.to_string(),
+                reason.clone(),
                 Vec::new(),
                 false,
             )
             .await;
+            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
             return Ok(AdvanceOutcome::Dequeued);
+        }
+    }
+
+    if let Some(expected_patch) = entry.patch_id.as_deref().filter(|s| !s.is_empty()) {
+        if expected_head != entry.queued_head {
+            match verify_rebased_patch_identity(deps, profile, entry, expected_head, expected_patch)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(fail_merge(
+                        deps,
+                        entry,
+                        expected_head,
+                        FailureKind::Other,
+                        format!(
+                            "PATCH_CHANGED: live head `{}` no longer matches the originally reviewed patch `{}`; fresh verification and independent review required.",
+                            short(expected_head),
+                            short(expected_patch)
+                        ),
+                        0,
+                        Some("Request a fresh independent review on the current PR head (kind=\"review\") before merging.".to_owned()),
+                    )
+                    .await);
+                }
+                Err(err) => {
+                    let transient = err.chain().any(|cause| {
+                        matches!(
+                            cause.downcast_ref::<AdapterError>(),
+                            Some(AdapterError::Unavailable { .. } | AdapterError::Timeout { .. })
+                        )
+                    });
+                    if transient {
+                        return Ok(
+                            handle_merge_refusal(deps, profile, entry, expected_head, err).await,
+                        );
+                    }
+                    return Ok(fail_merge(
+                        deps,
+                        entry,
+                        expected_head,
+                        FailureKind::Other,
+                        format!(
+                            "PATCH_CHANGED: could not verify reviewed patch identity for `{}`: {err}",
+                            short(expected_head)
+                        ),
+                        0,
+                        Some("Request a fresh independent review on the current PR head (kind=\"review\") before merging.".to_owned()),
+                    )
+                    .await);
+                }
+            }
         }
     }
 
@@ -2112,15 +2166,17 @@ async fn handle_merge_refusal(
         }
         if conflicting && failure != MergeFailure::Denied {
             failure = MergeFailure::Conflict;
+        } else if matches!(
+            failure,
+            MergeFailure::PendingChecks | MergeFailure::Ambiguous
+        ) && (behind
+            || base_advanced_past_head(deps, profile, entry, expected_head).await)
+        {
+            // Pending checks or an ambiguous "not mergeable" refusal can hide a base
+            // that advanced after our rebase: detect the advance and rebase again.
+            failure = MergeFailure::BaseMoved;
         } else if failure == MergeFailure::Ambiguous {
             failure = MergeFailure::Denied;
-        }
-        // Pending checks can hide a base that advanced after our rebase: waiting on the old
-        // head would never converge, so detect the advance and rebase again.
-        if failure == MergeFailure::PendingChecks
-            && (behind || base_advanced_past_head(deps, profile, entry, expected_head).await)
-        {
-            failure = MergeFailure::BaseMoved;
         }
     } else if failure == MergeFailure::Ambiguous {
         failure = MergeFailure::Transient;
@@ -2258,6 +2314,51 @@ async fn handle_merge_refusal(
             }
         }
     }
+}
+
+/// Verify that `expected_head` on the PR branch still carries the originally reviewed
+/// `expected_patch` against the current target branch base.
+async fn verify_rebased_patch_identity(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    expected_patch: &str,
+) -> Result<bool> {
+    let remote_url = deps
+        .config
+        .repositories
+        .get(&entry.target_id)
+        .cloned()
+        .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+    let work_dir = deps
+        .config
+        .state
+        .join("land")
+        .join(&entry.target_id)
+        .join(format!("entry-{}-patch-check", entry.id));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    let _guard = WorkDirGuard(work_dir.clone());
+    deps.git
+        .prepare_checkout(
+            &deps.config.state,
+            &entry.target_id,
+            &profile.repository,
+            &profile.branch,
+            &remote_url,
+            &work_dir,
+        )
+        .await?;
+    let fetched = deps
+        .git
+        .fetch_branch(&work_dir, &remote_url, &entry.branch)
+        .await?;
+    if fetched != expected_head {
+        return Ok(false);
+    }
+    let base = deps.git.merge_base(&work_dir, "HEAD", &fetched).await?;
+    let live_patch = deps.git.patch_id(&work_dir, &base, &fetched).await?;
+    Ok(!live_patch.is_empty() && live_patch == expected_patch)
 }
 
 /// Whether the target branch tip is no longer an ancestor of the verified head. Probe
@@ -2640,9 +2741,37 @@ async fn process_single_entry(
         .git
         .rev_parse(&work_dir, &format!("{pr_head}^{{tree}}"))
         .await?;
-    let patch_id = deps.git.patch_id(&work_dir, &old_base, &pr_head).await?;
+    let pre_patch_id = deps.git.patch_id(&work_dir, &old_base, &pr_head).await?;
+    let recorded_patch_id = current_entry.patch_id.as_deref().filter(|s| !s.is_empty());
+    let enforced_patch_id = recorded_patch_id
+        .or_else(|| current_entry.run_id.as_ref().map(|_| pre_patch_id.as_str()))
+        .filter(|s| !s.is_empty());
+    let mut effective_patch_id: String = recorded_patch_id
+        .unwrap_or(pre_patch_id.as_str())
+        .to_owned();
 
     let active_head = if old_base == latest_base {
+        if let Some(recorded) = recorded_patch_id {
+            if pre_patch_id != recorded {
+                let reason = format!(
+                    "PATCH_CHANGED: live head `{}` no longer matches the originally reviewed patch ({} != {}); fresh verification and independent review required.",
+                    short(&pr_head),
+                    short(&pre_patch_id),
+                    short(recorded),
+                );
+                fail_merge(
+                    deps,
+                    entry,
+                    &pr_head,
+                    FailureKind::Other,
+                    reason,
+                    0,
+                    Some("Request a fresh independent review on the current PR head (kind=\"review\") or inspect the diff before re-queuing.".to_owned()),
+                )
+                .await;
+                return Ok(AdvanceOutcome::Dequeued);
+            }
+        }
         deps.git.checkout_detach(&work_dir, &pr_head).await?;
         pr_head.clone()
     } else {
@@ -2663,6 +2792,40 @@ async fn process_single_entry(
         {
             RebaseOutcome::Clean { new_head } => {
                 if new_head != pr_head {
+                    // Verify the rebased diff still matches the originally reviewed/verified
+                    // patch before force-pushing or advancing. A silent 3-way merge change
+                    // on a reviewed run PR or across successive base advances must stop for
+                    // fresh independent review. For a manually queued PR undergoing its first
+                    // land-queue rebase before initial verification, record the post-rebase
+                    // patch so subsequent recovery rebases enforce that verified patch.
+                    let post_patch_id = deps
+                        .git
+                        .patch_id(&work_dir, &latest_base, &new_head)
+                        .await?;
+                    if let Some(expected) = enforced_patch_id {
+                        if post_patch_id != expected {
+                            let reason = format!(
+                                "PATCH_CHANGED: rebasing `{}` onto `{}` changed the reviewed patch ({} != {}); fresh verification and independent review required.",
+                                short(&pr_head),
+                                short(&latest_base),
+                                short(&post_patch_id),
+                                short(expected),
+                            );
+                            fail_merge(
+                                deps,
+                                entry,
+                                &pr_head,
+                                FailureKind::Other,
+                                reason,
+                                0,
+                                Some("Request a fresh independent review on the current PR head (kind=\"review\") or inspect the diff before re-queuing.".to_owned()),
+                            )
+                            .await;
+                            return Ok(AdvanceOutcome::Dequeued);
+                        }
+                    } else if !post_patch_id.is_empty() {
+                        effective_patch_id = post_patch_id;
+                    }
                     // Re-verify active state immediately before pushing so a concurrently
                     // cancelled PR branch is never force-pushed on GitHub.
                     let still_active = deps
@@ -2692,15 +2855,20 @@ async fn process_single_entry(
                     deps.git
                         .force_push_lease(&work_dir, &new_head, &entry.branch, &pr_head)
                         .await?;
-                    // Persist `rebased_head` immediately after push; retain `land_pending_push`
-                    // if persisting `rebased_head` fails so the retry tick still recognizes `new_head`.
+                    // Persist `rebased_head` immediately after push, preserving the originally
+                    // reviewed `patch_id` across successive rebases.
                     let persisted = deps
                         .db
                         .update_land_queue_state(UpdateLandQueueStateRequest {
                             id: entry.id,
                             state: LandQueueState::Rebasing,
                             rebased_head: Some(new_head.clone()),
-                            patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                            patch_id: if recorded_patch_id.is_some() {
+                                None
+                            } else {
+                                (!effective_patch_id.is_empty())
+                                    .then_some(effective_patch_id.clone())
+                            },
                             reason: None,
                             failing_checks: None,
                             batch_id: None,
@@ -2773,7 +2941,8 @@ async fn process_single_entry(
                     id: entry.id,
                     state: LandQueueState::Verifying,
                     rebased_head: Some(active_head.clone()),
-                    patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                    patch_id: (!effective_patch_id.is_empty())
+                        .then_some(effective_patch_id.clone()),
                     reason: Some(format!(
                         "Promoting verified speculative lane #{} (tree `{}`).",
                         spec_lane.lane_index,
@@ -2832,6 +3001,8 @@ async fn process_single_entry(
                 .await;
             let mut updated = entry.clone();
             updated.rebased_head = Some(active_head);
+            updated.patch_id =
+                (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
             updated.state = LandQueueState::WaitingChecks;
             updated.batch_id = None;
             return initial_waiting_checks_poll(
@@ -2898,7 +3069,8 @@ async fn process_single_entry(
                         id: entry.id,
                         state: LandQueueState::Verifying,
                         rebased_head: Some(active_head.clone()),
-                        patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                        patch_id: (!effective_patch_id.is_empty())
+                            .then_some(effective_patch_id.clone()),
                         reason: Some(format!(
                             "Promoting verified receipt #{} ({}; tree `{short_tree}`).",
                             receipt.id,
@@ -2947,6 +3119,8 @@ async fn process_single_entry(
                 clear_exec_error_count(deps, entry.id).await;
                 let mut updated = entry.clone();
                 updated.rebased_head = Some(active_head);
+                updated.patch_id =
+                    (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
                 updated.state = LandQueueState::WaitingChecks;
                 updated.batch_id = None;
                 return initial_waiting_checks_poll(
@@ -3003,7 +3177,8 @@ async fn process_single_entry(
                         id: entry.id,
                         state: LandQueueState::Verifying,
                         rebased_head: Some(active_head.clone()),
-                        patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                        patch_id: (!effective_patch_id.is_empty())
+                            .then_some(effective_patch_id.clone()),
                         reason: Some(format!(
                             "Promoting delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`).",
                             prior_receipt.id,
@@ -3028,7 +3203,8 @@ async fn process_single_entry(
                         profile_hash: profile_hash.clone(),
                         tier: VerificationTier::Pr,
                         source: VerificationReceiptSource::LandQueue,
-                        patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+                        patch_id: (!effective_patch_id.is_empty())
+                            .then_some(effective_patch_id.clone()),
                         changed_paths: diff_paths_for_receipt.clone(),
                         passed_stages: prior_receipt.passed_stages.clone(),
                         scope_json: carried_scope_json,
@@ -3090,6 +3266,8 @@ async fn process_single_entry(
                 clear_exec_error_count(deps, entry.id).await;
                 let mut updated = entry.clone();
                 updated.rebased_head = Some(active_head);
+                updated.patch_id =
+                    (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
                 updated.state = LandQueueState::WaitingChecks;
                 updated.batch_id = None;
                 return initial_waiting_checks_poll(
@@ -3110,7 +3288,7 @@ async fn process_single_entry(
             id: entry.id,
             state: LandQueueState::Verifying,
             rebased_head: Some(active_head.clone()),
-            patch_id: (!patch_id.is_empty()).then_some(patch_id.clone()),
+            patch_id: (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone()),
             reason: Some(format!(
                 "Verifying rebased commit `{}` against `{}`.",
                 &active_head[..active_head.len().min(8)],
@@ -3161,7 +3339,8 @@ async fn process_single_entry(
                         profile_hash: profile_hash.clone(),
                         tier: VerificationTier::Pr,
                         source: VerificationReceiptSource::LandQueue,
-                        patch_id: (!patch_id.is_empty()).then_some(patch_id),
+                        patch_id: (!effective_patch_id.is_empty())
+                            .then_some(effective_patch_id.clone()),
                         changed_paths,
                         passed_stages,
                         scope_json,
@@ -3231,6 +3410,8 @@ async fn process_single_entry(
             // Immediately check if GitHub checks are already green so merge completes promptly.
             let mut updated = entry.clone();
             updated.rebased_head = Some(active_head);
+            updated.patch_id =
+                (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
             updated.state = LandQueueState::WaitingChecks;
             updated.batch_id = None;
             initial_waiting_checks_poll(deps, profile, &updated, &cancel, "post-verification").await
@@ -3304,6 +3485,7 @@ struct StackedBatchMember {
     stack_parent: String,
     rebased_head: String,
     expected_tree: String,
+    verified_patch_id: Option<String>,
 }
 
 async fn return_batch_remainder_to_queued(
@@ -3460,7 +3642,11 @@ async fn process_batch(
             }
             let old_base =
                 stack_aware_old_base(deps, &work_dir, &latest_base, &pr_head, entry).await?;
-            let patch_id = deps.git.patch_id(&work_dir, &old_base, &pr_head).await?;
+            let pre_patch_id = deps.git.patch_id(&work_dir, &old_base, &pr_head).await?;
+            let recorded_patch_id = entry.patch_id.as_deref().filter(|s| !s.is_empty());
+            let enforced_patch_id = recorded_patch_id
+                .or_else(|| entry.run_id.as_ref().map(|_| pre_patch_id.as_str()))
+                .filter(|s| !s.is_empty());
 
             match deps
                 .git
@@ -3478,17 +3664,47 @@ async fn process_batch(
                 .await?
             {
                 RebaseOutcome::Clean { new_head } => {
+                    let post_patch_id = deps.git.patch_id(&work_dir, &stack_tip, &new_head).await?;
+                    if let Some(expected) = enforced_patch_id {
+                        if post_patch_id != expected {
+                            let reason = format!(
+                                "PATCH_CHANGED: rebasing `{}` onto batch stack `{}` changed the reviewed patch ({} != {}); fresh verification and independent review required.",
+                                short(&pr_head),
+                                short(&stack_tip),
+                                short(&post_patch_id),
+                                short(expected),
+                            );
+                            fail_merge(
+                                deps,
+                                entry,
+                                &pr_head,
+                                FailureKind::Other,
+                                reason,
+                                0,
+                                Some("Request a fresh independent review on the current PR head (kind=\"review\") or inspect the diff before re-queuing.".to_owned()),
+                            )
+                            .await;
+                            report.dequeued += 1;
+                            continue;
+                        }
+                    }
+                    let member_patch_id = recorded_patch_id
+                        .map(str::to_owned)
+                        .or_else(|| (!post_patch_id.is_empty()).then_some(post_patch_id));
                     let expected_tree = deps
                         .git
                         .rev_parse(&work_dir, &format!("{new_head}^{{tree}}"))
                         .await?;
+                    // Do not persist `patch_id` before batch verification succeeds: a
+                    // speculative batch rollback (e.g. cancelling diffs) must not pin a
+                    // stacked patch identity onto an unverified entry.
                     let entered = deps
                         .db
                         .update_land_queue_state(UpdateLandQueueStateRequest {
                             id: entry.id,
                             state: LandQueueState::Verifying,
                             rebased_head: None,
-                            patch_id: (!patch_id.is_empty()).then_some(patch_id),
+                            patch_id: None,
                             reason: Some(format!("Verifying inside batch `{}`.", &batch_id[..8])),
                             failing_checks: Some(Vec::new()),
                             batch_id: Some(Some(batch_id.clone())),
@@ -3507,6 +3723,7 @@ async fn process_batch(
                         stack_parent,
                         rebased_head: new_head,
                         expected_tree,
+                        verified_patch_id: member_patch_id,
                     });
                 }
                 RebaseOutcome::Conflict {
@@ -4141,7 +4358,11 @@ async fn process_batch(
                             id: member.entry.id,
                             state: LandQueueState::WaitingChecks,
                             rebased_head: Some(push_head.clone()),
-                            patch_id: None,
+                            patch_id: if member.entry.patch_id.as_deref().unwrap_or("").is_empty() {
+                                member.verified_patch_id.clone()
+                            } else {
+                                None
+                            },
                             reason: Some(format!(
                                 "Batch `{}` passed; landing PR #{} ({}/{}).",
                                 &batch_id[..8],
@@ -4185,6 +4406,9 @@ async fn process_batch(
 
                     let mut updated = member.entry.clone();
                     updated.rebased_head = Some(push_head);
+                    if updated.patch_id.as_deref().unwrap_or("").is_empty() {
+                        updated.patch_id = member.verified_patch_id.clone();
+                    }
                     updated.state = LandQueueState::WaitingChecks;
                     updated.batch_id = Some(batch_id.clone());
                     match initial_waiting_checks_poll(

@@ -1166,9 +1166,18 @@ impl OrderUpWriteDb {
         queued_head: String,
         rebased_head: String,
         reason: String,
-    ) -> std::result::Result<bool, OrderWriteError> {
+        max_recoveries: u32,
+    ) -> std::result::Result<Option<u32>, OrderWriteError> {
         self.controller
-            .requeue_dequeued_land_entry(conn, id, &queued_head, &rebased_head, &reason, now)
+            .requeue_dequeued_land_entry(
+                conn,
+                id,
+                &queued_head,
+                &rebased_head,
+                &reason,
+                max_recoveries,
+                now,
+            )
             .await
     }
 

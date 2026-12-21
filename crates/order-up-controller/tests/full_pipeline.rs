@@ -19883,3 +19883,252 @@ async fn auto_merge_bounds_are_reevaluated_after_a_base_advance_and_a_fresh_revi
     assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 2);
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn second_base_advance_changing_reviewed_patch_stops_merge_and_emits_attention() {
+    let (h, run, head) = recovery_scenario().await;
+    let bare = h.bare_repo.clone();
+    // Inspect the exact `src/lib.rs` content from the reviewed PR commit so Advance #2
+    // can apply the exact same change on `main` (clean 3-way rebase, altered patch!).
+    let pr_lib_rs = format!(
+        "{}\n",
+        git_stdout(&bare, &["show", &format!("{head}:src/lib.rs")])
+    );
+
+    let bare_for_first = bare.clone();
+    script_merge(&h, move || {
+        // Advance #1: disjoint file on main.
+        advance_main(&bare_for_first, 101);
+        pending_check_refusal()
+    });
+    let bare_for_second = bare.clone();
+    script_merge(&h, move || {
+        // Advance #2: main adopts the PR's `src/lib.rs` change so rebasing cleanly drops
+        // that hunk and alters the resulting patch (no git conflict, different patch_id).
+        let tip = git_stdout(&bare_for_second, &["rev-parse", "refs/heads/main"]);
+        push_file_commit(
+            &bare_for_second,
+            "main",
+            Some(&tip),
+            "src/lib.rs",
+            &pr_lib_rs,
+            "feat: upstream adopts lib.rs change",
+        );
+        pending_check_refusal()
+    });
+
+    // Tick 1: enrolls PR #42, rebases onto initial moved main, hits Advance #1 refusal.
+    tick_n(&h, 1).await;
+    let after_tick1 = land_entry(&h, 42).await;
+    let original_patch_id = after_tick1
+        .patch_id
+        .clone()
+        .expect("original reviewed patch_id recorded");
+    let branch = after_tick1.branch.clone();
+
+    // Tick 2: rebases cleanly onto disjoint MOVED-101.md (preserving original_patch_id),
+    // then hits Advance #2 refusal.
+    tick_n(&h, 1).await;
+    let after_first_advance = land_entry(&h, 42).await;
+    assert_eq!(
+        after_first_advance.patch_id.as_deref(),
+        Some(original_patch_id.as_str()),
+        "first clean rebase must preserve originally reviewed patch_id"
+    );
+    let head_after_first = after_first_advance.rebased_head.clone().unwrap();
+
+    // Tick 3: rebases onto Advance #2 where the resulting patch changes; must stop
+    // before force-pushing or merging and emit `landing_attention`.
+    tick_n(&h, 1).await;
+
+    let stopped = land_entry(&h, 42).await;
+    assert_eq!(stopped.state, LandQueueState::Dequeued, "{stopped:?}");
+    assert!(
+        stopped.reason.contains("PATCH_CHANGED"),
+        "expected PATCH_CHANGED dequeue, got: {}",
+        stopped.reason
+    );
+    assert_eq!(
+        git_stdout(&bare, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head_after_first,
+        "must not force-push the altered patch"
+    );
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    let kinds = thread_event_kinds(&h, &run).await;
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, s)| k == "landing_attention" && s.contains("PATCH_CHANGED")),
+        "{kinds:?}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn promoted_pr_policy_stop_rechecks_bounds_notifies_paseo_and_allows_fresh_review() {
+    let h = landing_harness(
+        "\n[targets.demo.merge]\nland='forge'\nmode='review'\n[targets.demo.merge.auto_bounds]\nenabled=true\nrequire_zero_unresolved_threads=true\nrequire_cross_family_review=false\n",
+        false,
+    )
+    .await;
+    let (run, head, branch) = reviewed_pr(&h).await;
+    advance_main(&h.bare_repo, 1);
+    script_merge(&h, pending_check_refusal);
+    tick_n(&h, 1).await;
+    let entry = land_entry(&h, 42).await;
+    let rebased = entry.rebased_head.clone().unwrap();
+    let patch_id = entry.patch_id.clone().unwrap();
+    // Simulate legacy MERGE_FAILED dequeue with original failure reason.
+    let prior_reason =
+        "MERGE_FAILED: GitHub HTTP 405: Required status check \"CI Result\" is expected.";
+    h.db.update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+        id: entry.id,
+        state: LandQueueState::Dequeued,
+        rebased_head: Some(rebased.clone()),
+        patch_id: Some(patch_id),
+        reason: Some(prior_reason.to_owned()),
+        failing_checks: Some(Vec::new()),
+        batch_id: Some(None),
+        failure_card: None,
+    })
+    .await
+    .unwrap();
+
+    // Introduce an unresolved review thread so auto_bounds fails while the profile
+    // digest itself is unchanged: recovery must recheck auto_bounds and refuse with
+    // fresh-review guidance.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .unresolved_review_threads = Some(1);
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("kind=\"review\""),
+        "expected fresh review guidance, got: {err}"
+    );
+    assert_eq!(land_entry(&h, 42).await.state, LandQueueState::Dequeued);
+
+    // Operator requests a fresh read-only independent review on the already-promoted
+    // PR's current live head (`rebased`). Mirror GitHub's `refs/pull/42/head` ref.
+    git_cmd(&h.bare_repo, &["update-ref", "refs/pull/42/head", &rebased]);
+    *h.github.head_sha.lock().unwrap() = rebased.clone();
+    let review_req = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Fresh independent review for PR #42",
+            "instructions": "Perform a fresh read-only independent review of PR #42 after policy stop.",
+            "kind": "review",
+            "pr_number": 42
+        }))
+        .await
+        .unwrap();
+    let review_run_id = review_req["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &review_run_id, "done", 10).await;
+    assert_eq!(stage, "done", "{summary}");
+    let review_run =
+        h.db.read_handle()
+            .run_by_id(&review_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(review_run.head.as_deref(), Some(rebased.as_str()));
+
+    // Resolve the thread so recovery succeeds; verify prior failure stays visible and
+    // atomic recovery count increments in the same transaction.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .unresolved_review_threads = Some(0);
+    let recovered = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap();
+    assert_eq!(recovered["status"], "recovery_queued");
+    assert_eq!(recovered["recovery"], 1);
+    assert!(
+        recovered["prior_failure"]
+            .as_str()
+            .unwrap()
+            .contains("Required status check"),
+        "{recovered}"
+    );
+    let revived = land_entry(&h, 42).await;
+    assert_eq!(revived.state, LandQueueState::Queued);
+    assert!(
+        revived.reason.contains("Required status check"),
+        "original failure must remain visible after recovery: {}",
+        revived.reason
+    );
+    // Re-open an unresolved thread before the revived entry attempts its pre-merge
+    // policy check: the stop must dequeue and emit a Paseo `landing_attention` event.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .unresolved_review_threads = Some(1);
+    tick_n(&h, 2).await;
+    let stopped = land_entry(&h, 42).await;
+    assert_eq!(stopped.state, LandQueueState::Dequeued, "{stopped:?}");
+    let kinds = thread_event_kinds(&h, &run).await;
+    assert!(
+        kinds.iter().any(|(k, _)| k == "landing_attention"),
+        "expected landing_attention event on policy stop, got {kinds:?}"
+    );
+    let _ = branch;
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn ambiguous_not_mergeable_on_behind_pr_rebases_instead_of_denied() {
+    let (h, _run, _head) = recovery_scenario().await;
+    let bare = h.bare_repo.clone();
+    let github = h.github.clone();
+    script_merge(&h, move || {
+        advance_main(&bare, 201);
+        github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&42)
+            .unwrap()
+            .merge_state_status = "BEHIND".to_owned();
+        Some(AdapterError::refused(
+            Some(405),
+            "GitHub HTTP 405: Pull Request is not mergeable",
+        ))
+    });
+    tick_n(&h, 1).await;
+    let mid = land_entry(&h, 42).await;
+    assert_eq!(
+        mid.state,
+        LandQueueState::Queued,
+        "BEHIND PR with ambiguous 'not mergeable' must requeue for rebase, not MERGE_DENIED: {mid:?}"
+    );
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .merge_state_status = "CLEAN".to_owned();
+    tick_n(&h, 3).await;
+    let done = land_entry(&h, 42).await;
+    assert_eq!(done.state, LandQueueState::Merged, "{done:?}");
+    assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 2);
+    close_writer(h.writer).await;
+}
