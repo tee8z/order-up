@@ -154,7 +154,8 @@ impl Hosted<'_> {
         let result = run_checked(self.runner, spec)
             .await
             .map_err(|_| anyhow::anyhow!("Buzz evidence unavailable"))?;
-        Ok(serde_json::from_slice(&result.stdout)?)
+        serde_json::from_slice(&result.stdout)
+            .map_err(|_| anyhow::anyhow!("invalid Buzz evidence payload"))
     }
 
     async fn channel(&self) -> Result<()> {
@@ -229,7 +230,8 @@ impl Hosted<'_> {
                 && !row.agent,
             "owner intent required"
         );
-        let task: Task = serde_json::from_str(&row.content)?;
+        let task: Task = serde_json::from_str(&row.content)
+            .map_err(|_| anyhow::anyhow!("invalid task payload"))?;
         ensure!(
             task.channel == s.channel
                 && task.root == s.root
@@ -316,40 +318,84 @@ pub struct DeliveryBinding {
 }
 
 /// Structured internal outcome for [`BuzzIntake::hosted`], logged internally
-/// while keeping the public boundary opaque (`Option<String>`) so errors never
-/// disclose run IDs or admission details to untrusted callers.
+/// using fixed category labels while keeping the public boundary opaque
+/// (`Option<String>`) so errors never disclose payload text, run IDs, or
+/// admission details.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostedOutcome {
+enum HostedOutcome {
     Disabled,
     UnsupportedDelivery,
     InvalidRequest,
     OriginalNotFound,
     OriginalScopeMismatch,
-    ClaimReviewerFailed(String),
-    AdmitFailed(String),
-    LookupFailed(String),
+    ClaimReviewerFailed,
+    AdmitFailed,
+    LookupFailed,
     NotFound,
     Run(String),
 }
 
+impl HostedOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::UnsupportedDelivery => "unsupported_delivery",
+            Self::InvalidRequest => "invalid_request",
+            Self::OriginalNotFound => "original_not_found",
+            Self::OriginalScopeMismatch => "original_scope_mismatch",
+            Self::ClaimReviewerFailed => "claim_reviewer_failed",
+            Self::AdmitFailed => "admit_failed",
+            Self::LookupFailed => "lookup_failed",
+            Self::NotFound => "not_found",
+            Self::Run(_) => "run",
+        }
+    }
+}
+
 /// Structured internal outcome for [`BuzzIntake::lific`], preserving opaque
-/// `Option<serde_json::Value>` externally while surfacing refusal causes to logs/tests.
+/// `Option<serde_json::Value>` externally while surfacing fixed refusal
+/// categories to logs and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LificOutcome {
+enum LificOutcome {
     InvalidRequest,
     OriginalNotFound,
     OriginalScopeMismatch,
     TargetProfileMismatch,
-    ClaimReviewerFailed(String),
-    AdmitFailed(String),
-    LookupFailed(String),
+    ClaimReviewerFailed,
+    AdmitFailed,
+    LookupFailed,
     RunNotFound,
+    RunReadFailed,
     RunInvalid,
     PrEvidenceInvalid,
     DeadlineUnavailable,
+    RecheckReadFailed,
     RunChangedConcurrently,
     DeadlineExpired,
     Evidence(serde_json::Value),
+}
+
+impl LificOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::OriginalNotFound => "original_not_found",
+            Self::OriginalScopeMismatch => "original_scope_mismatch",
+            Self::TargetProfileMismatch => "target_profile_mismatch",
+            Self::ClaimReviewerFailed => "claim_reviewer_failed",
+            Self::AdmitFailed => "admit_failed",
+            Self::LookupFailed => "lookup_failed",
+            Self::RunNotFound => "run_not_found",
+            Self::RunReadFailed => "run_read_failed",
+            Self::RunInvalid => "run_invalid",
+            Self::PrEvidenceInvalid => "pr_evidence_invalid",
+            Self::DeadlineUnavailable => "deadline_unavailable",
+            Self::RecheckReadFailed => "recheck_read_failed",
+            Self::RunChangedConcurrently => "run_changed_concurrently",
+            Self::DeadlineExpired => "deadline_expired",
+            Self::Evidence(_) => "evidence",
+        }
+    }
 }
 
 impl BuzzIntake<'_> {
@@ -361,42 +407,33 @@ impl BuzzIntake<'_> {
         delivery: Delivery,
         handoff_id: &str,
     ) -> Option<String> {
-        match self.hosted_outcome(host, delivery, handoff_id).await {
+        let outcome = self.hosted_outcome(host, delivery, handoff_id).await;
+        match outcome {
             HostedOutcome::Run(run_id) => Some(run_id),
             HostedOutcome::Disabled | HostedOutcome::NotFound => None,
-            HostedOutcome::UnsupportedDelivery => {
-                tracing::debug!("hosted buzz intake ignored unsupported delivery mode");
+            HostedOutcome::OriginalScopeMismatch | HostedOutcome::AdmitFailed => {
+                tracing::warn!(
+                    outcome = outcome.as_str(),
+                    "hosted buzz intake rejected or failed"
+                );
                 None
             }
-            HostedOutcome::InvalidRequest => {
-                tracing::debug!("hosted buzz intake rejected invalid handoff id or nil scope");
-                None
-            }
-            HostedOutcome::OriginalNotFound => {
-                tracing::debug!("hosted buzz intake: original delivery not found");
-                None
-            }
-            HostedOutcome::OriginalScopeMismatch => {
-                tracing::warn!("hosted buzz intake rejected: original scope/handoff mismatch");
-                None
-            }
-            HostedOutcome::ClaimReviewerFailed(err) => {
-                tracing::debug!(error = %err, "hosted buzz intake: reviewer claim failed");
-                None
-            }
-            HostedOutcome::AdmitFailed(err) => {
-                tracing::warn!(error = %err, "hosted buzz intake: admission failed");
-                None
-            }
-            HostedOutcome::LookupFailed(err) => {
-                tracing::debug!(error = %err, "hosted buzz intake: lookup failed");
+            HostedOutcome::UnsupportedDelivery
+            | HostedOutcome::InvalidRequest
+            | HostedOutcome::OriginalNotFound
+            | HostedOutcome::ClaimReviewerFailed
+            | HostedOutcome::LookupFailed => {
+                tracing::debug!(
+                    outcome = outcome.as_str(),
+                    "hosted buzz intake returned none"
+                );
                 None
             }
         }
     }
 
     /// Execute hosted intake/lookup and return its structured outcome.
-    pub async fn hosted_outcome(
+    async fn hosted_outcome(
         &self,
         host: Option<&Hosted<'_>>,
         delivery: Delivery,
@@ -432,19 +469,19 @@ impl BuzzIntake<'_> {
         let authority = Authority(host, original.delivery_id, None);
         match delivery {
             Delivery::Original => {
-                if let Err(err) = self.claim_reviewer(host.scope, handoff_id).await {
-                    return HostedOutcome::ClaimReviewerFailed(format!("{err:#}"));
+                if self.claim_reviewer(host.scope, handoff_id).await.is_err() {
+                    return HostedOutcome::ClaimReviewerFailed;
                 }
                 match self.admit(&authority, handoff_id).await {
                     Ok(run_id) => HostedOutcome::Run(run_id),
-                    Err(err) => HostedOutcome::AdmitFailed(format!("{err:#}")),
+                    Err(_) => HostedOutcome::AdmitFailed,
                 }
             }
             Delivery::ReplyLost | Delivery::Reconnect => {
                 match self.lookup(&authority, handoff_id).await {
                     Ok(Some(run_id)) => HostedOutcome::Run(run_id),
                     Ok(None) => HostedOutcome::NotFound,
-                    Err(err) => HostedOutcome::LookupFailed(format!("{err:#}")),
+                    Err(_) => HostedOutcome::LookupFailed,
                 }
             }
             Delivery::Import | Delivery::Attach | Delivery::Replay => {
@@ -458,7 +495,7 @@ pub mod planning;
 mod relay;
 pub mod review;
 pub(crate) use relay::pilot_enabled;
-pub use relay::{reconcile, ReceiveOutcome};
+pub use relay::reconcile;
 
 /// Trusted host snapshot of a private backlog issue at confirmation. Never
 /// construct from chat arguments. Keep the original snapshot for readback.
@@ -502,17 +539,21 @@ impl BuzzIntake<'_> {
         id: &str,
         a: &LificApproval,
     ) -> Option<serde_json::Value> {
-        match self.lific_outcome(host, delivery, id, a).await {
+        let outcome = self.lific_outcome(host, delivery, id, a).await;
+        match outcome {
             LificOutcome::Evidence(val) => Some(val),
             other => {
-                tracing::debug!(outcome = ?other, "lific hosted intake returned no evidence");
+                tracing::debug!(
+                    outcome = other.as_str(),
+                    "lific hosted intake returned no evidence"
+                );
                 None
             }
         }
     }
 
     /// Execute in-process Lific hosted intake/readback and return its structured outcome.
-    pub async fn lific_outcome(
+    async fn lific_outcome(
         &self,
         host: &Hosted<'_>,
         delivery: Delivery,
@@ -548,20 +589,22 @@ impl BuzzIntake<'_> {
         }
         let auth = Authority(host, original.delivery_id, Some(a));
         if delivery == Delivery::Original {
-            if let Err(err) = self.claim_reviewer(s, id).await {
-                return LificOutcome::ClaimReviewerFailed(format!("{err:#}"));
+            if self.claim_reviewer(s, id).await.is_err() {
+                return LificOutcome::ClaimReviewerFailed;
             }
-            if let Err(err) = self.admit(&auth, id).await {
-                return LificOutcome::AdmitFailed(format!("{err:#}"));
+            if self.admit(&auth, id).await.is_err() {
+                return LificOutcome::AdmitFailed;
             }
         }
         let run = match self.lookup(&auth, id).await {
             Ok(Some(run_id)) => run_id,
             Ok(None) => return LificOutcome::RunNotFound,
-            Err(err) => return LificOutcome::LookupFailed(format!("{err:#}")),
+            Err(_) => return LificOutcome::LookupFailed,
         };
-        let Ok(Some(row)) = self.db.read_handle().run_by_id(&run).await else {
-            return LificOutcome::RunNotFound;
+        let row = match self.db.read_handle().run_by_id(&run).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return LificOutcome::RunNotFound,
+            Err(_) => return LificOutcome::RunReadFailed,
         };
         if profile.digest() != row.profile_hash
             || profile.repository != s.repository
@@ -597,8 +640,10 @@ impl BuzzIntake<'_> {
         let Ok(deadline) = auth.read_deadline(id, &run).await else {
             return LificOutcome::DeadlineUnavailable;
         };
-        let Ok(Some(recheck_row)) = self.db.read_handle().run_by_id(&run).await else {
-            return LificOutcome::RunChangedConcurrently;
+        let recheck_row = match self.db.read_handle().run_by_id(&run).await {
+            Ok(Some(recheck_row)) => recheck_row,
+            Ok(None) => return LificOutcome::RunChangedConcurrently,
+            Err(_) => return LificOutcome::RecheckReadFailed,
         };
         if recheck_row != row {
             return LificOutcome::RunChangedConcurrently;

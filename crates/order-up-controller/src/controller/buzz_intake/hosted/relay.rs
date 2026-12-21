@@ -45,86 +45,83 @@ impl Grants for Relay<'_> {
     }
 }
 
-/// Explicit outcome for one hosted Buzz relay intake pass so rejections and
-/// failures are surfaced in structured logs and tests instead of collapsing
-/// silently into `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReceiveOutcome {
+/// Explicit internal outcome for one hosted Buzz relay intake pass so
+/// rejections and failures are surfaced using fixed category labels without
+/// exposing private payload contents, handoff IDs, or run IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiveOutcome {
     NotEnrolled,
-    ScopeMismatch { target: String, repository: String },
+    ScopeMismatch,
     NoPendingCandidate,
     ClaimDeclined,
     TakeDeclined,
-    PilotApprovalRejected { handoff_id: String },
-    AdmitFailed { handoff_id: String, error: String },
-    Admitted { handoff_id: String, run_id: String },
+    PilotApprovalRejected,
+    AdmitFailed,
+    Admitted,
+}
+
+impl ReceiveOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NotEnrolled => "not_enrolled",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::NoPendingCandidate => "no_pending_candidate",
+            Self::ClaimDeclined => "claim_declined",
+            Self::TakeDeclined => "take_declined",
+            Self::PilotApprovalRejected => "pilot_approval_rejected",
+            Self::AdmitFailed => "admit_failed",
+            Self::Admitted => "admitted",
+        }
+    }
 }
 
 impl BuzzIntake<'_> {
     /// One native scheduler callback. The relay returns a success to exactly
     /// one take. Never retry an uncertain take or synthesize it from a lookup.
     pub async fn receive_one(&self, runner: &dyn CommandRunner) -> Option<()> {
-        match self.receive_one_outcome(runner).await {
-            ReceiveOutcome::Admitted { handoff_id, run_id } => {
+        let outcome = self.receive_one_outcome(runner).await;
+        match outcome {
+            ReceiveOutcome::Admitted => {
                 tracing::info!(
-                    handoff_id = %handoff_id,
-                    run_id = %run_id,
+                    outcome = outcome.as_str(),
                     "hosted buzz intake admitted run"
                 );
                 Some(())
             }
             ReceiveOutcome::NotEnrolled | ReceiveOutcome::NoPendingCandidate => None,
-            ReceiveOutcome::ScopeMismatch { target, repository } => {
+            ReceiveOutcome::ScopeMismatch
+            | ReceiveOutcome::PilotApprovalRejected
+            | ReceiveOutcome::AdmitFailed => {
                 tracing::warn!(
-                    target = %target,
-                    repository = %repository,
-                    "hosted buzz intake skipped: enrolled scope does not match configured owner/target"
+                    outcome = outcome.as_str(),
+                    "hosted buzz intake skipped or failed"
                 );
                 None
             }
-            ReceiveOutcome::ClaimDeclined => {
-                tracing::debug!("hosted buzz intake: reviewer claim declined");
-                None
-            }
-            ReceiveOutcome::TakeDeclined => {
-                tracing::debug!("hosted buzz intake: relay take declined");
-                None
-            }
-            ReceiveOutcome::PilotApprovalRejected { handoff_id } => {
-                tracing::warn!(
-                    handoff_id = %handoff_id,
-                    "hosted buzz intake rejected: pilot approval check failed"
-                );
-                None
-            }
-            ReceiveOutcome::AdmitFailed { handoff_id, error } => {
-                tracing::warn!(
-                    handoff_id = %handoff_id,
-                    error = %error,
-                    "hosted buzz intake failed during admission"
-                );
+            ReceiveOutcome::ClaimDeclined | ReceiveOutcome::TakeDeclined => {
+                tracing::debug!(outcome = outcome.as_str(), "hosted buzz intake declined");
                 None
             }
         }
     }
 
     /// Execute one native scheduler intake pass and return its typed outcome.
-    pub async fn receive_one_outcome(&self, runner: &dyn CommandRunner) -> ReceiveOutcome {
+    async fn receive_one_outcome(&self, runner: &dyn CommandRunner) -> ReceiveOutcome {
         let placeholder = "0".repeat(64);
         let Some(scope) = enrolled(&placeholder) else {
             return ReceiveOutcome::NotEnrolled;
         };
-        let registry = self.config.load_registry();
-        let target_matches = scope.owner == self.config.owner
-            && registry
-                .targets
-                .get(&scope.target)
-                .is_some_and(|profile| profile.repository == scope.repository);
+        if scope.owner != self.config.owner {
+            return ReceiveOutcome::ScopeMismatch;
+        }
+        let target_matches = self
+            .config
+            .load_registry()
+            .targets
+            .get(&scope.target)
+            .is_some_and(|profile| profile.repository == scope.repository);
         if !target_matches {
-            return ReceiveOutcome::ScopeMismatch {
-                target: scope.target,
-                repository: scope.repository,
-            };
+            return ReceiveOutcome::ScopeMismatch;
         }
         let relay = Relay(runner);
         let Some(candidate) = relay.pending(scope).await else {
@@ -137,10 +134,10 @@ impl BuzzIntake<'_> {
             return ReceiveOutcome::TakeDeclined;
         };
         let host = relay.host(&original.scope);
-        let id = original.handoff_id.clone();
+        let id = &original.handoff_id;
         let approval = if pilot_enabled() {
-            let Some(approved) = pilot_approval(self.config, &host, &id, true).await else {
-                return ReceiveOutcome::PilotApprovalRejected { handoff_id: id };
+            let Some(approved) = pilot_approval(self.config, &host, id, true).await else {
+                return ReceiveOutcome::PilotApprovalRejected;
             };
             Some(approved)
         } else {
@@ -149,18 +146,12 @@ impl BuzzIntake<'_> {
         match self
             .admit(
                 &Authority(&host, original.delivery_id, approval.as_ref()),
-                &id,
+                id,
             )
             .await
         {
-            Ok(run_id) => ReceiveOutcome::Admitted {
-                handoff_id: id,
-                run_id,
-            },
-            Err(err) => ReceiveOutcome::AdmitFailed {
-                handoff_id: id,
-                error: format!("{err:#}"),
-            },
+            Ok(_) => ReceiveOutcome::Admitted,
+            Err(_) => ReceiveOutcome::AdmitFailed,
         }
     }
 
@@ -532,5 +523,392 @@ deployment="Draft only."
 
         cancel.cancel();
         let _ = writer_handle.await;
+    }
+
+    struct CaptureVisitor(Vec<String>);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={:?}", field.name(), value));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={}", field.name(), value));
+        }
+    }
+
+    struct LogCapture {
+        records: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(Vec::new());
+            event.record(&mut visitor);
+            let line = format!("{} {}", event.metadata().level(), visitor.0.join(" "));
+            self.records.lock().unwrap().push(line);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct StubOriginals {
+        delivery_id: Uuid,
+    }
+
+    #[async_trait::async_trait]
+    impl Originals for StubOriginals {
+        async fn find(&self, scope: &Scope, handoff_id: &str) -> Option<Original> {
+            Some(Original {
+                scope: scope.clone(),
+                handoff_id: handoff_id.into(),
+                delivery_id: self.delivery_id,
+            })
+        }
+    }
+
+    struct StubBuzzRunner {
+        scope: Scope,
+        handoff_id: String,
+        content: String,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for StubBuzzRunner {
+        async fn run(
+            &self,
+            spec: order_up_adapters::command::CommandSpec,
+        ) -> order_up_adapters::error::AdapterResult<order_up_adapters::command::CommandOutput>
+        {
+            let verb = spec.args.get(3).map(String::as_str).unwrap_or_default();
+            let stdout = match verb {
+                "order-up" => {
+                    let req_arg = spec
+                        .args
+                        .iter()
+                        .find_map(|a| a.strip_prefix("--request="))
+                        .expect("order-up request arg");
+                    let req: serde_json::Value = serde_json::from_str(req_arg).unwrap();
+                    serde_json::to_vec(&json!({
+                        "request": req,
+                        "caller": self.scope.gateway,
+                        "result": { "allowed": true }
+                    }))
+                    .unwrap()
+                }
+                "speakers" => serde_json::to_vec(&json!([{
+                    "id": self.handoff_id,
+                    "root": self.scope.root,
+                    "author": self.scope.owner_key,
+                    "kind": 9,
+                    "agent": false,
+                    "content": self.content,
+                }]))
+                .unwrap(),
+                other => panic!("unexpected buzz verb: {other}"),
+            };
+            Ok(order_up_adapters::command::CommandOutput {
+                status_code: Some(0),
+                stdout,
+                stderr: Vec::new(),
+            })
+        }
+
+        async fn run_tail(
+            &self,
+            spec: order_up_adapters::command::CommandSpec,
+            _tail_bytes: usize,
+        ) -> order_up_adapters::error::AdapterResult<order_up_adapters::command::CommandOutput>
+        {
+            self.run(spec).await
+        }
+    }
+
+    struct ClosingGrants {
+        read_db: order_up_db::OrderUpReadDb,
+        close_on_read_run: Option<usize>,
+        read_run_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Grants for ClosingGrants {
+        async fn current(&self, request: &Request) -> Option<Permit> {
+            if matches!(request.permission, Permission::ReadRun(_)) {
+                let n = self
+                    .read_run_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                if self.close_on_read_run == Some(n) {
+                    self.read_db.readers().close().await;
+                }
+            }
+            Some(Permit {
+                request: request.clone(),
+                expires: OffsetDateTime::now_utc() + time::Duration::minutes(5),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_failure_redacts_unknown_json_keys_and_identifiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 4, None)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                let _ = writer.run(cancel).await;
+            }
+        });
+        let projects = tmp.path().join("projects.toml");
+        std::fs::write(
+            &projects,
+            "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test.\"\n",
+        )
+        .unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "state": tmp.path(),
+                "owner": "operator",
+                "projects_file": projects,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = crate::ControllerConfig::from_json_file(&cfg_path).unwrap();
+        let intake = BuzzIntake::new(&config, &db);
+        let valid_id = "e".repeat(64);
+        let scope = Scope {
+            community: Uuid::new_v4(),
+            destination: Uuid::new_v4(),
+            owner_key: "b".repeat(64),
+            gateway: "c".repeat(64),
+            channel: Uuid::new_v4(),
+            root: "d".repeat(64),
+            owner: "operator".into(),
+            target: "demo".into(),
+            repository: "example/demo".into(),
+        };
+        let sentinel_key = "secret_sentinel_unknown_key_9f2a";
+        let sentinel_val = "private_payload_value_8b1c";
+        let bad_payload = json!({
+            "operation": "order-up.enqueue.v1",
+            "channel": scope.channel,
+            "root": scope.root,
+            "owner": scope.owner,
+            "target": scope.target,
+            "repository": scope.repository,
+            "title": "Demo task",
+            "instructions": "Do work",
+            sentinel_key: sentinel_val,
+        })
+        .to_string();
+        let runner = StubBuzzRunner {
+            scope: scope.clone(),
+            handoff_id: valid_id.clone(),
+            content: bad_payload,
+        };
+        let originals = StubOriginals {
+            delivery_id: Uuid::new_v4(),
+        };
+        let grants = ClosingGrants {
+            read_db: db.read_handle().clone(),
+            close_on_read_run: None,
+            read_run_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let host = Hosted {
+            originals: Some(&originals),
+            scope: &scope,
+            runner: &runner,
+            grants: &grants,
+        };
+
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = LogCapture {
+            records: std::sync::Arc::clone(&records),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        assert_eq!(
+            intake
+                .hosted(Some(&host), Delivery::Original, &valid_id)
+                .await,
+            None
+        );
+        assert_eq!(
+            intake
+                .hosted_outcome(Some(&host), Delivery::Original, &valid_id)
+                .await,
+            HostedOutcome::AdmitFailed
+        );
+
+        let captured = records.lock().unwrap().join("\n");
+        assert!(
+            captured.contains("WARN") && captured.contains("outcome=admit_failed"),
+            "expected fixed-category WARN log, got: {captured}"
+        );
+        assert!(
+            !captured.contains(sentinel_key)
+                && !captured.contains(sentinel_val)
+                && !captured.contains(&valid_id),
+            "logs must redact unknown JSON keys, payload values, and handoff IDs; got: {captured}"
+        );
+
+        cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn lific_outcome_distinguishes_initial_and_recheck_db_read_failures() {
+        for (close_on_read_run, expected_outcome) in [
+            (1usize, LificOutcome::RunReadFailed),
+            (2usize, LificOutcome::RecheckReadFailed),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db_path = tmp.path().join("runs.sqlite3");
+            let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 4, None)
+                .await
+                .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let writer_handle = tokio::spawn({
+                let cancel = cancel.clone();
+                async move {
+                    let _ = writer.run(cancel).await;
+                }
+            });
+            let projects = tmp.path().join("projects.toml");
+            std::fs::write(
+                &projects,
+                "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test.\"\n",
+            )
+            .unwrap();
+            let cfg_path = tmp.path().join("config.json");
+            std::fs::write(
+                &cfg_path,
+                json!({
+                    "state": tmp.path(),
+                    "owner": "operator",
+                    "projects_file": projects,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let config = crate::ControllerConfig::from_json_file(&cfg_path).unwrap();
+            let intake = BuzzIntake::new(&config, &db);
+            let valid_id = "f".repeat(64);
+            let scope = Scope {
+                community: Uuid::new_v4(),
+                destination: Uuid::new_v4(),
+                owner_key: "b".repeat(64),
+                gateway: "c".repeat(64),
+                channel: Uuid::new_v4(),
+                root: "d".repeat(64),
+                owner: "operator".into(),
+                target: "demo".into(),
+                repository: "example/demo".into(),
+            };
+            let approval = LificApproval {
+                origin: "https://lific.example.test".into(),
+                project_key: "DEMO".into(),
+                branch: "main".into(),
+                project: 1,
+                issue: 7,
+                seq: 3,
+                title: "Lific task".into(),
+                work: "Implement change".into(),
+            };
+            let task_content = json!({
+                "operation": "order-up.enqueue.lific.v1",
+                "channel": scope.channel,
+                "root": scope.root,
+                "owner": scope.owner,
+                "target": scope.target,
+                "repository": scope.repository,
+                "title": approval.title,
+                "instructions": format!(
+                    "Lific issue: {} {} {} {}\n{}",
+                    approval.origin, approval.project, approval.issue, approval.seq, approval.work
+                ),
+            })
+            .to_string();
+            let runner = StubBuzzRunner {
+                scope: scope.clone(),
+                handoff_id: valid_id.clone(),
+                content: task_content,
+            };
+            let originals = StubOriginals {
+                delivery_id: Uuid::new_v4(),
+            };
+
+            // First admit the run cleanly so `lookup` finds it on reconnect.
+            let open_grants = ClosingGrants {
+                read_db: db.read_handle().clone(),
+                close_on_read_run: None,
+                read_run_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let admit_host = Hosted {
+                originals: Some(&originals),
+                scope: &scope,
+                runner: &runner,
+                grants: &open_grants,
+            };
+            assert!(
+                matches!(
+                    intake
+                        .lific_outcome(&admit_host, Delivery::Original, &valid_id, &approval)
+                        .await,
+                    LificOutcome::Evidence(_)
+                ),
+                "initial lific admission must succeed before injecting read failure"
+            );
+
+            // Now reconnect with a grant hook that closes the read pool right
+            // before the first `run_by_id` (1) or the recheck `run_by_id` (2).
+            let failing_grants = ClosingGrants {
+                read_db: db.read_handle().clone(),
+                close_on_read_run: Some(close_on_read_run),
+                read_run_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let fail_host = Hosted {
+                originals: Some(&originals),
+                scope: &scope,
+                runner: &runner,
+                grants: &failing_grants,
+            };
+            assert_eq!(
+                intake
+                    .lific_outcome(&fail_host, Delivery::Reconnect, &valid_id, &approval)
+                    .await,
+                expected_outcome
+            );
+            assert!(
+                intake
+                    .lific(&fail_host, Delivery::Reconnect, &valid_id, &approval)
+                    .await
+                    .is_none(),
+                "public lific wrapper must stay opaque None on DB read error"
+            );
+
+            cancel.cancel();
+            let _ = writer_handle.await;
+        }
     }
 }
