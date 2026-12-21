@@ -14,10 +14,13 @@ const {
   presentRunSnapshot,
   presentResumedPr,
   resolvePlainReplyTarget,
+  resolveRunCardReplyUi,
 } = await import("../shared/paseo-threads.ts");
 const { noticeLabel, noticeTone } = await import("../client/run-notice-label.ts");
 const {
   ENQUEUE_RUN_TOOL_DESCRIPTION,
+  formatAssistantWakePrompt,
+  isHostedChatRepliesEnabled,
   prTargetedKindError,
   readOriginSecret,
   reconcileBoundRunSnapshot,
@@ -768,4 +771,238 @@ test("prTargetedKindError only requires a PR reference for revise and review kin
   assert.equal(prTargetedKindError({ kind: "Review", pr_url: "https://github.com/acme/app/pull/1" }), null);
   assert.match(prTargetedKindError({ kind: "revise" }), /pr_number or pr_url/);
   assert.match(prTargetedKindError({ kind: "pr-review", pr_url: "  " }), /pr_number or pr_url/);
+});
+
+test("ORDER_UP_HOSTED_CHAT_REPLIES switches wake prompts, run cards, and reply RPC to hosted chat mode", async () => {
+  assert.equal(isHostedChatRepliesEnabled({}), false);
+  assert.equal(isHostedChatRepliesEnabled({ ORDER_UP_HOSTED_CHAT_REPLIES: "0" }), false);
+  assert.equal(isHostedChatRepliesEnabled({ ORDER_UP_HOSTED_CHAT_REPLIES: "1" }), true);
+  assert.equal(isHostedChatRepliesEnabled({ ORDER_UP_HOSTED_CHAT_REPLIES: "true" }), true);
+
+  const snapshot = makeSnapshot({
+    stage: "needs_you",
+    events: [
+      {
+        run_id: "11111111-1111-4111-8111-111111111111",
+        seq: 2,
+        event_id: "ev-q-1",
+        attempt: 1,
+        kind: "question",
+        stage: "needs_you",
+        summary: "Which target branch?",
+        payload_json: JSON.stringify({ question_id: "q-1" }),
+        record_in_history: true,
+        delivered_to_chat: false,
+        created: "2026-12-17T20:01:00Z",
+      },
+    ],
+  });
+
+  const localWake = formatAssistantWakePrompt(
+    snapshot,
+    snapshot.events[0],
+    { question_id: "q-1" },
+    { hostedChatReplies: false },
+  );
+  assert.match(localWake, /Ask the developer or call order_up_reply_question when answered\./);
+
+  const hostedWake = formatAssistantWakePrompt(
+    snapshot,
+    snapshot.events[0],
+    { question_id: "q-1" },
+    { hostedChatReplies: true },
+  );
+  assert.match(
+    hostedWake,
+    /Wait for a clear owner answer in chat\. Check order_up_read pending_questions, then use order_up_write reply_question once for this exact question\./,
+  );
+
+  const appended = [];
+  const woken = [];
+  const adapter = {
+    async inspectParent() {
+      return { exists: true, archived: false, turnActive: false };
+    },
+    async appendTimeline(_agentId, item) {
+      appended.push(item);
+    },
+    async wakeParent(_agentId, prompt) {
+      woken.push(prompt);
+    },
+    async ack() {},
+  };
+  await reconcileBoundRunSnapshot(snapshot, "srv_test123456", adapter, new Map(), {
+    hostedChatReplies: true,
+  });
+  const card = appended.find((item) => item.kind === RUN_CARD_KIND);
+  assert.equal(card?.data?.hostedChatReplies, true);
+  assert.equal(woken.length, 1);
+  assert.match(woken[0], /order_up_write reply_question/);
+
+  // Client reply UI state machine: legacy cards (no initial flag) adopt hosted
+  // mode on live snapshot/subscription updates; readOnly cards stay guidance-free.
+  const pendingQuestion = {
+    question_id: "q-1",
+    run_id: snapshot.run_id,
+    attempt: 1,
+    worker_agent_id: null,
+    prompt: "Which target branch?",
+    status: "pending",
+    answer: null,
+    answered_by: null,
+    answered_at: null,
+    reply_id: null,
+    created: "2026-12-17T20:01:00Z",
+    updated: "2026-12-17T20:01:00Z",
+  };
+  assert.equal(
+    resolveRunCardReplyUi({ readOnly: false, hostedChatReplies: false, pendingQuestion }),
+    "inline",
+  );
+  assert.equal(
+    resolveRunCardReplyUi({ readOnly: false, hostedChatReplies: true, pendingQuestion }),
+    "hosted_guidance",
+  );
+  assert.equal(
+    resolveRunCardReplyUi({ readOnly: true, hostedChatReplies: true, pendingQuestion }),
+    "none",
+  );
+
+  // Registration with ONLY ORDER_UP_HOSTED_CHAT_REPLIES=1 (agent tools left enabled):
+  // - omits `order_up_reply_question` while keeping `order_up_enqueue_run`;
+  // - snapshot and subscribe handlers both emit `hostedChatReplies: true`;
+  // - direct reply RPC rejects.
+  const makeServerStub = () => {
+    const handlers = new Map();
+    const hooks = new Map();
+    return {
+      handlers,
+      hooks,
+      server: {
+        handle(def, fn) {
+          handlers.set(def.name, fn);
+        },
+        registerAgentTool() {},
+        addHook(name, fn) {
+          hooks.set(name, fn);
+          return () => {};
+        },
+        on() {
+          return () => {};
+        },
+      },
+    };
+  };
+
+  const hostedStub = makeServerStub();
+  const hostedEnv = {
+    ORDER_UP_HOSTED_CHAT_REPLIES: "1",
+    ORDER_UP_SERVER_API: "http://127.0.0.1:1",
+    PASEO_HOME: join(tmpdir(), "order-up-nonexistent-paseo-home"),
+  };
+  const cleanupHosted = registerPaseoThreads(hostedStub.server, hostedEnv);
+  try {
+    const openHook = hostedStub.hooks.get("agent.open.before");
+    assert.ok(openHook);
+    const opened = await openHook(
+      {
+        request: {
+          purpose: "interactive",
+          agentId: "55555555-5555-4555-8555-555555555555",
+          env: {},
+          tools: [],
+        },
+      },
+      { paseo: {} },
+    );
+    const toolNames = (opened?.tools ?? []).map((t) => t.name);
+    assert.deepEqual(toolNames, ["order_up_enqueue_run"]);
+
+    const replyHandler = hostedStub.handlers.get("order-up.thread.run.reply");
+    assert.ok(replyHandler);
+    await assert.rejects(
+      () =>
+        replyHandler(
+          { runId: snapshot.run_id, attempt: 1, questionId: "q-1", answer: "main" },
+          { paseo: {} },
+        ),
+      /Hosted mode routes question answers through the main chat composer/,
+    );
+
+    const snapshotHandler = hostedStub.handlers.get("order-up.thread.run.snapshot");
+    assert.ok(snapshotHandler);
+    const snapRes = await snapshotHandler({ runId: snapshot.run_id }, { paseo: {} });
+    assert.equal(snapRes.hostedChatReplies, true);
+
+    const subscribeHandler = hostedStub.handlers.get("order-up.thread.run.subscribe");
+    assert.ok(subscribeHandler);
+    const pushedHosted = [];
+    const subAbort = new AbortController();
+    subscribeHandler(
+      { runId: snapshot.run_id },
+      {
+        paseo: {},
+        signal: subAbort.signal,
+        async push(ev) {
+          pushedHosted.push(ev);
+          subAbort.abort();
+        },
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    subAbort.abort();
+    assert.ok(pushedHosted.length >= 1, "subscribe handler must push initial hosted event");
+    assert.equal(pushedHosted[0].hostedChatReplies, true);
+  } finally {
+    cleanupHosted();
+  }
+
+  // Unset flag: local mode exposes both tools and emits `hostedChatReplies: false`.
+  const localStub = makeServerStub();
+  const cleanupLocal = registerPaseoThreads(localStub.server, {
+    ORDER_UP_SERVER_API: "http://127.0.0.1:1",
+    PASEO_HOME: join(tmpdir(), "order-up-nonexistent-paseo-home"),
+  });
+  try {
+    const openHook = localStub.hooks.get("agent.open.before");
+    const opened = await openHook(
+      {
+        request: {
+          purpose: "interactive",
+          agentId: "55555555-5555-4555-8555-555555555555",
+          env: {},
+          tools: [],
+        },
+      },
+      { paseo: {} },
+    );
+    const toolNames = (opened?.tools ?? []).map((t) => t.name);
+    assert.deepEqual(toolNames, ["order_up_enqueue_run", "order_up_reply_question"]);
+
+    const snapRes = await localStub.handlers.get("order-up.thread.run.snapshot")(
+      { runId: snapshot.run_id },
+      { paseo: {} },
+    );
+    assert.equal(snapRes.hostedChatReplies, false);
+
+    const pushedLocal = [];
+    const subAbort = new AbortController();
+    localStub.handlers.get("order-up.thread.run.subscribe")(
+      { runId: snapshot.run_id },
+      {
+        paseo: {},
+        signal: subAbort.signal,
+        async push(ev) {
+          pushedLocal.push(ev);
+          subAbort.abort();
+        },
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    subAbort.abort();
+    assert.ok(pushedLocal.length >= 1, "subscribe handler must push initial local event");
+    assert.equal(pushedLocal[0].hostedChatReplies, false);
+  } finally {
+    cleanupLocal();
+  }
 });

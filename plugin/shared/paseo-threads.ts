@@ -13,6 +13,7 @@ export const runCardItemDataSchema = z.object({
   title: z.string().max(240).default("Order Up task"),
   submissionId: z.string().max(128).optional(),
   readOnly: z.boolean().optional(),
+  hostedChatReplies: z.boolean().optional(),
 });
 
 export type RunCardItemData = z.infer<typeof runCardItemDataSchema>;
@@ -139,6 +140,26 @@ export const attemptTranscriptSchema = z.object({
 
 export type AttemptTranscript = z.infer<typeof attemptTranscriptSchema>;
 
+export type RunCardReplyUi = "inline" | "hosted_guidance" | "none";
+
+/**
+ * Decide which reply UI a run card should render for a pending question:
+ * - read-only cards and cards without a pending question render neither controls nor guidance;
+ * - hosted mode shows read-only chat guidance when a question is pending;
+ * - local mode shows the inline reply button and composer.
+ */
+export function resolveRunCardReplyUi(input: {
+  readOnly?: boolean;
+  hostedChatReplies?: boolean;
+  pendingQuestion: RunQuestion | null;
+}): RunCardReplyUi {
+  if (input.readOnly || !input.pendingQuestion) return "none";
+  if (input.hostedChatReplies) {
+    return input.pendingQuestion.status === "pending" ? "hosted_guidance" : "none";
+  }
+  return "inline";
+}
+
 export const orderUpThreadRunSnapshot = defineRpc({
   name: "order-up.thread.run.snapshot",
   input: z.object({
@@ -147,6 +168,7 @@ export const orderUpThreadRunSnapshot = defineRpc({
   output: z.object({
     snapshot: runThreadSnapshotSchema.nullable(),
     error: z.string().nullable().optional(),
+    hostedChatReplies: z.boolean().optional(),
   }),
 });
 
@@ -158,6 +180,7 @@ export const orderUpThreadRunSubscribe = defineSubscription({
   event: z.object({
     snapshot: runThreadSnapshotSchema.nullable(),
     error: z.string().nullable().optional(),
+    hostedChatReplies: z.boolean().optional(),
   }),
 });
 
