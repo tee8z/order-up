@@ -612,6 +612,33 @@ The controller computes the weighted `correctness_score` and treats omitted crit
 Set `defaults.min_correctness_score` (in `0.0..=1.0`) to mark verified trials below that threshold as `verified_judge_failed`.
 Reports summarize pass rate, mean correctness, mean total latency, token totals, and USD cost (`cost_usd`) per profile.
 
+### Compare repeat reliability
+
+Use the first selected profile as the baseline. Preview the trial count before spending provider time.
+
+```sh
+order-up benchmark run benchmarks/order-up-core --repo /path/to/order-up \
+  --profile claude-sonnet-v2 --profile claude-sonnet-codex-advisor --repeats 3 --dry-run
+```
+
+Remove `--dry-run` to run the comparison. A repeat starts a fresh trial. A retry is another coding attempt inside one trial.
+The shipped suite defaults to one repeat, so it cannot show variation between runs unless you override that setting.
+
+Open the saved run in Evals or inspect `summaries[].reliability` in the JSON report.
+First-try and retry passes require the final verdict to pass, including any configured review and judge.
+Reported cost per pass divides all reported spend, including failed trials, by final passes.
+Missing prices can understate cost. A dash means no recorded spend or no passes.
+
+A complete task has exactly one result per requested repeat on the same base commit and no execution errors.
+A failed verification, review hold or judge rejection counts as a completed failure.
+Check coverage alongside the counts for tasks passing at least once and every time.
+
+Each challenger compares only complete tasks shared with the baseline at the same commit.
+More passes on a task earn a win. The pass-rate difference includes ties and uses percentage points.
+The approximate 95% Wilson interval describes the challenger’s share of decisive tasks won, assuming independent tasks.
+All ties leave that interval undefined. Extra repeats do not increase the number of independent tasks.
+Treat small or closely related suites as exploratory evidence.
+
 To expand a suite from merged pull requests and Order Up run history, install and run the `mine-eval-candidates` skill from `tee8z/agent-skills`.
 Store candidate pools outside the repository (such as `~/.eval-sets/<suite>/`) and select 10 to 20 tasks across `difficulty` tiers (`easy`, `medium`, `hard`) and `areas`.
 

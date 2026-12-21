@@ -1,6 +1,10 @@
 //! Benchmark trial records, per-profile aggregate metrics, and Markdown/JSON report rendering.
 
+mod reliability;
+
+pub use reliability::{Comparison, Reliability};
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 
@@ -284,6 +288,8 @@ pub struct ProfileSummary {
     pub total_cost_usd: f64,
     #[serde(default)]
     pub mean_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reliability: Option<Reliability>,
 }
 
 /// Top-level JSON report emitted by `order-up benchmark run`.
@@ -312,10 +318,11 @@ impl BenchmarkReport {
         profiles: &[RoutingProfile],
         trials: Vec<TrialRecord>,
     ) -> Self {
-        let summaries = profiles
+        let mut summaries: Vec<_> = profiles
             .iter()
             .map(|profile| summarize_profile(profile, &trials))
             .collect();
+        reliability::populate(&mut summaries, &trials, repeats);
         Self {
             report_version: 1,
             suite_slug,
@@ -395,6 +402,44 @@ impl BenchmarkReport {
                 cost,
                 verdicts,
             ));
+        }
+        if self.summaries.iter().any(|s| s.reliability.is_some()) {
+            out.push_str("\n## Reliability\n\n");
+            out.push_str("| Profile | First try | After retry | Errors | Reported USD/pass | Complete tasks | Passed at least once | Passed every time |\n");
+            out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+            for s in &self.summaries {
+                let Some(r) = &s.reliability else { continue };
+                let cost = r
+                    .cost_per_pass_usd
+                    .map_or_else(|| "—".to_owned(), |v| format!("${v:.4}"));
+                let ratio = |n| {
+                    if r.complete_tasks == 0 {
+                        "—".to_owned()
+                    } else {
+                        format!("{n}/{}", r.complete_tasks)
+                    }
+                };
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {}/{} | {} | {} | {} | {}/{} | {} | {} |",
+                    s.profile_id,
+                    r.first_attempt_passes,
+                    s.trials_total,
+                    r.retry_passes,
+                    s.errors_count,
+                    cost,
+                    r.complete_tasks,
+                    r.tasks_total,
+                    ratio(r.passed_any),
+                    ratio(r.passed_all)
+                );
+            }
+            out.push_str("\nOnly tasks with all repeats and no execution errors count toward repeat reliability.\n");
+            for s in &self.summaries {
+                if let Some(c) = s.reliability.as_ref().and_then(|r| r.comparison.as_ref()) {
+                    let _ = writeln!(out, "\n- `{}` {}", s.profile_id, c.description());
+                }
+            }
         }
         out
     }
@@ -641,6 +686,7 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
         judge_tokens,
         total_cost_usd,
         mean_cost_usd,
+        reliability: None,
     }
 }
 
@@ -662,8 +708,7 @@ mod tests {
     use super::*;
     use crate::benchmark::spec::ReviewMode;
 
-    #[test]
-    fn summarizes_profile_metrics_and_renders_markdown() {
+    fn fixture() -> (RoutingProfile, TrialRecord) {
         let profile = RoutingProfile {
             id: "sonnet-codex-advisor".into(),
             description: None,
@@ -791,6 +836,12 @@ mod tests {
             cleanup_errors: vec![],
         };
 
+        (profile, trial)
+    }
+
+    #[test]
+    fn summarizes_profile_metrics_and_renders_markdown() {
+        let (profile, trial) = fixture();
         let report = BenchmarkReport::build(
             "order-up-core".into(),
             "Order Up Core".into(),
@@ -818,5 +869,105 @@ mod tests {
         assert!(md.contains("4.0s"));
         assert!(md.contains("$0.3200"));
         assert!(md.contains("1 (1)"));
+        let r = s.reliability.as_ref().unwrap();
+        assert_eq!((r.first_attempt_passes, r.retry_passes), (0, 1));
+        assert_eq!(r.cost_per_pass_usd, Some(s.total_cost_usd));
+        assert!(r.comparison.is_none());
+        assert!(md.contains("## Reliability"));
+
+        let mut old = serde_json::to_value(&report).unwrap();
+        old["summaries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("reliability");
+        let old: BenchmarkReport = serde_json::from_value(old).unwrap();
+        assert!(!old.render_markdown().contains("## Reliability"));
+    }
+
+    #[test]
+    fn paired_reliability_uses_complete_tasks_and_final_verdicts() {
+        use TrialStatus::{
+            Error, FailedVerification as Fail, Passed as Pass, VerifiedReviewHeld as Held,
+        };
+        let (base, template) = fixture();
+        let mut other = base.clone();
+        other.id = "challenger".into();
+        let mut trials = vec![];
+        for (task, left, right) in [
+            ("win", [Fail, Fail], [Pass, Pass]),
+            ("loss", [Pass, Pass], [Pass, Held]),
+            ("tie", [Fail, Pass], [Pass, Fail]),
+            ("error", [Pass, Pass], [Pass, Error]),
+            ("different-base", [Fail, Fail], [Pass, Pass]),
+        ] {
+            for (profile, statuses) in [(&base, left), (&other, right)] {
+                for (index, status) in statuses.into_iter().enumerate() {
+                    let mut trial = template.clone();
+                    trial.task = task.into();
+                    trial.profile = profile.id.clone();
+                    trial.repeat = index + 1;
+                    trial.status = status;
+                    trial.attempts.remove(0);
+                    trial.attempts[0].attempt = 1;
+                    if task == "different-base" && profile.id == other.id {
+                        trial.base_sha = "d".repeat(40);
+                    }
+                    trials.push(trial);
+                }
+            }
+        }
+        trials.reverse();
+        let report = BenchmarkReport::build(
+            "suite".into(),
+            "Suite".into(),
+            "test".into(),
+            true,
+            2,
+            2,
+            &[base, other],
+            trials,
+        );
+        let s = &report.summaries[1];
+        let r = s.reliability.as_ref().unwrap();
+        assert_eq!(
+            (r.first_attempt_passes, r.retry_passes, s.errors_count),
+            (7, 0, 1)
+        );
+        assert_eq!(
+            (r.complete_tasks, r.tasks_total, r.passed_any, r.passed_all),
+            (4, 5, 4, 2)
+        );
+        let c = r.comparison.as_ref().unwrap();
+        assert_eq!((c.wins, c.ties, c.losses), (1, 1, 1));
+        assert!((c.pass_delta_pp.unwrap() - 100.0 / 6.0).abs() < 1e-9);
+        let [low, high] = c.win_interval_95.unwrap();
+        assert!((low - 0.09453).abs() < 0.00001 && (high - 0.90547).abs() < 0.00001);
+        assert!(report.render_markdown().contains("+16.7 pp"));
+    }
+
+    #[test]
+    fn duplicate_and_missing_repeats_cannot_qualify_as_consistent() {
+        let (base, trial) = fixture();
+        let mut other = base.clone();
+        other.id = "other".into();
+        let mut missing = trial.clone();
+        missing.profile = other.id.clone();
+        let report = BenchmarkReport::build(
+            "suite".into(),
+            "Suite".into(),
+            "test".into(),
+            true,
+            2,
+            2,
+            &[base, other],
+            vec![trial.clone(), trial, missing],
+        );
+        for s in &report.summaries {
+            let r = s.reliability.as_ref().unwrap();
+            assert_eq!((r.complete_tasks, r.passed_all), (0, 0));
+        }
+        assert!(report
+            .render_markdown()
+            .contains("no matching complete tasks"));
     }
 }

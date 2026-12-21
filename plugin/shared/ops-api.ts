@@ -38,6 +38,59 @@ export const evalRunRecord = z.object({
 });
 export type EvalRunRecord = z.infer<typeof evalRunRecord>;
 
+const count = z.number().int().nonnegative();
+const reliabilityRow = z.object({
+  profile_id: z.string(),
+  trials_total: count,
+  errors_count: count,
+  reliability: z.object({
+    first_attempt_passes: count,
+    retry_passes: count,
+    tasks_total: count,
+    complete_tasks: count,
+    passed_any: count,
+    passed_all: count,
+    cost_per_pass_usd: z.number().nullish(),
+    comparison: z.object({
+      baseline: z.string(),
+      wins: count,
+      ties: count,
+      losses: count,
+      pass_delta_pp: z.number().nullable(),
+      win_interval_95: z.tuple([z.number(), z.number()]).nullish(),
+    }).nullish(),
+  }),
+});
+
+export function benchmarkReliability(summary: unknown) {
+  const result = z.object({ summaries: z.array(z.unknown()) }).safeParse(summary);
+  if (!result.success) return [];
+  return result.data.summaries.flatMap((raw) => {
+    const parsed = reliabilityRow.safeParse(raw);
+    if (!parsed.success) return [];
+    const { profile_id, trials_total, errors_count, reliability: r } = parsed.data;
+    const lines = [
+      `${r.first_attempt_passes}/${trials_total} passed first try · ${r.retry_passes} passed after retry · ${errors_count} errors`,
+      `${r.complete_tasks}/${r.tasks_total} tasks complete`,
+    ];
+    if (r.cost_per_pass_usd != null) lines[0] += ` · $${r.cost_per_pass_usd.toFixed(4)} reported per pass`;
+    if (r.complete_tasks > 0) {
+      lines[1] += ` · ${r.passed_any} passed at least once · ${r.passed_all} passed every time`;
+    }
+    const c = r.comparison;
+    if (c) {
+      const outcome = c.pass_delta_pp == null ? "no matching complete tasks" :
+        `${c.wins} wins, ${c.ties} ties, ${c.losses} losses by task (${c.pass_delta_pp.toFixed(1)} pp pass rate)`;
+      lines.push(`vs ${c.baseline} — ${outcome}`);
+      if (c.win_interval_95) {
+        const bounds = c.win_interval_95.map((value) => (value * 100).toFixed(1));
+        lines.push(`95% interval for win share excluding ties ${bounds.join("–")}%`);
+      }
+    }
+    return [{ profile: profile_id, text: lines.join("\n") }];
+  });
+}
+
 export const evalTrialRecord = z.object({
   id: z.string(),
   eval_run_id: z.string(),
