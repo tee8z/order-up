@@ -258,12 +258,17 @@ pub struct ControllerEvent {
     pr_number: Option<i64>,
     gate: Option<String>,
     source_time_ns: i64,
-    payload: Map<String, Value>,
+    payload: ControllerEventPayload,
     payload_json: String,
     payload_hash: String,
 }
 
 impl ControllerEvent {
+    /// Typed allowlisted and redacted event payload.
+    pub fn payload(&self) -> &ControllerEventPayload {
+        &self.payload
+    }
+
     /// Refuse an event outside `scope` (wrong kitchen, repository, observer or run).
     pub fn authorize(&self, scope: &ObserverScope) -> Result<(), EventError> {
         if self.kitchen_id != scope.kitchen_id {
@@ -302,7 +307,7 @@ impl ControllerEvent {
             )));
         }
         if scope.repo.is_some() {
-            if self.payload.contains_key("capacity") {
+            if self.payload.capacity.is_some() {
                 return Err(EventError::Forbidden(format!(
                     "event {} may not report kitchen-wide capacity with a repo-scoped token",
                     self.source_event_id
@@ -314,7 +319,7 @@ impl ControllerEvent {
                     .parent_interval_id
                     .as_deref()
                     .is_some_and(is_reserved_id)
-                || payload_str(self, "claim_uid").is_some_and(is_reserved_id)
+                || self.payload.claim_uid().is_some_and(is_reserved_id)
             {
                 return Err(EventError::Forbidden(format!(
                     "event {} uses a reserved controller-internal interval or claim identifier",
@@ -423,12 +428,20 @@ fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
             "attempt must be >= 0 and pr_number > 0".to_owned(),
         ));
     }
-    let payload = allowlist_payload(&env.payload, env.observer, env.kind)?;
+    let payload = ControllerEventPayload::parse_and_redact(&env.payload, env.observer, env.kind)?;
     let run_id = optional(env.run_id.as_deref(), "run_id")?;
-    if payload.contains_key("test_cases") && run_id.is_none() {
+    if payload.test_cases.is_some() && run_id.is_none() {
         return Err(EventError::Invalid("test_cases need a run_id".to_owned()));
     }
     let run_key = run_id.as_deref().unwrap_or("");
+    let payload_value = payload.to_json_value();
+    let payload_json = payload_value.to_string();
+    if payload_json.len() > MAX_PAYLOAD_BYTES {
+        return Err(EventError::TooLarge(format!(
+            "event {} payload exceeds {MAX_PAYLOAD_BYTES} bytes",
+            source_event_id
+        )));
+    }
     let mut event = ControllerEvent {
         event_id: Uuid::new_v5(
             &EVENT_NAMESPACE,
@@ -456,18 +469,11 @@ fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
         pr_number: env.pr_number,
         gate: optional(env.gate.as_deref(), "gate")?,
         source_time_ns: env.source_time_ns,
-        payload_json: String::new(),
-        payload_hash: String::new(),
         payload,
+        payload_json,
+        payload_hash: String::new(),
     };
-    event.payload_json = Value::Object(event.payload.clone()).to_string();
-    if event.payload_json.len() > MAX_PAYLOAD_BYTES {
-        return Err(EventError::TooLarge(format!(
-            "event {} payload exceeds {MAX_PAYLOAD_BYTES} bytes",
-            event.source_event_id
-        )));
-    }
-    event.payload_hash = hash_event(&event);
+    event.payload_hash = hash_event(&event, &payload_value);
     Ok(event)
 }
 
@@ -499,49 +505,159 @@ fn sha(raw: Option<&str>, name: &str) -> Result<Option<String>, EventError> {
     Ok(Some(value.to_ascii_lowercase()))
 }
 
-const TEXT_FIELDS: &[&str] = &[
-    "worker",
-    "claim_name",
-    "claim_uid",
-    "slot",
-    "agent",
-    "provider",
-    "model",
-    "role",
-    "stage",
-    "queue_reason",
-    "end_reason",
-    "failure_category",
-];
-const INTEGER_FIELDS: &[&str] = &[
-    "requested_cpu_millis",
-    "requested_mem_mib",
-    "measured_cpu_millis",
-    "measured_mem_mib",
-    "lease_expires_at_ns",
-    "exit_code",
-];
-const INTERVAL_KINDS: &[&str] = &[
-    "queue",
-    "admit",
-    "provision",
-    "setup",
-    "run",
-    "cleanup",
-    "review",
-    "verify",
-    "land",
-    "coding",
-];
-const CAPACITY_FIELDS: &[&str] = &[
-    "quota_cpu_millis",
-    "quota_mem_mib",
-    "used_cpu_millis",
-    "used_mem_mib",
-    "slots_total",
-    "slots_used",
-];
-const TEST_OUTCOMES: &[&str] = &["passed", "failed", "skipped", "flaky", "error"];
+/// Allowlisted execution interval kind carried in [`ControllerEventPayload::interval_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntervalKind {
+    Queue,
+    Admit,
+    Provision,
+    Setup,
+    Run,
+    Cleanup,
+    Review,
+    Verify,
+    Land,
+    Coding,
+}
+
+impl IntervalKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Admit => "admit",
+            Self::Provision => "provision",
+            Self::Setup => "setup",
+            Self::Run => "run",
+            Self::Cleanup => "cleanup",
+            Self::Review => "review",
+            Self::Verify => "verify",
+            Self::Land => "land",
+            Self::Coding => "coding",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "queue" => Self::Queue,
+            "admit" => Self::Admit,
+            "provision" => Self::Provision,
+            "setup" => Self::Setup,
+            "run" => Self::Run,
+            "cleanup" => Self::Cleanup,
+            "review" => Self::Review,
+            "verify" => Self::Verify,
+            "land" => Self::Land,
+            "coding" => Self::Coding,
+            _ => return None,
+        })
+    }
+}
+
+/// Allowlisted runtime carried in [`ControllerEventPayload::runtime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventRuntime {
+    Local,
+    Remote,
+}
+
+impl EventRuntime {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "local" => Self::Local,
+            "remote" => Self::Remote,
+            _ => return None,
+        })
+    }
+}
+
+/// Allowlisted interval status carried in [`ControllerEventPayload::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntervalStatus {
+    Queued,
+    Active,
+}
+
+impl IntervalStatus {
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "queued" => Self::Queued,
+            "active" => Self::Active,
+            _ => return None,
+        })
+    }
+}
+
+/// Allowlisted test case outcome carried in [`TestCasePayload::outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestCaseOutcome {
+    Passed,
+    Failed,
+    Skipped,
+    Flaky,
+    Error,
+}
+
+impl TestCaseOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Flaky => "flaky",
+            Self::Error => "error",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "passed" => Self::Passed,
+            "failed" => Self::Failed,
+            "skipped" => Self::Skipped,
+            "flaky" => Self::Flaky,
+            "error" => Self::Error,
+            _ => return None,
+        })
+    }
+}
+
+/// Typed kitchen/cluster capacity sample nested in [`ControllerEventPayload::capacity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityPayload {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_cpu_millis: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_mem_mib: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_cpu_millis: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_mem_mib: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots_total: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots_used: Option<i64>,
+}
+
+/// Typed individual test-case measurement nested in [`ControllerEventPayload::test_cases`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCasePayload {
+    pub suite: String,
+    pub case_name: String,
+    pub outcome: TestCaseOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+}
 
 /// Gate reports are untrusted measurements. Keep their fields in the event
 /// ledger without projecting runner outcomes into verification or test health.
@@ -564,123 +680,322 @@ pub(super) enum JobObservation<'a> {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+/// Owned, validated `heavy_gate_admission` observation payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeavyGateAdmissionPayload {
+    pub wait_ms: u64,
+    pub outcome: AdmissionOutcome,
+}
+
+/// Owned, validated `runner_result` observation payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerResultPayload {
+    pub runner: String,
+    pub outcome: RunnerOutcome,
+    pub duration_ms: u64,
+}
+
+/// Owned, validated `work_split` observation payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSplitPayload {
+    pub observed_ms: u64,
+    pub managed_ms: u64,
+    pub idle_ms: u64,
+}
+
+/// Typed owned `job_observation` wrapped enum stored on [`ControllerEventPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnedJobObservation {
+    HeavyGateAdmission(HeavyGateAdmissionPayload),
+    RunnerResult(RunnerResultPayload),
+    WorkSplit(WorkSplitPayload),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum AdmissionOutcome {
+pub enum AdmissionOutcome {
     Admitted,
     TimedOut,
     Denied,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RunnerOutcome {
+pub enum RunnerOutcome {
     Passed,
     Failed,
     Skipped,
     Errored,
 }
 
-fn job_observation(value: &Value) -> Result<Value, EventError> {
+fn parse_job_observation(value: &Value) -> Result<OwnedJobObservation, EventError> {
     let invalid = || EventError::Invalid("invalid payload.job_observation".to_owned());
     let observation = JobObservation::deserialize(value).map_err(|_| invalid())?;
-    if let JobObservation::RunnerResult { runner, .. } = &observation {
-        // Reject sensitive names instead of collapsing distinct names to the
-        // same redaction marker in the event hash.
-        if runner.is_empty()
-            || runner.len() > 64
-            || !runner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-            || redact_text(runner) != *runner
-        {
-            return Err(EventError::Invalid(
-                "invalid job observation runner".to_owned(),
-            ));
+    let owned = match &observation {
+        JobObservation::HeavyGateAdmission { wait_ms, outcome } => {
+            OwnedJobObservation::HeavyGateAdmission(HeavyGateAdmissionPayload {
+                wait_ms: *wait_ms,
+                outcome: *outcome,
+            })
         }
-    }
-    let normalized = serde_json::to_value(observation).map_err(|_| invalid())?;
+        JobObservation::RunnerResult {
+            runner,
+            outcome,
+            duration_ms,
+        } => {
+            // Reject sensitive names instead of collapsing distinct names to the
+            // same redaction marker in the event hash.
+            if runner.is_empty()
+                || runner.len() > 64
+                || !runner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                || redact_text(runner) != *runner
+            {
+                return Err(EventError::Invalid(
+                    "invalid job observation runner".to_owned(),
+                ));
+            }
+            OwnedJobObservation::RunnerResult(RunnerResultPayload {
+                runner: (*runner).to_owned(),
+                outcome: *outcome,
+                duration_ms: *duration_ms,
+            })
+        }
+        JobObservation::WorkSplit {
+            observed_ms,
+            managed_ms,
+            idle_ms,
+        } => OwnedJobObservation::WorkSplit(WorkSplitPayload {
+            observed_ms: *observed_ms,
+            managed_ms: *managed_ms,
+            idle_ms: *idle_ms,
+        }),
+    };
+    let normalized = serde_json::to_value(&owned).map_err(|_| invalid())?;
     // Serde also accepts unit variants as objects. Only string outcomes are valid.
     if normalized != *value {
         return Err(invalid());
     }
-    Ok(normalized)
+    Ok(owned)
 }
 
-/// Keep only allowlisted payload fields, type-check them and redact text.
-/// Everything else (credentials, prompts, environment dumps, raw logs) is dropped.
-fn allowlist_payload(
-    raw: &Map<String, Value>,
-    observer: Observer,
-    kind: EventKind,
-) -> Result<Map<String, Value>, EventError> {
-    let mut out = Map::new();
-    for (key, value) in raw {
-        let key = key.as_str();
-        if key == "job_observation" {
-            if observer != Observer::Gate || kind != EventKind::Point {
-                return Err(EventError::Invalid(
-                    "job_observation requires a gate point event".to_owned(),
-                ));
-            }
-            out.insert(key.to_owned(), job_observation(value)?);
-            continue;
-        }
-        if value.is_null() {
-            continue;
-        }
-        // Only the namespace observer can report pod placement.
-        if key == "node_name" && matches!(observer, Observer::Controller | Observer::Verifier) {
-            let node = text(value, key, MAX_FIELD_CHARS)?;
-            if !node.trim().is_empty() {
-                out.insert(key.to_owned(), Value::String(node));
-            }
-        } else if TEXT_FIELDS.contains(&key) {
-            out.insert(
-                key.to_owned(),
-                Value::String(text(value, key, MAX_FIELD_CHARS)?),
-            );
-        } else if key == "message" {
-            out.insert(
-                key.to_owned(),
-                Value::String(text(value, key, MAX_MESSAGE_CHARS)?),
-            );
-        } else if INTEGER_FIELDS.contains(&key) {
-            out.insert(key.to_owned(), Value::from(integer(value, key)?));
-        } else if key == "interval_kind" {
-            out.insert(
-                key.to_owned(),
-                Value::String(one_of(value, key, INTERVAL_KINDS)?),
-            );
-        } else if key == "runtime" {
-            out.insert(
-                key.to_owned(),
-                Value::String(one_of(value, key, &["local", "remote"])?),
-            );
-        } else if key == "status" {
-            out.insert(
-                key.to_owned(),
-                Value::String(one_of(value, key, &["queued", "active"])?),
-            );
-        } else if key == "capacity" {
-            if !matches!(observer, Observer::Controller | Observer::Verifier) {
-                return Err(EventError::Invalid(format!(
-                    "observer {} may not report capacity",
-                    observer.as_str()
-                )));
-            }
-            out.insert(key.to_owned(), capacity(value)?);
-        } else if key == "test_cases" {
-            if !matches!(observer, Observer::TestRunner | Observer::Verifier) {
-                return Err(EventError::Invalid(format!(
-                    "observer {} may not report test_cases",
-                    observer.as_str()
-                )));
-            }
-            out.insert(key.to_owned(), test_cases(value)?);
-        }
+/// Strongly typed, allowlisted and redacted controller event payload decoded once
+/// during [`decode_batch`].
+///
+/// Unknown wire fields are dropped during [`ControllerEventPayload::parse_and_redact`]
+/// and omitted `Option` fields serialize identically to the legacy allowlisted map.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerEventPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_kind: Option<IntervalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_observation: Option<OwnedJobObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_cpu_millis: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_mem_mib: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_cpu_millis: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_mem_mib: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<EventRuntime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<IntervalStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_cases: Option<Vec<TestCasePayload>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+}
+
+fn non_empty(value: Option<&String>) -> Option<&str> {
+    value.map(String::as_str).filter(|s| !s.is_empty())
+}
+
+impl ControllerEventPayload {
+    pub fn worker(&self) -> Option<&str> {
+        non_empty(self.worker.as_ref())
     }
-    Ok(out)
+    pub fn claim_name(&self) -> Option<&str> {
+        non_empty(self.claim_name.as_ref())
+    }
+    pub fn claim_uid(&self) -> Option<&str> {
+        non_empty(self.claim_uid.as_ref())
+    }
+    pub fn slot(&self) -> Option<&str> {
+        non_empty(self.slot.as_ref())
+    }
+    pub fn agent(&self) -> Option<&str> {
+        non_empty(self.agent.as_ref())
+    }
+    pub fn provider(&self) -> Option<&str> {
+        non_empty(self.provider.as_ref())
+    }
+    pub fn model(&self) -> Option<&str> {
+        non_empty(self.model.as_ref())
+    }
+    pub fn role(&self) -> Option<&str> {
+        non_empty(self.role.as_ref())
+    }
+    pub fn stage(&self) -> Option<&str> {
+        non_empty(self.stage.as_ref())
+    }
+    pub fn queue_reason(&self) -> Option<&str> {
+        non_empty(self.queue_reason.as_ref())
+    }
+    pub fn end_reason(&self) -> Option<&str> {
+        non_empty(self.end_reason.as_ref())
+    }
+    pub fn failure_category(&self) -> Option<&str> {
+        non_empty(self.failure_category.as_ref())
+    }
+    pub fn node_name(&self) -> Option<&str> {
+        non_empty(self.node_name.as_ref())
+    }
+
+    fn to_json_value(&self) -> Value {
+        serde_json::to_value(self).expect("ControllerEventPayload always serializes to JSON")
+    }
+
+    /// Keep only allowlisted payload fields, type-check them and redact text.
+    /// Everything else (credentials, prompts, environment dumps, raw logs) is dropped.
+    fn parse_and_redact(
+        raw: &Map<String, Value>,
+        observer: Observer,
+        kind: EventKind,
+    ) -> Result<Self, EventError> {
+        let mut out = Self::default();
+        for (key, value) in raw {
+            let key = key.as_str();
+            if key == "job_observation" {
+                if observer != Observer::Gate || kind != EventKind::Point {
+                    return Err(EventError::Invalid(
+                        "job_observation requires a gate point event".to_owned(),
+                    ));
+                }
+                out.job_observation = Some(parse_job_observation(value)?);
+                continue;
+            }
+            if value.is_null() {
+                continue;
+            }
+            match key {
+                // Only the namespace observer can report pod placement.
+                "node_name" if matches!(observer, Observer::Controller | Observer::Verifier) => {
+                    let node = text(value, key, MAX_FIELD_CHARS)?;
+                    if !node.trim().is_empty() {
+                        out.node_name = Some(node);
+                    }
+                }
+                "worker" => out.worker = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "claim_name" => out.claim_name = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "claim_uid" => out.claim_uid = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "slot" => out.slot = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "agent" => out.agent = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "provider" => out.provider = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "model" => out.model = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "role" => out.role = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "stage" => out.stage = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "queue_reason" => out.queue_reason = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "end_reason" => out.end_reason = Some(text(value, key, MAX_FIELD_CHARS)?),
+                "failure_category" => {
+                    out.failure_category = Some(text(value, key, MAX_FIELD_CHARS)?)
+                }
+                "message" => out.message = Some(text(value, key, MAX_MESSAGE_CHARS)?),
+                "requested_cpu_millis" => out.requested_cpu_millis = Some(integer(value, key)?),
+                "requested_mem_mib" => out.requested_mem_mib = Some(integer(value, key)?),
+                "measured_cpu_millis" => out.measured_cpu_millis = Some(integer(value, key)?),
+                "measured_mem_mib" => out.measured_mem_mib = Some(integer(value, key)?),
+                "lease_expires_at_ns" => out.lease_expires_at_ns = Some(integer(value, key)?),
+                "exit_code" => out.exit_code = Some(integer(value, key)?),
+                "interval_kind" => {
+                    out.interval_kind = Some(
+                        value
+                            .as_str()
+                            .and_then(IntervalKind::parse)
+                            .ok_or_else(|| {
+                                EventError::Invalid(
+                                    "payload.interval_kind must be a valid interval kind"
+                                        .to_owned(),
+                                )
+                            })?,
+                    );
+                }
+                "runtime" => {
+                    out.runtime = Some(value.as_str().and_then(EventRuntime::parse).ok_or_else(
+                        || {
+                            EventError::Invalid(
+                                "payload.runtime must be one of [\"local\", \"remote\"]".to_owned(),
+                            )
+                        },
+                    )?);
+                }
+                "status" => {
+                    out.status = Some(value.as_str().and_then(IntervalStatus::parse).ok_or_else(
+                        || {
+                            EventError::Invalid(
+                                "payload.status must be one of [\"queued\", \"active\"]".to_owned(),
+                            )
+                        },
+                    )?);
+                }
+                "capacity" => {
+                    if !matches!(observer, Observer::Controller | Observer::Verifier) {
+                        return Err(EventError::Invalid(format!(
+                            "observer {} may not report capacity",
+                            observer.as_str()
+                        )));
+                    }
+                    out.capacity = Some(parse_capacity(value)?);
+                }
+                "test_cases" => {
+                    if !matches!(observer, Observer::TestRunner | Observer::Verifier) {
+                        return Err(EventError::Invalid(format!(
+                            "observer {} may not report test_cases",
+                            observer.as_str()
+                        )));
+                    }
+                    out.test_cases = Some(parse_test_cases(value)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn text(value: &Value, key: &str, cap: usize) -> Result<String, EventError> {
@@ -704,37 +1019,36 @@ fn integer(value: &Value, key: &str) -> Result<i64, EventError> {
         .ok_or_else(|| EventError::Invalid(format!("payload.{key} must be a non-negative integer")))
 }
 
-fn one_of(value: &Value, key: &str, allowed: &[&str]) -> Result<String, EventError> {
-    value
-        .as_str()
-        .filter(|v| allowed.contains(v))
-        .map(str::to_owned)
-        .ok_or_else(|| EventError::Invalid(format!("payload.{key} must be one of {allowed:?}")))
-}
-
-fn capacity(value: &Value) -> Result<Value, EventError> {
+fn parse_capacity(value: &Value) -> Result<CapacityPayload, EventError> {
     let Value::Object(map) = value else {
         return Err(EventError::Invalid(
             "payload.capacity must be an object".to_owned(),
         ));
     };
-    let mut out = Map::new();
     let scope = map
         .get("scope")
         .map(|v| text(v, "capacity.scope", MAX_FIELD_CHARS))
         .transpose()?
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "kitchen".to_owned());
-    out.insert("scope".to_owned(), Value::String(scope));
-    for field in CAPACITY_FIELDS {
-        if let Some(v) = map.get(*field).filter(|v| !v.is_null()) {
-            out.insert((*field).to_owned(), Value::from(integer(v, field)?));
-        }
-    }
-    Ok(Value::Object(out))
+    let opt_int = |field: &str| -> Result<Option<i64>, EventError> {
+        map.get(field)
+            .filter(|v| !v.is_null())
+            .map(|v| integer(v, field))
+            .transpose()
+    };
+    Ok(CapacityPayload {
+        scope,
+        quota_cpu_millis: opt_int("quota_cpu_millis")?,
+        quota_mem_mib: opt_int("quota_mem_mib")?,
+        used_cpu_millis: opt_int("used_cpu_millis")?,
+        used_mem_mib: opt_int("used_mem_mib")?,
+        slots_total: opt_int("slots_total")?,
+        slots_used: opt_int("slots_used")?,
+    })
 }
 
-fn test_cases(value: &Value) -> Result<Value, EventError> {
+fn parse_test_cases(value: &Value) -> Result<Vec<TestCasePayload>, EventError> {
     let Value::Array(items) = value else {
         return Err(EventError::Invalid(
             "payload.test_cases must be an array".to_owned(),
@@ -754,25 +1068,27 @@ fn test_cases(value: &Value) -> Result<Value, EventError> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| EventError::Invalid(format!("test case {name} is required")))
         };
-        let mut case = Map::new();
-        case.insert("suite".to_owned(), Value::String(field("suite")?));
-        case.insert("case_name".to_owned(), Value::String(field("case_name")?));
         let outcome = map
             .get("outcome")
-            .ok_or_else(|| EventError::Invalid("test case outcome is required".to_owned()))?;
-        case.insert(
-            "outcome".to_owned(),
-            Value::String(one_of(outcome, "test_cases.outcome", TEST_OUTCOMES)?),
-        );
-        if let Some(d) = map.get("duration_ms").filter(|v| !v.is_null()) {
-            case.insert(
-                "duration_ms".to_owned(),
-                Value::from(integer(d, "duration_ms")?),
-            );
-        }
-        out.push(Value::Object(case));
+            .ok_or_else(|| EventError::Invalid("test case outcome is required".to_owned()))?
+            .as_str()
+            .and_then(TestCaseOutcome::parse)
+            .ok_or_else(|| {
+                EventError::Invalid("payload.test_cases.outcome must be a valid outcome".to_owned())
+            })?;
+        let duration_ms = map
+            .get("duration_ms")
+            .filter(|v| !v.is_null())
+            .map(|d| integer(d, "duration_ms"))
+            .transpose()?;
+        out.push(TestCasePayload {
+            suite: field("suite")?,
+            case_name: field("case_name")?,
+            outcome,
+            duration_ms,
+        });
     }
-    Ok(Value::Array(out))
+    Ok(out)
 }
 
 const SENSITIVE_KEYS: &[&str] = &[
@@ -932,7 +1248,7 @@ fn sorted_json(value: &Value) -> String {
     }
 }
 
-fn hash_event(event: &ControllerEvent) -> String {
+fn hash_event(event: &ControllerEvent, payload_value: &Value) -> String {
     let identity = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "observer": event.observer.as_str(),
@@ -952,7 +1268,7 @@ fn hash_event(event: &ControllerEvent) -> String {
         "pr_number": event.pr_number,
         "gate": event.gate,
         "source_time_ns": event.source_time_ns,
-        "payload": Value::Object(event.payload.clone()),
+        "payload": payload_value,
     });
     sha256_hex(sorted_json(&identity).as_bytes())
 }
@@ -1241,7 +1557,7 @@ impl AuthorizedBatch {
                 job_observation_stored: matches!(
                     status,
                     AckStatus::Accepted | AckStatus::Duplicate
-                ) && event.payload.contains_key("job_observation"),
+                ) && event.payload.job_observation.is_some(),
             });
         }
         Ok(ack)
@@ -1322,17 +1638,6 @@ async fn record_conflict(
     Ok(())
 }
 
-fn payload_str<'a>(e: &'a ControllerEvent, key: &str) -> Option<&'a str> {
-    e.payload
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-fn payload_i64(e: &ControllerEvent, key: &str) -> Option<i64> {
-    e.payload.get(key).and_then(Value::as_i64)
-}
-
 /// Apply interval, claim, capacity and test-case projections. Returns `false`
 /// when an existing interval or claim belongs to another kitchen/repository.
 async fn project(
@@ -1343,12 +1648,11 @@ async fn project(
     if let (Some(interval_id), false) = (&e.interval_id, e.kind == EventKind::Point) {
         projected &= project_interval(conn, e, interval_id).await?;
     }
-    if let Some(claim_uid) = payload_str(e, "claim_uid") {
+    if let Some(claim_uid) = e.payload.claim_uid() {
         projected &= project_claim(conn, e, claim_uid).await?;
     }
     if projected {
-        if let Some(Value::Object(cap)) = e.payload.get("capacity") {
-            let n = |k: &str| cap.get(k).and_then(Value::as_i64);
+        if let Some(cap) = &e.payload.capacity {
             sqlx::query(
                 "INSERT INTO capacity_samples
                  (event_id, kitchen_id, repo, scope, quota_cpu_millis, quota_mem_mib,
@@ -1359,26 +1663,20 @@ async fn project(
             .bind(&e.event_id)
             .bind(&e.kitchen_id)
             .bind(&e.repo)
-            .bind(
-                cap.get("scope")
-                    .and_then(Value::as_str)
-                    .unwrap_or("kitchen"),
-            )
-            .bind(n("quota_cpu_millis"))
-            .bind(n("quota_mem_mib"))
-            .bind(n("used_cpu_millis"))
-            .bind(n("used_mem_mib"))
-            .bind(n("slots_total"))
-            .bind(n("slots_used"))
+            .bind(&cap.scope)
+            .bind(cap.quota_cpu_millis)
+            .bind(cap.quota_mem_mib)
+            .bind(cap.used_cpu_millis)
+            .bind(cap.used_mem_mib)
+            .bind(cap.slots_total)
+            .bind(cap.slots_used)
             .bind(e.source_time_ns)
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
         }
-        if let (Some(Value::Array(cases)), Some(run_id)) = (e.payload.get("test_cases"), &e.run_id)
-        {
+        if let (Some(cases), Some(run_id)) = (&e.payload.test_cases, &e.run_id) {
             for case in cases {
-                let s = |k: &str| case.get(k).and_then(Value::as_str).unwrap_or_default();
                 sqlx::query(
                     "INSERT INTO test_case_results
                      (kitchen_id, repo, run_id, attempt, interval_id, suite, case_name, outcome,
@@ -1397,10 +1695,10 @@ async fn project(
                 .bind(run_id)
                 .bind(e.attempt.unwrap_or(0))
                 .bind(&e.interval_id)
-                .bind(s("suite"))
-                .bind(s("case_name"))
-                .bind(s("outcome"))
-                .bind(case.get("duration_ms").and_then(Value::as_i64))
+                .bind(&case.suite)
+                .bind(&case.case_name)
+                .bind(case.outcome.as_str())
+                .bind(case.duration_ms)
                 .bind(e.source_time_ns)
                 .execute(&mut *conn)
                 .await
@@ -1416,17 +1714,21 @@ async fn project_interval(
     e: &ControllerEvent,
     interval_id: &str,
 ) -> Result<bool, order_up_core::OrderUpError> {
+    let payload = &e.payload;
     let terminal = e.kind == EventKind::End;
     let rank: i64 = if terminal {
         20
-    } else if payload_str(e, "status") == Some("queued") {
+    } else if payload.status == Some(IntervalStatus::Queued) {
         0
     } else {
         10
     };
-    let explicit_kind = payload_str(e, "interval_kind");
+    let explicit_kind = payload.interval_kind.map(IntervalKind::as_str);
     let kind = explicit_kind.unwrap_or(e.observer.default_interval_kind());
-    let runtime = payload_str(e, "runtime").unwrap_or("local");
+    let runtime = payload
+        .runtime
+        .map(EventRuntime::as_str)
+        .unwrap_or(EventRuntime::Local.as_str());
     let finished = terminal.then_some(e.source_time_ns);
     let res = sqlx::query(
         "INSERT INTO execution_intervals
@@ -1499,32 +1801,32 @@ async fn project_interval(
     .bind(e.attempt)
     .bind(kind)
     .bind(runtime)
-    .bind(payload_str(e, "worker"))
-    .bind(payload_str(e, "claim_name"))
-    .bind(payload_str(e, "claim_uid"))
-    .bind(payload_str(e, "slot"))
-    .bind(payload_str(e, "agent"))
-    .bind(payload_str(e, "provider"))
-    .bind(payload_str(e, "model"))
-    .bind(payload_str(e, "role"))
-    .bind(payload_str(e, "stage"))
-    .bind(payload_str(e, "queue_reason"))
-    .bind(payload_i64(e, "requested_cpu_millis"))
-    .bind(payload_i64(e, "requested_mem_mib"))
-    .bind(payload_i64(e, "measured_cpu_millis"))
-    .bind(payload_i64(e, "measured_mem_mib"))
+    .bind(payload.worker())
+    .bind(payload.claim_name())
+    .bind(payload.claim_uid())
+    .bind(payload.slot())
+    .bind(payload.agent())
+    .bind(payload.provider())
+    .bind(payload.model())
+    .bind(payload.role())
+    .bind(payload.stage())
+    .bind(payload.queue_reason())
+    .bind(payload.requested_cpu_millis)
+    .bind(payload.requested_mem_mib)
+    .bind(payload.measured_cpu_millis)
+    .bind(payload.measured_mem_mib)
     .bind(e.source_time_ns)
     .bind(finished)
-    .bind(terminal.then(|| payload_str(e, "end_reason")).flatten())
-    .bind(terminal.then(|| payload_str(e, "failure_category")).flatten())
+    .bind(terminal.then(|| payload.end_reason()).flatten())
+    .bind(terminal.then(|| payload.failure_category()).flatten())
     .bind(rank)
     .bind(explicit_kind.is_some())
-    .bind(payload_str(e, "runtime").is_some())
-    .bind(payload_str(e, "node_name"))
+    .bind(payload.runtime.is_some())
+    .bind(payload.node_name())
     .bind(
         matches!(e.observer, Observer::Verifier | Observer::Controller)
             && e.kind == EventKind::Heartbeat
-            && payload_str(e, "status").is_some(),
+            && payload.status.is_some(),
     )
     .execute(conn)
     .await
@@ -1537,6 +1839,7 @@ async fn project_claim(
     e: &ControllerEvent,
     claim_uid: &str,
 ) -> Result<bool, order_up_core::OrderUpError> {
+    let payload = &e.payload;
     let res = sqlx::query(
         "INSERT INTO worker_claims
          (claim_uid, claim_name, kitchen_id, repo, run_id, attempt, interval_id, worker, slot,
@@ -1562,19 +1865,19 @@ async fn project_claim(
            AND (worker_claims.run_id IS NULL OR worker_claims.run_id = excluded.run_id)",
     )
     .bind(claim_uid)
-    .bind(payload_str(e, "claim_name"))
+    .bind(payload.claim_name())
     .bind(&e.kitchen_id)
     .bind(&e.repo)
     .bind(&e.run_id)
     .bind(e.attempt)
     .bind(&e.interval_id)
-    .bind(payload_str(e, "worker"))
-    .bind(payload_str(e, "slot"))
-    .bind(payload_i64(e, "lease_expires_at_ns"))
+    .bind(payload.worker())
+    .bind(payload.slot())
+    .bind(payload.lease_expires_at_ns)
     .bind(e.source_time_ns)
     .bind(e.source_time_ns)
     .bind((e.kind == EventKind::End).then_some(e.source_time_ns))
-    .bind(payload_str(e, "node_name"))
+    .bind(payload.node_name())
     .execute(conn)
     .await
     .map_err(db_err)?;
@@ -2125,10 +2428,96 @@ mod tests {
         })))
         .unwrap();
         let p = &events[0].payload;
-        assert!(!p.contains_key("env") && !p.contains_key("prompt") && !p.contains_key("logs"));
-        assert_eq!(p["worker"], "pod-a");
-        assert_eq!(p["message"], "failed with API_KEY=[REDACTED]");
+        let json_val: Value = serde_json::from_str(&events[0].payload_json).unwrap();
+        let obj = json_val.as_object().unwrap();
+        assert!(
+            !obj.contains_key("env") && !obj.contains_key("prompt") && !obj.contains_key("logs")
+        );
+        assert_eq!(p.worker(), Some("pod-a"));
+        assert_eq!(p.message.as_deref(), Some("failed with API_KEY=[REDACTED]"));
+        assert_eq!(p.interval_kind, Some(IntervalKind::Verify));
         assert!(!events[0].payload_json.contains("sk-live"));
+    }
+
+    #[test]
+    fn typed_controller_event_payload_decodes_nested_structures_and_rejects_invalid_values() {
+        let events = decode(event(serde_json::json!({
+            "observer": "verifier",
+            "run_id": "run-7",
+            "payload": {
+                "runtime": "remote",
+                "status": "queued",
+                "interval_kind": "verify",
+                "worker": "pod-1",
+                "node_name": "node-a",
+                "exit_code": -15,
+                "capacity": {
+                    "scope": "cluster",
+                    "quota_cpu_millis": 8000,
+                    "slots_total": 4
+                },
+                "test_cases": [
+                    {
+                        "suite": "unit",
+                        "case_name": "parses_payload",
+                        "outcome": "passed",
+                        "duration_ms": 12
+                    }
+                ],
+                "ignored_secret": "drop-me"
+            }
+        })))
+        .unwrap();
+        let p = events[0].payload();
+        assert_eq!(p.runtime, Some(EventRuntime::Remote));
+        assert_eq!(p.status, Some(IntervalStatus::Queued));
+        assert_eq!(p.interval_kind, Some(IntervalKind::Verify));
+        assert_eq!(p.worker(), Some("pod-1"));
+        assert_eq!(p.node_name(), Some("node-a"));
+        assert_eq!(p.exit_code, Some(-15));
+        assert_eq!(
+            p.capacity,
+            Some(CapacityPayload {
+                scope: "cluster".to_owned(),
+                quota_cpu_millis: Some(8000),
+                quota_mem_mib: None,
+                used_cpu_millis: None,
+                used_mem_mib: None,
+                slots_total: Some(4),
+                slots_used: None,
+            })
+        );
+        assert_eq!(
+            p.test_cases,
+            Some(vec![TestCasePayload {
+                suite: "unit".to_owned(),
+                case_name: "parses_payload".to_owned(),
+                outcome: TestCaseOutcome::Passed,
+                duration_ms: Some(12),
+            }])
+        );
+        let wire: Value = serde_json::from_str(&events[0].payload_json).unwrap();
+        assert!(wire.get("ignored_secret").is_none());
+        assert_eq!(wire["runtime"], "remote");
+        assert_eq!(wire["capacity"]["scope"], "cluster");
+        assert!(wire["capacity"].get("used_mem_mib").is_none());
+        assert_eq!(wire["test_cases"][0]["outcome"], "passed");
+
+        // Reject invalid enum values, negative non-exit_code integers, and unauthorized observers.
+        for bad in [
+            serde_json::json!({"payload": {"interval_kind": "bogus"}}),
+            serde_json::json!({"payload": {"runtime": "cloud"}}),
+            serde_json::json!({"payload": {"status": "running"}}),
+            serde_json::json!({"payload": {"measured_mem_mib": -1}}),
+            serde_json::json!({"observer": "agent", "payload": {"capacity": {"slots_total": 1}}}),
+            serde_json::json!({"observer": "gate", "run_id": "run-7", "payload": {"test_cases": [{"suite": "s", "case_name": "c", "outcome": "passed"}]}}),
+            serde_json::json!({"observer": "verifier", "run_id": "run-7", "payload": {"test_cases": [{"suite": "s", "case_name": "c", "outcome": "unknown"}]}}),
+        ] {
+            assert!(
+                matches!(decode(event(bad.clone())), Err(EventError::Invalid(_))),
+                "expected invalid payload rejection for {bad}"
+            );
+        }
     }
 
     #[test]

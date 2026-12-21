@@ -164,7 +164,7 @@ pub fn build_signals(
             issue_ref: stale.issue_ref.clone(),
             title: stale.title.clone(),
             reason: Some("Gate unit stopped; clears at next admission".to_owned()),
-            age_minutes: stale.minutes,
+            age_minutes: stale.minutes(),
             paseo_url: stale.paseo_url.clone(),
             paseo_app_url: stale.paseo_app_url.clone(),
         });

@@ -114,6 +114,131 @@ pub struct WorkUnit {
     pub paseo_app_url: Option<String>,
 }
 
+/// Live state for a running gate claim.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunningGateItem {
+    /// Minutes since admission.
+    pub minutes: Option<f64>,
+    /// Minutes waited in queue before admission.
+    pub queued_minutes: Option<f64>,
+    /// Live memory use of the owner and its bound units.
+    pub memory_gb: Option<f64>,
+}
+
+/// Queue state for a waiting gate ticket.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WaitingGateItem {
+    /// Minutes since it queued (also serialized as `queued_minutes`).
+    pub minutes: Option<f64>,
+    /// The waiter's latest recorded reason.
+    pub reason: Option<String>,
+    /// 1-based FIFO admission queue position.
+    pub queue_position: Option<usize>,
+    /// Concise, non-contradictory explanation ready for web and Paseo displays.
+    pub display_reason: Option<String>,
+}
+
+/// Lifecycle state for one gate [`Item`], separating running-only and waiting-only fields.
+///
+/// Serializes flat into the parent [`Item`] JSON object with the exact 7 legacy keys
+/// (`minutes`, `queued_minutes`, `memory_gb`, `reason`, `queue_position`,
+/// `display_reason`, `was_running`) for full board UI/SSE wire compatibility.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateItemState {
+    Running(RunningGateItem),
+    Waiting(WaitingGateItem),
+}
+
+impl GateItemState {
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running(_))
+    }
+
+    pub fn minutes(&self) -> Option<f64> {
+        match self {
+            Self::Running(r) => r.minutes,
+            Self::Waiting(w) => w.minutes,
+        }
+    }
+
+    pub fn queued_minutes(&self) -> Option<f64> {
+        match self {
+            Self::Running(r) => r.queued_minutes,
+            Self::Waiting(w) => w.minutes,
+        }
+    }
+
+    pub fn memory_gb(&self) -> Option<f64> {
+        match self {
+            Self::Running(r) => r.memory_gb,
+            Self::Waiting(_) => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Running(_) => None,
+            Self::Waiting(w) => w.reason.as_deref(),
+        }
+    }
+
+    pub fn queue_position(&self) -> Option<usize> {
+        match self {
+            Self::Running(_) => None,
+            Self::Waiting(w) => w.queue_position,
+        }
+    }
+
+    pub fn display_reason(&self) -> Option<&str> {
+        match self {
+            Self::Running(_) => None,
+            Self::Waiting(w) => w.display_reason.as_deref(),
+        }
+    }
+
+    pub fn as_running_mut(&mut self) -> Option<&mut RunningGateItem> {
+        match self {
+            Self::Running(r) => Some(r),
+            Self::Waiting(_) => None,
+        }
+    }
+
+    pub fn as_waiting_mut(&mut self) -> Option<&mut WaitingGateItem> {
+        match self {
+            Self::Running(_) => None,
+            Self::Waiting(w) => Some(w),
+        }
+    }
+}
+
+impl Serialize for GateItemState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("GateItemState", 7)?;
+        match self {
+            Self::Running(r) => {
+                s.serialize_field("minutes", &r.minutes)?;
+                s.serialize_field("queued_minutes", &r.queued_minutes)?;
+                s.serialize_field("memory_gb", &r.memory_gb)?;
+                s.serialize_field("reason", &None::<&str>)?;
+                s.serialize_field("queue_position", &None::<usize>)?;
+                s.serialize_field("display_reason", &None::<&str>)?;
+                s.serialize_field("was_running", &true)?;
+            }
+            Self::Waiting(w) => {
+                s.serialize_field("minutes", &w.minutes)?;
+                s.serialize_field("queued_minutes", &w.minutes)?;
+                s.serialize_field("memory_gb", &None::<f64>)?;
+                s.serialize_field("reason", &w.reason)?;
+                s.serialize_field("queue_position", &w.queue_position)?;
+                s.serialize_field("display_reason", &w.display_reason)?;
+                s.serialize_field("was_running", &false)?;
+            }
+        }
+        s.end()
+    }
+}
+
 /// One gate, running or waiting.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Item {
@@ -140,24 +265,42 @@ pub struct Item {
     pub attention_reason: Option<String>,
     pub run: Option<String>,
     pub owner: Option<String>,
-    /// Running: minutes since admission. Waiting: minutes since it queued.
-    pub minutes: Option<f64>,
-    /// Running: minutes waited in queue before admission. Waiting: minutes waited so far.
-    pub queued_minutes: Option<f64>,
-    /// Running only: the live memory use of the owner and its bound units.
-    pub memory_gb: Option<f64>,
-    /// Waiting only: the waiter's latest recorded reason.
-    pub reason: Option<String>,
-    /// Waiting only: 1-based FIFO admission queue position.
-    pub queue_position: Option<usize>,
-    /// Waiting only: concise, non-contradictory explanation ready for web and Paseo displays.
-    pub display_reason: Option<String>,
-    /// True when the ledger record was a running claim (vs a waiting ticket).
-    pub was_running: bool,
+    #[serde(flatten)]
+    pub state: GateItemState,
     /// The owner unit is no longer active; lab-gate removes the record at the next admission.
     pub stale: bool,
     /// The caller's admissions in this piece of work, when it has more than one.
     pub phases: Vec<Phase>,
+}
+
+impl Item {
+    pub fn is_running(&self) -> bool {
+        self.state.is_running()
+    }
+
+    pub fn minutes(&self) -> Option<f64> {
+        self.state.minutes()
+    }
+
+    pub fn queued_minutes(&self) -> Option<f64> {
+        self.state.queued_minutes()
+    }
+
+    pub fn memory_gb(&self) -> Option<f64> {
+        self.state.memory_gb()
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.state.reason()
+    }
+
+    pub fn queue_position(&self) -> Option<usize> {
+        self.state.queue_position()
+    }
+
+    pub fn display_reason(&self) -> Option<&str> {
+        self.state.display_reason()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -330,17 +473,20 @@ pub fn build(
         let mut item = item(&entry.record, default_priority, now, running);
         if let Some(owner) = &entry.record.owner {
             item.stale = live.states.get(owner).is_some_and(|state| !state.active);
-            if running {
-                item.memory_gb = live.memory_gb.get(owner).copied();
-                if item.queued_minutes.is_none() {
-                    item.queued_minutes =
-                        history.queued_minutes_for_owner(owner, entry.record.admitted_at);
+            match &mut item.state {
+                GateItemState::Running(run_state) => {
+                    run_state.memory_gb = live.memory_gb.get(owner).copied();
+                    if run_state.queued_minutes.is_none() {
+                        run_state.queued_minutes =
+                            history.queued_minutes_for_owner(owner, entry.record.admitted_at);
+                    }
                 }
-            } else {
-                item.reason = history
-                    .reasons
-                    .get(owner.as_str())
-                    .map(|reason| reason.to_string());
+                GateItemState::Waiting(wait_state) => {
+                    wait_state.reason = history
+                        .reasons
+                        .get(owner.as_str())
+                        .map(|reason| reason.to_string());
+                }
             }
             item.phases = history.phases(owner, &entry.record, now);
         }
@@ -505,7 +651,7 @@ pub fn build(
         .count();
     let queue_oldest_minutes = waiting
         .iter()
-        .filter_map(|item| item.minutes)
+        .filter_map(|item| item.minutes())
         .reduce(f64::max);
     let witness_alerts =
         compute_witness_alerts(&history, live, &gate_agent_ids, now, base_url, server_id);
@@ -669,10 +815,13 @@ fn annotate_waiting_queue(
 ) {
     let head_is_exclusive = waiting.first().is_some_and(|item| item.lane == "exclusive");
     for (index, item) in waiting.iter_mut().enumerate() {
-        item.queue_position = Some(index + 1);
-        item.display_reason = if index == 0 {
+        let Some(wait) = item.state.as_waiting_mut() else {
+            continue;
+        };
+        wait.queue_position = Some(index + 1);
+        wait.display_reason = if index == 0 {
             if gate_blocked {
-                match (item.reason.as_deref(), next_wait_summary) {
+                match (wait.reason.as_deref(), next_wait_summary) {
                     (Some(reason), Some(summary)) if !is_generic_head_wait_reason(reason) => {
                         if reason.eq_ignore_ascii_case(summary) {
                             Some(summary.to_string())
@@ -685,10 +834,10 @@ fn annotate_waiting_queue(
                     (None, None) => None,
                 }
             } else {
-                item.reason.clone()
+                wait.reason.clone()
             }
         } else {
-            match item.reason.as_deref() {
+            match wait.reason.as_deref() {
                 Some(reason) if reason != GENERIC_OLDER_WAIT => Some(reason.to_string()),
                 _ if head_is_exclusive => Some("Behind #1 (whole-builder gate)".to_string()),
                 _ => Some("Behind #1 in admission order".to_string()),
@@ -1246,8 +1395,8 @@ fn build_work_units(
             .collect();
 
         let minutes = run_gate
-            .and_then(|gate| gate.minutes)
-            .or_else(|| wait_gate.and_then(|(_, gate)| gate.minutes))
+            .and_then(|gate| gate.minutes())
+            .or_else(|| wait_gate.and_then(|(_, gate)| gate.minutes()))
             .or_else(|| work_agents.iter().find_map(|agent| agent.activity_minutes));
         let phases = run_gate
             .map(|gate| gate.phases.clone())
@@ -1284,7 +1433,7 @@ fn build_work_units(
                 .map(|gate| gate.lane.clone())
                 .or_else(|| wait_gate.map(|(_, gate)| gate.lane.clone())),
             queue_position: wait_gate.map(|(pos, _)| pos),
-            wait_reason: wait_gate.and_then(|(_, gate)| gate.reason.clone()),
+            wait_reason: wait_gate.and_then(|(_, gate)| gate.reason().map(str::to_string)),
             phases,
             paseo_url,
             paseo_app_url,
@@ -1302,7 +1451,7 @@ fn build_work_units(
             signal: SignalState::Moving,
             attention_reason: None,
             kitchen_run: gate.run.clone(),
-            minutes: gate.minutes,
+            minutes: gate.minutes(),
             agents: Vec::new(),
             gate_lane: Some(gate.lane.clone()),
             queue_position: None,
@@ -1323,11 +1472,11 @@ fn build_work_units(
             signal: SignalState::Waiting,
             attention_reason: None,
             kitchen_run: gate.run.clone(),
-            minutes: gate.minutes,
+            minutes: gate.minutes(),
             agents: Vec::new(),
             gate_lane: Some(gate.lane.clone()),
             queue_position: Some(pos),
-            wait_reason: gate.reason.clone(),
+            wait_reason: gate.reason().map(str::to_string),
             phases: gate.phases.clone(),
             paseo_url: gate.paseo_url.clone(),
             paseo_app_url: gate.paseo_app_url.clone(),
@@ -1356,19 +1505,29 @@ fn build_work_units(
 }
 
 fn item(record: &Record, default_priority: i64, now: f64, running: bool) -> Item {
-    let since = if running {
-        record.admitted_at
-    } else {
-        record.queued_at
-    };
-    let minutes = since.map(|since| ((now - since) / 60.0).max(0.0));
-    let queued_minutes = if running {
-        match (record.queued_at, record.admitted_at) {
+    let state = if running {
+        let minutes = record
+            .admitted_at
+            .map(|since| ((now - since) / 60.0).max(0.0));
+        let queued_minutes = match (record.queued_at, record.admitted_at) {
             (Some(q), Some(a)) => Some(((a - q) / 60.0).max(0.0)),
             _ => None,
-        }
+        };
+        GateItemState::Running(RunningGateItem {
+            minutes,
+            queued_minutes,
+            memory_gb: None,
+        })
     } else {
-        minutes
+        let minutes = record
+            .queued_at
+            .map(|since| ((now - since) / 60.0).max(0.0));
+        GateItemState::Waiting(WaitingGateItem {
+            minutes,
+            reason: None,
+            queue_position: None,
+            display_reason: None,
+        })
     };
     let resolved_title = gate_title(
         record.label.as_deref(),
@@ -1417,13 +1576,7 @@ fn item(record: &Record, default_priority: i64, now: f64, running: bool) -> Item
         attention_reason: None,
         run: record.order_up_run.as_ref().map(text),
         owner: record.owner.clone(),
-        minutes,
-        queued_minutes,
-        memory_gb: None,
-        reason: None,
-        queue_position: None,
-        display_reason: None,
-        was_running: running,
+        state,
         stale: false,
         phases: Vec::new(),
     }
@@ -2099,8 +2252,8 @@ mod tests {
         };
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "tests");
-        assert_eq!(items[0].minutes, Some(10.0));
-        assert_eq!(items[0].memory_gb, Some(21.5));
+        assert_eq!(items[0].minutes(), Some(10.0));
+        assert_eq!(items[0].memory_gb(), Some(21.5));
         assert_eq!(
             (board.pool_gb, board.pool_jobs, board.running_count),
             (27, 24, 1)
@@ -2225,10 +2378,10 @@ mod tests {
         };
         let board = build(&ledger, &events, &live, HOST, 0, NOW);
         assert_eq!(
-            board.waiting[0].reason.as_deref(),
+            board.waiting[0].reason(),
             Some("An older gate request is waiting for capacity")
         );
-        assert_eq!(board.waiting[0].minutes, Some(2.0));
+        assert_eq!(board.waiting[0].minutes(), Some(2.0));
         assert!(!board.waiting[0].stale);
         // A dead waiter no longer waits: it is listed apart and not counted.
         assert_eq!((board.waiting.len(), board.waiting_count), (1, 1));
@@ -3093,14 +3246,14 @@ mod tests {
         assert_eq!(board.coding[0].agents[0].id, "agent-companion");
         assert_eq!(board.coding[0].kitchen_run.as_deref(), Some("run-42"));
         // Queue positions & clean non-contradictory display_reason.
-        assert_eq!(board.waiting[0].queue_position, Some(1));
+        assert_eq!(board.waiting[0].queue_position(), Some(1));
         assert_eq!(
-            board.waiting[0].display_reason.as_deref(),
+            board.waiting[0].display_reason(),
             Some("Draining for #1 (acme/worker) — needs whole builder")
         );
-        assert_eq!(board.waiting[1].queue_position, Some(2));
+        assert_eq!(board.waiting[1].queue_position(), Some(2));
         assert_eq!(
-            board.waiting[1].display_reason.as_deref(),
+            board.waiting[1].display_reason(),
             Some("Behind #1 (whole-builder gate)")
         );
         // Repeat failures & enriched recent gates.
@@ -3189,8 +3342,8 @@ mod tests {
             panic!("expected shared layout");
         };
         let running = slots[0].as_ref().expect("slot 0 occupied");
-        assert_eq!(running.minutes, Some(3.0));
-        assert_eq!(running.queued_minutes, Some(2.0));
+        assert_eq!(running.minutes(), Some(3.0));
+        assert_eq!(running.queued_minutes(), Some(2.0));
         assert_eq!(running.phases.len(), 2);
         assert_eq!(running.phases[0].title, "format");
         assert_eq!(running.phases[0].queued_minutes, Some(1.0));
@@ -3300,7 +3453,7 @@ mod tests {
         let Layout::Shared { slots, .. } = &board.layout else {
             panic!("expected shared layout");
         };
-        assert_eq!(slots[0].as_ref().unwrap().queued_minutes, None);
+        assert_eq!(slots[0].as_ref().unwrap().queued_minutes(), None);
         assert_eq!(board.waiting[0].phases.len(), 2);
         assert_eq!(board.waiting[0].phases[1].state, PhaseState::Waiting);
         assert_eq!(board.waiting[0].phases[1].queued_minutes, Some(2.0));
@@ -3745,5 +3898,60 @@ mod tests {
             stale.capacity.as_ref().unwrap().verdict,
             CapacityVerdict::Stale { .. }
         ));
+    }
+
+    #[test]
+    fn gate_item_state_preserves_flat_board_ui_json_wire_format() {
+        let ledger = Ledger {
+            claims: vec![entry(
+                "claim-1.json",
+                Record {
+                    queued_at: Some(NOW - 300.0),
+                    ..running("lab-gate-run.service", "ordinary", 8.0, 4, NOW - 180.0)
+                },
+            )],
+            tickets: vec![entry(
+                "ticket-1.json",
+                Record {
+                    project: Some("example/demo".into()),
+                    lane: Some("exclusive".into()),
+                    priority: Some(50),
+                    owner: Some("lab-gate-wait.service".into()),
+                    queued_at: Some(NOW - 120.0),
+                    ..Record::default()
+                },
+            )],
+            ..Ledger::default()
+        };
+        let events = vec![Event {
+            reason: Some(GENERIC_OLDER_WAIT.into()),
+            ..event("waiting", NOW - 60.0, "lab-gate-wait.service")
+        }];
+        let live = Live {
+            memory_gb: HashMap::from([("lab-gate-run.service".to_string(), 4.5)]),
+            ..Live::default()
+        };
+        let board = build(&ledger, &events, &live, HOST, 50, NOW);
+        let wire = serde_json::to_value(&board).unwrap();
+
+        let running_json = &wire["layout"]["slots"][0];
+        assert_eq!(running_json["was_running"], true);
+        assert_eq!(running_json["minutes"], 3.0);
+        assert_eq!(running_json["queued_minutes"], 2.0);
+        assert_eq!(running_json["memory_gb"], 4.5);
+        assert_eq!(running_json["reason"], Value::Null);
+        assert_eq!(running_json["queue_position"], Value::Null);
+        assert_eq!(running_json["display_reason"], Value::Null);
+        assert!(running_json.get("state").is_none());
+
+        let waiting_json = &wire["waiting"][0];
+        assert_eq!(waiting_json["was_running"], false);
+        assert_eq!(waiting_json["minutes"], 2.0);
+        assert_eq!(waiting_json["queued_minutes"], 2.0);
+        assert_eq!(waiting_json["memory_gb"], Value::Null);
+        assert_eq!(waiting_json["reason"], GENERIC_OLDER_WAIT);
+        assert_eq!(waiting_json["queue_position"], 1);
+        assert!(waiting_json["display_reason"].is_string());
+        assert!(waiting_json.get("state").is_none());
     }
 }
