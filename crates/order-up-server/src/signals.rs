@@ -42,7 +42,7 @@ pub struct OpenOfferSignal {
 /// One live builder or coding-agent Andon signal surfaced alongside controller runs.
 #[derive(Debug, Clone, Serialize)]
 pub struct BuilderSignalItem {
-    pub severity: String,
+    pub severity: SignalState,
     pub station: String,
     pub project: Option<String>,
     #[serde(rename = "issueRef")]
@@ -85,7 +85,7 @@ pub struct SignalsSnapshot {
     #[serde(rename = "builderStaleCount")]
     pub builder_stale_count: usize,
     #[serde(rename = "builderGateSignal")]
-    pub builder_gate_signal: String,
+    pub builder_gate_signal: SignalState,
     #[serde(rename = "paseoMemoryGb")]
     pub paseo_memory_gb: Option<f64>,
     #[serde(rename = "paseoMemoryMaxGb")]
@@ -100,7 +100,7 @@ pub struct SignalsSnapshot {
     pub total_signals: usize,
 }
 
-fn gate_signal_label(sig: SignalState) -> &'static str {
+pub(crate) fn signal_state_label(sig: SignalState) -> &'static str {
     match sig {
         SignalState::Stopped => "stopped",
         SignalState::Decision => "decision",
@@ -144,7 +144,7 @@ pub fn build_signals(
     for unit in &board.work_units {
         if matches!(unit.signal, SignalState::Stopped | SignalState::Decision) {
             builder_signals.push(BuilderSignalItem {
-                severity: gate_signal_label(unit.signal).to_owned(),
+                severity: unit.signal,
                 station: unit.station.clone(),
                 project: unit.project.clone().or_else(|| unit.place.clone()),
                 issue_ref: unit.issue_ref.clone(),
@@ -158,7 +158,7 @@ pub fn build_signals(
     }
     for stale in &board.stale {
         builder_signals.push(BuilderSignalItem {
-            severity: "stopped".to_owned(),
+            severity: SignalState::Stopped,
             station: "stale gate".to_owned(),
             project: Some(stale.project.clone()),
             issue_ref: stale.issue_ref.clone(),
@@ -207,7 +207,7 @@ pub fn build_signals(
         builder_running: board.running_count,
         builder_waiting: board.waiting_count,
         builder_stale_count: board.stale.len(),
-        builder_gate_signal: gate_signal_label(board.gate_signal).to_owned(),
+        builder_gate_signal: board.gate_signal,
         paseo_memory_gb: board.paseo_memory_gb,
         paseo_memory_max_gb: board.paseo_memory_max_gb,
         agents_memory_gb: board.agents_memory_gb,
@@ -246,4 +246,52 @@ pub async fn collect_signals(state: &AppState) -> order_up_core::Result<SignalsS
         assessments,
         &nightly,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_serialize_signal_state_enum_directly() {
+        let item = BuilderSignalItem {
+            severity: SignalState::Decision,
+            station: "gate".to_owned(),
+            project: Some("org/repo".to_owned()),
+            issue_ref: Some("LAB-1".to_owned()),
+            title: "Waiting".to_owned(),
+            reason: None,
+            age_minutes: Some(5.0),
+            paseo_url: None,
+            paseo_app_url: None,
+        };
+        let encoded = serde_json::to_value(&item).unwrap();
+        assert_eq!(encoded["severity"], "decision");
+
+        let snap = SignalsSnapshot {
+            observed: "2026-12-21T12:00:00Z".to_owned(),
+            hold: None,
+            needs_call_runs: Vec::new(),
+            open_offers: Vec::new(),
+            builder_signals: vec![item],
+            nightly_signals: Vec::new(),
+            builder_errors: 0,
+            builder_attention: 1,
+            builder_gate_full: false,
+            builder_gate_blocked: false,
+            builder_running: 1,
+            builder_waiting: 0,
+            builder_stale_count: 0,
+            builder_gate_signal: SignalState::Moving,
+            paseo_memory_gb: None,
+            paseo_memory_max_gb: None,
+            agents_memory_gb: None,
+            agents_memory_max_gb: None,
+            forecast_assessments: Vec::new(),
+            total_signals: 1,
+        };
+        let encoded_snap = serde_json::to_value(&snap).unwrap();
+        assert_eq!(encoded_snap["builderGateSignal"], "moving");
+        assert_eq!(encoded_snap["builderSignals"][0]["severity"], "decision");
+    }
 }

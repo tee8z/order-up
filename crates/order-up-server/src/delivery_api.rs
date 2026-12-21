@@ -9,7 +9,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use order_up_core::delivery::canonical_pr_url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -17,22 +17,102 @@ use time::OffsetDateTime;
 use crate::actor::Actor;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
-pub struct DeliveryRequest {
-    pub kind: String,
-    #[serde(rename = "issueId")]
+/// Optional status override carried by a delivery request (`"unknown"`, `"done"`, `"active"`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Unknown,
+    Done,
+    Active,
+    Blocked,
+    Waiting,
+    Stopped,
+    Decision,
+    Queued,
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl DeliveryStatus {
+    pub fn into_label(self) -> String {
+        match self {
+            Self::Unknown => "unknown".to_owned(),
+            Self::Done => "done".to_owned(),
+            Self::Active => "active".to_owned(),
+            Self::Blocked => "blocked".to_owned(),
+            Self::Waiting => "waiting".to_owned(),
+            Self::Stopped => "stopped".to_owned(),
+            Self::Decision => "decision".to_owned(),
+            Self::Queued => "queued".to_owned(),
+            Self::Other(raw) => raw,
+        }
+    }
+}
+
+/// Request payload for `kind = "inbox"` delivery timing queries.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct InboxDeliveryRequest {
+    #[serde(rename = "issueId", default)]
     pub issue_id: Option<i64>,
+    #[serde(default)]
+    pub status: Option<DeliveryStatus>,
+}
+
+/// Request payload for board-scoped (`plan` | `stream` | `item`) delivery timing queries.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ScopedDeliveryRequest {
     #[serde(default)]
     pub items: Vec<DeliveryItemInput>,
     #[serde(default)]
-    pub status: Option<String>,
-    #[serde(rename = "asOf")]
+    pub status: Option<DeliveryStatus>,
+}
+
+/// Wrapped enum discriminating `POST /api/v1/delivery` query scopes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryRequestKind {
+    Inbox(InboxDeliveryRequest),
+    Plan(ScopedDeliveryRequest),
+    Stream(ScopedDeliveryRequest),
+    Item(ScopedDeliveryRequest),
+}
+
+impl DeliveryRequestKind {
+    pub fn status(&self) -> Option<&DeliveryStatus> {
+        match self {
+            Self::Inbox(req) => req.status.as_ref(),
+            Self::Plan(req) | Self::Stream(req) | Self::Item(req) => req.status.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DeliveryRequest {
+    #[serde(flatten)]
+    pub kind: DeliveryRequestKind,
+    #[serde(rename = "asOf", default)]
     pub as_of: Option<f64>,
     #[serde(default)]
     pub stale: bool,
 }
 
-#[derive(Debug, Deserialize)]
+/// Typed GitHub pull-request timing metadata attached to a [`DeliveryItemInput`]
+/// (matching `plugin/shared/delivery.ts::pullTiming`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct DeliveryPullMeta {
+    #[serde(default)]
+    pub opened: Option<f64>,
+    #[serde(default)]
+    pub closed: Option<f64>,
+    #[serde(default)]
+    pub merged: Option<f64>,
+    #[serde(default)]
+    pub observed: Option<f64>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DeliveryItemInput {
     #[serde(rename = "ref")]
     pub issue_ref: String,
@@ -43,7 +123,7 @@ pub struct DeliveryItemInput {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
-    pub pull: Option<Value>,
+    pub pull: Option<DeliveryPullMeta>,
 }
 
 fn parse_stamp(raw: &str) -> Option<f64> {
@@ -88,40 +168,46 @@ pub async fn delivery_times(
         );
     }
 
-    if req.kind == "inbox" {
-        if let Some(issue_id) = req.issue_id {
-            match state.db.all_runs().await {
-                Ok(all) => {
-                    for run in all.into_iter().filter(|r| r.issue_id == issue_id) {
-                        issue_refs.insert(run.identifier);
-                        if let Some(pr) = run.pr_url.as_deref().and_then(canonical_pr_url) {
-                            extra_pr_urls.insert(pr);
+    let requested_status = req.kind.status().cloned();
+    match &req.kind {
+        DeliveryRequestKind::Inbox(inbox) => {
+            if let Some(issue_id) = inbox.issue_id {
+                match state.db.all_runs().await {
+                    Ok(all) => {
+                        for run in all.into_iter().filter(|r| r.issue_id == issue_id) {
+                            issue_refs.insert(run.identifier);
+                            if let Some(pr) = run.pr_url.as_deref().and_then(canonical_pr_url) {
+                                extra_pr_urls.insert(pr);
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    state.metrics.inc_errors();
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(header::CACHE_CONTROL, "no-store")],
-                        Json(json!({ "error": err.to_string() })),
-                    )
-                        .into_response();
+                    Err(err) => {
+                        state.metrics.inc_errors();
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [(header::CACHE_CONTROL, "no-store")],
+                            Json(json!({ "error": err.to_string() })),
+                        )
+                            .into_response();
+                    }
                 }
             }
         }
-    } else {
-        for item in &req.items {
-            if !item.issue_ref.is_empty() {
-                issue_refs.insert(item.issue_ref.clone());
-            }
-            for link in &item.links {
-                if let Some(u) = canonical_pr_url(link) {
+        DeliveryRequestKind::Plan(scoped)
+        | DeliveryRequestKind::Stream(scoped)
+        | DeliveryRequestKind::Item(scoped) => {
+            for item in &scoped.items {
+                if !item.issue_ref.is_empty() {
+                    issue_refs.insert(item.issue_ref.clone());
+                }
+                for link in &item.links {
+                    if let Some(u) = canonical_pr_url(link) {
+                        extra_pr_urls.insert(u);
+                    }
+                }
+                if let Some(u) = item.url.as_deref().and_then(canonical_pr_url) {
                     extra_pr_urls.insert(u);
                 }
-            }
-            if let Some(u) = item.url.as_deref().and_then(canonical_pr_url) {
-                extra_pr_urls.insert(u);
             }
         }
     }
@@ -304,15 +390,17 @@ pub async fn delivery_times(
         .filter_map(|p| p.get("seconds").and_then(Value::as_f64))
         .sum();
 
-    let derived_state = req.status.unwrap_or_else(|| {
-        if ledger.runs.is_empty() {
-            "unknown".to_owned()
-        } else if all_terminal {
-            "done".to_owned()
-        } else {
-            "active".to_owned()
-        }
-    });
+    let derived_state = requested_status
+        .map(DeliveryStatus::into_label)
+        .unwrap_or_else(|| {
+            if ledger.runs.is_empty() {
+                "unknown".to_owned()
+            } else if all_terminal {
+                "done".to_owned()
+            } else {
+                "active".to_owned()
+            }
+        });
     let final_end = if all_terminal { max_end } else { None };
     let through = final_end.or(max_latest).or(Some(now_unix));
     let elapsed = min_start.and_then(|s| through.map(|t| (t - s).max(0.0)));
@@ -344,4 +432,66 @@ pub async fn delivery_times(
         Json(doc),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_request_decodes_wrapped_kinds_and_pull_meta() {
+        let inbox: DeliveryRequest = serde_json::from_value(json!({
+            "kind": "inbox",
+            "issueId": 90
+        }))
+        .unwrap();
+        assert_eq!(
+            inbox.kind,
+            DeliveryRequestKind::Inbox(InboxDeliveryRequest {
+                issue_id: Some(90),
+                status: None,
+            })
+        );
+        assert!(!inbox.stale);
+
+        let item: DeliveryRequest = serde_json::from_value(json!({
+            "kind": "item",
+            "status": "active",
+            "asOf": 1700000000.0,
+            "stale": true,
+            "forecastKey": "LAB-1",
+            "items": [{
+                "ref": "LAB-1",
+                "id": 1,
+                "links": ["https://github.com/org/repo/pull/7"],
+                "pull": {
+                    "opened": 1699990000.0,
+                    "closed": null,
+                    "merged": 1699995000.0,
+                    "observed": 1699996000.0,
+                    "state": "merged"
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(item.stale);
+        assert_eq!(item.as_of, Some(1_700_000_000.0));
+        match item.kind {
+            DeliveryRequestKind::Item(scoped) => {
+                assert_eq!(scoped.status, Some(DeliveryStatus::Active));
+                assert_eq!(scoped.items.len(), 1);
+                let pull = scoped.items[0].pull.as_ref().unwrap();
+                assert_eq!(pull.state.as_deref(), Some("merged"));
+                assert_eq!(pull.merged, Some(1_699_995_000.0));
+            }
+            other => panic!("expected Item variant, got {other:?}"),
+        }
+
+        // Unknown `kind` is rejected fail-closed.
+        assert!(serde_json::from_value::<DeliveryRequest>(json!({
+            "kind": "bogus",
+            "items": []
+        }))
+        .is_err());
+    }
 }

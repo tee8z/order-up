@@ -1,25 +1,94 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use order_up_adapters::tracker::{Issue, WaitRecord};
 use order_up_adapters::AdapterError;
 use order_up_core::workstreams::{PaseoDecisionChat, PASEO_DECISION_CHATS};
-use serde::Serialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{clip_lesson_summary, req_str, Controller};
+use super::{clip_lesson_summary, Controller};
 
 const NOTE_MARKER: &str = "Paseo decision";
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DecisionCall<'a> {
-    pub(super) wait_id: i64,
-    question: &'a str,
-    request_hash: String,
+pub struct DecisionCall {
+    pub wait_id: i64,
+    pub question: String,
+    pub request_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) agent_id: Option<Uuid>,
-    pub(super) delivered: bool,
+    pub agent_id: Option<Uuid>,
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDecisionCallsRow {
+    pub issue_id: i64,
+    pub issue_ref: String,
+    pub decision_calls: Vec<DecisionCall>,
+}
+
+fn deserialize_non_null_uuid<'de, D>(deserializer: D) -> std::result::Result<Option<Uuid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Uuid::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LinkDecisionChatRequest {
+    pub issue_id: i64,
+    pub wait_id: i64,
+    pub agent_id: Uuid,
+    pub request_hash: String,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub missing: bool,
+    #[serde(default, deserialize_with = "deserialize_non_null_uuid")]
+    pub previous_agent_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LinkDecisionChatResponse {
+    pub linked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ResolveDecisionChatRequest {
+    pub issue_id: i64,
+    pub wait_id: i64,
+    pub agent_id: Uuid,
+    pub request_hash: String,
+    pub answer: String,
+    #[serde(default)]
+    pub amend: bool,
+    #[serde(default, rename = "_paseo_thread")]
+    pub paseo_thread: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResolveDecisionChatResponse {
+    pub resolved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amended: Option<bool>,
+}
+
+impl ResolveDecisionChatResponse {
+    pub fn resolved_only(resolved: bool) -> Self {
+        Self {
+            resolved,
+            amended: None,
+        }
+    }
+
+    pub fn with_amendment(resolved: bool, amended: bool) -> Self {
+        Self {
+            resolved,
+            amended: Some(amended),
+        }
+    }
 }
 
 pub(super) fn decision_wait<'a>(wait: &'a WaitRecord, owner: &str) -> Option<(i64, &'a str)> {
@@ -46,20 +115,29 @@ fn text_hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn positive_id(request: &Value, field: &str) -> Result<i64> {
-    request
-        .get(field)
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .ok_or_else(|| anyhow!("Invalid {field}"))
+fn validate_positive_id(id: i64, field: &str) -> Result<i64> {
+    if id > 0 {
+        Ok(id)
+    } else {
+        bail!("Invalid {field}")
+    }
+}
+
+fn validate_non_empty<'a>(raw: &'a str, field: &str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Missing required field `{field}`")
+    } else {
+        Ok(trimmed)
+    }
 }
 
 impl Controller {
-    pub(super) fn decision_calls<'a>(
+    pub(super) fn decision_calls(
         &self,
-        issue: &'a Issue,
+        issue: &Issue,
         chats: &[PaseoDecisionChat],
-    ) -> Vec<DecisionCall<'a>> {
+    ) -> Vec<DecisionCall> {
         if !matches!(issue.status.as_str(), "backlog" | "todo" | "active") {
             return Vec::new();
         }
@@ -76,7 +154,7 @@ impl Controller {
                 });
                 DecisionCall {
                     wait_id,
-                    question,
+                    question: question.to_owned(),
                     request_hash,
                     agent_id: chat.map(|chat| chat.agent_id),
                     delivered: chat.is_some_and(|chat| chat.delivered),
@@ -85,23 +163,21 @@ impl Controller {
             .collect()
     }
 
-    pub(super) async fn pending_decision_calls(&self) -> Result<Value> {
+    pub(super) async fn pending_decision_calls(&self) -> Result<Vec<PendingDecisionCallsRow>> {
         let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
         let issues = self.deps.tracker.issues().await?;
-        let rows: Vec<Value> = issues
+        let rows = issues
             .iter()
             .filter_map(|issue| {
-                let calls = self.decision_calls(issue, &chats);
-                (!calls.is_empty()).then(|| {
-                    json!({
-                        "issueId": issue.id,
-                        "issueRef": issue.identifier,
-                        "decisionCalls": calls,
-                    })
+                let decision_calls = self.decision_calls(issue, &chats);
+                (!decision_calls.is_empty()).then(|| PendingDecisionCallsRow {
+                    issue_id: issue.id,
+                    issue_ref: issue.identifier.clone(),
+                    decision_calls,
                 })
             })
             .collect();
-        Ok(json!(rows))
+        Ok(rows)
     }
 
     async fn save_decision_chats(&self, chats: &[PaseoDecisionChat]) -> Result<()> {
@@ -149,22 +225,17 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn link_decision_chat(&self, request: &Value) -> Result<Value> {
-        let issue_id = positive_id(request, "issue_id")?;
-        let wait_id = positive_id(request, "wait_id")?;
-        let agent_id = Uuid::parse_str(req_str(request, "agent_id")?)?;
-        let hash = req_str(request, "request_hash")?;
-        let delivered = request.get("delivered").and_then(Value::as_bool) == Some(true);
-        let missing = request.get("missing").and_then(Value::as_bool) == Some(true);
-        let previous_agent_id = request
-            .get("previous_agent_id")
-            .map(|value| -> Result<Uuid> {
-                let id = value
-                    .as_str()
-                    .ok_or_else(|| anyhow!("Invalid previous agent ID"))?;
-                Uuid::parse_str(id).map_err(Into::into)
-            })
-            .transpose()?;
+    pub(super) async fn link_decision_chat(
+        &self,
+        request: LinkDecisionChatRequest,
+    ) -> Result<LinkDecisionChatResponse> {
+        let issue_id = validate_positive_id(request.issue_id, "issue_id")?;
+        let wait_id = validate_positive_id(request.wait_id, "wait_id")?;
+        let agent_id = request.agent_id;
+        let hash = validate_non_empty(&request.request_hash, "request_hash")?;
+        let delivered = request.delivered;
+        let missing = request.missing;
+        let previous_agent_id = request.previous_agent_id;
         let _guard = self.decision_chats_lock.lock().await;
         let issue = self.deps.tracker.issue(issue_id, None).await?;
         if !self
@@ -186,13 +257,13 @@ impl Controller {
                 current.delivered = false;
                 self.save_decision_chats(&chats).await?;
             }
-            return Ok(json!({ "linked": true }));
+            return Ok(LinkDecisionChatResponse { linked: true });
         }
         match (current, delivered) {
             (Some(current), _)
                 if current.agent_id == agent_id && (current.delivered || !delivered) =>
             {
-                return Ok(json!({ "linked": true }))
+                return Ok(LinkDecisionChatResponse { linked: true })
             }
             (Some(current), true) if current.agent_id == agent_id => current.delivered = true,
             (_, true) => bail!("The current decision chat link changed."),
@@ -212,15 +283,18 @@ impl Controller {
             }
         }
         self.save_decision_chats(&chats).await?;
-        Ok(json!({ "linked": true }))
+        Ok(LinkDecisionChatResponse { linked: true })
     }
 
-    pub(super) async fn resolve_decision_chat(&self, request: &Value) -> Result<Value> {
-        let issue_id = positive_id(request, "issue_id")?;
-        let wait_id = positive_id(request, "wait_id")?;
-        let agent_id = Uuid::parse_str(req_str(request, "agent_id")?)?;
-        let hash = req_str(request, "request_hash")?;
-        let answer = req_str(request, "answer")?.trim();
+    pub(super) async fn resolve_decision_chat(
+        &self,
+        request: ResolveDecisionChatRequest,
+    ) -> Result<ResolveDecisionChatResponse> {
+        let issue_id = validate_positive_id(request.issue_id, "issue_id")?;
+        let wait_id = validate_positive_id(request.wait_id, "wait_id")?;
+        let agent_id = request.agent_id;
+        let hash = validate_non_empty(&request.request_hash, "request_hash")?;
+        let answer = request.answer.trim();
         if answer.is_empty() || answer.len() > 2_000 {
             bail!("Enter a decision of at most 2,000 bytes.");
         }
@@ -229,7 +303,7 @@ impl Controller {
         let projects = self.deps.tracker.projects().await?;
         let issue = self.deps.tracker.issue(issue_id, Some(&projects)).await?;
         let wait_exists = issue.waits.iter().any(|wait| wait.id == Some(wait_id));
-        let amend = request.get("amend").and_then(Value::as_bool) == Some(true);
+        let amend = request.amend;
         if wait_exists {
             let calls = self.decision_calls(&issue, &chats);
             let Some(call) = calls.iter().find(|call| {
@@ -237,7 +311,7 @@ impl Controller {
                     && call.agent_id == Some(agent_id)
                     && call.request_hash == hash
             }) else {
-                return Ok(json!({ "resolved": false, "amended": false }));
+                return Ok(ResolveDecisionChatResponse::with_amendment(false, false));
             };
             if !call.delivered {
                 bail!("Order Up has not confirmed delivery of the Paseo decision question.");
@@ -248,13 +322,10 @@ impl Controller {
         let chat_prefix = format!("{prefix}{agent_id}:");
         let answer_hash = text_hash(answer);
         let marker = format!("{chat_prefix}{answer_hash} -->");
-        let thread = request
-            .get("_paseo_thread")
-            .and_then(Value::as_str)
-            .map_or_else(
-                || format!("Paseo chat ID: `{agent_id}`"),
-                |url| format!("[Paseo chat]({url})"),
-            );
+        let thread = request.paseo_thread.as_deref().map_or_else(
+            || format!("Paseo chat ID: `{agent_id}`"),
+            |url| format!("[Paseo chat]({url})"),
+        );
         let heading = if wait_exists {
             "Decision recorded from Paseo"
         } else {
@@ -291,7 +362,7 @@ impl Controller {
             // finished-turn replays can arrive after the tracker cleared the wait.
             // Only the latest receipt for this question and chat can confirm one.
             let Some(receipt) = last_receipt.filter(|body| body.starts_with(&chat_prefix)) else {
-                return Ok(json!({ "resolved": false, "amended": false }));
+                return Ok(ResolveDecisionChatResponse::with_amendment(false, false));
             };
             let original =
                 format!("{marker}\n**Decision recorded from Paseo**\n\n{answer}\n\n{thread}");
@@ -313,10 +384,13 @@ impl Controller {
                     .await?;
                 }
                 self.remove_decision_chat(issue_id, wait_id).await?;
-                return Ok(json!({ "resolved": !recorded, "amended": amend && recorded }));
+                return Ok(ResolveDecisionChatResponse::with_amendment(
+                    !recorded,
+                    amend && recorded,
+                ));
             }
             if !amend {
-                return Ok(json!({ "resolved": false, "amended": false }));
+                return Ok(ResolveDecisionChatResponse::with_amendment(false, false));
             }
             let changed = receipt != content;
             if changed {
@@ -347,7 +421,7 @@ impl Controller {
                 )
                 .await?;
             }
-            return Ok(json!({ "resolved": false, "amended": true }));
+            return Ok(ResolveDecisionChatResponse::with_amendment(false, true));
         }
         if last_receipt.as_deref() != Some(content.as_str()) {
             self.deps.tracker.comment(issue_id, &content).await?;
@@ -355,7 +429,7 @@ impl Controller {
         let current = self.deps.tracker.issue(issue_id, Some(&projects)).await?;
         if !current.waits.iter().any(|wait| wait.id == Some(wait_id)) {
             self.remove_decision_chat(issue_id, wait_id).await?;
-            return Ok(json!({ "resolved": false }));
+            return Ok(ResolveDecisionChatResponse::resolved_only(false));
         }
         if !self
             .decision_calls(&current, &[])
@@ -374,7 +448,7 @@ impl Controller {
                 status: Some(404), ..
             }) => {
                 self.remove_decision_chat(issue_id, wait_id).await?;
-                return Ok(json!({ "resolved": false }));
+                return Ok(ResolveDecisionChatResponse::resolved_only(false));
             }
             Err(err) => return Err(err.into()),
         }
@@ -386,6 +460,117 @@ impl Controller {
         )
         .await?;
         self.remove_decision_chat(issue_id, wait_id).await?;
-        Ok(json!({ "resolved": true }))
+        Ok(ResolveDecisionChatResponse::resolved_only(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decision_chat_requests_and_responses_match_wire_json() {
+        let agent_id = Uuid::parse_str("f01fcb8a-97bb-47c2-827e-2091e9a9a140").unwrap();
+        let prev_id = Uuid::parse_str("5ddef59f-e14d-4ec4-9aa7-6a468192e784").unwrap();
+
+        let link: LinkDecisionChatRequest = serde_json::from_value(json!({
+            "action": "link_decision_chat",
+            "issue_id": 92,
+            "wait_id": 11,
+            "agent_id": agent_id.to_string(),
+            "request_hash": "abc123",
+            "previous_agent_id": prev_id.to_string()
+        }))
+        .unwrap();
+        assert_eq!(link.issue_id, 92);
+        assert_eq!(link.wait_id, 11);
+        assert_eq!(link.agent_id, agent_id);
+        assert!(!link.delivered);
+        assert!(!link.missing);
+        assert_eq!(link.previous_agent_id, Some(prev_id));
+
+        let link_without_prev: LinkDecisionChatRequest = serde_json::from_value(json!({
+            "action": "link_decision_chat",
+            "issue_id": 92,
+            "wait_id": 11,
+            "agent_id": agent_id.to_string(),
+            "request_hash": "abc123"
+        }))
+        .unwrap();
+        assert_eq!(link_without_prev.previous_agent_id, None);
+
+        // Explicit `null` for `previous_agent_id` must be rejected rather than treated as omitted.
+        assert!(serde_json::from_value::<LinkDecisionChatRequest>(json!({
+            "issue_id": 92,
+            "wait_id": 11,
+            "agent_id": agent_id.to_string(),
+            "request_hash": "abc123",
+            "previous_agent_id": null
+        }))
+        .is_err());
+
+        assert!(serde_json::from_value::<LinkDecisionChatRequest>(json!({
+            "issue_id": 92,
+            "wait_id": 11,
+            "agent_id": "not-a-uuid",
+            "request_hash": "abc123"
+        }))
+        .is_err());
+
+        let resolve: ResolveDecisionChatRequest = serde_json::from_value(json!({
+            "action": "resolve_decision_chat",
+            "issue_id": 92,
+            "wait_id": 11,
+            "agent_id": agent_id.to_string(),
+            "request_hash": "abc123",
+            "answer": "Ship it",
+            "amend": true,
+            "_paseo_thread": "paseo://h/host/agent/123"
+        }))
+        .unwrap();
+        assert!(resolve.amend);
+        assert_eq!(
+            resolve.paseo_thread.as_deref(),
+            Some("paseo://h/host/agent/123")
+        );
+
+        assert_eq!(
+            serde_json::to_value(LinkDecisionChatResponse { linked: true }).unwrap(),
+            json!({ "linked": true })
+        );
+        assert_eq!(
+            serde_json::to_value(ResolveDecisionChatResponse::resolved_only(true)).unwrap(),
+            json!({ "resolved": true })
+        );
+        assert_eq!(
+            serde_json::to_value(ResolveDecisionChatResponse::with_amendment(false, false))
+                .unwrap(),
+            json!({ "resolved": false, "amended": false })
+        );
+        assert_eq!(
+            serde_json::to_value(PendingDecisionCallsRow {
+                issue_id: 92,
+                issue_ref: "LAB-92".to_owned(),
+                decision_calls: vec![DecisionCall {
+                    wait_id: 11,
+                    question: "Proceed?".to_owned(),
+                    request_hash: "deadbeef".to_owned(),
+                    agent_id: None,
+                    delivered: false,
+                }],
+            })
+            .unwrap(),
+            json!({
+                "issueId": 92,
+                "issueRef": "LAB-92",
+                "decisionCalls": [{
+                    "waitId": 11,
+                    "question": "Proceed?",
+                    "requestHash": "deadbeef",
+                    "delivered": false
+                }]
+            })
+        );
     }
 }

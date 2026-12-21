@@ -20,7 +20,7 @@ use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -320,18 +320,28 @@ async fn flush(socket: &Path, database: &Path) -> Result<u64, &'static str> {
     parse_flush(&body, path)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FlushAckStatus {
+    SyncedLocal,
+    NoChange,
+}
+
+#[derive(Debug, Deserialize)]
+struct FlushAck {
+    path: String,
+    status: FlushAckStatus,
+    txid: u64,
+}
+
 fn parse_flush(body: &[u8], path: &str) -> Result<u64, &'static str> {
-    let ack: serde_json::Value =
+    let ack: FlushAck =
         serde_json::from_slice(body).map_err(|_| "invalid Litestream acknowledgement")?;
-    let status = ack.get("status").and_then(|s| s.as_str());
-    if ack.get("path").and_then(|p| p.as_str()) != Some(path)
-        || !matches!(status, Some("synced_local" | "no_change"))
-    {
+    let _ = ack.status;
+    if ack.path != path {
         return Err("Litestream did not confirm a WAL flush");
     }
-    ack.get("txid")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("invalid Litestream acknowledgement")
+    Ok(ack.txid)
 }
 
 /// Splits an HTTP/1.x response into status and (de-chunked) body.
@@ -408,43 +418,93 @@ async fn replica_position(program: &Path, replica: &str) -> Result<u64, &'static
     parse_listing(&output)
 }
 
+/// Typed `max_txid` representation emitted by `litestream ltx -json` (hex string or integer).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum MaxTxid {
+    Hex(String),
+    Numeric(u64),
+}
+
+impl MaxTxid {
+    pub fn parse(&self) -> Result<u64, &'static str> {
+        match self {
+            Self::Hex(hex) => u64::from_str_radix(hex, 16).map_err(|_| "invalid replica listing"),
+            Self::Numeric(n) => Ok(*n),
+        }
+    }
+}
+
+/// One typed file entry emitted by `litestream ltx -level all -json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LtxListingEntry {
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub max_txid: Option<MaxTxid>,
+}
+
 fn parse_listing(output: &[u8]) -> Result<u64, &'static str> {
-    let files: Vec<serde_json::Value> =
+    let files: Vec<LtxListingEntry> =
         serde_json::from_slice(output).map_err(|_| "invalid replica listing")?;
     let mut highest: Option<u64> = None;
     for file in &files {
-        if file.get("size").and_then(serde_json::Value::as_u64) == Some(0) {
+        if file.size == Some(0) {
             continue;
         }
-        let txid = match file.get("max_txid") {
-            Some(serde_json::Value::String(hex)) => {
-                u64::from_str_radix(hex, 16).map_err(|_| "invalid replica listing")?
-            }
-            Some(serde_json::Value::Number(n)) => n.as_u64().ok_or("invalid replica listing")?,
-            _ => return Err("invalid replica listing"),
-        };
+        let txid = file
+            .max_txid
+            .as_ref()
+            .ok_or("invalid replica listing")?
+            .parse()?;
         highest = Some(highest.map_or(txid, |h| h.max(txid)));
     }
     highest.ok_or("replica has no LTX files")
 }
 
+/// Response body when Litestream replication is not configured on this server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UnconfiguredReplicationResponse {
+    pub configured: bool,
+}
+
+/// Response body when Litestream replication is configured on this server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfiguredReplicationResponse {
+    pub configured: bool,
+    #[serde(flatten)]
+    pub status: ReplicationStatus,
+}
+
+/// Typed wire response for `GET /api/v1/replication`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ReplicationStatusResponse {
+    Unconfigured(UnconfiguredReplicationResponse),
+    Configured(ConfiguredReplicationResponse),
+}
+
+impl ReplicationStatusResponse {
+    pub fn from_snapshot(snapshot: Option<ReplicationStatus>) -> Self {
+        match snapshot {
+            None => Self::Unconfigured(UnconfiguredReplicationResponse { configured: false }),
+            Some(status) => Self::Configured(ConfiguredReplicationResponse {
+                configured: true,
+                status,
+            }),
+        }
+    }
+}
+
 /// `GET /api/v1/replication`: the latest confirmation, or
 /// `{"configured": false}` when this server runs without Litestream.
 pub async fn replication_status(_actor: Actor, State(state): State<AppState>) -> Response {
-    let body = match state
-        .metrics
-        .replication
-        .snapshot(state.now().unix_timestamp())
-    {
-        None => serde_json::json!({ "configured": false }),
-        Some(status) => {
-            let mut value = serde_json::to_value(status).unwrap_or_default();
-            if let Some(object) = value.as_object_mut() {
-                object.insert("configured".to_owned(), true.into());
-            }
-            value
-        }
-    };
+    let body = ReplicationStatusResponse::from_snapshot(
+        state
+            .metrics
+            .replication
+            .snapshot(state.now().unix_timestamp()),
+    );
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
@@ -678,9 +738,29 @@ mod tests {
             {"level":0,"min_txid":"000000000000000b","max_txid":"000000000000000c","size":0}
         ]"#;
         assert_eq!(parse_listing(listing), Ok(10));
+        // Numeric `max_txid` is also supported alongside hex strings.
+        assert_eq!(parse_listing(br#"[{"max_txid":42,"size":10}]"#), Ok(42));
         assert!(parse_listing(b"[]").is_err());
         assert!(parse_listing(br#"[{"max_txid":"zz"}]"#).is_err());
+        assert!(parse_listing(br#"[{"size":10}]"#).is_err());
         assert!(parse_listing(b"not json").is_err());
+
+        // Typed ReplicationStatusResponse preserves exact wire JSON shape.
+        assert_eq!(
+            serde_json::to_value(ReplicationStatusResponse::from_snapshot(None)).unwrap(),
+            serde_json::json!({ "configured": false })
+        );
+        let mut tracker = Tracker::default();
+        tracker.flushed(9, 100);
+        tracker.replicated(9, 101);
+        let configured = serde_json::to_value(ReplicationStatusResponse::from_snapshot(Some(
+            tracker.status(101, STALE),
+        )))
+        .unwrap();
+        assert_eq!(configured["configured"], true);
+        assert_eq!(configured["state"], "healthy");
+        assert_eq!(configured["observed_txid"], 9);
+        assert_eq!(configured["replicated_txid"], 9);
     }
 
     #[test]

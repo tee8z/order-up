@@ -3266,9 +3266,23 @@ impl Controller {
             "reply" => self.rpc_reply(&request).await,
             "edit" => self.rpc_edit_issue(&request).await,
             "clear_wait" => self.rpc_clear_wait(&request).await,
-            "pending_decision_calls" => self.pending_decision_calls().await,
-            "link_decision_chat" => self.link_decision_chat(&request).await,
-            "resolve_decision_chat" => self.resolve_decision_chat(&request).await,
+            "pending_decision_calls" => {
+                Ok(serde_json::to_value(self.pending_decision_calls().await?)?)
+            }
+            "link_decision_chat" => {
+                let req: decision_chat::LinkDecisionChatRequest =
+                    serde::Deserialize::deserialize(&request)
+                        .map_err(|err| anyhow!("Invalid link_decision_chat request: {err}"))?;
+                Ok(serde_json::to_value(self.link_decision_chat(req).await?)?)
+            }
+            "resolve_decision_chat" => {
+                let req: decision_chat::ResolveDecisionChatRequest =
+                    serde::Deserialize::deserialize(&request)
+                        .map_err(|err| anyhow!("Invalid resolve_decision_chat request: {err}"))?;
+                Ok(serde_json::to_value(
+                    self.resolve_decision_chat(req).await?,
+                )?)
+            }
             "update" => self.rpc_update_issue(&request).await,
             "queue" => self.rpc_queue(&request).await,
             "enqueue_run" => self.rpc_enqueue_run(&request).await,
