@@ -16,7 +16,7 @@ use order_up_core::lessons::{rule_promotions, ConsolidationBrief, WorkLesson, Wo
 use order_up_webkit::components::{pr_link, ref_badge, signal_chip, stat_strip, StatItem, Tone};
 use order_up_webkit::NavItem;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::actor::Actor;
 use crate::health_view::HealthView;
@@ -1079,10 +1079,31 @@ async fn queue_maintenance(
     }
     state.metrics.inc_writes();
     let request = match proposal_id {
-        Some(id) => json!({ "action": "promote_rule", "target_id": target, "proposal_id": id }),
-        None => json!({ "action": "consolidate_skills", "target_id": target }),
+        Some(id) => order_up_controller::rpc::ControllerRpcRequest::PromoteRule(
+            order_up_controller::rpc::PromoteRuleRpcRequest {
+                target_id: target.to_owned(),
+                proposal_id: id.to_string(),
+            },
+        ),
+        None => order_up_controller::rpc::ControllerRpcRequest::ConsolidateSkills(Box::new(
+            order_up_controller::rpc::ConsolidateSkillsRpcRequest {
+                target_id: target.to_owned(),
+                limit: None,
+                min_lessons: None,
+                dry_run: None,
+                title: None,
+                identifier: None,
+                kind: None,
+            },
+        )),
     };
-    match controller.handle_rpc(request).await {
+    match controller
+        .handle_rpc_with_origin(
+            request,
+            order_up_controller::rpc::TrustedRpcOrigin::default(),
+        )
+        .await
+    {
         Ok(result) => {
             if let (Some(_), Some(run_id)) = (proposal_id, result["run_id"].as_str()) {
                 return Redirect::to(&format!("/runs/{}", encode_segment(run_id))).into_response();

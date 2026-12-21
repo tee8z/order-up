@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -92,7 +92,7 @@ use crate::worktree_hygiene::{
 
 mod auto_bounds;
 pub mod buzz_intake;
-mod decision_chat;
+pub mod decision_chat;
 mod discovery;
 mod draft_actions;
 mod git_enrollment;
@@ -3440,73 +3440,89 @@ impl Controller {
         }
     }
 
-    /// Dispatch a JSON RPC request used by the Paseo plugin
-    /// over `POST /api/v1/rpc` and CLI subcommands.
+    /// Dispatch a JSON RPC request used by CLI subcommands and integration tests.
+    ///
+    /// Always dispatches with an empty [`crate::rpc::TrustedRpcOrigin`]: untrusted
+    /// JSON bodies can never supply `_paseo_thread` or `_verified_paseo_origin`.
+    /// Callers with verified origin metadata must call
+    /// [`Controller::handle_rpc_with_origin`] explicitly.
     pub async fn handle_rpc(&self, request: Value) -> Result<Value> {
-        let action = request
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("Missing RPC action"))?;
+        let typed = crate::rpc::ControllerRpcRequest::from_value(request)?;
+        self.handle_rpc_with_origin(typed, crate::rpc::TrustedRpcOrigin::default())
+            .await
+    }
 
-        let result = match action {
-            "lific_status" => self
-                .buzz_intake()
-                .lific_status(
-                    self.deps.runner.as_ref(),
-                    req_str(&request, "root")?,
-                    req_str(&request, "handoff")?,
-                )
-                .await
-                .ok_or_else(|| anyhow!("Lific status unavailable")),
-            "snapshot" => self.rpc_snapshot().await,
-            "detail" => self.rpc_detail(&request).await,
-            "create" => self.rpc_create(&request).await,
-            "reply" => self.rpc_reply(&request).await,
-            "edit" => self.rpc_edit_issue(&request).await,
-            "clear_wait" => self.rpc_clear_wait(&request).await,
-            "pending_decision_calls" => {
+    /// Dispatch a strongly-typed controller RPC request with server-verified out-of-band
+    /// origin metadata.
+    pub async fn handle_rpc_with_origin(
+        &self,
+        request: crate::rpc::ControllerRpcRequest,
+        origin: crate::rpc::TrustedRpcOrigin,
+    ) -> Result<Value> {
+        use crate::rpc::ControllerRpcRequest;
+
+        let wakes = request.wakes_controller();
+        let result = match request {
+            ControllerRpcRequest::LificStatus(req) => {
+                ensure!(!req.root.is_empty(), "Missing required field `root`");
+                ensure!(!req.handoff.is_empty(), "Missing required field `handoff`");
+                self.buzz_intake()
+                    .lific_status(self.deps.runner.as_ref(), &req.root, &req.handoff)
+                    .await
+                    .ok_or_else(|| anyhow!("Lific status unavailable"))
+            }
+            ControllerRpcRequest::Snapshot => self.rpc_snapshot().await,
+            ControllerRpcRequest::Detail(req) => self.rpc_detail(&req).await,
+            ControllerRpcRequest::Create(req) => self.rpc_create(&req).await,
+            ControllerRpcRequest::Reply(req) => self.rpc_reply(&req).await,
+            ControllerRpcRequest::Edit(req) => self.rpc_edit_issue(&req).await,
+            ControllerRpcRequest::ClearWait(req) => self.rpc_clear_wait(&req).await,
+            ControllerRpcRequest::PendingDecisionCalls => {
                 Ok(serde_json::to_value(self.pending_decision_calls().await?)?)
             }
-            "link_decision_chat" => {
-                let req: decision_chat::LinkDecisionChatRequest =
-                    serde::Deserialize::deserialize(&request)
-                        .map_err(|err| anyhow!("Invalid link_decision_chat request: {err}"))?;
-                Ok(serde_json::to_value(self.link_decision_chat(req).await?)?)
+            ControllerRpcRequest::LinkDecisionChat(req) => {
+                Ok(serde_json::to_value(self.link_decision_chat(*req).await?)?)
             }
-            "resolve_decision_chat" => {
-                let req: decision_chat::ResolveDecisionChatRequest =
-                    serde::Deserialize::deserialize(&request)
-                        .map_err(|err| anyhow!("Invalid resolve_decision_chat request: {err}"))?;
-                Ok(serde_json::to_value(
-                    self.resolve_decision_chat(req).await?,
-                )?)
+            ControllerRpcRequest::ResolveDecisionChat(req) => Ok(serde_json::to_value(
+                self.resolve_decision_chat(*req, origin.paseo_thread.as_deref())
+                    .await?,
+            )?),
+            ControllerRpcRequest::Update(req) => self.rpc_update_issue(&req).await,
+            ControllerRpcRequest::Queue(req) => self.rpc_queue(&req).await,
+            ControllerRpcRequest::EnqueueRun(req) => {
+                self.rpc_enqueue_run(&req, origin.verified_paseo_origin)
+                    .await
             }
-            "update" => self.rpc_update_issue(&request).await,
-            "queue" => self.rpc_queue(&request).await,
-            "enqueue_run" => self.rpc_enqueue_run(&request).await,
-            "promote_rule" => self.rpc_promote_rule(&request).await,
-            "consolidate_skills" => self.rpc_consolidate_skills(&request).await,
-            "bootstrap_verification" => self.rpc_bootstrap_verification(&request).await,
-            "mark_lessons_consolidated" => self.rpc_mark_lessons_consolidated(&request).await,
-            "attach_session" => self.rpc_attach_session(&request).await,
-            "reply_run_question" => self.rpc_reply_run_question(&request).await,
-            "cancel" => {
-                let run_id = req_str(&request, "run_id")?;
-                self.deps.db.request_cancel(run_id.to_owned()).await?;
-                if let Ok(run_uuid) = Uuid::parse_str(run_id) {
+            ControllerRpcRequest::PromoteRule(req) => self.rpc_promote_rule(&req).await,
+            ControllerRpcRequest::ConsolidateSkills(req) => self.rpc_consolidate_skills(&req).await,
+            ControllerRpcRequest::BootstrapVerification(req) => {
+                self.rpc_bootstrap_verification(&req).await
+            }
+            ControllerRpcRequest::MarkLessonsConsolidated(req) => {
+                self.rpc_mark_lessons_consolidated(&req).await
+            }
+            ControllerRpcRequest::AttachSession(req) => {
+                self.rpc_attach_session(&req, origin.verified_paseo_origin)
+                    .await
+            }
+            ControllerRpcRequest::ReplyRunQuestion(req) => self.rpc_reply_run_question(&req).await,
+            ControllerRpcRequest::Cancel(req) => {
+                ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");
+                self.deps.db.request_cancel(req.run_id.clone()).await?;
+                if let Ok(run_uuid) = Uuid::parse_str(&req.run_id) {
                     let _ = self.deps.paseo.stop_run(run_uuid).await;
                 }
                 Ok(
                     json!({ "message": "Stop requested. The controller will stop the active process." }),
                 )
             }
-            "retry" => {
-                let run_id = req_str(&request, "run_id")?;
+            ControllerRpcRequest::Retry(req) => {
+                ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");
                 let run = self
                     .deps
                     .db
                     .read_handle()
-                    .run_by_id(run_id)
+                    .run_by_id(&req.run_id)
                     .await?
                     .ok_or_else(|| anyhow!("Run not found"))?;
                 if run.retained_review_interruption() {
@@ -3581,14 +3597,39 @@ impl Controller {
                 }
                 Ok(json!({ "message": "Retry queued." }))
             }
-            "publish_pr" | "merge_pr" | "resume_pr" => self.rpc_paseo_pr(action, &request).await,
-            "draft_description" | "edit_draft_description" | "link_replacement" => {
-                Box::pin(self.rpc_draft_action(action, &request)).await
+            ControllerRpcRequest::PublishPr(req) => {
+                self.rpc_paseo_pr("publish_pr", &req, None).await
             }
-            "publish" => {
-                let run_id = req_str(&request, "run_id")?;
-                let head = req_str(&request, "head")?;
-                if let Some(run) = self.deps.db.read_handle().run_by_id(run_id).await? {
+            ControllerRpcRequest::MergePr(req) => self.rpc_paseo_pr("merge_pr", &req, None).await,
+            ControllerRpcRequest::ResumePr(req) => {
+                self.rpc_paseo_pr("resume_pr", &req, origin.verified_paseo_origin)
+                    .await
+            }
+            ControllerRpcRequest::DraftDescription(req) => {
+                Box::pin(self.rpc_draft_action(
+                    draft_actions::DraftAction::Read(req),
+                    origin.verified_paseo_origin,
+                ))
+                .await
+            }
+            ControllerRpcRequest::EditDraftDescription(req) => {
+                Box::pin(self.rpc_draft_action(
+                    draft_actions::DraftAction::Edit(req),
+                    origin.verified_paseo_origin,
+                ))
+                .await
+            }
+            ControllerRpcRequest::LinkReplacement(req) => {
+                Box::pin(self.rpc_draft_action(
+                    draft_actions::DraftAction::LinkReplacement(req),
+                    origin.verified_paseo_origin,
+                ))
+                .await
+            }
+            ControllerRpcRequest::Publish(req) => {
+                ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");
+                ensure!(!req.head.is_empty(), "Missing required field `head`");
+                if let Some(run) = self.deps.db.read_handle().run_by_id(&req.run_id).await? {
                     if self
                         .git_target(&run.target_id)
                         .is_some_and(|p| p.uses_git_queue())
@@ -3598,31 +3639,22 @@ impl Controller {
                         );
                     }
                 }
-                self.buzz_intake().require_review(run_id, head).await?;
-                let msg = self
-                    .deps
-                    .db
-                    .queue_publish(run_id.to_owned(), head.to_owned())
+                self.buzz_intake()
+                    .require_review(&req.run_id, &req.head)
                     .await?;
+                let msg = self.deps.db.queue_publish(req.run_id, req.head).await?;
                 Ok(json!({ "message": msg }))
             }
-            "schedule" => {
-                let enabled = request
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let hour = request
-                    .get("hour")
-                    .and_then(Value::as_u64)
-                    .filter(|&h| h < 24)
-                    .ok_or_else(|| anyhow!("Invalid schedule time"))?
-                    as u8;
-                let minute = request
-                    .get("minute")
-                    .and_then(Value::as_u64)
-                    .filter(|&m| m < 60)
-                    .ok_or_else(|| anyhow!("Invalid schedule time"))?
-                    as u8;
+            ControllerRpcRequest::Schedule(req) => {
+                let enabled = req.enabled.unwrap_or(false);
+                let hour =
+                    req.hour
+                        .filter(|&h| h < 24)
+                        .ok_or_else(|| anyhow!("Invalid schedule time"))? as u8;
+                let minute =
+                    req.minute
+                        .filter(|&m| m < 60)
+                        .ok_or_else(|| anyhow!("Invalid schedule time"))? as u8;
                 let val = self
                     .deps
                     .db
@@ -3640,19 +3672,16 @@ impl Controller {
                     .await?;
                 Ok(json!({ "schedule": val, "message": "Weekday triage schedule saved." }))
             }
-            "agents" => {
+            ControllerRpcRequest::Agents(req) => {
                 let policy = self.deps.config.load_agent_policy();
                 let policy_for_tx = policy.clone();
-                let req_clone = request.clone();
                 let prefs = self
                     .deps
                     .db
                     .update_setting_atomic("agents".to_owned(), move |prev| {
                         let mut prefs = policy_for_tx.effective_preferences(prev.as_ref());
                         let enrolled = policy_for_tx.enrolled_providers();
-                        if let Some(expected_rev) =
-                            req_clone.get("revision").and_then(Value::as_u64)
-                        {
+                        if let Some(expected_rev) = req.revision {
                             if expected_rev != prefs.revision {
                                 return Err(order_up_core::OrderUpError::Conflict(
                                     "Provider settings changed. Refresh before updating them."
@@ -3668,11 +3697,8 @@ impl Controller {
                             }
                             Ok(())
                         };
-                        if let Some(op) = req_clone.get("operation").and_then(Value::as_str) {
-                            let raw_provider = req_clone
-                                .get("provider")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty());
+                        if let Some(op) = req.operation.as_deref() {
+                            let raw_provider = req.provider.as_deref().filter(|s| !s.is_empty());
                             let provider = match raw_provider {
                                 Some(raw) => match policy_for_tx.resolve_provider_name(raw) {
                                     Some(resolved) => Some(resolved),
@@ -3785,11 +3811,7 @@ impl Controller {
                                             "Select a provider to configure its model".to_owned(),
                                         )
                                     })?;
-                                    match req_clone
-                                        .get("model")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                    {
+                                    match req.model.as_deref().filter(|s| !s.is_empty()) {
                                         Some(m) => {
                                             if !policy_for_tx.is_valid_model_choice(&p, m) {
                                                 return Err(
@@ -3812,11 +3834,7 @@ impl Controller {
                                                 .to_owned(),
                                         )
                                     })?;
-                                    match req_clone
-                                        .get("model")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                    {
+                                    match req.model.as_deref().filter(|s| !s.is_empty()) {
                                         Some(m) => {
                                             if !policy_for_tx.is_valid_model_choice(&p, m) {
                                                 return Err(
@@ -3840,50 +3858,50 @@ impl Controller {
                             }
                             prefs.revision += 1;
                         } else {
-                            if let Some(c) = req_clone.get("coder") {
+                            if let Some(c) = req.coder.as_ref() {
                                 prefs.coder = c
-                                    .as_str()
+                                    .as_deref()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
                                 if let Some(p) = &prefs.coder {
                                     validate_pin(p, AgentRole::Coder, "implementation")?;
                                 }
                             }
-                            if let Some(r) = req_clone.get("reviewer") {
+                            if let Some(r) = req.reviewer.as_ref() {
                                 prefs.reviewer = r
-                                    .as_str()
+                                    .as_deref()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
                                 if let Some(p) = &prefs.reviewer {
                                     validate_pin(p, AgentRole::Reviewer, "reviews")?;
                                 }
                             }
-                            if let Some(a) = req_clone.get("advisor") {
+                            if let Some(a) = req.advisor.as_ref() {
                                 prefs.advisor = a
-                                    .as_str()
+                                    .as_deref()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
                                 if let Some(p) = &prefs.advisor {
                                     validate_pin(p, AgentRole::Advisor, "advisor consultations")?;
                                 }
                             }
-                            if let Some(rc) = req_clone.get("recon") {
+                            if let Some(rc) = req.recon.as_ref() {
                                 prefs.recon = rc
-                                    .as_str()
+                                    .as_deref()
                                     .filter(|s| !s.is_empty())
                                     .and_then(|s| policy_for_tx.resolve_provider_name(s));
                                 if let Some(p) = &prefs.recon {
                                     validate_pin(p, AgentRole::Recon, "recon")?;
                                 }
                             }
-                            if let Some(ord) = req_clone.get("order").and_then(Value::as_array) {
+                            if let Some(ord) = req.order.as_ref() {
                                 prefs.order = ord
                                     .iter()
                                     .filter_map(Value::as_str)
                                     .filter_map(|s| policy_for_tx.resolve_provider_name(s))
                                     .collect();
                             }
-                            if let Some(dis) = req_clone.get("disabled").and_then(Value::as_array) {
+                            if let Some(dis) = req.disabled.as_ref() {
                                 prefs.disabled = dis
                                     .iter()
                                     .filter_map(Value::as_str)
@@ -3905,29 +3923,29 @@ impl Controller {
                     json!({ "agents": enriched, "message": "Provider settings saved for subsequent runs." }),
                 )
             }
-            "coder_slots" => {
+            ControllerRpcRequest::CoderSlots => {
                 let rows = self.deps.db.pending_coder_cleanups().await?;
                 Ok(serde_json::to_value(rows)?)
             }
-            "release_coder_slot" => {
-                let run_id = req_str(&request, "run_id")?;
-                let session = req_str(&request, "session")?;
+            ControllerRpcRequest::ReleaseCoderSlot(req) => {
+                ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");
+                ensure!(!req.session.is_empty(), "Missing required field `session`");
                 self.deps
                     .db
-                    .release_coder_slot(run_id.to_owned(), session.to_owned())
+                    .release_coder_slot(req.run_id, req.session)
                     .await?;
                 Ok(
                     json!({ "message": "Coding capacity released. Late-session cleanup remains enabled." }),
                 )
             }
-            "abandon_publication" => {
-                let run_id = req_str(&request, "run_id")?;
-                let head = req_str(&request, "head")?;
-                let reason = req_str(&request, "reason")?;
+            ControllerRpcRequest::AbandonPublication(req) => {
+                ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");
+                ensure!(!req.head.is_empty(), "Missing required field `head`");
+                ensure!(!req.reason.is_empty(), "Missing required field `reason`");
                 let abandon_req = AbandonPublicationRequest {
-                    run_id: run_id.to_owned(),
-                    head: head.to_owned(),
-                    reason: reason.to_owned(),
+                    run_id: req.run_id,
+                    head: req.head,
+                    reason: req.reason,
                 };
                 crate::retry_idempotent_write(|| {
                     self.deps
@@ -3939,51 +3957,32 @@ impl Controller {
                     json!({ "message": "Publication slot released. The original branch and exact head remain under observation." }),
                 )
             }
-            "order_status" => {
-                let order_id = req_str(&request, "order_id")?;
+            ControllerRpcRequest::OrderStatus(req) => {
+                ensure!(
+                    !req.order_id.is_empty(),
+                    "Missing required field `order_id`"
+                );
                 let detail = self
                     .deps
                     .db
                     .read_handle()
                     .order_detail(
-                        OrderLookup::OrderId(order_id.to_owned()),
+                        OrderLookup::OrderId(req.order_id),
                         &self.deps.config.live_environments,
                     )
                     .await?;
                 Ok(serde_json::to_value(detail)?)
             }
-            "enqueue" => self.rpc_git_enqueue(&request).await,
-            "dequeue" => self.rpc_git_dequeue(&request).await,
-            "queue_status" => self.git_queue_status().await,
-            "land_queue_add" => self.rpc_land_queue_add(&request).await,
-            "land_queue_remove" => self.rpc_land_queue_remove(&request).await,
-            "land_queue_status" => self.rpc_land_queue_status(&request).await,
-            "pr_verify" => self.rpc_pr_verify(&request).await,
-            "builder_watcher" => self.rpc_builder_watcher(&request).await,
-            _ => bail!("Unknown inbox action: {action}"),
+            ControllerRpcRequest::Enqueue(req) => self.rpc_git_enqueue(&req).await,
+            ControllerRpcRequest::Dequeue(req) => self.rpc_git_dequeue(&req).await,
+            ControllerRpcRequest::QueueStatus => self.git_queue_status().await,
+            ControllerRpcRequest::LandQueueAdd(req) => self.rpc_land_queue_add(&req).await,
+            ControllerRpcRequest::LandQueueRemove(req) => self.rpc_land_queue_remove(&req).await,
+            ControllerRpcRequest::LandQueueStatus(req) => self.rpc_land_queue_status(&req).await,
+            ControllerRpcRequest::PrVerify(req) => self.rpc_pr_verify(&req).await,
+            ControllerRpcRequest::BuilderWatcher(req) => self.rpc_builder_watcher(&req).await,
         };
-        if result.is_ok()
-            && matches!(
-                action,
-                "queue"
-                    | "enqueue_run"
-                    | "promote_rule"
-                    | "consolidate_skills"
-                    | "bootstrap_verification"
-                    | "reply_run_question"
-                    | "cancel"
-                    | "retry"
-                    | "publish"
-                    | "publish_pr"
-                    | "merge_pr"
-                    | "resume_pr"
-                    | "release_coder_slot"
-                    | "abandon_publication"
-                    | "enqueue"
-                    | "land_queue_add"
-                    | "pr_verify"
-            )
-        {
+        if result.is_ok() && wakes {
             self.wake();
         }
         result
@@ -5135,11 +5134,8 @@ impl Controller {
         }))
     }
 
-    async fn rpc_detail(&self, request: &Value) -> Result<Value> {
-        let issue_id = request
-            .get("issue_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+    async fn rpc_detail(&self, request: &crate::rpc::DetailRpcRequest) -> Result<Value> {
+        let issue_id = request.issue_id;
         let issue = self.deps.tracker.issue(issue_id, None).await?;
         let comments = self.deps.tracker.comments(issue.id, 50).await?;
         let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
@@ -5604,13 +5600,14 @@ impl Controller {
         Ok(format!("Split into {child_identifier} ({split_kind})."))
     }
 
-    async fn rpc_create(&self, request: &Value) -> Result<Value> {
-        let project_ident = req_str(request, "project")?;
-        let title = req_str(request, "title")?.trim();
-        let description = request
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    async fn rpc_create(&self, request: &crate::rpc::CreateIssueRpcRequest) -> Result<Value> {
+        let project_ident = request.project.as_str();
+        ensure!(
+            !project_ident.is_empty(),
+            "Missing required field `project`"
+        );
+        let title = request.title.trim();
+        let description = request.description.as_deref().unwrap_or_default();
         if title.is_empty() || title.chars().count() > 200 {
             bail!("Choose a project and enter a task title");
         }
@@ -5636,17 +5633,14 @@ impl Controller {
         }))
     }
 
-    async fn rpc_reply(&self, request: &Value) -> Result<Value> {
-        let issue_id = request
-            .get("issue_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing issue_id"))?;
-        let content = req_str(request, "content")?.trim();
+    async fn rpc_reply(&self, request: &crate::rpc::ReplyIssueRpcRequest) -> Result<Value> {
+        let issue_id = request.issue_id;
+        let content = request.content.trim();
         if content.is_empty() || content.chars().count() > 12_000 {
             bail!("Enter a reply of at most 12,000 characters");
         }
         let issue = self.deps.tracker.issue(issue_id, None).await?;
-        let context_only = request.get("context_only").and_then(Value::as_bool) == Some(true)
+        let context_only = request.context_only == Some(true)
             || issue
                 .waits
                 .iter()
@@ -5671,20 +5665,11 @@ impl Controller {
         Ok(json!({ "message": "Reply saved. Replies do not approve production releases." }))
     }
 
-    async fn rpc_edit_issue(&self, request: &Value) -> Result<Value> {
-        let issue_id = request
-            .get("issue_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing issue_id"))?;
-        let expected_seq = request
-            .get("seq")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing seq"))?;
-        let title = req_str(request, "title")?.trim();
-        let description = request
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    async fn rpc_edit_issue(&self, request: &crate::rpc::EditIssueRpcRequest) -> Result<Value> {
+        let issue_id = request.issue_id;
+        let expected_seq = request.seq;
+        let title = request.title.trim();
+        let description = request.description.as_deref().unwrap_or_default();
         if title.is_empty() || title.chars().count() > 200 || description.chars().count() > 20_000 {
             bail!("Invalid task title or description");
         }
@@ -5702,15 +5687,9 @@ impl Controller {
         }))
     }
 
-    async fn rpc_clear_wait(&self, request: &Value) -> Result<Value> {
-        let issue_id = request
-            .get("issue_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing issue_id"))?;
-        let wait_id = request
-            .get("wait_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing wait_id"))?;
+    async fn rpc_clear_wait(&self, request: &crate::rpc::ClearWaitRpcRequest) -> Result<Value> {
+        let issue_id = request.issue_id;
+        let wait_id = request.wait_id;
         let _guard = self.decision_wait_locks.lock((issue_id, wait_id)).await;
         let issue = self.deps.tracker.issue(issue_id, None).await?;
         let owner = self.deps.config.owner.as_str();
@@ -5812,16 +5791,10 @@ impl Controller {
         Ok(())
     }
 
-    async fn rpc_update_issue(&self, request: &Value) -> Result<Value> {
-        let issue_id = request
-            .get("issue_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing issue_id"))?;
-        let seq = request
-            .get("seq")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing seq"))?;
-        let status = req_str(request, "status")?;
+    async fn rpc_update_issue(&self, request: &crate::rpc::UpdateIssueRpcRequest) -> Result<Value> {
+        let issue_id = request.issue_id;
+        let seq = request.seq;
+        let status = request.status.as_str();
         if !matches!(status, "backlog" | "todo" | "done" | "cancelled") {
             bail!("Invalid task status");
         }
@@ -5844,22 +5817,20 @@ impl Controller {
         Ok(())
     }
 
-    async fn rpc_queue(&self, request: &Value) -> Result<Value> {
+    async fn rpc_queue(&self, request: &crate::rpc::QueueIssueRpcRequest) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
         let issue_id = request
-            .get("issue_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing issue_id"))?;
+            .issue_id
+            .ok_or_else(|| anyhow!("Missing required field `issue_id`"))?;
         let expected_seq = request
-            .get("seq")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing seq"))?;
+            .seq
+            .ok_or_else(|| anyhow!("Missing required field `seq`"))?;
         let projects = self.deps.tracker.projects().await?;
         let issue = self.deps.tracker.issue(issue_id, Some(&projects)).await?;
         if issue.seq != Some(expected_seq) {
             bail!("This task changed. Refresh it before trying again.");
         }
-        let task_spec = match request.get("task").filter(|v| !v.is_null()) {
+        let task_spec = match request.task.as_ref().filter(|v| !v.is_null()) {
             Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
             None => None,
         };
@@ -5878,10 +5849,7 @@ impl Controller {
             .filter(|(_, p)| p.project == project.identifier)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let requested_target = request
-            .get("target_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        let requested_target = request.target_id.clone();
         let target_id = match requested_target {
             Some(t) if choices.contains_key(&t) => t,
             None if choices.len() == 1 => choices.keys().next().unwrap().clone(),
@@ -5890,11 +5858,7 @@ impl Controller {
             }
         };
         let profile = &choices[&target_id];
-        let stage_id = request
-            .get("stage_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let stage_id = request.stage_id.as_deref().unwrap_or_default().to_owned();
         if !stage_id.is_empty() {
             bail!("Custom stage runs are not enabled on this controller RPC yet.");
         }
@@ -5904,9 +5868,8 @@ impl Controller {
             "refit"
         };
         let attach_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
+            .kind
+            .clone()
             .or_else(|| Some(default_kind.to_owned()));
 
         // Insert as `claiming` (in ACTIVE_STAGES to block duplicate queues, but NOT in
@@ -6047,7 +6010,8 @@ impl Controller {
     /// `pr_number`, requiring the PR to be in the target repository.
     fn requested_pr_ref(
         &self,
-        request: &Value,
+        pr_url: Option<&str>,
+        pr_number: Option<u64>,
         target_id: &str,
         label: &str,
     ) -> Result<(u64, String)> {
@@ -6056,12 +6020,8 @@ impl Controller {
             .targets
             .get(target_id)
             .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
-        let pr_url_raw = request
-            .get("pr_url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let pr_number_raw = request.get("pr_number").and_then(Value::as_u64);
+        let pr_url_raw = pr_url.map(str::trim).filter(|s| !s.is_empty());
+        let pr_number_raw = pr_number;
         if let Some(url) = pr_url_raw {
             let (repo, num) = order_up_adapters::github::parse_pr_url(url)
                 .map_err(|err| anyhow!("Invalid pr_url for {label} run: {err}"))?;
@@ -6089,10 +6049,19 @@ impl Controller {
 
     /// Validate a `kind: "revise"` request against the live PR and build its
     /// `pr-revise` task spec. The pipeline re-checks the PR before coding.
-    async fn revise_task_spec(&self, request: &Value, target_id: &str) -> Result<String> {
+    async fn revise_task_spec(
+        &self,
+        request: &crate::rpc::EnqueueRunRpcRequest,
+        target_id: &str,
+    ) -> Result<String> {
         let hint = crate::pr_revise::FRESH_RUN_HINT;
         let (pr_number, pr_url) = self
-            .requested_pr_ref(request, target_id, "Revise")
+            .requested_pr_ref(
+                request.pr_url.as_deref(),
+                request.pr_number,
+                target_id,
+                "Revise",
+            )
             .map_err(|err| anyhow!("{err} {hint}"))?;
         let registry = self.deps.config.load_registry();
         let profile = registry
@@ -6143,26 +6112,28 @@ impl Controller {
     /// Direct trackerless intake for PA / orchestrator-submitted runs (`POST /api/v1/runs`
     /// or `action: "enqueue_run"`). Requires no Lific issue; runs enter `queued` directly
     /// with a unique synthetic negative `issue_id`.
-    async fn rpc_enqueue_run(&self, request: &Value) -> Result<Value> {
+    async fn rpc_enqueue_run(
+        &self,
+        request: &crate::rpc::EnqueueRunRpcRequest,
+        verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin>,
+    ) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
-        if request.get("handoffId").is_some() || request.get("handoff_id").is_some() {
+        if request.handoff_id_present.is_some() {
             bail!("Buzz handoffs require verified intake");
         }
-        crate::paseo_origin::reject_untrusted_origin_fields(request)
-            .map_err(|err| anyhow!("{err}"))?;
-        let verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin> = request
-            .get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD)
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|err| anyhow!("Invalid verified Paseo origin payload: {err}"))?;
-        let target_id = req_str(request, "target_id")?.trim().to_owned();
-        let title = req_str(request, "title")?.trim().to_owned();
-        let instructions = req_str(request, "instructions")?.trim().to_owned();
-        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let target_id = request.target_id.trim().to_owned();
+        let title = request.title.trim().to_owned();
+        let instructions = request.instructions.trim().to_owned();
+        ensure!(!target_id.is_empty(), "Missing required field `target_id`");
+        ensure!(!title.is_empty(), "Missing required field `title`");
+        ensure!(
+            !instructions.is_empty(),
+            "Missing required field `instructions`"
+        );
+        let requested_identifier = request.identifier.as_deref();
         let requested_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
+            .kind
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let is_review_only = requested_kind.is_some_and(|k| {
@@ -6205,7 +6176,12 @@ impl Controller {
             }
         }
         let task_spec = if is_review_only {
-            let (pr_number, pr_url) = self.requested_pr_ref(request, &target_id, "Review-only")?;
+            let (pr_number, pr_url) = self.requested_pr_ref(
+                request.pr_url.as_deref(),
+                request.pr_number,
+                &target_id,
+                "Review-only",
+            )?;
             Some(
                 json!({
                     "inputs": {
@@ -6219,7 +6195,7 @@ impl Controller {
         } else if is_revise {
             Some(self.revise_task_spec(request, &target_id).await?)
         } else {
-            match request.get("task").filter(|v| !v.is_null()) {
+            match request.task.as_ref().filter(|v| !v.is_null()) {
                 Some(task_val) => Some(parse_regression_fix_task_spec(task_val)?),
                 None => None,
             }
@@ -6340,10 +6316,10 @@ impl Controller {
 
     /// Rebuild the proposal from stored review findings. A client can select
     /// evidence but cannot supply instructions, a task kind or a policy override.
-    async fn rpc_promote_rule(&self, request: &Value) -> Result<Value> {
+    async fn rpc_promote_rule(&self, request: &crate::rpc::PromoteRuleRpcRequest) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
-        let target = req_str(request, "target_id")?.trim();
-        let id = Uuid::parse_str(req_str(request, "proposal_id")?)?;
+        let target = request.target_id.trim();
+        let id = Uuid::parse_str(request.proposal_id.trim())?;
         let registry = self.deps.config.load_registry();
         if target.is_empty() || !registry.targets.contains_key(target) {
             bail!("Select an enrolled repository for rule promotion.");
@@ -6517,37 +6493,33 @@ impl Controller {
     /// Returns a clean no-op when below `min_lessons` or when `dry_run` is true; otherwise
     /// queues a trackerless `skill-consolidate` run whose included `lesson_ids` are stamped
     /// `consolidated_at` once its draft PR merges.
-    async fn rpc_consolidate_skills(&self, request: &Value) -> Result<Value> {
+    async fn rpc_consolidate_skills(
+        &self,
+        request: &crate::rpc::ConsolidateSkillsRpcRequest,
+    ) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
-        let target_id = req_str(request, "target_id")?.trim().to_owned();
+        let target_id = request.target_id.trim().to_owned();
+        ensure!(!target_id.is_empty(), "Missing required field `target_id`");
         let registry = self.deps.config.load_registry();
         if !registry.targets.contains_key(&target_id) {
             bail!("Target `{target_id}` is not enrolled in projects.toml");
         }
         let limit = request
-            .get("limit")
-            .and_then(Value::as_i64)
+            .limit
             .unwrap_or(100)
             .clamp(1, MAX_DREAMS_LESSON_LIMIT);
-        let min_lessons = request
-            .get("min_lessons")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        let dry_run = request
-            .get("dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let min_lessons = request.min_lessons.unwrap_or(1).max(1);
+        let dry_run = request.dry_run.unwrap_or(false);
         let title = request
-            .get("title")
-            .and_then(Value::as_str)
+            .title
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let requested_identifier = request.identifier.as_deref();
         let attach_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
+            .kind
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
@@ -6640,9 +6612,13 @@ impl Controller {
     /// Queues a trackerless `bootstrap-verification` run strictly allowlisted to
     /// `.order-up.toml` and `.agents/skills/**`, statically validated before opening
     /// a human-reviewed draft PR (never auto-executed or auto-landed).
-    async fn rpc_bootstrap_verification(&self, request: &Value) -> Result<Value> {
+    async fn rpc_bootstrap_verification(
+        &self,
+        request: &crate::rpc::BootstrapVerificationRpcRequest,
+    ) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
-        let target_id = req_str(request, "target_id")?.trim().to_owned();
+        let target_id = request.target_id.trim().to_owned();
+        ensure!(!target_id.is_empty(), "Missing required field `target_id`");
         let registry = self.deps.config.load_registry();
         if !registry.targets.contains_key(&target_id) {
             bail!("Target `{target_id}` is not enrolled in projects.toml");
@@ -6668,31 +6644,31 @@ impl Controller {
         }
 
         let title = request
-            .get("title")
-            .and_then(Value::as_str)
+            .title
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| {
                 format!("Bootstrap verification manifest and skill for {target_id}")
             });
-        let requested_identifier = request.get("identifier").and_then(Value::as_str);
+        let requested_identifier = request.identifier.as_deref();
         let attach_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
+            .kind
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| Some("upkeep".to_owned()));
 
         let surface = request
-            .get("surface")
-            .and_then(Value::as_str)
+            .surface
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let focus_features: Vec<String> = request
-            .get("focus_features")
-            .and_then(Value::as_array)
+            .focus_features
+            .as_deref()
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
@@ -6704,8 +6680,8 @@ impl Controller {
             })
             .unwrap_or_default();
         let extra = request
-            .get("instructions")
-            .and_then(Value::as_str)
+            .instructions
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
@@ -6761,8 +6737,11 @@ impl Controller {
     /// Explicitly marks Orderup `work_lessons` rows consolidated idempotently
     /// (`action: "mark_lessons_consolidated"`), accepting either `lesson_ids` or a
     /// `skill-consolidate` `run_id`.
-    async fn rpc_mark_lessons_consolidated(&self, request: &Value) -> Result<Value> {
-        let lesson_ids = if let Some(arr) = request.get("lesson_ids").and_then(Value::as_array) {
+    async fn rpc_mark_lessons_consolidated(
+        &self,
+        request: &crate::rpc::MarkLessonsConsolidatedRpcRequest,
+    ) -> Result<Value> {
+        let lesson_ids = if let Some(arr) = request.lesson_ids.as_deref() {
             if arr.len() > 500 {
                 bail!("lesson_ids may contain at most 500 IDs per request.");
             }
@@ -6777,8 +6756,8 @@ impl Controller {
             }
             out
         } else if let Some(run_id) = request
-            .get("run_id")
-            .and_then(Value::as_str)
+            .run_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -6794,7 +6773,7 @@ impl Controller {
             bail!("Provide `lesson_ids` or `run_id`.");
         };
 
-        let consolidated_at = match request.get("consolidated_at") {
+        let consolidated_at = match request.consolidated_at.as_ref() {
             None | Some(Value::Null) => None,
             Some(Value::String(raw)) => {
                 let trimmed = raw.trim();
@@ -6835,23 +6814,43 @@ impl Controller {
     /// OrderUp prepares a clean base checkout, pins the base manifest digest, and enters
     /// `coding` so `step_observe_coder` drives packaging, CI verification, independent
     /// review, and follow-up repair rounds automatically.
-    async fn rpc_attach_session(&self, request: &Value) -> Result<Value> {
+    async fn rpc_attach_session(
+        &self,
+        request: &crate::rpc::AttachSessionRpcRequest,
+        verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin>,
+    ) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
-        crate::paseo_origin::reject_untrusted_origin_fields(request)
-            .map_err(|err| anyhow!("{err}"))?;
-        let verified_origin: Option<crate::paseo_origin::VerifiedPaseoOrigin> = request
-            .get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD)
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|err| anyhow!("Invalid verified Paseo origin payload: {err}"))?;
-        let target_id = req_str(request, "target_id")?.trim().to_owned();
-        let title = req_str(request, "title")?.trim().to_owned();
-        let instructions = req_str(request, "instructions")?.trim().to_owned();
-        let agent_id_raw = req_str(request, "agent_id")?.trim();
+        let target_id = request
+            .target_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing required field `target_id`"))?
+            .trim()
+            .to_owned();
+        let title = request
+            .title
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing required field `title`"))?
+            .trim()
+            .to_owned();
+        let instructions = request
+            .instructions
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing required field `instructions`"))?
+            .trim()
+            .to_owned();
+        let agent_id_raw = request
+            .agent_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing required field `agent_id`"))?
+            .trim();
         let agent_uuid = Uuid::parse_str(agent_id_raw)
             .map_err(|_| anyhow!("agent_id must be a valid Paseo agent UUID"))?;
-        let provider = req_str(request, "provider")?.trim().to_owned();
+        let provider = request
+            .provider
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing required field `provider`"))?
+            .trim()
+            .to_owned();
         if title.is_empty() || title.chars().count() > 240 || provider.is_empty() {
             bail!("title (<= 240 chars) and provider are required.");
         }
@@ -6869,8 +6868,8 @@ impl Controller {
         let session_uuid = Uuid::new_v4();
         let synthetic_issue_id = synthetic_trackerless_issue_id(run_uuid);
         let identifier = match request
-            .get("identifier")
-            .and_then(Value::as_str)
+            .identifier
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -6881,15 +6880,15 @@ impl Controller {
             None => format!("PA-{}", &run_id[..8]),
         };
         let attach_kind = request
-            .get("kind")
-            .and_then(Value::as_str)
+            .kind
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| Some("refit".to_owned()));
         let model = request
-            .get("model")
-            .and_then(Value::as_str)
+            .model
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
@@ -6901,8 +6900,8 @@ impl Controller {
                 }
             });
         let published_branch = match request
-            .get("branch")
-            .and_then(Value::as_str)
+            .branch
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -6913,8 +6912,8 @@ impl Controller {
             None => None,
         };
         let pr_url = match request
-            .get("pr_url")
-            .and_then(Value::as_str)
+            .pr_url
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -6931,8 +6930,8 @@ impl Controller {
             None => None,
         };
         let explicit_base = match request
-            .get("base")
-            .and_then(Value::as_str)
+            .base
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -7158,28 +7157,33 @@ impl Controller {
     /// Deliver an owner's answer to a pending worker question tied to `(run_id, attempt, question_id)`.
     /// Re-validates owner, current attempt, and pending state; rejects stale or duplicate answers
     /// without side effects; never enqueues a second task or implies release approval.
-    async fn rpc_reply_run_question(&self, request: &Value) -> Result<Value> {
-        let run_id = req_str(request, "run_id")?.trim().to_owned();
-        let question_id = req_str(request, "question_id")?.trim().to_owned();
-        let attempt = request
-            .get("attempt")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("Missing attempt number for question reply."))?;
-        let answer = req_str(request, "answer")?.trim().to_owned();
+    async fn rpc_reply_run_question(
+        &self,
+        request: &crate::rpc::ReplyRunQuestionRpcRequest,
+    ) -> Result<Value> {
+        let run_id = request.run_id.trim().to_owned();
+        let question_id = request.question_id.trim().to_owned();
+        ensure!(!run_id.is_empty(), "Missing required field `run_id`");
+        ensure!(
+            !question_id.is_empty(),
+            "Missing required field `question_id`"
+        );
+        let attempt = request.attempt;
+        let answer = request.answer.trim().to_owned();
         if answer.is_empty() || answer.chars().count() > 12_000 {
             bail!("Answer must be between 1 and 12,000 characters.");
         }
         let reply_id = request
-            .get("reply_id")
-            .and_then(Value::as_str)
+            .reply_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         // Never accept an untrusted owner override from a caller; if an explicit
         // owner field is supplied it must match the configured controller owner.
         let owner = match request
-            .get("owner")
-            .and_then(Value::as_str)
+            .owner
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -7292,28 +7296,22 @@ impl Controller {
         }))
     }
 
-    async fn rpc_land_queue_add(&self, request: &Value) -> Result<Value> {
-        let pr_number = request
-            .get("pr_number")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| anyhow!("Missing positive integer field `pr_number`"))?;
+    async fn rpc_land_queue_add(
+        &self,
+        request: &crate::rpc::LandQueueAddRpcRequest,
+    ) -> Result<Value> {
+        let pr_number = request.pr_number;
+        ensure!(pr_number > 0, "Missing positive integer field `pr_number`");
         let registry = self.deps.config.load_registry();
-        let (target_id, profile) = if let Some(tid) = request
-            .get("target_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+        let (target_id, profile) = if let Some(tid) =
+            request.target_id.as_deref().filter(|s| !s.is_empty())
         {
             let p = registry
                 .targets
                 .get(tid)
                 .ok_or_else(|| anyhow!("Target `{tid}` is not enrolled"))?;
             (tid.to_owned(), p.clone())
-        } else if let Some(repo) = request
-            .get("repository")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        } else if let Some(repo) = request.repository.as_deref().filter(|s| !s.is_empty()) {
             registry
                 .targets
                 .iter()
@@ -7340,7 +7338,7 @@ impl Controller {
         if info.is_draft {
             bail!("PR #{pr_number} is a draft; mark it ready for review before queueing");
         }
-        let explicit_after = match request.get("after_pr") {
+        let explicit_after = match request.after_pr.as_ref() {
             None | Some(Value::Null) => None,
             Some(v) => Some(
                 v.as_u64()
@@ -7392,8 +7390,8 @@ impl Controller {
             .flatten();
 
         let queued_by = request
-            .get("queued_by")
-            .and_then(Value::as_str)
+            .queued_by
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.deps.config.owner)
@@ -7450,23 +7448,16 @@ impl Controller {
         }
     }
 
-    async fn rpc_land_queue_remove(&self, request: &Value) -> Result<Value> {
-        let pr_number = request
-            .get("pr_number")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| anyhow!("Missing positive integer field `pr_number`"))?;
-        let repository = if let Some(repo) = request
-            .get("repository")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+    async fn rpc_land_queue_remove(
+        &self,
+        request: &crate::rpc::LandQueueRemoveRpcRequest,
+    ) -> Result<Value> {
+        let pr_number = request.pr_number;
+        ensure!(pr_number > 0, "Missing positive integer field `pr_number`");
+        let repository = if let Some(repo) = request.repository.as_deref().filter(|s| !s.is_empty())
         {
             repo.to_owned()
-        } else if let Some(tid) = request
-            .get("target_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        } else if let Some(tid) = request.target_id.as_deref().filter(|s| !s.is_empty()) {
             let registry = self.deps.config.load_registry();
             registry
                 .targets
@@ -7477,8 +7468,8 @@ impl Controller {
             bail!("Provide `repository` or `target_id`");
         };
         let reason = request
-            .get("reason")
-            .and_then(Value::as_str)
+            .reason
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Cancelled by user.")
@@ -7504,25 +7495,15 @@ impl Controller {
         }))
     }
 
-    async fn rpc_land_queue_status(&self, request: &Value) -> Result<Value> {
-        let repository = request
-            .get("repository")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let pr_number = request.get("pr_number").and_then(Value::as_u64);
-        let branch = request
-            .get("branch")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let active_only = request
-            .get("active_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let limit = request
-            .get("limit")
-            .and_then(Value::as_i64)
-            .unwrap_or(50)
-            .clamp(1, 200);
+    async fn rpc_land_queue_status(
+        &self,
+        request: &crate::rpc::LandQueueStatusRpcRequest,
+    ) -> Result<Value> {
+        let repository = request.repository.as_deref().filter(|s| !s.is_empty());
+        let pr_number = request.pr_number;
+        let branch = request.branch.as_deref().filter(|s| !s.is_empty());
+        let active_only = request.active_only.unwrap_or(false);
+        let limit = request.limit.unwrap_or(50).clamp(1, 200);
         let entries = self
             .deps
             .db
@@ -7544,29 +7525,20 @@ impl Controller {
     /// `action = "pr_verify"` (`order-up-pr verify`): launch an isolated verifier run for an
     /// open PR head so passing checks mint a trusted `VerificationReceipt` in SQLite that
     /// Land Queue promotes directly without re-running verification.
-    async fn rpc_pr_verify(&self, request: &Value) -> Result<Value> {
+    async fn rpc_pr_verify(&self, request: &crate::rpc::PrVerifyRpcRequest) -> Result<Value> {
         Self::ensure_direct_queue_allowed()?;
-        let pr_number = request
-            .get("pr_number")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| anyhow!("Missing positive integer field `pr_number`"))?;
+        let pr_number = request.pr_number;
+        ensure!(pr_number > 0, "Missing positive integer field `pr_number`");
         let registry = self.deps.config.load_registry();
-        let (target_id, profile) = if let Some(tid) = request
-            .get("target_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+        let (target_id, profile) = if let Some(tid) =
+            request.target_id.as_deref().filter(|s| !s.is_empty())
         {
             let p = registry
                 .targets
                 .get(tid)
                 .ok_or_else(|| anyhow!("Target `{tid}` is not enrolled"))?;
             (tid.to_owned(), p.clone())
-        } else if let Some(repo) = request
-            .get("repository")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        } else if let Some(repo) = request.repository.as_deref().filter(|s| !s.is_empty()) {
             registry
                 .targets
                 .iter()
@@ -8409,11 +8381,11 @@ impl Controller {
         }
     }
 
-    async fn rpc_builder_watcher(&self, request: &Value) -> Result<Value> {
-        let operation = request
-            .get("operation")
-            .and_then(Value::as_str)
-            .unwrap_or("status");
+    async fn rpc_builder_watcher(
+        &self,
+        request: &crate::rpc::BuilderWatcherRpcRequest,
+    ) -> Result<Value> {
+        let operation = request.operation.as_deref().unwrap_or("status");
         match operation {
             "status" => {
                 let state = self.load_builder_watcher_state().await;
@@ -8429,10 +8401,10 @@ impl Controller {
                     .update_setting_atomic(BUILDER_WATCHER_SETTING_KEY.to_owned(), move |prev| {
                         let mut state =
                             BuilderWatcherState::from_setting_or_default(prev, seed.as_ref());
-                        if let Some(enabled) = req_clone.get("enabled").and_then(Value::as_bool) {
+                        if let Some(enabled) = req_clone.enabled {
                             state.config.enabled = enabled;
                         }
-                        if let Some(mode_str) = req_clone.get("mode").and_then(Value::as_str) {
+                        if let Some(mode_str) = req_clone.mode.as_deref() {
                             state.config.mode = match mode_str {
                                 "shadow" => WatcherMode::Shadow,
                                 "remediate" => WatcherMode::Remediate,
@@ -8443,43 +8415,31 @@ impl Controller {
                                 }
                             };
                         }
-                        if let Some(v) = req_clone
-                            .get("tripwire_interval_secs")
-                            .and_then(Value::as_u64)
-                        {
+                        if let Some(v) = req_clone.tripwire_interval_secs {
                             state.config.tripwire_interval_secs = v;
                         }
-                        if let Some(v) =
-                            req_clone.get("audit_interval_secs").and_then(Value::as_u64)
-                        {
+                        if let Some(v) = req_clone.audit_interval_secs {
                             state.config.audit_interval_secs = v;
                         }
-                        if let Some(v) = req_clone
-                            .get("anomaly_cooldown_secs")
-                            .and_then(Value::as_u64)
-                        {
+                        if let Some(v) = req_clone.anomaly_cooldown_secs {
                             state.config.anomaly_cooldown_secs = v;
                         }
-                        if let Some(v) = req_clone
-                            .get("max_remediations_per_hour")
-                            .and_then(Value::as_u64)
-                        {
+                        if let Some(v) = req_clone.max_remediations_per_hour {
                             state.config.max_remediations_per_hour = v as usize;
                         }
-                        if let Some(v) = req_clone.get("max_issues_per_day").and_then(Value::as_u64)
-                        {
+                        if let Some(v) = req_clone.max_issues_per_day {
                             state.config.max_issues_per_day = v as usize;
                         }
-                        if let Some(provider_val) = req_clone.get("provider") {
+                        if let Some(provider_val) = req_clone.provider.as_ref() {
                             state.config.provider = provider_val
-                                .as_str()
+                                .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(ToOwned::to_owned);
                         }
-                        if let Some(model_val) = req_clone.get("model") {
+                        if let Some(model_val) = req_clone.model.as_ref() {
                             state.config.model = model_val
-                                .as_str()
+                                .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(ToOwned::to_owned);
@@ -8504,10 +8464,7 @@ impl Controller {
             }
             "run_now" => {
                 Self::ensure_direct_queue_allowed()?;
-                let sync = request
-                    .get("sync")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let sync = request.sync.unwrap_or(false);
                 if sync {
                     let state = self.run_builder_watcher_pass(true).await?;
                     return Ok(json!({
@@ -8550,9 +8507,9 @@ impl Controller {
             }
             "dismiss_escalation" => {
                 let target = request
-                    .get("fingerprint")
-                    .and_then(Value::as_str)
-                    .or_else(|| request.get("id").and_then(Value::as_str))
+                    .fingerprint
+                    .as_deref()
+                    .or(request.id.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("Missing escalation fingerprint or id"))?

@@ -23,10 +23,6 @@ pub const ORIGIN_SECRET_ENV: &str = "ORDER_UP_ORIGIN_SECRET";
 pub const ORIGIN_SECRET_FILE_ENV: &str = "ORDER_UP_ORIGIN_SECRET_FILE";
 pub const ORIGIN_KEY_FILENAME: &str = ".order-up-origin.key";
 
-/// Internal JSON key injected exclusively by `order-up-server` after header and
-/// live Paseo verification. Any caller-supplied value under this key is stripped.
-pub const INTERNAL_ORIGIN_FIELD: &str = "_verified_paseo_origin";
-
 /// Body fields that untrusted callers/models must never supply to forge a
 /// destination conversation or owner.
 pub const FORBIDDEN_BODY_ORIGIN_KEYS: &[&str] = &[

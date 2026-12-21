@@ -39,6 +39,7 @@ pub mod research_fanout;
 pub mod review_fanout;
 pub mod reviewer_eval;
 pub mod rollout_receipts;
+pub mod rpc;
 pub mod sandbox;
 pub mod scope;
 pub mod worktree_hygiene;
