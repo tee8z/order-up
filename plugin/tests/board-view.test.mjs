@@ -114,7 +114,7 @@ test("an agent chip says who is working, or what it wants", () => {
   assert.deepEqual(chip(agent("a", {requiresAttention:true, attentionReason:"permission"})),
     {label:"claude · wants permission", attention:true});
   assert.deepEqual(chip(agent("a", {requiresAttention:true, attentionReason:"finished"})),
-    {label:"claude · waiting for your reply", attention:true});
+    {label:"claude · turn finished", attention:true});
   assert.equal(chip(agent("a", {requiresAttention:true, attentionReason:null})).label,
     "claude · wants you");
 });

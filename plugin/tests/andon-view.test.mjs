@@ -16,6 +16,7 @@ const {
   formatAge,
   formatMinutes,
   isAgentWaitingOnOwner,
+  liveBoardData,
   sidebarAttentionCount,
 } = await import("../client/andon-view.ts");
 
@@ -55,6 +56,7 @@ const agent = (id, workspaceId, extra = {}) => ({
   issueRef: null,
   projectLabel: null,
   orderUpTitle: null,
+  isRunWorker: false,
   ...extra,
 });
 
@@ -175,7 +177,7 @@ test("finished agents waiting on active verifying/queued builder gates are route
     model.attention.map((c) => [c.agentId, c.badgeLabel, c.projectLabel]),
     [
       ["a-perm", "PERMISSION", "syncapp"],
-      ["a-reply", "YOUR CALL", "demo"],
+      ["a-reply", "FINISHED", "demo"],
     ],
   );
   assert.deepEqual(
@@ -332,8 +334,8 @@ test("pull queue orders live error -> permission -> stopped kitchen run / stale 
       ["stale:lab-job-stale.service:Stale gate run", "stopped", "STALE GATE", "nixos-config"],
       ["run:run:run-1", "stopped", "STOPPED", "demo"],
       ["run:run:run-2", "decision", "READY FOR PR", "demo"],
-      ["agent:a-reply-new", "decision", "YOUR CALL", "orderup"],
-      ["agent:a-reply-old", "decision", "YOUR CALL", "orderup"],
+      ["agent:a-reply-new", "decision", "FINISHED", "orderup"],
+      ["agent:a-reply-old", "decision", "FINISHED", "orderup"],
     ],
   );
   // DEMO-1 unified with Paseo project "demo" and carried the linked agent ID without duplication.
@@ -348,6 +350,7 @@ test("pull queue orders live error -> permission -> stopped kitchen run / stale 
   const recentOrderup = model.attention.find((c) => c.agentId === "a-reply-new");
   assert.equal(recentOrderup.title, "Order up plugin");
   assert.equal(recentOrderup.subtitle, "Recent finished thread");
+  assert.equal(recentOrderup.reason, "Review the latest response");
 
   // Project Andon tiles sort Stopped first, then Decision, and keep quiet projects in clearProjects.
   assert.deepEqual(
@@ -814,6 +817,54 @@ test("witness alerts surface thrashing/hung in AT THE PASS with sidebar parity, 
     sidebarAttentionCount({ board: needsYouBoard, builder: linkedBuilder, agents: linkedAgents }),
     linkedModel.needsYouCount,
   );
+});
+
+test("worker completions leave decisions to the run on both Now and the sidebar", () => {
+  const thread = (id, role, reason = "finished", runId = id, labelsOverride = null) => ({
+    key: encodeAgentGroup(agent(id, "ws", {
+      requiresAttention: true,
+      attentionReason: reason,
+      labels: labelsOverride ?? (role ? { "order-up.run": runId, "order-up.role": role, "order-up.session": id } : {}),
+    })),
+  });
+  const agents = decodeAgents([
+    thread("coder", "implement", "finished", "merged"),
+    thread("reviewer", "review", "finished", "merged"),
+    thread("second", "second-review"),
+    thread("specialist", "review_specialist:security", "finished", "merged"),
+    thread("advisor", "advisor", "finished", "merged"),
+    thread("recon", "recon", "finished", "merged"),
+    thread("legacy", null, "finished", "merged", {
+      "kitchen.run": "merged", "kitchen.role": "review", "kitchen.session": "legacy",
+    }),
+    thread("no-session", null, "finished", "merged", {
+      "order-up.run": "merged", "order-up.role": "review",
+    }),
+    thread("question", "implement", "finished", "blocked"),
+    thread("chat", null),
+    thread("watcher", "builder-watcher"),
+    thread("error", "review", "error"),
+    thread("permission", "implement", "permission"),
+  ]);
+  const board = {
+    pending: false, projects: [], unfiled: [], needsYouCount: 1,
+    needsYou: [{
+      key: "blocked", runId: "blocked", stage: "needs_you", title: "Choose a target",
+      reason: "Which repository?", action: "decide",
+    }],
+  };
+  const input = { board, builder: null, agents, projects: [], workspaces: [], nowMs: NOW };
+  const model = buildAndonBoard(input);
+  assert.deepEqual(model.attention.map(card => card.agentId).sort(),
+    ["chat", "error", "no-session", "permission", "question", "watcher"]);
+  assert.equal(model.attention.find(card => card.agentId === "question").reason, "Which repository?");
+  assert.equal(sidebarAttentionCount(input), 6);
+  for (const unavailable of [null, { ...board, pending: true }, liveBoardData({ data: board, isError: true })]) {
+    const fallback = { ...input, board: unavailable };
+    assert.equal(buildAndonBoard(fallback).needsYouCount, agents.length);
+    assert.equal(sidebarAttentionCount(fallback), agents.length);
+  }
+  assert.equal(liveBoardData({ data: board, isError: false }), board);
 });
 
 test("a stopped run counts prior attempts, not the attempt limit", () => {

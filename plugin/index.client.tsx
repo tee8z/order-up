@@ -16,7 +16,7 @@ import {
   resolveHostDisplayAlias,
   shouldShowHostAlias,
 } from "./shared/host";
-import { decodeAgents, encodeAgentGroup, sidebarAttentionCount } from "./client/andon-view";
+import { decodeAgents, encodeAgentGroup, liveBoardData, sidebarAttentionCount } from "./client/andon-view";
 import { orderUpRowLabel, resolveOrderUpEntryTab } from "./client/plugin-views";
 import { useBuilderLive } from "./client/use-builder-live";
 import { useHostInfo } from "./client/use-host-info";
@@ -39,7 +39,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
   });
   const candidates = useMemo(() => decodeAgents(candidateGroups), [candidateGroups]);
   const count = sidebarAttentionCount({
-    board:shown.data,
+    board:liveBoardData(shown),
     builder:builder.data,
     agents:candidates,
   });

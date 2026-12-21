@@ -79,6 +79,7 @@ export type AndonAgentInput = {
   readonly issueRef: string | null;
   readonly projectLabel: string | null;
   readonly orderUpTitle: string | null;
+  readonly isRunWorker: boolean;
 };
 
 export type VerificationConfidence = {
@@ -252,6 +253,13 @@ export function encodeAgentGroup(agent: {
   const issueRef = agent.labels["order-up.workstream"] || filedUnder(agent) || null;
   const projectLabel = decodeLabel(agent.labels["order-up.project"]);
   const orderUpTitle = decodeLabel(agent.labels["order-up.title"]);
+  const role = agent.labels["order-up.role"] || agent.labels["kitchen.role"];
+  const isRunWorker = Boolean(
+    runId &&
+      (agent.labels["order-up.session"] || agent.labels["kitchen.session"]) &&
+      role &&
+      role !== "builder-watcher",
+  );
   // Omit ticking lastActivityAt while actively streaming so token output does not churn the board.
   const stableActivity =
     agent.status === "running" || agent.status === "initializing" ? null : agent.lastActivityAt;
@@ -271,6 +279,7 @@ export function encodeAgentGroup(agent: {
     issueRef,
     projectLabel,
     orderUpTitle,
+    isRunWorker,
   ]);
 }
 
@@ -294,6 +303,7 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         issueRef,
         projectLabel,
         orderUpTitle,
+        isRunWorker,
       ] = JSON.parse(group.key) as [
         string,
         string,
@@ -310,6 +320,7 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         string | null,
         string | null,
         string | null,
+        boolean,
       ];
       out.push({
         id,
@@ -327,6 +338,7 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         issueRef,
         projectLabel,
         orderUpTitle,
+        isRunWorker: Boolean(isRunWorker),
       });
     } catch {
       // Ignore malformed group keys.
@@ -349,26 +361,35 @@ export function activeBuilderAgentIds(
   return ids;
 }
 
+// Drop stale cached board data while the controller board query is in an error state
+// so mid-session controller outages fall back to surfacing finished worker threads.
+export function liveBoardData<T>(query: {
+  readonly data?: T | null;
+  readonly isError?: boolean;
+}): T | null {
+  return query.isError ? null : (query.data ?? null);
+}
+
 // Whether a live Paseo agent genuinely needs a person right now.
 // Agents that launch a lab-job/lab-gate and end their turn to await its completion
 // notification are marked idle + attentionReason="finished" by Paseo while their gate is
 // actively verifying or queued on builder; those are waiting on the builder, not on you.
 export function isAgentWaitingOnOwner(
-  agent: {
-    readonly id: string;
-    readonly status: string;
-    readonly requiresAttention: boolean;
-    readonly attentionReason: string | null;
-  },
+  agent: Pick<AndonAgentInput, "id" | "status" | "requiresAttention" | "attentionReason" | "isRunWorker">,
   builderAgents: ReadonlySet<string>,
+  board?: Pick<OrderUpBoard, "pending"> | null,
 ): boolean {
   if (agent.status === "closed") return false;
   if (agent.status === "error" || (agent.requiresAttention && agent.attentionReason === "error")) {
     return true;
   }
   if (!agent.requiresAttention) return false;
-  if (agent.attentionReason === "finished" && builderAgents.has(agent.id)) {
-    return false;
+  // Paseo marks each worker turn finished. The run card carries any question
+  // or decision, even when several attempts and reviewers share the run.
+  // Keep the thread visible when the controller board is unavailable.
+  if (agent.attentionReason === "finished") {
+    if (builderAgents.has(agent.id)) return false;
+    if (agent.isRunWorker && board && !board.pending) return false;
   }
   return true;
 }
@@ -815,7 +836,7 @@ export function buildAndonBoard(input: {
         attentionAgentIds.add(candidate.id);
       }
       const linkedAgent =
-        candidates.find((a) => isAgentWaitingOnOwner(a, builderAgentSet)) ??
+        candidates.find((a) => isAgentWaitingOnOwner(a, builderAgentSet, board)) ??
         candidates[0] ??
         null;
       const linkedWs = linkedAgent ? workspaceById.get(linkedAgent.workspaceId) ?? null : null;
@@ -942,21 +963,22 @@ export function buildAndonBoard(input: {
     const context = agent.issueRef ?? ws?.branch ?? gateUnit?.place ?? null;
     const meta = cleanProvider(agent.provider, agent.model);
 
-    if (!consumedAgentIds.has(agent.id) && isAgentWaitingOnOwner(agent, builderAgentSet)) {
+    if (!consumedAgentIds.has(agent.id) && isAgentWaitingOnOwner(agent, builderAgentSet, board)) {
       attentionAgentIds.add(agent.id);
       const isError =
         agent.status === "error" ||
         (agent.requiresAttention && agent.attentionReason === "error");
       const isPermission = agent.attentionReason === "permission";
       const signal: "stopped" | "decision" = isError ? "stopped" : "decision";
-      const badgeLabel = isError ? "STOPPED" : isPermission ? "PERMISSION" : "YOUR CALL";
+      const isFinished = agent.attentionReason === "finished";
+      const badgeLabel = isError ? "STOPPED" : isPermission ? "PERMISSION" : isFinished ? "FINISHED" : "YOUR CALL";
       const priority = isError ? 0 : isPermission ? 1 : 4;
       const reason = isError
         ? "Stopped with an error"
         : isPermission
           ? "Waiting for tool permission"
-          : agent.attentionReason === "finished"
-            ? "Waiting for your reply"
+          : isFinished
+            ? "Review the latest response"
             : "Needs your attention";
       const sortTimeMs = agent.lastActivityAt ? Date.parse(agent.lastActivityAt) || 0 : 0;
       const confidence = computeVerificationConfidence({
@@ -1263,14 +1285,9 @@ export function sidebarAttentionCount(input: {
       })
     | null
     | undefined;
-  readonly agents: readonly {
-    readonly id: string;
-    readonly status: string;
-    readonly requiresAttention: boolean;
-    readonly attentionReason: string | null;
-    readonly runId: string | null;
-    readonly issueRef: string | null;
-  }[];
+  readonly agents: readonly Pick<AndonAgentInput,
+    "id" | "status" | "requiresAttention" | "attentionReason" | "isRunWorker" | "runId" | "issueRef"
+  >[];
 }): number {
   const builderAgents = activeBuilderAgentIds(input.builder);
   const runIds = new Set<string>();
@@ -1301,7 +1318,7 @@ export function sidebarAttentionCount(input: {
       attentionAgentIds.add(agent.id);
       continue;
     }
-    if (isAgentWaitingOnOwner(agent, builderAgents)) {
+    if (isAgentWaitingOnOwner(agent, builderAgents, input.board)) {
       attentionAgentIds.add(agent.id);
       total += 1;
     }

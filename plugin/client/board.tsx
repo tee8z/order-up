@@ -10,7 +10,7 @@ import {resolveHostDisplayAlias} from "../shared/host";
 import {kitchenRpc} from "../shared/contracts";
 import {actionLabel, everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
-  encodeProjectGroup, encodeWorkspaceGroup, signalSpec, type AndonSignal, type AndonTone,
+  encodeProjectGroup, encodeWorkspaceGroup, liveBoardData, signalSpec, type AndonSignal, type AndonTone,
   type AttentionCard, type InFlightRow, type ProjectTile} from "./andon-view";
 import {BuilderLanes} from "./builder-lanes";
 import {EvalsView} from "./evals-view";
@@ -507,16 +507,17 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const agents = useMemo(() => decodeAgents(agentGroups), [agentGroups]);
   const liveAgentIds = useMemo(() => new Set(agents.map(a => a.id)), [agents]);
 
+  const boardData = liveBoardData(shown);
   // Bucket wall clock to 10s so clicking project filter chips hits the memoized model.
   const nowMs = Math.floor(Date.now() / 10000) * 10000;
   const model = useMemo(() => buildAndonBoard({
     projects,
     workspaces,
     agents,
-    board:shown.data,
+    board:boardData,
     builder:builder.data,
     nowMs,
-  }), [projects, workspaces, agents, shown.data, builder.data, nowMs]);
+  }), [projects, workspaces, agents, boardData, builder.data, nowMs]);
 
   const rows = everyRow<Workstream>(shown.data);
   const openHistoryByRun = (runId:string) => {
