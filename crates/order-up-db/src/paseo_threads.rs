@@ -1206,6 +1206,7 @@ fn derive_next_actions(run: &RunRow, pending_question: Option<&RunQuestion>) -> 
     actions.push("view_attempts".to_owned());
     if matches!(run.stage.as_str(), "needs_you" | "failed" | "interrupted")
         && pending_question.is_none()
+        && !(run.retained_review_interruption() && run.review_pickup_uncertain())
     {
         actions.push("retry".to_owned());
     }

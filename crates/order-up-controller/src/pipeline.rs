@@ -8240,6 +8240,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 (parsed, decision, primary, second_record, synthesis_report)
             }
             Some(Err(primary_err)) if !fanout_outcome.promoted_early => {
+                // An uncertain sibling may still be working. Never mask it with
+                // a schema error that would allow an automatic review retry.
+                if let Some(Err(err)) = second_out {
+                    if err
+                        .to_string()
+                        .starts_with(order_up_core::model::REVIEW_INTERRUPTED)
+                    {
+                        return Err(err);
+                    }
+                }
                 return Err(primary_err);
             }
             None if !fanout_outcome.promoted_early => {

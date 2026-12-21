@@ -1240,6 +1240,11 @@ impl ControllerStore {
             .run_by_id(conn, run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{run_id}` not found")))?;
+        if run.retained_review_interruption() {
+            return Err(OrderUpError::InvalidInput(
+                "Review stopped without a verdict. Check the existing worker and use resume_pr on the retained draft.".into(),
+            ));
+        }
         if run.feedback_parent.is_some() {
             return Err(OrderUpError::InvalidInput(
                 "Each feedback round keeps its own attempt. Inspect the unchanged or superseded PR before starting new work.".to_owned(),
@@ -1617,18 +1622,16 @@ impl ControllerStore {
         }
         // A failed review response is recoverable. Never clear an owner's
         // decision, a cancellation, a failed check or an actual review verdict.
-        if expected.stage != "needs_you"
-            || !expected.summary.starts_with("Invalid structured review:")
+        if !expected.retained_review_interruption()
             || expected.is_cancelled()
             || expected.feedback_parent.is_some()
             || !expected.stage_id.is_empty()
             || expected.head.is_none()
             || expected.tree.is_none()
             || expected.base.is_none()
-            || expected.pr_url.is_none()
             || expected.published_head.is_some()
         {
-            return Err(OrderUpError::InvalidInput("Only a retained draft interrupted by an invalid review response can resume verification.".into()));
+            return Err(OrderUpError::InvalidInput("Only a retained draft interrupted before a valid review response can resume verification.".into()));
         }
         let eligible: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2

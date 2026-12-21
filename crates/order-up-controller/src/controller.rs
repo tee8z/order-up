@@ -3295,6 +3295,19 @@ impl Controller {
                     .run_by_id(run_id)
                     .await?
                     .ok_or_else(|| anyhow!("Run not found"))?;
+                if run.retained_review_interruption() {
+                    anyhow::ensure!(
+                        !run.review_pickup_uncertain(),
+                        "Review delivery is uncertain. Check the Buzz thread before using resume_pr with the retained head."
+                    );
+                    let head = run.head.clone().context("Missing retained draft commit")?;
+                    let mut result =
+                        Box::pin(self.apply_pr_action("resume_pr", run, &head, None)).await?;
+                    result["message"] =
+                        json!("Rechecking the existing draft without starting a coder.");
+                    self.wake();
+                    return Ok(result);
+                }
                 let fingerprint = if run.issue_id <= 0 {
                     run.fingerprint.clone()
                 } else {

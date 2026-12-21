@@ -846,10 +846,6 @@ impl Controller {
             "Only run_id and head are accepted"
         );
         let head = req_str(req, "head")?;
-        ensure!(
-            head.len() == 40 && head.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Provide the full commit SHA"
-        );
         let run = self
             .deps
             .db
@@ -857,6 +853,27 @@ impl Controller {
             .run_by_id(req_str(req, "run_id")?)
             .await?
             .context("Run not found")?;
+        // Keep the nested PR workflow out of the shared RPC future's stack frame.
+        Box::pin(self.apply_pr_action(
+            action,
+            run,
+            head,
+            req.get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD),
+        ))
+        .await
+    }
+
+    pub(super) async fn apply_pr_action(
+        &self,
+        action: &str,
+        run: RunRow,
+        head: &str,
+        origin: Option<&Value>,
+    ) -> Result<Value> {
+        ensure!(
+            head.len() == 40 && head.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Provide the full commit SHA"
+        );
         let profile = self
             .git_target(&run.target_id)
             .context("Target not enrolled")?;
@@ -954,8 +971,14 @@ impl Controller {
                         .await?;
                     return Ok(json!({"status":"ready_for_review","head":head,"pr_url":pr.url}));
                 }
-                let origin = req
-                    .get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD)
+                if run.issue_id > 0 {
+                    let issue = self.deps.tracker.issue(run.issue_id, None).await?;
+                    ensure!(
+                        super::issue_fingerprint(&issue) == run.fingerprint,
+                        "The task changed. Queue a new run."
+                    );
+                }
+                let origin = origin
                     .map(|v| {
                         serde_json::from_value::<crate::paseo_origin::VerifiedPaseoOrigin>(
                             v.clone(),
