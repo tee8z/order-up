@@ -2092,6 +2092,726 @@ impl TrustedWorktreeSnapshot {
     }
 }
 
+/// Validated execution mode parsed up front from a verifier request JSON.
+/// Replaces scattered `phase`/`req_stage`/`part`/`only`/`confirm_deployed`
+/// flag checks with one explicit dispatch enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifierCommand {
+    Warm {
+        only: Option<String>,
+    },
+    RegressionProof {
+        only: Option<String>,
+    },
+    BootstrapVerify {
+        only: Option<String>,
+    },
+    StandaloneStage {
+        stage_key: String,
+        tier: Option<String>,
+        part: Option<i64>,
+        shards: i64,
+        warmup_path: Option<PathBuf>,
+    },
+    Verification {
+        tier: Option<String>,
+        part: Option<i64>,
+        acceptance_tests: Vec<String>,
+    },
+    Quick {
+        tier: Option<String>,
+        part: Option<i64>,
+    },
+    PostStagingDeploy {
+        tier: Option<String>,
+        only: Option<String>,
+    },
+    PhaseStages {
+        phase: String,
+        tier: Option<String>,
+        only: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+struct ParsedVerifierRequest {
+    command: VerifierCommand,
+    jobs: i64,
+    bundle: PathBuf,
+    base: String,
+    head: String,
+}
+
+impl VerifierCommand {
+    fn parse(request: &Value, inputs: &Path) -> Result<ParsedVerifierRequest> {
+        let phase = request
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("verification");
+        let req_tier = match request.get("tier") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Invalid verification tier"))?;
+                ensure!(
+                    ALLOWED_PHASE_TIERS.contains(&s),
+                    "Unknown verification tier `{s}`"
+                );
+                Some(s.to_owned())
+            }
+        };
+        let part = match request.get("part") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let p = json_strict_int(v)
+                    .ok_or_else(|| anyhow!("Invalid verification part request"))?;
+                ensure!(
+                    p >= 0
+                        && matches!(phase, "quick" | "verification")
+                        && request.get("warmup").is_none_or(Value::is_null)
+                        && request.get("result_format").and_then(json_strict_int) == Some(1),
+                    "Invalid verification part request"
+                );
+                Some(p)
+            }
+        };
+        let req_stage = request
+            .get("stage")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if req_stage.is_some() && phase != "verification" {
+            bail!("A stage run on the branch head has no candidate phase");
+        }
+        let only = match request.get("only") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Only a candidate phase may select one stage"))?;
+                ensure!(
+                    !matches!(phase, "quick" | "verification") && name_re().is_match(s),
+                    "Only a candidate phase may select one stage"
+                );
+                Some(s.to_owned())
+            }
+        };
+
+        let acceptance_tests: Vec<String> = match request.get("acceptance_tests") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => {
+                let parsed = parse_acceptance_tests(v)?;
+                if !parsed.is_empty() {
+                    ensure!(
+                        phase == "verification" && req_stage.is_none() && part.is_none(),
+                        "acceptance_tests are only supported for unphased candidate verification"
+                    );
+                }
+                parsed
+            }
+        };
+
+        let shards = match request.get("shards") {
+            None => 1,
+            Some(v) => json_strict_int(v).ok_or_else(|| anyhow!("Invalid run shape"))?,
+        };
+        let jobs = match request.get("jobs") {
+            None => SLOT_UNIT_CORES,
+            Some(v) => json_strict_int(v).ok_or_else(|| anyhow!("Invalid run shape"))?,
+        };
+        ensure!(
+            (1..=MAX_SHARDS).contains(&shards) && (1..=256).contains(&jobs),
+            "Invalid run shape"
+        );
+
+        let (run_id, attempt) = candidate_paths::identity(request)?;
+        let bundle = inputs.join(candidate_paths::bundle_name(request, "candidate")?);
+        let req_bundle = request
+            .get("bundle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Invalid bundle"))?;
+        let bundle_meta =
+            std::fs::symlink_metadata(&bundle).map_err(|_| anyhow!("Invalid bundle"))?;
+        ensure!(
+            bundle.to_string_lossy() == req_bundle && !bundle_meta.file_type().is_symlink(),
+            "Invalid bundle"
+        );
+
+        let warmup_path: Option<PathBuf> = match request.get("warmup") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
+                let cand = PathBuf::from(s);
+                let expected_prefix = format!("{run_id}-{attempt}-warmup");
+                let name = cand
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
+                let rest = name
+                    .strip_prefix(&expected_prefix)
+                    .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
+                let is_symlink = std::fs::symlink_metadata(&cand)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                ensure!(
+                    cand.parent() == Some(inputs) && warmup_ext_re().is_match(rest) && !is_symlink,
+                    "Invalid warmup artifact"
+                );
+                Some(cand)
+            }
+        };
+
+        let base = request
+            .get("base")
+            .and_then(Value::as_str)
+            .filter(|s| hex40_re().is_match(s))
+            .ok_or_else(|| anyhow!("Invalid commit"))?
+            .to_owned();
+        let head = request
+            .get("head")
+            .and_then(Value::as_str)
+            .filter(|s| hex40_re().is_match(s))
+            .ok_or_else(|| anyhow!("Invalid commit"))?
+            .to_owned();
+
+        let command = if let Some(stage_key) = req_stage {
+            Self::StandaloneStage {
+                stage_key,
+                tier: req_tier,
+                part,
+                shards,
+                warmup_path,
+            }
+        } else {
+            match phase {
+                "warm" => Self::Warm { only },
+                "regression-proof" => Self::RegressionProof { only },
+                "bootstrap-verify" => Self::BootstrapVerify { only },
+                "verification" => Self::Verification {
+                    tier: req_tier,
+                    part,
+                    acceptance_tests,
+                },
+                "quick" => Self::Quick {
+                    tier: req_tier,
+                    part,
+                },
+                "post-staging-deploy" => Self::PostStagingDeploy {
+                    tier: req_tier,
+                    only,
+                },
+                other => Self::PhaseStages {
+                    phase: other.to_owned(),
+                    tier: req_tier,
+                    only,
+                },
+            }
+        };
+
+        Ok(ParsedVerifierRequest {
+            command,
+            jobs,
+            bundle,
+            base,
+            head,
+        })
+    }
+
+    fn phase_name(&self) -> &str {
+        match self {
+            Self::Warm { .. } => "warm",
+            Self::RegressionProof { .. } => "regression-proof",
+            Self::BootstrapVerify { .. } => "bootstrap-verify",
+            Self::StandaloneStage { .. } | Self::Verification { .. } => "verification",
+            Self::Quick { .. } => "quick",
+            Self::PostStagingDeploy { .. } => "post-staging-deploy",
+            Self::PhaseStages { phase, .. } => phase.as_str(),
+        }
+    }
+
+    fn part(&self) -> Option<i64> {
+        match self {
+            Self::StandaloneStage { part, .. }
+            | Self::Verification { part, .. }
+            | Self::Quick { part, .. } => *part,
+            Self::Warm { .. }
+            | Self::RegressionProof { .. }
+            | Self::BootstrapVerify { .. }
+            | Self::PostStagingDeploy { .. }
+            | Self::PhaseStages { .. } => None,
+        }
+    }
+
+    fn only(&self) -> Option<&str> {
+        match self {
+            Self::Warm { only }
+            | Self::RegressionProof { only }
+            | Self::BootstrapVerify { only }
+            | Self::PostStagingDeploy { only, .. }
+            | Self::PhaseStages { only, .. } => only.as_deref(),
+            Self::StandaloneStage { .. } | Self::Verification { .. } | Self::Quick { .. } => None,
+        }
+    }
+
+    fn effective_shards(&self) -> i64 {
+        match self {
+            Self::StandaloneStage { shards, .. } => *shards,
+            _ => 1,
+        }
+    }
+
+    fn effective_warmup(&self) -> Option<&Path> {
+        match self {
+            Self::StandaloneStage { warmup_path, .. } => warmup_path.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn acceptance_tests(&self) -> &[String] {
+        match self {
+            Self::Verification {
+                acceptance_tests, ..
+            } => acceptance_tests.as_slice(),
+            _ => &[],
+        }
+    }
+
+    fn confirms_deployed(&self) -> bool {
+        matches!(self, Self::PostStagingDeploy { .. })
+    }
+
+    fn dead_dep_run(
+        &self,
+        policy: &StagePlan,
+        base: &str,
+        actual: &str,
+        resolved_scope: Option<&ResolvedScope>,
+    ) -> Option<(DeadDependencyItemsMode, bool)> {
+        match self {
+            Self::Verification { part, .. }
+                if base != actual
+                    && (part.is_none() || *part == Some(0))
+                    && resolved_scope.is_none_or(|s| !s.ignored_only) =>
+            {
+                let mode = policy
+                    .scope
+                    .as_ref()
+                    .map(|c| c.effective_dead_dependency_items())
+                    .unwrap_or(DeadDependencyItemsMode::Off);
+                mode.is_enabled().then_some((mode, false))
+            }
+            Self::PhaseStages {
+                phase, only: None, ..
+            } if phase == "scheduled" => {
+                let mode = policy
+                    .scope
+                    .as_ref()
+                    .map(|c| c.effective_dead_dependency_items_scheduled())
+                    .unwrap_or(DeadDependencyItemsMode::Off);
+                mode.is_enabled().then_some((mode, true))
+            }
+            _ => None,
+        }
+    }
+
+    fn pass_banner(&self, actual: &str) -> String {
+        if let Some(p) = self.part() {
+            format!("KITCHEN_PART_PASS {p} {actual}")
+        } else if matches!(
+            self,
+            Self::Verification { .. } | Self::StandaloneStage { .. }
+        ) {
+            format!("KITCHEN_GATE_PASS {actual}")
+        } else {
+            format!("KITCHEN_PHASE_PASS {} {actual}", self.phase_name())
+        }
+    }
+}
+
+struct StageExecutionPlan {
+    selected: Vec<(String, Value)>,
+    skipped_stages: Vec<String>,
+    resolved_scope: Option<ResolvedScope>,
+}
+
+enum CommandPlan {
+    EarlyReturn(VerifyOutcome),
+    RunStages(StageExecutionPlan),
+}
+
+fn log_skipped_scope(skipped: &[String], scope: &ResolvedScope, include_phase_skips: bool) {
+    let mut logged = false;
+    for key in skipped {
+        let reason = scope
+            .skip_reasons
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("no matching changed paths");
+        println!("SKIP {key} ({reason})");
+        logged = true;
+    }
+    if include_phase_skips {
+        for phase_key in &scope.skipped_phases {
+            if let Some((stage_prefix, _)) = phase_key.split_once('/') {
+                if !skipped.iter().any(|s| s == stage_prefix) {
+                    let reason = scope
+                        .skip_reasons
+                        .get(phase_key)
+                        .map(String::as_str)
+                        .unwrap_or("no matching changed paths");
+                    println!("SKIP {phase_key} ({reason})");
+                    logged = true;
+                }
+            }
+        }
+    }
+    if logged {
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn verify_expected_stages_if_present(
+    request: &Value,
+    selected: &[(String, Value)],
+    label: &str,
+) -> Result<()> {
+    if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+        let expected = parse_expected_stages(expected_val)?;
+        let actual_keys: Vec<String> = selected.iter().map(|(k, _)| k.clone()).collect();
+        ensure!(
+            actual_keys == expected,
+            "The controller and verifier disagree on the ordered {label} stages"
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_command_execution(
+    command: &VerifierCommand,
+    request: &Value,
+    target_id: &str,
+    task_kind: Option<&str>,
+    base: &str,
+    actual: &str,
+    work: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+    types_dir: &Path,
+    policy: &StagePlan,
+    changed_paths: &[String],
+    trusted: &mut Option<TrustedBundleRepo>,
+    environment: &mut BTreeMap<String, String>,
+    jobs: i64,
+) -> Result<CommandPlan> {
+    match command {
+        VerifierCommand::StandaloneStage {
+            stage_key,
+            tier,
+            part,
+            ..
+        } => {
+            let Some(stage) = policy.stages.get(stage_key) else {
+                let m = policy.manifest.as_deref().unwrap_or("stage manifest");
+                bail!("This stage is not declared in the repository’s {m}");
+            };
+            ensure!(
+                StagePlan::is_stage_queueable(stage),
+                "This stage runs only for a verified candidate"
+            );
+            if part.is_some() {
+                ensure!(
+                    stage.get("phases").is_some(),
+                    "This standalone stage does not declare verification parts"
+                );
+            }
+            let stage_vec = vec![(stage_key.clone(), stage.clone())];
+            let stage_tier = tier
+                .as_deref()
+                .unwrap_or_else(|| default_tier_for_stage(stage));
+            let resolved_scope = Some(resolve_scope_for_stages(
+                policy,
+                &stage_vec,
+                Some(work),
+                Some(changed_paths),
+                stage_tier,
+            ));
+            Ok(CommandPlan::RunStages(StageExecutionPlan {
+                selected: stage_vec,
+                skipped_stages: Vec::new(),
+                resolved_scope,
+            }))
+        }
+        VerifierCommand::Warm { .. } => {
+            let planned = warm_commands(work, policy)?;
+            // Drop the temporary bare repo before running untrusted warm commands.
+            drop(trusted.take());
+            if planned.is_empty() {
+                println!("No locked development shell in the enrolled verification directories.");
+                let _ = std::io::stdout().flush();
+            }
+            for cmd in planned {
+                if let Err(err) = run_shards(&cmd, work, environment, 1, jobs, None) {
+                    match err {
+                        StageRunError::CommandFailed(m) => bail!("{m}"),
+                        StageRunError::Internal(e) => return Err(e),
+                    }
+                }
+            }
+            Ok(CommandPlan::RunStages(StageExecutionPlan {
+                selected: Vec::new(),
+                skipped_stages: Vec::new(),
+                resolved_scope: None,
+            }))
+        }
+        VerifierCommand::Verification { tier, part, .. } => {
+            let all_verif = policy.verification_stages()?;
+            let tier = tier.as_deref().unwrap_or("verification");
+            let scope =
+                resolve_scope_for_stages(policy, &all_verif, Some(work), Some(changed_paths), tier);
+            let (selected, skipped_stages) = partition_stages_by_scope(all_verif, &scope);
+            log_skipped_scope(&skipped_stages, &scope, part.is_none());
+            if part.is_none() {
+                verify_expected_stages_if_present(request, &selected, "verification")?;
+            }
+            Ok(CommandPlan::RunStages(StageExecutionPlan {
+                selected,
+                skipped_stages,
+                resolved_scope: Some(scope),
+            }))
+        }
+        VerifierCommand::RegressionProof { .. } => {
+            ensure!(
+                task_kind == Some(tasks::REGRESSION_FIX),
+                "regression-proof phase requires task_kind=regression-fix"
+            );
+            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+                let expected = parse_expected_stages(expected_val)?;
+                ensure!(
+                    expected == vec!["regression-proof".to_owned()],
+                    "The controller and verifier disagree on the regression-proof stage"
+                );
+            }
+            let test_name = request
+                .get("regression_test")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Missing regression_test for regression-proof phase"))?;
+            let ws_arg = request
+                .get("regression_workspace")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            let offset = position();
+            match tasks::run_regression_proof_in_repo(
+                work,
+                base,
+                actual,
+                ws_arg,
+                test_name,
+                environment,
+                data_dir,
+                false,
+                work.parent().unwrap_or(workspace),
+                jobs,
+            ) {
+                Ok(rp) => {
+                    println!("KITCHEN_PHASE_PASS regression-proof {actual}");
+                    let _ = std::io::stdout().flush();
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "regression_proof".into(),
+                        serde_json::json!({
+                            "test": rp.test,
+                            "workspace": rp.workspace,
+                            "baseline_outcome": "failed",
+                            "candidate_outcome": "passed",
+                            "overlay_paths": rp.overlay_paths,
+                        }),
+                    );
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::Passed(extra)))
+                }
+                Err(StageRunError::CommandFailed(msg)) => {
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::StageFailed(
+                        StageFailure {
+                            stage: "regression-proof".to_owned(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: None,
+                            browser_error: None,
+                            acceptance_tests: None,
+                            phase_durations_ms: BTreeMap::new(),
+                            skipped_phases: Vec::new(),
+                        },
+                    )))
+                }
+                Err(StageRunError::Internal(err)) => Err(err),
+            }
+        }
+        VerifierCommand::BootstrapVerify { .. } => {
+            ensure!(
+                task_kind == Some(tasks::BOOTSTRAP_VERIFICATION),
+                "bootstrap-verify phase requires task_kind=bootstrap-verification"
+            );
+            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+                let expected = parse_expected_stages(expected_val)?;
+                ensure!(
+                    expected == vec!["bootstrap-verify".to_owned()],
+                    "The controller and verifier disagree on the bootstrap-verify stage"
+                );
+            }
+            let offset = position();
+            match tasks::validate_bootstrap_verification_in_repo(work, target_id, actual, types_dir)
+                .await
+            {
+                Ok(bv) => {
+                    println!(
+                        "KITCHEN_PHASE_PASS bootstrap-verify {actual} stages={} skills={}",
+                        bv.stage_keys.len(),
+                        bv.skill_paths.len()
+                    );
+                    let _ = std::io::stdout().flush();
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "bootstrap_verify".into(),
+                        serde_json::json!({
+                            "manifest_hash": bv.manifest_hash,
+                            "stage_keys": bv.stage_keys,
+                            "browser_criteria": bv.browser_criteria,
+                            "skill_paths": bv.skill_paths,
+                            "pillars": bv.pillars,
+                        }),
+                    );
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::Passed(extra)))
+                }
+                Err(StageRunError::CommandFailed(msg)) => {
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::StageFailed(
+                        StageFailure {
+                            stage: "bootstrap-verify".to_owned(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: None,
+                            browser_error: None,
+                            acceptance_tests: None,
+                            phase_durations_ms: BTreeMap::new(),
+                            skipped_phases: Vec::new(),
+                        },
+                    )))
+                }
+                Err(StageRunError::Internal(err)) => Err(err),
+            }
+        }
+        VerifierCommand::Quick { tier, part } => {
+            let raw_sel = policy.runnable("quick");
+            ensure!(
+                !raw_sel.is_empty(),
+                "The repository declares no runnable stage for this phase"
+            );
+            let tier = tier.as_deref().unwrap_or("quick");
+            let scope =
+                resolve_scope_for_stages(policy, &raw_sel, Some(work), Some(changed_paths), tier);
+            let (selected, skipped_stages) = partition_stages_by_scope(raw_sel, &scope);
+            log_skipped_scope(&skipped_stages, &scope, false);
+            if part.is_none() {
+                let expected_val = request
+                    .get("expected_stages")
+                    .ok_or_else(|| anyhow!("Missing expected_stages for quick phase"))?;
+                let expected = parse_expected_stages(expected_val)?;
+                let actual_keys: Vec<String> = selected.iter().map(|(k, _)| k.clone()).collect();
+                ensure!(
+                    actual_keys == expected,
+                    "The controller and verifier disagree on the ordered quick stages"
+                );
+            }
+            Ok(CommandPlan::RunStages(StageExecutionPlan {
+                selected,
+                skipped_stages,
+                resolved_scope: Some(scope),
+            }))
+        }
+        VerifierCommand::PostStagingDeploy { tier, only } => {
+            let raw_sel = policy.runnable("post-staging-deploy");
+            ensure!(
+                !raw_sel.is_empty(),
+                "The repository declares no runnable stage for this phase"
+            );
+            let exported_tier = tier.as_deref().unwrap_or("full");
+            let scope = resolve_scope_for_scheduled_trigger(
+                policy,
+                &raw_sel,
+                Some(work),
+                Some(changed_paths),
+                "post-staging-deploy",
+                exported_tier,
+            );
+            let mut selected = raw_sel;
+            if let Some(only_key) = only.as_deref() {
+                selected.retain(|(k, _)| k == only_key);
+                ensure!(
+                    !selected.is_empty(),
+                    "The repository declares no runnable stage for this phase"
+                );
+            }
+            let mon = data_dir.join("monitoring.toml");
+            let _ = deployment_receipt(target_id, actual, &mon).await?;
+            environment.insert("KITCHEN_DEPLOYED_REVISION".into(), actual.to_owned());
+            Ok(CommandPlan::RunStages(StageExecutionPlan {
+                selected,
+                skipped_stages: Vec::new(),
+                resolved_scope: Some(scope),
+            }))
+        }
+        VerifierCommand::PhaseStages { phase, tier, only } => {
+            let raw_sel = policy.runnable(phase);
+            let dead_dep_scheduled_only = phase == "scheduled"
+                && only.is_none()
+                && policy
+                    .scope
+                    .as_ref()
+                    .is_some_and(|c| c.effective_dead_dependency_items_scheduled().is_enabled());
+            ensure!(
+                !raw_sel.is_empty() || dead_dep_scheduled_only,
+                "The repository declares no runnable stage for this phase"
+            );
+            let exported_tier = tier.as_deref().unwrap_or(phase.as_str());
+            let scope = resolve_scope_for_scheduled_trigger(
+                policy,
+                &raw_sel,
+                Some(work),
+                Some(changed_paths),
+                phase,
+                exported_tier,
+            );
+            let mut selected = raw_sel;
+            if let Some(only_key) = only.as_deref() {
+                selected.retain(|(k, _)| k == only_key);
+                ensure!(
+                    !selected.is_empty(),
+                    "The repository declares no runnable stage for this phase"
+                );
+            }
+            if matches!(phase.as_str(), "scheduled" | "pre-release") {
+                verify_expected_stages_if_present(request, &selected, phase)?;
+            }
+            Ok(CommandPlan::RunStages(StageExecutionPlan {
+                selected,
+                skipped_stages: Vec::new(),
+                resolved_scope: Some(scope),
+            }))
+        }
+    }
+}
+
 async fn verify_request_inner(
     request: &Value,
     inputs: &Path,
@@ -2114,139 +2834,19 @@ async fn verify_request_inner(
         "Controller and verifier project policies differ"
     );
 
-    let phase = request
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("verification");
-    let req_tier = match request.get("tier") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| anyhow!("Invalid verification tier"))?;
-            ensure!(
-                ALLOWED_PHASE_TIERS.contains(&s),
-                "Unknown verification tier `{s}`"
-            );
-            Some(s)
-        }
-    };
-    let part = match request.get("part") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let p =
-                json_strict_int(v).ok_or_else(|| anyhow!("Invalid verification part request"))?;
-            ensure!(
-                p >= 0
-                    && matches!(phase, "quick" | "verification")
-                    && request.get("warmup").is_none_or(Value::is_null)
-                    && request.get("result_format").and_then(json_strict_int) == Some(1),
-                "Invalid verification part request"
-            );
-            Some(p)
-        }
-    };
-    let req_stage = request
-        .get("stage")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if req_stage.is_some() && phase != "verification" {
-        bail!("A stage run on the branch head has no candidate phase");
-    }
-    let only = match request.get("only") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| anyhow!("Only a candidate phase may select one stage"))?;
-            ensure!(
-                !matches!(phase, "quick" | "verification") && name_re().is_match(s),
-                "Only a candidate phase may select one stage"
-            );
-            Some(s)
-        }
-    };
-
-    let acceptance_tests: Vec<String> = match request.get("acceptance_tests") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => {
-            let parsed = parse_acceptance_tests(v)?;
-            if !parsed.is_empty() {
-                ensure!(
-                    phase == "verification" && req_stage.is_none() && part.is_none(),
-                    "acceptance_tests are only supported for unphased candidate verification"
-                );
-            }
-            parsed
-        }
-    };
-
-    let shards = match request.get("shards") {
-        None => 1,
-        Some(v) => json_strict_int(v).ok_or_else(|| anyhow!("Invalid run shape"))?,
-    };
-    let jobs = match request.get("jobs") {
-        None => SLOT_UNIT_CORES,
-        Some(v) => json_strict_int(v).ok_or_else(|| anyhow!("Invalid run shape"))?,
-    };
-    ensure!(
-        (1..=MAX_SHARDS).contains(&shards) && (1..=256).contains(&jobs),
-        "Invalid run shape"
-    );
-
-    let (run_id, attempt) = candidate_paths::identity(request)?;
-    let bundle = inputs.join(candidate_paths::bundle_name(request, "candidate")?);
-    let req_bundle = request
-        .get("bundle")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("Invalid bundle"))?;
-    let bundle_meta = std::fs::symlink_metadata(&bundle).map_err(|_| anyhow!("Invalid bundle"))?;
-    ensure!(
-        bundle.to_string_lossy() == req_bundle && !bundle_meta.file_type().is_symlink(),
-        "Invalid bundle"
-    );
-
-    let warmup_path: Option<PathBuf> = match request.get("warmup") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
-            let cand = PathBuf::from(s);
-            let expected_prefix = format!("{run_id}-{attempt}-warmup");
-            let name = cand
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
-            let rest = name
-                .strip_prefix(&expected_prefix)
-                .ok_or_else(|| anyhow!("Invalid warmup artifact"))?;
-            let is_symlink = std::fs::symlink_metadata(&cand)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            ensure!(
-                cand.parent() == Some(inputs) && warmup_ext_re().is_match(rest) && !is_symlink,
-                "Invalid warmup artifact"
-            );
-            Some(cand)
-        }
-    };
-
-    let base = request
-        .get("base")
-        .and_then(Value::as_str)
-        .filter(|s| hex40_re().is_match(s))
-        .ok_or_else(|| anyhow!("Invalid commit"))?;
-    let head = request
-        .get("head")
-        .and_then(Value::as_str)
-        .filter(|s| hex40_re().is_match(s))
-        .ok_or_else(|| anyhow!("Invalid commit"))?;
+    let parsed = VerifierCommand::parse(request, inputs)?;
+    let command = parsed.command;
+    let jobs = parsed.jobs;
+    let bundle = parsed.bundle;
+    let base = parsed.base.as_str();
+    let head = parsed.head.as_str();
+    let part = command.part();
 
     let work = match &options.canonical_work_dir {
         Some(canon) => canon.clone(),
-        None => candidate_paths::workspace(workspace, request, phase, only)?,
+        None => {
+            candidate_paths::workspace(workspace, request, command.phase_name(), command.only())?
+        }
     };
     if part.is_none() || part == Some(0) {
         ensure!(!work.exists(), "Verification workspace already exists");
@@ -2450,306 +3050,31 @@ async fn verify_request_inner(
     println!("Verifying commit {actual}");
     let _ = std::io::stdout().flush();
 
-    let mut confirm_deployed = false;
-    let mut skipped_stages: Vec<String> = Vec::new();
-    let mut resolved_scope: Option<ResolvedScope> = None;
-    let mut selected: Vec<(String, Value)> = if let Some(stage_key) = req_stage {
-        let Some(stage) = policy.stages.get(stage_key) else {
-            let m = policy.manifest.as_deref().unwrap_or("stage manifest");
-            bail!("This stage is not declared in the repository’s {m}");
-        };
-        ensure!(
-            StagePlan::is_stage_queueable(stage),
-            "This stage runs only for a verified candidate"
-        );
-        if part.is_some() {
-            ensure!(
-                stage.get("phases").is_some(),
-                "This standalone stage does not declare verification parts"
-            );
-        }
-        let stage_vec = vec![(stage_key.to_owned(), stage.clone())];
-        let stage_tier = req_tier.unwrap_or_else(|| default_tier_for_stage(stage));
-        resolved_scope = Some(resolve_scope_for_stages(
-            &policy,
-            &stage_vec,
-            Some(&work),
-            Some(&changed_paths),
-            stage_tier,
-        ));
-        stage_vec
-    } else if phase == "warm" {
-        let planned = warm_commands(&work, &policy)?;
-        // Drop the temporary bare repo before running untrusted warm commands.
-        drop(trusted.take());
-        if planned.is_empty() {
-            println!("No locked development shell in the enrolled verification directories.");
-            let _ = std::io::stdout().flush();
-        }
-        for cmd in planned {
-            if let Err(err) = run_shards(&cmd, &work, &environment, 1, jobs, None) {
-                match err {
-                    StageRunError::CommandFailed(m) => bail!("{m}"),
-                    StageRunError::Internal(e) => return Err(e),
-                }
-            }
-        }
-        Vec::new()
-    } else if phase == "verification" {
-        let all_verif = policy.verification_stages()?;
-        let tier = req_tier.unwrap_or("verification");
-        let scope =
-            resolve_scope_for_stages(&policy, &all_verif, Some(&work), Some(&changed_paths), tier);
-        let (sel, skipped) = partition_stages_by_scope(all_verif, &scope);
-        let mut logged_skip = false;
-        for key in &skipped {
-            let reason = scope
-                .skip_reasons
-                .get(key)
-                .map(String::as_str)
-                .unwrap_or("no matching changed paths");
-            println!("SKIP {key} ({reason})");
-            logged_skip = true;
-        }
-        if part.is_none() {
-            for phase_key in &scope.skipped_phases {
-                if let Some((stage_prefix, _)) = phase_key.split_once('/') {
-                    if !skipped.iter().any(|s| s == stage_prefix) {
-                        let reason = scope
-                            .skip_reasons
-                            .get(phase_key)
-                            .map(String::as_str)
-                            .unwrap_or("no matching changed paths");
-                        println!("SKIP {phase_key} ({reason})");
-                        logged_skip = true;
-                    }
-                }
-            }
-        }
-        if logged_skip {
-            let _ = std::io::stdout().flush();
-        }
-        if part.is_none() {
-            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
-                let expected = parse_expected_stages(expected_val)?;
-                let actual_keys: Vec<String> = sel.iter().map(|(k, _)| k.clone()).collect();
-                ensure!(
-                    actual_keys == expected,
-                    "The controller and verifier disagree on the ordered verification stages"
-                );
-            }
-        }
-        skipped_stages = skipped;
-        resolved_scope = Some(scope);
-        sel
-    } else if phase == "regression-proof" {
-        ensure!(
-            task_kind == Some(tasks::REGRESSION_FIX),
-            "regression-proof phase requires task_kind=regression-fix"
-        );
-        if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
-            let expected = parse_expected_stages(expected_val)?;
-            ensure!(
-                expected == vec!["regression-proof".to_owned()],
-                "The controller and verifier disagree on the regression-proof stage"
-            );
-        }
-        let test_name = request
-            .get("regression_test")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Missing regression_test for regression-proof phase"))?;
-        let ws_arg = request
-            .get("regression_workspace")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(".");
-        let offset = position();
-        match tasks::run_regression_proof_in_repo(
-            &work,
-            base,
-            &actual,
-            ws_arg,
-            test_name,
-            &environment,
-            data_dir,
-            false,
-            work.parent().unwrap_or(workspace),
-            jobs,
-        ) {
-            Ok(rp) => {
-                println!("KITCHEN_PHASE_PASS regression-proof {actual}");
-                let _ = std::io::stdout().flush();
-                let mut extra = Map::new();
-                extra.insert(
-                    "regression_proof".into(),
-                    serde_json::json!({
-                        "test": rp.test,
-                        "workspace": rp.workspace,
-                        "baseline_outcome": "failed",
-                        "candidate_outcome": "passed",
-                        "overlay_paths": rp.overlay_paths,
-                    }),
-                );
-                return Ok(VerifyOutcome::Passed(extra));
-            }
-            Err(StageRunError::CommandFailed(msg)) => {
-                println!("{msg}");
-                let _ = std::io::stdout().flush();
-                return Ok(VerifyOutcome::StageFailed(StageFailure {
-                    stage: "regression-proof".to_owned(),
-                    start: offset,
-                    end: position(),
-                    message: msg,
-                    browser: None,
-                    browser_error: None,
-                    acceptance_tests: None,
-                    phase_durations_ms: BTreeMap::new(),
-                    skipped_phases: Vec::new(),
-                }));
-            }
-            Err(StageRunError::Internal(err)) => return Err(err),
-        }
-    } else if phase == "bootstrap-verify" {
-        ensure!(
-            task_kind == Some(tasks::BOOTSTRAP_VERIFICATION),
-            "bootstrap-verify phase requires task_kind=bootstrap-verification"
-        );
-        if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
-            let expected = parse_expected_stages(expected_val)?;
-            ensure!(
-                expected == vec!["bootstrap-verify".to_owned()],
-                "The controller and verifier disagree on the bootstrap-verify stage"
-            );
-        }
-        let offset = position();
-        match tasks::validate_bootstrap_verification_in_repo(&work, target_id, &actual, &types_dir)
-            .await
-        {
-            Ok(bv) => {
-                println!(
-                    "KITCHEN_PHASE_PASS bootstrap-verify {actual} stages={} skills={}",
-                    bv.stage_keys.len(),
-                    bv.skill_paths.len()
-                );
-                let _ = std::io::stdout().flush();
-                let mut extra = Map::new();
-                extra.insert(
-                    "bootstrap_verify".into(),
-                    serde_json::json!({
-                        "manifest_hash": bv.manifest_hash,
-                        "stage_keys": bv.stage_keys,
-                        "browser_criteria": bv.browser_criteria,
-                        "skill_paths": bv.skill_paths,
-                        "pillars": bv.pillars,
-                    }),
-                );
-                return Ok(VerifyOutcome::Passed(extra));
-            }
-            Err(StageRunError::CommandFailed(msg)) => {
-                println!("{msg}");
-                let _ = std::io::stdout().flush();
-                return Ok(VerifyOutcome::StageFailed(StageFailure {
-                    stage: "bootstrap-verify".to_owned(),
-                    start: offset,
-                    end: position(),
-                    message: msg,
-                    browser: None,
-                    browser_error: None,
-                    acceptance_tests: None,
-                    phase_durations_ms: BTreeMap::new(),
-                    skipped_phases: Vec::new(),
-                }));
-            }
-            Err(StageRunError::Internal(err)) => return Err(err),
-        }
-    } else {
-        let raw_sel = policy.runnable(phase);
-        let dead_dep_scheduled_only = phase == "scheduled"
-            && only.is_none()
-            && policy
-                .scope
-                .as_ref()
-                .is_some_and(|c| c.effective_dead_dependency_items_scheduled().is_enabled());
-        ensure!(
-            !raw_sel.is_empty() || dead_dep_scheduled_only,
-            "The repository declares no runnable stage for this phase"
-        );
-        let (mut sel, skipped) = if phase == "quick" {
-            let tier = req_tier.unwrap_or("quick");
-            let scope = resolve_scope_for_stages(
-                &policy,
-                &raw_sel,
-                Some(&work),
-                Some(&changed_paths),
-                tier,
-            );
-            let partitioned = partition_stages_by_scope(raw_sel, &scope);
-            for key in &partitioned.1 {
-                let reason = scope
-                    .skip_reasons
-                    .get(key)
-                    .map(String::as_str)
-                    .unwrap_or("no matching changed paths");
-                println!("SKIP {key} ({reason})");
-            }
-            resolved_scope = Some(scope);
-            partitioned
-        } else {
-            let exported_tier = req_tier.unwrap_or(if phase == "post-staging-deploy" {
-                "full"
-            } else {
-                phase
-            });
-            let scope = resolve_scope_for_scheduled_trigger(
-                &policy,
-                &raw_sel,
-                Some(&work),
-                Some(&changed_paths),
-                phase,
-                exported_tier,
-            );
-            resolved_scope = Some(scope);
-            (raw_sel, Vec::new())
-        };
-        if !skipped.is_empty() {
-            let _ = std::io::stdout().flush();
-        }
-        skipped_stages = skipped;
-        if let Some(only_key) = only {
-            sel.retain(|(k, _)| k == only_key);
-            ensure!(
-                !sel.is_empty(),
-                "The repository declares no runnable stage for this phase"
-            );
-        }
-        if phase == "quick" && part.is_none() {
-            let expected_val = request
-                .get("expected_stages")
-                .ok_or_else(|| anyhow!("Missing expected_stages for quick phase"))?;
-            let expected = parse_expected_stages(expected_val)?;
-            let actual_keys: Vec<String> = sel.iter().map(|(k, _)| k.clone()).collect();
-            ensure!(
-                actual_keys == expected,
-                "The controller and verifier disagree on the ordered quick stages"
-            );
-        } else if matches!(phase, "scheduled" | "pre-release") && part.is_none() {
-            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
-                let expected = parse_expected_stages(expected_val)?;
-                let actual_keys: Vec<String> = sel.iter().map(|(k, _)| k.clone()).collect();
-                ensure!(
-                    actual_keys == expected,
-                    "The controller and verifier disagree on the ordered {phase} stages"
-                );
-            }
-        }
-        if phase == "post-staging-deploy" {
-            let mon = data_dir.join("monitoring.toml");
-            let _ = deployment_receipt(target_id, &actual, &mon).await?;
-            confirm_deployed = true;
-            environment.insert("KITCHEN_DEPLOYED_REVISION".into(), actual.clone());
-        }
-        sel
+    let StageExecutionPlan {
+        mut selected,
+        skipped_stages,
+        resolved_scope,
+    } = match plan_command_execution(
+        &command,
+        request,
+        target_id,
+        task_kind,
+        base,
+        &actual,
+        &work,
+        workspace,
+        data_dir,
+        &types_dir,
+        &policy,
+        &changed_paths,
+        &mut trusted,
+        &mut environment,
+        jobs,
+    )
+    .await?
+    {
+        CommandPlan::EarlyReturn(outcome) => return Ok(outcome),
+        CommandPlan::RunStages(plan) => plan,
     };
 
     if let Some(ref scope) = resolved_scope {
@@ -2800,33 +3125,8 @@ async fn verify_request_inner(
     let mut observations: Option<BTreeMap<String, i64>> = None;
     let mut dead_dep_warnings: Vec<DeadDependencyItem> = Vec::new();
 
-    // Native static dead-dependency-item check (`LAB-172`):
-    // - On PR `verification` (once: unphased or part 0, when non-ignored and base != head):
-    //   diff-scoped check when `[scope].dead_dependency_items` is `"warn"` or `"fail"`.
-    // - On `scheduled` (unphased): full-workspace sweep when
-    //   `[scope].dead_dependency_items_scheduled` is `"warn"` or `"fail"`.
-    let dead_dep_run: Option<(DeadDependencyItemsMode, bool)> = if phase == "verification"
-        && req_stage.is_none()
-        && base != actual
-        && (part.is_none() || part == Some(0))
-        && resolved_scope.as_ref().is_none_or(|s| !s.ignored_only)
-    {
-        let mode = policy
-            .scope
-            .as_ref()
-            .map(|c| c.effective_dead_dependency_items())
-            .unwrap_or(DeadDependencyItemsMode::Off);
-        mode.is_enabled().then_some((mode, false))
-    } else if phase == "scheduled" && req_stage.is_none() && only.is_none() && part.is_none() {
-        let mode = policy
-            .scope
-            .as_ref()
-            .map(|c| c.effective_dead_dependency_items_scheduled())
-            .unwrap_or(DeadDependencyItemsMode::Off);
-        mode.is_enabled().then_some((mode, true))
-    } else {
-        None
-    };
+    // Native static dead-dependency-item check (`LAB-172`).
+    let dead_dep_run = command.dead_dep_run(&policy, base, &actual, resolved_scope.as_ref());
 
     if let Some((dead_mode, full_sweep)) = dead_dep_run {
         let cargo_required = policy.scope.as_ref().is_some_and(|c| c.cargo_workspace);
@@ -3042,12 +3342,8 @@ async fn verify_request_inner(
         }
 
         let check = stage_check(stage)?;
-        let effective_shards = if req_stage.is_some() { shards } else { 1 };
-        let effective_warmup = if req_stage.is_some() {
-            warmup_path.as_deref()
-        } else {
-            None
-        };
+        let effective_shards = command.effective_shards();
+        let effective_warmup = command.effective_warmup();
         if let Err(err) = run_stage_check_with_matrix(
             key,
             &check,
@@ -3093,6 +3389,7 @@ async fn verify_request_inner(
     snapshot.verify_worktree(&work, "Gate changed tracked source")?;
 
     let mut acceptance_test_outcomes: BTreeMap<String, String> = BTreeMap::new();
+    let acceptance_tests = command.acceptance_tests();
     if !acceptance_tests.is_empty() {
         check_stopping()?;
         let offset = position();
@@ -3107,7 +3404,7 @@ async fn verify_request_inner(
             &work,
             base,
             &actual,
-            &acceptance_tests,
+            acceptance_tests,
             &environment,
             work.parent().unwrap_or(workspace),
             jobs,
@@ -3143,19 +3440,13 @@ async fn verify_request_inner(
         snapshot.verify_worktree(&work, "Gate changed tracked source")?;
     }
 
-    let observed = if confirm_deployed {
+    let observed = if command.confirms_deployed() {
         Some(deployment_receipt(target_id, &actual, &data_dir.join("monitoring.toml")).await?)
     } else {
         None
     };
 
-    if let Some(p) = part {
-        println!("KITCHEN_PART_PASS {p} {actual}");
-    } else if phase == "verification" {
-        println!("KITCHEN_GATE_PASS {actual}");
-    } else {
-        println!("KITCHEN_PHASE_PASS {phase} {actual}");
-    }
+    println!("{}", command.pass_banner(&actual));
     let _ = std::io::stdout().flush();
 
     let mut extra = Map::new();
@@ -4498,5 +4789,103 @@ mod tests {
         )
         .unwrap();
         snapshot.verify_worktree(&work, "tampered").unwrap();
+    }
+
+    #[test]
+    fn verifier_command_parse_classifies_modes_and_rejects_invalid_flag_combinations() {
+        let inputs = tempfile::tempdir().unwrap();
+        let run_id = "11111111-1111-1111-1111-111111111111";
+        let bundle = inputs.path().join(format!("{run_id}-1-candidate.bundle"));
+        std::fs::write(&bundle, b"bundle").unwrap();
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let base_req = || {
+            serde_json::json!({
+                "run_id": run_id,
+                "attempt": 1,
+                "bundle": bundle.to_string_lossy(),
+                "base": base,
+                "head": head,
+            })
+        };
+
+        // Default unphased verification.
+        let parsed = VerifierCommand::parse(&base_req(), inputs.path()).unwrap();
+        assert_eq!(
+            parsed.command,
+            VerifierCommand::Verification {
+                tier: None,
+                part: None,
+                acceptance_tests: Vec::new(),
+            }
+        );
+        assert!(!parsed.command.confirms_deployed());
+        assert_eq!(
+            parsed.command.pass_banner(&head),
+            format!("KITCHEN_GATE_PASS {head}")
+        );
+
+        // Standalone stage run preserves shards.
+        let mut stage_req = base_req();
+        stage_req["stage"] = serde_json::json!("unit");
+        stage_req["shards"] = serde_json::json!(4);
+        let parsed = VerifierCommand::parse(&stage_req, inputs.path()).unwrap();
+        assert!(matches!(
+            parsed.command,
+            VerifierCommand::StandaloneStage {
+                ref stage_key,
+                shards: 4,
+                ..
+            } if stage_key == "unit"
+        ));
+        assert_eq!(parsed.command.effective_shards(), 4);
+
+        // Post-staging deploy sets confirms_deployed without any boolean flag.
+        let mut deploy_req = base_req();
+        deploy_req["phase"] = serde_json::json!("post-staging-deploy");
+        let parsed = VerifierCommand::parse(&deploy_req, inputs.path()).unwrap();
+        assert!(parsed.command.confirms_deployed());
+        assert_eq!(
+            parsed.command.pass_banner(&head),
+            format!("KITCHEN_PHASE_PASS post-staging-deploy {head}")
+        );
+
+        // Reject stage + non-verification phase with exact message.
+        let mut bad_stage = base_req();
+        bad_stage["phase"] = serde_json::json!("quick");
+        bad_stage["stage"] = serde_json::json!("unit");
+        let err = VerifierCommand::parse(&bad_stage, inputs.path()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "A stage run on the branch head has no candidate phase"
+        );
+
+        // Reject `only` on verification phase with exact message.
+        let mut bad_only = base_req();
+        bad_only["only"] = serde_json::json!("unit");
+        let err = VerifierCommand::parse(&bad_only, inputs.path()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Only a candidate phase may select one stage"
+        );
+
+        // Reject `acceptance_tests` with `part` with exact message.
+        let mut bad_acc = base_req();
+        bad_acc["part"] = serde_json::json!(0);
+        bad_acc["result_format"] = serde_json::json!(1);
+        bad_acc["acceptance_tests"] = serde_json::json!(["my_test"]);
+        let err = VerifierCommand::parse(&bad_acc, inputs.path()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "acceptance_tests are only supported for unphased candidate verification"
+        );
+
+        // Multiple invalid fields: tier validation runs before stage/phase validation.
+        let mut multi_bad = base_req();
+        multi_bad["tier"] = serde_json::json!("bogus");
+        multi_bad["phase"] = serde_json::json!("quick");
+        multi_bad["stage"] = serde_json::json!("unit");
+        let err = VerifierCommand::parse(&multi_bad, inputs.path()).unwrap_err();
+        assert_eq!(err.to_string(), "Unknown verification tier `bogus`");
     }
 }

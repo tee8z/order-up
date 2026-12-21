@@ -13,7 +13,7 @@
 //!   commits after queueing ("stop pushing once queued"), hits a rebase conflict, fails
 //!   verification, or fails required checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,7 @@ use uuid::Uuid;
 use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
-use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
+use order_up_adapters::github::{GitHub, LandingPrInfo, PrMergeMethod, PullRequestState};
 use order_up_adapters::verifier::{
     VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
@@ -133,9 +133,77 @@ impl InFlightLandFilter {
     }
 }
 
-fn dequeued_reconcile_cache() -> &'static Mutex<HashMap<i64, Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_DEQUEUED_RECONCILE_CACHE: usize = 4096;
+
+/// Bounded, self-pruning cooldown table for external PR reconciliation of
+/// recently dequeued land-queue entries. Prunes expired entries and evicts the
+/// oldest entry FIFO when at capacity so memory stays bounded across long-lived
+/// controller processes.
+#[derive(Debug)]
+struct DequeuedReconcileThrottle {
+    cap: usize,
+    entries: HashMap<i64, Instant>,
+    order: VecDeque<(i64, Instant)>,
+}
+
+impl DequeuedReconcileThrottle {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Returns `true` if `entry_id` may be checked at `now` (and records `now`),
+    /// or `false` if it was already checked within `cooldown`.
+    fn allow_and_record(&mut self, entry_id: i64, now: Instant, cooldown: Duration) -> bool {
+        if self
+            .entries
+            .get(&entry_id)
+            .is_some_and(|last| now.saturating_duration_since(*last) < cooldown)
+        {
+            return false;
+        }
+        self.prune_expired(now, cooldown);
+        self.entries.insert(entry_id, now);
+        self.order.push_back((entry_id, now));
+        while self.entries.len() > self.cap {
+            let Some((oldest_id, oldest_ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&oldest_id) == Some(&oldest_ts) {
+                self.entries.remove(&oldest_id);
+            }
+        }
+        // Compact stale duplicate queue nodes if repeated refreshes accumulate.
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order
+                .retain(|(id, ts)| self.entries.get(id) == Some(ts));
+        }
+        true
+    }
+
+    fn prune_expired(&mut self, now: Instant, cooldown: Duration) {
+        while let Some(&(oldest_id, oldest_ts)) = self.order.front() {
+            if now.saturating_duration_since(oldest_ts) < cooldown {
+                break;
+            }
+            self.order.pop_front();
+            if self.entries.get(&oldest_id) == Some(&oldest_ts) {
+                self.entries.remove(&oldest_id);
+            }
+        }
+    }
+
+    fn remove(&mut self, entry_id: i64) {
+        self.entries.remove(&entry_id);
+    }
+}
+
+fn dequeued_reconcile_cache() -> &'static Mutex<DequeuedReconcileThrottle> {
+    static CACHE: OnceLock<Mutex<DequeuedReconcileThrottle>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DequeuedReconcileThrottle::new(MAX_DEQUEUED_RECONCILE_CACHE)))
 }
 
 /// Reconcile recent `dequeued` entries against GitHub so PRs merged or closed outside
@@ -176,12 +244,54 @@ async fn reconcile_dequeued_entries_with_policy(
         .db
         .recent_dequeued_land_queue(DEQUEUED_RECONCILE_LIMIT)
         .await?;
+    Ok(reconcile_dequeued_entries_loop(
+        entries,
+        registry,
+        cancel,
+        min_age_secs,
+        cooldown,
+        dequeued_reconcile_cache(),
+        Instant::now,
+        |repo, pr_number| {
+            let github = Arc::clone(&deps.github);
+            async move { github.inspect_pr_for_landing(&repo, pr_number).await }
+        },
+        |entry_id, new_state, rebased_head, reason| {
+            let db = deps.db.clone();
+            async move {
+                db.reconcile_dequeued_land_entry(entry_id, new_state, rebased_head, reason)
+                    .await
+                    .unwrap_or(false)
+            }
+        },
+    )
+    .await)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_dequeued_entries_loop<C, I, IFut, A, AFut>(
+    entries: Vec<LandQueueEntry>,
+    registry: &ProjectRegistry,
+    cancel: CancellationToken,
+    min_age_secs: i64,
+    cooldown: Duration,
+    throttle: &Mutex<DequeuedReconcileThrottle>,
+    mut clock: C,
+    mut inspect_pr: I,
+    mut apply_transition: A,
+) -> usize
+where
+    C: FnMut() -> Instant,
+    I: FnMut(String, u64) -> IFut,
+    IFut: std::future::Future<Output = AdapterResult<LandingPrInfo>>,
+    A: FnMut(i64, LandQueueState, Option<String>, String) -> AFut,
+    AFut: std::future::Future<Output = bool>,
+{
     if entries.is_empty() {
-        return Ok(0);
+        return 0;
     }
 
     let now_utc = OffsetDateTime::now_utc();
-    let now_mono = Instant::now();
     let mut reconciled = 0usize;
 
     for entry in entries {
@@ -198,23 +308,13 @@ async fn reconcile_dequeued_entries_with_policy(
             }
         }
         if !cooldown.is_zero() {
-            let mut cache = dequeued_reconcile_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache
-                .get(&entry.id)
-                .is_some_and(|last| now_mono.saturating_duration_since(*last) < cooldown)
-            {
+            let mut cache = throttle.lock().unwrap_or_else(|e| e.into_inner());
+            if !cache.allow_and_record(entry.id, clock(), cooldown) {
                 continue;
             }
-            cache.insert(entry.id, now_mono);
         }
 
-        let info = match deps
-            .github
-            .inspect_pr_for_landing(&entry.repository, entry.pr_number)
-            .await
-        {
+        let info = match inspect_pr(entry.repository.clone(), entry.pr_number).await {
             Ok(info) => info,
             Err(err) => {
                 tracing::debug!(
@@ -243,21 +343,15 @@ async fn reconcile_dequeued_entries_with_policy(
         };
 
         if let Some((new_state, rebased_head, reason)) = transition {
-            if deps
-                .db
-                .reconcile_dequeued_land_entry(entry.id, new_state, rebased_head, reason)
-                .await
-                .unwrap_or(false)
-            {
+            if apply_transition(entry.id, new_state, rebased_head, reason).await {
                 reconciled += 1;
-                if let Ok(mut cache) = dequeued_reconcile_cache().lock() {
-                    cache.remove(&entry.id);
-                }
+                let mut cache = throttle.lock().unwrap_or_else(|e| e.into_inner());
+                cache.remove(entry.id);
             }
         }
     }
 
-    Ok(reconciled)
+    reconciled
 }
 
 /// Canonical lowercase repository key for an active land-queue entry.
@@ -8302,5 +8396,196 @@ paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
         assert!(assumptions.iter().any(
             |a| a.contains("[coder]") && a.contains("Return 0 on i32 multiplication overflow")
         ));
+    }
+
+    #[test]
+    fn dequeued_reconcile_throttle_bounds_entries_and_prunes_expired() {
+        let mut throttle = DequeuedReconcileThrottle::new(3);
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(60);
+
+        assert!(throttle.allow_and_record(1, t0, cooldown));
+        assert!(!throttle.allow_and_record(1, t0 + Duration::from_secs(10), cooldown));
+        assert!(throttle.allow_and_record(2, t0 + Duration::from_secs(1), cooldown));
+        assert!(throttle.allow_and_record(3, t0 + Duration::from_secs(2), cooldown));
+        assert_eq!(throttle.entries.len(), 3);
+
+        // Inserting a 4th entry evicts the oldest entry (1) while keeping 2 and 3 throttled.
+        assert!(throttle.allow_and_record(4, t0 + Duration::from_secs(3), cooldown));
+        assert_eq!(throttle.entries.len(), 3);
+        assert!(!throttle.allow_and_record(2, t0 + Duration::from_secs(10), cooldown));
+        assert!(!throttle.allow_and_record(3, t0 + Duration::from_secs(10), cooldown));
+        assert!(throttle.allow_and_record(1, t0 + Duration::from_secs(10), cooldown));
+
+        // After cooldown elapses, expired entries prune cleanly and are allowed again.
+        assert!(throttle.allow_and_record(2, t0 + Duration::from_secs(120), cooldown));
+        assert_eq!(throttle.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dequeued_reconcile_throttle_interleaved_passes_use_monotonic_admission_time() {
+        use order_up_adapters::github::LandingChecksSummary;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::sync::Notify;
+
+        let throttle = Arc::new(Mutex::new(DequeuedReconcileThrottle::new(2)));
+        let base_instant = Instant::now();
+        let clock_secs = Arc::new(AtomicU64::new(0));
+        let cooldown = Duration::from_secs(60);
+
+        let registry = ProjectRegistry::from_toml_str(
+            r#"
+version = 2
+[targets.demo]
+name = "Demo"
+repository = "o/r"
+branch = "main"
+project = "DEMO"
+deployment = "None"
+"#,
+        )
+        .unwrap();
+
+        // Use a recent timestamp within DEQUEUED_RECONCILE_MAX_AGE_SECS.
+        let recent_ts = (OffsetDateTime::now_utc() - time::Duration::seconds(300))
+            .format(&Rfc3339)
+            .unwrap();
+        let mk_recent = |id: i64, pr_number: u64| {
+            let mut e = entry(pr_number, None);
+            e.id = id;
+            e.state = LandQueueState::Dequeued;
+            e.target_id = "demo".to_owned();
+            e.updated_at = recent_ts.clone();
+            e
+        };
+
+        let open_pr = |number: u64| LandingPrInfo {
+            url: format!("https://github.com/o/r/pull/{number}"),
+            number,
+            state: PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: "branch".to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: "abc".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "CLEAN".to_owned(),
+            review_decision: None,
+            checks: LandingChecksSummary::default(),
+            changed_files: None,
+            additions: None,
+            deletions: None,
+            files: Vec::new(),
+            files_truncated: false,
+            all_commits_signed: None,
+            unresolved_review_threads: None,
+        };
+
+        let pass_a_entered_pr1 = Arc::new(Notify::new());
+        let release_pass_a = Arc::new(Notify::new());
+        let inspected = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        // Pass A starts at t=0s with [entry 1, entry 3] and pauses while awaiting PR #101.
+        let throttle_a = Arc::clone(&throttle);
+        let clock_a = Arc::clone(&clock_secs);
+        let reg_a = registry.clone();
+        let entered_a = Arc::clone(&pass_a_entered_pr1);
+        let release_a = Arc::clone(&release_pass_a);
+        let inspected_a = Arc::clone(&inspected);
+        let entries_a = vec![mk_recent(1, 101), mk_recent(3, 103)];
+        let pass_a = tokio::spawn(async move {
+            reconcile_dequeued_entries_loop(
+                entries_a,
+                &reg_a,
+                CancellationToken::new(),
+                0,
+                cooldown,
+                &throttle_a,
+                move || base_instant + Duration::from_secs(clock_a.load(Ordering::Acquire)),
+                move |_repo, pr| {
+                    let entered = Arc::clone(&entered_a);
+                    let release = Arc::clone(&release_a);
+                    let inspected = Arc::clone(&inspected_a);
+                    async move {
+                        inspected.lock().unwrap().push(pr);
+                        if pr == 101 {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok(open_pr(pr))
+                    }
+                },
+                |_, _, _, _| async { false },
+            )
+            .await
+        });
+
+        // Wait until Pass A has admitted entry 1 at t=0s and is awaiting GitHub.
+        pass_a_entered_pr1.notified().await;
+
+        // Advance clock to t=65s (entry 1 is now expired past 60s cooldown) and run Pass B for entry 2.
+        clock_secs.store(65, Ordering::Release);
+        let clock_b = Arc::clone(&clock_secs);
+        let inspected_b = Arc::clone(&inspected);
+        reconcile_dequeued_entries_loop(
+            vec![mk_recent(2, 102)],
+            &registry,
+            CancellationToken::new(),
+            0,
+            cooldown,
+            &throttle,
+            move || base_instant + Duration::from_secs(clock_b.load(Ordering::Acquire)),
+            move |_repo, pr| {
+                let inspected = Arc::clone(&inspected_b);
+                async move {
+                    inspected.lock().unwrap().push(pr);
+                    Ok(open_pr(pr))
+                }
+            },
+            |_, _, _, _| async { false },
+        )
+        .await;
+
+        // Advance clock to t=70s and let Pass A resume to process entry 3.
+        // Because Pass A samples the clock under the mutex per entry, entry 3 is
+        // recorded at t=70s, expired entry 1 is pruned, and live entry 2 is preserved.
+        clock_secs.store(70, Ordering::Release);
+        release_pass_a.notify_one();
+        pass_a.await.unwrap();
+
+        assert_eq!(
+            throttle.lock().unwrap().entries.get(&3).copied(),
+            Some(base_instant + Duration::from_secs(70)),
+            "resumed Pass A must record current clock time for entry 3"
+        );
+
+        // Pass C at t=75s must keep live entry 2 throttled (no redundant GitHub inspect).
+        clock_secs.store(75, Ordering::Release);
+        let clock_c = Arc::clone(&clock_secs);
+        let inspected_c = Arc::clone(&inspected);
+        reconcile_dequeued_entries_loop(
+            vec![mk_recent(2, 102)],
+            &registry,
+            CancellationToken::new(),
+            0,
+            cooldown,
+            &throttle,
+            move || base_instant + Duration::from_secs(clock_c.load(Ordering::Acquire)),
+            move |_repo, pr| {
+                let inspected = Arc::clone(&inspected_c);
+                async move {
+                    inspected.lock().unwrap().push(pr);
+                    Ok(open_pr(pr))
+                }
+            },
+            |_, _, _, _| async { false },
+        )
+        .await;
+
+        assert_eq!(
+            *inspected.lock().unwrap(),
+            vec![101, 102, 103],
+            "live entry 2 (PR #102) must remain throttled after Pass A resumes"
+        );
     }
 }
