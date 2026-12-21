@@ -15,8 +15,8 @@ use crate::cluster::{validate_k8s_dns_label, RemoteExecutionBackend, WorkerTaskH
 use crate::{AdapterError, AdapterResult};
 use async_trait::async_trait;
 use order_up_core::sandbox::{
-    SandboxAttempt, SandboxCompletion, SandboxCreate, SandboxDisposition, SandboxPlacement,
-    SandboxUpdate, PLACEMENT_REFRESH_NS,
+    PendingSandboxClaimItem, PendingSandboxCursor, SandboxAttempt, SandboxCompletion,
+    SandboxCreate, SandboxDisposition, SandboxPlacement, SandboxUpdate, PLACEMENT_REFRESH_NS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -564,7 +564,10 @@ pub struct SandboxResult {
 #[async_trait]
 pub trait SandboxJournal: Send + Sync {
     async fn record(&self, attempt: &SandboxAttempt, update: SandboxUpdate) -> AdapterResult<()>;
-    async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>>;
+    async fn pending(
+        &self,
+        after: PendingSandboxCursor,
+    ) -> AdapterResult<Vec<PendingSandboxClaimItem>>;
     /// Every dispatch of one verification identity, in dispatch order.
     async fn dispatches(
         &self,
@@ -582,7 +585,7 @@ pub struct RemoteSandboxVerifier {
     allowed_templates: BTreeSet<String>,
     journal: Arc<dyn SandboxJournal>,
     active: Mutex<BTreeMap<String, Weak<Operation>>>,
-    cursor: Mutex<String>,
+    cursor: Mutex<PendingSandboxCursor>,
 }
 
 /// Serialize decisions for one verification identity, across all dispatches.
@@ -1103,13 +1106,23 @@ impl Verifier for RemoteSandboxVerifier {
     async fn reconcile(&self) -> AdapterResult<()> {
         // One bounded page per sweep. Never create a claim, post status or
         // promote an interrupted run during replay.
-        let after = self.cursor.lock().unwrap().clone();
-        let pending = self.journal.pending(&after).await?;
+        let after = *self.cursor.lock().unwrap();
+        let pending = self.journal.pending(after).await?;
         if pending.is_empty() {
-            self.cursor.lock().unwrap().clear();
+            *self.cursor.lock().unwrap() = PendingSandboxCursor::start();
         }
-        for (mut attempt, committed) in pending {
-            *self.cursor.lock().unwrap() = attempt.task_id.clone();
+        for item in pending {
+            *self.cursor.lock().unwrap() = item.cursor();
+            let (mut attempt, committed) = match item {
+                PendingSandboxClaimItem::Valid(claim) => (claim.attempt, claim.committed),
+                PendingSandboxClaimItem::Invalid(invalid) => {
+                    eprintln!(
+                        "warning: skipping invalid pending sandbox receipt `{}` (cursor {}) during reconciliation: {}",
+                        invalid.task_id, invalid.cursor.0, invalid.error
+                    );
+                    continue;
+                }
+            };
             let op = self.operation(task_prefix(&attempt.task_id));
             let Ok(_guard) = op.serial.try_lock() else {
                 continue;
@@ -1121,9 +1134,20 @@ impl Verifier for RemoteSandboxVerifier {
                 self.cleanup(&attempt).await;
                 continue;
             }
-            let request = serde_json::from_value(attempt.request.clone())
-                .map_err(|_| AdapterError::malformed("invalid stored verifier request"))?;
-            let mut task = SandboxTask::new(&request)?;
+            let Ok(request) = serde_json::from_value(attempt.request.clone()) else {
+                eprintln!(
+                    "warning: skipping pending sandbox receipt `{}` with invalid verifier request during reconciliation",
+                    attempt.task_id
+                );
+                continue;
+            };
+            let Ok(mut task) = SandboxTask::new(&request) else {
+                eprintln!(
+                    "warning: skipping pending sandbox receipt `{}` with invalid sandbox task during reconciliation",
+                    attempt.task_id
+                );
+                continue;
+            };
             task.task_id.clone_from(&attempt.task_id);
             if attempt.claim.is_none() {
                 // Interrupted between intent and binding: the create may or
@@ -1334,8 +1358,15 @@ mod tests {
             Ok(())
         }
 
-        async fn pending(&self, _: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
-            Ok(vec![(self.row.lock().unwrap().0.clone(), false)])
+        async fn pending(
+            &self,
+            _: PendingSandboxCursor,
+        ) -> AdapterResult<Vec<PendingSandboxClaimItem>> {
+            Ok(vec![PendingSandboxClaimItem::valid(
+                PendingSandboxCursor(1),
+                self.row.lock().unwrap().0.clone(),
+                false,
+            )])
         }
 
         async fn dispatches(
@@ -1649,7 +1680,10 @@ mod tests {
                 }
                 Ok(())
             }
-            async fn pending(&self, _: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+            async fn pending(
+                &self,
+                _: PendingSandboxCursor,
+            ) -> AdapterResult<Vec<PendingSandboxClaimItem>> {
                 Ok(Vec::new())
             }
             async fn dispatches(
@@ -1784,5 +1818,178 @@ mod tests {
             .unwrap_err();
         assert!(err.is_refused(), "{err:?}");
         assert_eq!(backend.seen_templates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_invalid_pending_receipt_and_advances_cursor_for_siblings() {
+        use order_up_core::sandbox::InvalidPendingSandboxClaim;
+
+        struct SandwichBackend {
+            items: Mutex<Vec<PendingSandboxClaimItem>>,
+            page_size: usize,
+            seen_cursors: Mutex<Vec<PendingSandboxCursor>>,
+            cancelled: Mutex<Vec<String>>,
+            released: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl SandboxJournal for SandwichBackend {
+            async fn record(
+                &self,
+                attempt: &SandboxAttempt,
+                update: SandboxUpdate,
+            ) -> AdapterResult<()> {
+                if matches!(update, SandboxUpdate::Released) {
+                    self.released.lock().unwrap().push(attempt.task_id.clone());
+                }
+                Ok(())
+            }
+
+            async fn pending(
+                &self,
+                after: PendingSandboxCursor,
+            ) -> AdapterResult<Vec<PendingSandboxClaimItem>> {
+                self.seen_cursors.lock().unwrap().push(after);
+                let released = self.released.lock().unwrap();
+                Ok(self
+                    .items
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| {
+                        item.cursor() > after && !released.iter().any(|id| id == item.task_id())
+                    })
+                    .take(self.page_size)
+                    .cloned()
+                    .collect())
+            }
+
+            async fn dispatches(
+                &self,
+                _: &str,
+            ) -> AdapterResult<Vec<(SandboxAttempt, Option<SandboxCompletion>)>> {
+                Ok(Vec::new())
+            }
+        }
+
+        #[async_trait]
+        impl RemoteExecutionBackend for SandwichBackend {
+            fn verifier_namespace(&self) -> &str {
+                "order-up-ci"
+            }
+            async fn spawn_worker(&self, _: &WorkerTaskRequest) -> AdapterResult<WorkerTaskHandle> {
+                unreachable!()
+            }
+            async fn worker_status(&self, _: &str) -> AdapterResult<Option<WorkerClaimSummary>> {
+                unreachable!()
+            }
+            async fn cancel_worker(&self, _: &str) -> AdapterResult<()> {
+                unreachable!()
+            }
+            async fn spawn_verifier(
+                &self,
+                _: &SandboxCreate,
+                _: &SandboxTask,
+                _: OffsetDateTime,
+            ) -> AdapterResult<WorkerTaskHandle> {
+                unreachable!()
+            }
+            async fn poll_verifier(&self, _: &WorkerTaskHandle) -> AdapterResult<SandboxPoll> {
+                unreachable!()
+            }
+            async fn cancel_verifier(&self, handle: &WorkerTaskHandle) -> AdapterResult<()> {
+                self.cancelled.lock().unwrap().push(handle.task_id.clone());
+                Ok(())
+            }
+        }
+
+        let committed_claim = |cursor: i64, task_id: &str, uid: &str| {
+            PendingSandboxClaimItem::valid(
+                PendingSandboxCursor(cursor),
+                SandboxAttempt {
+                    task_id: task_id.to_owned(),
+                    request: json!({}),
+                    started_at_ns: 100,
+                    lease_expires_at_ns: 1_000,
+                    create: None,
+                    cancel_requested: false,
+                    claim: Some(WorkerTaskHandle {
+                        claim_name: format!("worker-{task_id}"),
+                        task_id: task_id.to_owned(),
+                        namespace: "order-up-ci".to_owned(),
+                        claim_uid: Some(uid.to_owned()),
+                        sandbox_name: None,
+                    }),
+                    claimed_at_ns: Some(110),
+                },
+                true,
+            )
+        };
+        let invalid_middle = PendingSandboxClaimItem::Invalid(InvalidPendingSandboxClaim {
+            cursor: PendingSandboxCursor(2),
+            task_id: "<non-utf8 rowid=2>".to_owned(),
+            error: "corrupt stored receipt".to_owned(),
+        });
+
+        // Case 1: Invalid receipt sandwiched between two valid claims in the same page.
+        let same_page = Arc::new(SandwichBackend {
+            items: Mutex::new(vec![
+                committed_claim(1, "verify-a-001", "uid-a"),
+                invalid_middle.clone(),
+                committed_claim(3, "verify-c-001", "uid-c"),
+            ]),
+            page_size: 16,
+            seen_cursors: Mutex::new(Vec::new()),
+            cancelled: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+        });
+        let verifier =
+            RemoteSandboxVerifier::new(same_page.clone(), "ci-rust", same_page.clone()).unwrap();
+        verifier.reconcile().await.unwrap();
+        assert_eq!(
+            *same_page.cancelled.lock().unwrap(),
+            vec!["verify-a-001", "verify-c-001"]
+        );
+        assert_eq!(
+            *same_page.released.lock().unwrap(),
+            vec!["verify-a-001", "verify-c-001"]
+        );
+        assert_eq!(*verifier.cursor.lock().unwrap(), PendingSandboxCursor(3));
+
+        // Case 2: Page ends on the invalid receipt; next sweep cursor advances past it to sibling C.
+        let across_pages = Arc::new(SandwichBackend {
+            items: Mutex::new(vec![
+                committed_claim(1, "verify-a-001", "uid-a"),
+                invalid_middle,
+                committed_claim(3, "verify-c-001", "uid-c"),
+            ]),
+            page_size: 2,
+            seen_cursors: Mutex::new(Vec::new()),
+            cancelled: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+        });
+        let paged_verifier =
+            RemoteSandboxVerifier::new(across_pages.clone(), "ci-rust", across_pages.clone())
+                .unwrap();
+        paged_verifier.reconcile().await.unwrap();
+        assert_eq!(*across_pages.released.lock().unwrap(), vec!["verify-a-001"]);
+        assert_eq!(
+            *paged_verifier.cursor.lock().unwrap(),
+            PendingSandboxCursor(2)
+        );
+
+        paged_verifier.reconcile().await.unwrap();
+        assert_eq!(
+            *across_pages.released.lock().unwrap(),
+            vec!["verify-a-001", "verify-c-001"]
+        );
+        assert_eq!(
+            *paged_verifier.cursor.lock().unwrap(),
+            PendingSandboxCursor(3)
+        );
+        assert_eq!(
+            *across_pages.seen_cursors.lock().unwrap(),
+            vec![PendingSandboxCursor::start(), PendingSandboxCursor(2)]
+        );
     }
 }

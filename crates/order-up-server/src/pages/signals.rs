@@ -135,7 +135,10 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
             } else {
                 "Open".to_owned()
             },
-            sub: Some(format!("gate: {}", snap.builder_gate_signal)),
+            sub: Some(format!(
+                "gate: {}",
+                crate::signals::signal_state_label(snap.builder_gate_signal)
+            )),
             class: if snap.builder_gate_blocked || snap.builder_gate_full {
                 "warn"
             } else if snap.builder_running > 0 {
@@ -253,11 +256,12 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
             } @else {
                 div class=(if snap.builder_signals.len() == 1 { "grid-cards single" } else { "grid-cards" }) {
                     @for sig in &snap.builder_signals {
-                        @let tone = Tone::from_state(&sig.severity);
+                        @let severity_label = crate::signals::signal_state_label(sig.severity);
+                        @let tone = Tone::from_state(severity_label);
                         article class=(format!("item-card {}", tone.css_class())) {
                             div class="row-between" {
                                 div class="meta-row" {
-                                    (signal_chip(tone, if sig.severity == "decision" { "your call" } else { &sig.severity }))
+                                    (signal_chip(tone, if sig.severity == order_up_board::board::SignalState::Decision { "your call" } else { severity_label }))
                                     span class="chip waiting" { (sig.station) }
                                     @if let Some(ref issue) = sig.issue_ref {
                                         (ref_badge(issue))
@@ -354,7 +358,8 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
             h2 class="section-title" { "Builder & Paseo runtime" }
             div class="panel" {
                 div class="meta-row" {
-                    (signal_chip(Tone::from_state(&snap.builder_gate_signal), &format!("gate: {}", snap.builder_gate_signal)))
+                    @let gate_label = crate::signals::signal_state_label(snap.builder_gate_signal);
+                    (signal_chip(Tone::from_state(gate_label), &format!("gate: {gate_label}")))
                     @if snap.builder_gate_blocked {
                         (signal_chip(Tone::Decision, "queue blocked"))
                     } @else if snap.builder_gate_full {
@@ -450,7 +455,7 @@ mod tests {
             builder_running: 0,
             builder_waiting: 0,
             builder_stale_count: 0,
-            builder_gate_signal: "idle".to_owned(),
+            builder_gate_signal: order_up_board::board::SignalState::Idle,
             paseo_memory_gb: None,
             paseo_memory_max_gb: None,
             agents_memory_gb: None,

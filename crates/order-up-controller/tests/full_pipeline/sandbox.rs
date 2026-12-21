@@ -10,8 +10,8 @@ use order_up_controller::sandbox::OwnerJournal;
 use order_up_core::config::RuntimeMode;
 use order_up_core::land_queue::{VerificationReceiptSource, VerificationTier};
 use order_up_core::sandbox::{
-    SandboxAttempt, SandboxCompletion, SandboxCreate, SandboxDisposition, SandboxPlacement,
-    SandboxUpdate,
+    PendingSandboxClaimItem, PendingSandboxCursor, SandboxAttempt, SandboxCompletion,
+    SandboxCreate, SandboxDisposition, SandboxPlacement, SandboxUpdate,
 };
 
 #[derive(Default)]
@@ -477,7 +477,10 @@ impl SandboxJournal for ObservingJournal {
         Ok(())
     }
 
-    async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+    async fn pending(
+        &self,
+        after: PendingSandboxCursor,
+    ) -> AdapterResult<Vec<PendingSandboxClaimItem>> {
         self.owner.pending(after).await
     }
 
@@ -689,7 +692,10 @@ impl SandboxJournal for CrashJournal {
         self.owner.record(attempt, update).await
     }
 
-    async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+    async fn pending(
+        &self,
+        after: PendingSandboxCursor,
+    ) -> AdapterResult<Vec<PendingSandboxClaimItem>> {
         self.owner.pending(after).await
     }
 
@@ -1111,7 +1117,7 @@ async fn remote_sandbox_capacity_waits_and_recovers_after_cancelling_a_live_gate
         assert_eq!(worker.deletes.load(Ordering::SeqCst), limit + 1);
         assert!(db
             .read_handle()
-            .pending_sandbox_claims("")
+            .pending_sandbox_claims(PendingSandboxCursor::start())
             .await
             .unwrap()
             .is_empty());

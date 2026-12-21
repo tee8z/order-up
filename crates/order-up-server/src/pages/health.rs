@@ -210,7 +210,7 @@ fn render_persisted(view: &HealthView) -> Markup {
                     (source.name) " " (source.status)
                     @if let Some(rows) = source.rows { " (" (rows) ")" }
                     @if let Some(detail) = source.detail {
-                        @if source.status != "not_applicable" { " · " (detail) }
+                        @if source.status != crate::health_view::CoverageStatus::NotApplicable { " · " (detail) }
                     }
                 }
             }

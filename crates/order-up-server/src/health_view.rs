@@ -15,11 +15,58 @@ use crate::state::AppState;
 /// Local-only sources that a remote kitchen cannot read.
 const LOCAL_ONLY: [&str; 4] = ["gate_history", "gate_ledger", "paseo_agents", "host_proc"];
 
+/// Coverage/availability status of a health telemetry source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CoverageStatus {
+    Ok,
+    Empty,
+    Stale,
+    Unavailable,
+    NotApplicable,
+}
+
+impl CoverageStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Empty => "empty",
+            Self::Stale => "stale",
+            Self::Unavailable => "unavailable",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+impl From<Coverage> for CoverageStatus {
+    fn from(coverage: Coverage) -> Self {
+        match coverage {
+            Coverage::Fresh => Self::Ok,
+            Coverage::Stale => Self::Stale,
+            Coverage::Missing => Self::Empty,
+            Coverage::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl std::fmt::Display for CoverageStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deployment mode of `order-up-server` reported in `/api/v1/health`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ServerMode {
+    Standalone,
+    Remote,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct SourceStatus {
     pub(crate) name: &'static str,
-    /// `ok`, `empty`, `stale`, `unavailable` or `not_applicable`.
-    pub(crate) status: &'static str,
+    pub(crate) status: CoverageStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,8 +77,7 @@ pub(crate) struct SourceStatus {
 pub(crate) struct HealthView {
     #[serde(flatten)]
     pub(crate) report: HealthReport,
-    /// `standalone` (lab-gate files are read) or `remote` (persisted events only).
-    pub(crate) mode: &'static str,
+    pub(crate) mode: ServerMode,
     pub(crate) sources: Vec<SourceStatus>,
     /// `None` only when the persisted query failed; see `sources`.
     pub(crate) persisted: Option<PersistedHealth>,
@@ -39,16 +85,7 @@ pub(crate) struct HealthView {
 
 impl HealthView {
     pub(crate) fn is_remote(&self) -> bool {
-        self.mode == "remote"
-    }
-}
-
-fn coverage_status(coverage: Coverage) -> &'static str {
-    match coverage {
-        Coverage::Fresh => "ok",
-        Coverage::Stale => "stale",
-        Coverage::Missing => "empty",
-        Coverage::Unavailable => "unavailable",
+        self.mode == ServerMode::Remote
     }
 }
 
@@ -66,7 +103,7 @@ impl AppState {
         if remote {
             sources.extend(LOCAL_ONLY.into_iter().map(|name| SourceStatus {
                 name,
-                status: "not_applicable",
+                status: CoverageStatus::NotApplicable,
                 rows: None,
                 detail: Some("local-only source; remote kitchens report persisted events"),
             }));
@@ -74,9 +111,9 @@ impl AppState {
             sources.push(SourceStatus {
                 name: "gate_history",
                 status: if report.total_gates > 0 {
-                    "ok"
+                    CoverageStatus::Ok
                 } else {
-                    "empty"
+                    CoverageStatus::Empty
                 },
                 rows: Some(report.total_gates),
                 detail: None,
@@ -86,31 +123,34 @@ impl AppState {
             Ok(p) => {
                 sources.push(SourceStatus {
                     name: "execution_intervals",
-                    status: coverage_status(p.coverage),
+                    status: CoverageStatus::from(p.coverage),
                     rows: Some(p.intervals),
                     detail: p.truncated.then_some("interval scan truncated"),
                 });
                 sources.push(SourceStatus {
                     name: "test_case_results",
-                    status: if p.tests.cases > 0 { "ok" } else { "empty" },
+                    status: if p.tests.cases > 0 {
+                        CoverageStatus::Ok
+                    } else {
+                        CoverageStatus::Empty
+                    },
                     rows: Some(p.tests.cases),
                     detail: p.tests_truncated.then_some("test scan truncated"),
                 });
                 sources.push(SourceStatus {
                     name: "capacity_samples",
-                    status: p
-                        .utilization
-                        .as_ref()
-                        .map_or("empty", |u| coverage_status(u.capacity_coverage)),
+                    status: p.utilization.as_ref().map_or(CoverageStatus::Empty, |u| {
+                        CoverageStatus::from(u.capacity_coverage)
+                    }),
                     rows: None,
                     detail: p.utilization_unavailable,
                 });
                 sources.push(SourceStatus {
                     name: "worker_job_observations",
                     status: if p.worker_job_observations.observations > 0 {
-                        "ok"
+                        CoverageStatus::Ok
                     } else {
-                        "empty"
+                        CoverageStatus::Empty
                     },
                     rows: Some(p.worker_job_observations.observations),
                     detail: p
@@ -124,7 +164,7 @@ impl AppState {
                 tracing::warn!(%error, "persisted health unavailable");
                 sources.push(SourceStatus {
                     name: "execution_intervals",
-                    status: "unavailable",
+                    status: CoverageStatus::Unavailable,
                     rows: None,
                     detail: Some("persisted health query failed"),
                 });
@@ -133,9 +173,49 @@ impl AppState {
         };
         HealthView {
             report,
-            mode: if remote { "remote" } else { "standalone" },
+            mode: if remote {
+                ServerMode::Remote
+            } else {
+                ServerMode::Standalone
+            },
             sources,
             persisted,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_status_and_server_mode_serialize_as_expected_wire_strings() {
+        for (status, expected) in [
+            (CoverageStatus::Ok, "ok"),
+            (CoverageStatus::Empty, "empty"),
+            (CoverageStatus::Stale, "stale"),
+            (CoverageStatus::Unavailable, "unavailable"),
+            (CoverageStatus::NotApplicable, "not_applicable"),
+        ] {
+            assert_eq!(status.as_str(), expected);
+            assert_eq!(status.to_string(), expected);
+            assert_eq!(serde_json::to_value(status).unwrap(), expected);
+        }
+        assert_eq!(CoverageStatus::from(Coverage::Fresh), CoverageStatus::Ok);
+        assert_eq!(CoverageStatus::from(Coverage::Stale), CoverageStatus::Stale);
+        assert_eq!(
+            CoverageStatus::from(Coverage::Missing),
+            CoverageStatus::Empty
+        );
+        assert_eq!(
+            CoverageStatus::from(Coverage::Unavailable),
+            CoverageStatus::Unavailable
+        );
+
+        assert_eq!(
+            serde_json::to_value(ServerMode::Standalone).unwrap(),
+            "standalone"
+        );
+        assert_eq!(serde_json::to_value(ServerMode::Remote).unwrap(), "remote");
     }
 }

@@ -16,7 +16,9 @@ use order_up_adapters::verifier::{
 use order_up_adapters::{AdapterError, AdapterResult};
 use order_up_core::config::TargetProfile;
 use order_up_core::land_queue::scrub_secrets;
-use order_up_core::sandbox::{SandboxAttempt, SandboxCompletion, SandboxUpdate};
+use order_up_core::sandbox::{
+    PendingSandboxClaimItem, PendingSandboxCursor, SandboxAttempt, SandboxCompletion, SandboxUpdate,
+};
 use order_up_db::OrderUpWriteDb;
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -44,7 +46,10 @@ impl SandboxJournal for OwnerJournal {
         .map_err(|err| AdapterError::unavailable(format!("sandbox receipt commit: {err}")))
     }
 
-    async fn pending(&self, after: &str) -> AdapterResult<Vec<(SandboxAttempt, bool)>> {
+    async fn pending(
+        &self,
+        after: PendingSandboxCursor,
+    ) -> AdapterResult<Vec<PendingSandboxClaimItem>> {
         self.0
             .read_handle()
             .pending_sandbox_claims(after)

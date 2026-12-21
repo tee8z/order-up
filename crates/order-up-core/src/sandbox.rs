@@ -89,3 +89,61 @@ pub enum SandboxUpdate {
     Finished(SandboxCompletion),
     Released,
 }
+
+/// Monotonic SQLite `rowid` cursor for bounded pending sandbox claim pagination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PendingSandboxCursor(pub i64);
+
+impl PendingSandboxCursor {
+    pub const fn start() -> Self {
+        Self(0)
+    }
+}
+
+/// Valid pending sandbox claim awaiting reconciliation or claim cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSandboxClaim {
+    pub cursor: PendingSandboxCursor,
+    pub attempt: SandboxAttempt,
+    pub committed: bool,
+}
+
+/// Corrupted or invariant-violating pending sandbox row isolated so pagination
+/// can advance past it without stalling sibling claim cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidPendingSandboxClaim {
+    pub cursor: PendingSandboxCursor,
+    pub task_id: String,
+    pub error: String,
+}
+
+/// One row from a bounded pending-claim page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSandboxClaimItem {
+    Valid(Box<PendingSandboxClaim>),
+    Invalid(InvalidPendingSandboxClaim),
+}
+
+impl PendingSandboxClaimItem {
+    pub fn valid(cursor: PendingSandboxCursor, attempt: SandboxAttempt, committed: bool) -> Self {
+        Self::Valid(Box::new(PendingSandboxClaim {
+            cursor,
+            attempt,
+            committed,
+        }))
+    }
+
+    pub fn cursor(&self) -> PendingSandboxCursor {
+        match self {
+            Self::Valid(claim) => claim.cursor,
+            Self::Invalid(invalid) => invalid.cursor,
+        }
+    }
+
+    pub fn task_id(&self) -> &str {
+        match self {
+            Self::Valid(claim) => &claim.attempt.task_id,
+            Self::Invalid(invalid) => &invalid.task_id,
+        }
+    }
+}
