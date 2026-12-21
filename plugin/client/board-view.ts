@@ -12,7 +12,7 @@ const ACTION_LABELS:Record<string,string> = {retry:"Retry", queue:"Queue a fresh
 
 // Why an agent wants a person, in the words the person would use.
 const ATTENTION:Record<string,string> = {permission:"wants permission",
-  error:"stopped with an error", finished:"waiting for your reply"};
+  error:"stopped with an error", finished:"turn finished"};
 
 // What a run was doing, in the inbox's existing words, so one stage does not read two
 // ways on two screens.
