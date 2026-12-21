@@ -154,7 +154,8 @@ impl Hosted<'_> {
         let result = run_checked(self.runner, spec)
             .await
             .map_err(|_| anyhow::anyhow!("Buzz evidence unavailable"))?;
-        Ok(serde_json::from_slice(&result.stdout)?)
+        serde_json::from_slice(&result.stdout)
+            .map_err(|_| anyhow::anyhow!("invalid Buzz evidence payload"))
     }
 
     async fn channel(&self) -> Result<()> {
@@ -229,7 +230,8 @@ impl Hosted<'_> {
                 && !row.agent,
             "owner intent required"
         );
-        let task: Task = serde_json::from_str(&row.content)?;
+        let task: Task = serde_json::from_str(&row.content)
+            .map_err(|_| anyhow::anyhow!("invalid task payload"))?;
         ensure!(
             task.channel == s.channel
                 && task.root == s.root
@@ -315,6 +317,87 @@ pub struct DeliveryBinding {
     delivery_id: Uuid,
 }
 
+/// Structured internal outcome for [`BuzzIntake::hosted`], logged internally
+/// using fixed category labels while keeping the public boundary opaque
+/// (`Option<String>`) so errors never disclose payload text, run IDs, or
+/// admission details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostedOutcome {
+    Disabled,
+    UnsupportedDelivery,
+    InvalidRequest,
+    OriginalNotFound,
+    OriginalScopeMismatch,
+    ClaimReviewerFailed,
+    AdmitFailed,
+    LookupFailed,
+    NotFound,
+    Run(String),
+}
+
+impl HostedOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::UnsupportedDelivery => "unsupported_delivery",
+            Self::InvalidRequest => "invalid_request",
+            Self::OriginalNotFound => "original_not_found",
+            Self::OriginalScopeMismatch => "original_scope_mismatch",
+            Self::ClaimReviewerFailed => "claim_reviewer_failed",
+            Self::AdmitFailed => "admit_failed",
+            Self::LookupFailed => "lookup_failed",
+            Self::NotFound => "not_found",
+            Self::Run(_) => "run",
+        }
+    }
+}
+
+/// Structured internal outcome for [`BuzzIntake::lific`], preserving opaque
+/// `Option<serde_json::Value>` externally while surfacing fixed refusal
+/// categories to logs and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LificOutcome {
+    InvalidRequest,
+    OriginalNotFound,
+    OriginalScopeMismatch,
+    TargetProfileMismatch,
+    ClaimReviewerFailed,
+    AdmitFailed,
+    LookupFailed,
+    RunNotFound,
+    RunReadFailed,
+    RunInvalid,
+    PrEvidenceInvalid,
+    DeadlineUnavailable,
+    RecheckReadFailed,
+    RunChangedConcurrently,
+    DeadlineExpired,
+    Evidence(serde_json::Value),
+}
+
+impl LificOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::OriginalNotFound => "original_not_found",
+            Self::OriginalScopeMismatch => "original_scope_mismatch",
+            Self::TargetProfileMismatch => "target_profile_mismatch",
+            Self::ClaimReviewerFailed => "claim_reviewer_failed",
+            Self::AdmitFailed => "admit_failed",
+            Self::LookupFailed => "lookup_failed",
+            Self::RunNotFound => "run_not_found",
+            Self::RunReadFailed => "run_read_failed",
+            Self::RunInvalid => "run_invalid",
+            Self::PrEvidenceInvalid => "pr_evidence_invalid",
+            Self::DeadlineUnavailable => "deadline_unavailable",
+            Self::RecheckReadFailed => "recheck_read_failed",
+            Self::RunChangedConcurrently => "run_changed_concurrently",
+            Self::DeadlineExpired => "deadline_expired",
+            Self::Evidence(_) => "evidence",
+        }
+    }
+}
+
 impl BuzzIntake<'_> {
     /// None covers disabled, pending, missing and denied. Never fall back to
     /// unbound enqueue or disclose a run ID from an error.
@@ -324,33 +407,86 @@ impl BuzzIntake<'_> {
         delivery: Delivery,
         handoff_id: &str,
     ) -> Option<String> {
-        let host = host?;
+        let outcome = self.hosted_outcome(host, delivery, handoff_id).await;
+        match outcome {
+            HostedOutcome::Run(run_id) => Some(run_id),
+            HostedOutcome::Disabled | HostedOutcome::NotFound => None,
+            HostedOutcome::OriginalScopeMismatch | HostedOutcome::AdmitFailed => {
+                tracing::warn!(
+                    outcome = outcome.as_str(),
+                    "hosted buzz intake rejected or failed"
+                );
+                None
+            }
+            HostedOutcome::UnsupportedDelivery
+            | HostedOutcome::InvalidRequest
+            | HostedOutcome::OriginalNotFound
+            | HostedOutcome::ClaimReviewerFailed
+            | HostedOutcome::LookupFailed => {
+                tracing::debug!(
+                    outcome = outcome.as_str(),
+                    "hosted buzz intake returned none"
+                );
+                None
+            }
+        }
+    }
+
+    /// Execute hosted intake/lookup and return its structured outcome.
+    async fn hosted_outcome(
+        &self,
+        host: Option<&Hosted<'_>>,
+        delivery: Delivery,
+        handoff_id: &str,
+    ) -> HostedOutcome {
+        let Some(host) = host else {
+            return HostedOutcome::Disabled;
+        };
         if matches!(
             delivery,
             Delivery::Import | Delivery::Attach | Delivery::Replay
-        ) || !canonical(handoff_id)
+        ) {
+            return HostedOutcome::UnsupportedDelivery;
+        }
+        if !canonical(handoff_id)
             || host.scope.community.is_nil()
             || host.scope.destination.is_nil()
         {
-            return None;
+            return HostedOutcome::InvalidRequest;
         }
-        let original = host.originals?.find(host.scope, handoff_id).await?;
+        let Some(originals) = host.originals else {
+            return HostedOutcome::OriginalNotFound;
+        };
+        let Some(original) = originals.find(host.scope, handoff_id).await else {
+            return HostedOutcome::OriginalNotFound;
+        };
         if original.scope != *host.scope
             || original.handoff_id != handoff_id
             || original.delivery_id.is_nil()
         {
-            return None;
+            return HostedOutcome::OriginalScopeMismatch;
         }
         let authority = Authority(host, original.delivery_id, None);
         match delivery {
             Delivery::Original => {
-                self.claim_reviewer(host.scope, handoff_id).await.ok()?;
-                self.admit(&authority, handoff_id).await.ok()
+                if self.claim_reviewer(host.scope, handoff_id).await.is_err() {
+                    return HostedOutcome::ClaimReviewerFailed;
+                }
+                match self.admit(&authority, handoff_id).await {
+                    Ok(run_id) => HostedOutcome::Run(run_id),
+                    Err(_) => HostedOutcome::AdmitFailed,
+                }
             }
             Delivery::ReplyLost | Delivery::Reconnect => {
-                self.lookup(&authority, handoff_id).await.ok().flatten()
+                match self.lookup(&authority, handoff_id).await {
+                    Ok(Some(run_id)) => HostedOutcome::Run(run_id),
+                    Ok(None) => HostedOutcome::NotFound,
+                    Err(_) => HostedOutcome::LookupFailed,
+                }
             }
-            Delivery::Import | Delivery::Attach | Delivery::Replay => None,
+            Delivery::Import | Delivery::Attach | Delivery::Replay => {
+                HostedOutcome::UnsupportedDelivery
+            }
         }
     }
 }
@@ -403,6 +539,27 @@ impl BuzzIntake<'_> {
         id: &str,
         a: &LificApproval,
     ) -> Option<serde_json::Value> {
+        let outcome = self.lific_outcome(host, delivery, id, a).await;
+        match outcome {
+            LificOutcome::Evidence(val) => Some(val),
+            other => {
+                tracing::debug!(
+                    outcome = other.as_str(),
+                    "lific hosted intake returned no evidence"
+                );
+                None
+            }
+        }
+    }
+
+    /// Execute in-process Lific hosted intake/readback and return its structured outcome.
+    async fn lific_outcome(
+        &self,
+        host: &Hosted<'_>,
+        delivery: Delivery,
+        id: &str,
+        a: &LificApproval,
+    ) -> LificOutcome {
         let s = host.scope;
         if !canonical(id)
             || s.community.is_nil()
@@ -412,29 +569,48 @@ impl BuzzIntake<'_> {
                 Delivery::Original | Delivery::ReplyLost | Delivery::Reconnect
             )
         {
-            return None;
+            return LificOutcome::InvalidRequest;
         }
-        let original = host.originals?.find(s, id).await?;
+        let Some(originals) = host.originals else {
+            return LificOutcome::OriginalNotFound;
+        };
+        let Some(original) = originals.find(s, id).await else {
+            return LificOutcome::OriginalNotFound;
+        };
         if original.scope != *s || original.handoff_id != id || original.delivery_id.is_nil() {
-            return None;
+            return LificOutcome::OriginalScopeMismatch;
         }
         let registry = self.config.load_registry();
-        let profile = registry.targets.get(&s.target)?;
+        let Some(profile) = registry.targets.get(&s.target) else {
+            return LificOutcome::TargetProfileMismatch;
+        };
         if profile.branch != a.branch || profile.project != a.project_key {
-            return None;
+            return LificOutcome::TargetProfileMismatch;
         }
         let auth = Authority(host, original.delivery_id, Some(a));
         if delivery == Delivery::Original {
-            self.claim_reviewer(s, id).await.ok()?;
-            self.admit(&auth, id).await.ok()?;
+            if self.claim_reviewer(s, id).await.is_err() {
+                return LificOutcome::ClaimReviewerFailed;
+            }
+            if self.admit(&auth, id).await.is_err() {
+                return LificOutcome::AdmitFailed;
+            }
         }
-        let run = self.lookup(&auth, id).await.ok()??;
-        let row = self.db.read_handle().run_by_id(&run).await.ok()??;
+        let run = match self.lookup(&auth, id).await {
+            Ok(Some(run_id)) => run_id,
+            Ok(None) => return LificOutcome::RunNotFound,
+            Err(_) => return LificOutcome::LookupFailed,
+        };
+        let row = match self.db.read_handle().run_by_id(&run).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return LificOutcome::RunNotFound,
+            Err(_) => return LificOutcome::RunReadFailed,
+        };
         if profile.digest() != row.profile_hash
             || profile.repository != s.repository
             || row.is_cancelled()
         {
-            return None;
+            return LificOutcome::RunInvalid;
         }
         let mut evidence = serde_json::json!({
             "owner":s.owner_key,"channel":s.channel,"root":s.root,"repository":s.repository,
@@ -442,23 +618,40 @@ impl BuzzIntake<'_> {
             "origin":a.origin,"project":a.project,"issue":a.issue,"seq":a.seq,"stage":row.stage
         });
         if row.stage == "pr_open" {
-            let head = row.head.as_ref()?;
-            let url = row.pr_url.as_deref()?;
-            let (repo, number) = order_up_adapters::github::parse_pr_url(url).ok()?;
+            let Some(head) = row.head.as_ref() else {
+                return LificOutcome::PrEvidenceInvalid;
+            };
+            let Some(url) = row.pr_url.as_deref() else {
+                return LificOutcome::PrEvidenceInvalid;
+            };
+            let Ok((repo, number)) = order_up_adapters::github::parse_pr_url(url) else {
+                return LificOutcome::PrEvidenceInvalid;
+            };
             if !repo.eq_ignore_ascii_case(&s.repository)
                 || row.published_head.as_ref() != Some(head)
                 || head.len() != 40
                 || !head.bytes().all(|c| c.is_ascii_hexdigit())
             {
-                return None;
+                return LificOutcome::PrEvidenceInvalid;
             }
             evidence["pr"] = format!("https://github.com/{repo}/pull/{number}").into();
             evidence["head"] = head.to_ascii_lowercase().into();
         }
-        let deadline = auth.read_deadline(id, &run).await.ok()?;
-        if self.db.read_handle().run_by_id(&run).await.ok()?? != row {
-            return None;
+        let Ok(deadline) = auth.read_deadline(id, &run).await else {
+            return LificOutcome::DeadlineUnavailable;
+        };
+        let recheck_row = match self.db.read_handle().run_by_id(&run).await {
+            Ok(Some(recheck_row)) => recheck_row,
+            Ok(None) => return LificOutcome::RunChangedConcurrently,
+            Err(_) => return LificOutcome::RecheckReadFailed,
+        };
+        if recheck_row != row {
+            return LificOutcome::RunChangedConcurrently;
         }
-        (deadline > OffsetDateTime::now_utc()).then_some(evidence)
+        if deadline > OffsetDateTime::now_utc() {
+            LificOutcome::Evidence(evidence)
+        } else {
+            LificOutcome::DeadlineExpired
+        }
     }
 }
