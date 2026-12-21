@@ -41,7 +41,7 @@ The owner bridge can read all configured targets. Keep its access private.
 3. Use `history_query` to compare stage failures, fresh passes and replays. Check the commit prefix when present.
 4. Verify the current candidate independently before treating the problem as resolved.
 
-History searches a bounded sample of scrubbed controller and verifier summaries.
+History searches recent evidence and the latest [dream index](self-correction.md#dream-history-index).
 A target profile change can hide older events. An empty result does not establish that a failure never occurred.
 
 ## Search recent runs
@@ -56,6 +56,7 @@ Use `history_read` with the same `target_id` and the citation from a hit.
 
 | Citation | What it shows |
 | --- | --- |
+| `lesson_id` | Scrubbed lesson, linked run, attempt when recorded and current consolidation status. |
 | `receipt_id` | PR, revision and verified stages. A carried receipt is marked `reused`. |
 | `queue_id` | A failed check or verification, even if the PR later merged or closed. Log tails and retry commands stay private. |
 | `run_id`, `attempt`, `seq` | Nearby agent-run events and related lesson IDs. |
@@ -64,7 +65,12 @@ For a queue failure, `outcome` describes the failed attempt. `queue_state` and `
 
 `history_query` lists up to 25 recent PR records separately from agent attempts. A run or attempt filter limits the response to agent history. A passing receipt does not prove that the PR merged. Always verify the current change independently.
 
-The owner bridge can read any configured target. Receipts require the current target, repository and profile digest. Queue failures record only target and repository. The in-memory index includes up to 256 receipts, 128 queue failures and 1,024 scrubbed events from the last 512 events per run across 64 runs. Standalone failures without a stored failure card are unavailable. Raw agent messages and tool calls are excluded.
+The owner bridge can read any configured target. Receipts require the current target, repository and profile digest. Queue failures record only target and repository. The recent sample includes up to 256 receipts, 128 queue failures and 1,024 scrubbed events from the last 512 events per run across 64 runs. Standalone failures without a stored failure card are unavailable. Raw agent messages and tool calls are excluded.
+
+Search also checks up to 32 ranked citations from the dream index against the live database.
+It combines matching records with the recent sample, removes duplicates and returns up to ten hits.
+Pass only the citation fields for one row type to `history_read`.
+Use a lesson’s run ID and optional attempt with `history_query` to inspect recent outcomes.
 
 ## Monitor the builder
 

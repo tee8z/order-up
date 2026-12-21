@@ -412,6 +412,7 @@ pub struct DreamsTargetSweepOutcome {
 }
 
 struct SkillConsolidateQueueRequest<'a> {
+    profile: &'a order_up_core::config::TargetProfile,
     target_id: &'a str,
     limit: i64,
     min_lessons: u64,
@@ -1424,6 +1425,7 @@ impl Controller {
         for (target_id, dreams_cfg) in due_targets {
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                    profile: &registry.targets[&target_id],
                     target_id: &target_id,
                     limit: dreams_cfg.limit,
                     min_lessons: dreams_cfg.min_unconsolidated_lessons,
@@ -6122,6 +6124,28 @@ impl Controller {
         let limit = req.limit.clamp(1, MAX_DREAMS_LESSON_LIMIT);
         let min_lessons = req.min_lessons.max(1);
 
+        // Refresh even below the lesson threshold. Search is an accelerator,
+        // so a failed refresh must not suppress a consolidation run.
+        if !req.dry_run {
+            match self
+                .deps
+                .db
+                .rebuild_dream_history(
+                    req.target_id,
+                    &req.profile.repository,
+                    &req.profile.digest(),
+                )
+                .await
+            {
+                Ok(count) => {
+                    tracing::info!(target_id = req.target_id, count, "refreshed dream history")
+                }
+                Err(error) => {
+                    tracing::warn!(target_id=req.target_id, %error, "dream history refresh failed")
+                }
+            }
+        }
+
         let brief = self
             .deps
             .db
@@ -6232,6 +6256,7 @@ impl Controller {
 
         match self
             .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                profile: &registry.targets[&target_id],
                 target_id: &target_id,
                 limit,
                 min_lessons,

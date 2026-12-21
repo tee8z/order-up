@@ -2852,3 +2852,226 @@ async fn hosted_coding_deadline_tracks_success_once_per_tool_call() {
     assert_eq!(deadline().await, epoch(100));
     close_writer(writer).await;
 }
+
+#[tokio::test]
+async fn dream_history_restores_old_evidence_and_rechecks_each_citation() {
+    use order_up_db::history::{Citation, HistoryRequest};
+    use order_up_db::{OrderUpReadDb, RecordAttemptEventRequest};
+    use sqlx::ConnectOptions;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let mut run = sample_run_req(1, "one", "done");
+    run.run_id = Some("old".into());
+    db.insert_run(run).await.unwrap();
+    let event = |i: usize, source: &str, text: &str| RecordAttemptEventRequest {
+        ts: None,
+        source: source.into(),
+        kind: "note".into(),
+        status: Some("ok".into()),
+        summary: text.into(),
+        source_event_id: format!("event-{i}"),
+        target: None,
+        tool_name: None,
+        digest: None,
+    };
+    let mut rows = vec![
+        event(0, "controller", "quartz retry token=hiddenvalue"),
+        event(1, "paseo_text", "quartz privatepayload"),
+    ];
+    rows.extend((2..520).map(|i| event(i, "verifier", "ordinary stage")));
+    db.append_attempt_events("old".into(), 1, rows)
+        .await
+        .unwrap();
+    db.record_work_lesson(RecordWorkLessonRequest {
+        id: Some("lesson-1".into()),
+        target_id: "order-up".into(),
+        run_id: Some("old".into()),
+        attempt: Some(1),
+        issue_ref: None,
+        pr_url: None,
+        source_kind: "gate_retry".into(),
+        explicitness: "observed".into(),
+        scope: "repo".into(),
+        rule_ref: None,
+        repeat_violation: false,
+        deterministic_check_candidate: false,
+        summary: "quartz lesson password=privatepassword".into(),
+        file_path: None,
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    let (target, repo, profile) = ("order-up", "org/order-up", "prof-hash-1");
+    let search = || HistoryRequest::Search {
+        query: "quartz".into(),
+    };
+    let read = || {
+        HistoryRequest::Read(Citation::Lesson {
+            lesson_id: "lesson-1".into(),
+        })
+    };
+    let before = db
+        .read_handle()
+        .history(target, repo, profile, search())
+        .await
+        .unwrap();
+    assert_eq!(before["result"]["hits"], serde_json::json!([]));
+    assert_eq!(
+        db.rebuild_dream_history(target, repo, profile)
+            .await
+            .unwrap(),
+        520
+    );
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("dreams-"))
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&file).unwrap();
+    for text in ["hiddenvalue", "privatepayload", "privatepassword"] {
+        assert!(!bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes()));
+    }
+    db.append_attempt_events(
+        "old".into(),
+        2,
+        vec![event(521, "controller", "quartz fresh")],
+    )
+    .await
+    .unwrap();
+    close_writer(writer).await;
+    let reader = OrderUpReadDb::open(&path).await.unwrap();
+    let result = reader
+        .history(target, repo, profile, search())
+        .await
+        .unwrap();
+    let hits = result["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3, "{result}");
+    assert!(hits.iter().any(|hit| hit["lesson_id"] == "lesson-1"));
+    assert!(hits
+        .iter()
+        .any(|hit| hit["seq"] == 1 && hit["attempt"] == 1));
+    let old = reader
+        .history(
+            target,
+            repo,
+            profile,
+            HistoryRequest::Read(Citation::Event {
+                run_id: "old".into(),
+                attempt: 1,
+                seq: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old["result"]["events"][0]["seq"], 1);
+    assert_eq!(old["result"]["related_lesson_ids"][0], "lesson-1");
+    assert!(!old.to_string().contains("privatepayload"));
+    let lesson = reader.history(target, repo, profile, read()).await.unwrap();
+    assert_eq!(lesson["result"]["lesson"]["run_id"], "old");
+    assert!(!lesson.to_string().contains("privatepassword"));
+    for (other, digest) in [("elsewhere", profile), (target, "new-profile")] {
+        let result = reader.history(other, repo, digest, search()).await.unwrap();
+        assert_eq!(result["result"]["hits"], serde_json::json!([]));
+        let denied = reader.history(other, repo, digest, read()).await.unwrap();
+        assert!(denied["result"]["lesson"].is_null());
+    }
+    // A stale index must never return evidence after source retention.
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM attempt_events WHERE attempt=1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM work_lessons")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let after = reader
+        .history(target, repo, profile, search())
+        .await
+        .unwrap();
+    assert_eq!(after["result"]["hits"].as_array().unwrap().len(), 1);
+    assert!(after.to_string().contains("fresh"));
+    std::fs::write(file, b"broken cache").unwrap();
+    let fallback = reader
+        .history(target, repo, profile, search())
+        .await
+        .unwrap();
+    assert_eq!(fallback["result"]["hits"], after["result"]["hits"]);
+    reader.close().await;
+    drop(conn);
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    assert_eq!(
+        db.rebuild_dream_history(target, repo, profile)
+            .await
+            .unwrap(),
+        1
+    );
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn dream_history_pages_receipts_and_failures_independently() {
+    use order_up_db::history::HistoryRequest;
+    use sqlx::ConnectOptions;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    order_up_db::migrations::MIGRATOR
+        .run(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<258)
+        INSERT INTO verification_receipts
+        (target_id,repository,profile_hash,source,commit_sha,pr_number,base_sha,tree_sha,policy_hash,tier,verified_at,passed_stages_json)
+        SELECT 'demo','org/demo','current','pr_verify','head',i,'base',i,'policy','pr','ts',
+               CASE WHEN i=1 THEN json_array('rarecheck') ELSE '[]' END FROM ids")
+        .execute(&mut conn).await.unwrap();
+    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<130)
+        INSERT INTO land_queue
+        (repository,target_id,pr_number,pr_url,branch,base_branch,queued_head,state,queued_at,updated_at,failure_card)
+        SELECT 'org/demo','demo',i,'private','branch','main','head','dequeued','ts','ts',
+               json_object('kind','verification_failed','stage', CASE WHEN i=1 THEN 'rarecheck' ELSE 'test' END,
+                           'tail','excluded') FROM ids")
+        .execute(&mut conn).await.unwrap();
+    drop(conn);
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let count = db
+        .rebuild_dream_history("demo", "org/demo", "current")
+        .await
+        .unwrap();
+    assert_eq!(count, 388);
+    let reader = db.read_handle();
+    let search = || HistoryRequest::Search {
+        query: "rarecheck".into(),
+    };
+    let result = reader
+        .history("demo", "org/demo", "current", search())
+        .await
+        .unwrap();
+    let hits = result["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{result}");
+    assert!(hits.iter().any(|hit| hit["receipt_id"] == 1));
+    assert!(hits.iter().any(|hit| hit["queue_id"] == 1));
+    assert!(!result.to_string().contains("excluded"));
+    let denied = reader
+        .history("demo", "org/other", "current", search())
+        .await
+        .unwrap();
+    assert_eq!(denied["result"]["hits"], serde_json::json!([]));
+    close_writer(writer).await;
+}

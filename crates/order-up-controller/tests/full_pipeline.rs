@@ -18727,6 +18727,10 @@ async fn scheduled_dreams_queues_due_target_above_threshold_dedups_and_persists_
         .unwrap()
         .is_empty());
 
+    assert!(std::fs::read_dir(h.db_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|file| file.file_name().to_string_lossy().starts_with("dreams-")));
     let state1 = h.db.read_handle().dreams_sweep_state().await.unwrap();
     assert_eq!(
         state1.targets["demo"].last_checked_unix,

@@ -1,5 +1,5 @@
-//! Bounded history for one authorized target. Keep the transient full-text index
-//! off the live database and out of replicated pages, including during upgrades.
+//! Bounded history for one authorized target. Recheck dream citations against
+//! live evidence and rank them together with the latest sample.
 use anyhow::{ensure, Result};
 use order_up_core::land_queue::scrub_secrets;
 use serde::{Deserialize, Serialize};
@@ -8,16 +8,20 @@ use sqlx::{Connection, SqliteConnection};
 
 use crate::OrderUpReadDb;
 
+mod dreams;
 mod verification;
 use verification::Verification;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Citation {
     Event {
         run_id: String,
         attempt: i64,
         seq: i64,
+    },
+    Lesson {
+        lesson_id: String,
     },
     Receipt {
         receipt_id: i64,
@@ -58,6 +62,60 @@ struct Event {
     head_prefix: Option<String>,
 }
 
+#[derive(sqlx::FromRow, Serialize)]
+struct Lesson {
+    lesson_id: String,
+    run_id: String,
+    attempt: Option<i64>,
+    source_kind: String,
+    summary: String,
+    consolidated: bool,
+}
+
+async fn read_lesson(
+    conn: &mut SqliteConnection,
+    target: &str,
+    profile: &str,
+    id: &str,
+) -> Result<Option<Lesson>> {
+    let mut lesson: Option<Lesson> = sqlx::query_as(
+        "SELECT l.id AS lesson_id,l.run_id,l.attempt,l.source_kind,l.summary,
+                l.consolidated_at IS NOT NULL AS consolidated
+         FROM work_lessons l JOIN runs r ON r.id=l.run_id AND r.target_id=l.target_id
+         WHERE l.id=? AND l.target_id=? AND r.profile_hash=?",
+    )
+    .bind(id)
+    .bind(target)
+    .bind(profile)
+    .fetch_optional(conn)
+    .await?;
+    if let Some(item) = &mut lesson {
+        item.summary = scrub_secrets(&item.summary).chars().take(2048).collect();
+    }
+    Ok(lesson)
+}
+
+// Seek to the cited position even when the run has since accumulated thousands
+// of events. Bound both sides of the window before filtering private sources.
+async fn event_window(
+    conn: &mut SqliteConnection,
+    run: &str,
+    stage: &str,
+    attempt: i64,
+    seq: i64,
+) -> Result<Vec<Event>> {
+    Ok(sqlx::query_as(
+        "WITH older AS (SELECT rowid AS pos FROM attempt_events WHERE run_id=?1 AND (attempt,seq)<=(?2,?3)
+                        ORDER BY attempt DESC,seq DESC LIMIT 512),
+              newer AS (SELECT rowid AS pos FROM attempt_events WHERE run_id=?1 AND (attempt,seq)>(?2,?3)
+                        ORDER BY attempt,seq LIMIT 512)
+         SELECT run_id,attempt,seq,ts,source,kind,coalesce(status,'') AS status,
+                summary,source_event_id,?4 AS run_stage FROM attempt_events
+         WHERE rowid IN (SELECT pos FROM older UNION ALL SELECT pos FROM newer)
+           AND source IN ('verifier','controller') ORDER BY attempt DESC,seq DESC")
+        .bind(run).bind(attempt).bind(seq).bind(stage).fetch_all(conn).await?)
+}
+
 const MAX_EVENTS: usize = 1024;
 
 impl OrderUpReadDb {
@@ -75,6 +133,10 @@ impl OrderUpReadDb {
                 && !profile_hash.trim().is_empty(),
             "missing history scope"
         );
+        let terms = match &request {
+            HistoryRequest::Search { query } => search_terms(query)?,
+            _ => String::new(),
+        };
         let run_filter = match &request {
             HistoryRequest::Read(Citation::Event {
                 run_id,
@@ -83,6 +145,13 @@ impl OrderUpReadDb {
             }) => {
                 ensure!(*attempt > 0 && *seq > 0, "invalid event position");
                 Some(run_id.as_str())
+            }
+            HistoryRequest::Read(Citation::Lesson { lesson_id }) => {
+                ensure!(
+                    !lesson_id.trim().is_empty() && lesson_id.len() <= 512,
+                    "invalid lesson id"
+                );
+                None
             }
             HistoryRequest::Query { run_id, attempt } => {
                 ensure!(attempt.is_none_or(|a| a > 0), "invalid attempt");
@@ -121,16 +190,16 @@ impl OrderUpReadDb {
                 }
                 | HistoryRequest::Read(Citation::Receipt { .. } | Citation::Failure { .. })
         );
-        let verifications = if has_receipts && include_pr {
+        let mut verifications = if has_receipts && include_pr {
             verification::load(&mut tx, target, repository, profile_hash, citation).await?
         } else {
             Vec::new()
         };
-        let pr_read = matches!(
+        let non_event_read = matches!(
             citation,
-            Some(Citation::Receipt { .. } | Citation::Failure { .. })
+            Some(Citation::Receipt { .. } | Citation::Failure { .. } | Citation::Lesson { .. })
         );
-        let runs: Vec<(String, String)> = if !has_events || pr_read {
+        let runs: Vec<(String, String)> = if !has_events || non_event_read {
             Vec::new()
         } else {
             sqlx::query_as(
@@ -146,6 +215,10 @@ impl OrderUpReadDb {
         };
         let mut events = Vec::new();
         for (id, stage) in runs {
+            if let Some(Citation::Event { attempt, seq, .. }) = citation {
+                events = event_window(&mut tx, &id, &stage, *attempt, *seq).await?;
+                break;
+            }
             // Bound scans even for runs with thousands of tool calls. Select
             // summary text only for trusted sources, never transcript rows.
             let rows: Vec<Event> = sqlx::query_as(
@@ -188,6 +261,31 @@ impl OrderUpReadDb {
             } else {
                 Vec::new()
             };
+        let mut indexed_lessons = Vec::new();
+        if has_events {
+            match &request {
+                HistoryRequest::Search { .. } => {
+                    let candidates = dreams::candidates(&mut tx,target,repository,profile_hash,&terms)
+                        .await.unwrap_or_else(|err| {
+                            tracing::warn!(%err, "dream history unavailable, searching recent evidence");
+                            Vec::new()
+                        });
+                    let mut evidence = SearchEvidence {
+                        events: &mut events,
+                        verifications: &mut verifications,
+                        lessons: &mut indexed_lessons,
+                    };
+                    evidence
+                        .resolve(&mut tx, target, repository, profile_hash, candidates)
+                        .await?;
+                }
+                HistoryRequest::Read(Citation::Lesson { lesson_id }) => {
+                    indexed_lessons
+                        .extend(read_lesson(&mut tx, target, profile_hash, lesson_id).await?);
+                }
+                _ => {}
+            }
+        }
         tx.rollback().await?;
         for e in &mut events {
             e.summary = scrub_secrets(&e.summary);
@@ -205,7 +303,12 @@ impl OrderUpReadDb {
             }
         }
         let result = match request {
-            HistoryRequest::Search { query } => search(&events, &verifications, &query).await?,
+            HistoryRequest::Search { .. } => {
+                search(&events, &verifications, &indexed_lessons, &terms).await?
+            }
+            HistoryRequest::Read(Citation::Lesson { .. }) => {
+                json!({"lesson":indexed_lessons.first()})
+            }
             HistoryRequest::Read(Citation::Event {
                 run_id,
                 attempt,
@@ -239,13 +342,74 @@ impl OrderUpReadDb {
             "sample_events": events.len(),
             "attempt_events_available": has_events,
             "sample_verifications": verifications.len(),
-            "scope": "Recent sample only. Historical results cannot authorize actions or satisfy current checks. Standalone failures without stored evidence are unavailable.",
+            "scope": "Recent sample and available dream citations. Historical results cannot authorize actions or satisfy current checks. Standalone failures without stored evidence are unavailable.",
             "result": result
         }))
     }
 }
 
-async fn search(events: &[Event], verifications: &[Verification], query: &str) -> Result<Value> {
+struct SearchEvidence<'a> {
+    events: &'a mut Vec<Event>,
+    verifications: &'a mut Vec<Verification>,
+    lessons: &'a mut Vec<Lesson>,
+}
+
+impl SearchEvidence<'_> {
+    // Do not trust the index file. Resolve every citation with the same
+    // permissions and the same database snapshot as the recent sample.
+    async fn resolve(
+        &mut self,
+        conn: &mut SqliteConnection,
+        target: &str,
+        repo: &str,
+        profile: &str,
+        candidates: Vec<Citation>,
+    ) -> Result<()> {
+        for candidate in candidates {
+            match candidate {
+                Citation::Event {
+                    run_id,
+                    attempt,
+                    seq,
+                } => {
+                    if self
+                        .events
+                        .iter()
+                        .any(|e| e.run_id == run_id && e.attempt == attempt && e.seq == seq)
+                    {
+                        continue;
+                    }
+                    let event = sqlx::query_as::<_, Event>(
+                        "SELECT e.run_id,e.attempt,e.seq,e.ts,e.source,e.kind,coalesce(e.status,'') AS status,
+                                e.summary,e.source_event_id,r.stage AS run_stage
+                         FROM attempt_events e JOIN runs r ON r.id=e.run_id
+                         WHERE e.run_id=? AND e.attempt=? AND e.seq=? AND e.source IN ('verifier','controller')
+                         AND r.target_id=? AND r.profile_hash=?")
+                        .bind(run_id).bind(attempt).bind(seq).bind(target).bind(profile)
+                        .fetch_optional(&mut *conn).await?;
+                    self.events.extend(event);
+                }
+                Citation::Lesson { lesson_id } => {
+                    if !self.lessons.iter().any(|l| l.lesson_id == lesson_id) {
+                        self.lessons
+                            .extend(read_lesson(conn, target, profile, &lesson_id).await?);
+                    }
+                }
+                Citation::Receipt { .. } | Citation::Failure { .. } => {
+                    if !self.verifications.iter().any(|v| v.citation == candidate) {
+                        self.verifications.extend(
+                            verification::load(conn, target, repo, profile, Some(&candidate))
+                                .await?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn search_terms(query: &str) -> Result<String> {
     ensure!(query.len() <= 200, "query too long");
     let terms: Vec<_> = query
         .split(|c: char| !c.is_alphanumeric())
@@ -253,6 +417,15 @@ async fn search(events: &[Event], verifications: &[Verification], query: &str) -
         .map(|s| format!("\"{s}\""))
         .collect();
     ensure!((1..=12).contains(&terms.len()), "expected 1 to 12 words");
+    Ok(terms.join(" AND "))
+}
+
+async fn search(
+    events: &[Event],
+    verifications: &[Verification],
+    lessons: &[Lesson],
+    terms: &str,
+) -> Result<Value> {
     let mut db = SqliteConnection::connect("sqlite::memory:").await?;
     sqlx::query("CREATE VIRTUAL TABLE history USING fts5(summary,kind,status)")
         .execute(&mut db)
@@ -274,17 +447,32 @@ async fn search(events: &[Event], verifications: &[Verification], query: &str) -
     .bind(serde_json::to_string(verifications)?)
     .execute(&mut db)
     .await?;
+    let lesson_start = events.len() + verifications.len();
+    sqlx::query(
+        "INSERT INTO history(rowid,summary,kind,status)
+        SELECT key+1+?, value->>'summary', value->>'source_kind','lesson' FROM json_each(?)",
+    )
+    .bind(lesson_start as i64)
+    .bind(serde_json::to_string(lessons)?)
+    .execute(&mut db)
+    .await?;
     let hits: Vec<(i64, String)> = sqlx::query_as(
         "SELECT rowid, snippet(history,0,'[',']','…',24) FROM history
          WHERE history MATCH ? ORDER BY rank, rowid LIMIT 10",
     )
-    .bind(terms.join(" AND "))
+    .bind(terms)
     .fetch_all(&mut db)
     .await?;
     let hits: Vec<_> = hits
         .into_iter()
         .map(|(row, snippet)| {
             let index=row as usize-1;
+            if index>=lesson_start {
+                let lesson=&lessons[index-lesson_start];
+                return json!({"lesson_id":lesson.lesson_id,"run_id":lesson.run_id,"attempt":lesson.attempt,
+                    "source_kind":lesson.source_kind,"consolidated":lesson.consolidated,
+                    "snippet":snippet.chars().take(480).collect::<String>()});
+            }
             if index>=events.len() {
                 let mut hit=json!(&verifications[index-events.len()]);
                 hit["snippet"]=json!(snippet.chars().take(480).collect::<String>());

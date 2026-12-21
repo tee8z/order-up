@@ -9,18 +9,18 @@ use super::Citation;
 #[derive(Serialize)]
 pub(super) struct Verification {
     #[serde(flatten)]
-    citation: Citation,
+    pub(super) citation: Citation,
     target_id: String,
     repository: String,
     pr_number: i64,
     source: String,
     ts: String,
     revision: Option<String>,
-    outcome: &'static str,
+    pub(super) outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     queue_state: Option<String>,
     stages: Vec<String>,
-    summary: String,
+    pub(super) summary: String,
 }
 
 fn stage_name(s: &str) -> bool {
@@ -59,16 +59,28 @@ pub(super) async fn load(
     digest: &str,
     citation: Option<&Citation>,
 ) -> Result<Vec<Verification>> {
+    page(conn, target, repo, digest, citation, (i64::MAX, i64::MAX)).await
+}
+
+// Each stream has its own descending cursor. A zero cursor exhausts that stream.
+pub(super) async fn page(
+    conn: &mut SqliteConnection,
+    target: &str,
+    repo: &str,
+    digest: &str,
+    citation: Option<&Citation>,
+    through: (i64, i64),
+) -> Result<Vec<Verification>> {
     let mut evidence = Vec::new();
     let mut receipt = None;
     let mut failure = None;
     match citation {
         Some(Citation::Receipt { receipt_id }) => receipt = Some(*receipt_id),
         Some(Citation::Failure { queue_id }) => failure = Some(*queue_id),
-        Some(Citation::Event { .. }) => return Ok(evidence),
+        Some(Citation::Event { .. } | Citation::Lesson { .. }) => return Ok(evidence),
         None => {}
     }
-    if failure.is_none() {
+    if failure.is_none() && through.0 > 0 {
         let rows = sqlx::query(
             "SELECT id, pr_number, source, verified_at, commit_sha,
                     substr(passed_stages_json,1,4096) AS stages,
@@ -79,13 +91,14 @@ pub(super) async fn load(
               WHERE repository=? COLLATE NOCASE AND target_id=? AND profile_hash=?
                 AND source IN ('pr_verify','land_queue','speculative_lane','batch')
                 AND pr_number>0 AND (? IS NULL OR id=?)
-              ORDER BY id DESC LIMIT 256",
+              AND id<=? ORDER BY id DESC LIMIT 256",
         )
         .bind(repo)
         .bind(target)
         .bind(digest)
         .bind(receipt)
         .bind(receipt)
+        .bind(through.0)
         .fetch_all(&mut *conn)
         .await?;
         for row in rows {
@@ -117,7 +130,7 @@ pub(super) async fn load(
             });
         }
     }
-    if receipt.is_none() {
+    if receipt.is_none() && through.1 > 0 {
         // Queue failures predate profile digests. Require both the target and
         // repository, and only include genuine verification/check failures.
         // Reconciliation can replace rebased_head with the eventual merge head.
@@ -133,12 +146,13 @@ pub(super) async fn load(
                 AND state IN ('dequeued','merged','cancelled') AND (? IS NULL OR id=?)
                 AND CASE WHEN json_valid(failure_card) THEN
                     failure_card->>'kind' IN ('verification_failed','checks_failed') ELSE 0 END
-              ORDER BY id DESC LIMIT 128",
+              AND id<=? ORDER BY id DESC LIMIT 128",
         )
         .bind(repo)
         .bind(target)
         .bind(failure)
         .bind(failure)
+        .bind(through.1)
         .fetch_all(conn)
         .await?;
         for row in rows {
