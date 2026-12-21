@@ -119,13 +119,13 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         .find(|r| r.kind == "quick");
     if quick_run.is_empty() && quick_skipped.is_empty() {
         if let Some(qr) = quick_round {
-            if let Some(detail) = qr
-                .detail
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            if let Some(order_up_core::rounds::RoundDetail::Quick(detail)) =
+                qr.detail.as_deref().and_then(|raw| {
+                    order_up_core::rounds::RoundDetail::parse_for_kind("quick", raw).ok()
+                })
             {
-                quick_run = string_array(detail.get("stages"));
-                quick_skipped = string_array(detail.get("skipped_stages"));
+                quick_run = detail.stages;
+                quick_skipped = detail.skipped_stages;
             }
         }
     }
@@ -257,27 +257,23 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         let detail_text = rp_round
             .detail
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .map(|v| {
-                let test = v
-                    .get("test")
-                    .and_then(Value::as_str)
-                    .unwrap_or("regression test");
-                let baseline = v
-                    .get("baseline_outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed");
-                let candidate = v
-                    .get("candidate_outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or("passed");
-                let overlays = string_array(v.get("overlay_paths"));
-                let overlay_note = if overlays.is_empty() {
+            .and_then(|raw| {
+                order_up_core::rounds::RoundDetail::parse_for_kind("regression_proof", raw).ok()
+            })
+            .and_then(|parsed| match parsed {
+                order_up_core::rounds::RoundDetail::RegressionProof(rp) => Some(rp),
+                _ => None,
+            })
+            .map(|rp| {
+                let test = rp.test.as_deref().unwrap_or("regression test");
+                let baseline = rp.baseline_outcome.as_deref().unwrap_or("failed");
+                let candidate = rp.candidate_outcome.as_deref().unwrap_or("passed");
+                let overlay_note = if rp.overlay_paths.is_empty() {
                     "baseline test".to_owned()
                 } else {
                     format!(
                         "overlay: {}",
-                        overlays
+                        rp.overlay_paths
                             .iter()
                             .take(4)
                             .map(|p| format!("`{}`", sanitize_cell(p)))
@@ -316,17 +312,20 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         let detail_text = bv_round
             .detail
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .map(|v| {
-                let hash = v
-                    .get("manifest_hash")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
+            .and_then(|raw| {
+                order_up_core::rounds::RoundDetail::parse_for_kind("bootstrap_verify", raw).ok()
+            })
+            .and_then(|parsed| match parsed {
+                order_up_core::rounds::RoundDetail::BootstrapVerify(bv) => Some(bv),
+                _ => None,
+            })
+            .map(|bv| {
+                let hash = bv.manifest_hash.as_deref().unwrap_or("unknown");
                 let short_hash = &hash[..hash.len().min(12)];
-                let stages = string_array(v.get("stage_keys")).len();
-                let criteria = string_array(v.get("browser_criteria")).len();
-                let skills = string_array(v.get("skill_paths")).len();
-                let pillars = string_array(v.get("pillars")).len();
+                let stages = bv.stage_keys.len();
+                let criteria = bv.browser_criteria.len();
+                let skills = bv.skill_paths.len();
+                let pillars = bv.pillars.len();
                 format!(
                     "manifest `{}` · {stages} stage(s), {criteria} browser criteria, {skills} skill file(s), {pillars}/5 pillars",
                     sanitize_cell(short_hash)
@@ -408,41 +407,36 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
             .filter(|s| !s.is_empty())
             .unwrap_or("independent reviewer");
         let mut detail_parts = vec![format!("`{}`", sanitize_cell(provider))];
-        if let Some(detail) = rev_round
+        if let Some(order_up_core::rounds::RoundDetail::Review(detail)) = rev_round
             .detail
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|raw| order_up_core::rounds::RoundDetail::parse_for_kind("review", raw).ok())
         {
-            if detail
-                .get("carried_forward")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            if detail.carried_forward {
                 detail_parts.push("carried forward via matching patch-id".to_owned());
             }
-            if let Some(verdict) = detail.get("verdict").and_then(Value::as_object) {
-                if verdict
-                    .get("within_task_scope")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+            if let Some(verdict) = detail.verdict.as_ref() {
+                if verdict.within_task_scope {
                     detail_parts.push("within scope".to_owned());
                 }
-                if let Some(findings) = verdict.get("findings").and_then(Value::as_array) {
+                if let Some(findings) = verdict.findings.as_ref() {
                     let mut blockers = 0usize;
                     let mut majors = 0usize;
                     let mut minors = 0usize;
                     for f in findings {
-                        match f.get("severity").and_then(Value::as_str) {
-                            Some("blocker") => blockers += 1,
-                            Some("major") => majors += 1,
-                            Some("minor") => {
+                        match f.parsed_severity() {
+                            Some(order_up_core::rounds::ReviewFindingSeverity::Blocker) => {
+                                blockers += 1
+                            }
+                            Some(order_up_core::rounds::ReviewFindingSeverity::Major) => {
+                                majors += 1
+                            }
+                            Some(order_up_core::rounds::ReviewFindingSeverity::Minor) => {
                                 minors += 1;
                                 if minor_findings.len() < MAX_MINOR_FINDINGS {
-                                    let file = f.get("file").and_then(Value::as_str).unwrap_or("");
-                                    let line = f.get("line").and_then(Value::as_u64).unwrap_or(0);
-                                    let summary =
-                                        f.get("summary").and_then(Value::as_str).unwrap_or("");
+                                    let file = f.file.as_deref().unwrap_or("");
+                                    let line = f.line.unwrap_or(0);
+                                    let summary = f.summary.as_deref().unwrap_or("");
                                     let loc = if file.is_empty() {
                                         "general".to_owned()
                                     } else if line > 0 {
@@ -454,7 +448,7 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
                                         .push(format!("{loc} — {}", sanitize_cell(summary)));
                                 }
                             }
-                            _ => {}
+                            None => {}
                         }
                     }
                     detail_parts.push(format!(
@@ -1164,6 +1158,60 @@ mod tests {
         assert!(
             scanned.to_string().contains("acceptance criteria"),
             "unexpected error: {scanned}"
+        );
+    }
+
+    #[test]
+    fn review_finding_with_malformed_line_still_reports_blocker_count() {
+        let records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "review".to_owned(),
+                outcome: Some("changes".to_owned()),
+                started: "2026-12-12T19:01:20+00:00".to_owned(),
+                finished: Some("2026-12-12T19:02:00+00:00".to_owned()),
+                reviewer_provider: Some("codex".to_owned()),
+                detail: Some(
+                    json!({
+                        "overlap": {},
+                        "verdict": {
+                            "within_task_scope": true,
+                            "findings": [
+                                {
+                                    "severity": "blocker",
+                                    "file": "src/lib.rs",
+                                    "line": "not-a-number",
+                                    "summary": "blocking defect"
+                                }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let section = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Check malformed finding line",
+                identifier: "LAB-999",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(1),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "",
+        );
+        assert!(
+            section.contains("1 blocker(s), 0 major(s), 0 minor(s)"),
+            "expected blocker count despite malformed line: {section}"
         );
     }
 }
