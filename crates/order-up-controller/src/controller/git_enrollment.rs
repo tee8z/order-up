@@ -1214,7 +1214,13 @@ impl Controller {
         {
             return Ok(());
         }
-        for run in self.deps.db.read_handle().all_runs().await? {
+        for run in self
+            .deps
+            .db
+            .read_handle()
+            .active_runs_in_stages(&["ready", "pr_open"])
+            .await?
+        {
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -1295,7 +1301,13 @@ impl Controller {
             .values()
             .any(|p| p.uses_git_queue() || p.merge.mode != MergeMode::Manual)
         {
-            for run in self.deps.db.read_handle().all_runs().await? {
+            for run in self
+                .deps
+                .db
+                .read_handle()
+                .active_runs_in_stages(&["ready", "pr_open"])
+                .await?
+            {
                 let Some(profile) = targets.targets.get(&run.target_id) else {
                     continue;
                 };

@@ -2,17 +2,22 @@
 //! loopback HTTP health probes, and Paseo plugin checks.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use order_up_core::land_queue::{LandQueueState, SpeculativeLaneState};
 use order_up_core::model::RunStage;
 use sole_writer::ReadOnlyDatabase;
 use sqlx::Row;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::time::Instant;
+
+const MAX_HTTP_STATUS_LINE_BYTES: usize = 4096;
 
 /// Ensure systemd `--user` calls have `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`.
 pub fn user_systemd_env(base: &HashMap<String, String>) -> HashMap<String, String> {
@@ -214,33 +219,85 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
     result
 }
 
-/// Probe a loopback HTTP/1.1 GET endpoint (`127.0.0.1:port` + `path`), returning `Ok(())` on 2xx.
-pub fn probe_http_ok(port: u16, path: &str, timeout: Duration) -> Result<()> {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .with_context(|| format!("connect 127.0.0.1:{port}"))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes())?;
-    let mut buf = [0u8; 512];
-    let n = stream.read(&mut buf)?;
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let status_line = head.lines().next().unwrap_or("");
-    let code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if (200..300).contains(&code) {
-        Ok(())
-    } else {
-        bail!("HTTP {code} from 127.0.0.1:{port}{path} ({status_line})")
+fn parse_http_status_code(raw_line: &[u8]) -> Result<u16> {
+    let line = raw_line
+        .strip_suffix(b"\n")
+        .ok_or_else(|| anyhow::anyhow!("incomplete HTTP status line (missing LF)"))?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let Some(sp) = line.iter().position(|&b| b == b' ') else {
+        bail!(
+            "malformed HTTP status line ({})",
+            String::from_utf8_lossy(line)
+        );
+    };
+    let version = &line[..sp];
+    let rest = &line[sp + 1..];
+    let valid_version = version.len() == 8
+        && version.starts_with(b"HTTP/")
+        && version[5].is_ascii_digit()
+        && version[6] == b'.'
+        && version[7].is_ascii_digit();
+    if !valid_version {
+        bail!(
+            "invalid HTTP version in status line ({})",
+            String::from_utf8_lossy(line)
+        );
     }
+    let code_bytes = match rest.iter().position(|&b| b == b' ') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if code_bytes.len() != 3 || !code_bytes.iter().all(u8::is_ascii_digit) {
+        bail!(
+            "invalid HTTP status code in status line ({})",
+            String::from_utf8_lossy(line)
+        );
+    }
+    let code_str = std::str::from_utf8(code_bytes).expect("verified ASCII digits");
+    code_str.parse::<u16>().with_context(|| {
+        format!(
+            "parse HTTP status code from ({})",
+            String::from_utf8_lossy(line)
+        )
+    })
+}
+
+/// Probe a loopback HTTP/1.1 GET endpoint (`127.0.0.1:port` + `path`), returning `Ok(())` on 2xx.
+pub async fn probe_http_ok(port: u16, path: &str, timeout: Duration) -> Result<()> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect(&addr)
+            .await
+            .with_context(|| format!("connect 127.0.0.1:{port}"))?;
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        let mut reader = BufReader::new(stream).take((MAX_HTTP_STATUS_LINE_BYTES + 1) as u64);
+        let mut raw_line = Vec::new();
+        reader.read_until(b'\n', &mut raw_line).await?;
+        if raw_line.len() > MAX_HTTP_STATUS_LINE_BYTES {
+            bail!(
+                "HTTP status line from 127.0.0.1:{port}{path} exceeded {MAX_HTTP_STATUS_LINE_BYTES} bytes"
+            );
+        }
+        let code = parse_http_status_code(&raw_line)
+            .with_context(|| format!("invalid HTTP response from 127.0.0.1:{port}{path}"))?;
+        if (200..300).contains(&code) {
+            Ok(())
+        } else {
+            let status_line = String::from_utf8_lossy(&raw_line);
+            bail!(
+                "HTTP {code} from 127.0.0.1:{port}{path} ({})",
+                status_line.trim_end_matches(['\r', '\n'])
+            )
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("HTTP probe to 127.0.0.1:{port}{path} timed out"))?
 }
 
 /// Check that a user systemd unit is `active` + `running` with a live MainPID.
-pub fn check_unit_running(unit: &str, env: &HashMap<String, String>) -> Result<()> {
+pub async fn check_unit_running(unit: &str, env: &HashMap<String, String>) -> Result<()> {
     let out = Command::new("systemctl")
         .args([
             "--user",
@@ -255,7 +312,9 @@ pub fn check_unit_running(unit: &str, env: &HashMap<String, String>) -> Result<(
             "--value",
         ])
         .envs(env)
+        .kill_on_drop(true)
         .output()
+        .await
         .with_context(|| format!("systemctl show {unit}"))?;
     if !out.status.success() {
         bail!(
@@ -279,15 +338,19 @@ pub fn check_unit_running(unit: &str, env: &HashMap<String, String>) -> Result<(
 
 /// Restart a user systemd unit, clearing any prior start-limit counter first so
 /// rapid deploy + rollback transitions never fail with `start-limit-hit`.
-pub fn restart_unit(unit: &str, env: &HashMap<String, String>) -> Result<()> {
+pub async fn restart_unit(unit: &str, env: &HashMap<String, String>) -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["--user", "reset-failed", unit])
         .envs(env)
-        .output();
+        .kill_on_drop(true)
+        .output()
+        .await;
     let out = Command::new("systemctl")
         .args(["--user", "restart", unit])
         .envs(env)
+        .kill_on_drop(true)
         .output()
+        .await
         .with_context(|| format!("systemctl restart {unit}"))?;
     if !out.status.success() {
         bail!(
@@ -299,7 +362,7 @@ pub fn restart_unit(unit: &str, env: &HashMap<String, String>) -> Result<()> {
 }
 
 /// Verify Paseo's `lific-inbox` plugin registration & optionally reload it.
-pub fn check_paseo_plugin(
+pub async fn check_paseo_plugin(
     paseo_bin: &str,
     plugin_dir: &Path,
     env: &HashMap<String, String>,
@@ -307,7 +370,9 @@ pub fn check_paseo_plugin(
     let out = Command::new(paseo_bin)
         .args(["plugin", "ls", "--json"])
         .envs(env)
-        .output();
+        .kill_on_drop(true)
+        .output()
+        .await;
     let Ok(out) = out else {
         return Ok(());
     };
@@ -322,8 +387,8 @@ pub fn check_paseo_plugin(
             if item.get("id").and_then(|v| v.as_str()) == Some("lific-inbox") {
                 if let Some(reg_path) = item.get("path").and_then(|v| v.as_str())
                     && let (Ok(a), Ok(b)) = (
-                        std::fs::canonicalize(reg_path),
-                        std::fs::canonicalize(plugin_dir),
+                        tokio::fs::canonicalize(reg_path).await,
+                        tokio::fs::canonicalize(plugin_dir).await,
                     )
                     && a != b
                 {
@@ -344,30 +409,47 @@ pub fn check_paseo_plugin(
     Ok(())
 }
 
-pub fn reload_paseo_plugin(paseo_bin: &str, env: &HashMap<String, String>) {
+pub async fn reload_paseo_plugin(paseo_bin: &str, env: &HashMap<String, String>) {
     let _ = Command::new(paseo_bin)
         .args(["plugin", "reload", "lific-inbox"])
         .envs(env)
-        .output();
+        .kill_on_drop(true)
+        .output()
+        .await;
 }
 
 /// Poll `check_fn` until it succeeds or `timeout` elapses.
-pub fn wait_until_healthy<F>(timeout: Duration, mut check_fn: F) -> Result<()>
+pub async fn wait_until_healthy<F, Fut>(timeout: Duration, mut check_fn: F) -> Result<()>
 where
-    F: FnMut() -> Result<()>,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
 {
     let deadline = Instant::now() + timeout;
-    let mut last_err = anyhow::anyhow!("health check timed out");
+    let mut last_err: Option<anyhow::Error> = None;
     loop {
-        match check_fn() {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = err;
-                if Instant::now() >= deadline {
-                    return Err(last_err);
-                }
-                std::thread::sleep(Duration::from_millis(300));
+        match tokio::time::timeout_at(deadline, check_fn()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => {
+                last_err = Some(err);
             }
+            Err(_elapsed) => {
+                return match last_err {
+                    Some(prev) => {
+                        Err(prev
+                            .context(format!("health check attempt timed out after {timeout:?}")))
+                    }
+                    None => bail!("health check timed out after {timeout:?}"),
+                };
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err.expect("check_fn returned Err before deadline check"));
+        }
+        let wake = (now + Duration::from_millis(300)).min(deadline);
+        tokio::time::sleep_until(wake).await;
+        if wake >= deadline || Instant::now() >= deadline {
+            return Err(last_err.expect("check_fn returned Err before retry sleep"));
         }
     }
 }
@@ -402,7 +484,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO runs (id, stage) VALUES \
              ('r1', 'done'), ('r2', 'needs_you'), ('r3', 'cancelled'), \
-             ('r4', 'coding'), ('r5', 'checking'), ('r6', 'claiming')",
+             ('r4', 'coding'), ('r5', 'checking'), ('r6', 'claiming'), \
+             ('r7', ' coding '), ('r8', '\treviewing\n')",
         )
         .execute(&pool)
         .await
@@ -412,7 +495,7 @@ mod tests {
         assert_eq!(check_builder_reservation(&db_path).await.unwrap(), None);
         let mut busy = query_busy_runs(&db_path).await.unwrap();
         busy.sort();
-        assert_eq!(busy, vec!["r4", "r5", "r6"]);
+        assert_eq!(busy, vec!["r4", "r5", "r6", "r7", "r8"]);
 
         // Verify ReadOnlyDatabase enforces PRAGMA query_only = ON and refuses writes.
         let ro = open_db_ro(&db_path).await.unwrap();
@@ -644,5 +727,189 @@ mod tests {
                 "speculative-lane:3(example/order-up#502:lane1:verifying)",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn probe_http_ok_accepts_2xx_rejects_non_2xx_and_times_out() {
+        use tokio::net::TcpListener;
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ok_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        probe_http_ok(ok_port, "/ready", Duration::from_secs(2))
+            .await
+            .expect("200 OK must succeed");
+
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_port = err_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = err_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let err = probe_http_ok(err_port, "/ready", Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 503"), "got: {err}");
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let _hold = tokio::spawn(async move {
+            if let Ok((_sock, _)) = stall_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let err = probe_http_ok(stall_port, "/ready", Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+
+        // Fragmented 200 status line split across multiple writes must succeed.
+        let frag_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frag_port = frag_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = frag_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock.write_all(b"HTTP/").await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = sock.write_all(b"1.1 20").await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = sock.write_all(b"0 OK\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        probe_http_ok(frag_port, "/ready", Duration::from_secs(2))
+            .await
+            .expect("fragmented 200 OK status line must succeed");
+
+        // HTTP/1.1 permits opaque non-UTF-8 obs-text bytes in the reason phrase.
+        let latin1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let latin1_port = latin1_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = latin1_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 Pr\xeat\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        probe_http_ok(latin1_port, "/ready", Duration::from_secs(2))
+            .await
+            .expect("valid HTTP/1.1 200 with non-UTF-8 reason phrase must succeed");
+
+        // Malformed status lines must be rejected even if the second token is 200.
+        for bad in [
+            b"garbage 200 OK\r\n".as_slice(),
+            b"HTTP/1.1 20 OK\r\n".as_slice(),
+            b"HTTP/1.1 200".as_slice(),
+        ] {
+            let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bad_port = bad_listener.local_addr().unwrap().port();
+            let payload = bad.to_vec();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = bad_listener.accept().await {
+                    let mut req = [0u8; 512];
+                    let _ = sock.read(&mut req).await;
+                    let _ = sock.write_all(&payload).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            let err = probe_http_ok(bad_port, "/ready", Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid HTTP response"),
+                "expected invalid HTTP response for {bad:?}, got: {err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_until_healthy_retries_until_ok_and_returns_last_error_on_timeout() {
+        let mut attempts = 0usize;
+        wait_until_healthy(Duration::from_secs(2), || {
+            attempts += 1;
+            let n = attempts;
+            async move {
+                if n < 2 {
+                    bail!("not ready yet ({n})");
+                }
+                Ok(())
+            }
+        })
+        .await
+        .expect("second attempt should succeed");
+        assert_eq!(attempts, 2);
+
+        // When retry sleep reaches the deadline, do not start another attempt (even if it would succeed).
+        let mut late_attempts = 0usize;
+        let err = wait_until_healthy(Duration::from_millis(60), || {
+            late_attempts += 1;
+            let n = late_attempts;
+            async move {
+                if n == 1 {
+                    bail!("still broken");
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            late_attempts, 1,
+            "must not start a post-deadline attempt after sleeping to the deadline"
+        );
+        assert!(err.to_string().contains("still broken"), "got: {err}");
+
+        // A never-resolving check must be cancelled at the deadline instead of hanging.
+        let started = Instant::now();
+        let err = wait_until_healthy(Duration::from_millis(60), || async {
+            std::future::pending::<Result<()>>().await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung check must time out promptly"
+        );
+        assert!(err.to_string().contains("timed out"), "got: {err:#}");
+
+        // If a later attempt hangs after an earlier failure, retain the earlier failure for diagnostics.
+        let mut hang_attempts = 0usize;
+        let err = wait_until_healthy(Duration::from_millis(450), || {
+            hang_attempts += 1;
+            let n = hang_attempts;
+            async move {
+                if n == 1 {
+                    bail!("initial probe failed");
+                }
+                std::future::pending::<Result<()>>().await
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(hang_attempts, 2);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timed out"), "got: {msg}");
+        assert!(msg.contains("initial probe failed"), "got: {msg}");
     }
 }

@@ -1016,6 +1016,17 @@ impl OrderUpReadDb {
         self.store.all_runs(&mut conn).await
     }
 
+    /// Return non-cancelled runs currently in any of `stages`.
+    pub async fn active_runs_in_stages(&self, stages: &[&str]) -> Result<Vec<RunRow>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        self.store.active_runs_in_stages(&mut conn, stages).await
+    }
+
     /// Delivery ledger for a set of issue refs (`delivery_times.py::read_ledger`).
     pub async fn delivery_ledger(
         &self,
@@ -1648,4 +1659,60 @@ pub(crate) async fn held_inputs_with(
         &earlier_facts,
         combined_routes,
     ))
+}
+
+#[cfg(test)]
+mod active_runs_tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    #[tokio::test]
+    async fn active_runs_in_stages_filters_stages_and_excludes_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("runs.sqlite3");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        crate::migrations::MIGRATOR.run(&pool).await.unwrap();
+
+        let seed = [
+            ("run-ready", "ready", 0),
+            ("run-pr-open", "pr_open", 0),
+            ("run-ready-cancelled", "ready", 1),
+            ("run-done", "done", 0),
+            ("run-coding", "coding", 0),
+        ];
+        for (idx, (id, stage, cancel)) in seed.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO runs \
+                 (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, \
+                  created, updated, summary, cancel, target_id, profile_hash, stage_id, stage_hash) \
+                 VALUES (?, ?, ?, 'title', 'instr', 'fp', ?, 1, '2026-01-01T00:00:00Z', \
+                  '2026-01-01T00:00:00Z', '', ?, 'order-up', 'ph', '', '')",
+            )
+            .bind(id)
+            .bind((idx + 1) as i64)
+            .bind(format!("LAB-{id}"))
+            .bind(stage)
+            .bind(cancel)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let rdb = OrderUpReadDb::open(&db_path).await.unwrap();
+        let mut ids: Vec<String> = rdb
+            .active_runs_in_stages(&["ready", "pr_open"])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["run-pr-open", "run-ready"]);
+        assert!(rdb.active_runs_in_stages(&[]).await.unwrap().is_empty());
+        rdb.close().await;
+    }
 }

@@ -737,6 +737,31 @@ impl OrderUpReadStore {
         rows.iter().map(Self::decode_run_row).collect()
     }
 
+    /// Return non-cancelled runs currently in any of `stages`.
+    pub async fn active_runs_in_stages(
+        &self,
+        conn: &mut SqliteConnection,
+        stages: &[&str],
+    ) -> Result<Vec<RunRow>> {
+        if stages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+            "SELECT ",
+            run_columns!(),
+            " FROM runs WHERE cancel = 0 AND stage IN ("
+        ));
+        {
+            let mut separated = qb.separated(", ");
+            for stage in stages {
+                separated.push_bind(*stage);
+            }
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(&mut *conn).await.map_err(db_err)?;
+        rows.iter().map(Self::decode_run_row).collect()
+    }
+
     pub async fn latest_run_per_issue(&self, conn: &mut SqliteConnection) -> Result<Vec<RunRow>> {
         let rows = sqlx::query(concat!(
             "SELECT ",
