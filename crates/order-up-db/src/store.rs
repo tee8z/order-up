@@ -787,7 +787,9 @@ impl OrderUpReadStore {
         pr_url: &str,
     ) -> Result<Option<String>> {
         let row = sqlx::query(
-            "SELECT id FROM runs WHERE pr_url = ? ORDER BY created DESC, rowid DESC LIMIT 1",
+            "SELECT id FROM runs \
+             WHERE pr_url = ? AND pr_url IS NOT NULL \
+             ORDER BY created DESC, rowid DESC LIMIT 1",
         )
         .bind(pr_url)
         .fetch_optional(&mut *conn)

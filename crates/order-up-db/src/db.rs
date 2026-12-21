@@ -1767,6 +1767,14 @@ mod active_runs_tests {
                 "2026-01-02T00:00:00Z",
                 Some("https://github.com/example/repo/pull/7"),
             ),
+            // Insert an older matching row LAST (highest rowid) so a `rowid DESC`-only
+            // sort would wrongly put it first; `created DESC` must take precedence.
+            (
+                "run-oldest-inserted-last",
+                42i64,
+                "2025-12-31T00:00:00Z",
+                Some("https://github.com/example/repo/pull/7"),
+            ),
             (
                 "run-other",
                 99i64,
@@ -1801,7 +1809,15 @@ mod active_runs_tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        assert_eq!(issue_runs, vec!["run-new-tie", "run-new", "run-old"]);
+        assert_eq!(
+            issue_runs,
+            vec![
+                "run-new-tie",
+                "run-new",
+                "run-old",
+                "run-oldest-inserted-last"
+            ]
+        );
         assert!(rdb.runs_for_issue(999).await.unwrap().is_empty());
 
         assert_eq!(
@@ -1816,6 +1832,45 @@ mod active_runs_tests {
                 .await
                 .unwrap(),
             None
+        );
+
+        // Verify SQLite uses the dedicated lookup indexes in reverse order without
+        // scanning `runs` or materializing a temp B-tree for `ORDER BY`.
+        use sqlx::Row as _;
+        let issue_details: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT * FROM runs WHERE issue_id = ? ORDER BY created DESC, rowid DESC",
+        )
+        .bind(42i64)
+        .fetch_all(rdb.readers())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect();
+        let issue_joined = issue_details.join(" | ");
+        assert!(
+            issue_joined.contains("idx_runs_issue_created")
+                && !issue_joined.contains("SCAN runs")
+                && !issue_joined.contains("TEMP B-TREE"),
+            "unexpected query plan for runs_for_issue: {issue_joined}"
+        );
+
+        let pr_details: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT id FROM runs WHERE pr_url = ? AND pr_url IS NOT NULL ORDER BY created DESC, rowid DESC LIMIT 1",
+        )
+        .bind("https://github.com/example/repo/pull/7")
+        .fetch_all(rdb.readers())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect();
+        let pr_joined = pr_details.join(" | ");
+        assert!(
+            pr_joined.contains("idx_runs_pr_url_created")
+                && !pr_joined.contains("SCAN runs")
+                && !pr_joined.contains("TEMP B-TREE"),
+            "unexpected query plan for latest_run_id_for_pr_url: {pr_joined}"
         );
         rdb.close().await;
     }
