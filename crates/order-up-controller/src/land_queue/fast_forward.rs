@@ -263,13 +263,52 @@ pub(super) async fn land(
         let ready = fresh.mergeable == "MERGEABLE"
             && fresh.merge_state_status == "CLEAN"
             && matches!(fresh.review_decision.as_deref(), None | Some("APPROVED"));
-        match validate_waiting_pr_info(deps, profile, entry, head, fresh).await? {
-            WaitingPrStatus::Settled(outcome) => return Ok(outcome),
-            WaitingPrStatus::PendingChecks => return Ok(AdvanceOutcome::Waiting),
-            WaitingPrStatus::ReadyToMerge if !ready => return Ok(AdvanceOutcome::Waiting),
-            WaitingPrStatus::ReadyToMerge => {}
-        }
+        let ready_evidence =
+            match validate_waiting_pr_info(deps, profile, entry, head, fresh).await? {
+                WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                WaitingPrStatus::PendingChecks => return Ok(AdvanceOutcome::Waiting),
+                WaitingPrStatus::ReadyToMerge(_) if !ready => return Ok(AdvanceOutcome::Waiting),
+                WaitingPrStatus::ReadyToMerge(evidence) => evidence,
+            };
         authorize(deps, profile, entry).await?;
+        let verified_proof_head = proof["head"]
+            .as_str()
+            .context("Missing verified fast-forward head")?;
+        let verified_profile_digest = proof["profile"]
+            .as_str()
+            .context("Missing verified fast-forward profile digest")?;
+        let patch_binding = match entry.patch_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(_) if head != entry.queued_head => {
+                let computed_patch = deps.git.patch_id(&repo, base, head).await?;
+                typestate::ReviewedPatchBinding::Verified {
+                    patch_id: computed_patch,
+                }
+            }
+            Some(_) => typestate::ReviewedPatchBinding::UnrebasedHead,
+            None => typestate::ReviewedPatchBinding::NotRecorded,
+        };
+        let verified_candidate = typestate::PendingCandidate::from_entry(entry, &profile.branch)
+            .bind_rebased(typestate::RebasedHeadProof {
+                live_head: ready_evidence.head_ref_oid.clone(),
+                base_branch: ready_evidence.base_ref_name.clone(),
+                patch_binding,
+            })
+            .and_then(|rebased| {
+                rebased.bind_verification(typestate::VerificationBindingProof {
+                    verified_head: verified_proof_head.to_owned(),
+                    base_and_policy: typestate::BaseAndPolicyProof::FastForwardProof {
+                        verified_base_sha: base.to_owned(),
+                        live_base_sha: live.clone(),
+                        verified_profile_digest: verified_profile_digest.to_owned(),
+                        live_profile_digest: profile.digest(),
+                    },
+                    required_checks: typestate::RequiredChecksProof::Verified {
+                        head: ready_evidence.head_ref_oid,
+                    },
+                    review_policy: typestate::ReviewPolicyProof::Verified,
+                })
+            })
+            .map_err(|err| anyhow::anyhow!("fast-forward typestate violation: {err}"))?;
         if !transition(
             deps,
             entry,
@@ -290,25 +329,55 @@ pub(super) async fn land(
             source: head,
             head,
         };
-        let result = candidate
-            .push_base(
-                &format!("refs/heads/{}", profile.branch),
-                &format!("refs/heads/{}", entry.branch),
-            )
+        let outcome = verified_candidate
+            .execute_merge(|auth| async move {
+                candidate
+                    .push_base(
+                        &format!("refs/heads/{}", auth.target_branch()),
+                        &format!("refs/heads/{}", entry.branch),
+                    )
+                    .await
+            })
             .await;
-        if let Err(error) = result {
-            if error.is::<RefMismatch>() {
-                return Err(error);
-            }
-            let current = deps
-                .git
-                .fetch_branch(&repo, &remote, &profile.branch)
-                .await?;
-            if current == base {
-                return Err(error);
-            }
-            if current != head {
-                return recheck(deps, entry).await;
+        if let typestate::MergeExecutionOutcome::Uncertain(uncertain) = outcome {
+            let probe = if uncertain.is_error::<RefMismatch>() {
+                typestate::LiveMergeProbe::ProbeUnavailable
+            } else {
+                let current = deps
+                    .git
+                    .fetch_branch(&repo, &remote, &profile.branch)
+                    .await?;
+                if current == head {
+                    typestate::LiveMergeProbe::Merged {
+                        observed_head: current,
+                        observed_base_branch: profile.branch.clone(),
+                    }
+                } else if current == base {
+                    typestate::LiveMergeProbe::StillOpen {
+                        live_head: current,
+                        base_moved: false,
+                    }
+                } else {
+                    typestate::LiveMergeProbe::StillOpen {
+                        live_head: current,
+                        base_moved: true,
+                    }
+                }
+            };
+            match uncertain.reconcile(probe) {
+                typestate::ReconciledMergeOutcome::ConfirmedLanded(_) => {}
+                typestate::ReconciledMergeOutcome::MustReenter(recovery) => {
+                    if recovery.error.is::<RefMismatch>() || !recovery.base_moved {
+                        return Err(recovery.error);
+                    }
+                    return recheck(deps, entry).await;
+                }
+                typestate::ReconciledMergeOutcome::Closed(recovery) => {
+                    return Err(recovery.error);
+                }
+                typestate::ReconciledMergeOutcome::ExternallyMergedDifferentCandidate(_) => {
+                    return recheck(deps, entry).await;
+                }
             }
         }
     }

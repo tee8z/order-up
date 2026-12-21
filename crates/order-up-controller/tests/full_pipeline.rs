@@ -19739,15 +19739,14 @@ async fn merge_refusal_with_an_external_push_needs_renewed_verification() {
 async fn ambiguous_merge_outcome_is_reconciled_with_github_not_dequeued() {
     let (h, _run, _head) = recovery_scenario().await;
     let github = h.github.clone();
+    let bare_repo = h.bare_repo.clone();
     script_merge(&h, move || {
-        // GitHub merged, but the response was lost.
-        github
-            .landing_prs
-            .lock()
-            .unwrap()
-            .get_mut(&42)
-            .unwrap()
-            .state = PullRequestState::Merged;
+        // GitHub merged the attempted rebased head, but the response was lost.
+        let mut prs = github.landing_prs.lock().unwrap();
+        let pr = prs.get_mut(&42).unwrap();
+        let ref_name = format!("refs/heads/{}", pr.head_ref_name);
+        pr.head_ref_oid = git_stdout(&bare_repo, &["rev-parse", "--verify", &ref_name]);
+        pr.state = PullRequestState::Merged;
         Some(AdapterError::unavailable("connection reset"))
     });
     tick_n(&h, 1).await;

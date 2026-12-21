@@ -25,9 +25,9 @@ pub(crate) use worker::Candidate;
 
 pub(crate) async fn paused(db: &OrderUpWriteDb, slot_helper: Option<&Path>) -> Result<bool> {
     Ok(db
-        .setting_value("execution_hold")
+        .setting_typed(&order_up_core::settings::EXECUTION_HOLD)
         .await?
-        .is_some_and(|v| v["enabled"].as_bool().unwrap_or(true))
+        .is_some_and(|hold| hold.enabled)
         || crate::builder_watcher::is_builder_reserved(slot_helper).await)
 }
 

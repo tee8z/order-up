@@ -67,6 +67,7 @@ use crate::worktree_hygiene::{spawn_post_merge_prune, WorktreeHygieneRuntime};
 
 mod fast_forward;
 pub(crate) mod merge_recovery;
+pub mod typestate;
 
 fn to_pr_merge_method(method: MergeMethod) -> PrMergeMethod {
     match method {
@@ -692,7 +693,9 @@ async fn process_target_land_queue(
     }
 
     // 2. Recover any interrupted `rebasing` / `verifying` / `merging` entry by checking
-    //    whether it merged externally, otherwise returning it to `queued`.
+    //    whether this exact target candidate merged on GitHub, dequeuing on external
+    //    head/base mismatch so wrong-head or wrong-base merges never count as target
+    //    landings, otherwise returning it to `queued`.
     if let Some(in_progress) = entries.iter().find(|e| {
         matches!(
             e.state,
@@ -705,27 +708,71 @@ async fn process_target_land_queue(
             .await
         {
             if info.state == PullRequestState::Merged {
-                if deps
-                    .db
-                    .update_land_queue_state(UpdateLandQueueStateRequest {
-                        id: in_progress.id,
-                        state: LandQueueState::Merged,
-                        rebased_head: Some(info.head_ref_oid),
-                        patch_id: None,
-                        reason: Some("Merged on GitHub.".to_owned()),
-                        failing_checks: None,
-                        batch_id: None,
-                        failure_card: None,
-                    })
-                    .await
-                    .unwrap_or(false)
-                {
-                    clear_batch_waiting_receipt(deps, in_progress.id).await;
+                match classify_interrupted_merged_pr(
+                    in_progress,
+                    &profile.branch,
+                    &info.head_ref_oid,
+                    &info.base_ref_name,
+                ) {
+                    InterruptedMergeRecovery::ConfirmedTargetLanding => {
+                        if deps
+                            .db
+                            .update_land_queue_state(UpdateLandQueueStateRequest {
+                                id: in_progress.id,
+                                state: LandQueueState::Merged,
+                                rebased_head: Some(info.head_ref_oid),
+                                patch_id: None,
+                                reason: Some("Merged on GitHub.".to_owned()),
+                                failing_checks: None,
+                                batch_id: None,
+                                failure_card: None,
+                            })
+                            .await
+                            .unwrap_or(false)
+                        {
+                            clear_batch_waiting_receipt(deps, in_progress.id).await;
+                        }
+                        clear_exec_error_count(deps, in_progress.id).await;
+                        clear_pending_push_head(deps, in_progress.id).await;
+                        merge_recovery::clear(deps, in_progress.id).await;
+                        report.merged += 1;
+                        return report;
+                    }
+                    InterruptedMergeRecovery::ExternalMismatch {
+                        expected_head,
+                        expected_base_branch,
+                        observed_head,
+                        observed_base_branch,
+                    } => {
+                        let reason = format!(
+                            "EXTERNAL_MERGE_MISMATCH: interrupted {:?} entry merged externally on `{}` with head `{}` (expected `{}` / `{}`); not counted as a verified target landing.",
+                            in_progress.state,
+                            observed_base_branch,
+                            short(&observed_head),
+                            expected_base_branch,
+                            short(&expected_head),
+                        );
+                        dequeue_entry(
+                            deps,
+                            in_progress,
+                            FailureKind::Other,
+                            reason.clone(),
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                        clear_batch_waiting_receipt(deps, in_progress.id).await;
+                        let _ = deps
+                            .db
+                            .invalidate_speculative_lanes_for_entry(in_progress.id, reason)
+                            .await;
+                        clear_exec_error_count(deps, in_progress.id).await;
+                        clear_pending_push_head(deps, in_progress.id).await;
+                        merge_recovery::clear(deps, in_progress.id).await;
+                        report.dequeued += 1;
+                        return report;
+                    }
                 }
-                clear_exec_error_count(deps, in_progress.id).await;
-                clear_pending_push_head(deps, in_progress.id).await;
-                report.merged += 1;
-                return report;
             }
         }
         let _ = deps
@@ -1627,6 +1674,8 @@ struct BatchWaitingReceipt {
     expected_base_tree: String,
     policy_hash: String,
     batch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_head: Option<String>,
 }
 
 fn batch_waiting_receipt_key(entry_id: i64) -> String {
@@ -1656,8 +1705,76 @@ async fn clear_batch_waiting_receipt(deps: &LandQueueDeps, entry_id: i64) {
 
 enum WaitingReceiptCheck {
     NotBatch,
-    Valid,
-    Requeue { batch_id: String },
+    Valid {
+        verified_head: String,
+        proof: typestate::BaseAndPolicyProof,
+    },
+    Requeue {
+        batch_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InterruptedMergeRecovery {
+    ConfirmedTargetLanding,
+    ExternalMismatch {
+        expected_head: String,
+        expected_base_branch: String,
+        observed_head: String,
+        observed_base_branch: String,
+    },
+}
+
+/// Classifies an interrupted `Rebasing` / `Verifying` / `Merging` entry observed as
+/// `PullRequestState::Merged` on GitHub during restart recovery.
+///
+/// Requires exact base-branch match (against both `target_branch` and `entry.base_branch`)
+/// and, for interrupted `Merging` entries, exact head SHA match so wrong-head or wrong-base
+/// external merges are never counted as verified target landings.
+fn classify_interrupted_merged_pr(
+    entry: &LandQueueEntry,
+    target_branch: &str,
+    observed_head: &str,
+    observed_base_branch: &str,
+) -> InterruptedMergeRecovery {
+    let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+    let base_matches =
+        observed_base_branch == target_branch && observed_base_branch == entry.base_branch;
+    let head_matches = entry.state != LandQueueState::Merging || observed_head == expected_head;
+    if base_matches && head_matches {
+        InterruptedMergeRecovery::ConfirmedTargetLanding
+    } else {
+        InterruptedMergeRecovery::ExternalMismatch {
+            expected_head: expected_head.to_owned(),
+            expected_base_branch: target_branch.to_owned(),
+            observed_head: observed_head.to_owned(),
+            observed_base_branch: observed_base_branch.to_owned(),
+        }
+    }
+}
+
+/// Validates persisted batch receipt identity (`batch_id`, `verified_head`, base tree,
+/// policy hash) against the queue entry before trusting it for merge authorization.
+///
+/// Fails closed whenever `entry.batch_id` or `receipt.verified_head` is missing or
+/// mismatched so legacy/unproven receipts requeue for fresh verification.
+fn validate_batch_receipt_identity(
+    receipt: &BatchWaitingReceipt,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+) -> Option<String> {
+    if receipt.expected_base_tree.len() != 40 || receipt.policy_hash.is_empty() {
+        return None;
+    }
+    let entry_batch_id = entry.batch_id.as_deref()?;
+    if entry_batch_id != receipt.batch_id {
+        return None;
+    }
+    let receipt_head = receipt.verified_head.as_deref()?;
+    if receipt_head != expected_head {
+        return None;
+    }
+    Some(receipt_head.to_owned())
 }
 
 /// Revalidate a persisted `BatchWaitingReceipt` against live `origin/<profile.branch>`
@@ -1686,11 +1803,13 @@ async fn revalidate_batch_waiting_receipt(
             batch_id: entry.batch_id.clone().unwrap_or_default(),
         });
     };
-    if receipt.expected_base_tree.len() != 40 || receipt.policy_hash.is_empty() {
+    let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+    let Some(verified_head) = validate_batch_receipt_identity(&receipt, entry, expected_head)
+    else {
         return Ok(WaitingReceiptCheck::Requeue {
             batch_id: receipt.batch_id,
         });
-    }
+    };
 
     let remote_url = deps
         .config
@@ -1735,7 +1854,15 @@ async fn revalidate_batch_waiting_receipt(
     .await?;
 
     if live_base_tree == receipt.expected_base_tree && live_policy.hash == receipt.policy_hash {
-        Ok(WaitingReceiptCheck::Valid)
+        Ok(WaitingReceiptCheck::Valid {
+            verified_head,
+            proof: typestate::BaseAndPolicyProof::BatchReceipt {
+                verified_base_tree: receipt.expected_base_tree,
+                live_base_tree,
+                verified_policy_hash: receipt.policy_hash,
+                live_policy_hash: live_policy.hash,
+            },
+        })
     } else {
         Ok(WaitingReceiptCheck::Requeue {
             batch_id: receipt.batch_id,
@@ -1743,10 +1870,15 @@ async fn revalidate_batch_waiting_receipt(
     }
 }
 
+struct ReadyPrEvidence {
+    head_ref_oid: String,
+    base_ref_name: String,
+}
+
 enum WaitingPrStatus {
     Settled(AdvanceOutcome),
     PendingChecks,
-    ReadyToMerge,
+    ReadyToMerge(ReadyPrEvidence),
 }
 
 /// Validate live GitHub PR metadata for a `WaitingChecks` entry.
@@ -1761,6 +1893,34 @@ async fn validate_waiting_pr_info(
     info: order_up_adapters::github::LandingPrInfo,
 ) -> Result<WaitingPrStatus> {
     if info.state == PullRequestState::Merged {
+        if !info.base_ref_name.is_empty()
+            && (info.base_ref_name != profile.branch || info.base_ref_name != entry.base_branch)
+        {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                format!(
+                    "EXTERNAL_MERGE_MISMATCH: PR was merged into `{}` instead of target branch `{}`; not counted as a verified target landing.",
+                    info.base_ref_name, profile.branch
+                ),
+                Vec::new(),
+                true,
+            )
+            .await;
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            let _ = deps
+                .db
+                .invalidate_speculative_lanes_for_entry(
+                    entry.id,
+                    "PR merged into non-target base branch.".to_owned(),
+                )
+                .await;
+            clear_exec_error_count(deps, entry.id).await;
+            clear_pending_push_head(deps, entry.id).await;
+            merge_recovery::clear(deps, entry.id).await;
+            return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+        }
         if let Err(err) = deps
             .db
             .update_land_queue_state(UpdateLandQueueStateRequest {
@@ -1877,7 +2037,10 @@ async fn validate_waiting_pr_info(
     if info.checks.pending > 0 {
         return Ok(WaitingPrStatus::PendingChecks);
     }
-    Ok(WaitingPrStatus::ReadyToMerge)
+    Ok(WaitingPrStatus::ReadyToMerge(ReadyPrEvidence {
+        head_ref_oid: info.head_ref_oid,
+        base_ref_name: info.base_ref_name,
+    }))
 }
 
 async fn requeue_drifted_waiting_batch_entry(
@@ -1963,18 +2126,67 @@ async fn advance_waiting_checks(
         }
     }
     let mut live_info = info.clone();
-    let status = validate_waiting_pr_info(deps, profile, entry, expected_head, info).await?;
-    match status {
-        WaitingPrStatus::Settled(outcome) => return Ok(outcome),
-        WaitingPrStatus::PendingChecks => {
-            clear_exec_error_count(deps, entry.id).await;
-            // Revalidate batch receipt even while required checks are pending so a stale
-            // candidate whose base or policy already drifted requeues immediately rather
-            // than blocking subsequent PRs behind pending checks.
-            if let WaitingReceiptCheck::Requeue {
+    let mut ready_evidence =
+        match validate_waiting_pr_info(deps, profile, entry, expected_head, info).await? {
+            WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+            WaitingPrStatus::PendingChecks => {
+                clear_exec_error_count(deps, entry.id).await;
+                // Revalidate batch receipt even while required checks are pending so a stale
+                // candidate whose base or policy already drifted requeues immediately rather
+                // than blocking subsequent PRs behind pending checks.
+                if let WaitingReceiptCheck::Requeue {
+                    batch_id: drifted_batch_id,
+                } = revalidate_batch_waiting_receipt(deps, profile, entry).await?
+                {
+                    return requeue_drifted_waiting_batch_entry(
+                        deps,
+                        entry,
+                        expected_head,
+                        drifted_batch_id,
+                    )
+                    .await;
+                }
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            WaitingPrStatus::ReadyToMerge(evidence) => evidence,
+        };
+
+    // Revalidate persisted batch base tree + policy hash right before merging so a
+    // `WaitingChecks` PR can never merge against a base or policy that drifted while waiting.
+    let (verified_head, base_and_policy) =
+        match revalidate_batch_waiting_receipt(deps, profile, entry).await? {
+            WaitingReceiptCheck::NotBatch => (
+                expected_head.to_owned(),
+                typestate::BaseAndPolicyProof::SingleEntryLiveBranch {
+                    base_branch: ready_evidence.base_ref_name.clone(),
+                },
+            ),
+            WaitingReceiptCheck::Valid {
+                verified_head: receipt_head,
+                proof: batch_proof,
+            } => {
+                // Re-check live PR metadata after git fetch / policy evaluation so a retarget,
+                // draft toggle, close, or new push during revalidation is caught before merging.
+                let fresh = deps
+                    .github
+                    .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+                    .await?;
+                live_info = fresh.clone();
+                match validate_waiting_pr_info(deps, profile, entry, expected_head, fresh).await? {
+                    WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                    WaitingPrStatus::PendingChecks => {
+                        clear_exec_error_count(deps, entry.id).await;
+                        return Ok(AdvanceOutcome::Waiting);
+                    }
+                    WaitingPrStatus::ReadyToMerge(fresh_evidence) => {
+                        ready_evidence = fresh_evidence;
+                    }
+                }
+                (receipt_head, batch_proof)
+            }
+            WaitingReceiptCheck::Requeue {
                 batch_id: drifted_batch_id,
-            } = revalidate_batch_waiting_receipt(deps, profile, entry).await?
-            {
+            } => {
                 return requeue_drifted_waiting_batch_entry(
                     deps,
                     entry,
@@ -1983,44 +2195,7 @@ async fn advance_waiting_checks(
                 )
                 .await;
             }
-            return Ok(AdvanceOutcome::Waiting);
-        }
-        WaitingPrStatus::ReadyToMerge => {}
-    }
-
-    // Revalidate persisted batch base tree + policy hash right before merging so a
-    // `WaitingChecks` PR can never merge against a base or policy that drifted while waiting.
-    match revalidate_batch_waiting_receipt(deps, profile, entry).await? {
-        WaitingReceiptCheck::NotBatch => {}
-        WaitingReceiptCheck::Valid => {
-            // Re-check live PR metadata after git fetch / policy evaluation so a retarget,
-            // draft toggle, close, or new push during revalidation is caught before merging.
-            let fresh = deps
-                .github
-                .inspect_pr_for_landing(&entry.repository, entry.pr_number)
-                .await?;
-            live_info = fresh.clone();
-            match validate_waiting_pr_info(deps, profile, entry, expected_head, fresh).await? {
-                WaitingPrStatus::Settled(outcome) => return Ok(outcome),
-                WaitingPrStatus::PendingChecks => {
-                    clear_exec_error_count(deps, entry.id).await;
-                    return Ok(AdvanceOutcome::Waiting);
-                }
-                WaitingPrStatus::ReadyToMerge => {}
-            }
-        }
-        WaitingReceiptCheck::Requeue {
-            batch_id: drifted_batch_id,
-        } => {
-            return requeue_drifted_waiting_batch_entry(
-                deps,
-                entry,
-                expected_head,
-                drifted_batch_id,
-            )
-            .await;
-        }
-    }
+        };
 
     // A waiting entry may predate the named gate or a newer Actions rerun.
     if let Some(required) = deps.config.required_actions_checks(profile) {
@@ -2074,13 +2249,19 @@ async fn advance_waiting_checks(
         }
     }
 
+    let required_checks = typestate::RequiredChecksProof::Verified {
+        head: ready_evidence.head_ref_oid.clone(),
+    };
+
     if profile.merge.land == LandStrategy::FastForward {
         return match fast_forward::land(deps, profile, entry, expected_head).await {
             Ok(outcome) => Ok(outcome),
             Err(error) => Ok(fast_forward::stop(deps, entry, error).await),
         };
     }
-    if profile.merge.mode != MergeMode::Manual || profile.merge.active_auto_bounds().is_some() {
+    let review_policy = if profile.merge.mode != MergeMode::Manual
+        || profile.merge.active_auto_bounds().is_some()
+    {
         if let Err(err) = crate::controller::verify_land_policy_for_merge(
             &deps.config,
             &deps.db,
@@ -2114,15 +2295,22 @@ async fn advance_waiting_checks(
             merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
             return Ok(AdvanceOutcome::Dequeued);
         }
-    }
+        typestate::ReviewPolicyProof::Verified
+    } else {
+        typestate::ReviewPolicyProof::ManualModeExempt
+    };
 
-    if let Some(expected_patch) = entry.patch_id.as_deref().filter(|s| !s.is_empty()) {
+    let patch_binding = if let Some(expected_patch) =
+        entry.patch_id.as_deref().filter(|s| !s.is_empty())
+    {
         if expected_head != entry.queued_head {
             match verify_rebased_patch_identity(deps, profile, entry, expected_head, expected_patch)
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Some(live_patch)) => typestate::ReviewedPatchBinding::Verified {
+                    patch_id: live_patch,
+                },
+                Ok(None) => {
                     return Ok(fail_merge(
                         deps,
                         entry,
@@ -2165,8 +2353,31 @@ async fn advance_waiting_checks(
                     .await);
                 }
             }
+        } else {
+            typestate::ReviewedPatchBinding::UnrebasedHead
         }
-    }
+    } else {
+        typestate::ReviewedPatchBinding::NotRecorded
+    };
+
+    // Bind real validator outputs (live PR head/base, independently computed
+    // reviewed patch identity, batch/single-entry base & policy proof, required
+    // checks, and review policy) into the linear `VerifiedCandidate` typestate.
+    let verified_candidate = typestate::PendingCandidate::from_entry(entry, &profile.branch)
+        .bind_rebased(typestate::RebasedHeadProof {
+            live_head: ready_evidence.head_ref_oid,
+            base_branch: ready_evidence.base_ref_name,
+            patch_binding,
+        })
+        .and_then(|rebased| {
+            rebased.bind_verification(typestate::VerificationBindingProof {
+                verified_head,
+                base_and_policy,
+                required_checks,
+                review_policy,
+            })
+        })
+        .map_err(|err| anyhow::anyhow!("land queue typestate violation: {err}"))?;
 
     // All checks green and head matches exact verified SHA: merge via normal GitHub path (never --admin).
     let entered_merging = deps
@@ -2187,17 +2398,22 @@ async fn advance_waiting_checks(
         return Ok(AdvanceOutcome::Waiting);
     }
 
-    match deps
-        .github
-        .merge_pr(
-            &entry.repository,
-            entry.pr_number,
-            expected_head,
-            to_pr_merge_method(profile.effective_merge_method()),
-        )
+    let merge_method = to_pr_merge_method(profile.effective_merge_method());
+    match verified_candidate
+        .execute_merge(|auth| async move {
+            deps.github
+                .merge_pr(
+                    auth.repository(),
+                    auth.pr_number(),
+                    auth.expected_head(),
+                    merge_method,
+                )
+                .await
+                .map_err(Into::into)
+        })
         .await
     {
-        Ok(()) => {
+        typestate::MergeExecutionOutcome::Landed(_landed) => {
             if let Err(err) = deps
                 .db
                 .update_land_queue_state(UpdateLandQueueStateRequest {
@@ -2243,12 +2459,130 @@ async fn advance_waiting_checks(
             merge_recovery::clear(deps, entry.id).await;
             Ok(AdvanceOutcome::Merged)
         }
-        Err(err) => Ok(handle_merge_refusal(deps, profile, entry, expected_head, err.into()).await),
+        typestate::MergeExecutionOutcome::Uncertain(uncertain) => {
+            Ok(reconcile_uncertain_merge(deps, profile, entry, expected_head, uncertain).await)
+        }
     }
 }
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
+}
+
+/// Reconcile an ambiguous forge merge via [`typestate::UncertainMerge::reconcile`]:
+/// re-read live GitHub state once, distinguish confirmed landing of this exact
+/// verified candidate from an external merge of a different candidate, and route
+/// non-landed outcomes into durable refusal recovery.
+async fn reconcile_uncertain_merge(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    uncertain: typestate::UncertainMerge,
+) -> AdvanceOutcome {
+    let live = deps
+        .github
+        .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+        .await
+        .ok();
+    let probe = match live.as_ref() {
+        Some(info) => match info.state {
+            PullRequestState::Merged => typestate::LiveMergeProbe::Merged {
+                observed_head: info.head_ref_oid.clone(),
+                observed_base_branch: info.base_ref_name.clone(),
+            },
+            PullRequestState::Closed => typestate::LiveMergeProbe::ClosedNotMerged,
+            PullRequestState::Open => typestate::LiveMergeProbe::StillOpen {
+                live_head: info.head_ref_oid.clone(),
+                base_moved: info.merge_state_status.eq_ignore_ascii_case("BEHIND"),
+            },
+        },
+        None => typestate::LiveMergeProbe::ProbeUnavailable,
+    };
+
+    match uncertain.reconcile(probe) {
+        typestate::ReconciledMergeOutcome::ConfirmedLanded(landed) => {
+            if let Err(err) = deps
+                .db
+                .update_land_queue_state(UpdateLandQueueStateRequest {
+                    id: landed.entry_id(),
+                    state: LandQueueState::Merged,
+                    rebased_head: Some(landed.merged_head().to_owned()),
+                    patch_id: None,
+                    reason: Some("Merged on GitHub.".to_owned()),
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                })
+                .await
+            {
+                tracing::warn!(
+                    entry_id = landed.entry_id(),
+                    pr = landed.pr_number(),
+                    error = %err,
+                    "order-up land queue: uncertain merge confirmed on GitHub but persisting Merged state failed; will retry on next tick"
+                );
+                return AdvanceOutcome::Waiting;
+            }
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            let _ = deps
+                .db
+                .invalidate_speculative_lanes_for_entry(entry.id, "PR merged on GitHub.".to_owned())
+                .await;
+            clear_exec_error_count(deps, entry.id).await;
+            clear_pending_push_head(deps, entry.id).await;
+            merge_recovery::clear(deps, entry.id).await;
+            AdvanceOutcome::Merged
+        }
+        typestate::ReconciledMergeOutcome::ExternallyMergedDifferentCandidate(mismatch) => {
+            tracing::warn!(
+                entry_id = mismatch.entry_id,
+                pr = mismatch.pr_number,
+                expected_head = %mismatch.expected_head,
+                observed_head = %mismatch.observed_head,
+                expected_base = %mismatch.expected_base_branch,
+                observed_base = %mismatch.observed_base_branch,
+                "order-up land queue: PR merged externally with different head or base than verified candidate"
+            );
+            let reason = format!(
+                "EXTERNAL_MERGE_MISMATCH: PR merged externally on `{}` with head `{}` (expected `{}` / `{}`); not counted as a verified target landing.",
+                mismatch.observed_base_branch,
+                short(&mismatch.observed_head),
+                mismatch.expected_base_branch,
+                short(&mismatch.expected_head),
+            );
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                reason.clone(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            let _ = deps
+                .db
+                .invalidate_speculative_lanes_for_entry(entry.id, reason)
+                .await;
+            clear_exec_error_count(deps, entry.id).await;
+            clear_pending_push_head(deps, entry.id).await;
+            merge_recovery::clear(deps, entry.id).await;
+            AdvanceOutcome::Dequeued
+        }
+        typestate::ReconciledMergeOutcome::Closed(recovery)
+        | typestate::ReconciledMergeOutcome::MustReenter(recovery) => {
+            handle_merge_refusal_with_live(
+                deps,
+                profile,
+                entry,
+                expected_head,
+                recovery.error,
+                live,
+            )
+            .await
+        }
+    }
 }
 
 /// Decide what a refused (or ambiguous) merge means. Always re-reads GitHub first so a merge
@@ -2262,13 +2596,24 @@ async fn handle_merge_refusal(
     expected_head: &str,
     err: anyhow::Error,
 ) -> AdvanceOutcome {
-    let scrubbed = scrub_secrets(&format!("{err:#}"));
-    let mut failure = merge_recovery::classify_merge_error(&err);
     let live = deps
         .github
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
         .await
         .ok();
+    handle_merge_refusal_with_live(deps, profile, entry, expected_head, err, live).await
+}
+
+async fn handle_merge_refusal_with_live(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+    err: anyhow::Error,
+    live: Option<LandingPrInfo>,
+) -> AdvanceOutcome {
+    let scrubbed = scrub_secrets(&format!("{err:#}"));
+    let mut failure = merge_recovery::classify_merge_error(&err);
     if let Some(info) = live {
         // Reconcile an ambiguous outcome, and let every external change (merged, closed,
         // draft, retargeted, new head, failed checks) settle through the normal waiting
@@ -2444,7 +2789,7 @@ async fn verify_rebased_patch_identity(
     entry: &LandQueueEntry,
     expected_head: &str,
     expected_patch: &str,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let remote_url = deps
         .config
         .repositories
@@ -2474,11 +2819,11 @@ async fn verify_rebased_patch_identity(
         .fetch_branch(&work_dir, &remote_url, &entry.branch)
         .await?;
     if fetched != expected_head {
-        return Ok(false);
+        return Ok(None);
     }
     let base = deps.git.merge_base(&work_dir, "HEAD", &fetched).await?;
     let live_patch = deps.git.patch_id(&work_dir, &base, &fetched).await?;
-    Ok(!live_patch.is_empty() && live_patch == expected_patch)
+    Ok((!live_patch.is_empty() && live_patch == expected_patch).then_some(live_patch))
 }
 
 /// Whether the target branch tip is no longer an ancestor of the verified head. Probe
@@ -2623,6 +2968,34 @@ async fn process_single_entry(
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
         .await?;
     if info.state == PullRequestState::Merged {
+        if !info.base_ref_name.is_empty()
+            && (info.base_ref_name != profile.branch || info.base_ref_name != entry.base_branch)
+        {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                format!(
+                    "EXTERNAL_MERGE_MISMATCH: PR was merged into `{}` instead of target branch `{}`; not counted as a verified target landing.",
+                    info.base_ref_name, profile.branch
+                ),
+                Vec::new(),
+                true,
+            )
+            .await;
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            let _ = deps
+                .db
+                .invalidate_speculative_lanes_for_entry(
+                    entry.id,
+                    "PR merged into non-target base branch.".to_owned(),
+                )
+                .await;
+            clear_exec_error_count(deps, entry.id).await;
+            clear_pending_push_head(deps, entry.id).await;
+            merge_recovery::clear(deps, entry.id).await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
         if let Err(err) = deps
             .db
             .update_land_queue_state(UpdateLandQueueStateRequest {
@@ -4456,6 +4829,7 @@ async fn process_batch(
                             expected_base_tree: prev_expected_tree.clone(),
                             policy_hash: verified_policy_hash.clone(),
                             batch_id: batch_id.clone(),
+                            verified_head: Some(push_head.clone()),
                         },
                     )
                     .await?;
@@ -8608,6 +8982,165 @@ deployment = "None"
             *inspected.lock().unwrap(),
             vec![101, 103, 102],
             "live entries 2 and 3 must remain throttled across subsequent passes"
+        );
+    }
+
+    #[test]
+    fn batch_waiting_receipt_identity_rejects_mismatched_batch_id_and_verified_head() {
+        let entry = LandQueueEntry {
+            id: 99,
+            target_id: "demo".to_owned(),
+            repository: "owner/repo".to_owned(),
+            pr_number: 42,
+            pr_url: "https://github.com/owner/repo/pull/42".to_owned(),
+            branch: "feat/x".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: "1111111111111111111111111111111111111111".to_owned(),
+            rebased_head: Some("2222222222222222222222222222222222222222".to_owned()),
+            patch_id: None,
+            run_id: None,
+            state: LandQueueState::WaitingChecks,
+            reason: String::new(),
+            failing_checks: Vec::new(),
+            failure_card: None,
+            batch_id: Some("batch-7".to_owned()),
+            queued_by: "test".to_owned(),
+            queued_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            depends_on_pr: None,
+            stack_base: None,
+        };
+        let valid_tree = "a".repeat(40);
+        let push_head = "2222222222222222222222222222222222222222";
+        let stale_stacked_head = "9999999999999999999999999999999999999999";
+        let good = BatchWaitingReceipt {
+            expected_base_tree: valid_tree.clone(),
+            policy_hash: "pol-1".to_owned(),
+            batch_id: "batch-7".to_owned(),
+            verified_head: Some(push_head.to_owned()),
+        };
+        assert_eq!(
+            validate_batch_receipt_identity(&good, &entry, push_head),
+            Some(push_head.to_owned())
+        );
+
+        // When a preceding squash/merge causes push_head != member.rebased_head, a receipt
+        // bound to the stale stacked head must fail closed while the receipt bound to push_head passes.
+        let stale_stacked_receipt = BatchWaitingReceipt {
+            verified_head: Some(stale_stacked_head.to_owned()),
+            ..good.clone()
+        };
+        assert_eq!(
+            validate_batch_receipt_identity(&stale_stacked_receipt, &entry, push_head),
+            None
+        );
+
+        // Legacy receipt missing `verified_head` must fail closed (never substitute expected_head).
+        let legacy_no_head = BatchWaitingReceipt {
+            verified_head: None,
+            ..good.clone()
+        };
+        assert_eq!(
+            validate_batch_receipt_identity(&legacy_no_head, &entry, push_head),
+            None
+        );
+
+        // Entry with `batch_id: None` must fail closed against a batch receipt.
+        let non_batch_entry = LandQueueEntry {
+            batch_id: None,
+            ..entry.clone()
+        };
+        assert_eq!(
+            validate_batch_receipt_identity(&good, &non_batch_entry, push_head),
+            None
+        );
+
+        let wrong_batch = BatchWaitingReceipt {
+            batch_id: "batch-8".to_owned(),
+            ..good.clone()
+        };
+        assert_eq!(
+            validate_batch_receipt_identity(&wrong_batch, &entry, push_head),
+            None
+        );
+
+        let wrong_head = BatchWaitingReceipt {
+            verified_head: Some("3333333333333333333333333333333333333333".to_owned()),
+            ..good
+        };
+        assert_eq!(
+            validate_batch_receipt_identity(&wrong_head, &entry, push_head),
+            None
+        );
+    }
+
+    #[test]
+    fn interrupted_merging_recovery_rejects_wrong_head_or_wrong_base_external_merge() {
+        let merging_entry = LandQueueEntry {
+            id: 101,
+            target_id: "demo".to_owned(),
+            repository: "owner/repo".to_owned(),
+            pr_number: 55,
+            pr_url: "https://github.com/owner/repo/pull/55".to_owned(),
+            branch: "feat/y".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            rebased_head: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+            patch_id: None,
+            run_id: None,
+            state: LandQueueState::Merging,
+            reason: String::new(),
+            failing_checks: Vec::new(),
+            failure_card: None,
+            batch_id: None,
+            queued_by: "test".to_owned(),
+            queued_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            depends_on_pr: None,
+            stack_base: None,
+        };
+
+        // Exact verified head + target base branch confirms target landing.
+        assert_eq!(
+            classify_interrupted_merged_pr(
+                &merging_entry,
+                "main",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "main"
+            ),
+            InterruptedMergeRecovery::ConfirmedTargetLanding
+        );
+
+        // Wrong head SHA must NOT settle as ConfirmedTargetLanding.
+        assert_eq!(
+            classify_interrupted_merged_pr(
+                &merging_entry,
+                "main",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                "main"
+            ),
+            InterruptedMergeRecovery::ExternalMismatch {
+                expected_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                expected_base_branch: "main".to_owned(),
+                observed_head: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+                observed_base_branch: "main".to_owned(),
+            }
+        );
+
+        // Wrong base branch must NOT settle as ConfirmedTargetLanding.
+        assert_eq!(
+            classify_interrupted_merged_pr(
+                &merging_entry,
+                "main",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "release/v2"
+            ),
+            InterruptedMergeRecovery::ExternalMismatch {
+                expected_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                expected_base_branch: "main".to_owned(),
+                observed_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                observed_base_branch: "release/v2".to_owned(),
+            }
         );
     }
 }
