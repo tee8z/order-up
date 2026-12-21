@@ -14,15 +14,18 @@ use order_up_adapters::paseo::{evaluate_verdict, LaunchReviewRequest};
 use order_up_core::{
     actor::{permits, Actor},
     config::TargetProfile,
-    git_queue::{GitEnqueue, MergeMode},
+    git_queue::{
+        ApprovalDecision, ApprovalProof, GitEnqueue, GitQueueState, MergeMode, ReviewReceiptProof,
+        VerificationIdentity,
+    },
     land_queue::LandQueueEntry,
     lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK},
     model::RunRow,
 };
 use order_up_db::{EnqueueLandOutcome, EnqueueLandRequest, OrderUpWriteDb};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -58,32 +61,156 @@ fn person(owner: &str, profile: &TargetProfile) -> Option<String> {
         .then_some(actor)
 }
 
+#[derive(Deserialize)]
+struct CarriedReviewDetail {
+    carried_review_from_head: String,
+    prior_review_detail: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FreshReviewDetail {
+    role: Option<String>,
+    coder_session: Option<String>,
+    review_session: String,
+    #[serde(default)]
+    verdict: Value,
+}
+
 fn valid_review(detail: &Value, coder: &str, allow_carried: bool) -> Result<()> {
     if detail.get("carried_review_from_head").is_some() {
+        let carried: CarriedReviewDetail =
+            serde_json::from_value(detail.clone()).context("Invalid carried review detail")?;
+        let _ = carried.carried_review_from_head;
         ensure!(
             allow_carried,
             "A fresh review session is required for this head"
         );
-        let prior_raw = detail
-            .get("prior_review_detail")
-            .and_then(Value::as_str)
+        let prior_raw = carried
+            .prior_review_detail
+            .as_deref()
             .context("Carried review is missing prior_review_detail")?;
         let prior: Value = serde_json::from_str(prior_raw)?;
         return valid_review(&prior, coder, false);
     }
-    let session = Uuid::parse_str(req_str(detail, "review_session")?)?;
+    let fresh: FreshReviewDetail =
+        serde_json::from_value(detail.clone()).context("Missing review_session")?;
+    let session = Uuid::parse_str(&fresh.review_session)?;
     ensure!(
-        detail["role"] == "review"
-            && detail["coder_session"] == coder
+        fresh.role.as_deref() == Some("review")
+            && fresh.coder_session.as_deref() == Some(coder)
             && Uuid::parse_str(coder)? != session
             && !session.is_nil(),
         "A fresh review session is required for this head"
     );
     ensure!(
-        evaluate_verdict(&detail["verdict"], &[])?.1 == "pass",
+        evaluate_verdict(&fresh.verdict, &[])?.1 == "pass",
         "Review did not pass"
     );
     Ok(())
+}
+
+/// Persisted state of a plain-Git source branch publication (`git-publication:*`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGitPublicationState", into = "RawGitPublicationState")]
+enum GitPublicationState {
+    Pending { source_ref: String, head: String },
+    Pushed { source_ref: String, head: String },
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGitPublicationState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pushed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<bool>,
+}
+
+impl From<GitPublicationState> for RawGitPublicationState {
+    fn from(state: GitPublicationState) -> Self {
+        match state {
+            GitPublicationState::Pending { source_ref, head } => Self {
+                source_ref: Some(source_ref),
+                head: Some(head),
+                pushed: Some(false),
+                failed: None,
+            },
+            GitPublicationState::Pushed { source_ref, head } => Self {
+                source_ref: Some(source_ref),
+                head: Some(head),
+                pushed: Some(true),
+                failed: None,
+            },
+            GitPublicationState::Failed => Self {
+                source_ref: None,
+                head: None,
+                pushed: None,
+                failed: Some(true),
+            },
+        }
+    }
+}
+
+impl TryFrom<RawGitPublicationState> for GitPublicationState {
+    type Error = String;
+
+    fn try_from(raw: RawGitPublicationState) -> std::result::Result<Self, Self::Error> {
+        match (raw.failed, raw.pushed, raw.source_ref, raw.head) {
+            (Some(true), None, None, None) => Ok(Self::Failed),
+            (None, Some(true), Some(source_ref), Some(head)) => {
+                Ok(Self::Pushed { source_ref, head })
+            }
+            (None, Some(false), Some(source_ref), Some(head)) => {
+                Ok(Self::Pending { source_ref, head })
+            }
+            _ => Err("invalid git publication state".into()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GitQueueStatusResponse {
+    git_queue: Vec<GitQueueStatusRow>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EligibleRunState {
+    Approval,
+    Ready,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum GitQueueStatusRow {
+    Enqueued {
+        id: i64,
+        run_id: Option<String>,
+        target: String,
+        target_ref: String,
+        source_ref: String,
+        source_head: String,
+        state: GitQueueState,
+        candidate: Option<String>,
+        position: Option<usize>,
+        message: Option<String>,
+        rebuilds: u32,
+    },
+    Eligible {
+        run_id: String,
+        target: String,
+        target_ref: String,
+        source_ref: String,
+        source_head: String,
+        state: EligibleRunState,
+        can_enqueue: bool,
+        can_approve: bool,
+    },
 }
 
 fn approval_key(run: &RunRow, head: &str) -> String {
@@ -149,7 +276,8 @@ pub(crate) async fn verify_land_policy(
             && proof.source_head == *head
             && proof.target_ref == entry.base_branch
             && proof.enqueued_by == entry.queued_by
-            && Controller::exact_proof(db, &run, profile, head).await? == proof.review_receipt,
+            && Controller::exact_proof(db, &run, profile, head).await?
+                == proof.parse_review_receipt()?,
         "PR authorization changed. Verify and review the new head."
     );
     Ok(())
@@ -233,7 +361,8 @@ pub(crate) async fn auto_enroll_open_pr(
     if profile.uses_git_queue() || profile.merge.mode != MergeMode::Review {
         return Ok(None);
     }
-    let review_receipt = Controller::exact_proof(db, run, profile, head).await?;
+    let review_receipt =
+        serde_json::to_string(&Controller::exact_proof(db, run, profile, head).await?)?;
     let branch = run
         .published_branch
         .clone()
@@ -354,7 +483,7 @@ impl Controller {
         run: &RunRow,
         profile: &TargetProfile,
         head: &str,
-    ) -> Result<String> {
+    ) -> Result<ReviewReceiptProof> {
         // This path can publish outside the draft PR pipeline.
         ensure!(
             db.buzz_review(&run.id).await?.is_none(),
@@ -372,13 +501,17 @@ impl Controller {
             .full_verification_pass_detail(&run.id, run.attempt, head)
             .await?
             .context("Missing exact-head verification")?;
-        let identity: Value = serde_json::from_str(&verified)?;
+        let identity: VerificationIdentity = serde_json::from_str(&verified)?;
+        let expected_identity = VerificationIdentity {
+            base: run.base.clone(),
+            fingerprint: run.fingerprint.clone(),
+            profile_hash: run.profile_hash.clone(),
+            stage_hash: run.stage_hash.clone(),
+            target_id: run.target_id.clone(),
+            tree: run.tree.clone(),
+        };
         ensure!(
-            identity
-                == json!({
-                    "base":run.base, "fingerprint":run.fingerprint, "profile_hash":run.profile_hash,
-                    "stage_hash":run.stage_hash, "target_id":run.target_id, "tree":run.tree,
-                }),
+            identity == expected_identity,
             "Verification identity changed"
         );
         let review = db
@@ -395,14 +528,24 @@ impl Controller {
             .active_auto_bounds()
             .is_some_and(|b| b.allow_carried_review);
         valid_review(&detail, &coding.session, allow_carried)?;
-        Ok(json!({"run_id":run.id,"attempt":run.attempt,"head":head,"profile_hash":run.profile_hash,
-            "verification":identity,"detail":detail}).to_string())
+        let attempt = u64::try_from(run.attempt)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .context("Invalid run attempt")?;
+        Ok(ReviewReceiptProof {
+            run_id: run.id.clone(),
+            attempt,
+            head: head.to_owned(),
+            profile_hash: run.profile_hash.clone(),
+            verification: Some(identity),
+            detail: Some(detail),
+        })
     }
 
-    async fn agent_decision(&self, run: &RunRow, head: &str, actor: &str) -> Result<Value> {
+    async fn agent_decision(&self, run: &RunRow, head: &str, actor: &str) -> Result<ApprovalProof> {
         let key = approval_key(run, head);
         if let Some(saved) = self.deps.db.setting_value(&key).await? {
-            return Ok(saved);
+            return Ok(serde_json::from_value(saved)?);
         }
         let name = actor
             .strip_prefix("agent:")
@@ -450,18 +593,24 @@ impl Controller {
         };
         // A crash after launching this session must never grant implicit approval
         // or reroll an uncertain decision. A person or a new run can proceed.
-        let mut proof = json!({"head":head,"approver":actor,"decision":"pending","session":session,
-            "provider":request.provider,"model":request.model});
-        self.deps.db.set_setting(key.clone(), proof.clone()).await?;
+        let pending = ApprovalProof::pending_agent(
+            head,
+            actor,
+            session,
+            request.provider.clone(),
+            request.model.clone(),
+        );
+        self.deps
+            .db
+            .set_setting(key.clone(), serde_json::to_value(&pending)?)
+            .await?;
         let result = self.deps.paseo.launch_structured_review(&request).await?;
         let (_, decision) = evaluate_verdict(&result, &[])?;
-        proof["decision"] = json!(if decision == "pass" {
-            "approve"
-        } else {
-            "decline"
-        });
-        proof["verdict"] = result;
-        self.deps.db.set_setting(key, proof.clone()).await?;
+        let proof = pending.resolve(decision == "pass", result);
+        self.deps
+            .db
+            .set_setting(key, serde_json::to_value(&proof)?)
+            .await?;
         Ok(proof)
     }
 
@@ -469,7 +618,8 @@ impl Controller {
         let profile = self
             .git_target(&run.target_id)
             .context("Git landing disabled")?;
-        let review_receipt = Self::exact_proof(&self.deps.db, run, &profile, head).await?;
+        let review_proof = Self::exact_proof(&self.deps.db, run, &profile, head).await?;
+        let review_receipt = serde_json::to_string(&review_proof)?;
         let (enqueued_by, approval) = match profile.merge.mode {
             MergeMode::Manual if !manual => return Ok(None),
             MergeMode::Manual => (
@@ -480,8 +630,8 @@ impl Controller {
             MergeMode::Approval if manual => {
                 let actor = person(&self.deps.config.owner, &profile)
                     .context("Operator is not an enrolled approver")?;
-                let decision = json!({"approver":actor,"head":head,"decision":"approve"});
-                (actor, Some(decision.to_string()))
+                let decision = ApprovalProof::human_approved(actor.clone(), head);
+                (actor, Some(serde_json::to_string(&decision)?))
             }
             MergeMode::Approval => {
                 let Some(actor) = profile
@@ -493,10 +643,10 @@ impl Controller {
                     return Ok(None);
                 };
                 let decision = self.agent_decision(run, head, actor).await?;
-                if decision["decision"] != "approve" {
+                if decision.decision != ApprovalDecision::Approve {
                     return Ok(None);
                 }
-                (actor.clone(), Some(decision.to_string()))
+                (actor.clone(), Some(serde_json::to_string(&decision)?))
             }
         };
         let branch = if profile.uses_git_queue() {
@@ -540,7 +690,7 @@ impl Controller {
                 && request.permits(&current_profile)
                 && current_branch == branch
                 && Self::exact_proof(&self.deps.db, &current, &current_profile, head).await?
-                    == request.review_receipt,
+                    == review_proof,
             "Authorization changed while waiting"
         );
         ensure!(
@@ -552,12 +702,18 @@ impl Controller {
         }
         let repo = self.pipeline_context().run_work_dir(&run.id, run.attempt);
         let key = format!("git-publication:{}:{}:{head}", run.id, run.attempt);
-        let publication = self.deps.db.setting_value(&key).await?;
-        if !manual && publication.as_ref().is_some_and(|p| p["failed"] == true) {
+        let publication: Option<GitPublicationState> = self
+            .deps
+            .db
+            .setting_value(&key)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?;
+        if !manual && matches!(publication, Some(GitPublicationState::Failed)) {
             return Ok(None);
         }
         if run.published_branch.is_some()
-            || publication.as_ref().is_some_and(|p| p["pushed"] == true)
+            || matches!(publication, Some(GitPublicationState::Pushed { .. }))
         {
             // An externally supplied branch is never created or repaired by this path.
             let seen = self
@@ -569,12 +725,13 @@ impl Controller {
                 .await?;
             ensure!(seen == head, "Source branch moved. Review the new head.");
         } else {
+            let pending = GitPublicationState::Pending {
+                source_ref: branch.clone(),
+                head: head.to_owned(),
+            };
             self.deps
                 .db
-                .set_setting(
-                    key.clone(),
-                    json!({"source_ref":branch,"head":head,"pushed":false}),
-                )
+                .set_setting(key.clone(), serde_json::to_value(&pending)?)
                 .await?;
             if let Err(err) = git_queue::publish_source(
                 self.deps.runner.as_ref(),
@@ -588,13 +745,17 @@ impl Controller {
             {
                 self.deps
                     .db
-                    .set_setting(key, json!({"failed":true}))
+                    .set_setting(key, serde_json::to_value(GitPublicationState::Failed)?)
                     .await?;
                 return Err(err);
             }
+            let pushed = GitPublicationState::Pushed {
+                source_ref: branch.clone(),
+                head: head.to_owned(),
+            };
             self.deps
                 .db
-                .set_setting(key, json!({"source_ref":branch,"head":head,"pushed":true}))
+                .set_setting(key, serde_json::to_value(&pushed)?)
                 .await?;
         }
         Ok(Some(self.deps.db.enqueue_git(request).await?.id))
@@ -1114,10 +1275,20 @@ impl Controller {
                 *n += 1;
                 *n
             });
-            let receipt = serde_json::from_str::<Value>(&req.review_receipt).unwrap_or_default();
-            rows.push(json!({"id":entry.id,"run_id":receipt["run_id"],"target":req.target,"target_ref":req.target_ref,
-                "source_ref":req.source_ref,"source_head":req.source_head,"state":entry.state.as_str(),
-                "candidate":entry.candidate,"position":position,"message":entry.message,"rebuilds":entry.rebuilds}));
+            let run_id = req.parse_review_receipt().ok().map(|proof| proof.run_id);
+            rows.push(GitQueueStatusRow::Enqueued {
+                id: entry.id,
+                run_id,
+                target: req.target.clone(),
+                target_ref: req.target_ref.clone(),
+                source_ref: req.source_ref.clone(),
+                source_head: req.source_head.clone(),
+                state: entry.state,
+                candidate: entry.candidate.clone(),
+                position,
+                message: entry.message.clone(),
+                rebuilds: entry.rebuilds,
+            });
         }
         if targets
             .targets
@@ -1136,23 +1307,75 @@ impl Controller {
                     continue;
                 }
                 let state = if profile.merge.mode == MergeMode::Approval {
-                    "approval"
+                    EligibleRunState::Approval
                 } else {
-                    "ready"
+                    EligibleRunState::Ready
                 };
-                rows.push(json!({"run_id":run.id,"target":run.target_id,"target_ref":profile.branch,
-                    "source_ref":PipelineContext::run_branch_name(&run),"source_head":head,"state":state,
-                    "can_enqueue":profile.merge.mode == MergeMode::Manual,
-                    "can_approve":person(&self.deps.config.owner,profile).is_some()}));
+                rows.push(GitQueueStatusRow::Eligible {
+                    run_id: run.id.clone(),
+                    target: run.target_id.clone(),
+                    target_ref: profile.branch.clone(),
+                    source_ref: PipelineContext::run_branch_name(&run),
+                    source_head: head.clone(),
+                    state,
+                    can_enqueue: profile.merge.mode == MergeMode::Manual,
+                    can_approve: person(&self.deps.config.owner, profile).is_some(),
+                });
             }
         }
-        Ok(json!({"git_queue":rows}))
+        Ok(serde_json::to_value(GitQueueStatusResponse {
+            git_queue: rows,
+        })?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_publication_state_preserves_wire_json_and_rejects_mixed_flags() {
+        let pending = GitPublicationState::Pending {
+            source_ref: "order-up/feat".into(),
+            head: "a".repeat(40),
+        };
+        let pending_json = serde_json::to_value(&pending).unwrap();
+        assert_eq!(
+            pending_json,
+            json!({"source_ref": "order-up/feat", "head": "a".repeat(40), "pushed": false})
+        );
+        assert_eq!(
+            serde_json::from_value::<GitPublicationState>(pending_json).unwrap(),
+            pending
+        );
+
+        let pushed = GitPublicationState::Pushed {
+            source_ref: "order-up/feat".into(),
+            head: "a".repeat(40),
+        };
+        let pushed_json = serde_json::to_value(&pushed).unwrap();
+        assert_eq!(
+            pushed_json,
+            json!({"source_ref": "order-up/feat", "head": "a".repeat(40), "pushed": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<GitPublicationState>(pushed_json).unwrap(),
+            pushed
+        );
+
+        let failed_json = serde_json::to_value(GitPublicationState::Failed).unwrap();
+        assert_eq!(failed_json, json!({"failed": true}));
+        assert_eq!(
+            serde_json::from_value::<GitPublicationState>(failed_json).unwrap(),
+            GitPublicationState::Failed
+        );
+
+        assert!(serde_json::from_value::<GitPublicationState>(
+            json!({"failed": true, "pushed": true})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<GitPublicationState>(json!({"pushed": true})).is_err());
+    }
 
     #[test]
     fn independent_review_requires_distinct_session_and_effective_pass() {

@@ -11,12 +11,11 @@ use anyhow::{bail, ensure, Context, Result};
 use order_up_adapters::command::{CommandRunner, CommandSpec};
 use order_up_core::config::{ProjectRegistry, RuntimeMode, TargetProfile};
 use order_up_core::git_queue::{
-    bisect_batch, git_coalesce_decision, plan_git_batch, CoalesceDecision, GitQueueEntry,
-    GitQueueState as State,
+    bisect_batch, git_coalesce_decision, plan_git_batch, AuthorizedLanding, BatchReceiptInfo,
+    CoalesceDecision, GitQueueEntry, GitQueueState as State, GitVerificationReceipt,
 };
 use order_up_core::land_queue::scrub_secrets;
 use order_up_db::OrderUpWriteDb;
-use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::land_queue::{verify_git_candidate, LandQueueDeps, LandVerification, LandVerifyResult};
@@ -312,16 +311,15 @@ async fn verify(
         }
         .verify()
         .await?;
-        entry.receipt =
-            Some(json!({"head":head, "base":base, "passed":true, "worker":true}).to_string());
+        entry.set_receipt(&GitVerificationReceipt::worker_passed(head, base))?;
         return Ok(State::Landing);
     }
-    let proof: Value = serde_json::from_str(&entry.request.review_receipt)?;
+    let proof = entry.request.parse_review_receipt()?;
     let context = LandVerification {
         id: entry.id,
         target_id: &entry.request.target,
         pr_number: None,
-        run_id: proof["run_id"].as_str(),
+        run_id: Some(proof.run_id.as_str()),
         batch: false,
     };
     match verify_git_candidate(deps, profile, context, repo, base, head, cancel).await? {
@@ -332,11 +330,15 @@ async fn verify(
             tree_sha,
             ..
         } => {
-            entry.receipt = Some(
-                json!({"head":head,"base":base,"passed":true,"tree":tree_sha,
-                "policy":policy_hash,"quick":quick_stages,"verification":verif_stages})
-                .to_string(),
-            );
+            entry.set_receipt(&GitVerificationReceipt::verified_passed(
+                head,
+                base,
+                tree_sha,
+                policy_hash,
+                quick_stages,
+                verif_stages,
+                None,
+            ))?;
             Ok(State::Landing)
         }
         LandVerifyResult::Failed {
@@ -349,10 +351,7 @@ async fn verify(
                 "Verification failed at {stage}: {}",
                 scrub_secrets(&tail)
             ));
-            entry.receipt = Some(
-                json!({"head":head,"base":base,"passed":false,"stage":stage,"log":log_path})
-                    .to_string(),
-            );
+            entry.set_receipt(&GitVerificationReceipt::failed(head, base, stage, log_path))?;
             Ok(State::Failed)
         }
         LandVerifyResult::Cancelled => Ok(State::Verifying),
@@ -426,18 +425,18 @@ async fn step(
     if tip(runner, repo, &remote, &source).await?.as_deref() != Some(req.source_head.as_str()) {
         return Ok(State::Stale);
     }
-    let proof: Value = serde_json::from_str(&req.review_receipt)?;
+    let proof = req.parse_review_receipt()?;
     let run = deps
         .db
         .read_handle()
-        .run_by_id(proof["run_id"].as_str().context("Missing run")?)
+        .run_by_id(&proof.run_id)
         .await?
         .context("Reviewed run missing")?;
     ensure!(
         run.stage == "ready"
             && run.head.as_deref() == Some(&req.source_head)
             && run.cancel == 0
-            && Some(run.attempt) == proof["attempt"].as_i64()
+            && run.attempt == proof.attempt_i64()?
             && run.target_id == req.target
             && run.profile_hash == profile.digest(),
         "Reviewed run changed"
@@ -471,33 +470,24 @@ async fn step(
     if entry.state == State::Verifying {
         return verify(deps, profile, entry, repo, cancel).await;
     }
-    ensure!(entry.state == State::Landing, "Inactive Git queue entry");
-    let candidate = entry.candidate.as_deref().context("Missing candidate")?;
-    ensure!(
-        is_sha(candidate) && deps.git.rev_parse(repo, "HEAD").await? == candidate,
-        "Candidate checkout changed"
-    );
+    let authorized = AuthorizedLanding::authorize(entry, profile)?;
     if cancel.is_cancelled() {
         return Ok(State::Landing);
     }
-    let receipt: Value = serde_json::from_str(
-        entry
-            .receipt
-            .as_deref()
-            .context("Missing verification receipt")?,
-    )?;
+    let landing = authorized.verify_receipt(&base)?;
     ensure!(
-        receipt["head"] == candidate && receipt["base"] == base && receipt["passed"] == true,
-        "Verification receipt changed"
+        is_sha(landing.candidate())
+            && deps.git.rev_parse(repo, "HEAD").await? == landing.candidate(),
+        "Candidate checkout changed"
     );
     let verified = Candidate {
         deps,
         profile,
         repo,
         remote: &remote,
-        base: &base,
-        source: &req.source_head,
-        head: candidate,
+        base: landing.base(),
+        source: landing.source_head(),
+        head: landing.candidate(),
     };
     let pushed = verified.push_base(&target, &source).await;
     if let Err(err) = pushed {
@@ -865,18 +855,18 @@ async fn validate_git_entry_ready(
         profile.uses_git_queue() && req.permits(profile) && is_sha(&req.source_head),
         "Review, approval or enrollment changed"
     );
-    let proof: Value = serde_json::from_str(&req.review_receipt)?;
+    let proof = req.parse_review_receipt()?;
     let run = deps
         .db
         .read_handle()
-        .run_by_id(proof["run_id"].as_str().context("Missing run")?)
+        .run_by_id(&proof.run_id)
         .await?
         .context("Reviewed run missing")?;
     ensure!(
         run.stage == "ready"
             && run.head.as_deref() == Some(&req.source_head)
             && run.cancel == 0
-            && Some(run.attempt) == proof["attempt"].as_i64()
+            && run.attempt == proof.attempt_i64()?
             && run.target_id == req.target
             && run.profile_hash == profile.digest(),
         "Reviewed run changed"
@@ -1056,12 +1046,12 @@ async fn run_git_batch_inner(
 
         let tip_sha = cur_base.clone();
         let is_batch = chain.len() > 1;
-        let proof: Value = serde_json::from_str(&chain[0].0.request.review_receipt)?;
+        let proof = chain[0].0.request.parse_review_receipt()?;
         let context = LandVerification {
             id: chain[0].0.id,
             target_id: &target_name,
             pr_number: None,
-            run_id: proof["run_id"].as_str(),
+            run_id: Some(proof.run_id.as_str()),
             batch: is_batch,
         };
         let verify_res =
@@ -1142,20 +1132,18 @@ async fn run_git_batch_inner(
                     entry.base = Some(entry_base.clone());
                     entry.candidate = Some(entry_cand.clone());
                     entry.message = None;
-                    entry.receipt = Some(
-                        json!({
-                            "head": entry_cand,
-                            "base": entry_base,
-                            "batch_tip": tip_sha,
-                            "batch": is_batch,
-                            "passed": true,
-                            "tree": tree_sha,
-                            "policy": policy_hash,
-                            "quick": quick_stages,
-                            "verification": verif_stages
-                        })
-                        .to_string(),
-                    );
+                    entry.set_receipt(&GitVerificationReceipt::verified_passed(
+                        &entry_cand,
+                        &entry_base,
+                        &tree_sha,
+                        &policy_hash,
+                        quick_stages.clone(),
+                        verif_stages.clone(),
+                        Some(BatchReceiptInfo {
+                            tip: tip_sha.clone(),
+                            is_batch,
+                        }),
+                    ))?;
                     let _ = advance_git_path(
                         &deps.db,
                         &mut entry,
@@ -1215,16 +1203,13 @@ async fn run_git_batch_inner(
                         "Verification failed at {stage}: {}",
                         scrub_secrets(&tail)
                     ));
-                    culprit.receipt = Some(
-                        json!({
-                            "head": entry_cand,
-                            "base": entry_base,
-                            "passed": false,
-                            "stage": stage,
-                            "log": log_path
-                        })
-                        .to_string(),
-                    );
+                    culprit.receipt = None;
+                    culprit.set_receipt(&GitVerificationReceipt::failed(
+                        &entry_cand,
+                        &entry_base,
+                        stage,
+                        log_path,
+                    ))?;
                     let _ = advance_git_path(
                         &deps.db,
                         &mut culprit,
