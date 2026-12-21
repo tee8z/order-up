@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{is_efficiency_lesson, sanitize_inline, WorkLesson, MAX_SUMMARY_CHARS};
+use super::{
+    is_efficiency_lesson, sanitize_inline, LessonExplicitness, LessonSourceKind, WorkLesson,
+    MAX_SUMMARY_CHARS,
+};
 
 #[derive(Debug)]
 pub struct RulePromotion<'a> {
@@ -62,9 +65,9 @@ pub fn rule_promotions(lessons: &[WorkLesson]) -> Vec<RulePromotion<'_>> {
         ) else {
             continue;
         };
-        if lesson.source_kind != "review_finding"
-            || lesson.explicitness != "observed"
-            || !matches!(lesson.scope.as_str(), "repo" | "area")
+        if lesson.source_kind != LessonSourceKind::ReviewFinding
+            || lesson.explicitness != LessonExplicitness::Observed
+            || !lesson.scope.is_shared_repo_scope()
             || !lesson.repeat_violation
             || !lesson.deterministic_check_candidate
             || is_efficiency_lesson(lesson)

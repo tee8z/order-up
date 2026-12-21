@@ -5,12 +5,13 @@
 //! invalid tokens are rejected (`401`), and an empty `allowed_repos` set sees
 //! zero records (never a wildcard).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -160,6 +161,101 @@ impl Hs256JwtVerifier {
     }
 }
 
+/// Typed JWT JOSE header decoded by [`Hs256JwtVerifier`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JwtHeader {
+    pub alg: String,
+    #[serde(default)]
+    pub typ: Option<String>,
+}
+
+/// Typed JWT `aud` claim supporting RFC 7519 string-or-array representation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum AudClaim {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl AudClaim {
+    pub fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::Single(s) => s == expected,
+            Self::Multiple(arr) => arr.iter().any(|s| s == expected),
+        }
+    }
+}
+
+/// Reject explicit JSON `null` when a claim key is present; absence is handled by `#[serde(default)]`.
+fn deserialize_non_null_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Typed JWT claims payload decoded by [`Hs256JwtVerifier`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct JwtClaims {
+    pub sub: String,
+    pub exp: i64,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    pub nbf: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    pub iss: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    pub aud: Option<AudClaim>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    pub allowed_developers: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl JwtClaims {
+    /// Extract an optional string-array claim across both registered fields and `extra`
+    /// (such as a custom `repos_claim`), failing closed when the claim is present with a
+    /// non-array, null, or non-string value.
+    pub fn string_list_claim(
+        &self,
+        claim_name: &str,
+    ) -> std::result::Result<Option<Vec<String>>, AuthError> {
+        match claim_name {
+            "aud" => match &self.aud {
+                None => Ok(None),
+                Some(AudClaim::Multiple(arr)) => Ok(Some(arr.clone())),
+                Some(AudClaim::Single(_)) => Err(AuthError::InvalidToken),
+            },
+            "allowed_developers" => Ok(self.allowed_developers.clone()),
+            "sub" | "exp" => Err(AuthError::InvalidToken),
+            "nbf" => {
+                if self.nbf.is_some() {
+                    Err(AuthError::InvalidToken)
+                } else {
+                    Ok(None)
+                }
+            }
+            "iss" => {
+                if self.iss.is_some() {
+                    Err(AuthError::InvalidToken)
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => {
+                let Some(raw) = self.extra.get(claim_name) else {
+                    return Ok(None);
+                };
+                serde_json::from_value::<Vec<String>>(raw.clone())
+                    .map(Some)
+                    .map_err(|_| AuthError::InvalidToken)
+            }
+        }
+    }
+}
+
 impl TokenVerifier for Hs256JwtVerifier {
     fn verify(
         &self,
@@ -173,9 +269,9 @@ impl TokenVerifier for Hs256JwtVerifier {
         let header_bytes = URL_SAFE_NO_PAD
             .decode(parts[0])
             .map_err(|_| AuthError::InvalidToken)?;
-        let header: Value =
+        let header: JwtHeader =
             serde_json::from_slice(&header_bytes).map_err(|_| AuthError::InvalidToken)?;
-        if header.get("alg").and_then(Value::as_str) != Some("HS256") {
+        if header.alg != "HS256" {
             return Err(AuthError::InvalidToken);
         }
 
@@ -191,49 +287,40 @@ impl TokenVerifier for Hs256JwtVerifier {
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(parts[1])
             .map_err(|_| AuthError::InvalidToken)?;
-        let claims: Value =
+        let claims: JwtClaims =
             serde_json::from_slice(&payload_bytes).map_err(|_| AuthError::InvalidToken)?;
 
         let now_unix = now.unix_timestamp();
         let skew = self.config.clock_skew_secs as i64;
 
-        // Require `exp` claim (fail-closed against non-expiring JWTs).
-        let exp = claims
-            .get("exp")
-            .and_then(Value::as_i64)
-            .ok_or(AuthError::InvalidToken)?;
-        if now_unix >= exp.saturating_add(skew) {
+        // Require `exp` claim (enforced by `JwtClaims.exp: i64`, fail-closed against non-expiring JWTs).
+        if now_unix >= claims.exp.saturating_add(skew) {
             return Err(AuthError::InvalidToken);
         }
-        if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64) {
+        if let Some(nbf) = claims.nbf {
             if now_unix.saturating_add(skew) < nbf {
                 return Err(AuthError::InvalidToken);
             }
         }
         if let Some(ref expected_iss) = self.config.issuer {
-            if claims.get("iss").and_then(Value::as_str) != Some(expected_iss.as_str()) {
+            if claims.iss.as_deref() != Some(expected_iss.as_str()) {
                 return Err(AuthError::InvalidToken);
             }
         }
         if let Some(ref expected_aud) = self.config.audience {
-            let aud_ok = match claims.get("aud") {
-                Some(Value::String(s)) => s == expected_aud,
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .any(|v| v.as_str() == Some(expected_aud.as_str())),
-                _ => false,
-            };
+            let aud_ok = claims
+                .aud
+                .as_ref()
+                .is_some_and(|aud| aud.contains(expected_aud));
             if !aud_ok {
                 return Err(AuthError::InvalidToken);
             }
         }
 
-        let subject = claims
-            .get("sub")
-            .and_then(Value::as_str)
-            .filter(|s| valid_subject(s))
-            .ok_or(AuthError::InvalidToken)?
-            .to_owned();
+        if !valid_subject(&claims.sub) {
+            return Err(AuthError::InvalidToken);
+        }
+        let subject = claims.sub.clone();
 
         // Signed claims may narrow explicit policy, never recreate a revoked grant.
         let mut allowed_repos = self
@@ -248,18 +335,11 @@ impl TokenVerifier for Hs256JwtVerifier {
             .get(&subject)
             .ok_or(AuthError::InvalidToken)?
             .clone();
-        if let Some(raw) = claims.get(&self.config.repos_claim) {
-            let repos = raw.as_array().ok_or(AuthError::InvalidToken)?;
-            allowed_repos.retain(|repo| {
-                repos
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|grant| grant.eq_ignore_ascii_case(repo))
-            });
+        if let Some(repos) = claims.string_list_claim(&self.config.repos_claim)? {
+            allowed_repos.retain(|repo| repos.iter().any(|grant| grant.eq_ignore_ascii_case(repo)));
         }
-        if let Some(raw) = claims.get("allowed_developers") {
-            let devs = raw.as_array().ok_or(AuthError::InvalidToken)?;
-            allowed_developers.retain(|dev| devs.iter().any(|grant| grant.as_str() == Some(dev)));
+        if let Some(ref devs) = claims.allowed_developers {
+            allowed_developers.retain(|dev| devs.iter().any(|grant| grant == dev));
         }
 
         Ok(CallerIdentity {
@@ -503,5 +583,139 @@ mod tests {
             auth.authenticate_header(Some(&format!("Bearer {expired_jwt}")), now),
             Err(AuthError::InvalidToken)
         );
+    }
+
+    #[test]
+    fn jwt_header_and_claims_handle_single_and_array_aud_and_reject_invalid_types() {
+        let now = datetime!(2026-12-12 12:00:00 UTC);
+        let verifier = Hs256JwtVerifier::new(JwtAuthConfig {
+            hs256_secret: "secret-key".to_owned(),
+            issuer: Some("buzz".to_owned()),
+            audience: Some("order-up-fleet".to_owned()),
+            repos_claim: "custom_repos".to_owned(),
+            subject_repos: BTreeMap::from([(
+                "dev-bob".to_owned(),
+                BTreeSet::from(["org/alpha".to_owned(), "org/beta".to_owned()]),
+            )]),
+            subject_developers: BTreeMap::from([(
+                "dev-bob".to_owned(),
+                BTreeSet::from(["bob".to_owned()]),
+            )]),
+            clock_skew_secs: 10,
+        })
+        .unwrap();
+
+        // Array `aud` + custom `repos_claim` succeeds and narrows grants.
+        let array_aud_jwt = Hs256JwtVerifier::sign_hs256(
+            b"secret-key",
+            &json!({
+                "sub": "dev-bob",
+                "iss": "buzz",
+                "aud": ["other-service", "order-up-fleet"],
+                "exp": now.unix_timestamp() + 120,
+                "nbf": now.unix_timestamp() - 5,
+                "custom_repos": ["org/beta"]
+            }),
+        )
+        .unwrap();
+        let ident = verifier.verify(&array_aud_jwt, now).unwrap();
+        assert_eq!(ident.subject, "dev-bob");
+        assert!(!ident.allows_repo("org/alpha"));
+        assert!(ident.allows_repo("org/beta"));
+
+        // Invalid `aud` type (number), missing `exp`, non-array `custom_repos`, and non-array
+        // `allowed_developers` all fail closed.
+        for bad_claims in [
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": 42, "exp": now.unix_timestamp() + 120}),
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": ["wrong"], "exp": now.unix_timestamp() + 120}),
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": "order-up-fleet"}),
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": "order-up-fleet", "exp": now.unix_timestamp() + 120, "nbf": now.unix_timestamp() + 60}),
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": "order-up-fleet", "exp": now.unix_timestamp() + 120, "custom_repos": "org/beta"}),
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": "order-up-fleet", "exp": now.unix_timestamp() + 120, "allowed_developers": "bob"}),
+            json!({"sub": "dev-bob", "iss": "buzz", "aud": "order-up-fleet", "exp": now.unix_timestamp() + 120, "allowed_developers": null}),
+        ] {
+            let tok = Hs256JwtVerifier::sign_hs256(b"secret-key", &bad_claims).unwrap();
+            assert_eq!(
+                verifier.verify(&tok, now),
+                Err(AuthError::InvalidToken),
+                "expected InvalidToken for {bad_claims}"
+            );
+        }
+
+        // A repos_claim pointing at a registered array claim (e.g., `aud`) still narrows repos.
+        let aud_repos_verifier = Hs256JwtVerifier::new(JwtAuthConfig {
+            hs256_secret: "secret-key".to_owned(),
+            issuer: Some("buzz".to_owned()),
+            audience: Some("org/beta".to_owned()),
+            repos_claim: "aud".to_owned(),
+            subject_repos: BTreeMap::from([(
+                "dev-bob".to_owned(),
+                BTreeSet::from(["org/alpha".to_owned(), "org/beta".to_owned()]),
+            )]),
+            subject_developers: BTreeMap::from([(
+                "dev-bob".to_owned(),
+                BTreeSet::from(["bob".to_owned()]),
+            )]),
+            clock_skew_secs: 10,
+        })
+        .unwrap();
+        let aud_narrow_tok = Hs256JwtVerifier::sign_hs256(
+            b"secret-key",
+            &json!({
+                "sub": "dev-bob",
+                "iss": "buzz",
+                "aud": ["org/beta"],
+                "exp": now.unix_timestamp() + 120
+            }),
+        )
+        .unwrap();
+        let narrowed = aud_repos_verifier.verify(&aud_narrow_tok, now).unwrap();
+        assert!(!narrowed.allows_repo("org/alpha"));
+        assert!(narrowed.allows_repo("org/beta"));
+
+        // Explicit `aud: null` with `repos_claim = "aud"` and no configured audience fails closed.
+        let aud_no_expected_verifier = Hs256JwtVerifier::new(JwtAuthConfig {
+            hs256_secret: "secret-key".to_owned(),
+            issuer: Some("buzz".to_owned()),
+            audience: None,
+            repos_claim: "aud".to_owned(),
+            subject_repos: BTreeMap::from([(
+                "dev-bob".to_owned(),
+                BTreeSet::from(["org/alpha".to_owned(), "org/beta".to_owned()]),
+            )]),
+            subject_developers: BTreeMap::from([(
+                "dev-bob".to_owned(),
+                BTreeSet::from(["bob".to_owned()]),
+            )]),
+            clock_skew_secs: 10,
+        })
+        .unwrap();
+        let aud_null_tok = Hs256JwtVerifier::sign_hs256(
+            b"secret-key",
+            &json!({
+                "sub": "dev-bob",
+                "iss": "buzz",
+                "aud": null,
+                "exp": now.unix_timestamp() + 120
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            aud_no_expected_verifier.verify(&aud_null_tok, now),
+            Err(AuthError::InvalidToken)
+        );
+
+        // Typed header rejects non-HS256 algorithms and missing `alg`.
+        let parsed_header: JwtHeader =
+            serde_json::from_str(r#"{"alg":"HS256","typ":"JWT"}"#).unwrap();
+        assert_eq!(parsed_header.alg, "HS256");
+        assert_eq!(parsed_header.typ.as_deref(), Some("JWT"));
+        assert!(serde_json::from_str::<JwtHeader>(r#"{"typ":"JWT"}"#).is_err());
+
+        // AudClaim unit checks.
+        assert!(AudClaim::Single("fleet".into()).contains("fleet"));
+        assert!(!AudClaim::Single("other".into()).contains("fleet"));
+        assert!(AudClaim::Multiple(vec!["a".into(), "fleet".into()]).contains("fleet"));
+        assert!(!AudClaim::Multiple(vec!["a".into()]).contains("fleet"));
     }
 }

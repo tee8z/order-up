@@ -1291,7 +1291,7 @@ fn render_order_detail(
                                     (ref_badge(&issue.identifier))
                                 }
                             }
-                            (stage_badge(&order.state))
+                            (stage_badge(order.state.as_str()))
                             span class="chip waiting" { (order.kind_name) " v" (order.kind_version) }
                             span class="mono muted small" { (order.target) " · rev " (order.route_rev) }
                             span class="mono muted small" title=(order.id) { "order " (short_id(&order.id, 14)) }

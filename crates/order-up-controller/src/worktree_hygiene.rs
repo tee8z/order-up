@@ -29,7 +29,7 @@ use order_up_core::config::{ProjectRegistry, TargetProfile};
 use order_up_db::OrderUpWriteDb;
 use order_up_gate::worktree::git::discover_repo_lightweight;
 use order_up_gate::worktree::state::MAX_TRASH_TTL_HOURS;
-use order_up_gate::worktree::{gc_trash, prune_worktrees, PruneOptions};
+use order_up_gate::worktree::{gc_trash, prune_worktrees, PruneMode, PruneOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -130,15 +130,12 @@ impl WorktreeHygieneConfig {
             .map(|h| h.clamp(1, MAX_TRASH_TTL_HOURS))
     }
 
-    /// Build safe `order_up_gate::worktree::PruneOptions` with `apply: true`,
-    /// `stop: false`, `force: false`, and `run_teardown: false` unconditionally enforced.
+    /// Build safe `order_up_gate::worktree::PruneOptions` with `PruneMode::safe_apply()`
+    /// (never stopping active processes, forcing, or executing repo teardown hooks).
     pub fn to_prune_options(&self) -> PruneOptions {
         PruneOptions {
             base_override: None,
-            apply: true,
-            stop: false,
-            force: false,
-            run_teardown: false,
+            mode: PruneMode::safe_apply(),
             ttl_hours: self.effective_ttl_hours(),
             no_gh: !self.use_gh,
             delete_branch: self.delete_branch,
@@ -1322,9 +1319,17 @@ mod tests {
         assert!(cfg.worktree_hygiene.checkout_paths.is_empty());
 
         let opts = cfg.worktree_hygiene.to_prune_options();
-        assert!(opts.apply);
-        assert!(!opts.stop, "automated prune must never SIGTERM processes");
-        assert!(!opts.force, "automated prune must never SIGKILL processes");
+        assert_eq!(opts.mode, PruneMode::safe_apply());
+        assert!(!opts.mode.is_dry_run());
+        assert!(
+            !opts.mode.stop_policy().allows_stop(),
+            "automated prune must never SIGTERM processes"
+        );
+        assert!(
+            !opts.mode.stop_policy().force_kill(),
+            "automated prune must never SIGKILL processes"
+        );
+        assert!(!opts.mode.teardown_policy().is_enabled());
         assert!(!opts.delete_branch);
         assert!(!opts.no_gh);
 
@@ -1357,9 +1362,11 @@ mod tests {
         assert!(!custom_cfg.worktree_hygiene.sweep_on_disk_pressure);
         custom_cfg.worktree_hygiene.validate_and_expand().unwrap();
         let custom_opts = custom_cfg.worktree_hygiene.to_prune_options();
-        assert!(custom_opts.apply);
-        assert!(!custom_opts.stop);
-        assert!(!custom_opts.force);
+        assert_eq!(custom_opts.mode, PruneMode::safe_apply());
+        assert!(!custom_opts.mode.is_dry_run());
+        assert!(!custom_opts.mode.stop_policy().allows_stop());
+        assert!(!custom_opts.mode.stop_policy().force_kill());
+        assert!(!custom_opts.mode.teardown_policy().is_enabled());
         assert!(custom_opts.no_gh);
         assert!(custom_opts.delete_branch);
         assert_eq!(custom_opts.ttl_hours, Some(48));

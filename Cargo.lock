@@ -1625,6 +1625,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "order-up-core",
  "order-up-gate",
  "proptest",
  "serde",

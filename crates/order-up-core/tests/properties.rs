@@ -13,7 +13,7 @@ use order_up_core::land_queue::{
     decide_blocked_child, would_create_stack_cycle, LandQueueState, ParentPrState, StackDecision,
 };
 use order_up_core::test_health::{
-    decide_flaky_retry, FlakyRetryDecision, TestHealthStatus, TestOutcomeObservation,
+    decide_flaky_retry, FlakyRetryDecision, TestHealthStatus, TestOutcome, TestOutcomeObservation,
     MAX_FLAKY_RETRIES,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -199,7 +199,7 @@ proptest! {
                 repository: r.clone(),
                 test_name: format!("test_{idx}"),
                 source: "ci".into(),
-                outcome: "flaky".into(),
+                outcome: TestOutcome::Flaky,
                 head: None, branch: None, run_id: None, detail_url: None,
                 observed_at: "2026-12-12T11:30:00+00:00".into(),
             })

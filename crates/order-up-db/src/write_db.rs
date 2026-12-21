@@ -2007,7 +2007,9 @@ impl OrderUpWriteDb {
             .into_iter()
             .find(|r| r.rev == req.expected_rev);
         if existing.is_none() {
-            if order.state != "open" || order.route_rev != req.expected_rev {
+            if order.state != order_up_core::model::OrderState::Open
+                || order.route_rev != req.expected_rev
+            {
                 return Err(OrderWriteError::Domain(OrderUpError::RouteMoved(format!(
                     "The order's route is no longer at revision {}. Refresh the order and amend it again.",
                     req.expected_rev
@@ -2072,7 +2074,9 @@ impl OrderUpWriteDb {
                     .order(&req.order_id)
                     .await?
                     .ok_or_else(|| OrderUpError::NotFound("Order not found".to_owned()))?;
-                if order.state != "open" || order.route_rev != req.expected_rev {
+                if order.state != order_up_core::model::OrderState::Open
+                    || order.route_rev != req.expected_rev
+                {
                     return Err(OrderWriteError::Domain(OrderUpError::RouteMoved(format!(
                         "The order's route is no longer at revision {}. Refresh the order and amend it again.",
                         req.expected_rev

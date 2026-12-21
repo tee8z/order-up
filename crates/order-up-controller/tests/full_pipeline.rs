@@ -2735,9 +2735,7 @@ async fn retry_split_preserves_description_without_conflict_and_publish_failure_
             expected_rev: 1,
             actor: Actor::Owner,
             reason: "retrying after transient tracker outage".to_owned(),
-            kind: None,
-            title: None,
-            description: None,
+            mode: order_up_controller::SplitExecutionMode::Retry,
         })
         .await
         .unwrap();
@@ -3024,7 +3022,10 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
         .contains("Quarantine this test today."));
     let lessons = h.db.list_work_lessons(None, true, 50).await.unwrap();
     assert_eq!(lessons.len(), 1);
-    assert_eq!(lessons[0].source_kind, "owner_decision");
+    assert_eq!(
+        lessons[0].source_kind,
+        order_up_core::lessons::LessonSourceKind::OwnerDecision
+    );
     assert_eq!(lessons[0].summary, "Keep this test in the gate after all.");
     let remaining = h.tracker.issue(92, None).await.unwrap().waits;
     assert_eq!(
@@ -3602,9 +3603,10 @@ paths = ["src/**"]
             .await
             .unwrap();
     assert!(
-        outcomes
-            .iter()
-            .any(|o| o.test_name == "billing::test_rounding" && o.outcome == "fail"),
+        outcomes.iter().any(|o| {
+            o.test_name == "billing::test_rounding"
+                && o.outcome == order_up_core::test_health::TestOutcome::Fail
+        }),
         "expected failing test recorded in test_outcomes, got {outcomes:?}"
     );
 
@@ -3720,7 +3722,10 @@ async fn pr_watch_records_flaky_reruns_proposes_once_and_injects_into_coder_prom
             .await
             .unwrap();
     assert_eq!(outcomes.len(), 1);
-    assert_eq!(outcomes[0].outcome, "flaky");
+    assert_eq!(
+        outcomes[0].outcome,
+        order_up_core::test_health::TestOutcome::Flaky
+    );
     assert_eq!(outcomes[0].test_name, "net::test_timeout_retry");
     assert_eq!(
         open_proposals.get(&(
@@ -4809,10 +4814,10 @@ async fn land_queue_retries_all_flaky_failure_and_lands_on_pass() {
             .await
             .unwrap();
     assert!(
-        report
-            .0
-            .iter()
-            .any(|o| o.source == "land_queue_flaky_retry" && o.outcome == "flaky"),
+        report.0.iter().any(|o| {
+            o.source == "land_queue_flaky_retry"
+                && o.outcome == order_up_core::test_health::TestOutcome::Flaky
+        }),
         "retry pass must be recorded: {:?}",
         report.0
     );
@@ -10725,9 +10730,15 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
             .await
             .unwrap();
     assert_eq!(lessons.len(), 1);
-    assert_eq!(lessons[0].source_kind, "review_finding");
-    assert_eq!(lessons[0].explicitness, "observed");
-    assert_eq!(lessons[0].scope, "area");
+    assert_eq!(
+        lessons[0].source_kind,
+        order_up_core::lessons::LessonSourceKind::ReviewFinding
+    );
+    assert_eq!(
+        lessons[0].explicitness,
+        order_up_core::lessons::LessonExplicitness::Observed
+    );
+    assert_eq!(lessons[0].scope, order_up_core::lessons::LessonScope::Area);
     assert_eq!(lessons[0].rule_ref.as_deref(), Some("AGENTS.md#style"));
     assert!(lessons[0].repeat_violation);
     assert!(lessons[0].deterministic_check_candidate);
@@ -10807,17 +10818,19 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
     assert_eq!(
         lessons
             .iter()
-            .filter(|l| l.source_kind == "pr_comment")
+            .filter(|l| l.source_kind == order_up_core::lessons::LessonSourceKind::PrComment)
             .count(),
         2,
         "repeated watch_open_prs polls must not duplicate PR comment lessons"
     );
-    assert!(lessons
-        .iter()
-        .any(|l| l.source_kind == "pr_comment" && l.explicitness == "instructed"));
-    assert!(lessons
-        .iter()
-        .any(|l| l.source_kind == "owner_decision" && l.explicitness == "instructed"));
+    assert!(lessons.iter().any(|l| {
+        l.source_kind == order_up_core::lessons::LessonSourceKind::PrComment
+            && l.explicitness == order_up_core::lessons::LessonExplicitness::Instructed
+    }));
+    assert!(lessons.iter().any(|l| {
+        l.source_kind == order_up_core::lessons::LessonSourceKind::OwnerDecision
+            && l.explicitness == order_up_core::lessons::LessonExplicitness::Instructed
+    }));
 
     // 4. Verifier stage failure records a `gate_retry` work lesson.
     let h_fail = setup_harness(CoderBehavior::AddFeatureAndTest, false).await;
@@ -10840,8 +10853,14 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
         .await
         .unwrap();
     assert_eq!(fail_lessons.len(), 1);
-    assert_eq!(fail_lessons[0].source_kind, "gate_retry");
-    assert_eq!(fail_lessons[0].explicitness, "observed");
+    assert_eq!(
+        fail_lessons[0].source_kind,
+        order_up_core::lessons::LessonSourceKind::GateRetry
+    );
+    assert_eq!(
+        fail_lessons[0].explicitness,
+        order_up_core::lessons::LessonExplicitness::Observed
+    );
 
     close_writer(h.writer).await;
     close_writer(h_fail.writer).await;
@@ -13737,7 +13756,10 @@ async fn pipeline_captures_token_cost_and_advisory_efficiency_without_blocking()
 
     let review_row = usage_rows.iter().find(|r| r.role == "review").unwrap();
     assert_eq!(review_row.input_tokens, 72_000);
-    assert_eq!(review_row.efficiency_rating.as_deref(), Some("wasteful"));
+    assert_eq!(
+        review_row.efficiency_rating,
+        Some(order_up_core::usage::EfficiencyRating::Wasteful)
+    );
     assert_eq!(review_row.efficiency_suggestions, 2);
 
     // Efficiency suggestions flowed into `work_lessons` and `ConsolidationBrief` Section 5.

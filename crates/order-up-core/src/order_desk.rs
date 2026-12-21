@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use crate::actor::CONTROLLER_ACTOR;
 use crate::kinds::{is_core_type, is_stageful_type, KindChoice, RouteEntry};
-use crate::model::{AmendmentRow, OfferRow, OrderIssue, OrderRecord, SplitReceiptRow, SPLIT_OPEN};
+use crate::model::{
+    AmendmentRow, OfferRow, OrderIssue, OrderRecord, OrderState, SplitReceiptRow, SPLIT_OPEN,
+};
 use crate::offers::DescribedOffer;
 use crate::stations::{is_stopped_stage, DerivedStation, OrderRunRef, OrderStatus, PASSED_REASON};
 
@@ -21,7 +23,7 @@ pub struct OrderDetailHeader {
     pub kind_version: i64,
     #[serde(rename = "kindName")]
     pub kind_name: String,
-    pub state: String,
+    pub state: OrderState,
     pub title: String,
     #[serde(rename = "routeRev")]
     pub route_rev: i64,
@@ -421,7 +423,7 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
         .run
         .as_ref()
         .is_some_and(|r| is_stopped_stage(&r.stage));
-    let is_open = order.state == "open";
+    let is_open = order.state == OrderState::Open;
 
     let first_move = amendments
         .iter()

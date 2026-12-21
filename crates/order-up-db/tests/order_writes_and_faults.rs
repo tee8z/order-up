@@ -406,7 +406,10 @@ async fn order_desk_writes_actor_permissions_route_moved_offers_and_backfill() {
         })
         .await
         .unwrap();
-    assert_eq!(finished.order.order.state, "done");
+    assert_eq!(
+        finished.order.order.state,
+        order_up_core::model::OrderState::Done
+    );
 
     // Backfill runs test: seed two unlinked runs (1 normal + 1 feedback child + 1 maintenance).
     db.mutations()

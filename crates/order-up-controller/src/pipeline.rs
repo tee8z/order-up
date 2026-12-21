@@ -8355,7 +8355,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .ok(),
                 None => None,
             };
-            let eff_rating = parsed.efficiency.as_ref().map(|e| e.rating.clone());
+            let eff_rating = parsed
+                .efficiency
+                .as_ref()
+                .map(|e| e.rating.as_str().to_owned());
             let eff_suggestions_count = parsed
                 .efficiency
                 .as_ref()
@@ -8558,13 +8561,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             return None;
                         }
                         let target_trimmed = sug.target.trim();
-                        let scope = if sug.category == "workflow"
+                        let scope = if sug.category
+                            == order_up_core::usage::EfficiencyCategory::Workflow
                             && target_trimmed.eq_ignore_ascii_case("owner_profile")
                         {
                             "owner_profile".to_owned()
                         } else if matches!(
-                            sug.category.as_str(),
-                            "agents_md" | "skill" | "repo_structure"
+                            sug.category,
+                            order_up_core::usage::EfficiencyCategory::AgentsMd
+                                | order_up_core::usage::EfficiencyCategory::Skill
+                                | order_up_core::usage::EfficiencyCategory::RepoStructure
                         ) {
                             lesson_scope_for_file(target_trimmed).to_owned()
                         } else {

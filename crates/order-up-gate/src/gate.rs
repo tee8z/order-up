@@ -22,8 +22,8 @@ use crate::runtime::{
     BoundedCommand, inside_gate, stop_unit, swap_max_gb_for_command, unit_command, user_systemd_env,
 };
 use crate::slots::{
-    AdmitError, GatePolicy, OS_FLOOR_GB, POOL_DIR, StageContract, bump_marker, classify,
-    flock_ex_nb, gate_admission, gate_budget, gate_request, host_resources, load_policy,
+    AdmitError, GatePolicy, OS_FLOOR_GB, POOL_DIR, RequestedLane, StageContract, bump_marker,
+    classify, flock_ex_nb, gate_admission, gate_budget, gate_request, host_resources, load_policy,
     monotonic_ns, pool_budget, turn, waiting,
 };
 use crate::watchdog::{
@@ -1047,7 +1047,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
         ..Default::default()
     };
     // `--exclusive` is opt-in; unmeasured commands share the host by live RAM.
-    let ordinary = !args.exclusive;
+    let requested_lane = RequestedLane::from_cli_flags(args.exclusive, args.background);
 
     let cwd = std::env::current_dir()?;
     let env_map: HashMap<String, String> = std::env::vars().collect();
@@ -1057,13 +1057,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
         resource_paths(&cwd, &env_map, &project, args.project_fixtures);
     let target = (args.isolated || args.project_fixtures).then_some(resolved_target);
 
-    let mut admission = gate_admission(
-        &stage,
-        ordinary,
-        args.background,
-        Some((cores, total)),
-        &lock_keys,
-    )?;
+    let mut admission = gate_admission(&stage, requested_lane, Some((cores, total)), &lock_keys)?;
 
     let caller = args.caller_unit.clone().or_else(|| {
         if args.worker {
@@ -1205,10 +1199,9 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                     &home,
                     &stage,
                     &project,
-                    ordinary,
+                    requested_lane,
                     None,
                     Some(request.path()),
-                    args.background,
                     &lock_keys,
                     Some(&gate_fields),
                 ) {
@@ -1536,10 +1529,9 @@ mod tests {
             tmp.path(),
             &StageContract::default(),
             "busy",
-            false,
+            RequestedLane::Exclusive,
             Some(crate::slots::HostMemory::fixed(24, 31, 31)),
             None,
-            false,
             &[],
             Some(&running),
         )
@@ -1762,10 +1754,9 @@ mod tests {
             tmp.path(),
             &StageContract::default(),
             "timed",
-            false,
+            RequestedLane::Exclusive,
             Some(crate::slots::HostMemory::fixed(24, 31, 31)),
             None,
-            false,
             &[],
             Some(&fields),
         )

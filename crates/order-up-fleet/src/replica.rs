@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use order_up_core::digest::{build_activity_digest_from_map, ActivityDigest, FleetLandQueueItem};
 use order_up_core::land_queue::LandQueueState;
 use order_up_core::model::RunRow;
-use order_up_core::test_health::TestOutcomeObservation;
+use order_up_core::test_health::{TestOutcome, TestOutcomeObservation};
 use sole_writer::ReadOnlyDatabase;
 use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
@@ -367,20 +367,24 @@ impl ReplicaExtract {
             .collect()
     }
 
-    /// Converts extracted test outcomes into [`TestOutcomeObservation`]s.
+    /// Converts extracted test outcomes into [`TestOutcomeObservation`]s,
+    /// skipping unrecognized outcome strings rather than fabricating failures.
     pub fn test_observations(&self) -> Vec<TestOutcomeObservation> {
         self.test_outcomes
             .iter()
-            .map(|row| TestOutcomeObservation {
-                repository: row.repository.clone(),
-                test_name: row.test_name.clone(),
-                source: row.source.clone(),
-                outcome: row.outcome.clone(),
-                head: row.head.clone(),
-                branch: row.branch.clone(),
-                run_id: row.run_id.clone(),
-                detail_url: None,
-                observed_at: row.observed_at.clone(),
+            .filter_map(|row| {
+                let outcome = TestOutcome::parse(&row.outcome)?;
+                Some(TestOutcomeObservation {
+                    repository: row.repository.clone(),
+                    test_name: row.test_name.clone(),
+                    source: row.source.clone(),
+                    outcome,
+                    head: row.head.clone(),
+                    branch: row.branch.clone(),
+                    run_id: row.run_id.clone(),
+                    detail_url: None,
+                    observed_at: row.observed_at.clone(),
+                })
             })
             .collect()
     }

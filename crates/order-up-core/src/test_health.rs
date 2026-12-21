@@ -14,14 +14,54 @@ pub const MAX_EXTRACTED_TESTS: usize = 64;
 /// Maximum byte length of a stored test name.
 pub const MAX_TEST_NAME_BYTES: usize = 200;
 
+/// Observed outcome of a single test execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutcome {
+    Pass,
+    Fail,
+    Flaky,
+    Hung,
+}
+
+impl TestOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Flaky => "flaky",
+            Self::Hung => "hung",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pass" => Some(Self::Pass),
+            "fail" => Some(Self::Fail),
+            "flaky" => Some(Self::Flaky),
+            "hung" => Some(Self::Hung),
+            _ => None,
+        }
+    }
+
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::Fail | Self::Hung | Self::Flaky)
+    }
+}
+
+impl std::fmt::Display for TestOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Single observed test outcome from CI, verifier, or local `lab-gate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestOutcomeObservation {
     pub repository: String,
     pub test_name: String,
     pub source: String,
-    /// One of `"pass"`, `"fail"`, `"flaky"`, `"hung"`.
-    pub outcome: String,
+    pub outcome: TestOutcome,
     pub head: Option<String>,
     pub branch: Option<String>,
     pub run_id: Option<String>,
@@ -71,7 +111,7 @@ pub struct TestHealthEntry {
     pub flake_count: usize,
     pub hung_count: usize,
     pub distinct_heads_failed: usize,
-    pub last_outcome: String,
+    pub last_outcome: TestOutcome,
     pub last_observed: String,
     pub last_head: Option<String>,
     pub last_url: Option<String>,
@@ -229,26 +269,26 @@ pub fn summarize_test_health(
                 .filter(|s| !s.is_empty())
                 .or_else(|| row.branch.as_deref().filter(|s| !s.is_empty()))
                 .map(|s| s.to_ascii_lowercase());
-            match row.outcome.as_str() {
-                "pass" => {
+            match row.outcome {
+                TestOutcome::Pass => {
                     pass_count += 1;
                     if let Some(k) = key {
                         passed_heads.insert(k);
                     }
                 }
-                "flaky" => {
+                TestOutcome::Flaky => {
                     flake_count += 1;
                     if let Some(k) = key {
                         failed_heads.insert(k);
                     }
                 }
-                "hung" => {
+                TestOutcome::Hung => {
                     hung_count += 1;
                     if let Some(k) = key {
                         failed_heads.insert(k);
                     }
                 }
-                _ => {
+                TestOutcome::Fail => {
                     fail_count += 1;
                     if let Some(k) = key {
                         failed_heads.insert(k);
@@ -268,12 +308,12 @@ pub fn summarize_test_health(
         // without misclassifying a clean regression (old passes followed only by new failures).
         let earliest_failure = rows
             .iter()
-            .filter(|r| matches!(r.outcome.as_str(), "fail" | "hung" | "flaky"))
+            .filter(|r| r.outcome.is_failure())
             .map(|r| r.observed_at.as_str())
             .min();
         let latest_pass = rows
             .iter()
-            .filter(|r| r.outcome == "pass")
+            .filter(|r| r.outcome == TestOutcome::Pass)
             .map(|r| r.observed_at.as_str())
             .max();
         let has_pass_after_failure = match (earliest_failure, latest_pass) {
@@ -305,9 +345,7 @@ pub fn summarize_test_health(
         let display_repo = latest
             .map(|r| r.repository.clone())
             .unwrap_or_else(|| repo_lower.clone());
-        let last_outcome = latest
-            .map(|r| r.outcome.clone())
-            .unwrap_or_else(|| "flaky".to_owned());
+        let last_outcome = latest.map(|r| r.outcome).unwrap_or(TestOutcome::Flaky);
         let last_observed = latest.map(|r| r.observed_at.clone()).unwrap_or_default();
         let last_head = latest.and_then(|r| r.head.clone());
         let last_url = latest.and_then(|r| r.detail_url.clone());
@@ -513,7 +551,7 @@ mod tests {
     fn obs(
         repo: &str,
         name: &str,
-        outcome: &str,
+        outcome: TestOutcome,
         head: Option<&str>,
         at: &str,
     ) -> TestOutcomeObservation {
@@ -521,7 +559,7 @@ mod tests {
             repository: repo.to_owned(),
             test_name: name.to_owned(),
             source: "verifier_fail".to_owned(),
-            outcome: outcome.to_owned(),
+            outcome,
             head: head.map(ToOwned::to_owned),
             branch: None,
             run_id: None,
@@ -531,54 +569,82 @@ mod tests {
     }
 
     #[test]
+    fn test_outcome_parses_formats_and_round_trips_json() {
+        for (raw, expected) in [
+            ("pass", TestOutcome::Pass),
+            ("fail", TestOutcome::Fail),
+            ("flaky", TestOutcome::Flaky),
+            ("hung", TestOutcome::Hung),
+        ] {
+            assert_eq!(TestOutcome::parse(raw), Some(expected));
+            assert_eq!(TestOutcome::parse(&raw.to_uppercase()), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<TestOutcome>(&encoded).unwrap(),
+                expected
+            );
+        }
+        assert!(!TestOutcome::Pass.is_failure());
+        assert!(TestOutcome::Fail.is_failure());
+        assert!(TestOutcome::Flaky.is_failure());
+        assert!(TestOutcome::Hung.is_failure());
+        assert_eq!(TestOutcome::parse(""), None);
+        assert_eq!(TestOutcome::parse("timeout"), None);
+        assert!(serde_json::from_str::<TestOutcome>("\"timeout\"").is_err());
+    }
+
+    #[test]
     fn classifies_flaky_broken_healthy_and_unknown() {
         let rows = vec![
             obs(
                 "example/demo",
                 "billing::flaky_rerun",
-                "flaky",
+                TestOutcome::Flaky,
                 Some("aaa"),
                 "2026-12-11T10:00:00Z",
             ),
             obs(
                 "example/demo",
                 "billing::same_head",
-                "fail",
+                TestOutcome::Fail,
                 Some("bbb"),
                 "2026-12-11T09:00:00Z",
             ),
             obs(
                 "example/demo",
                 "billing::same_head",
-                "pass",
+                TestOutcome::Pass,
                 Some("bbb"),
                 "2026-12-11T10:00:00Z",
             ),
             obs(
                 "example/demo",
                 "billing::broken_main",
-                "fail",
+                TestOutcome::Fail,
                 Some("ccc"),
                 "2026-12-11T09:00:00Z",
             ),
             obs(
                 "example/demo",
                 "billing::broken_main",
-                "fail",
+                TestOutcome::Fail,
                 Some("ddd"),
                 "2026-12-11T10:00:00Z",
             ),
             obs(
                 "example/demo",
                 "billing::solid",
-                "pass",
+                TestOutcome::Pass,
                 Some("eee"),
                 "2026-12-11T10:00:00Z",
             ),
             obs(
                 "example/demo",
                 "billing::one_off",
-                "fail",
+                TestOutcome::Fail,
                 Some("fff"),
                 "2026-12-11T10:00:00Z",
             ),
@@ -656,21 +722,21 @@ FAILED tests/billing/test_invoice.py::test_rounding - AssertionError
             obs(
                 "example/demo",
                 "core::regressed",
-                "pass",
+                TestOutcome::Pass,
                 Some("old1"),
                 "2026-12-01T10:00:00Z",
             ),
             obs(
                 "example/demo",
                 "core::regressed",
-                "fail",
+                TestOutcome::Fail,
                 Some("new1"),
                 "2026-12-10T10:00:00Z",
             ),
             obs(
                 "example/demo",
                 "core::regressed",
-                "fail",
+                TestOutcome::Fail,
                 Some("new2"),
                 "2026-12-11T10:00:00Z",
             ),

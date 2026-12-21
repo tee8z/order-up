@@ -1121,7 +1121,7 @@ mod tests {
                 repository: "org/alpha".to_owned(),
                 test_name: "test_alpha_flake".to_owned(),
                 source: "ci".into(),
-                outcome: "flaky".into(),
+                outcome: crate::test_health::TestOutcome::Flaky,
                 head: None,
                 branch: None,
                 run_id: None,
@@ -1172,7 +1172,7 @@ mod tests {
             rows.observations.push(TestOutcomeObservation {
                 repository: "org/secret".to_owned(),
                 test_name: "test_secret_broken".into(),
-                outcome: "fail".into(),
+                outcome: crate::test_health::TestOutcome::Fail,
                 head: Some(head.into()),
                 ..rows.observations[0].clone()
             });

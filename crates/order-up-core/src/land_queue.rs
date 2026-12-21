@@ -64,6 +64,14 @@ impl LandQueueState {
                 | Self::Blocked
         )
     }
+
+    /// States where `order-up-server` owns an in-flight rebase, local verification,
+    /// or GitHub merge operation that blocks an auto-deploy restart.
+    pub const DEPLOY_BLOCKING: [Self; 3] = [Self::Rebasing, Self::Verifying, Self::Merging];
+
+    pub fn blocks_deploy(self) -> bool {
+        matches!(self, Self::Rebasing | Self::Verifying | Self::Merging)
+    }
 }
 
 /// Active state string constants for SQL filters.
@@ -559,6 +567,12 @@ impl SpeculativeLaneState {
 
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Verifying | Self::Passed)
+    }
+
+    /// Active speculative lane state where a background verification task is running
+    /// and blocks an auto-deploy restart.
+    pub fn blocks_deploy(self) -> bool {
+        matches!(self, Self::Verifying)
     }
 }
 
@@ -1655,6 +1669,32 @@ mod tests {
         assert_eq!(LandQueueState::Blocked.as_str(), "blocked");
         assert!(LandQueueState::Blocked.is_active());
         assert!(ACTIVE_LAND_STATES.contains(&"blocked"));
+    }
+
+    #[test]
+    fn land_queue_and_speculative_lane_blocks_deploy_predicates() {
+        for st in LandQueueState::DEPLOY_BLOCKING {
+            assert!(st.blocks_deploy(), "{st:?} should block deploy");
+        }
+        for st in [
+            LandQueueState::Queued,
+            LandQueueState::WaitingChecks,
+            LandQueueState::Blocked,
+            LandQueueState::Merged,
+            LandQueueState::Dequeued,
+            LandQueueState::Cancelled,
+        ] {
+            assert!(!st.blocks_deploy(), "{st:?} should not block deploy");
+        }
+        assert!(SpeculativeLaneState::Verifying.blocks_deploy());
+        for st in [
+            SpeculativeLaneState::Passed,
+            SpeculativeLaneState::Failed,
+            SpeculativeLaneState::Invalidated,
+            SpeculativeLaneState::Promoted,
+        ] {
+            assert!(!st.blocks_deploy(), "{st:?} should not block deploy");
+        }
     }
 
     #[test]

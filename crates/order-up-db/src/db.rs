@@ -1134,7 +1134,7 @@ impl OrderUpReadDb {
         let Some(ref offer) = open_offer else {
             return Ok((None, history));
         };
-        if order.state != "open" || offer.kind != order.kind {
+        if order.state != OrderState::Open || offer.kind != order.kind {
             return Ok((None, history));
         }
         let target_kind = self

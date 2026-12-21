@@ -121,17 +121,164 @@ impl WorktreeEnv {
     }
 }
 
+/// How `prune_worktrees` handles active processes inside a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PruneStopPolicy {
+    /// Never signal active processes; skip worktrees with running processes.
+    #[default]
+    SkipActive,
+    /// Send SIGTERM to active `cwd` processes before moving to trash.
+    Graceful,
+    /// Send SIGTERM and escalate to SIGKILL if processes survive.
+    ForceKill,
+}
+
+impl PruneStopPolicy {
+    pub fn allows_stop(self) -> bool {
+        !matches!(self, Self::SkipActive)
+    }
+
+    pub fn force_kill(self) -> bool {
+        matches!(self, Self::ForceKill)
+    }
+}
+
+/// How `prune_worktrees` handles a repository's committed `[worktree].teardown` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PruneTeardownPolicy {
+    /// Do not execute `[worktree].teardown`.
+    #[default]
+    Skip,
+    /// Execute `[worktree].teardown` and abort pruning that worktree on non-zero exit.
+    Strict,
+    /// Execute `[worktree].teardown` and continue pruning even on non-zero exit.
+    IgnoreFailure,
+}
+
+impl PruneTeardownPolicy {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Skip)
+    }
+
+    pub fn ignore_failure(self) -> bool {
+        matches!(self, Self::IgnoreFailure)
+    }
+}
+
+/// Concrete policy payload wrapped by [`PruneMode`] variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrunePolicy {
+    pub stop: PruneStopPolicy,
+    pub teardown: PruneTeardownPolicy,
+}
+
+/// Execution mode for `prune_worktrees`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneMode {
+    /// Read-only preview; never mutates worktrees, runs teardown, or signals processes.
+    DryRun(PrunePolicy),
+    /// Move eligible worktrees into trash with the configured process-stop and teardown policies.
+    Apply(PrunePolicy),
+}
+
+impl Default for PruneMode {
+    fn default() -> Self {
+        Self::DryRun(PrunePolicy::default())
+    }
+}
+
+impl PruneMode {
+    /// Safe apply mode: move clean, merged, idle worktrees to trash without stopping
+    /// processes or running teardown hooks.
+    pub fn safe_apply() -> Self {
+        Self::Apply(PrunePolicy::default())
+    }
+
+    /// Build a typed [`PruneMode`] from CLI flags (`--apply`, `--stop`, `--run-teardown`, `--force`).
+    pub fn from_cli_flags(apply: bool, stop: bool, run_teardown: bool, force: bool) -> Self {
+        let policy = PrunePolicy {
+            stop: match (stop, force) {
+                (false, _) => PruneStopPolicy::SkipActive,
+                (true, false) => PruneStopPolicy::Graceful,
+                (true, true) => PruneStopPolicy::ForceKill,
+            },
+            teardown: match (run_teardown, force) {
+                (false, _) => PruneTeardownPolicy::Skip,
+                (true, false) => PruneTeardownPolicy::Strict,
+                (true, true) => PruneTeardownPolicy::IgnoreFailure,
+            },
+        };
+        if apply {
+            Self::Apply(policy)
+        } else {
+            Self::DryRun(policy)
+        }
+    }
+
+    pub fn is_dry_run(self) -> bool {
+        matches!(self, Self::DryRun(_))
+    }
+
+    pub fn policy(self) -> PrunePolicy {
+        match self {
+            Self::DryRun(policy) | Self::Apply(policy) => policy,
+        }
+    }
+
+    pub fn stop_policy(self) -> PruneStopPolicy {
+        self.policy().stop
+    }
+
+    pub fn teardown_policy(self) -> PruneTeardownPolicy {
+        self.policy().teardown
+    }
+}
+
 /// Options controlling `prune_worktrees`.
 #[derive(Debug, Clone, Default)]
 pub struct PruneOptions {
     pub base_override: Option<String>,
-    pub apply: bool,
-    pub stop: bool,
-    pub run_teardown: bool,
-    pub force: bool,
+    pub mode: PruneMode,
     pub ttl_hours: Option<u64>,
     pub no_gh: bool,
     pub delete_branch: bool,
+}
+
+/// Outcome action recorded for one worktree in [`PruneReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneAction {
+    Skipped,
+    WouldPrune,
+    Pruned,
+    Error,
+}
+
+impl PruneAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::WouldPrune => "would_prune",
+            Self::Pruned => "pruned",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "skipped" => Some(Self::Skipped),
+            "would_prune" => Some(Self::WouldPrune),
+            "pruned" => Some(Self::Pruned),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for PruneAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
 }
 
 /// Per-worktree outcome from `prune_worktrees`.
@@ -140,7 +287,7 @@ pub struct PruneItem {
     pub name: String,
     pub path: PathBuf,
     pub branch: Option<String>,
-    pub action: String,
+    pub action: PruneAction,
     pub reasons: Vec<String>,
     pub disk_bytes: u64,
     pub trash_id: Option<String>,
@@ -178,6 +325,43 @@ pub struct RestoreReport {
     pub port_slot: u32,
 }
 
+/// Outcome action recorded for one trash entry in [`GcReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GcAction {
+    Kept,
+    WouldRemove,
+    Removed,
+    Error,
+}
+
+impl GcAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::WouldRemove => "would_remove",
+            Self::Removed => "removed",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "kept" => Some(Self::Kept),
+            "would_remove" => Some(Self::WouldRemove),
+            "removed" => Some(Self::Removed),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for GcAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
 /// Per-entry outcome from `gc_trash`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcItem {
@@ -185,7 +369,7 @@ pub struct GcItem {
     pub worktree_name: String,
     pub trash_dir: PathBuf,
     pub disk_bytes: u64,
-    pub action: String,
+    pub action: GcAction,
     pub expired: bool,
     #[serde(default)]
     pub error: Option<String>,
@@ -599,7 +783,7 @@ fn recheck_worktree_before_move(
 }
 
 /// Safely move clean, merged, idle worktrees into the 24h trash directory (or
-/// dry-run report what would be pruned when `opts.apply` is `false`).
+/// dry-run report what would be pruned when `opts.mode` is [`PruneMode::DryRun`]).
 pub fn prune_worktrees(repo_hint: &Path, opts: &PruneOptions) -> Result<PruneReport> {
     let caller_cwd = current_dir_canonical();
     prune_worktrees_with_cwd(repo_hint, opts, caller_cwd.as_deref())
@@ -625,12 +809,13 @@ fn prune_worktrees_with_cwd(
         );
     }
 
+    let policy = opts.mode.policy();
     let mut report = PruneReport {
-        dry_run: !opts.apply,
+        dry_run: opts.mode.is_dry_run(),
         base_ref: repo.base_ref.clone(),
         ttl_hours,
         configured_teardown: cfg.teardown.clone(),
-        teardown_enabled: opts.run_teardown,
+        teardown_enabled: policy.teardown.is_enabled(),
         pruned_count: 0,
         would_prune_count: 0,
         skipped_count: 0,
@@ -664,7 +849,7 @@ fn prune_worktrees_with_cwd(
             wt.git_op_in_progress,
             &wt.processes,
             caller_cwd,
-            opts.stop,
+            policy.stop.allows_stop(),
         );
 
         if !eligible {
@@ -673,7 +858,7 @@ fn prune_worktrees_with_cwd(
                 name: wt.name,
                 path: wt.path,
                 branch: wt.branch,
-                action: "skipped".into(),
+                action: PruneAction::Skipped,
                 reasons,
                 disk_bytes: wt.disk_bytes,
                 trash_id: None,
@@ -684,23 +869,26 @@ fn prune_worktrees_with_cwd(
             continue;
         }
 
-        if !opts.apply {
-            report.would_prune_count += 1;
-            report.reclaimable_bytes = report.reclaimable_bytes.saturating_add(wt.disk_bytes);
-            report.items.push(PruneItem {
-                name: wt.name,
-                path: wt.path,
-                branch: wt.branch,
-                action: "would_prune".into(),
-                reasons: vec![wt.merge_state.label()],
-                disk_bytes: wt.disk_bytes,
-                trash_id: None,
-                trash_dir: None,
-                stop_report: None,
-                error: None,
-            });
-            continue;
-        }
+        let apply_policy = match opts.mode {
+            PruneMode::DryRun(_) => {
+                report.would_prune_count += 1;
+                report.reclaimable_bytes = report.reclaimable_bytes.saturating_add(wt.disk_bytes);
+                report.items.push(PruneItem {
+                    name: wt.name,
+                    path: wt.path,
+                    branch: wt.branch,
+                    action: PruneAction::WouldPrune,
+                    reasons: vec![wt.merge_state.label()],
+                    disk_bytes: wt.disk_bytes,
+                    trash_id: None,
+                    trash_dir: None,
+                    stop_report: None,
+                    error: None,
+                });
+                continue;
+            }
+            PruneMode::Apply(apply_policy) => apply_policy,
+        };
 
         let env_pairs = WorktreeEnv {
             worktree_id: wt.worktree_id.clone(),
@@ -717,10 +905,15 @@ fn prune_worktrees_with_cwd(
 
         // Step 1: Run optional `[worktree].teardown` hook ONLY when explicitly opted in
         // via `--run-teardown` (WITHOUT sending SIGTERM/SIGKILL).
-        if opts.run_teardown
+        if apply_policy.teardown.is_enabled()
             && let Some(ref teardown) = cfg.teardown
         {
-            match run_teardown_hook(&wt.path, teardown, &env_pairs, opts.force) {
+            match run_teardown_hook(
+                &wt.path,
+                teardown,
+                &env_pairs,
+                apply_policy.teardown.ignore_failure(),
+            ) {
                 Ok(exit_code) => {
                     stop_report = Some(StopReport {
                         teardown_ran: exit_code.is_some(),
@@ -734,7 +927,7 @@ fn prune_worktrees_with_cwd(
                         name: wt.name,
                         path: wt.path,
                         branch: wt.branch,
-                        action: "error".into(),
+                        action: PruneAction::Error,
                         reasons: vec!["teardown_failed".into()],
                         disk_bytes: wt.disk_bytes,
                         trash_id: None,
@@ -747,9 +940,13 @@ fn prune_worktrees_with_cwd(
             }
         }
 
-        // Step 2: ONLY send SIGTERM/SIGKILL when `opts.stop` is explicitly enabled.
-        if opts.stop {
-            match terminate_worktree_processes(&wt.path, &active_paths, opts.force) {
+        // Step 2: ONLY send SIGTERM/SIGKILL when process-stop is explicitly enabled.
+        if apply_policy.stop.allows_stop() {
+            match terminate_worktree_processes(
+                &wt.path,
+                &active_paths,
+                apply_policy.stop.force_kill(),
+            ) {
                 Ok(mut sr) => {
                     if let Some(prev) = stop_report.take() {
                         sr.teardown_ran = prev.teardown_ran;
@@ -764,7 +961,7 @@ fn prune_worktrees_with_cwd(
                                 name: wt.name,
                                 path: wt.path,
                                 branch: wt.branch,
-                                action: "skipped".into(),
+                                action: PruneAction::Skipped,
                                 reasons: vec![format!(
                                     "external_open_fd({})",
                                     sr.external_fd_pids.len()
@@ -781,7 +978,7 @@ fn prune_worktrees_with_cwd(
                                 name: wt.name,
                                 path: wt.path,
                                 branch: wt.branch,
-                                action: "error".into(),
+                                action: PruneAction::Error,
                                 reasons: vec!["processes_survived_sigterm".into()],
                                 disk_bytes: wt.disk_bytes,
                                 trash_id: None,
@@ -803,7 +1000,7 @@ fn prune_worktrees_with_cwd(
                         name: wt.name,
                         path: wt.path,
                         branch: wt.branch,
-                        action: "error".into(),
+                        action: PruneAction::Error,
                         reasons: vec!["stop_failed".into()],
                         disk_bytes: wt.disk_bytes,
                         trash_id: None,
@@ -824,7 +1021,7 @@ fn prune_worktrees_with_cwd(
                 name: wt.name,
                 path: wt.path,
                 branch: wt.branch,
-                action: "skipped".into(),
+                action: PruneAction::Skipped,
                 reasons: vec![skip_reason],
                 disk_bytes: wt.disk_bytes,
                 trash_id: None,
@@ -843,7 +1040,7 @@ fn prune_worktrees_with_cwd(
                     name: wt.name,
                     path: wt.path,
                     branch: wt.branch,
-                    action: "pruned".into(),
+                    action: PruneAction::Pruned,
                     reasons: vec![wt.merge_state.label()],
                     disk_bytes: wt.disk_bytes,
                     trash_id: Some(entry.id),
@@ -858,7 +1055,7 @@ fn prune_worktrees_with_cwd(
                     name: wt.name,
                     path: wt.path,
                     branch: wt.branch,
-                    action: "error".into(),
+                    action: PruneAction::Error,
                     reasons: vec!["trash_failed".into()],
                     disk_bytes: wt.disk_bytes,
                     trash_id: None,
@@ -1143,7 +1340,7 @@ pub fn gc_trash(
                 worktree_name: entry.worktree_name.clone(),
                 trash_dir: entry.trash_dir.clone(),
                 disk_bytes: entry.disk_bytes,
-                action: "kept".into(),
+                action: GcAction::Kept,
                 expired: false,
                 error: None,
             });
@@ -1159,7 +1356,7 @@ pub fn gc_trash(
                 worktree_name: entry.worktree_name.clone(),
                 trash_dir: entry.trash_dir.clone(),
                 disk_bytes: entry.disk_bytes,
-                action: "would_remove".into(),
+                action: GcAction::WouldRemove,
                 expired: true,
                 error: None,
             });
@@ -1181,7 +1378,7 @@ pub fn gc_trash(
                     worktree_name: entry.worktree_name.clone(),
                     trash_dir: entry.trash_dir.clone(),
                     disk_bytes: entry.disk_bytes,
-                    action: "error".into(),
+                    action: GcAction::Error,
                     expired: true,
                     error: Some(err.to_string()),
                 });
@@ -1199,7 +1396,7 @@ pub fn gc_trash(
             worktree_name: entry.worktree_name,
             trash_dir: entry.trash_dir,
             disk_bytes: entry.disk_bytes,
-            action: "removed".into(),
+            action: GcAction::Removed,
             expired: true,
             error: None,
         });
@@ -1557,6 +1754,10 @@ fn cmd_env(args: &[String]) -> Result<i32> {
 fn cmd_prune(args: &[String]) -> Result<i32> {
     let mut repo_flag = None;
     let mut opts = PruneOptions::default();
+    let mut apply = false;
+    let mut stop = false;
+    let mut run_teardown = false;
+    let mut force = false;
     let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
@@ -1575,11 +1776,11 @@ fn cmd_prune(args: &[String]) -> Result<i32> {
                     .ok_or_else(|| usage_err("--base requires a ref"))?;
                 opts.base_override = Some(validate_base_flag(raw)?);
             }
-            "--apply" => opts.apply = true,
-            "--dry-run" => opts.apply = false,
-            "--stop" => opts.stop = true,
-            "--run-teardown" => opts.run_teardown = true,
-            "--force" => opts.force = true,
+            "--apply" => apply = true,
+            "--dry-run" => apply = false,
+            "--stop" => stop = true,
+            "--run-teardown" => run_teardown = true,
+            "--force" => force = true,
             "--no-gh" => opts.no_gh = true,
             "--delete-branch" => opts.delete_branch = true,
             "--ttl-hours" => {
@@ -1608,6 +1809,7 @@ fn cmd_prune(args: &[String]) -> Result<i32> {
         i += 1;
     }
 
+    opts.mode = PruneMode::from_cli_flags(apply, stop, run_teardown, force);
     let repo_hint = parse_repo_default(repo_flag)?;
     let report = prune_worktrees(&repo_hint, &opts)?;
     if json_out {
@@ -2140,7 +2342,7 @@ mod tests {
         let dry = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: false,
+                mode: PruneMode::default(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2155,7 +2357,7 @@ mod tests {
         let applied = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ttl_hours: Some(24),
                 ..Default::default()
@@ -2234,8 +2436,7 @@ mod tests {
         let skipped = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
-                stop: false,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2260,8 +2461,10 @@ mod tests {
         let stopped = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
-                stop: true,
+                mode: PruneMode::Apply(PrunePolicy {
+                    stop: PruneStopPolicy::Graceful,
+                    teardown: PruneTeardownPolicy::Skip,
+                }),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2312,10 +2515,10 @@ mod tests {
         let report = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
-                stop: false,
-                run_teardown: true,
-                force: true,
+                mode: PruneMode::Apply(PrunePolicy {
+                    stop: PruneStopPolicy::SkipActive,
+                    teardown: PruneTeardownPolicy::IgnoreFailure,
+                }),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2343,7 +2546,7 @@ mod tests {
             "worktree must not be trashed while process lives"
         );
         let item = report.items.iter().find(|i| i.name == "feat-td").unwrap();
-        assert_eq!(item.action, "skipped");
+        assert_eq!(item.action, PruneAction::Skipped);
         assert!(
             item.reasons
                 .iter()
@@ -2381,8 +2584,10 @@ mod tests {
         let report = prune_worktrees_with_cwd(
             &main,
             &PruneOptions {
-                apply: true,
-                stop: true,
+                mode: PruneMode::Apply(PrunePolicy {
+                    stop: PruneStopPolicy::Graceful,
+                    teardown: PruneTeardownPolicy::Skip,
+                }),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2392,7 +2597,7 @@ mod tests {
         assert_eq!(report.pruned_count, 0);
         assert!(wt.is_dir());
         let item = report.items.iter().find(|i| i.name == "feat-cwd").unwrap();
-        assert_eq!(item.action, "skipped");
+        assert_eq!(item.action, PruneAction::Skipped);
         assert!(
             item.reasons.iter().any(|r| r == "caller_inside_worktree"),
             "expected caller_inside_worktree, got {:?}",
@@ -2440,8 +2645,10 @@ mod tests {
         let report = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
-                run_teardown: true,
+                mode: PruneMode::Apply(PrunePolicy {
+                    stop: PruneStopPolicy::SkipActive,
+                    teardown: PruneTeardownPolicy::Strict,
+                }),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2454,7 +2661,7 @@ mod tests {
             .iter()
             .find(|i| i.name == "feat-lock-race")
             .unwrap();
-        assert_eq!(item.action, "skipped");
+        assert_eq!(item.action, PruneAction::Skipped);
         assert!(
             item.reasons.iter().any(|r| r == "locked_before_move"),
             "expected locked_before_move, got {:?}",
@@ -2510,7 +2717,7 @@ mod tests {
         let dry = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: false,
+                mode: PruneMode::default(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2526,7 +2733,7 @@ mod tests {
         let applied = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2559,8 +2766,10 @@ mod tests {
         let opted = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
-                run_teardown: true,
+                mode: PruneMode::Apply(PrunePolicy {
+                    stop: PruneStopPolicy::SkipActive,
+                    teardown: PruneTeardownPolicy::Strict,
+                }),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2600,7 +2809,7 @@ mod tests {
         let report = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2609,7 +2818,7 @@ mod tests {
         assert_eq!(report.pruned_count, 0);
         assert_eq!(report.error_count, 0);
         let item = report.items.iter().find(|i| i.name == "feat-gone").unwrap();
-        assert_eq!(item.action, "skipped");
+        assert_eq!(item.action, PruneAction::Skipped);
         assert!(
             item.reasons.iter().any(|r| r == "prunable_missing"),
             "expected prunable_missing, got {:?}",
@@ -2656,7 +2865,7 @@ mod tests {
         let report = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2668,7 +2877,7 @@ mod tests {
 
         for name in ["feat-rebase", "feat-bisect"] {
             let item = report.items.iter().find(|i| i.name == name).unwrap();
-            assert_eq!(item.action, "skipped");
+            assert_eq!(item.action, PruneAction::Skipped);
             assert!(
                 item.reasons.iter().any(|r| r == "git_op_in_progress"),
                 "expected git_op_in_progress for {name}, got {:?}",
@@ -2722,7 +2931,7 @@ mod tests {
         let pruned = prune_worktrees(
             &bare,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2735,7 +2944,7 @@ mod tests {
         let trash_id = pruned
             .items
             .iter()
-            .find(|i| i.action == "pruned")
+            .find(|i| i.action == PruneAction::Pruned)
             .unwrap()
             .trash_id
             .clone()
@@ -2766,7 +2975,7 @@ mod tests {
         let pruned = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 ..Default::default()
             },
@@ -2943,7 +3152,7 @@ mod tests {
         let report = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
+                mode: PruneMode::safe_apply(),
                 no_gh: true,
                 delete_branch: true,
                 ..Default::default()
@@ -3023,9 +3232,10 @@ mod tests {
         let report = prune_worktrees(
             &main,
             &PruneOptions {
-                apply: true,
-                stop: true,
-                force: true,
+                mode: PruneMode::Apply(PrunePolicy {
+                    stop: PruneStopPolicy::ForceKill,
+                    teardown: PruneTeardownPolicy::Skip,
+                }),
                 no_gh: true,
                 ..Default::default()
             },
@@ -3047,7 +3257,7 @@ mod tests {
             .iter()
             .find(|i| i.name == "feat-extfd")
             .unwrap();
-        assert_eq!(item.action, "skipped");
+        assert_eq!(item.action, PruneAction::Skipped);
         assert!(
             item.reasons
                 .iter()
@@ -3174,5 +3384,81 @@ mod tests {
         assert!(wt_path.join("precious.txt").is_file());
         assert!(!entry_dir.exists());
         assert!(load_trash_index(&common_dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_mode_and_action_enums_round_trip_and_encode_flags() {
+        assert_eq!(
+            PruneMode::default(),
+            PruneMode::DryRun(PrunePolicy {
+                stop: PruneStopPolicy::SkipActive,
+                teardown: PruneTeardownPolicy::Skip,
+            })
+        );
+        assert!(PruneMode::default().is_dry_run());
+        assert!(!PruneMode::safe_apply().is_dry_run());
+        assert!(!PruneMode::safe_apply().stop_policy().allows_stop());
+        assert!(!PruneMode::safe_apply().teardown_policy().is_enabled());
+
+        let m_teardown_force = PruneMode::from_cli_flags(true, false, true, true);
+        assert_eq!(
+            m_teardown_force,
+            PruneMode::Apply(PrunePolicy {
+                stop: PruneStopPolicy::SkipActive,
+                teardown: PruneTeardownPolicy::IgnoreFailure,
+            })
+        );
+        assert!(!m_teardown_force.stop_policy().allows_stop());
+        assert!(!m_teardown_force.stop_policy().force_kill());
+        assert!(m_teardown_force.teardown_policy().ignore_failure());
+
+        let m_stop_force = PruneMode::from_cli_flags(true, true, false, true);
+        assert_eq!(
+            m_stop_force,
+            PruneMode::Apply(PrunePolicy {
+                stop: PruneStopPolicy::ForceKill,
+                teardown: PruneTeardownPolicy::Skip,
+            })
+        );
+        assert!(m_stop_force.stop_policy().force_kill());
+        assert!(!m_stop_force.teardown_policy().is_enabled());
+
+        for (raw, expected) in [
+            ("skipped", PruneAction::Skipped),
+            ("would_prune", PruneAction::WouldPrune),
+            ("pruned", PruneAction::Pruned),
+            ("error", PruneAction::Error),
+        ] {
+            assert_eq!(PruneAction::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<PruneAction>(&encoded).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(PruneAction::parse("deleted"), None);
+        assert!(serde_json::from_str::<PruneAction>("\"deleted\"").is_err());
+
+        for (raw, expected) in [
+            ("kept", GcAction::Kept),
+            ("would_remove", GcAction::WouldRemove),
+            ("removed", GcAction::Removed),
+            ("error", GcAction::Error),
+        ] {
+            assert_eq!(GcAction::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<GcAction>(&encoded).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(GcAction::parse("purged"), None);
+        assert!(serde_json::from_str::<GcAction>("\"purged\"").is_err());
     }
 }

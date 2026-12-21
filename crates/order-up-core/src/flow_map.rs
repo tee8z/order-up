@@ -12,7 +12,7 @@ use crate::config::{Limits, ProjectRegistry, TargetProfile};
 use crate::format_epoch_seconds;
 use crate::format_utc_seconds;
 use crate::kinds::{owns_stages_lenient, station_type, KindDefinition};
-use crate::model::{AmendmentRow, RunRow, VerifierVerdict};
+use crate::model::{AmendmentRow, OrderState, RunRow, VerifierVerdict};
 use crate::offers::DescribedOffer;
 use crate::stations::{OrderStatus, StationStatus};
 use crate::workstreams::{self, current_runs, is_implementation, truncate_chars, TransitionStep};
@@ -372,7 +372,7 @@ pub fn waits_on_owner(marks: Option<&OrderMarks>) -> bool {
     let Some(status) = marks.and_then(|m| m.status.as_ref()) else {
         return false;
     };
-    if status.order.state != "open" {
+    if status.order.state != OrderState::Open {
         return false;
     }
     let Some(ref current) = status.current else {

@@ -9,23 +9,125 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Valid reviewer efficiency ratings.
-pub const EFFICIENCY_RATINGS: &[&str] = &["efficient", "moderate", "wasteful", "unknown"];
+/// Reviewer advisory efficiency rating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EfficiencyRating {
+    Efficient,
+    Moderate,
+    Wasteful,
+    Unknown,
+}
 
-/// Valid reviewer efficiency suggestion categories.
-pub const EFFICIENCY_CATEGORIES: &[&str] = &[
-    "prompt",
-    "agents_md",
-    "skill",
-    "tool_output",
-    "model_tier",
-    "verifier_gate",
-    "repo_structure",
-    "workflow",
-];
+impl EfficiencyRating {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Efficient => "efficient",
+            Self::Moderate => "moderate",
+            Self::Wasteful => "wasteful",
+            Self::Unknown => "unknown",
+        }
+    }
 
-/// Valid reviewer efficiency suggestion impact tiers.
-pub const EFFICIENCY_IMPACTS: &[&str] = &["high", "medium", "low"];
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "efficient" => Some(Self::Efficient),
+            "moderate" => Some(Self::Moderate),
+            "wasteful" => Some(Self::Wasteful),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EfficiencyRating {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reviewer advisory efficiency suggestion category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EfficiencyCategory {
+    Prompt,
+    AgentsMd,
+    Skill,
+    ToolOutput,
+    ModelTier,
+    VerifierGate,
+    RepoStructure,
+    Workflow,
+}
+
+impl EfficiencyCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::AgentsMd => "agents_md",
+            Self::Skill => "skill",
+            Self::ToolOutput => "tool_output",
+            Self::ModelTier => "model_tier",
+            Self::VerifierGate => "verifier_gate",
+            Self::RepoStructure => "repo_structure",
+            Self::Workflow => "workflow",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "prompt" => Some(Self::Prompt),
+            "agents_md" => Some(Self::AgentsMd),
+            "skill" => Some(Self::Skill),
+            "tool_output" => Some(Self::ToolOutput),
+            "model_tier" => Some(Self::ModelTier),
+            "verifier_gate" => Some(Self::VerifierGate),
+            "repo_structure" => Some(Self::RepoStructure),
+            "workflow" => Some(Self::Workflow),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EfficiencyCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reviewer advisory efficiency suggestion impact tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EfficiencyImpact {
+    High,
+    Medium,
+    Low,
+}
+
+impl EfficiencyImpact {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "high" => Some(Self::High),
+            "medium" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EfficiencyImpact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Token and USD cost counters reported by a provider session (`paseo agent inspect`
 /// `LastUsage` and/or `paseo agent logs` usage events).
@@ -187,7 +289,7 @@ pub struct SessionUsageRecord {
     pub insertions: u64,
     pub deletions: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub efficiency_rating: Option<String>,
+    pub efficiency_rating: Option<EfficiencyRating>,
     pub efficiency_suggestions: u64,
     pub created_at: String,
 }
@@ -203,7 +305,7 @@ pub struct SessionUsageSummary {
     pub total_tokens: u64,
     pub cost_usd: f64,
     pub efficiency_suggestions: u64,
-    pub by_rating: BTreeMap<String, u64>,
+    pub by_rating: BTreeMap<EfficiencyRating, u64>,
 }
 
 /// Inputs for rendering the bounded advisory execution & token cost summary passed
@@ -459,5 +561,68 @@ mod tests {
         assert!(text.contains("calls=28, errors=4, repeated_file_reads=3"));
         assert!(text.contains("5 files (+120 / -18 lines)"));
         assert!(text.contains("`crates/order-up-controller/src/pipeline.rs`(4)"));
+    }
+
+    #[test]
+    fn efficiency_enums_parse_format_and_round_trip_json() {
+        for (raw, expected) in [
+            ("efficient", EfficiencyRating::Efficient),
+            ("moderate", EfficiencyRating::Moderate),
+            ("wasteful", EfficiencyRating::Wasteful),
+            ("unknown", EfficiencyRating::Unknown),
+        ] {
+            assert_eq!(EfficiencyRating::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<EfficiencyRating>(&json).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(EfficiencyRating::parse("terrible"), None);
+        assert!(serde_json::from_str::<EfficiencyRating>("\"terrible\"").is_err());
+
+        for (raw, expected) in [
+            ("prompt", EfficiencyCategory::Prompt),
+            ("agents_md", EfficiencyCategory::AgentsMd),
+            ("skill", EfficiencyCategory::Skill),
+            ("tool_output", EfficiencyCategory::ToolOutput),
+            ("model_tier", EfficiencyCategory::ModelTier),
+            ("verifier_gate", EfficiencyCategory::VerifierGate),
+            ("repo_structure", EfficiencyCategory::RepoStructure),
+            ("workflow", EfficiencyCategory::Workflow),
+        ] {
+            assert_eq!(EfficiencyCategory::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<EfficiencyCategory>(&json).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(EfficiencyCategory::parse("unknown_cat"), None);
+        assert!(serde_json::from_str::<EfficiencyCategory>("\"unknown_cat\"").is_err());
+
+        for (raw, expected) in [
+            ("high", EfficiencyImpact::High),
+            ("medium", EfficiencyImpact::Medium),
+            ("low", EfficiencyImpact::Low),
+        ] {
+            assert_eq!(EfficiencyImpact::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<EfficiencyImpact>(&json).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(EfficiencyImpact::parse("critical"), None);
+        assert!(serde_json::from_str::<EfficiencyImpact>("\"critical\"").is_err());
     }
 }

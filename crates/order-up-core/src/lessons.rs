@@ -70,6 +70,134 @@ const MAX_SAMPLES_PER_REPEAT_RULE: usize = 3;
 const MAX_SUMMARY_CHARS: usize = 280;
 const TRUNCATION_NOTICE: &str = "\n_(Truncated to fit consolidation brief byte budget.)_\n";
 
+/// Origin of a structured work lesson (`work_lessons.source_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonSourceKind {
+    ReviewFinding,
+    GateRetry,
+    PrComment,
+    OwnerDecision,
+}
+
+impl LessonSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReviewFinding => "review_finding",
+            Self::GateRetry => "gate_retry",
+            Self::PrComment => "pr_comment",
+            Self::OwnerDecision => "owner_decision",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "review_finding" => Some(Self::ReviewFinding),
+            "gate_retry" => Some(Self::GateRetry),
+            "pr_comment" => Some(Self::PrComment),
+            "owner_decision" => Some(Self::OwnerDecision),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for LessonSourceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Explicitness tier of a structured work lesson (`work_lessons.explicitness`),
+/// ordered by consolidation priority (`Instructed` > `Stated` > `Observed` > `Inferred`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonExplicitness {
+    Instructed,
+    Stated,
+    Observed,
+    Inferred,
+}
+
+impl LessonExplicitness {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Instructed => "instructed",
+            Self::Stated => "stated",
+            Self::Observed => "observed",
+            Self::Inferred => "inferred",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "instructed" => Some(Self::Instructed),
+            "stated" => Some(Self::Stated),
+            "observed" => Some(Self::Observed),
+            "inferred" => Some(Self::Inferred),
+            _ => None,
+        }
+    }
+
+    /// Priority rank used to order consolidation lessons
+    /// (`instructed` > `stated` > `observed` > `inferred`).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Instructed => 0,
+            Self::Stated => 1,
+            Self::Observed => 2,
+            Self::Inferred => 3,
+        }
+    }
+}
+
+impl std::fmt::Display for LessonExplicitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Scope of a structured work lesson (`work_lessons.scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonScope {
+    Repo,
+    Area,
+    OwnerProfile,
+}
+
+impl LessonScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Area => "area",
+            Self::OwnerProfile => "owner_profile",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "repo" => Some(Self::Repo),
+            "area" => Some(Self::Area),
+            "owner_profile" => Some(Self::OwnerProfile),
+            _ => None,
+        }
+    }
+
+    pub fn is_owner_profile(self) -> bool {
+        matches!(self, Self::OwnerProfile)
+    }
+
+    pub fn is_shared_repo_scope(self) -> bool {
+        matches!(self, Self::Repo | Self::Area)
+    }
+}
+
+impl std::fmt::Display for LessonScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured work lesson persisted in `work_lessons`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkLesson {
@@ -83,9 +211,9 @@ pub struct WorkLesson {
     pub issue_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
-    pub source_kind: String,
-    pub explicitness: String,
-    pub scope: String,
+    pub source_kind: LessonSourceKind,
+    pub explicitness: LessonExplicitness,
+    pub scope: LessonScope,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_ref: Option<String>,
     pub repeat_violation: bool,
@@ -158,14 +286,8 @@ pub fn is_efficiency_lesson(lesson: &WorkLesson) -> bool {
 
 /// Explicitness priority rank used to order consolidation lessons
 /// (`instructed` > `stated` > `observed` > `inferred`).
-pub fn explicitness_rank(explicitness: &str) -> u8 {
-    match explicitness.trim() {
-        "instructed" => 0,
-        "stated" => 1,
-        "observed" => 2,
-        "inferred" => 3,
-        _ => 4,
-    }
+pub fn explicitness_rank(explicitness: LessonExplicitness) -> u8 {
+    explicitness.rank()
 }
 
 /// Extracts `inputs.kind` from a serialized `runs.task_spec` JSON payload.
@@ -384,8 +506,8 @@ pub fn build_consolidation_brief_with_budget(
         })
         .collect();
     unconsolidated.sort_by(|a, b| {
-        explicitness_rank(&a.explicitness)
-            .cmp(&explicitness_rank(&b.explicitness))
+        explicitness_rank(a.explicitness)
+            .cmp(&explicitness_rank(b.explicitness))
             .then_with(|| Reverse(&a.created_at).cmp(&Reverse(&b.created_at)))
             .then_with(|| Reverse(&a.id).cmp(&Reverse(&b.id)))
     });
@@ -405,7 +527,7 @@ pub fn build_consolidation_brief_with_budget(
         .collect();
     let mut repeat_groups_map: BTreeMap<String, Vec<&WorkLesson>> = BTreeMap::new();
     for lesson in &pool {
-        if lesson.scope == "owner_profile" || !lesson.repeat_violation {
+        if lesson.scope.is_owner_profile() || !lesson.repeat_violation {
             continue;
         }
         if let Some(rule) = lesson
@@ -443,7 +565,7 @@ pub fn build_consolidation_brief_with_budget(
     let det_candidates: Vec<&WorkLesson> = pool
         .iter()
         .copied()
-        .filter(|l| l.deterministic_check_candidate && l.scope != "owner_profile")
+        .filter(|l| l.deterministic_check_candidate && !l.scope.is_owner_profile())
         .collect();
     let det_ids: BTreeSet<&str> = det_candidates.iter().map(|l| l.id.as_str()).collect();
 
@@ -452,7 +574,7 @@ pub fn build_consolidation_brief_with_budget(
         .iter()
         .copied()
         .filter(|l| {
-            l.scope != "owner_profile"
+            !l.scope.is_owner_profile()
                 && !det_ids.contains(l.id.as_str())
                 && !grouped_repeat_ids.contains(l.id.as_str())
                 && is_efficiency_lesson(l)
@@ -465,7 +587,7 @@ pub fn build_consolidation_brief_with_budget(
         .iter()
         .copied()
         .filter(|l| {
-            l.scope != "owner_profile"
+            !l.scope.is_owner_profile()
                 && !det_ids.contains(l.id.as_str())
                 && !grouped_repeat_ids.contains(l.id.as_str())
                 && !eff_ids.contains(l.id.as_str())
@@ -476,7 +598,7 @@ pub fn build_consolidation_brief_with_budget(
     let owner_profile_lessons: Vec<&WorkLesson> = pool
         .iter()
         .copied()
-        .filter(|l| l.scope == "owner_profile")
+        .filter(|l| l.scope.is_owner_profile())
         .collect();
 
     let mut md = String::new();
@@ -741,9 +863,9 @@ fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
 fn format_lesson_detail(lesson: &WorkLesson) -> String {
     let mut out = format!(
         "[{} | {} | {}]",
-        sanitize_inline(&lesson.explicitness, 32),
-        sanitize_inline(&lesson.source_kind, 32),
-        sanitize_inline(&lesson.scope, 32),
+        lesson.explicitness.as_str(),
+        lesson.source_kind.as_str(),
+        lesson.scope.as_str(),
     );
     if let Some(ref path) = lesson.file_path {
         let p = sanitize_inline(path, 160);
@@ -760,7 +882,7 @@ fn format_lesson_detail(lesson: &WorkLesson) -> String {
     if lesson.repeat_violation {
         out.push_str(" [repeat]");
     }
-    if lesson.deterministic_check_candidate && lesson.scope == "owner_profile" {
+    if lesson.deterministic_check_candidate && lesson.scope.is_owner_profile() {
         out.push_str(" [deterministic-candidate]");
     }
     let body = sanitize_inline(&lesson.summary, MAX_SUMMARY_CHARS);
@@ -815,9 +937,9 @@ mod tests {
             attempt: Some(1),
             issue_ref: Some("LAB-120".to_owned()),
             pr_url: None,
-            source_kind: source_kind.to_owned(),
-            explicitness: explicitness.to_owned(),
-            scope: scope.to_owned(),
+            source_kind: LessonSourceKind::parse(source_kind).expect("valid source_kind"),
+            explicitness: LessonExplicitness::parse(explicitness).expect("valid explicitness"),
+            scope: LessonScope::parse(scope).expect("valid scope"),
             rule_ref: rule_ref.map(ToOwned::to_owned),
             repeat_violation,
             deterministic_check_candidate,
@@ -826,6 +948,69 @@ mod tests {
             created_at: created_at.to_owned(),
             consolidated_at: None,
         }
+    }
+
+    #[test]
+    fn lesson_enums_parse_format_rank_and_round_trip_json() {
+        for (raw, expected) in [
+            ("review_finding", LessonSourceKind::ReviewFinding),
+            ("gate_retry", LessonSourceKind::GateRetry),
+            ("pr_comment", LessonSourceKind::PrComment),
+            ("owner_decision", LessonSourceKind::OwnerDecision),
+        ] {
+            assert_eq!(LessonSourceKind::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<LessonSourceKind>(&json).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(LessonSourceKind::parse("bogus"), None);
+        assert!(serde_json::from_str::<LessonSourceKind>("\"bogus\"").is_err());
+
+        for (raw, expected, rank) in [
+            ("instructed", LessonExplicitness::Instructed, 0),
+            ("stated", LessonExplicitness::Stated, 1),
+            ("observed", LessonExplicitness::Observed, 2),
+            ("inferred", LessonExplicitness::Inferred, 3),
+        ] {
+            assert_eq!(LessonExplicitness::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            assert_eq!(expected.rank(), rank);
+            assert_eq!(explicitness_rank(expected), rank);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<LessonExplicitness>(&json).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(LessonExplicitness::parse("guessed"), None);
+        assert!(serde_json::from_str::<LessonExplicitness>("\"guessed\"").is_err());
+
+        for (raw, expected, is_owner) in [
+            ("repo", LessonScope::Repo, false),
+            ("area", LessonScope::Area, false),
+            ("owner_profile", LessonScope::OwnerProfile, true),
+        ] {
+            assert_eq!(LessonScope::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            assert_eq!(expected.is_owner_profile(), is_owner);
+            assert_eq!(expected.is_shared_repo_scope(), !is_owner);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<LessonScope>(&json).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(LessonScope::parse("global"), None);
+        assert!(serde_json::from_str::<LessonScope>("\"global\"").is_err());
     }
 
     #[test]
@@ -845,7 +1030,7 @@ mod tests {
         let second = WorkLesson {
             id: "b".into(),
             run_id: Some("run-2".into()),
-            scope: "repo".into(),
+            scope: LessonScope::Repo,
             ..first.clone()
         };
         let rejected = [
@@ -863,15 +1048,15 @@ mod tests {
                 ..second.clone()
             },
             WorkLesson {
-                scope: "owner_profile".into(),
+                scope: LessonScope::OwnerProfile,
                 ..second.clone()
             },
             WorkLesson {
-                source_kind: "owner_decision".into(),
+                source_kind: LessonSourceKind::OwnerDecision,
                 ..second.clone()
             },
             WorkLesson {
-                explicitness: "inferred".into(),
+                explicitness: LessonExplicitness::Inferred,
                 ..second.clone()
             },
             WorkLesson {

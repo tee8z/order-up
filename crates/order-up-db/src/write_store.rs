@@ -21,7 +21,7 @@ use order_up_core::amendments::{
 };
 use order_up_core::format_utc_seconds;
 use order_up_core::kinds::{KindDefinition, RouteEntry, StationDef};
-use order_up_core::model::{SplitReceiptRow, SPLIT_OPEN};
+use order_up_core::model::{OrderState, SplitReceiptRow, SPLIT_OPEN};
 use order_up_core::offers::propose_version;
 use order_up_core::stations::{soft_rows, OrderStatus, StationStatus};
 use order_up_core::{OrderUpError, Result};
@@ -380,7 +380,7 @@ impl OrderUpWriteStore {
         let Some(order) = self.read.order(conn, order_id).await? else {
             return Err(OrderUpError::NotFound("Order not found".to_owned()));
         };
-        if order.state != "open" || to_version <= order.kind_version {
+        if order.state != OrderState::Open || to_version <= order.kind_version {
             return Ok(false);
         }
         let kind_rec = self
@@ -488,7 +488,7 @@ impl OrderUpWriteStore {
             RecordEntry::Produced => format!("Evidence recorded for {}.", validated.station_name),
             RecordEntry::Note => format!("Note recorded on {}.", validated.station_name),
         };
-        if settled.order.state == "done" {
+        if settled.order.state == OrderState::Done {
             message.push_str(" Every station is done or skipped, so the order is complete.");
         } else if validated.entry == RecordEntry::Produced && !done {
             message.push_str(" The station is not done yet.");
@@ -803,7 +803,7 @@ impl OrderUpWriteStore {
             .await?;
 
         let mut message = format!("{} The route is at revision {next_rev}.", plan.message);
-        if settled.order.state == "done" {
+        if settled.order.state == OrderState::Done {
             message.push_str(" Every station is done or skipped, so the order is complete.");
         }
 
@@ -1474,7 +1474,7 @@ impl OrderUpWriteStore {
                 wrote_any = true;
             }
         }
-        if status.complete && status.order.state == "open" {
+        if status.complete && status.order.state == OrderState::Open {
             let completed = sqlx::query(
                 "UPDATE orders SET state = 'done', updated = ? WHERE id = ? AND state = 'open'",
             )

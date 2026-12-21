@@ -19,7 +19,9 @@ use order_up_core::digest::{
     FleetThroughputSummary, FLEET_SCHEMA_VERSION,
 };
 use order_up_core::format_utc_seconds;
-use order_up_core::test_health::{summarize_test_health, TestHealthReport, TestOutcomeObservation};
+use order_up_core::test_health::{
+    summarize_test_health, TestHealthReport, TestOutcome, TestOutcomeObservation,
+};
 use time::{Duration, OffsetDateTime};
 
 use crate::config::DeveloperDirectory;
@@ -1662,11 +1664,17 @@ impl FleetWarehouse {
                 .query(params_from_iter(to_binds.iter()))
                 .map_err(anyhow::Error::from)?;
             while let Some(row) = rows.next().map_err(anyhow::Error::from)? {
+                let outcome_raw: String = row.get(3).map_err(anyhow::Error::from)?;
+                let Some(outcome) = TestOutcome::parse(&outcome_raw) else {
+                    return Err(AnalyticsError::Internal(anyhow::anyhow!(
+                        "Unknown stored test outcome in warehouse: {outcome_raw}"
+                    )));
+                };
                 observations.push(TestOutcomeObservation {
                     repository: row.get(0).map_err(anyhow::Error::from)?,
                     test_name: row.get(1).map_err(anyhow::Error::from)?,
                     source: row.get(2).map_err(anyhow::Error::from)?,
-                    outcome: row.get(3).map_err(anyhow::Error::from)?,
+                    outcome,
                     head: row.get(4).ok(),
                     branch: row.get(5).ok(),
                     run_id: row.get(6).ok(),

@@ -3216,7 +3216,7 @@ impl ControllerStore {
         let Some(order) = self.read.order(conn, order_id).await? else {
             return Ok((0, false));
         };
-        if order.state != "open" {
+        if order.state != order_up_core::model::OrderState::Open {
             return Ok((0, false));
         }
         let (status, _, _) =
@@ -5380,30 +5380,23 @@ impl ControllerStore {
                 "work lesson target_id must not be empty".to_owned(),
             ));
         }
-        if !matches!(
-            req.source_kind.as_str(),
-            "review_finding" | "gate_retry" | "pr_comment" | "owner_decision"
-        ) {
-            return Err(OrderUpError::InvalidInput(format!(
-                "invalid work lesson source_kind `{}`",
-                req.source_kind
-            )));
-        }
-        if !matches!(
-            req.explicitness.as_str(),
-            "instructed" | "stated" | "observed" | "inferred"
-        ) {
-            return Err(OrderUpError::InvalidInput(format!(
-                "invalid work lesson explicitness `{}`",
-                req.explicitness
-            )));
-        }
-        if !matches!(req.scope.as_str(), "repo" | "area" | "owner_profile") {
-            return Err(OrderUpError::InvalidInput(format!(
-                "invalid work lesson scope `{}`",
-                req.scope
-            )));
-        }
+        let source_kind = order_up_core::lessons::LessonSourceKind::parse(&req.source_kind)
+            .ok_or_else(|| {
+                OrderUpError::InvalidInput(format!(
+                    "invalid work lesson source_kind `{}`",
+                    req.source_kind
+                ))
+            })?;
+        let explicitness = order_up_core::lessons::LessonExplicitness::parse(&req.explicitness)
+            .ok_or_else(|| {
+                OrderUpError::InvalidInput(format!(
+                    "invalid work lesson explicitness `{}`",
+                    req.explicitness
+                ))
+            })?;
+        let scope = order_up_core::lessons::LessonScope::parse(&req.scope).ok_or_else(|| {
+            OrderUpError::InvalidInput(format!("invalid work lesson scope `{}`", req.scope))
+        })?;
         let summary = req.summary.trim();
         if summary.is_empty() {
             return Err(OrderUpError::InvalidInput(
@@ -5481,9 +5474,9 @@ impl ControllerStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
         )
-        .bind(&req.source_kind)
-        .bind(&req.explicitness)
-        .bind(&req.scope)
+        .bind(source_kind.as_str())
+        .bind(explicitness.as_str())
+        .bind(scope.as_str())
         .bind(rule_ref)
         .bind(i64::from(req.repeat_violation))
         .bind(i64::from(req.deterministic_check_candidate))
@@ -5656,12 +5649,16 @@ impl ControllerStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(r) if !matches!(r, "efficient" | "moderate" | "wasteful" | "unknown") => {
-                return Err(OrderUpError::InvalidInput(format!(
-                    "invalid session usage efficiency_rating `{r}`"
-                )));
-            }
-            other => other,
+            Some(r) => Some(
+                order_up_core::usage::EfficiencyRating::parse(r)
+                    .ok_or_else(|| {
+                        OrderUpError::InvalidInput(format!(
+                            "invalid session usage efficiency_rating `{r}`"
+                        ))
+                    })?
+                    .as_str(),
+            ),
+            None => None,
         };
         let cost_usd = if req.cost_usd.is_finite() && req.cost_usd >= 0.0 {
             req.cost_usd
