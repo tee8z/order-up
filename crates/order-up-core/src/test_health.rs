@@ -5,7 +5,8 @@
 //! `healthy | flaky | broken | unknown` verdicts that agents can query via
 //! `GET /api/v1/tests` and `order-up-tests` before rewriting code.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -215,11 +216,11 @@ pub fn summarize_test_health(
     let query_norm = test_query.map(str::trim).filter(|s| !s.is_empty());
 
     // Group observations by (repo_lower, test_name).
-    let mut grouped: BTreeMap<(String, String), Vec<&TestOutcomeObservation>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(Cow<'_, str>, &str), Vec<&TestOutcomeObservation>> = BTreeMap::new();
     for obs in observations {
-        let repo_lower = obs.repository.to_ascii_lowercase();
+        let repo_lower = to_ascii_lowercase_cow(&obs.repository);
         if let Some(ref want_repo) = repo_norm {
-            if repo_lower != *want_repo {
+            if repo_lower.as_ref() != want_repo.as_str() {
                 continue;
             }
         }
@@ -229,7 +230,7 @@ pub fn summarize_test_health(
             }
         }
         grouped
-            .entry((repo_lower, obs.test_name.clone()))
+            .entry((repo_lower, obs.test_name.as_str()))
             .or_default()
             .push(obs);
     }
@@ -247,9 +248,14 @@ pub fn summarize_test_health(
             }
         }
         grouped
-            .entry((repo_lower.clone(), test_name.clone()))
+            .entry((Cow::Borrowed(repo_lower.as_str()), test_name.as_str()))
             .or_default();
     }
+
+    let open_flakes_by_ref: HashMap<(&str, &str), &str> = open_flake_issues
+        .iter()
+        .map(|((r, t), issue)| ((r.as_str(), t.as_str()), issue.as_str()))
+        .collect();
 
     let mut entries: Vec<TestHealthEntry> = Vec::with_capacity(grouped.len());
     for ((repo_lower, test_name), mut rows) in grouped {
@@ -259,8 +265,8 @@ pub fn summarize_test_health(
         let mut fail_count = 0usize;
         let mut flake_count = 0usize;
         let mut hung_count = 0usize;
-        let mut passed_heads: BTreeSet<String> = BTreeSet::new();
-        let mut failed_heads: BTreeSet<String> = BTreeSet::new();
+        let mut passed_heads: BTreeSet<Cow<'_, str>> = BTreeSet::new();
+        let mut failed_heads: BTreeSet<Cow<'_, str>> = BTreeSet::new();
 
         for row in &rows {
             let key = row
@@ -268,7 +274,7 @@ pub fn summarize_test_health(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .or_else(|| row.branch.as_deref().filter(|s| !s.is_empty()))
-                .map(|s| s.to_ascii_lowercase());
+                .map(to_ascii_lowercase_cow);
             match row.outcome {
                 TestOutcome::Pass => {
                     pass_count += 1;
@@ -297,9 +303,9 @@ pub fn summarize_test_health(
             }
         }
 
-        let open_flake_issue = open_flake_issues
-            .get(&(repo_lower.clone(), test_name.clone()))
-            .cloned();
+        let open_flake_issue = open_flakes_by_ref
+            .get(&(repo_lower.as_ref(), test_name))
+            .map(|&issue| issue.to_owned());
         let same_head_pass_and_fail = !passed_heads.is_disjoint(&failed_heads);
         let distinct_heads_failed = failed_heads.len();
         let failures = fail_count + hung_count;
@@ -344,7 +350,7 @@ pub fn summarize_test_health(
         let latest = rows.first().copied();
         let display_repo = latest
             .map(|r| r.repository.clone())
-            .unwrap_or_else(|| repo_lower.clone());
+            .unwrap_or_else(|| repo_lower.into_owned());
         let last_outcome = latest.map(|r| r.outcome).unwrap_or(TestOutcome::Flaky);
         let last_observed = latest.map(|r| r.observed_at.clone()).unwrap_or_default();
         let last_head = latest.and_then(|r| r.head.clone());
@@ -352,7 +358,7 @@ pub fn summarize_test_health(
 
         entries.push(TestHealthEntry {
             repository: display_repo,
-            test_name,
+            test_name: test_name.to_owned(),
             health_status,
             pass_count,
             fail_count,
@@ -399,9 +405,17 @@ pub fn summarize_test_health(
     }
 }
 
-fn strip_ansi_csi(raw: &str) -> String {
+fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn strip_ansi_csi(raw: &str) -> Cow<'_, str> {
     if !raw.contains('\x1b') {
-        return raw.to_owned();
+        return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -417,7 +431,7 @@ fn strip_ansi_csi(raw: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn parse_libtest_fail(line: &str) -> Option<&str> {
@@ -535,9 +549,11 @@ pub fn extract_failing_tests_from_log(raw_log: &str) -> Vec<String> {
             let trimmed = name.trim();
             if !trimmed.is_empty()
                 && trimmed.len() <= MAX_TEST_NAME_BYTES
-                && seen.insert(trimmed.to_owned())
+                && !seen.contains(trimmed)
             {
-                out.push(trimmed.to_owned());
+                let owned = trimmed.to_owned();
+                seen.insert(owned.clone());
+                out.push(owned);
             }
         }
     }

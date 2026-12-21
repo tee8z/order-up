@@ -147,9 +147,12 @@ const GLOBAL_IMPACT_FILES: &[&str] = &[
 
 fn is_global_impact_path(path: &str) -> bool {
     let trimmed = path.trim_start_matches("./");
-    GLOBAL_IMPACT_FILES
-        .iter()
-        .any(|g| trimmed == *g || trimmed.ends_with(&format!("/{g}")))
+    GLOBAL_IMPACT_FILES.iter().any(|g| {
+        trimmed == *g
+            || trimmed
+                .strip_suffix(*g)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+    })
 }
 
 /// Conservative check for whether a passing independent AI review can be carried

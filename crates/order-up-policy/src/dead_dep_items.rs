@@ -558,7 +558,7 @@ fn parse_hunk_range(spec: &str) -> Option<(usize, usize)> {
 // Rust Lexer (spec-accurate for comments, raw/byte/c strings, lifetimes, raw idents)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokKind {
     Ident,
     Str,
@@ -566,10 +566,10 @@ enum TokKind {
     Punct,
 }
 
-#[derive(Debug, Clone)]
-struct Token {
+#[derive(Debug, Clone, Copy)]
+struct Token<'a> {
     kind: TokKind,
-    text: String,
+    text: &'a str,
     line: usize,
     /// Last 1-based line spanned by this token (differs from `line` for multi-line string literals).
     end_line: usize,
@@ -577,7 +577,7 @@ struct Token {
     is_raw: bool,
 }
 
-impl Token {
+impl Token<'_> {
     fn is_kw(&self, kw: &str) -> bool {
         self.kind == TokKind::Ident && !self.is_raw && self.text == kw
     }
@@ -587,16 +587,16 @@ impl Token {
     }
 
     fn is_trackable_ident(&self) -> bool {
-        self.kind == TokKind::Ident && (self.is_raw || !is_rust_keyword(&self.text))
+        self.kind == TokKind::Ident && (self.is_raw || !is_rust_keyword(self.text))
     }
 }
 
-fn lex_rust(src: &str) -> Vec<Token> {
+fn lex_rust(src: &str) -> Vec<Token<'_>> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(src.len() / 6);
 
     while i < n {
         let b = bytes[i];
@@ -663,7 +663,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
             let end = scan_ident_end(src, start);
             tokens.push(Token {
                 kind: TokKind::Ident,
-                text: src[start..end].to_owned(),
+                text: &src[start..end],
                 line,
                 end_line: line,
                 is_raw: true,
@@ -697,7 +697,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
                 } else {
                     TokKind::Str
                 },
-                text: src[content_start..content_end].to_owned(),
+                text: &src[content_start..content_end],
                 line: start_line,
                 end_line: line,
                 is_raw: false,
@@ -727,7 +727,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
             let end = scan_ident_end(src, i);
             tokens.push(Token {
                 kind: TokKind::Ident,
-                text: src[i..end].to_owned(),
+                text: &src[i..end],
                 line,
                 end_line: line,
                 is_raw: false,
@@ -747,7 +747,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
         if b == b'-' && i + 1 < n && bytes[i + 1] == b'>' {
             tokens.push(Token {
                 kind: TokKind::Punct,
-                text: "->".to_owned(),
+                text: "->",
                 line,
                 end_line: line,
                 is_raw: false,
@@ -758,7 +758,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
         if b == b'=' && i + 1 < n && bytes[i + 1] == b'>' {
             tokens.push(Token {
                 kind: TokKind::Punct,
-                text: "=>".to_owned(),
+                text: "=>",
                 line,
                 end_line: line,
                 is_raw: false,
@@ -769,7 +769,7 @@ fn lex_rust(src: &str) -> Vec<Token> {
         if b == b':' && i + 1 < n && bytes[i + 1] == b':' {
             tokens.push(Token {
                 kind: TokKind::Punct,
-                text: "::".to_owned(),
+                text: "::",
                 line,
                 end_line: line,
                 is_raw: false,
@@ -777,21 +777,24 @@ fn lex_rust(src: &str) -> Vec<Token> {
             i += 2;
             continue;
         }
-        let ch = src[i..].chars().next().unwrap_or(' ');
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        let len = ch.len_utf8();
         tokens.push(Token {
             kind: TokKind::Punct,
-            text: ch.to_string(),
+            text: &src[i..i + len],
             line,
             end_line: line,
             is_raw: false,
         });
-        i += ch.len_utf8();
+        i += len;
     }
 
     tokens
 }
 
-fn try_lex_raw_string(src: &str, bytes: &[u8], i: usize) -> Option<(String, usize, usize)> {
+fn try_lex_raw_string<'a>(src: &'a str, bytes: &[u8], i: usize) -> Option<(&'a str, usize, usize)> {
     let n = bytes.len();
     let r_pos = if bytes[i] == b'r' {
         i
@@ -824,13 +827,12 @@ fn try_lex_raw_string(src: &str, bytes: &[u8], i: usize) -> Option<(String, usiz
                 matched += 1;
             }
             if matched == hashes {
-                let content = src[content_start..j].to_owned();
-                return Some((content, j + 1 + hashes, newlines));
+                return Some((&src[content_start..j], j + 1 + hashes, newlines));
             }
         }
         j += 1;
     }
-    Some((src[content_start..n].to_owned(), n, newlines))
+    Some((&src[content_start..n], n, newlines))
 }
 
 fn is_char_literal_start(src: &str, bytes: &[u8], i: usize) -> bool {
@@ -897,24 +899,36 @@ fn scan_ident_end(src: &str, start: usize) -> usize {
     end
 }
 
-fn build_bracket_pairs(tokens: &[Token]) -> HashMap<usize, usize> {
-    let mut pairs = HashMap::new();
-    let mut stack = Vec::new();
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok.kind != TokKind::Punct {
-            continue;
-        }
-        match tok.text.as_str() {
-            "(" | "[" | "{" => stack.push(idx),
-            ")" | "]" | "}" => {
-                if let Some(open) = stack.pop() {
-                    pairs.insert(open, idx);
-                }
+struct BracketPairs(Vec<u32>);
+
+impl BracketPairs {
+    fn build(tokens: &[Token<'_>]) -> Self {
+        let mut pairs = vec![u32::MAX; tokens.len()];
+        let mut stack = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok.kind != TokKind::Punct {
+                continue;
             }
-            _ => {}
+            match tok.text {
+                "(" | "[" | "{" => stack.push(idx),
+                ")" | "]" | "}" => {
+                    if let Some(open) = stack.pop() {
+                        if let Some(close) = u32::try_from(idx).ok().filter(|&v| v != u32::MAX) {
+                            pairs[open] = close;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
+        Self(pairs)
     }
-    pairs
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<usize> {
+        let v = *self.0.get(idx)?;
+        (v != u32::MAX).then_some(v as usize)
+    }
 }
 
 // ============================================================================
@@ -935,19 +949,19 @@ struct PendingAttr {
     is_derive: bool,
 }
 
-fn parse_attr_flags(attr_tokens: &[Token]) -> AttrFlags {
+fn parse_attr_flags(attr_tokens: &[Token<'_>]) -> AttrFlags {
     let mut flags = AttrFlags::default();
     if attr_tokens.is_empty() {
         return flags;
     }
-    let first = attr_tokens[0].text.as_str();
+    let first = attr_tokens[0].text;
 
     // `#[test]`, `#[tokio::test]`, `#[sqlx::test]`, `#[rstest]`
     if attr_tokens
         .iter()
         .all(|t| t.kind == TokKind::Ident || t.is_punct("::"))
     {
-        let last = attr_tokens.last().map(|t| t.text.as_str()).unwrap_or("");
+        let last = attr_tokens.last().map(|t| t.text).unwrap_or("");
         if last == "test" || last == "rstest" {
             flags.test_only = true;
             return flags;
@@ -960,7 +974,7 @@ fn parse_attr_flags(attr_tokens: &[Token]) -> AttrFlags {
                 .iter()
                 .all(|t| t.kind == TokKind::Ident || t.is_punct("::"))
         {
-            let last = attr_tokens[paren_pos - 1].text.as_str();
+            let last = attr_tokens[paren_pos - 1].text;
             if last == "test" || last == "rstest" {
                 flags.test_only = true;
             }
@@ -973,7 +987,7 @@ fn parse_attr_flags(attr_tokens: &[Token]) -> AttrFlags {
         && attr_tokens[1].is_punct("=")
         && attr_tokens[2].kind == TokKind::Str
     {
-        flags.path_override = Some(attr_tokens[2].text.clone());
+        flags.path_override = Some(attr_tokens[2].text.to_owned());
     }
 
     // `#[cfg(...)]`
@@ -991,7 +1005,7 @@ fn parse_attr_flags(attr_tokens: &[Token]) -> AttrFlags {
     if matches!(first, "allow" | "expect")
         && attr_tokens
             .iter()
-            .any(|t| t.kind == TokKind::Ident && matches!(t.text.as_str(), "dead_code" | "unused"))
+            .any(|t| t.kind == TokKind::Ident && matches!(t.text, "dead_code" | "unused"))
     {
         flags.skip_candidate = true;
     }
@@ -1010,9 +1024,9 @@ fn parse_attr_flags(attr_tokens: &[Token]) -> AttrFlags {
     }
     // Rust 2024 `#[unsafe(no_mangle)]` / `#[unsafe(export_name = "...")]`
     if first == "unsafe"
-        && attr_tokens.iter().any(|t| {
-            t.kind == TokKind::Ident && matches!(t.text.as_str(), "no_mangle" | "export_name")
-        })
+        && attr_tokens
+            .iter()
+            .any(|t| t.kind == TokKind::Ident && matches!(t.text, "no_mangle" | "export_name"))
     {
         flags.skip_candidate = true;
     }
@@ -1020,13 +1034,13 @@ fn parse_attr_flags(attr_tokens: &[Token]) -> AttrFlags {
     flags
 }
 
-fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
+fn split_top_level_commas<'a, 'src>(tokens: &'a [Token<'src>]) -> Vec<&'a [Token<'src>]> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
     for (i, tok) in tokens.iter().enumerate() {
         if tok.kind == TokKind::Punct {
-            match tok.text.as_str() {
+            match tok.text {
                 "(" | "[" | "{" => depth += 1,
                 ")" | "]" | "}" => depth = depth.saturating_sub(1),
                 "," if depth == 0 => {
@@ -1043,7 +1057,7 @@ fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
     parts
 }
 
-fn cfg_predicate_is_test_only(pred: &[Token]) -> bool {
+fn cfg_predicate_is_test_only(pred: &[Token<'_>]) -> bool {
     if pred.len() == 1 && pred[0].kind == TokKind::Ident && pred[0].text == "test" {
         return true;
     }
@@ -1052,14 +1066,14 @@ fn cfg_predicate_is_test_only(pred: &[Token]) -> bool {
         && pred[0].text == "feature"
         && pred[1].is_punct("=")
         && pred[2].kind == TokKind::Str
-        && TEST_SUPPORT_FEATURES.contains(&pred[2].text.as_str())
+        && TEST_SUPPORT_FEATURES.contains(&pred[2].text)
     {
         return true;
     }
     if pred.len() >= 3 && pred[0].kind == TokKind::Ident && pred[1].is_punct("(") {
         let inner = &pred[2..pred.len().saturating_sub(1)];
         let parts = split_top_level_commas(inner);
-        match pred[0].text.as_str() {
+        match pred[0].text {
             "all" => return parts.iter().any(|p| cfg_predicate_is_test_only(p)),
             "any" => {
                 return !parts.is_empty() && parts.iter().all(|p| cfg_predicate_is_test_only(p));
@@ -1072,7 +1086,7 @@ fn cfg_predicate_is_test_only(pred: &[Token]) -> bool {
 
 /// Returns true when every branch of a `#[cfg(...)]` predicate is either test-only or `fuzzing`
 /// (e.g. `#[cfg(fuzzing)]`, `#[cfg(any(fuzzing, test))]`, `#[cfg(all(unix, fuzzing))]`).
-fn cfg_predicate_is_test_or_fuzzing(pred: &[Token]) -> bool {
+fn cfg_predicate_is_test_or_fuzzing(pred: &[Token<'_>]) -> bool {
     if cfg_predicate_is_test_only(pred) {
         return true;
     }
@@ -1082,7 +1096,7 @@ fn cfg_predicate_is_test_or_fuzzing(pred: &[Token]) -> bool {
     if pred.len() >= 3 && pred[0].kind == TokKind::Ident && pred[1].is_punct("(") {
         let inner = &pred[2..pred.len().saturating_sub(1)];
         let parts = split_top_level_commas(inner);
-        match pred[0].text.as_str() {
+        match pred[0].text {
             "all" => return parts.iter().any(|p| cfg_predicate_is_test_or_fuzzing(p)),
             "any" => {
                 return !parts.is_empty()
@@ -1096,12 +1110,12 @@ fn cfg_predicate_is_test_or_fuzzing(pred: &[Token]) -> bool {
 
 /// Extracts Rust identifier segments from string literals inside non-doc/non-path/non-cfg
 /// attributes (e.g. `#[serde(default = "dep::default_timeout")]`), returning `(ident, line)`.
-fn collect_attr_string_refs_with_lines(attr_tokens: &[Token], out: &mut Vec<(String, usize)>) {
+fn collect_attr_string_refs_with_lines(attr_tokens: &[Token<'_>], out: &mut Vec<(String, usize)>) {
     let Some(first) = attr_tokens.first() else {
         return;
     };
     if matches!(
-        first.text.as_str(),
+        first.text,
         "doc" | "path" | "cfg" | "allow" | "expect" | "warn" | "deny" | "forbid"
     ) {
         return;
@@ -1237,17 +1251,17 @@ struct ParsedRustFile {
 /// skipping balanced `(...)`, `[...]`, and `{...}` blocks so `const X = { 1 } + call();` reaches `;`,
 /// while never crossing an unmatched closing delimiter (`)`, `]`, `}`).
 fn find_semicolon_item_end(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     start: usize,
     limit: usize,
 ) -> usize {
     let mut j = start;
     while j < limit {
         if tokens[j].kind == TokKind::Punct {
-            match tokens[j].text.as_str() {
+            match tokens[j].text {
                 "(" | "[" | "{" => {
-                    if let Some(&close) = pairs.get(&j) {
+                    if let Some(close) = pairs.get(j) {
                         j = close + 1;
                         continue;
                     }
@@ -1266,18 +1280,13 @@ fn find_semicolon_item_end(
 /// Finds the last token index of a braced/semicolon item (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`, macro),
 /// skipping balanced `(...)`, `[...]`, and const-generic `<...>` groups in the item header,
 /// while never crossing an unmatched closing delimiter (`)`, `]`, `}`).
-fn find_item_end(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
-    start: usize,
-    limit: usize,
-) -> usize {
+fn find_item_end(tokens: &[Token<'_>], pairs: &BracketPairs, start: usize, limit: usize) -> usize {
     let mut j = start;
     while j < limit {
         if tokens[j].kind == TokKind::Punct {
-            match tokens[j].text.as_str() {
+            match tokens[j].text {
                 "(" | "[" => {
-                    if let Some(&close) = pairs.get(&j) {
+                    if let Some(close) = pairs.get(j) {
                         j = close + 1;
                         continue;
                     }
@@ -1290,7 +1299,7 @@ fn find_item_end(
                     }
                 }
                 "{" => {
-                    return pairs.get(&j).copied().unwrap_or(j).min(limit - 1);
+                    return pairs.get(j).unwrap_or(j).min(limit - 1);
                 }
                 ";" => {
                     return j;
@@ -1308,8 +1317,8 @@ fn find_item_end(
 /// or enum body while guaranteeing that unmatched closing delimiters (`)`, `]`, `}`) are never
 /// crossed so the caller's delimiter stack stays synchronized.
 fn find_body_cfg_end(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     start: usize,
     limit: usize,
     in_type_decl: bool,
@@ -1334,13 +1343,13 @@ fn find_body_cfg_end(
     if kw < limit && tokens[kw].is_kw("pub") {
         kw += 1;
         if kw < limit && tokens[kw].is_punct("(") {
-            if let Some(&close) = pairs.get(&kw) {
+            if let Some(close) = pairs.get(kw) {
                 kw = close + 1;
             }
         }
     }
     if kw < limit && tokens[kw].kind == TokKind::Ident && !tokens[kw].is_raw {
-        match tokens[kw].text.as_str() {
+        match tokens[kw].text {
             "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "extern" | "default" | "auto" => {
                 return find_item_end(tokens, pairs, start, limit);
             }
@@ -1348,7 +1357,7 @@ fn find_body_cfg_end(
                 // `async fn` / `async unsafe fn` is a declaration; `async { ... }.await` is an expr.
                 let next_is_fn = kw + 1 < limit
                     && !tokens[kw + 1].is_raw
-                    && matches!(tokens[kw + 1].text.as_str(), "fn" | "unsafe" | "extern");
+                    && matches!(tokens[kw + 1].text, "fn" | "unsafe" | "extern");
                 if next_is_fn {
                     return find_item_end(tokens, pairs, start, limit);
                 }
@@ -1357,10 +1366,7 @@ fn find_body_cfg_end(
                 // `unsafe fn|trait|impl|extern` is a declaration; `unsafe { ... }.foo()` is an expr.
                 let next_is_decl = kw + 1 < limit
                     && !tokens[kw + 1].is_raw
-                    && matches!(
-                        tokens[kw + 1].text.as_str(),
-                        "fn" | "trait" | "impl" | "extern"
-                    );
+                    && matches!(tokens[kw + 1].text, "fn" | "trait" | "impl" | "extern");
                 if next_is_decl {
                     return find_item_end(tokens, pairs, start, limit);
                 }
@@ -1370,10 +1376,7 @@ fn find_body_cfg_end(
                 // `const NAME: T = ...;` ends at `;`.
                 let next_is_fn = kw + 1 < limit
                     && !tokens[kw + 1].is_raw
-                    && matches!(
-                        tokens[kw + 1].text.as_str(),
-                        "fn" | "unsafe" | "extern" | "async"
-                    );
+                    && matches!(tokens[kw + 1].text, "fn" | "unsafe" | "extern" | "async");
                 if next_is_fn {
                     return find_item_end(tokens, pairs, start, limit);
                 }
@@ -1400,8 +1403,8 @@ fn find_body_cfg_end(
 /// `:` inside `(...)` such as a function parameter) or after turbofish `::`, and always via a
 /// strict balanced matcher so comparison operators (`a < b`) can never swallow subsequent live code.
 fn find_field_or_expr_end(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     start: usize,
     limit: usize,
     in_type_decl: bool,
@@ -1413,9 +1416,9 @@ fn find_field_or_expr_end(
     let mut seen_fat_arrow = false;
     while j < limit {
         if tokens[j].kind == TokKind::Punct {
-            match tokens[j].text.as_str() {
+            match tokens[j].text {
                 "(" | "[" => {
-                    if let Some(&close) = pairs.get(&j) {
+                    if let Some(close) = pairs.get(j) {
                         j = close + 1;
                         continue;
                     }
@@ -1439,11 +1442,7 @@ fn find_field_or_expr_end(
                     }
                 }
                 "{" => {
-                    let close = pairs
-                        .get(&j)
-                        .copied()
-                        .unwrap_or(j)
-                        .min(limit.saturating_sub(1));
+                    let close = pairs.get(j).unwrap_or(j).min(limit.saturating_sub(1));
                     let next = close + 1;
                     // Inside a match-arm pattern/guard before `=>`, struct patterns like
                     // `Pat { a } if a > 0 => ...` or `Pat { a: 1 } | Pat { a: 2 } => ...`
@@ -1486,8 +1485,8 @@ fn find_field_or_expr_end(
 /// Skips a balanced `<...>` generic/const-generic group in a declaration header only when a matching
 /// `>` is found before any `;` or unmatched closing delimiter.
 fn try_skip_header_angle_group(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     open_idx: usize,
     limit: usize,
 ) -> Option<usize> {
@@ -1495,9 +1494,9 @@ fn try_skip_header_angle_group(
     let mut depth = 1usize;
     while i < limit && depth > 0 {
         if tokens[i].kind == TokKind::Punct {
-            match tokens[i].text.as_str() {
+            match tokens[i].text {
                 "(" | "[" | "{" => {
-                    if let Some(&close) = pairs.get(&i) {
+                    if let Some(close) = pairs.get(i) {
                         i = close + 1;
                         continue;
                     }
@@ -1517,8 +1516,8 @@ fn try_skip_header_angle_group(
 /// Skips a balanced `<...>` generic type/turbofish argument list, aborting on any delimiter or
 /// statement/field token that cannot appear top-level inside generic arguments.
 fn try_skip_type_angle_group(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     open_idx: usize,
     limit: usize,
 ) -> Option<usize> {
@@ -1526,9 +1525,9 @@ fn try_skip_type_angle_group(
     let mut depth = 1usize;
     while i < limit && depth > 0 {
         if tokens[i].kind == TokKind::Punct {
-            match tokens[i].text.as_str() {
+            match tokens[i].text {
                 "(" | "[" | "{" => {
-                    if let Some(&close) = pairs.get(&i) {
+                    if let Some(close) = pairs.get(i) {
                         i = close + 1;
                         continue;
                     }
@@ -1542,7 +1541,7 @@ fn try_skip_type_angle_group(
         } else if tokens[i].kind == TokKind::Ident
             && !tokens[i].is_raw
             && matches!(
-                tokens[i].text.as_str(),
+                tokens[i].text,
                 "let"
                     | "if"
                     | "else"
@@ -1573,7 +1572,17 @@ fn parse_rust_file(
     collect_items: bool,
 ) -> ParsedRustFile {
     let tokens = lex_rust(src);
-    let pairs = build_bracket_pairs(&tokens);
+    parse_rust_tokens(crate_name, rel_path, &tokens, collect_items, true)
+}
+
+fn parse_rust_tokens(
+    crate_name: &str,
+    rel_path: &str,
+    tokens: &[Token<'_>],
+    collect_items: bool,
+    collect_ident_positions: bool,
+) -> ParsedRustFile {
+    let pairs = BracketPairs::build(tokens);
     let mut parsed = ParsedRustFile::default();
 
     let mut whole_file_skip_candidates = false;
@@ -1585,7 +1594,7 @@ fn parse_rust_file(
             && tokens[i + 1].is_punct("!")
             && tokens[i + 2].is_punct("[")
         {
-            if let Some(&close) = pairs.get(&(i + 2)) {
+            if let Some(close) = pairs.get(i + 2) {
                 let inner = &tokens[i + 3..close];
                 let flags = parse_attr_flags(inner);
                 if flags.test_only {
@@ -1627,7 +1636,7 @@ fn parse_rust_file(
     let mut ctx = ParseCtx {
         crate_name,
         rel_path,
-        tokens: &tokens,
+        tokens,
         pairs: &pairs,
         collect_items,
         parsed: &mut parsed,
@@ -1648,22 +1657,28 @@ fn parse_rust_file(
         if excluded_non_ref_tokens[idx] {
             continue;
         }
-        if tok.is_trackable_ident() {
-            parsed
-                .ident_occ_positions
-                .entry(tok.text.clone())
-                .or_default()
-                .push(idx);
-        } else if tok.kind == TokKind::Str {
-            for (ident, line) in
-                extract_format_interpolated_idents_with_lines(&tok.text, tok.line, tok.is_raw)
-            {
-                parsed.format_string_ref_lines.push((ident.clone(), line));
+        if collect_ident_positions && tok.is_trackable_ident() {
+            if let Some(positions) = parsed.ident_occ_positions.get_mut(tok.text) {
+                positions.push(idx);
+            } else {
                 parsed
                     .ident_occ_positions
-                    .entry(ident)
-                    .or_default()
-                    .push(idx);
+                    .insert(tok.text.to_owned(), vec![idx]);
+            }
+        } else if tok.kind == TokKind::Str {
+            for (ident, line) in
+                extract_format_interpolated_idents_with_lines(tok.text, tok.line, tok.is_raw)
+            {
+                if collect_ident_positions {
+                    parsed.format_string_ref_lines.push((ident.clone(), line));
+                    if let Some(positions) = parsed.ident_occ_positions.get_mut(ident.as_str()) {
+                        positions.push(idx);
+                    } else {
+                        parsed.ident_occ_positions.insert(ident, vec![idx]);
+                    }
+                } else {
+                    parsed.format_string_ref_lines.push((ident, line));
+                }
             }
         }
     }
@@ -1671,17 +1686,17 @@ fn parse_rust_file(
     parsed
 }
 
-struct ParseCtx<'a> {
+struct ParseCtx<'a, 'src> {
     crate_name: &'a str,
     rel_path: &'a str,
-    tokens: &'a [Token],
-    pairs: &'a HashMap<usize, usize>,
+    tokens: &'a [Token<'src>],
+    pairs: &'a BracketPairs,
     collect_items: bool,
     parsed: &'a mut ParsedRustFile,
     excluded_non_ref_tokens: &'a mut [bool],
 }
 
-impl<'a> ParseCtx<'a> {
+impl ParseCtx<'_, '_> {
     fn mark_excluded(&mut self, start: usize, end_inclusive: usize) {
         if self.excluded_non_ref_tokens.is_empty() || start > end_inclusive {
             return;
@@ -1749,7 +1764,7 @@ impl<'a> ParseCtx<'a> {
                 && self.tokens[i + 1].is_punct("!")
                 && self.tokens[i + 2].is_punct("[")
             {
-                if let Some(&close) = self.pairs.get(&(i + 2)) {
+                if let Some(close) = self.pairs.get(i + 2) {
                     let inner = &self.tokens[i + 3..close];
                     let flags = parse_attr_flags(inner);
                     if flags.skip_candidate {
@@ -1781,7 +1796,7 @@ impl<'a> ParseCtx<'a> {
 
             // Outer attribute `#[...]` — buffered until item starts so attribute order never leaks refs.
             if self.tokens[i].is_punct("#") && i + 1 < end && self.tokens[i + 1].is_punct("[") {
-                if let Some(&close) = self.pairs.get(&(i + 1)) {
+                if let Some(close) = self.pairs.get(i + 1) {
                     if pending_start_line.is_none() {
                         pending_start_line = Some(self.tokens[i].line);
                     }
@@ -1820,7 +1835,7 @@ impl<'a> ParseCtx<'a> {
             if cursor < end && self.tokens[cursor].is_kw("pub") {
                 cursor += 1;
                 if cursor < end && self.tokens[cursor].is_punct("(") {
-                    if let Some(&close) = self.pairs.get(&cursor) {
+                    if let Some(close) = self.pairs.get(cursor) {
                         cursor = close + 1;
                     }
                 } else {
@@ -1852,7 +1867,7 @@ impl<'a> ParseCtx<'a> {
                 && cursor + 2 < end
                 && self.tokens[cursor + 1].kind == TokKind::Ident
             {
-                let mod_name = self.tokens[cursor + 1].text.clone();
+                let mod_name = self.tokens[cursor + 1].text.to_owned();
                 if self.tokens[cursor + 2].is_punct(";") {
                     let stmt_end = cursor + 2;
                     if item_test {
@@ -1871,7 +1886,7 @@ impl<'a> ParseCtx<'a> {
                     i = stmt_end + 1;
                     continue;
                 } else if self.tokens[cursor + 2].is_punct("{") {
-                    if let Some(&close) = self.pairs.get(&(cursor + 2)) {
+                    if let Some(close) = self.pairs.get(cursor + 2) {
                         if item_test {
                             if !in_test {
                                 self.parsed
@@ -1915,7 +1930,7 @@ impl<'a> ParseCtx<'a> {
 
             if let Some(impl_idx) = impl_pos {
                 if let Some(brace_idx) = find_block_brace(self.tokens, self.pairs, impl_idx, end) {
-                    let close = self.pairs.get(&brace_idx).copied().unwrap_or(brace_idx);
+                    let close = self.pairs.get(brace_idx).unwrap_or(brace_idx);
                     if item_test {
                         self.parsed
                             .test_line_spans
@@ -1966,7 +1981,7 @@ impl<'a> ParseCtx<'a> {
                     k += 1;
                 }
                 if k < end && self.tokens[k].is_punct("{") {
-                    let close = self.pairs.get(&k).copied().unwrap_or(k);
+                    let close = self.pairs.get(k).unwrap_or(k);
                     if item_test {
                         self.parsed
                             .test_line_spans
@@ -1984,7 +1999,7 @@ impl<'a> ParseCtx<'a> {
                 && self.tokens[fn_cursor].kind == TokKind::Ident
                 && !self.tokens[fn_cursor].is_raw
             {
-                match self.tokens[fn_cursor].text.as_str() {
+                match self.tokens[fn_cursor].text {
                     "default" | "async" | "unsafe" => {
                         fn_cursor += 1;
                     }
@@ -1992,7 +2007,7 @@ impl<'a> ParseCtx<'a> {
                         if fn_cursor + 1 < end
                             && !self.tokens[fn_cursor + 1].is_raw
                             && matches!(
-                                self.tokens[fn_cursor + 1].text.as_str(),
+                                self.tokens[fn_cursor + 1].text,
                                 "fn" | "unsafe" | "extern" | "async"
                             )
                         {
@@ -2040,7 +2055,7 @@ impl<'a> ParseCtx<'a> {
                             file: self.rel_path.to_owned(),
                             line: name_tok.line,
                             kind,
-                            name: name_tok.text.clone(),
+                            name: name_tok.text.to_owned(),
                             owner_type: inherent_impl_owner.map(str::to_owned),
                             own_tok_range: (item_start, item_end),
                         });
@@ -2088,7 +2103,7 @@ impl<'a> ParseCtx<'a> {
                             file: self.rel_path.to_owned(),
                             line: name_tok.line,
                             kind,
-                            name: name_tok.text.clone(),
+                            name: name_tok.text.to_owned(),
                             owner_type: owner,
                             own_tok_range: (item_start, item_end),
                         });
@@ -2118,9 +2133,9 @@ impl<'a> ParseCtx<'a> {
             }
 
             if self.tokens[i].kind == TokKind::Punct
-                && matches!(self.tokens[i].text.as_str(), "(" | "[" | "{")
+                && matches!(self.tokens[i].text, "(" | "[" | "{")
             {
-                if let Some(&close) = self.pairs.get(&i) {
+                if let Some(close) = self.pairs.get(i) {
                     i = close + 1;
                     continue;
                 }
@@ -2144,16 +2159,18 @@ impl<'a> ParseCtx<'a> {
                 && self.tokens[idx - 1].kind == TokKind::Ident
                 && self.tokens[idx + 1].kind == TokKind::Ident
             {
-                let orig = &self.tokens[idx - 1].text;
-                let alias = &self.tokens[idx + 1].text;
+                let orig = self.tokens[idx - 1].text;
+                let alias = self.tokens[idx + 1].text;
                 if alias == "_" {
                     self.excluded_non_ref_tokens[idx - 1] = false;
                 } else if orig != "self" && orig != "super" && orig != "crate" {
-                    self.parsed
-                        .use_aliases
-                        .entry(orig.clone())
-                        .or_default()
-                        .push(alias.clone());
+                    if let Some(aliases) = self.parsed.use_aliases.get_mut(orig) {
+                        aliases.push(alias.to_owned());
+                    } else {
+                        self.parsed
+                            .use_aliases
+                            .insert(orig.to_owned(), vec![alias.to_owned()]);
+                    }
                 }
             }
             idx += 1;
@@ -2177,7 +2194,7 @@ impl<'a> ParseCtx<'a> {
                 && self.tokens[i + 1].is_punct("!")
                 && self.tokens[i + 2].is_punct("[")
             {
-                if let Some(&close) = self.pairs.get(&(i + 2)) {
+                if let Some(close) = self.pairs.get(i + 2) {
                     let inner = &self.tokens[i + 3..close];
                     let flags = parse_attr_flags(inner);
                     if flags.test_only {
@@ -2190,9 +2207,9 @@ impl<'a> ParseCtx<'a> {
                             let mut found = end.saturating_sub(1);
                             while j < end {
                                 if self.tokens[j].kind == TokKind::Punct {
-                                    match self.tokens[j].text.as_str() {
+                                    match self.tokens[j].text {
                                         "(" | "[" | "{" => {
-                                            if let Some(&c) = self.pairs.get(&j) {
+                                            if let Some(c) = self.pairs.get(j) {
                                                 j = c + 1;
                                                 continue;
                                             }
@@ -2229,7 +2246,7 @@ impl<'a> ParseCtx<'a> {
             }
 
             if self.tokens[i].is_punct("#") && i + 1 < end && self.tokens[i + 1].is_punct("[") {
-                if let Some(&close) = self.pairs.get(&(i + 1)) {
+                if let Some(close) = self.pairs.get(i + 1) {
                     let inner = &self.tokens[i + 2..close];
                     let flags = parse_attr_flags(inner);
                     if pending_line.is_none() {
@@ -2258,7 +2275,7 @@ impl<'a> ParseCtx<'a> {
                 self.flush_pending_attrs(&attrs, is_test);
                 if is_test
                     && !(self.tokens[i].kind == TokKind::Punct
-                        && matches!(self.tokens[i].text.as_str(), ")" | "]" | "}"))
+                        && matches!(self.tokens[i].text, ")" | "]" | "}"))
                 {
                     let in_paren_or_bracket =
                         matches!(delim_stack.last().copied(), Some("(" | "["));
@@ -2287,7 +2304,7 @@ impl<'a> ParseCtx<'a> {
             }
 
             if self.tokens[i].kind == TokKind::Punct {
-                match self.tokens[i].text.as_str() {
+                match self.tokens[i].text {
                     "(" => delim_stack.push("("),
                     "[" => delim_stack.push("["),
                     "{" => delim_stack.push("{"),
@@ -2311,8 +2328,8 @@ impl<'a> ParseCtx<'a> {
 /// balanced `(...)`, `[...]`, and struct-pattern `{...}` groups such as
 /// `#[cfg(test)] Pat { a } if a > 0 => baz(),` or `#[cfg(test)] Pat { a: 1 } | Pat { a: 2 } => ...`).
 fn looks_like_match_arm(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     start: usize,
     limit: usize,
 ) -> bool {
@@ -2322,7 +2339,7 @@ fn looks_like_match_arm(
     if tokens[start].kind == TokKind::Ident
         && !tokens[start].is_raw
         && matches!(
-            tokens[start].text.as_str(),
+            tokens[start].text,
             "pub"
                 | "fn"
                 | "struct"
@@ -2350,9 +2367,9 @@ fn looks_like_match_arm(
     let mut j = start;
     while j < limit {
         if tokens[j].kind == TokKind::Punct {
-            match tokens[j].text.as_str() {
+            match tokens[j].text {
                 "(" | "[" | "{" => {
-                    if let Some(&close) = pairs.get(&j) {
+                    if let Some(close) = pairs.get(j) {
                         j = close + 1;
                         continue;
                     }
@@ -2368,11 +2385,15 @@ fn looks_like_match_arm(
     false
 }
 
-fn parse_non_fn_decl(tokens: &[Token], cursor: usize, end: usize) -> Option<(PubItemKind, usize)> {
+fn parse_non_fn_decl(
+    tokens: &[Token<'_>],
+    cursor: usize,
+    end: usize,
+) -> Option<(PubItemKind, usize)> {
     if cursor >= end || tokens[cursor].kind != TokKind::Ident || tokens[cursor].is_raw {
         return None;
     }
-    match tokens[cursor].text.as_str() {
+    match tokens[cursor].text {
         "struct" if cursor + 1 < end && tokens[cursor + 1].kind == TokKind::Ident => {
             Some((PubItemKind::Struct, cursor + 1))
         }
@@ -2411,17 +2432,17 @@ fn parse_non_fn_decl(tokens: &[Token], cursor: usize, end: usize) -> Option<(Pub
 }
 
 fn find_block_brace(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     start: usize,
     end: usize,
 ) -> Option<usize> {
     let mut i = start;
     while i < end {
         if tokens[i].kind == TokKind::Punct {
-            match tokens[i].text.as_str() {
+            match tokens[i].text {
                 "(" | "[" => {
-                    if let Some(&close) = pairs.get(&i) {
+                    if let Some(close) = pairs.get(i) {
                         i = close + 1;
                         continue;
                     }
@@ -2444,8 +2465,8 @@ fn find_block_brace(
 
 /// Analyzes the header tokens of `impl ... {`, returning `(is_trait_impl, target_type_name)`.
 fn analyze_impl_header(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     header_start: usize,
     brace_idx: usize,
 ) -> (bool, Option<String>) {
@@ -2459,9 +2480,9 @@ fn analyze_impl_header(
     let mut j = i;
     while j < brace_idx {
         if tokens[j].kind == TokKind::Punct {
-            match tokens[j].text.as_str() {
+            match tokens[j].text {
                 "(" | "[" => {
-                    if let Some(&close) = pairs.get(&j) {
+                    if let Some(close) = pairs.get(j) {
                         j = close + 1;
                         continue;
                     }
@@ -2490,13 +2511,13 @@ fn analyze_impl_header(
     let mut k = type_start;
     while k < where_idx {
         if tokens[k].kind == TokKind::Punct {
-            match tokens[k].text.as_str() {
+            match tokens[k].text {
                 "<" => {
                     k = skip_angle_group(tokens, pairs, k, where_idx);
                     continue;
                 }
                 "(" | "[" => {
-                    if let Some(&close) = pairs.get(&k) {
+                    if let Some(close) = pairs.get(k) {
                         k = close + 1;
                         continue;
                     }
@@ -2508,7 +2529,7 @@ fn analyze_impl_header(
             && !tokens[k].is_kw("mut")
             && !tokens[k].is_kw("const")
         {
-            target_type = Some(tokens[k].text.clone());
+            target_type = Some(tokens[k].text.to_owned());
         }
         k += 1;
     }
@@ -2517,8 +2538,8 @@ fn analyze_impl_header(
 }
 
 fn skip_angle_group(
-    tokens: &[Token],
-    pairs: &HashMap<usize, usize>,
+    tokens: &[Token<'_>],
+    pairs: &BracketPairs,
     open_idx: usize,
     limit: usize,
 ) -> usize {
@@ -2526,9 +2547,9 @@ fn skip_angle_group(
     let mut depth = 1usize;
     while i < limit && depth > 0 {
         if tokens[i].kind == TokKind::Punct {
-            match tokens[i].text.as_str() {
+            match tokens[i].text {
                 "(" | "[" | "{" => {
-                    if let Some(&close) = pairs.get(&i) {
+                    if let Some(close) = pairs.get(i) {
                         i = close + 1;
                         continue;
                     }
@@ -2552,18 +2573,19 @@ fn extract_removed_non_test_idents_from_base(
     removed_lines: &[(usize, String)],
 ) -> (BTreeSet<String>, HashMap<String, Vec<String>>) {
     let removed_line_set: HashSet<usize> = removed_lines.iter().map(|(l, _)| *l).collect();
-    let parsed = parse_rust_file("", "", base_src, false);
+    let tokens = lex_rust(base_src);
+    let parsed = parse_rust_tokens("", "", &tokens, false, false);
     if parsed.whole_file_test_only {
         return (BTreeSet::new(), HashMap::new());
     }
-    let tokens = lex_rust(base_src);
     let mut idents = BTreeSet::new();
     for tok in &tokens {
         if tok.is_trackable_ident()
             && removed_line_set.contains(&tok.line)
             && !line_in_spans(tok.line, &parsed.test_line_spans)
+            && !idents.contains(tok.text)
         {
-            idents.insert(tok.text.clone());
+            idents.insert(tok.text.to_owned());
         }
     }
     // Also capture non-doc attribute string references (e.g. `#[serde(default = "dep::fn")]`)
@@ -2599,10 +2621,12 @@ fn extract_idents_from_removed_lines_fallback(
     }
     for tok in lex_rust(&combined) {
         if tok.is_trackable_ident() {
-            idents.insert(tok.text);
+            if !idents.contains(tok.text) {
+                idents.insert(tok.text.to_owned());
+            }
         } else if tok.kind == TokKind::Str {
             for (ident, _) in
-                extract_format_interpolated_idents_with_lines(&tok.text, tok.line, tok.is_raw)
+                extract_format_interpolated_idents_with_lines(tok.text, tok.line, tok.is_raw)
             {
                 idents.insert(ident);
             }
@@ -2952,55 +2976,53 @@ impl WorkspaceIndex {
             let lib_root_rel = pkg.lib_target_path.as_deref().unwrap_or("src/lib.rs");
 
             // Track reachability state `(file, is_test, from_lib, skip_cand)` from crate roots.
-            let mut reached_non_test: HashSet<String> = HashSet::new();
-            let mut reached_test_only: HashSet<String> = HashSet::new();
-            let mut reached_lib_candidates: HashSet<String> = HashSet::new();
-            let mut visited_states: HashSet<(String, bool, bool, bool)> = HashSet::new();
-            let mut queue: VecDeque<(String, bool, bool, bool, bool)> = VecDeque::new();
+            let mut reached_non_test: HashSet<&str> = HashSet::new();
+            let mut reached_test_only: HashSet<&str> = HashSet::new();
+            let mut reached_lib_candidates: HashSet<&str> = HashSet::new();
+            let mut visited_states: HashSet<(&str, bool, bool, bool)> = HashSet::new();
+            let mut queue: VecDeque<(&str, bool, bool, bool, bool)> = VecDeque::new();
 
             for (rel, parsed) in &parsed_map {
-                let crate_rel = strip_pkg_prefix(pkg, rel);
+                let Some(&rel_ref) = file_set.get(rel.as_str()) else {
+                    continue;
+                };
+                let crate_rel = strip_pkg_prefix(pkg, rel_ref);
                 let root_test = parsed.whole_file_test_only;
                 if crate_rel == lib_root_rel {
-                    queue.push_back((rel.clone(), root_test, !root_test, root_test, true));
+                    queue.push_back((rel_ref, root_test, !root_test, root_test, true));
                 } else if is_bin_crate_root(crate_rel) || crate_rel == "build.rs" {
-                    queue.push_back((rel.clone(), root_test, false, true, true));
+                    queue.push_back((rel_ref, root_test, false, true, true));
                 }
             }
 
             while let Some((rel, parent_test, from_lib, skip_cand, is_mod_rs)) = queue.pop_front() {
-                let Some(parsed) = parsed_map.get(&rel) else {
+                let Some(parsed) = parsed_map.get(rel) else {
                     continue;
                 };
                 let effective_test = parent_test || parsed.whole_file_test_only;
                 let effective_from_lib = from_lib && !effective_test;
                 let effective_skip = skip_cand || effective_test;
-                if !visited_states.insert((
-                    rel.clone(),
-                    effective_test,
-                    effective_from_lib,
-                    effective_skip,
-                )) {
+                if !visited_states.insert((rel, effective_test, effective_from_lib, effective_skip))
+                {
                     continue;
                 }
                 if effective_test {
-                    reached_test_only.insert(rel.clone());
+                    reached_test_only.insert(rel);
                 } else {
-                    reached_non_test.insert(rel.clone());
+                    reached_non_test.insert(rel);
                     if effective_from_lib && !effective_skip {
-                        reached_lib_candidates.insert(rel.clone());
+                        reached_lib_candidates.insert(rel);
                     }
                 }
-                let decls = parsed.mod_decls.clone();
-                for decl in decls {
+                for decl in &parsed.mod_decls {
                     let child_test = effective_test || decl.test_only;
                     let child_skip = effective_skip || decl.skip_candidate || child_test;
                     if let Some((child_rel, child_is_mod_rs)) =
-                        resolve_mod_decl(canon_root, &rel, is_mod_rs, &decl)
+                        resolve_mod_decl(canon_root, rel, is_mod_rs, decl)
                     {
-                        if file_set.contains(child_rel.as_str()) {
+                        if let Some(&child_ref) = file_set.get(child_rel.as_str()) {
                             queue.push_back((
-                                child_rel,
+                                child_ref,
                                 child_test,
                                 effective_from_lib && !child_test,
                                 child_skip,
@@ -3012,13 +3034,14 @@ impl WorkspaceIndex {
             }
 
             for (rel, parsed) in parsed_map {
+                let rel_str = rel.as_str();
                 let test_only = parsed.whole_file_test_only
-                    || (reached_test_only.contains(&rel) && !reached_non_test.contains(&rel))
-                    || (!reached_non_test.contains(&rel) && is_named_like_test_file(&rel));
+                    || (reached_test_only.contains(rel_str) && !reached_non_test.contains(rel_str))
+                    || (!reached_non_test.contains(rel_str) && is_named_like_test_file(rel_str));
                 if test_only {
                     test_only_files.insert(rel);
                 } else {
-                    if reached_lib_candidates.contains(&rel) {
+                    if reached_lib_candidates.contains(rel_str) {
                         candidate_eligible_files.insert(rel.clone());
                     }
                     non_test_files.insert(rel, (pkg_name.clone(), parsed));
@@ -3037,7 +3060,7 @@ impl WorkspaceIndex {
         &self,
         dep_crates: &BTreeSet<String>,
         filter_by_crate: Option<&BTreeMap<String, BTreeSet<String>>>,
-    ) -> Vec<CollectedPubItem> {
+    ) -> Vec<&CollectedPubItem> {
         let mut out = Vec::new();
         for (rel, (pkg_name, parsed)) in &self.non_test_files {
             if !dep_crates.contains(pkg_name) || !self.candidate_eligible_files.contains(rel) {
@@ -3050,7 +3073,7 @@ impl WorkspaceIndex {
                         continue;
                     }
                 }
-                out.push(item.clone());
+                out.push(item);
             }
         }
         out.sort_by(|a, b| {
@@ -3065,7 +3088,7 @@ impl WorkspaceIndex {
 
     fn find_dead_candidates(
         &self,
-        candidates: &[CollectedPubItem],
+        candidates: &[&CollectedPubItem],
         ident_removed_from: &BTreeMap<String, BTreeSet<String>>,
     ) -> Vec<DeadDependencyItem> {
         if candidates.is_empty() {
@@ -3110,7 +3133,7 @@ impl WorkspaceIndex {
         let mut dead_spans_by_file: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
         loop {
             let mut progressed = false;
-            for (idx, cand) in candidates.iter().enumerate() {
+            for (idx, &cand) in candidates.iter().enumerate() {
                 if is_dead[idx] {
                     continue;
                 }
@@ -3135,7 +3158,7 @@ impl WorkspaceIndex {
         }
 
         let mut findings = Vec::new();
-        for (idx, cand) in candidates.iter().enumerate() {
+        for (idx, &cand) in candidates.iter().enumerate() {
             if !is_dead[idx] {
                 continue;
             }
@@ -4042,7 +4065,7 @@ pub fn r#match<'a>(s: &'a str) -> &'static str {
         let idents: Vec<&str> = tokens
             .iter()
             .filter(|t| t.kind == TokKind::Ident)
-            .map(|t| t.text.as_str())
+            .map(|t| t.text)
             .collect();
         assert!(!idents.contains(&"fake_fn"));
         assert!(!idents.contains(&"fake_fn2"));

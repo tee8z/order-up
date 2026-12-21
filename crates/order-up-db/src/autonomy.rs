@@ -7,15 +7,217 @@
 //! `delivery_events`) are checked via `sqlite_master` so older databases degrade
 //! cleanly.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use order_up_core::autonomy::{
     build_verified_autonomy_report, RunAutonomyInput, VerifiedAutonomyReport,
 };
 use order_up_core::{format_utc_seconds, OrderUpError, Result};
-use serde_json::Value;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
+
+#[derive(Default)]
+pub(crate) struct ActorDetail<'de> {
+    pub(crate) provider: Option<Cow<'de, str>>,
+    pub(crate) model: Option<Cow<'de, str>>,
+}
+
+#[derive(Default)]
+pub(crate) struct RoundDetailActors<'de> {
+    pub(crate) coder: Option<ActorDetail<'de>>,
+    pub(crate) reviewer: Option<ActorDetail<'de>>,
+    pub(crate) advisor: Option<ActorDetail<'de>>,
+    pub(crate) recon: Option<ActorDetail<'de>>,
+    pub(crate) checkpoint: Option<Cow<'de, str>>,
+}
+
+struct OptStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> Deserialize<'de> for OptStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct OptStrVisitor;
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = OptStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
+struct OptActor<'de>(Option<ActorDetail<'de>>);
+
+impl<'de> Deserialize<'de> for OptActor<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct OptActorVisitor;
+        impl<'de> Visitor<'de> for OptActorVisitor {
+            type Value = OptActor<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut actor = ActorDetail::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "provider" => actor.provider = map.next_value::<OptStr<'de>>()?.0,
+                        "model" => actor.model = map.next_value::<OptStr<'de>>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(OptActor(Some(actor)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptActor(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptActor(None))
+            }
+        }
+        deserializer.deserialize_any(OptActorVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for RoundDetailActors<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct RoundDetailVisitor;
+        impl<'de> Visitor<'de> for RoundDetailVisitor {
+            type Value = RoundDetailActors<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("round detail json object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = RoundDetailActors::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "coder" => out.coder = map.next_value::<OptActor<'de>>()?.0,
+                        "reviewer" => out.reviewer = map.next_value::<OptActor<'de>>()?.0,
+                        "advisor" => out.advisor = map.next_value::<OptActor<'de>>()?.0,
+                        "recon" => out.recon = map.next_value::<OptActor<'de>>()?.0,
+                        "checkpoint" => out.checkpoint = map.next_value::<OptStr<'de>>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(RoundDetailActors::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RoundDetailActors::default())
+            }
+        }
+        deserializer.deserialize_any(RoundDetailVisitor)
+    }
+}
+
+/// Zero-DOM streaming parser for `rounds.detail` preserving `serde_json::Value`'s
+/// last-key-wins semantics on duplicate JSON keys without allocating unknown fields.
+pub(crate) fn parse_round_detail_actors(raw: &str) -> RoundDetailActors<'_> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
 
 fn db_err(err: sqlx::Error) -> OrderUpError {
     OrderUpError::Database(err.to_string())
@@ -47,18 +249,9 @@ async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> R
     Ok(false)
 }
 
-fn extract_actor(detail: &Value, key: &str) -> Option<(String, String)> {
-    let obj = detail.get(key)?.as_object()?;
-    let provider = obj
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let model = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+fn actor_pair(provider: Option<&str>, model: Option<&str>) -> Option<(String, String)> {
+    let provider = provider.map(str::trim).filter(|s| !s.is_empty())?;
+    let model = model.map(str::trim).filter(|s| !s.is_empty())?;
     Some((provider.to_owned(), model.to_owned()))
 }
 
@@ -307,16 +500,22 @@ pub async fn verified_autonomy_from_db(
     // 3. Human route amendments (`order_amendments`) & owner PR feedback (`pr_owner_feedback`).
     if has_table(conn, "order_amendments").await? && !order_to_runs.is_empty() {
         let rows = sqlx::query(
-            "SELECT DISTINCT order_id
-             FROM order_amendments
-             WHERE action IN ('add', 'skip', 'reorder', 'change_kind', 'split', 'abandon_split')",
+            "SELECT DISTINCT oa.order_id
+             FROM order_amendments oa
+             INNER JOIN runs r ON r.order_id = oa.order_id
+             WHERE oa.action IN ('add', 'skip', 'reorder', 'change_kind', 'split', 'abandon_split')
+               AND r.updated >= ?
+               AND (? IS NULL OR r.target_id = ?)",
         )
+        .bind(&cutoff)
+        .bind(target_filter_clean.as_deref())
+        .bind(target_filter_clean.as_deref())
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
         for row in rows {
-            let order_id: String = row.try_get("order_id").map_err(db_err)?;
-            if let Some(rids) = order_to_runs.get(&order_id) {
+            let order_id: &str = row.try_get("order_id").map_err(db_err)?;
+            if let Some(rids) = order_to_runs.get(order_id) {
                 for rid in rids {
                     if let Some(acc) = runs_by_id.get_mut(rid) {
                         acc.assisted = true;
@@ -392,8 +591,12 @@ pub async fn verified_autonomy_from_db(
 
     // 5. Rounds -> Expeditor pass/fail, Sous Chef approve/revision, actor pairings.
     if has_table(conn, "rounds").await? {
+        // Skip `rd.detail` blobs for `full`/`quick` verifier rounds in SQL while
+        // streaming actor fields in Rust to preserve Serde last-key-wins semantics.
         let rows = sqlx::query(
-            "SELECT rd.run_id, rd.kind, rd.outcome, rd.reviewer_provider, rd.detail
+            "SELECT rd.run_id, rd.kind, rd.outcome, rd.reviewer_provider,
+                    CASE WHEN rd.kind IN ('coder_assignment', 'review', 'second_review')
+                         THEN rd.detail END AS detail
              FROM rounds rd
              INNER JOIN runs r ON r.id = rd.run_id
              WHERE r.updated >= ?
@@ -408,19 +611,14 @@ pub async fn verified_autonomy_from_db(
         .await
         .map_err(db_err)?;
         for row in rows {
-            let run_id: String = row.try_get("run_id").map_err(db_err)?;
-            let kind: String = row.try_get("kind").map_err(db_err)?;
-            let outcome: Option<String> = row.try_get("outcome").map_err(db_err)?;
-            let rev_col: Option<String> = row.try_get("reviewer_provider").map_err(db_err)?;
-            let detail_str: Option<String> = row.try_get("detail").map_err(db_err)?;
-            let Some(acc) = runs_by_id.get_mut(&run_id) else {
+            let run_id: &str = row.try_get("run_id").map_err(db_err)?;
+            let Some(acc) = runs_by_id.get_mut(run_id) else {
                 continue;
             };
-            let detail = detail_str
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            match kind.as_str() {
-                "full" => match outcome.as_deref() {
+            let kind: &str = row.try_get("kind").map_err(db_err)?;
+            let outcome: Option<&str> = row.try_get("outcome").map_err(db_err)?;
+            match kind {
+                "full" => match outcome {
                     Some("pass" | "passed") => acc.passed_expeditor = true,
                     Some("fail" | "failed" | "error") => {
                         acc.failed_expeditor_rounds = acc.failed_expeditor_rounds.saturating_add(1);
@@ -428,32 +626,49 @@ pub async fn verified_autonomy_from_db(
                     _ => {}
                 },
                 "quick" => {
-                    if matches!(outcome.as_deref(), Some("fail" | "failed")) {
+                    if matches!(outcome, Some("fail" | "failed")) {
                         acc.failed_expeditor_rounds = acc.failed_expeditor_rounds.saturating_add(1);
                     }
                 }
                 "coder_assignment" => {
-                    if let Some((p, m)) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
+                    let detail = row
+                        .try_get::<Option<&str>, _>("detail")
+                        .map_err(db_err)?
+                        .map(parse_round_detail_actors)
+                        .unwrap_or_default();
+                    let coder_provider = detail.coder.as_ref().and_then(|c| c.provider.as_deref());
+                    let coder_model = detail.coder.as_ref().and_then(|c| c.model.as_deref());
+                    if let Some((p, m)) = actor_pair(coder_provider, coder_model) {
                         acc.line_cook_provider = Some(p);
                         acc.line_cook_model = Some(m);
                     }
                 }
                 "review" | "second_review" => {
                     acc.review_recorded = true;
-                    if let Some((p, m)) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
+                    let detail = row
+                        .try_get::<Option<&str>, _>("detail")
+                        .map_err(db_err)?
+                        .map(parse_round_detail_actors)
+                        .unwrap_or_default();
+                    let coder_provider = detail.coder.as_ref().and_then(|c| c.provider.as_deref());
+                    let coder_model = detail.coder.as_ref().and_then(|c| c.model.as_deref());
+                    if let Some((p, m)) = actor_pair(coder_provider, coder_model) {
                         acc.line_cook_provider.get_or_insert(p);
                         acc.line_cook_model.get_or_insert(m);
                     }
-                    if let Some((p, m)) = detail.as_ref().and_then(|d| extract_actor(d, "reviewer"))
-                    {
+                    let rev_provider = detail.reviewer.as_ref().and_then(|r| r.provider.as_deref());
+                    let rev_model = detail.reviewer.as_ref().and_then(|r| r.model.as_deref());
+                    if let Some((p, m)) = actor_pair(rev_provider, rev_model) {
                         acc.sous_chef_provider = Some(p);
                         acc.sous_chef_model = Some(m);
-                    } else if let Some(p) =
-                        rev_col.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                    {
-                        acc.sous_chef_provider.get_or_insert_with(|| p.to_owned());
+                    } else {
+                        let rev_col: Option<&str> =
+                            row.try_get("reviewer_provider").map_err(db_err)?;
+                        if let Some(p) = rev_col.map(str::trim).filter(|s| !s.is_empty()) {
+                            acc.sous_chef_provider.get_or_insert_with(|| p.to_owned());
+                        }
                     }
-                    match outcome.as_deref() {
+                    match outcome {
                         Some("pass" | "passed" | "approve" | "approved") => {
                             acc.passed_sous_chef = true;
                         }
@@ -463,10 +678,7 @@ pub async fn verified_autonomy_from_db(
                         ) => {
                             acc.revision_review_rounds =
                                 acc.revision_review_rounds.saturating_add(1);
-                            if matches!(
-                                outcome.as_deref(),
-                                Some("escalate" | "needs_owner" | "needs_you")
-                            ) {
+                            if matches!(outcome, Some("escalate" | "needs_owner" | "needs_you")) {
                                 acc.assisted = true;
                             }
                         }
@@ -932,5 +1144,18 @@ mod tests {
         assert_eq!(report.overall.assisted_verified_runs, 2);
         assert_eq!(report.overall.unassisted_rate, Some(0.0));
         assert_eq!(report.overall.verified_autonomy_score, Some(0.0));
+    }
+
+    #[test]
+    fn round_detail_actors_preserves_last_key_wins_on_duplicate_json_keys() {
+        let raw = r#"{"coder":{"provider":"old","provider":"new","model":"m1","model":"m2"},"reviewer":{"provider":"p1","model":"r1"},"reviewer":{"provider":"p2","model":"r2"},"checkpoint":"first","checkpoint":"second","ignored":{"deep":[1,2,3]}}"#;
+        let parsed = parse_round_detail_actors(raw);
+        let coder = parsed.coder.expect("coder");
+        assert_eq!(coder.provider.as_deref(), Some("new"));
+        assert_eq!(coder.model.as_deref(), Some("m2"));
+        let reviewer = parsed.reviewer.expect("reviewer");
+        assert_eq!(reviewer.provider.as_deref(), Some("p2"));
+        assert_eq!(reviewer.model.as_deref(), Some("r2"));
+        assert_eq!(parsed.checkpoint.as_deref(), Some("second"));
     }
 }

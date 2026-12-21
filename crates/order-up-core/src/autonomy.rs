@@ -314,9 +314,35 @@ pub struct VerifiedAutonomyAccumulator {
     runs_with_sandbox_time: u64,
 }
 
+fn canonical_merged_prs(run: &RunAutonomyInput) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in &run.merged_pr_urls {
+        let Some(url) = crate::delivery::canonical_pr_url(raw) else {
+            continue;
+        };
+        if url
+            .strip_prefix("https://github.com/")
+            .and_then(|path| path.rsplit_once("/pull/"))
+            .is_some_and(|(repo, _)| repo.eq_ignore_ascii_case(&run.repository))
+        {
+            out.push(url);
+        }
+    }
+    out
+}
+
 impl VerifiedAutonomyAccumulator {
     /// Incorporates one terminal run into this bucket.
     pub fn push(&mut self, run: &RunAutonomyInput) {
+        if run.is_cancelled() {
+            self.cancelled_runs = self.cancelled_runs.saturating_add(1);
+            return;
+        }
+        let merged_prs = canonical_merged_prs(run);
+        self.push_with_merged_prs(run, &merged_prs);
+    }
+
+    fn push_with_merged_prs(&mut self, run: &RunAutonomyInput, merged_prs: &[String]) {
         if run.is_cancelled() {
             self.cancelled_runs = self.cancelled_runs.saturating_add(1);
             return;
@@ -328,16 +354,9 @@ impl VerifiedAutonomyAccumulator {
             self.total_cost_usd += run.total_cost_usd;
             self.runs_with_reported_cost += 1;
         }
-        for raw in &run.merged_pr_urls {
-            let Some(url) = crate::delivery::canonical_pr_url(raw) else {
-                continue;
-            };
-            if url
-                .strip_prefix("https://github.com/")
-                .and_then(|path| path.rsplit_once("/pull/"))
-                .is_some_and(|(repo, _)| repo.eq_ignore_ascii_case(&run.repository))
-            {
-                self.merged_prs.insert(url);
+        for url in merged_prs {
+            if !self.merged_prs.contains(url.as_str()) {
+                self.merged_prs.insert(url.clone());
             }
         }
         if let Some(mins) = run.sandbox_minutes.filter(|m| m.is_finite() && *m > 0.0) {
@@ -460,12 +479,12 @@ impl VerifiedAutonomyAccumulator {
     }
 }
 
-type PairingKey = (
+type BorrowedPairingKey<'a> = (
+    &'a str,
+    &'a str,
     String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
+    Option<&'a str>,
+    Option<&'a str>,
     Option<String>,
 );
 
@@ -478,16 +497,22 @@ pub fn build_verified_autonomy_report(
     repository_filter: Option<String>,
 ) -> VerifiedAutonomyReport {
     let mut overall = VerifiedAutonomyAccumulator::default();
-    let mut by_repo: BTreeMap<(String, String), VerifiedAutonomyAccumulator> = BTreeMap::new();
+    let mut by_repo: BTreeMap<(&str, &str), VerifiedAutonomyAccumulator> = BTreeMap::new();
     let mut by_family: BTreeMap<String, VerifiedAutonomyAccumulator> = BTreeMap::new();
-    let mut by_pairing: BTreeMap<PairingKey, VerifiedAutonomyAccumulator> = BTreeMap::new();
+    let mut by_pairing: BTreeMap<BorrowedPairingKey<'_>, VerifiedAutonomyAccumulator> =
+        BTreeMap::new();
 
     for run in runs {
-        overall.push(run);
+        let merged_prs = if run.is_cancelled() {
+            Vec::new()
+        } else {
+            canonical_merged_prs(run)
+        };
+        overall.push_with_merged_prs(run, &merged_prs);
         by_repo
-            .entry((run.target_id.clone(), run.repository.clone()))
+            .entry((run.target_id.as_str(), run.repository.as_str()))
             .or_default()
-            .push(run);
+            .push_with_merged_prs(run, &merged_prs);
 
         if let (Some(lc_provider), Some(lc_model)) = (
             run.line_cook_provider
@@ -501,21 +526,25 @@ pub fn build_verified_autonomy_report(
         ) {
             let lc_family =
                 infer_model_family(lc_provider, lc_model, run.line_cook_family.as_deref());
-            by_family.entry(lc_family.clone()).or_default().push(run);
+            if let Some(acc) = by_family.get_mut(lc_family.as_str()) {
+                acc.push_with_merged_prs(run, &merged_prs);
+            } else {
+                let mut acc = VerifiedAutonomyAccumulator::default();
+                acc.push_with_merged_prs(run, &merged_prs);
+                by_family.insert(lc_family.clone(), acc);
+            }
 
             let sc_provider = run
                 .sous_chef_provider
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .filter(|s| !s.is_empty());
             let sc_model = run
                 .sous_chef_model
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let sc_family = match (sc_provider.as_deref(), sc_model.as_deref()) {
+                .filter(|s| !s.is_empty());
+            let sc_family = match (sc_provider, sc_model) {
                 (Some(p), Some(m)) => {
                     Some(infer_model_family(p, m, run.sous_chef_family.as_deref()))
                 }
@@ -528,23 +557,26 @@ pub fn build_verified_autonomy_report(
                     .map(str::to_ascii_lowercase),
             };
 
-            let key: PairingKey = (
-                lc_provider.to_owned(),
-                lc_model.to_owned(),
+            let key: BorrowedPairingKey<'_> = (
+                lc_provider,
+                lc_model,
                 lc_family,
                 sc_provider,
                 sc_model,
                 sc_family,
             );
-            by_pairing.entry(key).or_default().push(run);
+            by_pairing
+                .entry(key)
+                .or_default()
+                .push_with_merged_prs(run, &merged_prs);
         }
     }
 
     let mut by_repository: Vec<RepoAutonomyRow> = by_repo
         .into_iter()
         .map(|((target_id, repository), acc)| RepoAutonomyRow {
-            target_id,
-            repository,
+            target_id: target_id.to_owned(),
+            repository: repository.to_owned(),
             metrics: acc.finish(),
         })
         .collect();
@@ -589,11 +621,11 @@ pub fn build_verified_autonomy_report(
                     .as_deref()
                     .is_some_and(|sc| !sc.is_empty() && sc != line_cook_family);
                 ModelPairingAutonomyRow {
-                    line_cook_provider,
-                    line_cook_model,
+                    line_cook_provider: line_cook_provider.to_owned(),
+                    line_cook_model: line_cook_model.to_owned(),
                     line_cook_family,
-                    sous_chef_provider,
-                    sous_chef_model,
+                    sous_chef_provider: sous_chef_provider.map(str::to_owned),
+                    sous_chef_model: sous_chef_model.map(str::to_owned),
                     sous_chef_family,
                     cross_model,
                     metrics: acc.finish(),

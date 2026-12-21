@@ -29,10 +29,13 @@ pub use observed::{
     observed_interval_id, ObservedAck, ObservedGateBatch, ObservedGateJob, OBSERVED_PROVIDER,
 };
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -434,8 +437,7 @@ fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
         return Err(EventError::Invalid("test_cases need a run_id".to_owned()));
     }
     let run_key = run_id.as_deref().unwrap_or("");
-    let payload_value = payload.to_json_value();
-    let payload_json = payload_value.to_string();
+    let payload_json = payload.to_canonical_json();
     if payload_json.len() > MAX_PAYLOAD_BYTES {
         return Err(EventError::TooLarge(format!(
             "event {} payload exceeds {MAX_PAYLOAD_BYTES} bytes",
@@ -473,7 +475,7 @@ fn decode_event(raw: Value) -> Result<ControllerEvent, EventError> {
         payload_json,
         payload_hash: String::new(),
     };
-    event.payload_hash = hash_event(&event, &payload_value);
+    event.payload_hash = hash_event(&event);
     Ok(event)
 }
 
@@ -588,6 +590,13 @@ pub enum IntervalStatus {
 }
 
 impl IntervalStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Active => "active",
+        }
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         Some(match raw {
             "queued" => Self::Queued,
@@ -720,6 +729,16 @@ pub enum AdmissionOutcome {
     Denied,
 }
 
+impl AdmissionOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::TimedOut => "timed_out",
+            Self::Denied => "denied",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerOutcome {
@@ -727,6 +746,17 @@ pub enum RunnerOutcome {
     Failed,
     Skipped,
     Errored,
+}
+
+impl RunnerOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Errored => "errored",
+        }
+    }
 }
 
 fn parse_job_observation(value: &Value) -> Result<OwnedJobObservation, EventError> {
@@ -887,8 +917,10 @@ impl ControllerEventPayload {
         non_empty(self.node_name.as_ref())
     }
 
-    fn to_json_value(&self) -> Value {
-        serde_json::to_value(self).expect("ControllerEventPayload always serializes to JSON")
+    fn to_canonical_json(&self) -> String {
+        let mut buf = Vec::with_capacity(256);
+        write_canonical_payload(&mut buf, self);
+        String::from_utf8(buf).expect("canonical payload JSON is always valid UTF-8")
     }
 
     /// Keep only allowlisted payload fields, type-check them and redact text.
@@ -1123,24 +1155,42 @@ const TOKEN_PREFIXES: &[&str] = &[
     "oue_",
 ];
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn contains_sensitive_key(s: &str) -> bool {
+    !s.is_empty()
+        && SENSITIVE_KEYS
+            .iter()
+            .any(|k| contains_ascii_case_insensitive(s, k))
+}
+
 /// Redact credentials from free text: `KEY=value` / `key: value` pairs with a
 /// sensitive key, `Bearer`/`Authorization` values, URL user-info, well-known
 /// token prefixes and long high-entropy words.
 pub(crate) fn redact_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut redact_next = false;
-    for (i, piece) in input.split_inclusive(char::is_whitespace).enumerate() {
+    for piece in input.split_inclusive(char::is_whitespace) {
         let word = piece.trim_end_matches(char::is_whitespace);
         let space = &piece[word.len()..];
-        let _ = i;
         if word.is_empty() {
             out.push_str(piece);
             continue;
         }
         let bare = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')'));
-        let lower = bare.trim_end_matches(':').to_ascii_lowercase();
+        let stem = bare.trim_end_matches(':');
         if redact_next {
-            if matches!(lower.as_str(), "bearer" | "basic") {
+            if stem.eq_ignore_ascii_case("bearer") || stem.eq_ignore_ascii_case("basic") {
                 out.push_str(word);
                 out.push_str(space);
                 continue;
@@ -1150,13 +1200,11 @@ pub(crate) fn redact_text(input: &str) -> String {
             redact_next = false;
             continue;
         }
-        if matches!(
-            lower.as_str(),
-            "bearer" | "basic" | "authorization" | "token"
-        ) || (bare.ends_with([':', '='])
-            && SENSITIVE_KEYS
-                .iter()
-                .any(|s| bare[..bare.len() - 1].to_ascii_uppercase().contains(s)))
+        if stem.eq_ignore_ascii_case("bearer")
+            || stem.eq_ignore_ascii_case("basic")
+            || stem.eq_ignore_ascii_case("authorization")
+            || stem.eq_ignore_ascii_case("token")
+            || (bare.ends_with([':', '=']) && contains_sensitive_key(&bare[..bare.len() - 1]))
         {
             out.push_str(word);
             out.push_str(space);
@@ -1169,30 +1217,34 @@ pub(crate) fn redact_text(input: &str) -> String {
     out
 }
 
-fn redact_word(bare: &str, word: &str) -> String {
+fn redact_word<'a>(bare: &str, word: &'a str) -> Cow<'a, str> {
     if let Some(at) = bare.find("://") {
         let rest = &bare[at + 3..];
         let authority = rest.split('/').next().unwrap_or("");
         if let Some(userinfo_end) = authority.rfind('@') {
-            return format!("{}://{REDACTED}@{}", &bare[..at], &rest[userinfo_end + 1..]);
+            return Cow::Owned(format!(
+                "{}://{REDACTED}@{}",
+                &bare[..at],
+                &rest[userinfo_end + 1..]
+            ));
         }
-        return word.to_owned();
+        return Cow::Borrowed(word);
     }
     if let Some(sep) = bare.find(['=', ':']) {
-        let key = bare[..sep].to_ascii_uppercase();
-        if !key.is_empty() && SENSITIVE_KEYS.iter().any(|s| key.contains(s)) {
-            return format!("{}{REDACTED}", &bare[..=sep]);
+        let key = &bare[..sep];
+        if contains_sensitive_key(key) {
+            return Cow::Owned(format!("{}{REDACTED}", &bare[..=sep]));
         }
         let value = &bare[sep + 1..];
         if is_secret_like(value) {
-            return format!("{}{REDACTED}", &bare[..=sep]);
+            return Cow::Owned(format!("{}{REDACTED}", &bare[..=sep]));
         }
-        return word.to_owned();
+        return Cow::Borrowed(word);
     }
     if is_secret_like(bare) {
-        return REDACTED.to_owned();
+        return Cow::Borrowed(REDACTED);
     }
-    word.to_owned()
+    Cow::Borrowed(word)
 }
 
 fn is_secret_like(word: &str) -> bool {
@@ -1214,198 +1266,325 @@ fn is_secret_like(word: &str) -> bool {
     token_chars && digits && upper && lower
 }
 
-fn canonical(value: &Value) -> Value {
+struct Sha256Writer(Sha256);
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_key<W: Write>(w: &mut W, first: &mut bool, key: &str) {
+    if !*first {
+        let _ = w.write_all(b",");
+    }
+    *first = false;
+    let _ = w.write_all(b"\"");
+    let _ = w.write_all(key.as_bytes());
+    let _ = w.write_all(b"\":");
+}
+
+#[inline]
+fn write_json_str<W: Write>(w: &mut W, s: &str) {
+    serde_json::to_writer(&mut *w, s).expect("in-memory JSON string write never fails");
+}
+
+#[inline]
+fn write_opt_json_str<W: Write>(w: &mut W, first: &mut bool, key: &str, value: Option<&str>) {
+    if let Some(s) = value {
+        write_key(w, first, key);
+        write_json_str(w, s);
+    }
+}
+
+#[inline]
+fn write_opt_i64<W: Write>(w: &mut W, first: &mut bool, key: &str, value: Option<i64>) {
+    if let Some(v) = value {
+        write_key(w, first, key);
+        let _ = write!(w, "{v}");
+    }
+}
+
+#[inline]
+fn write_nullable_str<W: Write>(w: &mut W, first: &mut bool, key: &str, value: Option<&str>) {
+    write_key(w, first, key);
     match value {
-        Value::Object(map) => {
-            let keys: BTreeSet<&String> = map.keys().collect();
-            let mut out = Map::new();
-            for key in keys {
-                out.insert(key.clone(), canonical(&map[key]));
+        Some(s) => write_json_str(w, s),
+        None => {
+            let _ = w.write_all(b"null");
+        }
+    }
+}
+
+#[inline]
+fn write_nullable_i64<W: Write>(w: &mut W, first: &mut bool, key: &str, value: Option<i64>) {
+    write_key(w, first, key);
+    match value {
+        Some(v) => {
+            let _ = write!(w, "{v}");
+        }
+        None => {
+            let _ = w.write_all(b"null");
+        }
+    }
+}
+
+fn write_canonical_capacity<W: Write>(w: &mut W, cap: &CapacityPayload) {
+    let CapacityPayload {
+        scope,
+        quota_cpu_millis,
+        quota_mem_mib,
+        used_cpu_millis,
+        used_mem_mib,
+        slots_total,
+        slots_used,
+    } = cap;
+    let _ = w.write_all(b"{");
+    let mut first = true;
+    write_opt_i64(w, &mut first, "quota_cpu_millis", *quota_cpu_millis);
+    write_opt_i64(w, &mut first, "quota_mem_mib", *quota_mem_mib);
+    write_key(w, &mut first, "scope");
+    write_json_str(w, scope);
+    write_opt_i64(w, &mut first, "slots_total", *slots_total);
+    write_opt_i64(w, &mut first, "slots_used", *slots_used);
+    write_opt_i64(w, &mut first, "used_cpu_millis", *used_cpu_millis);
+    write_opt_i64(w, &mut first, "used_mem_mib", *used_mem_mib);
+    let _ = w.write_all(b"}");
+}
+
+fn write_canonical_job_observation<W: Write>(w: &mut W, obs: &OwnedJobObservation) {
+    let _ = w.write_all(b"{");
+    match obs {
+        OwnedJobObservation::HeavyGateAdmission(HeavyGateAdmissionPayload { wait_ms, outcome }) => {
+            let _ = write!(
+                w,
+                "\"kind\":\"heavy_gate_admission\",\"outcome\":\"{}\",\"wait_ms\":{wait_ms}",
+                outcome.as_str()
+            );
+        }
+        OwnedJobObservation::RunnerResult(RunnerResultPayload {
+            runner,
+            outcome,
+            duration_ms,
+        }) => {
+            let _ = write!(
+                w,
+                "\"duration_ms\":{duration_ms},\"kind\":\"runner_result\",\"outcome\":\"{}\",\"runner\":",
+                outcome.as_str()
+            );
+            write_json_str(w, runner);
+        }
+        OwnedJobObservation::WorkSplit(WorkSplitPayload {
+            observed_ms,
+            managed_ms,
+            idle_ms,
+        }) => {
+            let _ = write!(
+                w,
+                "\"idle_ms\":{idle_ms},\"kind\":\"work_split\",\"managed_ms\":{managed_ms},\"observed_ms\":{observed_ms}"
+            );
+        }
+    }
+    let _ = w.write_all(b"}");
+}
+
+fn write_canonical_test_case<W: Write>(w: &mut W, tc: &TestCasePayload) {
+    let TestCasePayload {
+        suite,
+        case_name,
+        outcome,
+        duration_ms,
+    } = tc;
+    let _ = w.write_all(b"{");
+    let mut first = true;
+    write_key(w, &mut first, "case_name");
+    write_json_str(w, case_name);
+    write_opt_i64(w, &mut first, "duration_ms", *duration_ms);
+    write_key(w, &mut first, "outcome");
+    write_json_str(w, outcome.as_str());
+    write_key(w, &mut first, "suite");
+    write_json_str(w, suite);
+    let _ = w.write_all(b"}");
+}
+
+fn write_canonical_payload<W: Write>(w: &mut W, payload: &ControllerEventPayload) {
+    let ControllerEventPayload {
+        agent,
+        capacity,
+        claim_name,
+        claim_uid,
+        end_reason,
+        exit_code,
+        failure_category,
+        interval_kind,
+        job_observation,
+        lease_expires_at_ns,
+        measured_cpu_millis,
+        measured_mem_mib,
+        message,
+        model,
+        node_name,
+        provider,
+        queue_reason,
+        requested_cpu_millis,
+        requested_mem_mib,
+        role,
+        runtime,
+        slot,
+        stage,
+        status,
+        test_cases,
+        worker,
+    } = payload;
+
+    let _ = w.write_all(b"{");
+    let mut first = true;
+    write_opt_json_str(w, &mut first, "agent", agent.as_deref());
+    if let Some(cap) = capacity {
+        write_key(w, &mut first, "capacity");
+        write_canonical_capacity(w, cap);
+    }
+    write_opt_json_str(w, &mut first, "claim_name", claim_name.as_deref());
+    write_opt_json_str(w, &mut first, "claim_uid", claim_uid.as_deref());
+    write_opt_json_str(w, &mut first, "end_reason", end_reason.as_deref());
+    write_opt_i64(w, &mut first, "exit_code", *exit_code);
+    write_opt_json_str(
+        w,
+        &mut first,
+        "failure_category",
+        failure_category.as_deref(),
+    );
+    write_opt_json_str(
+        w,
+        &mut first,
+        "interval_kind",
+        interval_kind.map(IntervalKind::as_str),
+    );
+    if let Some(obs) = job_observation {
+        write_key(w, &mut first, "job_observation");
+        write_canonical_job_observation(w, obs);
+    }
+    write_opt_i64(w, &mut first, "lease_expires_at_ns", *lease_expires_at_ns);
+    write_opt_i64(w, &mut first, "measured_cpu_millis", *measured_cpu_millis);
+    write_opt_i64(w, &mut first, "measured_mem_mib", *measured_mem_mib);
+    write_opt_json_str(w, &mut first, "message", message.as_deref());
+    write_opt_json_str(w, &mut first, "model", model.as_deref());
+    write_opt_json_str(w, &mut first, "node_name", node_name.as_deref());
+    write_opt_json_str(w, &mut first, "provider", provider.as_deref());
+    write_opt_json_str(w, &mut first, "queue_reason", queue_reason.as_deref());
+    write_opt_i64(w, &mut first, "requested_cpu_millis", *requested_cpu_millis);
+    write_opt_i64(w, &mut first, "requested_mem_mib", *requested_mem_mib);
+    write_opt_json_str(w, &mut first, "role", role.as_deref());
+    write_opt_json_str(w, &mut first, "runtime", runtime.map(EventRuntime::as_str));
+    write_opt_json_str(w, &mut first, "slot", slot.as_deref());
+    write_opt_json_str(w, &mut first, "stage", stage.as_deref());
+    write_opt_json_str(w, &mut first, "status", status.map(IntervalStatus::as_str));
+    if let Some(cases) = test_cases {
+        write_key(w, &mut first, "test_cases");
+        let _ = w.write_all(b"[");
+        for (idx, tc) in cases.iter().enumerate() {
+            if idx > 0 {
+                let _ = w.write_all(b",");
             }
-            Value::Object(out)
+            write_canonical_test_case(w, tc);
         }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        other => other.clone(),
+        let _ = w.write_all(b"]");
     }
+    write_opt_json_str(w, &mut first, "worker", worker.as_deref());
+    let _ = w.write_all(b"}");
 }
 
-fn sorted_json(value: &Value) -> String {
-    // `canonical` rebuilds maps in key order, which serializes identically
-    // whether or not `serde_json` preserves insertion order.
-    match canonical(value) {
-        Value::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), sorted_json(v)))
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(sorted_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        other => other.to_string(),
-    }
-}
+fn hash_event(event: &ControllerEvent) -> String {
+    let ControllerEvent {
+        event_id: _,
+        observer,
+        kind,
+        source_event_id,
+        interval_id,
+        parent_interval_id,
+        kitchen_id,
+        repo,
+        feature,
+        workstream_id,
+        contribution_id,
+        run_id,
+        attempt,
+        candidate_sha,
+        target_sha,
+        pr_number,
+        gate,
+        source_time_ns,
+        payload: _,
+        payload_json,
+        payload_hash: _,
+    } = event;
 
-fn hash_event(event: &ControllerEvent, payload_value: &Value) -> String {
-    let identity = serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "observer": event.observer.as_str(),
-        "kind": event.kind.as_str(),
-        "source_event_id": event.source_event_id,
-        "interval_id": event.interval_id,
-        "parent_interval_id": event.parent_interval_id,
-        "kitchen_id": event.kitchen_id,
-        "repo": event.repo,
-        "feature": event.feature,
-        "workstream_id": event.workstream_id,
-        "contribution_id": event.contribution_id,
-        "run_id": event.run_id,
-        "attempt": event.attempt,
-        "candidate_sha": event.candidate_sha,
-        "target_sha": event.target_sha,
-        "pr_number": event.pr_number,
-        "gate": event.gate,
-        "source_time_ns": event.source_time_ns,
-        "payload": payload_value,
-    });
-    sha256_hex(sorted_json(&identity).as_bytes())
+    let mut w = Sha256Writer(Sha256::new());
+    let _ = w.write_all(b"{");
+    let mut first = true;
+    write_nullable_i64(&mut w, &mut first, "attempt", *attempt);
+    write_nullable_str(
+        &mut w,
+        &mut first,
+        "candidate_sha",
+        candidate_sha.as_deref(),
+    );
+    write_nullable_str(
+        &mut w,
+        &mut first,
+        "contribution_id",
+        contribution_id.as_deref(),
+    );
+    write_nullable_str(&mut w, &mut first, "feature", feature.as_deref());
+    write_nullable_str(&mut w, &mut first, "gate", gate.as_deref());
+    write_nullable_str(&mut w, &mut first, "interval_id", interval_id.as_deref());
+    write_key(&mut w, &mut first, "kind");
+    write_json_str(&mut w, kind.as_str());
+    write_key(&mut w, &mut first, "kitchen_id");
+    write_json_str(&mut w, kitchen_id);
+    write_key(&mut w, &mut first, "observer");
+    write_json_str(&mut w, observer.as_str());
+    write_nullable_str(
+        &mut w,
+        &mut first,
+        "parent_interval_id",
+        parent_interval_id.as_deref(),
+    );
+    write_key(&mut w, &mut first, "payload");
+    let _ = w.write_all(payload_json.as_bytes());
+    write_nullable_i64(&mut w, &mut first, "pr_number", *pr_number);
+    write_key(&mut w, &mut first, "repo");
+    write_json_str(&mut w, repo);
+    write_nullable_str(&mut w, &mut first, "run_id", run_id.as_deref());
+    write_key(&mut w, &mut first, "schema_version");
+    let _ = write!(&mut w, "{SCHEMA_VERSION}");
+    write_key(&mut w, &mut first, "source_event_id");
+    write_json_str(&mut w, source_event_id);
+    write_key(&mut w, &mut first, "source_time_ns");
+    let _ = write!(&mut w, "{source_time_ns}");
+    write_nullable_str(&mut w, &mut first, "target_sha", target_sha.as_deref());
+    write_nullable_str(
+        &mut w,
+        &mut first,
+        "workstream_id",
+        workstream_id.as_deref(),
+    );
+    let _ = w.write_all(b"}");
+    hex::encode(w.0.finalize())
 }
 
 fn token_hash(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 (avoids adding `sha2` to `order-up-db/Cargo.toml`).
 fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, b) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    hex::encode(out)
+    hex::encode(Sha256::digest(data))
 }
 
 // ---------------------------------------------------------------------------
@@ -2737,5 +2916,179 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn streaming_canonical_hash_matches_reference_json_across_payload_variants() {
+        fn ref_sorted_json(value: &Value) -> String {
+            match value {
+                Value::Object(map) => {
+                    let keys: BTreeSet<&String> = map.keys().collect();
+                    let parts: Vec<String> = keys
+                        .into_iter()
+                        .map(|k| {
+                            format!("{}:{}", Value::String(k.clone()), ref_sorted_json(&map[k]))
+                        })
+                        .collect();
+                    format!("{{{}}}", parts.join(","))
+                }
+                Value::Array(items) => {
+                    let parts: Vec<String> = items.iter().map(ref_sorted_json).collect();
+                    format!("[{}]", parts.join(","))
+                }
+                other => other.to_string(),
+            }
+        }
+
+        fn ref_hash_event(event: &ControllerEvent) -> (String, String) {
+            let payload_val = serde_json::to_value(&event.payload).expect("serialize payload");
+            let payload_json = ref_sorted_json(&payload_val);
+            let identity = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "observer": event.observer.as_str(),
+                "kind": event.kind.as_str(),
+                "source_event_id": event.source_event_id,
+                "interval_id": event.interval_id,
+                "parent_interval_id": event.parent_interval_id,
+                "kitchen_id": event.kitchen_id,
+                "repo": event.repo,
+                "feature": event.feature,
+                "workstream_id": event.workstream_id,
+                "contribution_id": event.contribution_id,
+                "run_id": event.run_id,
+                "attempt": event.attempt,
+                "candidate_sha": event.candidate_sha,
+                "target_sha": event.target_sha,
+                "pr_number": event.pr_number,
+                "gate": event.gate,
+                "source_time_ns": event.source_time_ns,
+                "payload": payload_val,
+            });
+            (
+                payload_json,
+                sha256_hex(ref_sorted_json(&identity).as_bytes()),
+            )
+        }
+
+        let payloads = [
+            ControllerEventPayload::default(),
+            ControllerEventPayload {
+                agent: Some("agent-1".to_owned()),
+                capacity: Some(CapacityPayload {
+                    scope: "kitchen".to_owned(),
+                    quota_cpu_millis: Some(4000),
+                    quota_mem_mib: Some(8192),
+                    used_cpu_millis: Some(1500),
+                    used_mem_mib: Some(2048),
+                    slots_total: Some(4),
+                    slots_used: Some(2),
+                }),
+                claim_name: Some("worker-1".to_owned()),
+                claim_uid: Some("uid-1".to_owned()),
+                end_reason: Some("passed".to_owned()),
+                exit_code: Some(-1),
+                failure_category: Some("stage_failed".to_owned()),
+                interval_kind: Some(IntervalKind::Verify),
+                job_observation: Some(OwnedJobObservation::HeavyGateAdmission(
+                    HeavyGateAdmissionPayload {
+                        wait_ms: 42,
+                        outcome: AdmissionOutcome::Admitted,
+                    },
+                )),
+                lease_expires_at_ns: Some(9_000_000),
+                measured_cpu_millis: Some(1200),
+                measured_mem_mib: Some(512),
+                message: Some("quote \" and slash \\ and newline\nunicode 🦀".to_owned()),
+                model: Some("claude-sonnet".to_owned()),
+                node_name: Some("node-a".to_owned()),
+                provider: Some("anthropic".to_owned()),
+                queue_reason: Some("capacity".to_owned()),
+                requested_cpu_millis: Some(2000),
+                requested_mem_mib: Some(1024),
+                role: Some("verifier".to_owned()),
+                runtime: Some(EventRuntime::Remote),
+                slot: Some("slot-0".to_owned()),
+                stage: Some("quick".to_owned()),
+                status: Some(IntervalStatus::Active),
+                test_cases: Some(vec![
+                    TestCasePayload {
+                        suite: "unit".to_owned(),
+                        case_name: "case::a".to_owned(),
+                        outcome: TestCaseOutcome::Passed,
+                        duration_ms: Some(12),
+                    },
+                    TestCasePayload {
+                        suite: "unit".to_owned(),
+                        case_name: "case::b".to_owned(),
+                        outcome: TestCaseOutcome::Flaky,
+                        duration_ms: None,
+                    },
+                ]),
+                worker: Some("worker-pod".to_owned()),
+            },
+            ControllerEventPayload {
+                job_observation: Some(OwnedJobObservation::RunnerResult(RunnerResultPayload {
+                    runner: "cargo-nextest".to_owned(),
+                    outcome: RunnerOutcome::Failed,
+                    duration_ms: 1234,
+                })),
+                status: Some(IntervalStatus::Queued),
+                runtime: Some(EventRuntime::Local),
+                ..Default::default()
+            },
+            ControllerEventPayload {
+                job_observation: Some(OwnedJobObservation::WorkSplit(WorkSplitPayload {
+                    observed_ms: 1000,
+                    managed_ms: 800,
+                    idle_ms: 200,
+                })),
+                ..Default::default()
+            },
+        ];
+
+        for (idx, payload) in payloads.into_iter().enumerate() {
+            let payload_json = payload.to_canonical_json();
+            let mut event = ControllerEvent {
+                event_id: format!("ev-{idx}"),
+                observer: if idx % 2 == 0 {
+                    Observer::Verifier
+                } else {
+                    Observer::Gate
+                },
+                kind: if idx == 0 {
+                    EventKind::Point
+                } else {
+                    EventKind::End
+                },
+                source_event_id: format!("src-{idx}"),
+                interval_id: (idx > 0).then(|| format!("int-{idx}")),
+                parent_interval_id: (idx == 1).then(|| "parent-0".to_owned()),
+                kitchen_id: "kitchen-1".to_owned(),
+                repo: "owner/repo".to_owned(),
+                feature: (idx == 1).then(|| "feat\"x".to_owned()),
+                workstream_id: (idx == 1).then(|| "ws-1".to_owned()),
+                contribution_id: (idx == 1).then(|| "contrib-1".to_owned()),
+                run_id: (idx > 0).then(|| "run-1".to_owned()),
+                attempt: (idx > 0).then_some(2),
+                candidate_sha: (idx == 1).then(|| "deadbeef".to_owned()),
+                target_sha: (idx == 1).then(|| "cafebabe".to_owned()),
+                pr_number: (idx == 1).then_some(42),
+                gate: (idx == 1).then(|| "quick".to_owned()),
+                source_time_ns: 1_700_000_000 + idx as i64,
+                payload,
+                payload_json,
+                payload_hash: String::new(),
+            };
+            event.payload_hash = hash_event(&event);
+            let (expected_json, expected_hash) = ref_hash_event(&event);
+            assert_eq!(
+                event.payload_json, expected_json,
+                "payload_json mismatch at {idx}"
+            );
+            assert_eq!(
+                event.payload_hash, expected_hash,
+                "payload_hash mismatch at {idx}"
+            );
+        }
     }
 }

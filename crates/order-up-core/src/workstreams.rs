@@ -87,7 +87,11 @@ pub fn placing(run: &RunRow) -> (&str, i64) {
 }
 
 /// Exact port of `workstreams.py::current_runs`.
-pub fn current_runs<'a>(runs: &'a [RunRow]) -> Vec<&'a RunRow> {
+pub fn current_runs(runs: &[RunRow]) -> Vec<&RunRow> {
+    current_runs_iter(runs)
+}
+
+pub(crate) fn current_runs_iter<'a>(runs: impl IntoIterator<Item = &'a RunRow>) -> Vec<&'a RunRow> {
     let mut order: Vec<(&'a str, &'a str, &'a str)> = Vec::new();
     let mut newest: HashMap<(&'a str, &'a str, &'a str), &'a RunRow> = HashMap::new();
     let mut loose = Vec::new();
