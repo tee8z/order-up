@@ -11,7 +11,6 @@ use crate::units::UnitInfo;
 use order_up_core::capacity::{CapacityVerdict, CapacityView};
 use serde::Serialize;
 use serde_json::Value;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -522,12 +521,13 @@ pub fn build(
     stale.extend(stopped);
 
     let mut tickets: Vec<&Entry> = ledger.tickets.iter().collect();
-    tickets.sort_by_key(|entry| {
-        (
-            Reverse(entry.record.priority.unwrap_or(default_priority)),
-            entry.order(),
-            entry.file.clone(),
-        )
+    tickets.sort_by(|a, b| {
+        b.record
+            .priority
+            .unwrap_or(default_priority)
+            .cmp(&a.record.priority.unwrap_or(default_priority))
+            .then_with(|| a.order().cmp(&b.order()))
+            .then_with(|| a.file.as_str().cmp(b.file.as_str()))
     });
     let (mut waiting, stopped): (Vec<Item>, Vec<Item>) = tickets
         .iter()
@@ -1236,19 +1236,34 @@ fn build_work_units(
         })
         .collect();
 
-    let mut groups: HashMap<String, Vec<&PaseoAgent>> = HashMap::new();
-    let mut agent_to_key: HashMap<&str, String> = HashMap::new();
+    #[derive(Copy, Clone, Eq, PartialEq, Hash)]
+    enum GroupKey<'a> {
+        Workstream(&'a str),
+        Agent(&'a str),
+    }
+
+    impl GroupKey<'_> {
+        fn into_string(self) -> String {
+            match self {
+                Self::Workstream(issue) => format!("workstream:{issue}"),
+                Self::Agent(id) => format!("agent:{id}"),
+            }
+        }
+    }
+
+    let mut groups: HashMap<GroupKey<'_>, Vec<&PaseoAgent>> = HashMap::new();
+    let mut agent_to_key: HashMap<&str, GroupKey<'_>> = HashMap::new();
     for agent in floor_agents {
         let key = match agent.workstream.as_deref() {
-            Some(issue) => format!("workstream:{issue}"),
-            None => format!("agent:{}", agent.id),
+            Some(issue) => GroupKey::Workstream(issue),
+            None => GroupKey::Agent(agent.id.as_str()),
         };
-        agent_to_key.insert(agent.id.as_str(), key.clone());
+        agent_to_key.insert(agent.id.as_str(), key);
         groups.entry(key).or_default().push(agent);
     }
 
-    let mut running_by_key: HashMap<String, &Item> = HashMap::new();
-    let mut waiting_by_key: HashMap<String, (usize, &Item)> = HashMap::new();
+    let mut running_by_key: HashMap<GroupKey<'_>, &Item> = HashMap::new();
+    let mut waiting_by_key: HashMap<GroupKey<'_>, (usize, &Item)> = HashMap::new();
     let mut standalone_running: Vec<&Item> = Vec::new();
     let mut standalone_waiting: Vec<(usize, &Item)> = Vec::new();
 
@@ -1257,7 +1272,7 @@ fn build_work_units(
             .agent
             .as_deref()
             .and_then(|id| agent_to_key.get(id))
-            .cloned();
+            .copied();
         match key {
             Some(key) => {
                 running_by_key.entry(key).or_insert(item);
@@ -1270,7 +1285,7 @@ fn build_work_units(
             .agent
             .as_deref()
             .and_then(|id| agent_to_key.get(id))
-            .cloned();
+            .copied();
         match key {
             Some(key) => {
                 waiting_by_key.entry(key).or_insert((index + 1, item));
@@ -1418,7 +1433,7 @@ fn build_work_units(
             });
 
         units.push(WorkUnit {
-            key,
+            key: key.into_string(),
             issue_ref,
             project,
             title: unit_title,
@@ -1935,15 +1950,18 @@ struct Admission<'a> {
 struct History<'a> {
     reasons: HashMap<&'a str, &'a str>,
     admissions: Vec<Admission<'a>>,
-    running: Vec<&'a str>,
-    waiting: Vec<&'a str>,
+    latest_by_owner: HashMap<&'a str, usize>,
+    latest_by_agent: HashMap<&'a str, usize>,
+    running: HashSet<&'a str>,
+    waiting: HashSet<&'a str>,
 }
 
 impl<'a> History<'a> {
     fn new(events: &'a [Event], ledger: &'a Ledger) -> History<'a> {
         let mut reasons = HashMap::new();
         let mut admissions: Vec<Admission<'a>> = Vec::new();
-        let mut index: HashMap<&str, usize> = HashMap::new();
+        let mut index: HashMap<&'a str, usize> = HashMap::new();
+        let mut latest_by_agent: HashMap<&'a str, usize> = HashMap::new();
         for event in events {
             let Some(owner) = event.owner.as_deref() else {
                 continue;
@@ -1956,7 +1974,11 @@ impl<'a> History<'a> {
                         .get(owner)
                         .is_some_and(|&at| admissions[at].end.is_none());
                     if !open {
-                        index.insert(owner, admissions.len());
+                        let idx = admissions.len();
+                        index.insert(owner, idx);
+                        if let Some(agent_id) = event.paseo_agent.as_deref() {
+                            latest_by_agent.insert(agent_id, idx);
+                        }
                         admissions.push(Admission {
                             owner,
                             queued: event,
@@ -1983,7 +2005,7 @@ impl<'a> History<'a> {
                 _ => {}
             }
         }
-        let owners = |entries: &'a [Entry]| -> Vec<&'a str> {
+        let owners = |entries: &'a [Entry]| -> HashSet<&'a str> {
             entries
                 .iter()
                 .filter_map(|entry| entry.record.owner.as_deref())
@@ -1992,6 +2014,8 @@ impl<'a> History<'a> {
         History {
             reasons,
             admissions,
+            latest_by_owner: index,
+            latest_by_agent,
             running: owners(ledger.claims.as_slice()),
             waiting: owners(ledger.tickets.as_slice()),
         }
@@ -2002,8 +2026,8 @@ impl<'a> History<'a> {
             Some(end) if end.event == "finished" && end.exit == Some(0) => PhaseState::Done,
             Some(end) if end.event == "cancelled" => PhaseState::Stopped,
             Some(_) => PhaseState::Failed,
-            None if self.running.contains(&admission.owner) => PhaseState::Running,
-            None if self.waiting.contains(&admission.owner) => PhaseState::Waiting,
+            None if self.running.contains(admission.owner) => PhaseState::Running,
+            None if self.waiting.contains(admission.owner) => PhaseState::Waiting,
             None => PhaseState::Stopped,
         }
     }
@@ -2014,10 +2038,10 @@ impl<'a> History<'a> {
         record_admitted_at: Option<f64>,
     ) -> Option<f64> {
         let admission = self
-            .admissions
-            .iter()
-            .rev()
-            .find(|admission| admission.owner == owner && admission.end.is_none())?;
+            .latest_by_owner
+            .get(owner)
+            .map(|&idx| &self.admissions[idx])
+            .filter(|admission| admission.end.is_none())?;
         let admitted_at = record_admitted_at.or(admission.admitted_at)?;
         Some(((admitted_at - admission.queued.at) / 60.0).max(0.0))
     }
@@ -2098,10 +2122,9 @@ impl<'a> History<'a> {
 
     /// The latest admission recorded in history for a Paseo agent, if any.
     fn latest_for_agent(&self, agent_id: &str) -> Option<&Admission<'a>> {
-        self.admissions
-            .iter()
-            .rev()
-            .find(|admission| admission.queued.paseo_agent.as_deref() == Some(agent_id))
+        self.latest_by_agent
+            .get(agent_id)
+            .map(|&idx| &self.admissions[idx])
     }
 
     /// The latest ended admissions, newest first.

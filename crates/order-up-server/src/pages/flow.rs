@@ -1,5 +1,6 @@
 //! Value-stream Flow map views (`/flow`, `/flow/{kind}`, and polled `/fragments/flow`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -264,11 +265,11 @@ fn render_flow_fragment(
     let capacity_stats = [
         StatItem {
             label: "Line Cook slots",
-            value: format!("{} / {}", shared.coding.running, shared.coding.limit),
+            value: format!("{} / {}", shared.coding.running, shared.coding.limit).into(),
             sub: Some(if shared.coding.cleanup > 0 {
-                format!("managed slots · {} cleanup", shared.coding.cleanup)
+                Cow::Owned(format!("managed slots · {} cleanup", shared.coding.cleanup))
             } else {
-                "managed coding slots".to_owned()
+                Cow::Borrowed("managed coding slots")
             }),
             class: if shared.coding.running >= shared.coding.limit {
                 "warn"
@@ -282,11 +283,9 @@ fn render_flow_fragment(
                 "{} / {}",
                 shared.builder.checking.len(),
                 shared.builder.limit
-            ),
-            sub: Some(format!(
-                "{} queued for verification",
-                shared.builder.waiting
-            )),
+            )
+            .into(),
+            sub: Some(format!("{} queued for verification", shared.builder.waiting).into()),
             class: if shared.builder.waiting > 0 {
                 "warn"
             } else {
@@ -295,8 +294,8 @@ fn render_flow_fragment(
         },
         StatItem {
             label: "Open PRs",
-            value: format_usage(shared.prs.open, shared.prs.limit),
-            sub: Some("Order Up pull requests".to_owned()),
+            value: format_usage(shared.prs.open, shared.prs.limit).into(),
+            sub: Some(Cow::Borrowed("Order Up pull requests")),
             class: if shared.prs.open >= shared.prs.limit {
                 "warn"
             } else {
@@ -305,8 +304,8 @@ fn render_flow_fragment(
         },
         StatItem {
             label: "Starts today",
-            value: format_usage(shared.starts.today, shared.starts.limit),
-            sub: Some(shared.starts.day.clone()),
+            value: format_usage(shared.starts.today, shared.starts.limit).into(),
+            sub: Some(Cow::Borrowed(&shared.starts.day)),
             class: if shared.starts.today >= shared.starts.limit {
                 "warn"
             } else {

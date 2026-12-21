@@ -15,7 +15,7 @@ use order_up_core::evals::{EvalKind, EvalRunStatus, RecordEvalRunRequest, Record
 use order_up_db::controller_events::ObserverScope;
 use order_up_db::OrderUpWriteDb;
 use order_up_server::router::{router, LOCAL_API_HEADER};
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -57,7 +57,7 @@ async fn setup_app(read_write: bool) -> (TempDir, AppState, OrderUpWriteDb, Canc
         paseo_cgroup: None,
     });
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: read_write.then(|| write_db.clone()),
         controller: None,
@@ -77,7 +77,7 @@ async fn setup_app(read_write: bool) -> (TempDir, AppState, OrderUpWriteDb, Canc
         fleet: None,
         fixed_now: Some(datetime!(2026-12-13 12:00:00 UTC)),
         metrics,
-    };
+    });
 
     (tmp, state, write_db, cancel)
 }
@@ -121,7 +121,7 @@ async fn remote_health_reconciles_retry_flake_and_worker_loss_from_replayed_even
     assert_eq!(standalone["mode"], "standalone");
     assert_eq!(standalone["persisted"]["coverage"], "missing");
     assert!(standalone["persisted"]["utilization"].is_null());
-    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    Arc::get_mut(&mut state.make_mut().builder).unwrap().units = Units::Remote;
     let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
     let now = state.now().unix_timestamp_nanos() as i64;
     let at = |seconds: i64| now - (200 - seconds) * 1_000_000_000;
@@ -284,7 +284,7 @@ async fn remote_health_reconciles_retry_flake_and_worker_loss_from_replayed_even
 async fn live_scorecard_includes_models_beyond_the_health_display_limit() {
     use order_up_db::controller_events::{decode_batch, kitchen_id};
     let (_tmp, mut state, db, cancel) = setup_app(false).await;
-    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    Arc::get_mut(&mut state.make_mut().builder).unwrap().units = Units::Remote;
     let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
     let now = state.now().unix_timestamp_nanos() as i64;
     let events: Vec<_> = (0..17)
@@ -337,7 +337,7 @@ async fn remote_health_counts_bound_sandbox_loss_only_without_exit_evidence() {
         SandboxAttempt, SandboxCompletion, SandboxDisposition, SandboxUpdate,
     };
     let (_tmp, mut state, db, cancel) = setup_app(false).await;
-    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    Arc::get_mut(&mut state.make_mut().builder).unwrap().units = Units::Remote;
     let now = db.now().unix_timestamp_nanos() as i64;
     for (task, exit_code) in [("gone", None), ("invalid", Some(0)), ("unbound", None)] {
         let bound = task != "unbound";
@@ -378,7 +378,7 @@ async fn remote_health_counts_bound_sandbox_loss_only_without_exit_evidence() {
                 .unwrap();
         }
     }
-    state.fixed_now = Some(db.now());
+    state.make_mut().fixed_now = Some(db.now());
     let (status, view) =
         send_json(&state, Method::GET, "/api/v1/health?hours=24", false, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -393,7 +393,7 @@ async fn remote_health_counts_bound_sandbox_loss_only_without_exit_evidence() {
 async fn remote_health_clips_old_cleanup_and_requires_an_affirmative_landing() {
     use order_up_db::controller_events::{decode_batch, kitchen_id};
     let (_tmp, mut state, db, cancel) = setup_app(false).await;
-    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    Arc::get_mut(&mut state.make_mut().builder).unwrap().units = Units::Remote;
     let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
     let now = state.now().unix_timestamp_nanos() as i64;
     let event = |run: &str, phase: &str, kind: &str, age: i64, reason: Option<&str>| {
@@ -452,7 +452,7 @@ async fn remote_health_clips_old_cleanup_and_requires_an_affirmative_landing() {
 async fn remote_health_keeps_verdict_time_during_cleanup_and_never_counts_heartbeats_as_ends() {
     use order_up_db::controller_events::{decode_batch, kitchen_id};
     let (_tmp, mut state, db, cancel) = setup_app(false).await;
-    Arc::get_mut(&mut state.builder).unwrap().units = Units::Remote;
+    Arc::get_mut(&mut state.make_mut().builder).unwrap().units = Units::Remote;
     let kid = kitchen_id(db.readers()).await.unwrap().unwrap();
     let now = state.now().unix_timestamp_nanos() as i64;
     let event = |run: &str, phase: &str, kind: &str, age: i64| {
@@ -901,7 +901,7 @@ enabled = false
 "#,
     )
     .unwrap();
-    state.projects_file = Some(projects_path);
+    state.make_mut().projects_file = Some(projects_path);
 
     write_db
         .set_setting(
@@ -963,6 +963,33 @@ enabled = false
     assert_eq!(status, StatusCode::OK, "{sched_empty}");
     assert!(sched_empty["skill_consolidate"]["scheduled_targets"].is_null());
 
+    // When projects.toml is missing or invalid with no valid watched registry yet,
+    // SQLite-persisted scheduled_targets must be preserved instead of erased.
+    std::fs::remove_file(state.projects_file.as_ref().unwrap()).unwrap();
+    let (status, sched_missing) =
+        send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{sched_missing}");
+    assert_eq!(
+        sched_missing["skill_consolidate"]["scheduled_targets"],
+        json!(["alpha"])
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let watched_unloaded =
+        order_up_server::state::AppState::with_registry_watch((*state).clone(), rx);
+    let (status, sched_watched_unloaded) = send_json(
+        &watched_unloaded,
+        Method::GET,
+        "/api/v1/schedule",
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sched_watched_unloaded}");
+    assert_eq!(
+        sched_watched_unloaded["skill_consolidate"]["scheduled_targets"],
+        json!(["alpha"])
+    );
+
     cancel.cancel();
 }
 
@@ -984,12 +1011,12 @@ async fn preflight_matches_write_guard_and_rejects_remote_bundles_without_launch
         eval_preflight(&state, false).await["review_eval_blocker"],
         "write_access_required"
     );
-    state.api_write_token = Some("test-token".into());
+    state.make_mut().api_write_token = Some("test-token".into());
     assert_eq!(
         eval_preflight(&state, true).await["review_eval_blocker"],
         "write_access_required"
     );
-    state.api_write_token = None;
+    state.make_mut().api_write_token = None;
 
     let config = serde_json::from_value(json!({
         "state": tmp.path().join("remote"),
@@ -1000,7 +1027,7 @@ async fn preflight_matches_write_guard_and_rejects_remote_bundles_without_launch
     .unwrap();
     let deps =
         order_up_controller::ControllerDeps::production(config, Arc::new(db.clone())).unwrap();
-    state.controller = Some(Arc::new(order_up_controller::Controller::new(deps)));
+    state.make_mut().controller = Some(Arc::new(order_up_controller::Controller::new(deps)));
     let ready = eval_preflight(&state, true).await;
     assert_eq!(ready["actor"], "owner");
     assert_eq!(ready["reviewer_suite"], "reviewer-eval-v1");
@@ -1032,7 +1059,7 @@ async fn preflight_matches_write_guard_and_rejects_remote_bundles_without_launch
     assert_eq!(held["review_eval_blocker"], "execution_hold");
     assert_eq!(held["benchmark_blocker"], "execution_hold");
     assert!(!held.to_string().contains("private note"));
-    state.writer = None;
+    state.make_mut().writer = None;
     assert_eq!(
         eval_preflight(&state, true).await["review_eval_blocker"],
         "read_only"
@@ -1136,7 +1163,7 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
     let deps =
         order_up_controller::ControllerDeps::production(cfg, Arc::new(write_db.clone())).unwrap();
     let controller = Arc::new(order_up_controller::Controller::new(deps));
-    state.controller = Some(controller);
+    state.make_mut().controller = Some(controller);
 
     // 1. Controller-backed GET /api/v1/schedule returns a real boolean worker_ready.
     let (status, sched) = send_json(&state, Method::GET, "/api/v1/schedule", false, None).await;
@@ -1313,7 +1340,7 @@ async fn controller_backed_evals_schedule_and_providers_http_lifecycle() {
             Arc::new(write_db.clone()),
         )
         .unwrap();
-        state.controller = Some(Arc::new(order_up_controller::Controller::new(rdeps)));
+        state.make_mut().controller = Some(Arc::new(order_up_controller::Controller::new(rdeps)));
         assert_eq!(
             eval_preflight(&state, true).await["review_eval_blocker"],
             "remote_builder_helper"

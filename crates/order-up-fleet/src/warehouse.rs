@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use duckdb::{params, params_from_iter, Connection};
@@ -25,7 +26,13 @@ use order_up_core::test_health::{
 use time::{Duration, OffsetDateTime};
 
 use crate::config::DeveloperDirectory;
-use crate::replica::ReplicaExtract;
+use crate::replica::{
+    LiveReplicaSlice, ReplicaExtract, SanitizedCodingSession, SanitizedEvalRun, SanitizedEvalTrial,
+    SanitizedLandQueue, SanitizedRollout, SanitizedRound, SanitizedRun, SanitizedRunIntervention,
+    SanitizedRunVerification, SanitizedSandboxDuration, SanitizedSessionUsage,
+    SanitizedTestOutcome, SanitizedTransition, SanitizedWorkLesson, VerifierEvent,
+    WarehousePayload,
+};
 use crate::storage::is_valid_dev_id;
 
 /// Errors raised when an analytics query violates caller repo ACLs.
@@ -46,24 +53,47 @@ pub enum SourceAccess {
     Full,
 }
 
-/// Manages Hive-partitioned Parquet projections and DuckDB rollup queries.
-#[derive(Debug, Clone)]
-pub struct FleetWarehouse {
+#[derive(Debug)]
+struct FleetWarehouseInner {
     root: PathBuf,
     developers: DeveloperDirectory,
 }
 
+/// Manages Hive-partitioned Parquet projections and DuckDB rollup queries.
+#[derive(Debug, Clone)]
+pub struct FleetWarehouse(Arc<FleetWarehouseInner>);
+
+struct ProjectionInput<'a> {
+    dev_id: &'a str,
+    runs: &'a [SanitizedRun],
+    transitions: &'a [SanitizedTransition],
+    coding_sessions: &'a [SanitizedCodingSession],
+    verifier_events: &'a [VerifierEvent],
+    rounds: &'a [SanitizedRound],
+    test_outcomes: &'a [SanitizedTestOutcome],
+    land_queue: &'a [SanitizedLandQueue],
+    rollouts: &'a [SanitizedRollout],
+    eval_runs: &'a [SanitizedEvalRun],
+    eval_trials: &'a [SanitizedEvalTrial],
+    work_lessons: &'a [SanitizedWorkLesson],
+    session_usage: &'a [SanitizedSessionUsage],
+    run_interventions: &'a [SanitizedRunIntervention],
+    sandbox_durations: &'a [SanitizedSandboxDuration],
+    run_verifications: &'a [SanitizedRunVerification],
+}
+
 impl FleetWarehouse {
     pub fn new(root: PathBuf, developers: DeveloperDirectory) -> Self {
-        Self { root, developers }
+        Self(Arc::new(FleetWarehouseInner { root, developers }))
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.0.root
     }
 
     fn partition_path(&self, table: &str, dev_id: &str) -> PathBuf {
-        self.root
+        self.0
+            .root
             .join(table)
             .join(format!("dev={dev_id}"))
             .join("data.parquet")
@@ -85,7 +115,55 @@ impl FleetWarehouse {
     /// Projects one developer's sanitized [`ReplicaExtract`] into Hive-partitioned
     /// Parquet files via an in-memory DuckDB connection and atomic temp+rename swap.
     pub fn project_replica(&self, extract: &ReplicaExtract) -> Result<()> {
-        if !is_valid_dev_id(&extract.dev_id) {
+        self.project_input(ProjectionInput {
+            dev_id: &extract.dev_id,
+            runs: &extract.runs,
+            transitions: &extract.transitions,
+            coding_sessions: &extract.coding_sessions,
+            verifier_events: &extract.verifier_events,
+            rounds: &extract.rounds,
+            test_outcomes: &extract.test_outcomes,
+            land_queue: &extract.land_queue,
+            rollouts: &extract.rollouts,
+            eval_runs: &extract.eval_runs,
+            eval_trials: &extract.eval_trials,
+            work_lessons: &extract.work_lessons,
+            session_usage: &extract.session_usage,
+            run_interventions: &extract.run_interventions,
+            sandbox_durations: &extract.sandbox_durations,
+            run_verifications: &extract.run_verifications,
+        })
+    }
+
+    /// Projects one developer's split live slice + transient warehouse payload
+    /// into Hive-partitioned Parquet files without cloning any rows.
+    pub(crate) fn project_split(
+        &self,
+        live: &LiveReplicaSlice,
+        warehouse: &WarehousePayload,
+    ) -> Result<()> {
+        self.project_input(ProjectionInput {
+            dev_id: &live.dev_id,
+            runs: &live.runs,
+            transitions: &live.transitions,
+            coding_sessions: &warehouse.coding_sessions,
+            verifier_events: &warehouse.verifier_events,
+            rounds: &warehouse.rounds,
+            test_outcomes: &live.test_outcomes,
+            land_queue: &live.land_queue,
+            rollouts: &live.rollouts,
+            eval_runs: &warehouse.eval_runs,
+            eval_trials: &warehouse.eval_trials,
+            work_lessons: &warehouse.work_lessons,
+            session_usage: &warehouse.session_usage,
+            run_interventions: &warehouse.run_interventions,
+            sandbox_durations: &warehouse.sandbox_durations,
+            run_verifications: &warehouse.run_verifications,
+        })
+    }
+
+    fn project_input(&self, extract: ProjectionInput<'_>) -> Result<()> {
+        if !is_valid_dev_id(extract.dev_id) {
             anyhow::bail!("invalid dev_id `{}`", extract.dev_id);
         }
         let conn = Connection::open_in_memory().context("failed to open in-memory DuckDB")?;
@@ -109,7 +187,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("runs")?;
-            for r in &extract.runs {
+            for r in extract.runs {
                 app.append_row(params![
                     r.id,
                     r.target_id,
@@ -126,7 +204,7 @@ impl FleetWarehouse {
                 ])?;
             }
         }
-        write_parquet_atomic(&conn, "runs", &self.partition_path("runs", &extract.dev_id))?;
+        write_parquet_atomic(&conn, "runs", &self.partition_path("runs", extract.dev_id))?;
 
         // 2. run_transitions
         conn.execute_batch(
@@ -141,7 +219,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("run_transitions")?;
-            for t in &extract.transitions {
+            for t in extract.transitions {
                 app.append_row(params![
                     t.run_id,
                     t.attempt,
@@ -155,7 +233,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "run_transitions",
-            &self.partition_path("run_transitions", &extract.dev_id),
+            &self.partition_path("run_transitions", extract.dev_id),
         )?;
 
         // Match the coding session inside this replica snapshot, before
@@ -189,7 +267,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("verifier_events")?;
-            for event in &extract.verifier_events {
+            for event in extract.verifier_events {
                 let session = sessions.get(&(
                     Some(event.repository.as_str()),
                     event.run_id.as_str(),
@@ -212,7 +290,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "verifier_events",
-            &self.partition_path("verifier_events", &extract.dev_id),
+            &self.partition_path("verifier_events", extract.dev_id),
         )?;
 
         // 3. coding_sessions (sanitized: no bundle/preferences)
@@ -228,7 +306,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("coding_sessions")?;
-            for cs in &extract.coding_sessions {
+            for cs in extract.coding_sessions {
                 app.append_row(params![
                     cs.run_id,
                     cs.attempt,
@@ -242,7 +320,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "coding_sessions",
-            &self.partition_path("coding_sessions", &extract.dev_id),
+            &self.partition_path("coding_sessions", extract.dev_id),
         )?;
 
         // 4. rounds (sanitized: no detail)
@@ -261,7 +339,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("rounds")?;
-            for rnd in &extract.rounds {
+            for rnd in extract.rounds {
                 app.append_row(params![
                     rnd.run_id,
                     rnd.attempt,
@@ -278,7 +356,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "rounds",
-            &self.partition_path("rounds", &extract.dev_id),
+            &self.partition_path("rounds", extract.dev_id),
         )?;
 
         // 5. test_outcomes
@@ -296,7 +374,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("test_outcomes")?;
-            for to in &extract.test_outcomes {
+            for to in extract.test_outcomes {
                 app.append_row(params![
                     to.repository,
                     to.test_name,
@@ -312,7 +390,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "test_outcomes",
-            &self.partition_path("test_outcomes", &extract.dev_id),
+            &self.partition_path("test_outcomes", extract.dev_id),
         )?;
 
         // 6. land_queue
@@ -334,7 +412,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("land_queue")?;
-            for lq in &extract.land_queue {
+            for lq in extract.land_queue {
                 app.append_row(params![
                     lq.repository,
                     lq.target_id,
@@ -354,7 +432,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "land_queue",
-            &self.partition_path("land_queue", &extract.dev_id),
+            &self.partition_path("land_queue", extract.dev_id),
         )?;
 
         // 7. delivery_rollouts
@@ -375,7 +453,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("delivery_rollouts")?;
-            for ro in &extract.rollouts {
+            for ro in extract.rollouts {
                 app.append_row(params![
                     ro.source,
                     ro.app,
@@ -394,7 +472,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "delivery_rollouts",
-            &self.partition_path("delivery_rollouts", &extract.dev_id),
+            &self.partition_path("delivery_rollouts", extract.dev_id),
         )?;
 
         // 8. eval_runs (sanitized: no summary_json or error_message)
@@ -428,7 +506,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("eval_runs")?;
-            for er in &extract.eval_runs {
+            for er in extract.eval_runs {
                 app.append_row(params![
                     er.id,
                     er.kind,
@@ -460,7 +538,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "eval_runs",
-            &self.partition_path("eval_runs", &extract.dev_id),
+            &self.partition_path("eval_runs", extract.dev_id),
         )?;
 
         // 9. eval_trials (sanitized: no detail_json)
@@ -491,7 +569,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("eval_trials")?;
-            for et in &extract.eval_trials {
+            for et in extract.eval_trials {
                 app.append_row(params![
                     et.id,
                     et.eval_run_id,
@@ -520,7 +598,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "eval_trials",
-            &self.partition_path("eval_trials", &extract.dev_id),
+            &self.partition_path("eval_trials", extract.dev_id),
         )?;
 
         // 10. work_lessons (sanitized: no summary, file_path, issue_ref, or pr_url)
@@ -542,7 +620,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("work_lessons")?;
-            for wl in &extract.work_lessons {
+            for wl in extract.work_lessons {
                 // Defense in depth: only retain rule_ref for shared repo/area scopes.
                 let safe_rule_ref = if wl.scope == "repo" || wl.scope == "area" {
                     wl.rule_ref.as_deref()
@@ -568,7 +646,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "work_lessons",
-            &self.partition_path("work_lessons", &extract.dev_id),
+            &self.partition_path("work_lessons", extract.dev_id),
         )?;
 
         // 12. session_usage (allowlisted numeric/structured fields only)
@@ -592,7 +670,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("session_usage")?;
-            for su in &extract.session_usage {
+            for su in extract.session_usage {
                 app.append_row(params![
                     su.id,
                     su.run_id,
@@ -614,7 +692,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "session_usage",
-            &self.partition_path("session_usage", &extract.dev_id),
+            &self.partition_path("session_usage", extract.dev_id),
         )?;
 
         // 13. run_interventions
@@ -628,14 +706,14 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("run_interventions")?;
-            for iv in &extract.run_interventions {
+            for iv in extract.run_interventions {
                 app.append_row(params![iv.run_id, iv.kind, iv.at, iv.repository])?;
             }
         }
         write_parquet_atomic(
             &conn,
             "run_interventions",
-            &self.partition_path("run_interventions", &extract.dev_id),
+            &self.partition_path("run_interventions", extract.dev_id),
         )?;
 
         // 14. sandbox_durations
@@ -648,14 +726,14 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("sandbox_durations")?;
-            for sd in &extract.sandbox_durations {
+            for sd in extract.sandbox_durations {
                 app.append_row(params![sd.run_id, sd.duration_secs, sd.repository])?;
             }
         }
         write_parquet_atomic(
             &conn,
             "sandbox_durations",
-            &self.partition_path("sandbox_durations", &extract.dev_id),
+            &self.partition_path("sandbox_durations", extract.dev_id),
         )?;
 
         // 15. run_verifications
@@ -670,7 +748,7 @@ impl FleetWarehouse {
         )?;
         {
             let mut app = conn.appender("run_verifications")?;
-            for rv in &extract.run_verifications {
+            for rv in extract.run_verifications {
                 app.append_row(params![
                     rv.run_id,
                     rv.passed_expeditor,
@@ -683,7 +761,7 @@ impl FleetWarehouse {
         write_parquet_atomic(
             &conn,
             "run_verifications",
-            &self.partition_path("run_verifications", &extract.dev_id),
+            &self.partition_path("run_verifications", extract.dev_id),
         )?;
 
         Ok(())
@@ -1432,7 +1510,7 @@ impl FleetWarehouse {
                     .map_err(anyhow::Error::from)?;
                 while let Some(row) = rows.next().map_err(anyhow::Error::from)? {
                     let dev_id: String = row.get(0).map_err(anyhow::Error::from)?;
-                    let dim = self.developers.lookup(&dev_id);
+                    let dim = self.0.developers.lookup(&dev_id);
                     by_developer.push(FleetDeveloperVelocity {
                         dev_id,
                         team: dim.and_then(|d| d.team.clone()),

@@ -2470,8 +2470,8 @@ pub(crate) fn target_repository_map(
     state
         .load_registry()
         .targets
-        .into_iter()
-        .map(|(id, profile)| (id, profile.repository))
+        .iter()
+        .map(|(id, profile)| (id.clone(), profile.repository.clone()))
         .collect()
 }
 
@@ -2535,21 +2535,8 @@ pub async fn schedule_snapshot(_actor: Actor, State(state): State<AppState>) -> 
                 |controller| controller.dreams_scheduler_active(),
             );
             if dreams_scheduler_active {
-                let live_registry = state.projects_file.as_ref().and_then(|path| {
-                    std::fs::read_to_string(path).ok().and_then(|raw| {
-                        order_up_core::config::ProjectRegistry::from_toml_str(&raw).ok()
-                    })
-                });
-                if let Some(registry) = live_registry {
+                if let Some(registry) = state.loaded_registry() {
                     snap.skill_consolidate.scheduled_targets = registry
-                        .targets
-                        .iter()
-                        .filter(|(_, profile)| profile.dreams.enabled)
-                        .map(|(target_id, _)| target_id.clone())
-                        .collect();
-                } else if !state.fallback_registry.targets.is_empty() {
-                    snap.skill_consolidate.scheduled_targets = state
-                        .fallback_registry
                         .targets
                         .iter()
                         .filter(|(_, profile)| profile.dreams.enabled)
@@ -2679,6 +2666,14 @@ pub struct HealthApiQuery {
     pub hours: Option<u32>,
 }
 
+#[derive(Serialize)]
+struct HealthJsonResponse<'a> {
+    #[serde(flatten)]
+    report: &'a crate::health_view::HealthView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kitchen_id: Option<&'a str>,
+}
+
 /// `GET /api/v1/health` — builder/controller health JSON with additive `kitchen_id`,
 /// `mode`, `sources` and the persisted SQLite report.
 pub async fn health_json(
@@ -2691,14 +2686,10 @@ pub async fn health_json(
         .await
         .ok()
         .flatten();
-    let mut value = match serde_json::to_value(&report) {
-        Ok(v) => v,
-        Err(err) => return api_error(&state, OrderUpError::InvalidData(err.to_string())),
-    };
-    if let (Some(obj), Some(kid)) = (value.as_object_mut(), kitchen) {
-        obj.insert("kitchen_id".to_owned(), serde_json::Value::String(kid));
-    }
-    json_ok(value)
+    json_ok(HealthJsonResponse {
+        report: &report,
+        kitchen_id: kitchen.as_deref(),
+    })
 }
 
 /// `GET /api/v1/kitchen` — returns this kitchen's immutable UUIDv4 identity.

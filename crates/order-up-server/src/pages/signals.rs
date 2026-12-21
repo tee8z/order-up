@@ -1,5 +1,7 @@
 //! Operational signals view (`/signals` and polled `/fragments/signals`).
 
+use std::borrow::Cow;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -80,8 +82,8 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
     let mut stats = vec![
         StatItem {
             label: "Active signals",
-            value: snap.total_signals.to_string(),
-            sub: Some("items listed below".to_owned()),
+            value: snap.total_signals.to_string().into(),
+            sub: Some(Cow::Borrowed("items listed below")),
             class: if has_stopped_runs
                 || snap.builder_errors > 0
                 || !snap.nightly_signals.is_empty()
@@ -95,8 +97,8 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
         },
         StatItem {
             label: "Order runs needing call",
-            value: snap.needs_call_runs.len().to_string(),
-            sub: Some("stopped, failed, or ready".to_owned()),
+            value: snap.needs_call_runs.len().to_string().into(),
+            sub: Some(Cow::Borrowed("stopped, failed, or ready")),
             class: if has_stopped_runs {
                 "bad"
             } else if !snap.needs_call_runs.is_empty() {
@@ -107,11 +109,14 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
         },
         StatItem {
             label: "Builder & agent alerts",
-            value: snap.builder_signals.len().to_string(),
-            sub: Some(format!(
-                "{} errors · {} your call · {} stale",
-                snap.builder_errors, snap.builder_attention, snap.builder_stale_count
-            )),
+            value: snap.builder_signals.len().to_string().into(),
+            sub: Some(
+                format!(
+                    "{} errors · {} your call · {} stale",
+                    snap.builder_errors, snap.builder_attention, snap.builder_stale_count
+                )
+                .into(),
+            ),
             class: if snap.builder_errors > 0 || snap.builder_stale_count > 0 {
                 "bad"
             } else if snap.builder_attention > 0 {
@@ -123,22 +128,25 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
         StatItem {
             label: "Builder gate pool",
             value: if snap.builder_gate_blocked {
-                format!(
+                Cow::Owned(format!(
                     "Blocked ({}+{})",
                     snap.builder_running, snap.builder_waiting
-                )
+                ))
             } else if snap.builder_running > 0 {
-                format!(
+                Cow::Owned(format!(
                     "{} running · {} queued",
                     snap.builder_running, snap.builder_waiting
-                )
+                ))
             } else {
-                "Open".to_owned()
+                Cow::Borrowed("Open")
             },
-            sub: Some(format!(
-                "gate: {}",
-                crate::signals::signal_state_label(snap.builder_gate_signal)
-            )),
+            sub: Some(
+                format!(
+                    "gate: {}",
+                    crate::signals::signal_state_label(snap.builder_gate_signal)
+                )
+                .into(),
+            ),
             class: if snap.builder_gate_blocked || snap.builder_gate_full {
                 "warn"
             } else if snap.builder_running > 0 {
@@ -151,8 +159,8 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
     if !snap.open_offers.is_empty() {
         stats.push(StatItem {
             label: "Route upgrades",
-            value: snap.open_offers.len().to_string(),
-            sub: Some("pending version offers".to_owned()),
+            value: snap.open_offers.len().to_string().into(),
+            sub: Some(Cow::Borrowed("pending version offers")),
             class: "warn",
         });
     }

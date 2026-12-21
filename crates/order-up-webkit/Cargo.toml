@@ -11,9 +11,9 @@ publish = false
 [dependencies]
 axum.workspace = true
 maud.workspace = true
+sha2.workspace = true
 time.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
 proptest.workspace = true
-sha2.workspace = true

@@ -263,6 +263,39 @@ pub struct SanitizedRunVerification {
     pub repository: String,
 }
 
+/// Live operational slice kept resident in RAM per developer for HTTP/SSE
+/// digests, delivery evidence, timeline queries, and open-flake ACL checks.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveReplicaSlice {
+    pub dev_id: String,
+    pub(crate) target_repositories: BTreeMap<String, String>,
+    pub(crate) imported_merges: Vec<ImportedMerge>,
+    pub(crate) timeline: BTreeMap<String, crate::timeline::History>,
+    pub runs: Vec<SanitizedRun>,
+    pub transitions: Vec<SanitizedTransition>,
+    pub test_outcomes: Vec<SanitizedTestOutcome>,
+    pub land_queue: Vec<SanitizedLandQueue>,
+    pub rollouts: Vec<SanitizedRollout>,
+    pub open_flake_issues: BTreeMap<(String, String), String>,
+}
+
+/// Historical Parquet-only analytics tables detached from [`LiveReplicaSlice`]
+/// so [`crate::engine::FleetEngine`] can drop them from RAM immediately after
+/// `flush_due_parquet` projects them to disk.
+#[derive(Debug, Clone)]
+pub(crate) struct WarehousePayload {
+    pub coding_sessions: Vec<SanitizedCodingSession>,
+    pub verifier_events: Vec<VerifierEvent>,
+    pub rounds: Vec<SanitizedRound>,
+    pub eval_runs: Vec<SanitizedEvalRun>,
+    pub eval_trials: Vec<SanitizedEvalTrial>,
+    pub work_lessons: Vec<SanitizedWorkLesson>,
+    pub session_usage: Vec<SanitizedSessionUsage>,
+    pub run_interventions: Vec<SanitizedRunIntervention>,
+    pub sandbox_durations: Vec<SanitizedSandboxDuration>,
+    pub run_verifications: Vec<SanitizedRunVerification>,
+}
+
 /// Complete sanitized extraction of one developer's replicated `runs.sqlite3`.
 #[derive(Debug, Clone)]
 pub struct ReplicaExtract {
@@ -289,8 +322,40 @@ pub struct ReplicaExtract {
 }
 
 impl ReplicaExtract {
+    /// Splits the full extract into its resident live operational slice and its
+    /// transient Parquet-only warehouse payload without cloning any rows.
+    pub(crate) fn split(self) -> (LiveReplicaSlice, WarehousePayload) {
+        let live = LiveReplicaSlice {
+            dev_id: self.dev_id,
+            target_repositories: self.target_repositories,
+            imported_merges: self.imported_merges,
+            timeline: self.timeline,
+            runs: self.runs,
+            transitions: self.transitions,
+            test_outcomes: self.test_outcomes,
+            land_queue: self.land_queue,
+            rollouts: self.rollouts,
+            open_flake_issues: self.open_flake_issues,
+        };
+        let warehouse = WarehousePayload {
+            coding_sessions: self.coding_sessions,
+            verifier_events: self.verifier_events,
+            rounds: self.rounds,
+            eval_runs: self.eval_runs,
+            eval_trials: self.eval_trials,
+            work_lessons: self.work_lessons,
+            session_usage: self.session_usage,
+            run_interventions: self.run_interventions,
+            sandbox_durations: self.sandbox_durations,
+            run_verifications: self.run_verifications,
+        };
+        (live, warehouse)
+    }
+}
+
+impl LiveReplicaSlice {
     /// Build the live digest only from runs this viewer is authorized to see.
-    pub fn build_digest(
+    pub(crate) fn build_digest(
         &self,
         now: OffsetDateTime,
         window_hours: u32,
@@ -343,50 +408,59 @@ impl ReplicaExtract {
         )
     }
 
-    /// Converts extracted land-queue rows into live `FleetLandQueueItem`s.
-    pub fn land_queue_items(&self) -> Vec<FleetLandQueueItem> {
-        self.land_queue
-            .iter()
-            .filter_map(|row| {
-                let state = LandQueueState::parse(&row.state)?;
-                Some(FleetLandQueueItem {
-                    source: self.dev_id.clone(),
-                    repository: row.repository.clone(),
-                    pr_number: row.pr_number,
-                    pr_url: row.pr_url.clone(),
-                    branch: row.branch.clone(),
-                    base_branch: row.base_branch.clone(),
-                    state,
-                    batch_id: row.batch_id.clone(),
-                    run_id: row.run_id.clone(),
-                    queued_by: row.queued_by.clone(),
-                    queued_at: row.queued_at.clone(),
-                    updated_at: row.updated_at.clone(),
-                })
+    /// Appends authorized land-queue rows into `out`, filtering by `repos`
+    /// before cloning any row fields.
+    pub(crate) fn extend_land_queue_items_for(
+        &self,
+        repos: &BTreeSet<String>,
+        out: &mut Vec<FleetLandQueueItem>,
+    ) {
+        out.extend(self.land_queue.iter().filter_map(|row| {
+            if !order_up_core::digest::repo_allowed(Some(&row.repository), Some(repos)) {
+                return None;
+            }
+            let state = LandQueueState::parse(&row.state)?;
+            Some(FleetLandQueueItem {
+                source: self.dev_id.clone(),
+                repository: row.repository.clone(),
+                pr_number: row.pr_number,
+                pr_url: row.pr_url.clone(),
+                branch: row.branch.clone(),
+                base_branch: row.base_branch.clone(),
+                state,
+                batch_id: row.batch_id.clone(),
+                run_id: row.run_id.clone(),
+                queued_by: row.queued_by.clone(),
+                queued_at: row.queued_at.clone(),
+                updated_at: row.updated_at.clone(),
             })
-            .collect()
+        }));
     }
 
-    /// Converts extracted test outcomes into [`TestOutcomeObservation`]s,
-    /// skipping unrecognized outcome strings rather than fabricating failures.
-    pub fn test_observations(&self) -> Vec<TestOutcomeObservation> {
-        self.test_outcomes
-            .iter()
-            .filter_map(|row| {
-                let outcome = TestOutcome::parse(&row.outcome)?;
-                Some(TestOutcomeObservation {
-                    repository: row.repository.clone(),
-                    test_name: row.test_name.clone(),
-                    source: row.source.clone(),
-                    outcome,
-                    head: row.head.clone(),
-                    branch: row.branch.clone(),
-                    run_id: row.run_id.clone(),
-                    detail_url: None,
-                    observed_at: row.observed_at.clone(),
-                })
+    /// Appends authorized test outcomes into `out`, filtering by `repos` before
+    /// cloning any row fields and skipping unrecognized outcome strings.
+    pub(crate) fn extend_test_observations_for(
+        &self,
+        repos: &BTreeSet<String>,
+        out: &mut Vec<TestOutcomeObservation>,
+    ) {
+        out.extend(self.test_outcomes.iter().filter_map(|row| {
+            if !order_up_core::digest::repo_allowed(Some(&row.repository), Some(repos)) {
+                return None;
+            }
+            let outcome = TestOutcome::parse(&row.outcome)?;
+            Some(TestOutcomeObservation {
+                repository: row.repository.clone(),
+                test_name: row.test_name.clone(),
+                source: row.source.clone(),
+                outcome,
+                head: row.head.clone(),
+                branch: row.branch.clone(),
+                run_id: row.run_id.clone(),
+                detail_url: None,
+                observed_at: row.observed_at.clone(),
             })
-            .collect()
+        }));
     }
 }
 

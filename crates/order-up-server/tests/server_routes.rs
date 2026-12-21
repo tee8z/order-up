@@ -14,7 +14,7 @@ use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_db::{ForecastReadDb, OrderUpReadDb};
 use order_up_server::http::serve;
 use order_up_server::router::router;
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use order_up_webkit::CSP;
 use serde_json::{json, Value};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -346,7 +346,7 @@ deployment = "Manual review and rollout."
     )
     .unwrap();
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db,
         writer: None,
         controller: None,
@@ -366,7 +366,7 @@ deployment = "Manual review and rollout."
         fleet: None,
         fixed_now: Some(now),
         metrics: Arc::new(ServerMetrics::default()),
-    };
+    });
     (tmp, state)
 }
 
@@ -1158,8 +1158,8 @@ async fn summary_exposes_optional_host_alias_and_public_url() {
     assert!(unset.get("hostAlias").is_none());
     assert!(unset.get("publicUrl").is_none());
 
-    state.host_alias = Some("work".to_owned());
-    state.public_url = Some("https://order-up.work.example".to_owned());
+    state.make_mut().host_alias = Some("work".to_owned());
+    state.make_mut().public_url = Some("https://order-up.work.example".to_owned());
 
     let (status, _, body) = send(
         &state,
@@ -1178,7 +1178,7 @@ async fn summary_exposes_optional_host_alias_and_public_url() {
 #[tokio::test]
 async fn digest_endpoint_returns_non_sensitive_summary_and_enforces_repo_filter() {
     let (_tmp, mut state) = seed_fixture().await;
-    state.host_alias = Some("dev-alice".to_owned());
+    state.make_mut().host_alias = Some("dev-alice".to_owned());
 
     let (status, _, body) = send(
         &state,
@@ -1374,7 +1374,7 @@ async fn lessons_endpoint_and_metrics_expose_repeat_violations_and_filters() {
 #[tokio::test]
 async fn lessons_consolidation_brief_endpoint_renders_and_filters_unconsolidated_lessons() {
     let (tmp, mut state) = seed_fixture().await;
-    state.fixed_now = Some(datetime!(2026-12-13 12:00 UTC));
+    state.make_mut().fixed_now = Some(datetime!(2026-12-13 12:00 UTC));
 
     // Pre-0007 database without `work_lessons` degrades cleanly to an empty brief.
     let (status, _, body) = send(
@@ -1617,7 +1617,7 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
 
     // Historical counts remain visible after the evidence ages out of promotion.
     let mut later = state.clone();
-    later.fixed_now = Some(state.now() + time::Duration::days(91));
+    later.make_mut().fixed_now = Some(state.now() + time::Duration::days(91));
     let (status, _, body) = send(
         &later,
         Method::GET,
@@ -1654,7 +1654,7 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
         let _ = writer.run(rw_tok).await;
     });
     let mut rw_state = state.clone();
-    rw_state.writer = Some(write_db);
+    rw_state.make_mut().writer = Some(write_db);
     for path in ["/evals/run", "/health/consolidate", "/health/promote-rule"] {
         let bad_req = Request::builder()
             .method(Method::POST)

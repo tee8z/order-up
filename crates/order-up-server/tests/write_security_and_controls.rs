@@ -10,7 +10,7 @@ use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_core::kinds::{KindDefinition, StationDef};
 use order_up_db::{CreateOrderRequest, KeepKindVersionRequest, OrderUpWriteDb};
 use order_up_server::router::{router, LOCAL_API_HEADER, LOCAL_API_TOKEN_HEADER};
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use serde_json::json;
 use sole_writer::Writer;
 use tempfile::TempDir;
@@ -166,7 +166,7 @@ async fn setup_writable_app(
         paseo_cgroup: None,
     });
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
         controller: None,
@@ -186,7 +186,7 @@ async fn setup_writable_app(
         fleet: None,
         fixed_now: Some(datetime!(2026-12-09 18:00:00 UTC)),
         metrics,
-    };
+    });
 
     (tmp, state, write_db, writer, order_id)
 }
@@ -216,7 +216,7 @@ async fn close_writer(writer: Writer) {
 async fn read_only_mode_disables_controls_and_rejects_all_writes_with_405() {
     let (_tmp, mut state, _wdb, writer, order_id) = setup_writable_app(None).await;
     // Simulate --read-only mode (no writer handle).
-    state.writer = None;
+    state.make_mut().writer = None;
     let app = router(state);
 
     // /calls and /orders/{id} render decision controls cleanly disabled with strict form-action 'none'.
@@ -820,7 +820,7 @@ async fn sole_writer_observer_metrics_readiness_operations_and_outcome_unknown()
         paseo_cgroup: None,
     });
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
         controller: None,
@@ -840,7 +840,7 @@ async fn sole_writer_observer_metrics_readiness_operations_and_outcome_unknown()
         fleet: None,
         fixed_now: None, // Uses sole-writer's pinned WriterClock directly!
         metrics: metrics.clone(),
-    };
+    });
     assert_eq!(state.now(), datetime!(2026-12-09 18:00:00 UTC));
     let app = router(state.clone());
 
@@ -1022,7 +1022,7 @@ async fn sole_writer_observer_metrics_readiness_operations_and_outcome_unknown()
 
     // Read-only mode can also read committed durable receipts via GET /api/v1/operations/{id}.
     let mut ro_state = state.clone();
-    ro_state.writer = None;
+    ro_state.make_mut().writer = None;
     let ro_app = router(ro_state);
     let ro_op = Request::builder()
         .method(Method::GET)
@@ -1052,8 +1052,11 @@ async fn sole_writer_observer_metrics_readiness_operations_and_outcome_unknown()
     // 6. Aborting the Writer task flips /ready to 503 even without stop_readiness().
     let (write_db2, writer2) = OrderUpWriteDb::open(&db_path, 4, None).await.unwrap();
     let mut state2 = state;
-    state2.db = write_db2.read_handle();
-    state2.writer = Some(write_db2);
+    {
+        let inner = state2.make_mut();
+        inner.db = write_db2.read_handle();
+        inner.writer = Some(write_db2);
+    }
     let app2 = router(state2);
     assert_eq!(
         send(
