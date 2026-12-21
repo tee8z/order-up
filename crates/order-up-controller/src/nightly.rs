@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use uuid::Uuid;
 use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::GitOps;
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierRequest};
+use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierPhase, VerifierRequest};
 use order_up_core::config::{ProjectRegistry, TargetProfile};
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::PhaseTelemetrySource;
@@ -209,10 +209,9 @@ pub async fn run_target_trigger_stages(
     trigger: &str,
     cancel: CancellationToken,
 ) -> Result<NightlyTargetRunOutcome> {
-    ensure!(
-        matches!(trigger, "scheduled" | "pre-release"),
-        "unsupported scheduled runner trigger `{trigger}`"
-    );
+    let phase = VerifierPhase::parse(trigger)
+        .filter(|p| matches!(p, VerifierPhase::Scheduled | VerifierPhase::PreRelease))
+        .ok_or_else(|| anyhow::anyhow!("unsupported scheduled runner trigger `{trigger}`"))?;
     if cancel.is_cancelled() {
         return Ok(NightlyTargetRunOutcome::Cancelled {
             target_id: target_id.to_owned(),
@@ -359,7 +358,7 @@ pub async fn run_target_trigger_stages(
 
     let req = VerifierRequest {
         head: head.clone(),
-        phase: trigger.to_owned(),
+        phase,
         target_id: Some(target_id.to_owned()),
         expected_stages: stage_keys.clone(),
         part: None,
@@ -367,6 +366,7 @@ pub async fn run_target_trigger_stages(
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload,
     };
 
@@ -669,7 +669,7 @@ mod tests {
             match *self.mode.lock().unwrap() {
                 StubMode::Pass => Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
                     head: request.head.clone(),
-                    phase: request.phase.clone(),
+                    phase: request.phase,
                     passed: true,
                     failed_stage: None,
                     tail: String::new(),

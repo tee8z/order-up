@@ -32,7 +32,9 @@ use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
 use order_up_adapters::github::{GitHub, PrMergeMethod, PullRequestState};
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_adapters::verifier::{
+    VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
+};
 use order_up_core::assumptions::parse_assumptions;
 use order_up_core::config::{
     LandStrategy, MergeMethod, MergeMode, ProjectRegistry, RuntimeMode, TargetProfile,
@@ -5396,7 +5398,7 @@ async fn verify_land_commit_once(
         }
         let quick_req = VerifierRequest {
             head: head.to_owned(),
-            phase: "quick".to_owned(),
+            phase: VerifierPhase::Quick,
             target_id: Some(entry.target_id.to_owned()),
             expected_stages: quick_keys.clone(),
             part: None,
@@ -5404,6 +5406,7 @@ async fn verify_land_commit_once(
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload: payload.clone(),
         };
         let quick_started = Instant::now();
@@ -5513,7 +5516,7 @@ async fn verify_land_commit_once(
 
     let verif_req = VerifierRequest {
         head: head.to_owned(),
-        phase: "verification".to_owned(),
+        phase: VerifierPhase::Verification,
         target_id: Some(entry.target_id.to_owned()),
         expected_stages: verif_keys.clone(),
         part: None,
@@ -5521,6 +5524,7 @@ async fn verify_land_commit_once(
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload,
     };
     let verif_started = Instant::now();
@@ -7457,7 +7461,7 @@ pub(crate) async fn run_standalone_pr_verify(
         }
         let quick_req = VerifierRequest {
             head: pr_head.clone(),
-            phase: "quick".to_owned(),
+            phase: VerifierPhase::Quick,
             target_id: Some(target_id.to_owned()),
             expected_stages: quick_keys.clone(),
             part: None,
@@ -7465,6 +7469,7 @@ pub(crate) async fn run_standalone_pr_verify(
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload: payload.clone(),
         };
         let quick_started = Instant::now();
@@ -7533,7 +7538,7 @@ pub(crate) async fn run_standalone_pr_verify(
 
     let verif_req = VerifierRequest {
         head: pr_head.clone(),
-        phase: "verification".to_owned(),
+        phase: VerifierPhase::Verification,
         target_id: Some(target_id.to_owned()),
         expected_stages: verif_keys.clone(),
         part: None,
@@ -7541,6 +7546,7 @@ pub(crate) async fn run_standalone_pr_verify(
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload,
     };
     let verif_started = Instant::now();

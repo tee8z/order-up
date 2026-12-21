@@ -402,9 +402,11 @@ pub async fn run(data_dir: &Path, result_path: &Path) -> Result<i32> {
     let artifacts =
         ArtifactTransferSpec::from_payloads(&verified.request.payload, &task.request.payload)?;
 
-    let mut request = serde_json::to_value(&verified.request)?;
+    let mut verified_req = verified.request.clone();
+    verified_req.result_format = Some(1);
+    let mut request = serde_json::to_value(&verified_req)?;
     let profile = target(
-        request["target_id"].as_str().unwrap_or_default(),
+        verified_req.target_id.as_deref().unwrap_or_default(),
         &data_dir.join("projects.toml"),
     )?;
     ensure!(
@@ -475,7 +477,6 @@ pub async fn run(data_dir: &Path, result_path: &Path) -> Result<i32> {
         "refs/heads/candidate",
     ])?;
     request["bundle"] = json!(bundle);
-    request["result_format"] = json!(1);
 
     let mut extra_env = BTreeMap::new();
     if let Some(rustup) = &env_cfg.rustup_home {

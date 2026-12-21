@@ -33,7 +33,7 @@ use order_up_adapters::paseo::{
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, Project, Tracker};
 use order_up_adapters::verifier::{
     BootstrapVerifyEvidence, RegressionProofEvidence, VerificationEvidence, VerificationOutcome,
-    Verifier, VerifierLimits, VerifierRequest,
+    Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
 use order_up_controller::delivery_forecasts::{compute_distribution, ObservationPoint};
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps, ControllerLock};
@@ -1125,7 +1125,10 @@ impl Verifier for MockVerifier {
 
         let call_num = {
             let mut calls = self.calls.lock().unwrap();
-            calls.push((request.phase.clone(), request.expected_stages.clone()));
+            calls.push((
+                request.phase.as_str().to_owned(),
+                request.expected_stages.clone(),
+            ));
             calls.len()
         };
         self.requests.lock().unwrap().push(request.clone());
@@ -1168,7 +1171,7 @@ impl Verifier for MockVerifier {
             });
         }
 
-        if request.phase == "verification" {
+        if request.phase == VerifierPhase::Verification {
             let vgate = self.verification_gate.lock().unwrap().clone();
             if let Some((started, release)) = vgate {
                 started.notify_one();
@@ -1257,53 +1260,55 @@ impl Verifier for MockVerifier {
             || self
                 .fail_phase
                 .as_deref()
-                .is_some_and(|p| p == request.phase);
+                .is_some_and(|p| p == request.phase.as_str());
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         if !should_fail {
-            let regression_proof =
-                if !self.suppress_phase_evidence && request.phase == "regression-proof" {
-                    Some(RegressionProofEvidence {
-                        test: request
-                            .payload
-                            .get("regression_test")
-                            .and_then(Value::as_str)
-                            .unwrap_or("regression_test")
+            let regression_proof = if !self.suppress_phase_evidence
+                && request.phase == VerifierPhase::RegressionProof
+            {
+                Some(RegressionProofEvidence {
+                    test: request
+                        .payload
+                        .get("regression_test")
+                        .and_then(Value::as_str)
+                        .unwrap_or("regression_test")
+                        .to_owned(),
+                    workspace: request
+                        .payload
+                        .get("regression_workspace")
+                        .and_then(Value::as_str)
+                        .unwrap_or(".")
+                        .to_owned(),
+                    baseline_outcome: "failed".to_owned(),
+                    candidate_outcome: "passed".to_owned(),
+                    overlay_paths: vec!["tests/regression_test.rs".to_owned()],
+                })
+            } else {
+                None
+            };
+            let bootstrap_verify = if !self.suppress_phase_evidence
+                && request.phase == VerifierPhase::BootstrapVerify
+            {
+                Some(BootstrapVerifyEvidence {
+                    manifest_hash:
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                             .to_owned(),
-                        workspace: request
-                            .payload
-                            .get("regression_workspace")
-                            .and_then(Value::as_str)
-                            .unwrap_or(".")
-                            .to_owned(),
-                        baseline_outcome: "failed".to_owned(),
-                        candidate_outcome: "passed".to_owned(),
-                        overlay_paths: vec!["tests/regression_test.rs".to_owned()],
-                    })
-                } else {
-                    None
-                };
-            let bootstrap_verify =
-                if !self.suppress_phase_evidence && request.phase == "bootstrap-verify" {
-                    Some(BootstrapVerifyEvidence {
-                        manifest_hash:
-                            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                                .to_owned(),
-                        stage_keys: vec!["unit".to_owned()],
-                        browser_criteria: vec!["home".to_owned()],
-                        skill_paths: vec![".agents/skills/verify-demo/SKILL.md".to_owned()],
-                        pillars: vec![
-                            "launch".to_owned(),
-                            "doctor".to_owned(),
-                            "drive".to_owned(),
-                            "evidence".to_owned(),
-                            "cleanup".to_owned(),
-                        ],
-                    })
-                } else {
-                    None
-                };
+                    stage_keys: vec!["unit".to_owned()],
+                    browser_criteria: vec!["home".to_owned()],
+                    skill_paths: vec![".agents/skills/verify-demo/SKILL.md".to_owned()],
+                    pillars: vec![
+                        "launch".to_owned(),
+                        "doctor".to_owned(),
+                        "drive".to_owned(),
+                        "evidence".to_owned(),
+                        "cleanup".to_owned(),
+                    ],
+                })
+            } else {
+                None
+            };
             let acceptance_tests =
-                if !self.suppress_phase_evidence && request.phase == "verification" {
+                if !self.suppress_phase_evidence && request.phase == VerifierPhase::Verification {
                     request
                         .payload
                         .get("acceptance_tests")
@@ -1320,7 +1325,7 @@ impl Verifier for MockVerifier {
                 };
             Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
                 head: request.head.clone(),
-                phase: request.phase.clone(),
+                phase: request.phase,
                 passed: true,
                 failed_stage: None,
                 tail: "all checks green".to_owned(),
@@ -1347,7 +1352,7 @@ impl Verifier for MockVerifier {
                 .unwrap_or_else(|| "unit".to_owned());
             Ok(VerificationOutcome::StageFailed(VerificationEvidence {
                 head: request.head.clone(),
-                phase: request.phase.clone(),
+                phase: request.phase,
                 passed: false,
                 failed_stage: Some(failed_stage),
                 tail: "test billing::test_rounding ... FAILED\nassertion failed: expected 4 got 5"
@@ -14298,7 +14303,7 @@ argv = ["true"]
 
     let calls = h.verifier.requests.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "expected 1 scheduled verifier invocation");
-    assert_eq!(calls[0].phase, "scheduled");
+    assert_eq!(calls[0].phase, VerifierPhase::Scheduled);
     assert_eq!(calls[0].head, main_head);
     assert_eq!(calls[0].expected_stages, vec!["flake-check".to_owned()]);
     assert_eq!(

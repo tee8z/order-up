@@ -9,7 +9,7 @@ use order_up_adapters::github::{
 };
 use order_up_adapters::paseo::classify_provider_failure;
 use order_up_adapters::verifier::{
-    parse_control_record, strip_ansi_and_bound_tail, VerifierRequest,
+    parse_control_record, strip_ansi_and_bound_tail, VerifierPhase, VerifierRequest,
 };
 
 proptest! {
@@ -69,7 +69,7 @@ proptest! {
         writeln!(log, "sample log line").unwrap();
         let req = VerifierRequest {
             head: "a".repeat(40),
-            phase: "verification".into(),
+            phase: VerifierPhase::Verification,
             target_id: Some("order-up".into()),
             expected_stages: vec![],
             part: None,
@@ -77,6 +77,7 @@ proptest! {
             attempt: Some(1),
             round: Some(1),
             generation: Some(1),
+            result_format: None,
             payload: serde_json::Map::new(),
         };
         let res = parse_control_record(&raw, log.as_file_mut(), 0, 16, &req, exit_code);

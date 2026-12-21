@@ -32,7 +32,9 @@ use order_up_adapters::paseo::{
     ReviewFinding,
 };
 use order_up_adapters::tracker::Tracker;
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_adapters::verifier::{
+    VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
+};
 use order_up_core::config::TargetProfile;
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{
@@ -5191,7 +5193,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let quick_timer = Instant::now();
                 let quick_req = VerifierRequest {
                     head: head.to_owned(),
-                    phase: "quick".to_owned(),
+                    phase: VerifierPhase::Quick,
                     target_id: Some(run.target_id.clone()),
                     expected_stages: quick_keys.clone(),
                     part: None,
@@ -5199,6 +5201,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     attempt: Some(run.attempt as u8),
                     round: None,
                     generation: req_generation,
+                    result_format: None,
                     payload: base_payload.clone(),
                 };
                 let quick_outcome = self
@@ -5587,7 +5590,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
                 let req = VerifierRequest {
                     head: head.to_owned(),
-                    phase: "verification".to_owned(),
+                    phase: VerifierPhase::Verification,
                     target_id: Some(run.target_id.clone()),
                     expected_stages,
                     part: None,
@@ -5595,6 +5598,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     attempt: Some(run.attempt as u8),
                     round: None,
                     generation: req_generation,
+                    result_format: None,
                     payload: verif_payload,
                 };
 
@@ -6216,7 +6220,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     rp_payload.insert("regression_workspace".into(), json!(reg_inputs.workspace));
                     let rp_req = VerifierRequest {
                         head: head.to_owned(),
-                        phase: "regression-proof".to_owned(),
+                        phase: VerifierPhase::RegressionProof,
                         target_id: Some(run.target_id.clone()),
                         expected_stages: vec!["regression-proof".to_owned()],
                         part: None,
@@ -6224,6 +6228,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         attempt: Some(run.attempt as u8),
                         round: None,
                         generation: req_generation,
+                        result_format: None,
                         payload: rp_payload,
                     };
                     let rp_outcome = self
@@ -6379,7 +6384,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let bv_started = format_utc_seconds(self.db.now());
                 let bv_req = VerifierRequest {
                     head: head.to_owned(),
-                    phase: "bootstrap-verify".to_owned(),
+                    phase: VerifierPhase::BootstrapVerify,
                     target_id: Some(run.target_id.clone()),
                     expected_stages: vec!["bootstrap-verify".to_owned()],
                     part: None,
@@ -6387,6 +6392,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     attempt: Some(run.attempt as u8),
                     round: None,
                     generation: req_generation,
+                    result_format: None,
                     payload: base_payload,
                 };
                 let bv_outcome = self
@@ -10659,7 +10665,7 @@ mod tests {
         // witnesses does not silently rerun verification on every replay.
         let persisted = serde_json::to_string(&order_up_adapters::verifier::VerificationEvidence {
             head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-            phase: "verification".to_owned(),
+            phase: VerifierPhase::Verification,
             passed: true,
             failed_stage: None,
             tail: String::new(),

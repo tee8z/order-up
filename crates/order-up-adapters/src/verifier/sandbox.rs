@@ -295,10 +295,8 @@ fn label_value(raw: &str) -> String {
 
 impl SandboxTask {
     pub fn new(request: &VerifierRequest) -> AdapterResult<Self> {
-        if !matches!(
-            request.phase.as_str(),
-            "quick" | "verification" | "scheduled" | "pre-release" | "regression-proof"
-        ) || request.part.is_some()
+        if !request.phase.is_sandbox_eligible()
+            || request.part.is_some()
             || request.payload.contains_key("policy_revision")
             || request.payload.contains_key("reviewed_pr")
         {
@@ -397,6 +395,7 @@ impl SandboxTask {
             }
         }
         let mut input = request.clone();
+        input.result_format = None;
         input.payload.retain(|key, _| {
             matches!(
                 key.as_str(),

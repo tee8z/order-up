@@ -119,7 +119,7 @@ impl RemoteExecutionBackend for Worker {
         assert_eq!(labels["order-up.dev/owner"], owner);
         assert_eq!(labels["order-up.dev/repo"], repo);
         assert_eq!(labels["order-up.dev/head"], &task.request.head[..12]);
-        assert_eq!(labels["order-up.dev/gate"], task.request.phase);
+        assert_eq!(labels["order-up.dev/gate"], task.request.phase.as_str());
         assert_eq!(
             labels["order-up.dev/run"],
             task.request.payload["run_id"].as_str().unwrap()
