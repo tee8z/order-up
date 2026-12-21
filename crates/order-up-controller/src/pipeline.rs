@@ -208,6 +208,369 @@ enum ReviewFanoutUnitOutput {
     Specialist(crate::review_fanout::SpecialistOutcome),
 }
 
+struct ReviewUnitTracker<'a> {
+    paseo: &'a dyn Paseo,
+    db: &'a OrderUpWriteDb,
+    run_id_full: &'a str,
+    run_uuid: Uuid,
+    attempt: i64,
+    ws_id: Option<&'a str>,
+    role: &'a str,
+    session: Uuid,
+    provider: &'a str,
+    model: &'a str,
+    sibling_cancel: &'a CancellationToken,
+    session_states: &'a Mutex<BTreeMap<Uuid, &'static str>>,
+}
+
+impl ReviewUnitTracker<'_> {
+    async fn run_cancellable<T>(&self, fut: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.sibling_cancel.cancelled() => None,
+            res = fut => Some(res),
+        }
+    }
+
+    async fn mark_cancelled(&self) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+        stop_review_session(
+            self.paseo,
+            self.db,
+            self.run_id_full,
+            self.run_uuid,
+            self.attempt,
+            self.role,
+            self.session,
+            self.ws_id,
+            self.provider,
+            self.model,
+            "sibling_cancelled",
+        )
+        .await;
+        self.session_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.session, "cancelled");
+        crate::fanout::UnitOutcome::Cancelled
+    }
+
+    async fn record_terminal(
+        &self,
+        agent_id: Option<Uuid>,
+        status: &'static str,
+        outcome: Option<&str>,
+    ) {
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: self.run_id_full.to_owned(),
+                attempt: self.attempt,
+                role: self.role.to_owned(),
+                session_uuid: self.session.to_string(),
+                agent_id: agent_id.map(|id| id.to_string()),
+                workspace_id: self.ws_id.map(ToOwned::to_owned),
+                provider: self.provider.to_owned(),
+                model: self.model.to_owned(),
+                status: status.to_owned(),
+                outcome: outcome.map(ToOwned::to_owned),
+            })
+            .await;
+        self.session_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.session, status);
+    }
+}
+
+async fn run_primary_review_unit(
+    tracker: &ReviewUnitTracker<'_>,
+    request: LaunchReviewRequest,
+    repo_buf: PathBuf,
+    head_owned: String,
+    has_owner_decisions: bool,
+) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+    let Some(launch_res) = tracker
+        .run_cancellable(tracker.paseo.launch_structured_review(&request))
+        .await
+    else {
+        return tracker.mark_cancelled().await;
+    };
+    let raw_verdict = match launch_res {
+        Ok(v) => v,
+        Err(launch_err) => {
+            let observe_query = order_up_adapters::paseo::ObserveReviewQuery {
+                base_query: FindSessionQuery {
+                    run_id: tracker.run_uuid,
+                    session: request.session,
+                    role: request.role.clone(),
+                    provider: request.provider.clone(),
+                    model: request.model.clone(),
+                    expected_cwd: repo_buf,
+                    for_cleanup: false,
+                },
+                head: head_owned,
+                prompt: request.prompt.clone(),
+                browser_criteria: Vec::new(),
+                expected_agent_id: None,
+            };
+            let Some(recovered_res) = tracker
+                .run_cancellable(tracker.paseo.observe_review(&observe_query))
+                .await
+            else {
+                return tracker.mark_cancelled().await;
+            };
+            match recovered_res.ok().flatten() {
+                Some(ObservedSession::Found {
+                    recovered_verdict: Some(v),
+                    ..
+                }) => v,
+                _ => {
+                    if tracker.sibling_cancel.is_cancelled() {
+                        return tracker.mark_cancelled().await;
+                    }
+                    tracker
+                        .record_terminal(None, "failed", Some("launch_failed"))
+                        .await;
+                    return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(
+                        Err(launch_err.into()),
+                    ));
+                }
+            }
+        }
+    };
+    match evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions) {
+        Ok((parsed, decision)) => {
+            let Some(review_agent_id) = tracker
+                .run_cancellable(async {
+                    lookup_review_agent_ids(
+                        tracker.paseo,
+                        tracker.run_id_full,
+                        tracker.run_uuid,
+                        request.session,
+                    )
+                    .await
+                    .into_iter()
+                    .next()
+                })
+                .await
+            else {
+                return tracker.mark_cancelled().await;
+            };
+            if tracker.sibling_cancel.is_cancelled() {
+                return tracker.mark_cancelled().await;
+            }
+            tracker
+                .record_terminal(review_agent_id, "done", Some(decision.as_str()))
+                .await;
+            crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(Ok(
+                PrimaryReviewUnitSuccess {
+                    parsed,
+                    decision,
+                    agent_id: review_agent_id,
+                },
+            )))
+        }
+        Err(err) => {
+            if tracker.sibling_cancel.is_cancelled() {
+                return tracker.mark_cancelled().await;
+            }
+            tracker
+                .record_terminal(None, "failed", Some("invalid_verdict"))
+                .await;
+            crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(Err(err.into())))
+        }
+    }
+}
+
+async fn run_second_review_unit(
+    tracker: &ReviewUnitTracker<'_>,
+    request: LaunchReviewRequest,
+    actor: AgentActor,
+    level: crate::config::ReviewIndependence,
+    has_owner_decisions: bool,
+) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+    let Some(launch_res) = tracker
+        .run_cancellable(tracker.paseo.launch_structured_review(&request))
+        .await
+    else {
+        return tracker.mark_cancelled().await;
+    };
+    let raw = match launch_res {
+        Ok(v) => v,
+        Err(err) => {
+            if tracker.sibling_cancel.is_cancelled() {
+                return tracker.mark_cancelled().await;
+            }
+            tracker
+                .record_terminal(None, "failed", Some("launch_failed"))
+                .await;
+            return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(Err(
+                err.into()
+            )));
+        }
+    };
+    let (other, outcome) = match evaluate_verdict_with_decisions(&raw, &[], has_owner_decisions) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if tracker.sibling_cancel.is_cancelled() {
+                return tracker.mark_cancelled().await;
+            }
+            tracker
+                .record_terminal(None, "failed", Some("invalid_verdict"))
+                .await;
+            return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(Err(
+                err.into()
+            )));
+        }
+    };
+    let Some(second_agent_id) = tracker
+        .run_cancellable(async {
+            lookup_review_agent_ids(
+                tracker.paseo,
+                tracker.run_id_full,
+                tracker.run_uuid,
+                request.session,
+            )
+            .await
+            .into_iter()
+            .next()
+        })
+        .await
+    else {
+        return tracker.mark_cancelled().await;
+    };
+    if tracker.sibling_cancel.is_cancelled() {
+        return tracker.mark_cancelled().await;
+    }
+    tracker
+        .record_terminal(second_agent_id, "done", Some(outcome.as_str()))
+        .await;
+    crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(Ok(
+        SecondReviewUnitSuccess {
+            actor,
+            level,
+            parsed: other,
+            decision: outcome,
+        },
+    )))
+}
+
+async fn run_specialist_review_unit(
+    tracker: &ReviewUnitTracker<'_>,
+    request: LaunchReviewRequest,
+    assignment: crate::review_fanout::SpecialistAssignment,
+    schema_write_error: Option<String>,
+) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+    let t0 = Instant::now();
+    if let Some(err) = schema_write_error {
+        if tracker.sibling_cancel.is_cancelled() {
+            return tracker.mark_cancelled().await;
+        }
+        tracker.record_terminal(None, "failed", Some("error")).await;
+        return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Specialist(
+            crate::review_fanout::SpecialistOutcome {
+                lens: assignment.lens,
+                provider: request.provider,
+                model: request.model,
+                verdict: "error".to_owned(),
+                summary: String::new(),
+                findings: Vec::new(),
+                matched_files: assignment.matched_files,
+                elapsed_ms: t0.elapsed().as_millis(),
+                usage: None,
+                error: Some(err),
+            },
+        ));
+    }
+
+    let Some(launch_res) = tracker
+        .run_cancellable(tracker.paseo.launch_structured_review(&request))
+        .await
+    else {
+        return tracker.mark_cancelled().await;
+    };
+    let elapsed_ms = t0.elapsed().as_millis();
+    let Some(sp_agent_id) = tracker
+        .run_cancellable(async {
+            lookup_review_agent_ids(
+                tracker.paseo,
+                tracker.run_id_full,
+                tracker.run_uuid,
+                request.session,
+            )
+            .await
+            .into_iter()
+            .next()
+        })
+        .await
+    else {
+        return tracker.mark_cancelled().await;
+    };
+    let usage = match sp_agent_id {
+        Some(agent_id) => {
+            let Some(captured) = tracker
+                .run_cancellable(async {
+                    tracker
+                        .paseo
+                        .capture_session_telemetry(agent_id)
+                        .await
+                        .ok()
+                        .and_then(|(u, _)| u)
+                })
+                .await
+            else {
+                return tracker.mark_cancelled().await;
+            };
+            captured
+        }
+        None => None,
+    };
+    if tracker.sibling_cancel.is_cancelled() {
+        return tracker.mark_cancelled().await;
+    }
+
+    let sp_outcome = match launch_res.and_then(|raw| {
+        crate::review_fanout::parse_specialist_verdict(&raw)
+            .map_err(|e| order_up_adapters::AdapterError::malformed(e.to_string()))
+    }) {
+        Ok(parsed_sp) => {
+            tracker
+                .record_terminal(sp_agent_id, "done", Some(parsed_sp.verdict.as_str()))
+                .await;
+            crate::review_fanout::SpecialistOutcome {
+                lens: assignment.lens,
+                provider: request.provider,
+                model: request.model,
+                verdict: parsed_sp.verdict,
+                summary: parsed_sp.summary,
+                findings: parsed_sp.findings,
+                matched_files: assignment.matched_files,
+                elapsed_ms,
+                usage,
+                error: None,
+            }
+        }
+        Err(err) => {
+            tracker
+                .record_terminal(sp_agent_id, "failed", Some("error"))
+                .await;
+            crate::review_fanout::SpecialistOutcome {
+                lens: assignment.lens,
+                provider: request.provider,
+                model: request.model,
+                verdict: "error".to_owned(),
+                summary: String::new(),
+                findings: Vec::new(),
+                matched_files: assignment.matched_files,
+                elapsed_ms,
+                usage,
+                error: Some(err.to_string()),
+            }
+        }
+    };
+    crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Specialist(sp_outcome))
+}
+
 fn task_spec_explicitly_enables_review_fanout(task_spec: Option<&str>) -> bool {
     let Some(raw) = task_spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -7380,735 +7743,95 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             repo: repo_buf,
                             head: head_owned,
                         } => {
-                            let launch_opt = tokio::select! {
-                                biased;
-                                _ = sibling_cancel.cancelled() => None,
-                                res = paseo.launch_structured_review(&request) => Some(res),
+                            let role = request.role.clone();
+                            let session = request.session;
+                            let provider = request.provider.clone();
+                            let model = request.model.clone();
+                            let tracker = ReviewUnitTracker {
+                                paseo: paseo.as_ref(),
+                                db: &db,
+                                run_id_full: &run_id_full,
+                                run_uuid,
+                                attempt,
+                                ws_id: ws_id.as_deref(),
+                                role: &role,
+                                session,
+                                provider: &provider,
+                                model: &model,
+                                sibling_cancel: &sibling_cancel,
+                                session_states: &session_states,
                             };
-                            let Some(launch_res) = launch_opt else {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &request.provider,
-                                    &request.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            };
-                            let raw_verdict = match launch_res {
-                                Ok(v) => v,
-                                Err(launch_err) => {
-                                    let observe_query =
-                                        order_up_adapters::paseo::ObserveReviewQuery {
-                                            base_query: FindSessionQuery {
-                                                run_id: run_uuid,
-                                                session: request.session,
-                                                role: request.role.clone(),
-                                                provider: request.provider.clone(),
-                                                model: request.model.clone(),
-                                                expected_cwd: repo_buf,
-                                                for_cleanup: false,
-                                            },
-                                            head: head_owned,
-                                            prompt: request.prompt.clone(),
-                                            browser_criteria: Vec::new(),
-                                            expected_agent_id: None,
-                                        };
-                                    let recovered_opt = tokio::select! {
-                                        biased;
-                                        _ = sibling_cancel.cancelled() => None,
-                                        res = paseo.observe_review(&observe_query) => Some(res),
-                                    };
-                                    let Some(recovered_res) = recovered_opt else {
-                                        stop_review_session(
-                                            paseo.as_ref(),
-                                            &db,
-                                            &run_id_full,
-                                            run_uuid,
-                                            attempt,
-                                            &request.role,
-                                            request.session,
-                                            ws_id.as_deref(),
-                                            &request.provider,
-                                            &request.model,
-                                            "sibling_cancelled",
-                                        )
-                                        .await;
-                                        session_states
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(request.session, "cancelled");
-                                        return crate::fanout::UnitOutcome::Cancelled;
-                                    };
-                                    match recovered_res.ok().flatten() {
-                                        Some(ObservedSession::Found {
-                                            recovered_verdict: Some(v),
-                                            ..
-                                        }) => v,
-                                        _ => {
-                                            if sibling_cancel.is_cancelled() {
-                                                stop_review_session(
-                                                    paseo.as_ref(),
-                                                    &db,
-                                                    &run_id_full,
-                                                    run_uuid,
-                                                    attempt,
-                                                    &request.role,
-                                                    request.session,
-                                                    ws_id.as_deref(),
-                                                    &request.provider,
-                                                    &request.model,
-                                                    "sibling_cancelled",
-                                                )
-                                                .await;
-                                                session_states
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .insert(request.session, "cancelled");
-                                                return crate::fanout::UnitOutcome::Cancelled;
-                                            }
-                                            let _ = db
-                                                .record_worker_session(
-                                                    order_up_db::RecordWorkerSessionRequest {
-                                                        run_id: run_id_full,
-                                                        attempt,
-                                                        role: request.role,
-                                                        session_uuid: request.session.to_string(),
-                                                        agent_id: None,
-                                                        workspace_id: ws_id,
-                                                        provider: request.provider,
-                                                        model: request.model,
-                                                        status: "failed".to_owned(),
-                                                        outcome: Some("launch_failed".to_owned()),
-                                                    },
-                                                )
-                                                .await;
-                                            session_states
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .insert(request.session, "failed");
-                                            return crate::fanout::UnitOutcome::Completed(
-                                                ReviewFanoutUnitOutput::Primary(Err(
-                                                    launch_err.into()
-                                                )),
-                                            );
-                                        }
-                                    }
-                                }
-                            };
-                            match evaluate_verdict_with_decisions(
-                                &raw_verdict,
-                                &[],
+                            run_primary_review_unit(
+                                &tracker,
+                                request,
+                                repo_buf,
+                                head_owned,
                                 has_owner_decisions,
-                            ) {
-                                Ok((parsed, decision)) => {
-                                    let review_agent_opt = tokio::select! {
-                                        biased;
-                                        _ = sibling_cancel.cancelled() => None,
-                                        ids = lookup_review_agent_ids(
-                                            paseo.as_ref(),
-                                            &run_id_full,
-                                            run_uuid,
-                                            request.session,
-                                        ) => Some(ids.into_iter().next()),
-                                    };
-                                    let Some(review_agent_id) = review_agent_opt else {
-                                        stop_review_session(
-                                            paseo.as_ref(),
-                                            &db,
-                                            &run_id_full,
-                                            run_uuid,
-                                            attempt,
-                                            &request.role,
-                                            request.session,
-                                            ws_id.as_deref(),
-                                            &request.provider,
-                                            &request.model,
-                                            "sibling_cancelled",
-                                        )
-                                        .await;
-                                        session_states
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(request.session, "cancelled");
-                                        return crate::fanout::UnitOutcome::Cancelled;
-                                    };
-                                    if sibling_cancel.is_cancelled() {
-                                        stop_review_session(
-                                            paseo.as_ref(),
-                                            &db,
-                                            &run_id_full,
-                                            run_uuid,
-                                            attempt,
-                                            &request.role,
-                                            request.session,
-                                            ws_id.as_deref(),
-                                            &request.provider,
-                                            &request.model,
-                                            "sibling_cancelled",
-                                        )
-                                        .await;
-                                        session_states
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(request.session, "cancelled");
-                                        return crate::fanout::UnitOutcome::Cancelled;
-                                    }
-                                    let _ = db
-                                        .record_worker_session(
-                                            order_up_db::RecordWorkerSessionRequest {
-                                                run_id: run_id_full,
-                                                attempt,
-                                                role: request.role,
-                                                session_uuid: request.session.to_string(),
-                                                agent_id: review_agent_id.map(|id| id.to_string()),
-                                                workspace_id: ws_id,
-                                                provider: request.provider,
-                                                model: request.model,
-                                                status: "done".to_owned(),
-                                                outcome: Some(decision.clone()),
-                                            },
-                                        )
-                                        .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "done");
-                                    crate::fanout::UnitOutcome::Completed(
-                                        ReviewFanoutUnitOutput::Primary(Ok(
-                                            PrimaryReviewUnitSuccess {
-                                                parsed,
-                                                decision,
-                                                agent_id: review_agent_id,
-                                            },
-                                        )),
-                                    )
-                                }
-                                Err(err) => {
-                                    if sibling_cancel.is_cancelled() {
-                                        stop_review_session(
-                                            paseo.as_ref(),
-                                            &db,
-                                            &run_id_full,
-                                            run_uuid,
-                                            attempt,
-                                            &request.role,
-                                            request.session,
-                                            ws_id.as_deref(),
-                                            &request.provider,
-                                            &request.model,
-                                            "sibling_cancelled",
-                                        )
-                                        .await;
-                                        session_states
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(request.session, "cancelled");
-                                        return crate::fanout::UnitOutcome::Cancelled;
-                                    }
-                                    let _ = db
-                                        .record_worker_session(
-                                            order_up_db::RecordWorkerSessionRequest {
-                                                run_id: run_id_full,
-                                                attempt,
-                                                role: request.role,
-                                                session_uuid: request.session.to_string(),
-                                                agent_id: None,
-                                                workspace_id: ws_id,
-                                                provider: request.provider,
-                                                model: request.model,
-                                                status: "failed".to_owned(),
-                                                outcome: Some("invalid_verdict".to_owned()),
-                                            },
-                                        )
-                                        .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "failed");
-                                    crate::fanout::UnitOutcome::Completed(
-                                        ReviewFanoutUnitOutput::Primary(Err(err.into())),
-                                    )
-                                }
-                            }
+                            )
+                            .await
                         }
                         ReviewFanoutUnitInput::Second {
                             request,
                             actor,
                             level,
                         } => {
-                            let launch_opt = tokio::select! {
-                                biased;
-                                _ = sibling_cancel.cancelled() => None,
-                                res = paseo.launch_structured_review(&request) => Some(res),
+                            let role = request.role.clone();
+                            let session = request.session;
+                            let provider = actor.provider.clone();
+                            let model = actor.model.clone();
+                            let tracker = ReviewUnitTracker {
+                                paseo: paseo.as_ref(),
+                                db: &db,
+                                run_id_full: &run_id_full,
+                                run_uuid,
+                                attempt,
+                                ws_id: ws_id.as_deref(),
+                                role: &role,
+                                session,
+                                provider: &provider,
+                                model: &model,
+                                sibling_cancel: &sibling_cancel,
+                                session_states: &session_states,
                             };
-                            let Some(launch_res) = launch_opt else {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &actor.provider,
-                                    &actor.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            };
-                            let raw = match launch_res {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    if sibling_cancel.is_cancelled() {
-                                        stop_review_session(
-                                            paseo.as_ref(),
-                                            &db,
-                                            &run_id_full,
-                                            run_uuid,
-                                            attempt,
-                                            &request.role,
-                                            request.session,
-                                            ws_id.as_deref(),
-                                            &actor.provider,
-                                            &actor.model,
-                                            "sibling_cancelled",
-                                        )
-                                        .await;
-                                        session_states
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(request.session, "cancelled");
-                                        return crate::fanout::UnitOutcome::Cancelled;
-                                    }
-                                    let _ = db
-                                        .record_worker_session(
-                                            order_up_db::RecordWorkerSessionRequest {
-                                                run_id: run_id_full,
-                                                attempt,
-                                                role: request.role,
-                                                session_uuid: request.session.to_string(),
-                                                agent_id: None,
-                                                workspace_id: ws_id,
-                                                provider: actor.provider,
-                                                model: actor.model,
-                                                status: "failed".to_owned(),
-                                                outcome: Some("launch_failed".to_owned()),
-                                            },
-                                        )
-                                        .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "failed");
-                                    return crate::fanout::UnitOutcome::Completed(
-                                        ReviewFanoutUnitOutput::Second(Err(err.into())),
-                                    );
-                                }
-                            };
-                            let (other, outcome) = match evaluate_verdict_with_decisions(
-                                &raw,
-                                &[],
+                            run_second_review_unit(
+                                &tracker,
+                                request,
+                                actor,
+                                level,
                                 has_owner_decisions,
-                            ) {
-                                Ok(pair) => pair,
-                                Err(err) => {
-                                    if sibling_cancel.is_cancelled() {
-                                        stop_review_session(
-                                            paseo.as_ref(),
-                                            &db,
-                                            &run_id_full,
-                                            run_uuid,
-                                            attempt,
-                                            &request.role,
-                                            request.session,
-                                            ws_id.as_deref(),
-                                            &actor.provider,
-                                            &actor.model,
-                                            "sibling_cancelled",
-                                        )
-                                        .await;
-                                        session_states
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(request.session, "cancelled");
-                                        return crate::fanout::UnitOutcome::Cancelled;
-                                    }
-                                    let _ = db
-                                        .record_worker_session(
-                                            order_up_db::RecordWorkerSessionRequest {
-                                                run_id: run_id_full,
-                                                attempt,
-                                                role: request.role,
-                                                session_uuid: request.session.to_string(),
-                                                agent_id: None,
-                                                workspace_id: ws_id,
-                                                provider: actor.provider,
-                                                model: actor.model,
-                                                status: "failed".to_owned(),
-                                                outcome: Some("invalid_verdict".to_owned()),
-                                            },
-                                        )
-                                        .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "failed");
-                                    return crate::fanout::UnitOutcome::Completed(
-                                        ReviewFanoutUnitOutput::Second(Err(err.into())),
-                                    );
-                                }
-                            };
-                            let second_agent_opt = tokio::select! {
-                                biased;
-                                _ = sibling_cancel.cancelled() => None,
-                                ids = lookup_review_agent_ids(
-                                    paseo.as_ref(),
-                                    &run_id_full,
-                                    run_uuid,
-                                    request.session,
-                                ) => Some(ids.into_iter().next()),
-                            };
-                            let Some(second_agent_id) = second_agent_opt else {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &actor.provider,
-                                    &actor.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            };
-                            if sibling_cancel.is_cancelled() {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &actor.provider,
-                                    &actor.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            }
-                            let _ = db
-                                .record_worker_session(order_up_db::RecordWorkerSessionRequest {
-                                    run_id: run_id_full,
-                                    attempt,
-                                    role: request.role,
-                                    session_uuid: request.session.to_string(),
-                                    agent_id: second_agent_id.map(|id| id.to_string()),
-                                    workspace_id: ws_id,
-                                    provider: actor.provider.clone(),
-                                    model: actor.model.clone(),
-                                    status: "done".to_owned(),
-                                    outcome: Some(outcome.clone()),
-                                })
-                                .await;
-                            session_states
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(request.session, "done");
-                            crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(
-                                Ok(SecondReviewUnitSuccess {
-                                    actor,
-                                    level,
-                                    parsed: other,
-                                    decision: outcome,
-                                }),
-                            ))
+                            )
+                            .await
                         }
                         ReviewFanoutUnitInput::Specialist {
                             request,
                             assignment,
                             schema_write_error,
                         } => {
-                            let t0 = Instant::now();
-                            if let Some(err) = schema_write_error {
-                                if sibling_cancel.is_cancelled() {
-                                    stop_review_session(
-                                        paseo.as_ref(),
-                                        &db,
-                                        &run_id_full,
-                                        run_uuid,
-                                        attempt,
-                                        &request.role,
-                                        request.session,
-                                        ws_id.as_deref(),
-                                        &request.provider,
-                                        &request.model,
-                                        "sibling_cancelled",
-                                    )
-                                    .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "cancelled");
-                                    return crate::fanout::UnitOutcome::Cancelled;
-                                }
-                                let _ = db
-                                    .record_worker_session(
-                                        order_up_db::RecordWorkerSessionRequest {
-                                            run_id: run_id_full,
-                                            attempt,
-                                            role: request.role,
-                                            session_uuid: request.session.to_string(),
-                                            agent_id: None,
-                                            workspace_id: ws_id,
-                                            provider: request.provider.clone(),
-                                            model: request.model.clone(),
-                                            status: "failed".to_owned(),
-                                            outcome: Some("error".to_owned()),
-                                        },
-                                    )
-                                    .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "failed");
-                                return crate::fanout::UnitOutcome::Completed(
-                                    ReviewFanoutUnitOutput::Specialist(
-                                        crate::review_fanout::SpecialistOutcome {
-                                            lens: assignment.lens,
-                                            provider: request.provider,
-                                            model: request.model,
-                                            verdict: "error".to_owned(),
-                                            summary: String::new(),
-                                            findings: Vec::new(),
-                                            matched_files: assignment.matched_files,
-                                            elapsed_ms: t0.elapsed().as_millis(),
-                                            usage: None,
-                                            error: Some(err),
-                                        },
-                                    ),
-                                );
-                            }
-
-                            let launch_opt = tokio::select! {
-                                biased;
-                                _ = sibling_cancel.cancelled() => None,
-                                res = paseo.launch_structured_review(&request) => Some(res),
+                            let role = request.role.clone();
+                            let session = request.session;
+                            let provider = request.provider.clone();
+                            let model = request.model.clone();
+                            let tracker = ReviewUnitTracker {
+                                paseo: paseo.as_ref(),
+                                db: &db,
+                                run_id_full: &run_id_full,
+                                run_uuid,
+                                attempt,
+                                ws_id: ws_id.as_deref(),
+                                role: &role,
+                                session,
+                                provider: &provider,
+                                model: &model,
+                                sibling_cancel: &sibling_cancel,
+                                session_states: &session_states,
                             };
-                            let Some(launch_res) = launch_opt else {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &request.provider,
-                                    &request.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            };
-                            let elapsed_ms = t0.elapsed().as_millis();
-                            let sp_agent_opt = tokio::select! {
-                                biased;
-                                _ = sibling_cancel.cancelled() => None,
-                                ids = lookup_review_agent_ids(
-                                    paseo.as_ref(),
-                                    &run_id_full,
-                                    run_uuid,
-                                    request.session,
-                                ) => Some(ids.into_iter().next()),
-                            };
-                            let Some(sp_agent_id) = sp_agent_opt else {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &request.provider,
-                                    &request.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            };
-                            let usage_opt = match sp_agent_id {
-                                Some(agent_id) => tokio::select! {
-                                    biased;
-                                    _ = sibling_cancel.cancelled() => None,
-                                    res = paseo.capture_session_telemetry(agent_id) => {
-                                        Some(res.ok().and_then(|(u, _)| u))
-                                    }
-                                },
-                                None => Some(None),
-                            };
-                            let Some(usage) = usage_opt else {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &request.provider,
-                                    &request.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            };
-                            if sibling_cancel.is_cancelled() {
-                                stop_review_session(
-                                    paseo.as_ref(),
-                                    &db,
-                                    &run_id_full,
-                                    run_uuid,
-                                    attempt,
-                                    &request.role,
-                                    request.session,
-                                    ws_id.as_deref(),
-                                    &request.provider,
-                                    &request.model,
-                                    "sibling_cancelled",
-                                )
-                                .await;
-                                session_states
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request.session, "cancelled");
-                                return crate::fanout::UnitOutcome::Cancelled;
-                            }
-
-                            let sp_outcome = match launch_res.and_then(|raw| {
-                                crate::review_fanout::parse_specialist_verdict(&raw).map_err(|e| {
-                                    order_up_adapters::AdapterError::malformed(e.to_string())
-                                })
-                            }) {
-                                Ok(parsed_sp) => {
-                                    let _ = db
-                                        .record_worker_session(
-                                            order_up_db::RecordWorkerSessionRequest {
-                                                run_id: run_id_full,
-                                                attempt,
-                                                role: request.role,
-                                                session_uuid: request.session.to_string(),
-                                                agent_id: sp_agent_id.map(|id| id.to_string()),
-                                                workspace_id: ws_id,
-                                                provider: request.provider.clone(),
-                                                model: request.model.clone(),
-                                                status: "done".to_owned(),
-                                                outcome: Some(parsed_sp.verdict.clone()),
-                                            },
-                                        )
-                                        .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "done");
-                                    crate::review_fanout::SpecialistOutcome {
-                                        lens: assignment.lens,
-                                        provider: request.provider,
-                                        model: request.model,
-                                        verdict: parsed_sp.verdict,
-                                        summary: parsed_sp.summary,
-                                        findings: parsed_sp.findings,
-                                        matched_files: assignment.matched_files,
-                                        elapsed_ms,
-                                        usage,
-                                        error: None,
-                                    }
-                                }
-                                Err(err) => {
-                                    let _ = db
-                                        .record_worker_session(
-                                            order_up_db::RecordWorkerSessionRequest {
-                                                run_id: run_id_full,
-                                                attempt,
-                                                role: request.role,
-                                                session_uuid: request.session.to_string(),
-                                                agent_id: sp_agent_id.map(|id| id.to_string()),
-                                                workspace_id: ws_id,
-                                                provider: request.provider.clone(),
-                                                model: request.model.clone(),
-                                                status: "failed".to_owned(),
-                                                outcome: Some("error".to_owned()),
-                                            },
-                                        )
-                                        .await;
-                                    session_states
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(request.session, "failed");
-                                    crate::review_fanout::SpecialistOutcome {
-                                        lens: assignment.lens,
-                                        provider: request.provider,
-                                        model: request.model,
-                                        verdict: "error".to_owned(),
-                                        summary: String::new(),
-                                        findings: Vec::new(),
-                                        matched_files: assignment.matched_files,
-                                        elapsed_ms,
-                                        usage,
-                                        error: Some(err.to_string()),
-                                    }
-                                }
-                            };
-                            crate::fanout::UnitOutcome::Completed(
-                                ReviewFanoutUnitOutput::Specialist(sp_outcome),
+                            run_specialist_review_unit(
+                                &tracker,
+                                request,
+                                assignment,
+                                schema_write_error,
                             )
+                            .await
                         }
                     }
                 }
