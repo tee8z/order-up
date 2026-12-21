@@ -359,7 +359,7 @@ impl AutoDeployer {
         }
     }
 
-    fn preflight_plugin(&self, work_dir: &Path) -> std::result::Result<(), DeployError> {
+    async fn preflight_plugin(&self, work_dir: &Path) -> std::result::Result<(), DeployError> {
         let Some(ref plugin_dir) = self.opts.plugin_dir else {
             return Ok(());
         };
@@ -380,6 +380,7 @@ impl AutoDeployer {
             ));
         }
         check_paseo_plugin(&self.opts.paseo_bin, plugin_dir, &self.opts.env)
+            .await
             .map_err(|e| DeployError::Failure(e.to_string()))?;
         Ok(())
     }
@@ -517,27 +518,29 @@ impl AutoDeployer {
         })
     }
 
-    fn verify_live_health(&self) -> std::result::Result<(), DeployError> {
+    async fn verify_live_health(&self) -> std::result::Result<(), DeployError> {
         let timeout = Duration::from_secs(self.opts.health_timeout_secs);
-        wait_until_healthy(timeout, || {
+        wait_until_healthy(timeout, || async {
             if self.opts.server_enabled {
-                check_unit_running(&self.opts.server_unit, &self.opts.env)?;
-                probe_http_ok(self.opts.server_port, "/ready", Duration::from_secs(3))?;
+                check_unit_running(&self.opts.server_unit, &self.opts.env).await?;
+                probe_http_ok(self.opts.server_port, "/ready", Duration::from_secs(3)).await?;
             }
             if self.opts.board_enabled {
-                check_unit_running(&self.opts.board_unit, &self.opts.env)?;
+                check_unit_running(&self.opts.board_unit, &self.opts.env).await?;
                 probe_http_ok(
                     self.opts.board_port,
                     "/api/board.json",
                     Duration::from_secs(3),
-                )?;
+                )
+                .await?;
             }
             if let Some(ref plugin_dir) = self.opts.plugin_dir {
-                check_paseo_plugin(&self.opts.paseo_bin, plugin_dir, &self.opts.env)?;
+                check_paseo_plugin(&self.opts.paseo_bin, plugin_dir, &self.opts.env).await?;
             }
             Ok(())
         })
-        .map_err(|e| DeployError::Failure(format!("post-deploy health check failed: {e}")))
+        .await
+        .map_err(|e| DeployError::Failure(format!("post-deploy health check failed: {e:#}")))
     }
 
     fn snapshot_backup(&self, backup_dir: &Path) -> Result<()> {
@@ -560,7 +563,7 @@ impl AutoDeployer {
         Ok(())
     }
 
-    fn restore_from_backup(&self, backup_dir: &Path) -> Result<()> {
+    async fn restore_from_backup(&self, backup_dir: &Path) -> Result<()> {
         let meta_path = backup_dir.join("meta.json");
         let meta: BackupMeta = serde_json::from_str(
             &fs::read_to_string(&meta_path)
@@ -570,7 +573,7 @@ impl AutoDeployer {
 
         if let Some(ref plugin_dir) = self.opts.plugin_dir {
             restore_plugin_from_backup(&backup_dir.join("plugin"), plugin_dir)?;
-            reload_paseo_plugin(&self.opts.paseo_bin, &self.opts.env);
+            reload_paseo_plugin(&self.opts.paseo_bin, &self.opts.env).await;
         }
 
         if let Some(ref sp) = meta.server_path {
@@ -586,15 +589,15 @@ impl AutoDeployer {
         }
 
         if self.opts.server_enabled {
-            restart_unit(&self.opts.server_unit, &self.opts.env)?;
+            restart_unit(&self.opts.server_unit, &self.opts.env).await?;
         }
         if self.opts.board_enabled {
-            restart_unit(&self.opts.board_unit, &self.opts.env)?;
+            restart_unit(&self.opts.board_unit, &self.opts.env).await?;
         }
         Ok(())
     }
 
-    fn apply_release(
+    async fn apply_release(
         &self,
         work_dir: &Path,
         server_path: Option<&Path>,
@@ -605,10 +608,10 @@ impl AutoDeployer {
         self.snapshot_backup(&staging_backup)
             .map_err(|e| DeployError::Failure(format!("snapshot backup: {e}")))?;
 
-        let apply_result: Result<()> = (|| {
+        let apply_result: Result<()> = async {
             if let Some(ref plugin_dir) = self.opts.plugin_dir {
                 sync_plugin_dir(&work_dir.join("plugin"), plugin_dir)?;
-                reload_paseo_plugin(&self.opts.paseo_bin, &self.opts.env);
+                reload_paseo_plugin(&self.opts.paseo_bin, &self.opts.env).await;
             }
             if let Some(sp) = server_path {
                 if let Some(prev) =
@@ -627,16 +630,17 @@ impl AutoDeployer {
                 atomic_symlink(bp, &self.current_board_link())?;
             }
             if self.opts.server_enabled {
-                restart_unit(&self.opts.server_unit, &self.opts.env)?;
+                restart_unit(&self.opts.server_unit, &self.opts.env).await?;
             }
             if self.opts.board_enabled {
-                restart_unit(&self.opts.board_unit, &self.opts.env)?;
+                restart_unit(&self.opts.board_unit, &self.opts.env).await?;
             }
             Ok(())
-        })();
+        }
+        .await;
 
         let health_res = match apply_result {
-            Ok(()) => self.verify_live_health(),
+            Ok(()) => self.verify_live_health().await,
             Err(err) => Err(DeployError::Failure(err.to_string())),
         };
 
@@ -644,7 +648,7 @@ impl AutoDeployer {
             Self::log(&format!(
                 "deploy failed ({err}); rolling back to previous generation"
             ));
-            if let Err(rb_err) = self.restore_from_backup(&staging_backup) {
+            if let Err(rb_err) = self.restore_from_backup(&staging_backup).await {
                 return Err(DeployError::Failure(format!(
                     "{err}; rollback also failed: {rb_err}"
                 )));
@@ -732,7 +736,7 @@ impl AutoDeployer {
                 .map_err(|e| DeployError::Failure(format!("create workdir: {e}")))?;
             extract_commit_archive(&self.mirror_path(), sha, tmp.path(), &self.opts.env)
                 .map_err(|e| DeployError::Failure(format!("extract commit: {e}")))?;
-            self.preflight_plugin(tmp.path())?;
+            self.preflight_plugin(tmp.path()).await?;
 
             let server_path = if self.opts.server_enabled {
                 if self.needs_build(
@@ -791,7 +795,8 @@ impl AutoDeployer {
             };
 
             self.check_quiescent().await?;
-            self.apply_release(tmp.path(), server_path.as_deref(), board_path.as_deref())?;
+            self.apply_release(tmp.path(), server_path.as_deref(), board_path.as_deref())
+                .await?;
             Ok((server_path, board_path))
         }
         .await;
@@ -922,8 +927,9 @@ impl AutoDeployer {
             .as_ref()
             .map(|d| d.revision.clone())
             .unwrap_or_default();
-        self.restore_from_backup(&last_good)?;
+        self.restore_from_backup(&last_good).await?;
         self.verify_live_health()
+            .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let now = Self::now_secs();
@@ -1335,5 +1341,74 @@ exit 75
         pool.close().await;
 
         assert!(deployer.check_quiescent().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn verify_live_health_failure_preserves_timeout_and_prior_probe_error() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_systemctl = bin_dir.join("systemctl");
+        fs::write(
+            &fake_systemctl,
+            "#!/bin/sh\nprintf 'active\\nrunning\\n4242\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: return 503 immediately.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+            // Attempt 2: accept and stall until the overall health deadline elapses.
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let mut opts = Options::with_defaults(tmp.path().to_path_buf());
+        opts.state_dir = tmp.path().join("state");
+        opts.server_enabled = true;
+        opts.board_enabled = false;
+        opts.plugin_dir = None;
+        opts.server_port = port;
+        opts.health_timeout_secs = 1;
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        opts.env.insert(
+            "PATH".to_string(),
+            format!("{}:{orig_path}", bin_dir.display()),
+        );
+        let deployer = AutoDeployer::new(opts).unwrap();
+
+        let err = deployer
+            .verify_live_health()
+            .await
+            .expect_err("stalling second attempt must fail health verification");
+        server_task.abort();
+        match err {
+            DeployError::Failure(msg) => {
+                assert!(
+                    msg.contains("timed out"),
+                    "expected timeout diagnostic in DeployError, got: {msg}"
+                );
+                assert!(
+                    msg.contains("HTTP 503"),
+                    "expected prior HTTP 503 failure in DeployError error chain, got: {msg}"
+                );
+            }
+            other => panic!("expected DeployError::Failure, got {other:?}"),
+        }
     }
 }
