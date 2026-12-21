@@ -18,6 +18,7 @@ import {
   orderUpThreadRunSubscribe,
   presentRunSnapshot,
   presentResumedPr,
+  resolveRunCardReplyUi,
   runCardItemDataSchema,
   runNoticeItemDataSchema,
   type AttemptTranscript,
@@ -126,7 +127,7 @@ function AttemptRow({
 }
 
 function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
-  const { runId, targetId, title, readOnly } = item.data;
+  const { runId, targetId, title, readOnly, hostedChatReplies: initialHostedChatReplies } = item.data;
   const fetchSnapshot = useRpc(orderUpThreadRunSnapshot);
   const submitReply = useRpc(orderUpThreadRunReply);
   const cancelRun = useRpc(orderUpThreadRunCancel);
@@ -134,13 +135,17 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
 
   const [snapshot, setSnapshot] = useState<RunThreadSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [hostedChatReplies, setHostedChatReplies] = useState(Boolean(initialHostedChatReplies));
   const onSubEvent = useCallback(
-    (event: { snapshot: RunThreadSnapshot | null; error?: string | null }) => {
+    (event: { snapshot: RunThreadSnapshot | null; error?: string | null; hostedChatReplies?: boolean }) => {
       if (event.snapshot) {
         setSnapshot((prev) => acceptOrderedSnapshot(prev, event.snapshot));
       }
       if (event.error !== undefined) {
         setLoadError(event.error ?? null);
+      }
+      if (event.hostedChatReplies !== undefined) {
+        setHostedChatReplies(event.hostedChatReplies);
       }
     },
     [],
@@ -161,6 +166,9 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
         if (!active) return;
         setSnapshot((prev) => acceptOrderedSnapshot(prev, res.snapshot));
         setLoadError(res.error ?? null);
+        if (res.hostedChatReplies !== undefined) {
+          setHostedChatReplies(res.hostedChatReplies);
+        }
       })
       .catch((err) => {
         if (active) setLoadError(err instanceof Error ? err.message : "Could not load run status.");
@@ -178,6 +186,7 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
   const displayTitle = readOnly ? title : snapshot?.title || title || "Order Up task";
   const displayTarget = snapshot?.target_id || targetId || "Order Up";
   const pendingQ = !readOnly && snapshot?.pending_question && snapshot.stage === "needs_you" ? snapshot.pending_question : null;
+  const replyUi = resolveRunCardReplyUi({ readOnly, hostedChatReplies, pendingQuestion: pendingQ });
   const prUrl = snapshot?.pr_url ?? null;
   const canRetry = !readOnly && (snapshot?.next_actions.includes("retry") ?? false);
   const canCancel = !readOnly && (snapshot?.next_actions.includes("cancel") ?? false);
@@ -285,7 +294,13 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
         <Text style={[styles.secondary, muted]}>{actionNotice}</Text>
       ) : null}
 
-      {pendingQ && replyOpen ? (
+      {replyUi === "hosted_guidance" ? (
+        <Text style={[styles.secondary, muted]}>
+          Answer in chat below. If several tasks are waiting, include the task name.
+        </Text>
+      ) : null}
+
+      {replyUi === "inline" && replyOpen ? (
         <View style={[styles.replyBox, { borderColor: colors.border, backgroundColor: colors.surface0 }]}>
           <TextInput
             accessibilityLabel="Answer to worker question"
@@ -328,7 +343,7 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
       ) : null}
 
       <View style={[styles.footer, { borderTopColor: colors.border }]}>
-        {pendingQ ? (
+        {replyUi === "inline" ? (
           <Pressable
             accessibilityRole="button"
             onPress={() => setReplyOpen((prev) => !prev)}

@@ -251,6 +251,16 @@ const WAKE_EVENT_KINDS = new Set([
 ]);
 
 /**
+ * True when hosted deployments route worker question answers through the main
+ * chat composer + hosted MCP tools (`order_up_read` / `order_up_write`) instead
+ * of the card's inline reply form and plugin-registered agent tools.
+ */
+export function isHostedChatRepliesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.ORDER_UP_HOSTED_CHAT_REPLIES?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+/**
  * Format a structured wake prompt for the originating Paseo Personal Assistant
  * thread when a bound Order Up run hits an actionable or terminal event.
  */
@@ -258,8 +268,10 @@ export function formatAssistantWakePrompt(
   snapshot: RunThreadSnapshot,
   ev: RunThreadEvent,
   payload: Record<string, unknown>,
+  options?: { hostedChatReplies?: boolean },
 ): string | null {
   if (!WAKE_EVENT_KINDS.has(ev.kind)) return null;
+  const hosted = options?.hostedChatReplies ?? isHostedChatRepliesEnabled();
   const lines = [
     `[Order Up] Run ${snapshot.identifier} (${snapshot.title}) — ${ev.kind} (stage: ${ev.stage}, attempt ${ev.attempt})`,
     ev.summary,
@@ -268,8 +280,11 @@ export function formatAssistantWakePrompt(
     lines.push(`PR: ${snapshot.pr_url}${snapshot.pr_is_draft ? " (draft)" : ""}`);
   }
   if (ev.kind === "question" && typeof payload.question_id === "string" && payload.question_id) {
+    const guidance = hosted
+      ? "Wait for a clear owner answer in chat. Check order_up_read pending_questions, then use order_up_write reply_question once for this exact question."
+      : "Ask the developer or call order_up_reply_question when answered.";
     lines.push(
-      `Question ID: ${payload.question_id} (run_id=${snapshot.run_id}, attempt=${ev.attempt}). Ask the developer or call order_up_reply_question when answered.`,
+      `Question ID: ${payload.question_id} (run_id=${snapshot.run_id}, attempt=${ev.attempt}). ${guidance}`,
     );
   }
   return lines.join("\n");
@@ -336,7 +351,9 @@ export async function reconcileBoundRunSnapshot(
   localServerId: string | null,
   adapter: ReconcileAdapter,
   seenEventsByRun: Map<string, { maxSeq: number; ids: Set<string>; cardPlaced: boolean }>,
+  options?: { hostedChatReplies?: boolean },
 ): Promise<void> {
+  const hostedChatReplies = options?.hostedChatReplies ?? isHostedChatRepliesEnabled();
   const { binding } = snapshot;
   if (localServerId && binding.paseo_server_id !== localServerId) return;
   const state = seenEventsByRun.get(snapshot.run_id) ?? {
@@ -401,6 +418,7 @@ export async function reconcileBoundRunSnapshot(
         targetId: snapshot.target_id,
         title: snapshot.title,
         submissionId: binding.submission_id,
+        ...(hostedChatReplies ? { hostedChatReplies: true } : {}),
       },
     });
     state.cardPlaced = true;
@@ -441,7 +459,7 @@ export async function reconcileBoundRunSnapshot(
         reviewStatus: snapshot.review_status,
       },
     });
-    const wakePrompt = formatAssistantWakePrompt(snapshot, ev, payload);
+    const wakePrompt = formatAssistantWakePrompt(snapshot, ev, payload, { hostedChatReplies });
     if (wakePrompt && typeof adapter.wakeParent === "function") {
       await adapter.wakeParent(binding.conversation_agent_id, wakePrompt, {
         messageId: `order-up-wake:${ev.event_id}`,
@@ -542,9 +560,13 @@ function parseSseBlock(block: string): { event: string | null; data: string | nu
  * SSE stream to originating Paseo conversations. Reconnects cleanly after
  * controller or daemon restarts without duplicating cards or notices.
  */
-function createThreadReconciler(env: NodeJS.ProcessEnv = process.env) {
+function createThreadReconciler(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { hostedChatReplies?: boolean },
+) {
   const stop = new AbortController();
   const seenEvents = new Map<string, { maxSeq: number; ids: Set<string>; cardPlaced: boolean }>();
+  const hostedChatReplies = options?.hostedChatReplies ?? isHostedChatRepliesEnabled(env);
   let paseo: PaseoApi | null = null;
   let running = false;
   let inFlight: Promise<void> = Promise.resolve();
@@ -558,7 +580,9 @@ function createThreadReconciler(env: NodeJS.ProcessEnv = process.env) {
         for (const snap of runs) {
           if (stop.signal.aborted) break;
           try {
-            await reconcileBoundRunSnapshot(snap, localServerId, adapter, seenEvents);
+            await reconcileBoundRunSnapshot(snap, localServerId, adapter, seenEvents, {
+              hostedChatReplies,
+            });
           } catch {
             // retry on next SSE event or poll
           }
@@ -707,7 +731,9 @@ export function prTargetedKindError(input: { kind?: string; pr_number?: number; 
 function buildOrderUpAgentTools(
   reconciler: ReturnType<typeof createThreadReconciler>,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { hostedChatReplies?: boolean },
 ) {
+  const hostedChatReplies = options?.hostedChatReplies ?? isHostedChatRepliesEnabled(env);
   const enqueueTool = defineAgentTool({
     name: "order_up_enqueue_run",
     description: ENQUEUE_RUN_TOOL_DESCRIPTION,
@@ -803,27 +829,30 @@ function buildOrderUpAgentTools(
     },
   });
 
-  return [enqueueTool, replyTool];
+  return hostedChatReplies ? [enqueueTool] : [enqueueTool, replyTool];
 }
 
 export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.ProcessEnv = process.env) {
-  const reconciler = createThreadReconciler(env);
-  const agentTools = buildOrderUpAgentTools(reconciler, env);
+  const hostedChatReplies = isHostedChatRepliesEnabled(env);
+  const reconciler = createThreadReconciler(env, { hostedChatReplies });
+  const agentTools = buildOrderUpAgentTools(reconciler, env, { hostedChatReplies });
   const enableAgentTools = (env.ORDER_UP_PASEO_AGENT_TOOLS ?? "1").trim() !== "0";
 
   server.handle(orderUpThreadRunSnapshot, async ({ runId }, { paseo }) => {
     reconciler.attach(paseo);
-    return fetchRunSnapshot(runId, env);
+    const snap = await fetchRunSnapshot(runId, env);
+    return { ...snap, hostedChatReplies };
   });
 
-  server.handle(orderUpThreadRunSubscribe, ({ runId }, context: PluginSubscriptionContext<{ snapshot: RunThreadSnapshot | null; error?: string | null }>) => {
+  server.handle(orderUpThreadRunSubscribe, ({ runId }, context: PluginSubscriptionContext<{ snapshot: RunThreadSnapshot | null; error?: string | null; hostedChatReplies?: boolean }>) => {
     reconciler.attach(context.paseo);
     let lastJson = "";
     const pushIfChanged = async (snapshot: RunThreadSnapshot | null, error: string | null) => {
-      const encoded = JSON.stringify({ snapshot, error });
+      const payload = { snapshot, error, hostedChatReplies };
+      const encoded = JSON.stringify(payload);
       if (encoded === lastJson) return;
       lastJson = encoded;
-      await context.push({ snapshot, error }).catch(() => {});
+      await context.push(payload).catch(() => {});
     };
 
     const runStream = async () => {
@@ -899,6 +928,9 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
   });
 
   server.handle(orderUpThreadRunReply, async ({ runId, attempt, questionId, answer, replyId }, { paseo }) => {
+    if (hostedChatReplies) {
+      throw new Error("Hosted mode routes question answers through the main chat composer.");
+    }
     reconciler.attach(paseo);
     const reply = await orderUpPost(
       `/api/v1/runs/${encodeURIComponent(runId)}/reply`,
