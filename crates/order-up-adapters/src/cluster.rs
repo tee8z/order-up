@@ -11,6 +11,7 @@
 //! - Pods & ResourceQuotas: `api/v1/namespaces/{ns}/{pods,resourcequotas}`
 //! - Optional node-local `buzz-agent-gate` HTTP status endpoint.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -741,15 +742,14 @@ impl KubernetesClusterClient {
 
     async fn get_list_items(&self, path: &str) -> AdapterResult<Vec<Value>> {
         let resp = self.k8s_request(Method::GET, path, None).await?;
-        let body: Value = resp
+        let mut body: Value = resp
             .json()
             .await
             .map_err(|e| AdapterError::malformed(format!("invalid Kubernetes JSON list: {e}")))?;
-        Ok(body
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        Ok(match body.as_object_mut().and_then(|m| m.remove("items")) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        })
     }
 
     async fn create_worker_claim(
@@ -1362,7 +1362,7 @@ impl ClusterCapacitySource for HttpClusterCapacitySource {
     }
 }
 
-async fn check_k8s_status(resp: Response, path: &str) -> AdapterResult<Response> {
+async fn check_k8s_status(mut resp: Response, path: &str) -> AdapterResult<Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
@@ -1374,7 +1374,16 @@ async fn check_k8s_status(resp: Response, path: &str) -> AdapterResult<Response>
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
-    let body = resp.bytes().await.unwrap_or_default();
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (MAX_ERROR_BODY_BYTES - body.len()).min(chunk.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
     let snippet = bounded_utf8_tail(&body, MAX_ERROR_BODY_BYTES);
     let msg = if snippet.is_empty() {
         format!("Kubernetes API {path} returned HTTP {code}")
@@ -1501,6 +1510,14 @@ pub fn build_cluster_snapshot(
     )
 }
 
+fn sandbox_annotation<'a>(sb: &'a Value, suffix: &str) -> Option<&'a str> {
+    let annotations = sb.pointer("/metadata/annotations")?;
+    annotations
+        .get(format!("sandbox.voltage.cloud/{suffix}").as_str())
+        .or_else(|| annotations.get(format!("buzz.block.xyz/{suffix}").as_str()))
+        .and_then(Value::as_str)
+}
+
 /// Pure decoder correlating Kubernetes Sandboxes, SandboxClaims, Pods, ResourceQuotas,
 /// and optional `metrics.k8s.io/v1beta1` PodMetrics into a [`ClusterSnapshot`].
 #[allow(clippy::too_many_arguments)]
@@ -1518,10 +1535,10 @@ pub fn build_cluster_snapshot_with_metrics(
         Some(items) => parse_pod_metrics(items),
         None => (BTreeMap::new(), None),
     };
-    let mut pods_by_owner: BTreeMap<String, &Value> = BTreeMap::new();
-    let mut pods_by_uid: BTreeMap<String, &Value> = BTreeMap::new();
-    let mut placed = BTreeSet::new();
-    let mut claim_sandboxes = BTreeMap::new();
+    let mut pods_by_owner: BTreeMap<&str, &Value> = BTreeMap::new();
+    let mut pods_by_uid: BTreeMap<&str, &Value> = BTreeMap::new();
+    let mut placed: BTreeSet<&str> = BTreeSet::new();
+    let mut claim_sandboxes: BTreeMap<&str, &str> = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut pending_pods = Vec::new();
 
@@ -1564,7 +1581,7 @@ pub fn build_cluster_snapshot_with_metrics(
             });
         }
         if let Some(uid) = pod.pointer("/metadata/uid").and_then(Value::as_str) {
-            pods_by_uid.insert(uid.to_owned(), pod);
+            pods_by_uid.insert(uid, pod);
         }
         if let Some(owners) = pod
             .pointer("/metadata/ownerReferences")
@@ -1575,7 +1592,7 @@ pub fn build_cluster_snapshot_with_metrics(
                 if owner.get("kind").and_then(Value::as_str) == Some("Sandbox") {
                     if let Some(name) = owner.get("name").and_then(Value::as_str) {
                         if live_pod(pod) {
-                            placed.insert(name.to_owned());
+                            placed.insert(name);
                         }
                         let replace = match pods_by_owner.get(name) {
                             None => true,
@@ -1587,7 +1604,7 @@ pub fn build_cluster_snapshot_with_metrics(
                             }
                         };
                         if replace {
-                            pods_by_owner.insert(name.to_owned(), pod);
+                            pods_by_owner.insert(name, pod);
                         }
                     }
                 }
@@ -1631,28 +1648,16 @@ pub fn build_cluster_snapshot_with_metrics(
         let name = sb
             .pointer("/metadata/name")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+            .unwrap_or_default();
         if name.is_empty() {
             continue;
         }
-        let ann = |key: &str| {
-            sb.pointer("/metadata/annotations")
-                .and_then(|a| a.get(key))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        };
-        let ann_compat = |suffix: &str| {
-            ann(&format!("sandbox.voltage.cloud/{suffix}"))
-                .or_else(|| ann(&format!("buzz.block.xyz/{suffix}")))
-        };
-        let initial_uid = ann_compat("initial-pod-uid");
+        let initial_uid = sandbox_annotation(sb, "initial-pod-uid");
         if initial_uid
-            .as_ref()
             .and_then(|uid| pods_by_uid.get(uid))
             .is_some_and(|pod| live_pod(pod))
         {
-            placed.insert(name.clone());
+            placed.insert(name);
         }
         // A Sandbox can become visible before the claim's status is updated.
         let mut owner_claim = None;
@@ -1664,16 +1669,15 @@ pub fn build_cluster_snapshot_with_metrics(
                 if owner.get("kind").and_then(Value::as_str) == Some("SandboxClaim") {
                     if let Some(claim) = owner.get("name").and_then(Value::as_str) {
                         owner_claim = Some(claim.to_owned());
-                        claim_sandboxes.insert(claim, name.clone());
+                        claim_sandboxes.insert(claim, name);
                     }
                 }
             }
         }
-        let pod = pods_by_owner.get(&name).copied().or_else(|| {
-            initial_uid
-                .as_deref()
-                .and_then(|u| pods_by_uid.get(u).copied())
-        });
+        let pod = pods_by_owner
+            .get(name)
+            .copied()
+            .or_else(|| initial_uid.and_then(|u| pods_by_uid.get(u).copied()));
 
         let (pod_name, pod_phase, container_state, waiting_reason, node_name) = if let Some(p) = pod
         {
@@ -1784,8 +1788,8 @@ pub fn build_cluster_snapshot_with_metrics(
             (None, None, None, None, None)
         };
 
-        let checkpoint_source = ann_compat("checkpoint-source");
-        if checkpoint_source.as_deref() == Some("quarantine") {
+        let checkpoint_source = sandbox_annotation(sb, "checkpoint-source");
+        if checkpoint_source == Some("quarantine") {
             warnings.push(format!("sandbox/{name}: checkpoint quarantined"));
         }
 
@@ -1795,19 +1799,21 @@ pub fn build_cluster_snapshot_with_metrics(
             .map_or((None, None), |(cpu, mem)| (Some(cpu), Some(mem)));
 
         sandboxes.push(SandboxSummary {
-            name,
-            session_id: ann_compat("job-session-id").or_else(|| ann_compat("session-id")),
-            channel_id: ann_compat("channel-id"),
-            thread_root: ann_compat("thread-root"),
-            agent_pubkey: ann_compat("agent-pubkey-full"),
+            name: name.to_owned(),
+            session_id: sandbox_annotation(sb, "job-session-id")
+                .or_else(|| sandbox_annotation(sb, "session-id"))
+                .map(ToOwned::to_owned),
+            channel_id: sandbox_annotation(sb, "channel-id").map(ToOwned::to_owned),
+            thread_root: sandbox_annotation(sb, "thread-root").map(ToOwned::to_owned),
+            agent_pubkey: sandbox_annotation(sb, "agent-pubkey-full").map(ToOwned::to_owned),
             operating_mode: sb
                 .pointer("/spec/operatingMode")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
-            lifecycle: ann_compat("lifecycle"),
-            ended_reason: ann_compat("ended-reason"),
-            checkpoint: ann_compat("checkpoint"),
-            checkpoint_source,
+            lifecycle: sandbox_annotation(sb, "lifecycle").map(ToOwned::to_owned),
+            ended_reason: sandbox_annotation(sb, "ended-reason").map(ToOwned::to_owned),
+            checkpoint: sandbox_annotation(sb, "checkpoint").map(ToOwned::to_owned),
+            checkpoint_source: checkpoint_source.map(ToOwned::to_owned),
             pod_name,
             pod_phase,
             container_state,
@@ -1852,10 +1858,10 @@ pub fn build_cluster_snapshot_with_metrics(
     {
         if let Some(name) = claim
             .sandbox_name
-            .as_ref()
-            .or_else(|| claim_sandboxes.get(claim.name.as_str()))
+            .as_deref()
+            .or_else(|| claim_sandboxes.get(claim.name.as_str()).copied())
         {
-            expected.insert(name.as_str());
+            expected.insert(name);
         } else {
             unbound += 1;
         }
@@ -1883,7 +1889,7 @@ pub fn build_cluster_snapshot_with_metrics(
 /// `(cpu_millicores, memory_bytes)` totals plus a namespace rollup.
 fn parse_pod_metrics(
     raw_items: &[Value],
-) -> (BTreeMap<String, (u64, u64)>, Option<NamespacePodMetrics>) {
+) -> (BTreeMap<&str, (u64, u64)>, Option<NamespacePodMetrics>) {
     let mut per_pod = BTreeMap::new();
     let mut total_cpu = 0u64;
     let mut total_mem = 0u64;
@@ -1920,7 +1926,7 @@ fn parse_pod_metrics(
             }
         }
         if measured {
-            per_pod.insert(pod_name.to_owned(), (pod_cpu, pod_mem));
+            per_pod.insert(pod_name, (pod_cpu, pod_mem));
         }
     }
     for (pod_cpu, pod_mem) in per_pod.values() {
@@ -2128,9 +2134,9 @@ fn unix_secs(raw: &str) -> Option<i64> {
         .map(OffsetDateTime::unix_timestamp)
 }
 
-fn quota_entries_from_summary(q: &ClusterQuotaSummary) -> Vec<ResourceQuotaEntry> {
+fn quota_entries_from_summary(q: &ClusterQuotaSummary) -> Cow<'_, [ResourceQuotaEntry]> {
     if !q.entries.is_empty() {
-        return q.entries.clone();
+        return Cow::Borrowed(&q.entries);
     }
     // Pre-aggregated snapshots (HTTP sources) only carry the flat rollup.
     let mut entry = ResourceQuotaEntry {
@@ -2153,9 +2159,9 @@ fn quota_entries_from_summary(q: &ClusterQuotaSummary) -> Vec<ResourceQuotaEntry
     put(DIM_CPU, q.cpu_hard_millicores, q.cpu_used_millicores);
     put(DIM_MEMORY, q.memory_hard_bytes, q.memory_used_bytes);
     if entry.hard.is_empty() {
-        Vec::new()
+        Cow::Borrowed(&[])
     } else {
-        vec![entry]
+        Cow::Owned(vec![entry])
     }
 }
 
@@ -2167,7 +2173,7 @@ pub fn classify_shadow_capacity(
     other: CapacityUsage,
     now: i64,
 ) -> CapacityView {
-    let mut entries = quota_entries_from_summary(&snapshot.quotas);
+    let mut entries = quota_entries_from_summary(&snapshot.quotas).into_owned();
     for quota in entries.iter_mut().filter(|q| !q.scoped) {
         for (dim, observed, reserved) in [
             (

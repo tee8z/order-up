@@ -8,6 +8,9 @@ rust-version = "1.89"
 description = "External adapters for order up: Lific tracker, GitHub CLI, Paseo CLI, order-up-expo verifier, ntfy notifications, and git mirrors"
 publish = false
 
+[features]
+test-support = []
+
 [dependencies]
 async-trait.workspace = true
 hex.workspace = true

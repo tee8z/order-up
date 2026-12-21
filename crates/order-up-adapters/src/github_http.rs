@@ -4,7 +4,7 @@
 //! such as Voltage Buzz's `paseo-daemon` image where the `gh` CLI is intentionally
 //! absent. A mounted `GITHUB_READ_TOKEN_FILE` supports rotating credentials.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -290,7 +290,7 @@ impl HttpGitHubClient {
             .send_once(
                 method.clone(),
                 url,
-                body.clone(),
+                body.as_ref(),
                 extra_range,
                 token.as_deref(),
             )
@@ -302,7 +302,7 @@ impl HttpGitHubClient {
                 if let Ok(fresh) = read_token(path, label).await {
                     if fresh != used {
                         let retry = self
-                            .send_once(method, url, body, extra_range, Some(&fresh))
+                            .send_once(method, url, body.as_ref(), extra_range, Some(&fresh))
                             .await?;
                         return check_response_status(retry).await;
                     }
@@ -316,7 +316,7 @@ impl HttpGitHubClient {
         &self,
         method: Method,
         url: &str,
-        body: Option<Value>,
+        body: Option<&Value>,
         extra_range: Option<&str>,
         token: Option<&str>,
     ) -> AdapterResult<Response> {
@@ -328,7 +328,7 @@ impl HttpGitHubClient {
             req = req.header(RANGE, range);
         }
         if let Some(payload) = body {
-            req = req.json(&payload);
+            req = req.json(payload);
         }
         req.send().await.map_err(|err| {
             if err.is_timeout() {
@@ -369,10 +369,12 @@ impl HttpGitHubClient {
                 .json()
                 .await
                 .map_err(|e| AdapterError::malformed(format!("invalid JSON from GitHub: {e}")))?;
-            let arr = page.as_array().ok_or_else(|| {
-                AdapterError::malformed("GitHub paginated endpoint returned non-array")
-            })?;
-            all.extend(arr.iter().cloned());
+            let Value::Array(arr) = page else {
+                return Err(AdapterError::malformed(
+                    "GitHub paginated endpoint returned non-array",
+                ));
+            };
+            all.extend(arr);
             next_url = link_next;
         }
         if next_url.is_some() {
@@ -398,16 +400,17 @@ impl HttpGitHubClient {
                     .unwrap_or(""),
                 &self.api_base_url,
             )?;
-            let page: Value = resp
+            let mut page: Value = resp
                 .json()
                 .await
                 .map_err(|e| AdapterError::malformed(format!("invalid JSON from GitHub: {e}")))?;
-            let arr = page.get(field).and_then(Value::as_array).ok_or_else(|| {
-                AdapterError::malformed(format!(
+            let Some(Value::Array(arr)) = page.as_object_mut().and_then(|obj| obj.remove(field))
+            else {
+                return Err(AdapterError::malformed(format!(
                     "GitHub paginated object missing array field `{field}`"
-                ))
-            })?;
-            all.extend(arr.iter().cloned());
+                )));
+            };
+            all.extend(arr);
             next_url = link_next;
         }
         if next_url.is_some() {
@@ -467,18 +470,34 @@ impl HttpGitHubClient {
     async fn log_tail(&self, path: &str) -> AdapterResult<Vec<u8>> {
         let url = self.endpoint_url(path);
         let range = format!("bytes=-{LOG_TAIL_BYTES}");
-        let resp = self
+        let mut resp = self
             .send_request(Method::GET, &url, None, Some(&range))
             .await?;
-        let bytes = resp
-            .bytes()
+        let mut tail: VecDeque<u8> = VecDeque::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| AdapterError::unavailable(format!("read GitHub log tail: {e}")))?;
-        if bytes.len() > LOG_TAIL_BYTES {
-            Ok(bytes[bytes.len() - LOG_TAIL_BYTES..].to_vec())
-        } else {
-            Ok(bytes.to_vec())
+            .map_err(|e| AdapterError::unavailable(format!("read GitHub log tail: {e}")))?
+        {
+            if chunk.len() >= LOG_TAIL_BYTES {
+                tail.clear();
+                tail.extend(&chunk[chunk.len() - LOG_TAIL_BYTES..]);
+            } else {
+                let overflow = tail
+                    .len()
+                    .saturating_add(chunk.len())
+                    .saturating_sub(LOG_TAIL_BYTES);
+                if overflow > 0 {
+                    tail.drain(..overflow);
+                }
+                tail.extend(chunk.as_ref());
+            }
         }
+        let (a, b) = tail.as_slices();
+        let mut out = Vec::with_capacity(tail.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        Ok(out)
     }
 
     async fn attempt_job(
@@ -512,7 +531,7 @@ impl HttpGitHubClient {
     }
 }
 
-async fn check_response_status(resp: Response) -> AdapterResult<Response> {
+async fn check_response_status(mut resp: Response) -> AdapterResult<Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
@@ -539,7 +558,16 @@ async fn check_response_status(resp: Response) -> AdapterResult<Response> {
             let now = OffsetDateTime::now_utc().unix_timestamp();
             Duration::from_secs(reset_ts.saturating_sub(now).clamp(1, 300) as u64)
         });
-    let body = resp.bytes().await.unwrap_or_default();
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (MAX_ERROR_BODY_BYTES - body.len()).min(chunk.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
     let snippet = bounded_utf8_tail(&body, MAX_ERROR_BODY_BYTES);
     let msg = if snippet.is_empty() {
         format!("GitHub HTTP {code}")

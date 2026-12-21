@@ -7,14 +7,18 @@
 //! - Uses the `buzz` CLI (`--format json`) already installed in `paseo-daemon`, inheriting
 //!   `BUZZ_RELAY_URL`, `BUZZ_PRIVATE_KEY`, `BUZZ_PASEO_OWNER`, and `BUZZ_AUTH_TAG`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::command::{run_checked, CommandRunner, CommandSpec};
@@ -37,6 +41,8 @@ pub const MAX_JOB_EVENT_LIFETIME_SECS: u64 = 24 * 60 * 60;
 const DEFAULT_JOB_EVENT_LIFETIME_SECS: u64 = 4 * 60 * 60;
 const DEFAULT_JOB_BIND_TIMEOUT_SECS: u64 = 60;
 const MAX_SCOPE_ID_BYTES: usize = 128;
+const MAX_BUZZ_BINDINGS: usize = 4096;
+const MAX_MANAGER_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Optional pre-launch job-event binding settings for scoped worker telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,7 +637,7 @@ impl HttpDirectSandboxManagerClient {
     ) -> AdapterResult<Resp> {
         let auth = self.read_bearer_header().await?;
         let url = format!("{}{path}", self.base_url);
-        let resp = self
+        let mut resp = self
             .http
             .post(&url)
             .header(reqwest::header::AUTHORIZATION, auth)
@@ -650,8 +656,39 @@ impl HttpDirectSandboxManagerClient {
             })?;
         let status = resp.status();
         let status_code = status.as_u16();
-        let raw_body = resp.text().await.unwrap_or_default();
+        let mut raw_bytes = Vec::new();
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
+                    if !status.is_success() {
+                        break;
+                    }
+                    return Err(if err.is_timeout() {
+                        AdapterError::Timeout {
+                            operation: operation.to_owned(),
+                            timeout: self.timeout,
+                        }
+                    } else {
+                        AdapterError::unavailable(format!("{operation} response error: {err}"))
+                    });
+                }
+            };
+            let remaining = MAX_MANAGER_RESPONSE_BYTES.saturating_sub(raw_bytes.len());
+            if chunk.len() > remaining {
+                if status.is_success() {
+                    return Err(AdapterError::malformed(format!(
+                        "{operation} response exceeded {MAX_MANAGER_RESPONSE_BYTES} bytes"
+                    )));
+                }
+                raw_bytes.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
+            let raw_body = String::from_utf8_lossy(&raw_bytes);
             let reason = serde_json::from_str::<Value>(&raw_body)
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
@@ -675,14 +712,16 @@ impl HttpDirectSandboxManagerClient {
                 format!("{operation} refused with HTTP {status_code}: {reason}"),
             ));
         }
-        serde_json::from_str::<Resp>(&raw_body).map_err(|err| {
+        serde_json::from_slice::<Resp>(&raw_bytes).map_err(|err| {
             AdapterError::malformed(format!("invalid {operation} response JSON: {err}"))
         })
     }
 }
 
 fn read_bearer_token_file(path: &Path) -> AdapterResult<String> {
-    let bytes = std::fs::read(path).map_err(|err| {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|err| {
         AdapterError::refused(
             None,
             format!(
@@ -691,6 +730,18 @@ fn read_bearer_token_file(path: &Path) -> AdapterResult<String> {
             ),
         )
     })?;
+    let mut bytes = Vec::new();
+    file.take((MAX_MANAGER_TOKEN_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            AdapterError::refused(
+                None,
+                format!(
+                    "failed to read sandbox_manager_token_file {}: {err}",
+                    path.display()
+                ),
+            )
+        })?;
     if bytes.len() > MAX_MANAGER_TOKEN_BYTES {
         return Err(AdapterError::refused(
             None,
@@ -778,6 +829,7 @@ impl DirectSandboxManagerClient for HttpDirectSandboxManagerClient {
 
 /// In-memory recording mock of [`DirectSandboxManagerClient`] for unit and
 /// full-pipeline integration tests.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct MockDirectSandboxManagerClient {
     start_calls: Mutex<Vec<DirectJobStartRequest>>,
@@ -785,6 +837,7 @@ pub struct MockDirectSandboxManagerClient {
     fail_start_message: Mutex<Option<String>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MockDirectSandboxManagerClient {
     pub fn new() -> Self {
         Self::default()
@@ -812,6 +865,7 @@ impl MockDirectSandboxManagerClient {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl DirectSandboxManagerClient for MockDirectSandboxManagerClient {
     async fn start_job(
@@ -1326,11 +1380,20 @@ pub fn extract_fenced_json(content: &str, fence_tag: &str) -> Option<Value> {
 /// Inspect a Buzz thread for a completion or error reply authored strictly by
 /// `expected_pubkey`. Messages from other pubkeys (e.g. teammate hints) are ignored.
 pub fn parse_coder_reply(events: &[BuzzEvent], expected_pubkey: &str) -> CoderThreadState {
-    for ev in events.iter().rev() {
-        if ev.pubkey != expected_pubkey {
-            continue;
-        }
-        let Some(val) = extract_fenced_json(&ev.content, CODER_RESULT_FENCE) else {
+    parse_coder_messages(
+        events
+            .iter()
+            .rev()
+            .filter(|ev| ev.pubkey == expected_pubkey)
+            .map(|ev| ev.content.as_str()),
+    )
+}
+
+pub(crate) fn parse_coder_messages<'a>(
+    messages_rev: impl Iterator<Item = &'a str>,
+) -> CoderThreadState {
+    for content in messages_rev {
+        let Some(val) = extract_fenced_json(content, CODER_RESULT_FENCE) else {
             continue;
         };
         let Some(status) = val.get("status").and_then(Value::as_str) else {
@@ -1395,11 +1458,20 @@ pub fn parse_coder_reply(events: &[BuzzEvent], expected_pubkey: &str) -> CoderTh
 /// Inspect a Buzz thread for a structured review verdict authored strictly by
 /// `expected_pubkey`.
 pub fn parse_review_reply(events: &[BuzzEvent], expected_pubkey: &str) -> Option<Value> {
-    for ev in events.iter().rev() {
-        if ev.pubkey != expected_pubkey {
-            continue;
-        }
-        let Some(val) = extract_fenced_json(&ev.content, REVIEW_RESULT_FENCE) else {
+    parse_review_messages(
+        events
+            .iter()
+            .rev()
+            .filter(|ev| ev.pubkey == expected_pubkey)
+            .map(|ev| ev.content.as_str()),
+    )
+}
+
+pub(crate) fn parse_review_messages<'a>(
+    messages_rev: impl Iterator<Item = &'a str>,
+) -> Option<Value> {
+    for content in messages_rev {
+        let Some(val) = extract_fenced_json(content, REVIEW_RESULT_FENCE) else {
             continue;
         };
         if val.get("verdict").and_then(Value::as_str).is_some() {
@@ -1424,12 +1496,78 @@ fn parse_wait_timeout(raw: &str) -> Duration {
     Duration::from_secs(900)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedBinding {
+    #[serde(flatten)]
+    binding: BuzzThreadBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_seq: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct PersistedBindingRef<'a> {
+    #[serde(flatten)]
+    binding: &'a BuzzThreadBinding,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_seq: Option<u64>,
+}
+
+struct BuzzBindingsWriter {
+    order: VecDeque<String>,
+    seqs: HashMap<String, u64>,
+    next_seq: u64,
+}
+
+struct BuzzBindingsStore {
+    snapshot: watch::Sender<Arc<BTreeMap<String, BuzzThreadBinding>>>,
+    writer: tokio::sync::Mutex<BuzzBindingsWriter>,
+    max_bindings: usize,
+}
+
+impl BuzzBindingsStore {
+    fn new(loaded: BTreeMap<String, PersistedBinding>, max_bindings: usize) -> Self {
+        let cap = max_bindings.max(1);
+        let mut entries: Vec<(u64, String, PersistedBinding)> = loaded
+            .into_iter()
+            .map(|(k, v)| (v.saved_seq.unwrap_or(0), k, v))
+            .collect();
+        // Order oldest-first by persisted recency sequence (falling back to key
+        // order for legacy map-only files without `saved_seq`).
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_count = entries.len().saturating_sub(cap);
+        let mut map = BTreeMap::new();
+        let mut order = VecDeque::with_capacity(entries.len() - drop_count);
+        let mut seqs = HashMap::with_capacity(entries.len() - drop_count);
+        let mut max_seq = 0u64;
+        for (seq, key, persisted) in entries.into_iter().skip(drop_count) {
+            if let Some(s) = persisted.saved_seq {
+                max_seq = max_seq.max(s);
+                seqs.insert(key.clone(), s);
+            } else {
+                max_seq = max_seq.max(seq);
+            }
+            order.push_back(key.clone());
+            map.insert(key, persisted.binding);
+        }
+        let (snapshot, _) = watch::channel(Arc::new(map));
+        Self {
+            snapshot,
+            writer: tokio::sync::Mutex::new(BuzzBindingsWriter {
+                order,
+                seqs,
+                next_seq: max_seq.saturating_add(1).max(1),
+            }),
+            max_bindings: cap,
+        }
+    }
+}
+
 /// Buzz relay adapter implementing [`Paseo`] for per-daemon remote agent orchestration.
 #[derive(Clone)]
 pub struct BuzzRelayClient {
     runner: Arc<dyn CommandRunner>,
     config: BuzzConfig,
-    bindings: Arc<Mutex<BTreeMap<String, BuzzThreadBinding>>>,
+    bindings: Arc<BuzzBindingsStore>,
 }
 
 impl BuzzRelayClient {
@@ -1439,7 +1577,22 @@ impl BuzzRelayClient {
         Ok(Self {
             runner,
             config,
-            bindings: Arc::new(Mutex::new(loaded)),
+            bindings: Arc::new(BuzzBindingsStore::new(loaded, MAX_BUZZ_BINDINGS)),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_max_bindings(
+        runner: Arc<dyn CommandRunner>,
+        config: BuzzConfig,
+        max_bindings: usize,
+    ) -> AdapterResult<Self> {
+        config.validate()?;
+        let loaded = load_bindings(&config.state_file);
+        Ok(Self {
+            runner,
+            config,
+            bindings: Arc::new(BuzzBindingsStore::new(loaded, max_bindings)),
         })
     }
 
@@ -1510,39 +1663,135 @@ impl BuzzRelayClient {
         parse_thread_events(&out.stdout_utf8()?)
     }
 
-    fn save_binding(&self, binding: BuzzThreadBinding) -> AdapterResult<()> {
-        let mut guard = self
-            .bindings
-            .lock()
-            .map_err(|_| AdapterError::malformed("buzz bindings mutex poisoned"))?;
-        guard.insert(binding.session_id.clone(), binding);
-        persist_bindings(&self.config.state_file, &guard)
+    async fn save_binding(&self, binding: BuzzThreadBinding) -> AdapterResult<()> {
+        let store = Arc::clone(&self.bindings);
+        let path = self.config.state_file.clone();
+        // Run the entire lock -> persist -> recency -> snapshot transaction inside a
+        // store-owned task so cancelling the caller mid-save never releases the writer
+        // lock before the blocking write finishes or lets snapshot and disk diverge.
+        tokio::spawn(async move {
+            let mut writer = store.writer.lock().await;
+            let mut next = (**store.snapshot.borrow()).clone();
+            let key = binding.session_id.clone();
+            let is_existing = next.insert(key.clone(), binding).is_some();
+
+            let mut evicted = Vec::new();
+            if next.len() > store.max_bindings {
+                let excess = next.len() - store.max_bindings;
+                for candidate in writer.order.iter() {
+                    if evicted.len() >= excess {
+                        break;
+                    }
+                    if candidate.as_str() != key.as_str() && next.remove(candidate).is_some() {
+                        evicted.push(candidate.clone());
+                    }
+                }
+                while next.len() > store.max_bindings {
+                    let Some(fallback) = next.keys().find(|k| k.as_str() != key.as_str()).cloned()
+                    else {
+                        break;
+                    };
+                    next.remove(&fallback);
+                    evicted.push(fallback);
+                }
+            }
+
+            let new_seq = writer.next_seq;
+            let mut persist_seqs = writer.seqs.clone();
+            for ev in &evicted {
+                persist_seqs.remove(ev);
+            }
+            persist_seqs.insert(key.clone(), new_seq);
+
+            let next = Arc::new(next);
+            let persist_map = Arc::clone(&next);
+            let persisted_seqs = tokio::task::spawn_blocking(move || {
+                persist_bindings(&path, &persist_map, &persist_seqs)?;
+                Ok::<_, AdapterError>(persist_seqs)
+            })
+            .await
+            .map_err(|err| {
+                AdapterError::malformed(format!("buzz bindings persist task failed: {err}"))
+            })??;
+
+            if !evicted.is_empty() {
+                writer.order.retain(|k| !evicted.iter().any(|e| e == k));
+            }
+            if is_existing {
+                if let Some(pos) = writer.order.iter().position(|k| k.as_str() == key.as_str()) {
+                    writer.order.remove(pos);
+                }
+            }
+            writer.order.push_back(key);
+            writer.seqs = persisted_seqs;
+            writer.next_seq = new_seq.saturating_add(1);
+            store.snapshot.send_replace(next);
+            Ok(())
+        })
+        .await
+        .map_err(|err| {
+            AdapterError::malformed(format!("buzz bindings commit task failed: {err}"))
+        })?
     }
 
     fn get_binding(&self, session_id: Uuid) -> Option<BuzzThreadBinding> {
-        self.bindings
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&session_id.to_string()).cloned())
+        let key = session_id.to_string();
+        self.bindings.snapshot.borrow().get(&key).cloned()
     }
 }
 
-fn load_bindings(path: &Path) -> BTreeMap<String, BuzzThreadBinding> {
+fn load_bindings(path: &Path) -> BTreeMap<String, PersistedBinding> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
-fn persist_bindings(path: &Path, map: &BTreeMap<String, BuzzThreadBinding>) -> AdapterResult<()> {
+fn persist_bindings(
+    path: &Path,
+    map: &BTreeMap<String, BuzzThreadBinding>,
+    seqs: &HashMap<String, u64>,
+) -> AdapterResult<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let raw = serde_json::to_vec_pretty(map)
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("buzz-threads.json");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp = path.with_file_name(tmp_name);
+    struct TempFileCleanup(Option<PathBuf>);
+    impl Drop for TempFileCleanup {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut cleanup = TempFileCleanup(Some(tmp.clone()));
+    let payload: BTreeMap<&str, PersistedBindingRef<'_>> = map
+        .iter()
+        .map(|(k, binding)| {
+            (
+                k.as_str(),
+                PersistedBindingRef {
+                    binding,
+                    saved_seq: seqs.get(k).copied(),
+                },
+            )
+        })
+        .collect();
+    let raw = serde_json::to_vec_pretty(&payload)
         .map_err(|e| AdapterError::malformed(format!("serialize buzz bindings: {e}")))?;
     std::fs::write(&tmp, raw)?;
     std::fs::rename(&tmp, path)?;
+    cleanup.0 = None;
     Ok(())
 }
 
@@ -1650,17 +1899,12 @@ impl Paseo for BuzzRelayClient {
 
     async fn stop_run(&self, run_id: Uuid) -> AdapterResult<Vec<String>> {
         let run_str = run_id.to_string();
-        let matching: Vec<BuzzThreadBinding> = self
-            .bindings
-            .lock()
-            .ok()
-            .map(|g| {
-                g.values()
-                    .filter(|b| b.run_id == run_str)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let snapshot = Arc::clone(&self.bindings.snapshot.borrow());
+        let matching: Vec<BuzzThreadBinding> = snapshot
+            .values()
+            .filter(|b| b.run_id == run_str)
+            .cloned()
+            .collect();
         let mut stopped = Vec::new();
         for b in matching {
             if let Ok(sid) = Uuid::parse_str(&b.session_id) {
@@ -1868,7 +2112,8 @@ impl Paseo for BuzzRelayClient {
             agent_pubkey: agent.pubkey.clone(),
             channel_id: self.config.channel_id.clone(),
             root_event_id,
-        })?;
+        })
+        .await?;
         Ok(req.session)
     }
 
@@ -1895,7 +2140,8 @@ impl Paseo for BuzzRelayClient {
             agent_pubkey: agent.pubkey.clone(),
             channel_id: self.config.channel_id.clone(),
             root_event_id: event_id.clone(),
-        })?;
+        })
+        .await?;
 
         let deadline = Instant::now() + parse_wait_timeout(&req.wait_timeout);
         let poll = Duration::from_secs(self.config.review_poll_interval_secs.max(1));
@@ -2898,6 +3144,216 @@ mod tests {
             "expected unavailable on 500, got {err_500}"
         );
         assert_eq!(err_500.status_code(), Some(500));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn buzz_bindings_support_lock_free_reads_atomic_persistence_and_retention_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_file = tmp.path().join("nested/buzz-bindings.json");
+        let channel_id = Uuid::new_v4().to_string();
+        let cfg = BuzzConfig {
+            cli_path: PathBuf::from(DEFAULT_BUZZ_CLI),
+            channel_id: channel_id.clone(),
+            notify_channel_id: None,
+            state_file: state_file.clone(),
+            agents: BTreeMap::new(),
+            review_poll_interval_secs: 1,
+            timeout_secs: 5,
+            job_events: None,
+        };
+        let runner = Arc::new(StubBuzzRunner::new(Vec::new()));
+        let client = BuzzRelayClient::with_max_bindings(runner.clone(), cfg.clone(), 2).unwrap();
+
+        let mk = |sid: Uuid, root: &str| BuzzThreadBinding {
+            session_id: sid.to_string(),
+            run_id: Uuid::new_v4().to_string(),
+            role: "implement".to_owned(),
+            provider: "claude".to_owned(),
+            agent_pubkey: "a".repeat(64),
+            channel_id: channel_id.clone(),
+            root_event_id: root.to_owned(),
+        };
+
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        let s3 = Uuid::new_v4();
+        client.save_binding(mk(s1, "root-1")).await.unwrap();
+        client.save_binding(mk(s2, "root-2")).await.unwrap();
+
+        // Lock-free read succeeds even while the persistence writer lock is held.
+        {
+            let _writer_guard = client.bindings.writer.lock().await;
+            assert_eq!(client.get_binding(s1).unwrap().root_event_id, "root-1");
+            assert_eq!(client.get_binding(s2).unwrap().root_event_id, "root-2");
+        }
+
+        // Updating s1 refreshes its recency so inserting s3 evicts s2, not s1.
+        client.save_binding(mk(s1, "root-1-updated")).await.unwrap();
+        client.save_binding(mk(s3, "root-3")).await.unwrap();
+
+        assert_eq!(
+            client.get_binding(s1).unwrap().root_event_id,
+            "root-1-updated"
+        );
+        assert!(client.get_binding(s2).is_none());
+        assert_eq!(client.get_binding(s3).unwrap().root_event_id, "root-3");
+
+        // Atomic persistence survived reload from disk with the same bounded map.
+        let reloaded = BuzzRelayClient::new(runner, cfg).unwrap();
+        assert_eq!(
+            reloaded.get_binding(s1).unwrap().root_event_id,
+            "root-1-updated"
+        );
+        assert!(reloaded.get_binding(s2).is_none());
+        assert_eq!(reloaded.get_binding(s3).unwrap().root_event_id, "root-3");
+    }
+
+    #[tokio::test]
+    async fn buzz_bindings_persist_recency_across_restarts_and_survive_cancelled_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_file = tmp.path().join("buzz-recency.json");
+        let channel_id = Uuid::new_v4().to_string();
+        let cfg = BuzzConfig {
+            cli_path: PathBuf::from(DEFAULT_BUZZ_CLI),
+            channel_id: channel_id.clone(),
+            notify_channel_id: None,
+            state_file: state_file.clone(),
+            agents: BTreeMap::new(),
+            review_poll_interval_secs: 1,
+            timeout_secs: 5,
+            job_events: None,
+        };
+        let runner = Arc::new(StubBuzzRunner::new(Vec::new()));
+        let mk = |sid: Uuid, root: &str| BuzzThreadBinding {
+            session_id: sid.to_string(),
+            run_id: Uuid::new_v4().to_string(),
+            role: "implement".to_owned(),
+            provider: "claude".to_owned(),
+            agent_pubkey: "a".repeat(64),
+            channel_id: channel_id.clone(),
+            root_event_id: root.to_owned(),
+        };
+
+        // Pick UUIDs whose lexicographical order is opposite their save order.
+        let older_high_uuid = Uuid::parse_str("ffffffff-ffff-4fff-8fff-ffffffffffff").unwrap();
+        let newer_low_uuid = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let third_uuid = Uuid::parse_str("88888888-8888-4888-8888-888888888888").unwrap();
+
+        // Seed legacy map-only JSON without `saved_seq` to verify migration fallback.
+        let mut legacy = BTreeMap::new();
+        legacy.insert(older_high_uuid.to_string(), mk(older_high_uuid, "legacy"));
+        std::fs::write(&state_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let client = BuzzRelayClient::with_max_bindings(runner.clone(), cfg.clone(), 2).unwrap();
+        assert_eq!(
+            client.get_binding(older_high_uuid).unwrap().root_event_id,
+            "legacy"
+        );
+        // Save the lexicographically smaller UUID MORE recently than `older_high_uuid`.
+        client
+            .save_binding(mk(newer_low_uuid, "newer-low"))
+            .await
+            .unwrap();
+
+        // Restart from disk and insert a third binding: persisted `saved_seq` must
+        // evict `older_high_uuid`, NOT `newer_low_uuid`.
+        let restarted = BuzzRelayClient::with_max_bindings(runner.clone(), cfg.clone(), 2).unwrap();
+        restarted
+            .save_binding(mk(third_uuid, "third"))
+            .await
+            .unwrap();
+        assert!(restarted.get_binding(older_high_uuid).is_none());
+        assert_eq!(
+            restarted.get_binding(newer_low_uuid).unwrap().root_event_id,
+            "newer-low"
+        );
+        assert_eq!(
+            restarted.get_binding(third_uuid).unwrap().root_event_id,
+            "third"
+        );
+
+        // Cancelling a caller mid-save must let the store-owned transaction finish
+        // holding the writer lock so a concurrent follow-up save never clobbers it.
+        let cancel_client =
+            BuzzRelayClient::with_max_bindings(runner.clone(), cfg.clone(), 4).unwrap();
+        let s_cancelled = Uuid::new_v4();
+        let s_followup = Uuid::new_v4();
+        {
+            let guard = cancel_client.bindings.writer.lock().await;
+            let c1 = cancel_client.clone();
+            let cancelled_binding = mk(s_cancelled, "from-cancelled");
+            let cancelled_handle = tokio::spawn(async move {
+                let _ = c1.save_binding(cancelled_binding).await;
+            });
+            // Let the inner save task start and queue on `writer`, then cancel the caller.
+            tokio::task::yield_now().await;
+            cancelled_handle.abort();
+            let _ = cancelled_handle.await;
+            drop(guard);
+        }
+        cancel_client
+            .save_binding(mk(s_followup, "from-followup"))
+            .await
+            .unwrap();
+        let verified = BuzzRelayClient::with_max_bindings(runner, cfg, 4).unwrap();
+        assert_eq!(
+            verified.get_binding(s_followup).unwrap().root_event_id,
+            "from-followup"
+        );
+        // Snapshot and disk must match regardless of whether the cancelled caller had
+        // spawned its commit task before aborting.
+        assert_eq!(
+            cancel_client.get_binding(s_cancelled),
+            verified.get_binding(s_cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_sandbox_manager_bounds_token_file_and_response_body() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Router;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let big_token = tmp.path().join("big.token");
+        std::fs::write(&big_token, "a".repeat(MAX_MANAGER_TOKEN_BYTES + 16)).unwrap();
+        let err = read_bearer_token_file(&big_token).unwrap_err();
+        assert!(err.is_refused(), "expected refused, got {err}");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        let ok_token = tmp.path().join("ok.token");
+        std::fs::write(&ok_token, "tok-ok\n").unwrap();
+
+        let app = Router::new().route(
+            "/v1/jobs/stop",
+            post(|| async { (StatusCode::OK, "x".repeat(MAX_MANAGER_RESPONSE_BYTES + 128)) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = HttpDirectSandboxManagerClient::new(
+            &format!("http://{addr}"),
+            ok_token,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let err = client
+            .stop_job(&DirectJobStopRequest {
+                developer: "tee8z".to_owned(),
+                sandbox_name: Some("sb-1".to_owned()),
+                agent_pubkey: None,
+                channel_id: None,
+                thread_root: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AdapterError::Malformed { .. }), "{err}");
+        assert!(err.to_string().contains("exceeded"), "{err}");
 
         server_task.abort();
     }

@@ -375,13 +375,35 @@ struct ErrorSignature {
     target_surface: TargetSurface,
 }
 
+const MAX_FAILED_OUTPUT_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_utf8_string(mut s: String, max_bytes: usize) -> String {
+    if s.len() > max_bytes {
+        let end = truncate_utf8_str(&s, max_bytes).len();
+        s.truncate(end);
+        s.shrink_to_fit();
+    }
+    s
+}
+
 #[derive(Debug, Default)]
 struct CommandCluster {
     canonical_command: String,
     category: &'static str,
     worktrees: BTreeSet<String>,
     sessions: BTreeSet<String>,
-    providers: BTreeSet<String>,
+    providers: BTreeSet<&'static str>,
     occurrences: usize,
     preceding_errors: BTreeMap<String, usize>,
 }
@@ -393,7 +415,7 @@ struct ErrorCluster {
     target_surface: Option<TargetSurface>,
     worktrees: BTreeSet<String>,
     sessions: BTreeSet<String>,
-    providers: BTreeSet<String>,
+    providers: BTreeSet<&'static str>,
     occurrences: usize,
     recovery_commands: BTreeMap<String, usize>,
 }
@@ -785,7 +807,11 @@ fn parse_claude_session(
                     || output_indicates_failure(&content);
                 if let Some(ev) = events.get_mut(idx) {
                     ev.failed = is_err;
-                    ev.output = content;
+                    ev.output = if is_err {
+                        truncate_utf8_string(content, MAX_FAILED_OUTPUT_BYTES)
+                    } else {
+                        String::new()
+                    };
                 }
             }
         }
@@ -968,7 +994,11 @@ fn parse_codex_session(
                             let failed = output_indicates_failure(&output);
                             if let Some(ev) = events.get_mut(idx) {
                                 ev.failed = failed;
-                                ev.output = output;
+                                ev.output = if failed {
+                                    truncate_utf8_string(output, MAX_FAILED_OUTPUT_BYTES)
+                                } else {
+                                    String::new()
+                                };
                             }
                         }
                     }
@@ -1235,8 +1265,7 @@ fn parse_antigravity_session(
                 let content = obj
                     .get("content")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .unwrap_or_default();
                 let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
                 if (content.contains("Command exited with code")
                     || content.contains("Command output:")
@@ -1245,10 +1274,15 @@ fn parse_antigravity_session(
                     && let Some(idx) = pending_queue.pop_front()
                     && let Some(ev) = events.get_mut(idx)
                 {
-                    ev.failed = status == "ERROR"
+                    let failed = status == "ERROR"
                         || step_type == "ERROR_MESSAGE"
-                        || output_indicates_failure(&content);
-                    ev.output = content;
+                        || output_indicates_failure(content);
+                    ev.failed = failed;
+                    ev.output = if failed {
+                        truncate_utf8_str(content, MAX_FAILED_OUTPUT_BYTES).to_owned()
+                    } else {
+                        String::new()
+                    };
                 }
             }
             "USER_INPUT" => {
@@ -1352,7 +1386,7 @@ fn mine_session(
         // Extract setup/bootstrap commands from the shell invocation.
         let mut found_setup_cmds: Vec<(String, &'static str)> = Vec::new();
         for seg in split_shell_segments(&ev.command) {
-            if let Some((canonical, category)) = classify_setup_segment(&seg, scope, &wt_root) {
+            if let Some((canonical, category)) = classify_setup_segment(seg, scope, &wt_root) {
                 found_setup_cmds.push((canonical, category));
             }
         }
@@ -1368,7 +1402,7 @@ fn mine_session(
                 });
             cluster.worktrees.insert(wt_name.clone());
             cluster.sessions.insert(session.session_id.clone());
-            cluster.providers.insert(session.provider.to_owned());
+            cluster.providers.insert(session.provider);
             cluster.occurrences += 1;
 
             if let Some(q) = recent_errors.get(&wt_name) {
@@ -1399,7 +1433,7 @@ fn mine_session(
                     });
                 cluster.worktrees.insert(wt_name.clone());
                 cluster.sessions.insert(session.session_id.clone());
-                cluster.providers.insert(session.provider.to_owned());
+                cluster.providers.insert(session.provider);
                 cluster.occurrences += 1;
 
                 let q = recent_errors.entry(wt_name.clone()).or_default();
@@ -1494,67 +1528,64 @@ fn split_first_shell_token(s: &str) -> Option<(String, &str)> {
 }
 
 /// Split a shell command string on unquoted `&&`, `||`, `;`, and `\n`.
-pub(crate) fn split_shell_segments(cmd: &str) -> Vec<String> {
+pub(crate) fn split_shell_segments(cmd: &str) -> Vec<&str> {
     let mut segments = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0usize;
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let bytes = cmd.as_bytes();
-    let mut i = 0;
+    let mut i = 0usize;
 
     while i < bytes.len() {
-        let ch = cmd[i..].chars().next().unwrap_or('\0');
-        let clen = ch.len_utf8();
+        let b = bytes[i];
         if escaped {
-            cur.push(ch);
             escaped = false;
-            i += clen;
+            i += cmd[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
-        if !in_single && ch == '\\' {
-            cur.push(ch);
+        if !in_single && b == b'\\' {
             escaped = true;
-            i += clen;
+            i += 1;
             continue;
         }
-        if !in_double && ch == '\'' {
+        if !in_double && b == b'\'' {
             in_single = !in_single;
-            cur.push(ch);
-            i += clen;
+            i += 1;
             continue;
         }
-        if !in_single && ch == '"' {
+        if !in_single && b == b'"' {
             in_double = !in_double;
-            cur.push(ch);
-            i += clen;
+            i += 1;
             continue;
         }
         if !in_single && !in_double {
-            if ch == ';' || ch == '\n' {
-                push_segment(&mut segments, &mut cur);
-                i += clen;
+            if b == b';' || b == b'\n' {
+                let trimmed = cmd[start..i].trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed);
+                }
+                i += 1;
+                start = i;
                 continue;
             }
-            if (ch == '&' || ch == '|') && bytes.get(i + 1) == Some(&(ch as u8)) {
-                push_segment(&mut segments, &mut cur);
+            if (b == b'&' || b == b'|') && bytes.get(i + 1) == Some(&b) {
+                let trimmed = cmd[start..i].trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed);
+                }
                 i += 2;
+                start = i;
                 continue;
             }
         }
-        cur.push(ch);
-        i += clen;
+        i += 1;
     }
-    push_segment(&mut segments, &mut cur);
-    segments
-}
-
-fn push_segment(out: &mut Vec<String>, cur: &mut String) {
-    let trimmed = cur.trim();
+    let trimmed = cmd[start..].trim();
     if !trimmed.is_empty() {
-        out.push(trimmed.to_owned());
+        segments.push(trimmed);
     }
-    cur.clear();
+    segments
 }
 
 fn strip_wrappers(segment: &str) -> String {
@@ -1623,15 +1654,11 @@ fn classify_setup_segment(
     if stripped.is_empty() {
         return None;
     }
-    let normalized_paths = scope.normalize_paths(&stripped, Some(wt_root));
-    let tokens: Vec<&str> = normalized_paths.split_whitespace().collect();
-    let head = *tokens.first()?;
-    let second = tokens.get(1).copied().unwrap_or("");
-    let third = tokens.get(2).copied().unwrap_or("");
+    let raw_head = stripped.split_whitespace().next()?;
 
-    // Explicitly exclude routine navigation/search/vcs/test commands.
+    // Explicitly exclude routine navigation/search/vcs/test commands before normalizing paths.
     if matches!(
-        head,
+        raw_head,
         "git"
             | "gh"
             | "rg"
@@ -1664,6 +1691,48 @@ fn classify_setup_segment(
     ) {
         return None;
     }
+    if !matches!(
+        raw_head,
+        "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "npx"
+            | "uv"
+            | "pip"
+            | "pip3"
+            | "poetry"
+            | "pdm"
+            | "bundle"
+            | "composer"
+            | "python"
+            | "python3"
+            | "direnv"
+            | "mise"
+            | "nix"
+            | "nix-shell"
+            | "devenv"
+            | "cargo"
+            | "sqlx"
+            | "diesel"
+            | "alembic"
+            | "go"
+            | "buf"
+            | "protoc"
+            | "make"
+            | "just"
+            | "docker"
+            | "cp"
+            | "ln"
+    ) {
+        return None;
+    }
+
+    let normalized_paths = scope.normalize_paths(&stripped, Some(wt_root));
+    let tokens: Vec<&str> = normalized_paths.split_whitespace().collect();
+    let head = *tokens.first()?;
+    let second = tokens.get(1).copied().unwrap_or("");
+    let third = tokens.get(2).copied().unwrap_or("");
 
     let category: Option<&'static str> = match head {
         "npm" | "pnpm" | "yarn" | "bun" => match second {
@@ -1732,7 +1801,7 @@ fn classify_setup_segment(
     };
 
     let category = category?;
-    let redacted_cmd = redact_command_text(&normalized_paths);
+    let redacted_cmd = sanitize_snippet(&normalized_paths);
     if redacted_cmd.is_empty() {
         return None;
     }
@@ -1789,9 +1858,9 @@ fn extract_error_signatures(
     let mut found = Vec::new();
     let mut seen_keys = BTreeSet::new();
     // Bound scanned output to avoid scanning megabytes of test logs.
-    let window: String = output.chars().take(16_384).collect();
+    let window = truncate_utf8_str(output, MAX_FAILED_OUTPUT_BYTES);
 
-    for cap in missing_cmd_re().captures_iter(&window) {
+    for cap in missing_cmd_re().captures_iter(window) {
         let tool = cap
             .get(1)
             .or_else(|| cap.get(2))
@@ -1812,7 +1881,7 @@ fn extract_error_signatures(
         }
     }
 
-    for cap in missing_node_mod_re().captures_iter(&window) {
+    for cap in missing_node_mod_re().captures_iter(window) {
         let module = cap[1].trim();
         let norm = scope.normalize_paths(module, Some(wt_root));
         let key = format!("missing_node_module:{norm}");
@@ -1826,7 +1895,7 @@ fn extract_error_signatures(
         }
     }
 
-    for cap in missing_py_mod_re().captures_iter(&window) {
+    for cap in missing_py_mod_re().captures_iter(window) {
         let module = cap[1].trim();
         let key = format!("missing_python_module:{module}");
         if seen_keys.insert(key.clone()) {
@@ -1841,7 +1910,7 @@ fn extract_error_signatures(
         }
     }
 
-    for cap in enoent_re().captures_iter(&window) {
+    for cap in enoent_re().captures_iter(window) {
         let raw_path = cap[1].trim();
         let norm = scope.normalize_paths(raw_path, Some(wt_root));
         let key = format!("missing_file:{norm}");
@@ -1855,7 +1924,7 @@ fn extract_error_signatures(
         }
     }
 
-    for cap in cargo_subcmd_re().captures_iter(&window) {
+    for cap in cargo_subcmd_re().captures_iter(window) {
         let sub = cap[1].trim();
         let key = format!("missing_cargo_subcommand:{sub}");
         if seen_keys.insert(key.clone()) {
@@ -1895,17 +1964,11 @@ fn extract_error_signatures(
     found
 }
 
-fn redact_command_text(raw: &str) -> String {
+fn sanitize_snippet(raw: &str) -> String {
     let tokens: Vec<String> = raw.split_whitespace().map(ToOwned::to_owned).collect();
     if tokens.is_empty() {
         return String::new();
     }
-    let clean = redacted(&tokens).join(" ");
-    sanitize_snippet(&clean)
-}
-
-fn sanitize_snippet(raw: &str) -> String {
-    let tokens: Vec<String> = raw.split_whitespace().map(ToOwned::to_owned).collect();
     let clean = redacted(&tokens).join(" ");
     let collapsed: String = clean
         .chars()
@@ -2012,7 +2075,12 @@ fn build_suggestions(
             session_count: cluster.sessions.len(),
             occurrence_count: cluster.occurrences,
             worktrees: cluster.worktrees.iter().cloned().collect(),
-            providers: cluster.providers.iter().cloned().collect(),
+            providers: cluster
+                .providers
+                .iter()
+                .copied()
+                .map(str::to_owned)
+                .collect(),
             preceding_errors: top_keys_by_count(&cluster.preceding_errors, MAX_EVIDENCE_ITEMS),
             recovery_commands: Vec::new(),
             target_surface,
@@ -2062,7 +2130,12 @@ fn build_suggestions(
             session_count: cluster.sessions.len(),
             occurrence_count: cluster.occurrences,
             worktrees: cluster.worktrees.iter().cloned().collect(),
-            providers: cluster.providers.iter().cloned().collect(),
+            providers: cluster
+                .providers
+                .iter()
+                .copied()
+                .map(str::to_owned)
+                .collect(),
             preceding_errors: Vec::new(),
             recovery_commands: top_keys_by_count(&cluster.recovery_commands, MAX_EVIDENCE_ITEMS),
             target_surface,
@@ -2496,6 +2569,63 @@ mod tests {
         assert_eq!(
             normalized,
             "ln -s /nix/store/<hash>-pkg/node_modules plugin/node_modules"
+        );
+    }
+
+    #[test]
+    fn parser_discards_success_output_and_truncates_failed_output_at_utf8_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let huge_ok = "ok-line\n".repeat(4096);
+        let prefix = "Error: Cannot find module '.prisma/client/default'\n";
+        // Place a 4-byte UTF-8 char straddling MAX_FAILED_OUTPUT_BYTES.
+        let pad_len = MAX_FAILED_OUTPUT_BYTES - prefix.len() - 2;
+        let huge_fail = format!("{prefix}{}🦀{}", "a".repeat(pad_len), "b".repeat(8192));
+        let lines = [
+            json!({
+                "type": "assistant",
+                "cwd": "/repo/wt-1",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test"}},
+                        {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "npm test"}}
+                    ]
+                }
+            }),
+            json!({
+                "type": "user",
+                "cwd": "/repo/wt-1",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": huge_ok},
+                        {"type": "tool_result", "tool_use_id": "t2", "is_error": true, "content": huge_fail}
+                    ]
+                }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, body).unwrap();
+
+        let parsed = parse_claude_session(&path, &HashMap::new())
+            .unwrap()
+            .expect("claude session");
+        assert_eq!(parsed.events.len(), 2);
+        assert!(!parsed.events[0].failed);
+        assert!(
+            parsed.events[0].output.is_empty(),
+            "successful command output should be discarded"
+        );
+        assert!(parsed.events[1].failed);
+        assert!(parsed.events[1].output.len() <= MAX_FAILED_OUTPUT_BYTES);
+        assert_eq!(parsed.events[1].output.len(), MAX_FAILED_OUTPUT_BYTES - 2);
+        assert!(
+            parsed.events[1]
+                .output
+                .contains("Cannot find module '.prisma/client/default'")
         );
     }
 }

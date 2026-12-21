@@ -138,14 +138,37 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
             let mut busy = Vec::new();
 
             if table_exists(&mut tx, "runs").await? {
-                let rows = sqlx::query("SELECT id, stage FROM runs")
-                    .fetch_all(&mut *tx)
-                    .await
-                    .context("query runs stages")?;
+                // Skip exact canonical non-blocking stages in SQL while routing all
+                // active and non-canonical (including Unicode-whitespace-padded)
+                // rows through `RunStage::parse` so deploy-guard semantics remain
+                // identical to Rust's Unicode `trim()`.
+                let rows = sqlx::query(
+                    "SELECT id, stage \
+                     FROM runs \
+                     WHERE stage NOT IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(RunStage::Queued.as_str())
+                .bind(RunStage::VerificationQueued.as_str())
+                .bind(RunStage::ReviewQueued.as_str())
+                .bind(RunStage::Ready.as_str())
+                .bind(RunStage::PublishQueued.as_str())
+                .bind(RunStage::PublicationRetry.as_str())
+                .bind(RunStage::PublicationAttention.as_str())
+                .bind(RunStage::PrOpen.as_str())
+                .bind(RunStage::Done.as_str())
+                .bind(RunStage::Merged.as_str())
+                .bind(RunStage::Closed.as_str())
+                .bind(RunStage::Failed.as_str())
+                .bind(RunStage::NeedsYou.as_str())
+                .bind(RunStage::Interrupted.as_str())
+                .bind(RunStage::Cancelled.as_str())
+                .fetch_all(&mut *tx)
+                .await
+                .context("query runs stages")?;
                 for row in rows {
-                    let id: String = row.try_get(0)?;
-                    let stage: String = row.try_get(1)?;
-                    if RunStage::parse(&stage).is_some_and(RunStage::blocks_deploy) {
+                    let stage: &str = row.try_get(1)?;
+                    if RunStage::parse(stage).is_some_and(RunStage::blocks_deploy) {
+                        let id: String = row.try_get(0)?;
                         busy.push(id);
                     }
                 }
@@ -727,6 +750,29 @@ mod tests {
                 "speculative-lane:3(example/order-up#502:lane1:verifying)",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn busy_runs_recognizes_unicode_whitespace_padded_blocking_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("unicode-ws.sqlite3");
+        let pool = create_test_pool(&db_path).await;
+        sqlx::query("CREATE TABLE runs (id TEXT PRIMARY KEY, stage TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, stage) VALUES \
+             ('run-nbsp', ?), ('run-done', 'done'), ('run-merged', 'merged')",
+        )
+        .bind("\u{00a0}coding\u{00a0}")
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let busy = query_busy_runs(&db_path).await.unwrap();
+        assert_eq!(busy, vec!["run-nbsp"]);
     }
 
     #[tokio::test]

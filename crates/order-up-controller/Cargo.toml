@@ -33,5 +33,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+order-up-adapters = { path = "../order-up-adapters", features = ["test-support"] }
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }

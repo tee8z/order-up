@@ -885,6 +885,16 @@ pub fn read_diagnostic_tail(
     begin: Option<u64>,
     end: Option<u64>,
 ) -> AdapterResult<String> {
+    read_diagnostic_tail_from(log_file, log_start, log_end, begin, end)
+}
+
+fn read_diagnostic_tail_from<R: Read + Seek>(
+    log_file: &mut R,
+    log_start: u64,
+    log_end: u64,
+    begin: Option<u64>,
+    end: Option<u64>,
+) -> AdapterResult<String> {
     match (begin, end) {
         (None, None) => Ok(String::new()),
         (Some(b), Some(e)) => {
@@ -1434,12 +1444,21 @@ impl RawControlRecord {
         self.0
             .into_evidence(log_file, log_start, log_end, request, exit_code)
     }
+
+    pub(crate) fn into_evidence_without_log(
+        self,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<VerificationEvidence> {
+        let mut empty = std::io::Cursor::new(&[][..]);
+        self.0.into_evidence(&mut empty, 0, 0, request, exit_code)
+    }
 }
 
 impl WireControlRecord {
-    fn into_evidence(
+    fn into_evidence<R: Read + Seek>(
         self,
-        log_file: &mut File,
+        log_file: &mut R,
         log_start: u64,
         log_end: u64,
         request: &VerifierRequest,
@@ -1494,7 +1513,7 @@ impl WireControlRecord {
         }
 
         let tail = if exit_code != 0 {
-            read_diagnostic_tail(
+            read_diagnostic_tail_from(
                 log_file,
                 log_start,
                 log_end,
@@ -1780,6 +1799,14 @@ pub fn parse_control_record(
 ) -> AdapterResult<VerificationEvidence> {
     RawControlRecord::parse_unique_json(raw)?
         .into_evidence(log_file, log_start, log_end, request, exit_code)
+}
+
+pub(crate) fn parse_control_record_without_log(
+    raw: &[u8],
+    request: &VerifierRequest,
+    exit_code: i32,
+) -> AdapterResult<VerificationEvidence> {
+    RawControlRecord::parse_unique_json(raw)?.into_evidence_without_log(request, exit_code)
 }
 
 /// Async trait abstracting privileged `order-up-expo` execution.

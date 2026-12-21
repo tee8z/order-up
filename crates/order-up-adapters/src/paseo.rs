@@ -339,17 +339,14 @@ pub fn recover_verdict(
     prompt: &str,
     browser_criteria: &[String],
 ) -> AdapterResult<Value> {
-    let mut source: Option<String> = None;
-    let mut response: Option<String> = None;
+    let mut source: Option<&str> = None;
+    let mut response: Option<&str> = None;
 
     for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
             "user_message" => {
-                source = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+                source = item.get("text").and_then(Value::as_str);
                 response = None;
             }
             "tool_call" => {
@@ -363,9 +360,7 @@ pub fn recover_verdict(
                         && msg.and_then(|m| m.get("event")).and_then(Value::as_str)
                             == Some("message")
                     {
-                        msg.and_then(|m| m.get("text"))
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
+                        msg.and_then(|m| m.get("text")).and_then(Value::as_str)
                     } else {
                         None
                     };
@@ -373,16 +368,23 @@ pub fn recover_verdict(
                 }
             }
             "assistant_message" => {
-                response = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+                response = item.get("text").and_then(Value::as_str);
             }
             _ => {}
         }
     }
 
-    let Some(src) = source.as_deref() else {
+    let Some(src) = source else {
+        return Err(AdapterError::malformed(
+            "Missing original structured prompt",
+        ));
+    };
+    const SCHEMA_PREFIX: &str =
+        "\n\nYou must respond with JSON only that matches this JSON Schema:\n";
+    let Some(after_prompt) = src
+        .strip_prefix(prompt.trim())
+        .and_then(|rest| rest.strip_prefix(SCHEMA_PREFIX))
+    else {
         return Err(AdapterError::malformed(
             "Missing original structured prompt",
         ));
@@ -412,12 +414,7 @@ pub fn recover_verdict(
             serde_json::to_string_pretty(&schema)
         }
         .map_err(|err| AdapterError::malformed(format!("cannot serialize schema: {err}")))?;
-        let initial = format!(
-            "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
-            prompt.trim(),
-            schema_pretty
-        );
-        if let Some(suffix) = src.strip_prefix(&initial) {
+        if let Some(suffix) = after_prompt.strip_prefix(&schema_pretty) {
             matched = Some(suffix);
             break;
         }
@@ -431,7 +428,7 @@ pub fn recover_verdict(
         return Err(AdapterError::malformed("Unexpected structured prompt"));
     }
 
-    let Some(resp) = response.as_deref() else {
+    let Some(resp) = response else {
         return Err(AdapterError::malformed(
             "Missing or oversized final response",
         ));
@@ -1863,24 +1860,12 @@ fn declined_subscription(items: &[Value]) -> bool {
 /// Parse remote coding output (`order-up-result` fenced JSON) from Paseo
 /// `assistant_message` timeline items (e.g. a Buzz ACP provider session).
 pub fn parse_remote_coder_from_logs(items: &[Value]) -> crate::buzz::CoderThreadState {
-    const ASSISTANT_KEY: &str = "paseo-assistant";
-    let events: Vec<crate::buzz::BuzzEvent> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
-                return None;
-            }
-            let text = item.get("text").and_then(Value::as_str)?;
-            Some(crate::buzz::BuzzEvent {
-                id: format!("{idx:064x}"),
-                pubkey: ASSISTANT_KEY.to_owned(),
-                content: text.to_owned(),
-                created_at: idx as i64,
-            })
-        })
-        .collect();
-    crate::buzz::parse_coder_reply(&events, ASSISTANT_KEY)
+    crate::buzz::parse_coder_messages(items.iter().rev().filter_map(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
+            return None;
+        }
+        item.get("text").and_then(Value::as_str)
+    }))
 }
 
 // Only expose known diagnostics. A worker error may include private prompt text.
@@ -1921,24 +1906,12 @@ fn remote_review_result(items: &[Value]) -> AdapterResult<Value> {
 /// Parse remote structured review verdict (`order-up-review` fenced JSON) from
 /// Paseo `assistant_message` timeline items.
 pub fn parse_remote_review_from_logs(items: &[Value]) -> Option<Value> {
-    const ASSISTANT_KEY: &str = "paseo-assistant";
-    let events: Vec<crate::buzz::BuzzEvent> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
-                return None;
-            }
-            let text = item.get("text").and_then(Value::as_str)?;
-            Some(crate::buzz::BuzzEvent {
-                id: format!("{idx:064x}"),
-                pubkey: ASSISTANT_KEY.to_owned(),
-                content: text.to_owned(),
-                created_at: idx as i64,
-            })
-        })
-        .collect();
-    crate::buzz::parse_review_reply(&events, ASSISTANT_KEY)
+    crate::buzz::parse_review_messages(items.iter().rev().filter_map(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
+            return None;
+        }
+        item.get("text").and_then(Value::as_str)
+    }))
 }
 
 /// Configuration for [`PaseoCliClient`].
@@ -2271,10 +2244,10 @@ impl Paseo for PaseoCliClient {
             .await?;
         let rows = match raw {
             Value::Array(arr) => arr,
-            Value::Object(mut map) => map
-                .remove("models")
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default(),
+            Value::Object(mut map) => match map.remove("models") {
+                Some(Value::Array(arr)) => arr,
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         };
         let mut models = Vec::new();
@@ -2718,15 +2691,20 @@ impl Paseo for PaseoCliClient {
                 self.config.timeout,
             )
             .await?;
-        let agent = raw
-            .get("agentId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let items = raw
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let (agent, items) = match raw {
+            Value::Object(mut map) => {
+                let agent = match map.remove("agentId") {
+                    Some(Value::String(s)) => Some(s),
+                    _ => None,
+                };
+                let items = match map.remove("items") {
+                    Some(Value::Array(arr)) => arr,
+                    _ => Vec::new(),
+                };
+                (agent, items)
+            }
+            _ => (None, Vec::new()),
+        };
         Ok(AgentLogs {
             agent_id: agent,
             items,

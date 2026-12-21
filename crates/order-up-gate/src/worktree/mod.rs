@@ -774,8 +774,7 @@ fn recheck_worktree_before_move(
         return Some("git_op_in_progress_before_move".to_owned());
     }
 
-    let fresh_paths: Vec<PathBuf> = fresh_worktrees.iter().map(|w| w.path.clone()).collect();
-    let live_procs = inspect_worktree_processes(&fresh_paths)
+    let live_procs = inspect_worktree_processes(std::slice::from_ref(&wt.path))
         .remove(&wt.path)
         .unwrap_or_default();
     if !live_procs.is_empty() {

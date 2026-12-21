@@ -244,11 +244,18 @@ impl ArtifactTransferSpec {
 }
 
 fn artifact_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(ARTIFACT_HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("failed to build artifact HTTP client")
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(ARTIFACT_HTTP_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|err| format!("failed to build artifact HTTP client: {err}"))
+        })
+        .clone()
+        .map_err(|msg| anyhow!("{msg}"))
 }
 
 /// Download an input artifact from `url` into `dest`, enforcing strict SHA-256
@@ -259,12 +266,14 @@ pub async fn download_verified_artifact(
     expected_sha256: &str,
     dest: &Path,
 ) -> Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
     let expected = validate_sha256_hex("artifact_get_sha256", expected_sha256)?;
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
     let part = dest.with_extension("zst.part");
-    let _ = std::fs::remove_file(&part);
+    let _ = tokio::fs::remove_file(&part).await;
 
     let client = artifact_http_client()?;
     let mut resp = client
@@ -281,10 +290,11 @@ pub async fn download_verified_artifact(
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let write_res: Result<()> = async {
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&part)?;
+            .open(&part)
+            .await?;
         while let Some(chunk) = resp.chunk().await.context("artifact GET stream failed")? {
             total = total.saturating_add(chunk.len() as u64);
             ensure!(
@@ -292,35 +302,32 @@ pub async fn download_verified_artifact(
                 "artifact exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
             );
             hasher.update(&chunk);
-            file.write_all(&chunk)?;
+            file.write_all(&chunk).await?;
         }
-        file.flush()?;
+        file.flush().await?;
         Ok(())
     }
     .await;
 
     if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&part);
+        let _ = tokio::fs::remove_file(&part).await;
         return Err(err);
     }
 
     let actual = hex::encode(hasher.finalize());
     if actual != expected {
-        let _ = std::fs::remove_file(&part);
+        let _ = tokio::fs::remove_file(&part).await;
         bail!("artifact SHA-256 mismatch: expected {expected}, got {actual}");
     }
-    std::fs::rename(&part, dest)?;
+    tokio::fs::rename(&part, dest).await?;
     Ok(total)
 }
 
-/// Hash a regular non-symlink output artifact file and upload it via HTTP PUT.
-/// Opens the path once with `O_NOFOLLOW | O_NONBLOCK` and validates `fstat` on
-/// the descriptor to prevent TOCTOU symlink, FIFO, or size-swap races.
-pub async fn upload_artifact(url: &Url, src: &Path) -> Result<String> {
+fn read_and_hash_artifact_file(src: &Path, max_bytes: u64) -> Result<(Vec<u8>, String)> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(src)
@@ -334,23 +341,55 @@ pub async fn upload_artifact(url: &Url, src: &Path) -> Result<String> {
         src.display()
     );
     ensure!(
-        meta.len() <= MAX_ARTIFACT_BYTES,
-        "output artifact exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
+        meta.len() <= max_bytes,
+        "output artifact exceeds maximum size of {max_bytes} bytes"
     );
 
+    let mut hasher = Sha256::new();
     let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-    let mut limited = file.take(MAX_ARTIFACT_BYTES.saturating_add(1));
-    limited.read_to_end(&mut bytes)?;
-    ensure!(
-        (bytes.len() as u64) <= MAX_ARTIFACT_BYTES,
-        "output artifact exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
-    );
-    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                ensure!(
+                    total <= max_bytes,
+                    "output artifact exceeds maximum size of {max_bytes} bytes"
+                );
+                hasher.update(&buf[..n]);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok((bytes, hex::encode(hasher.finalize())))
+}
+
+/// Hash a regular non-symlink output artifact file and upload it via HTTP PUT.
+/// Opens the path once with `O_NOFOLLOW | O_NONBLOCK` and validates `fstat` on
+/// the descriptor to prevent TOCTOU symlink, FIFO, or size-swap races.
+///
+/// Note: workspace `reqwest` does not enable the `stream` feature in `Cargo.lock`,
+/// so `reqwest::Body::from(tokio::fs::File)` is unavailable without a lockfile
+/// update; chunked reading + hashing runs off the Tokio worker thread in
+/// `spawn_blocking` and uploads with an explicit `Content-Length`.
+pub async fn upload_artifact(url: &Url, src: &Path) -> Result<String> {
+    let src_owned = src.to_path_buf();
+    let (bytes, sha256) = tokio::task::spawn_blocking(move || {
+        read_and_hash_artifact_file(&src_owned, MAX_ARTIFACT_BYTES)
+    })
+    .await
+    .context("artifact read/hash task failed")??;
+    let content_len = bytes.len();
 
     let client = artifact_http_client()?;
     let resp = client
         .put(url.clone())
         .header("content-type", "application/zstd")
+        .header(reqwest::header::CONTENT_LENGTH, content_len)
         .header("x-content-sha256", &sha256)
         .body(bytes)
         .send()
@@ -769,5 +808,24 @@ mod tests {
         );
         assert!(receipt["control"].get("phase_durations_ms").is_none());
         assert!(receipt["control"].get("timings_ms").is_some());
+    }
+
+    #[test]
+    fn read_and_hash_artifact_file_streams_chunks_and_enforces_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("chunked.tar.zst");
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &payload).unwrap();
+
+        let (bytes, sha) = read_and_hash_artifact_file(&file, 256 * 1024).unwrap();
+        assert_eq!(bytes.len(), payload.len());
+        assert_eq!(bytes, payload);
+        assert_eq!(sha, hex::encode(Sha256::digest(&payload)));
+
+        let err = read_and_hash_artifact_file(&file, 64 * 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err:#}"
+        );
     }
 }

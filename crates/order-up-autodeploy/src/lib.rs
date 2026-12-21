@@ -11,11 +11,17 @@ pub mod fs_ops;
 pub mod git_ops;
 pub mod health;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(not(unix))]
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -1016,6 +1022,193 @@ impl AutoDeployer {
     }
 }
 
+const MAX_CAPTURED_TAIL_LINES: usize = 64;
+const MAX_CAPTURED_LINE_BYTES: usize = 4096;
+
+struct TailLineBuffer {
+    lines: VecDeque<String>,
+    current: Vec<u8>,
+    max_lines: usize,
+    max_line_bytes: usize,
+}
+
+impl TailLineBuffer {
+    fn new(max_lines: usize, max_line_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            current: Vec::new(),
+            max_lines,
+            max_line_bytes,
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if self.current.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.current);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if self.lines.len() >= self.max_lines {
+                self.lines.pop_front();
+            }
+            self.lines.push_back(trimmed.to_owned());
+        }
+        self.current.clear();
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.flush_line();
+            } else if self.current.len() < self.max_line_bytes {
+                self.current.push(b);
+            }
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.flush_line();
+        let mut out = String::new();
+        for (idx, line) in self.lines.into_iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is an open pipe descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: setting `O_NONBLOCK` preserves existing flags on our owned pipe fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const MAX_PIPE_READS_PER_ITER: usize = 8;
+
+/// Read up to `MAX_PIPE_READS_PER_ITER` chunks from a non-blocking pipe so continuous
+/// output on one stream cannot starve the other pipe, exit detection, or deadlines.
+/// Returns `true` when the read budget was exhausted and more bytes may be ready now.
+#[cfg(unix)]
+fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, out: &mut TailLineBuffer) -> bool {
+    let mut buf = [0u8; 8192];
+    let mut reads = 0usize;
+    while reads < MAX_PIPE_READS_PER_ITER {
+        let Some(reader) = pipe.as_mut() else {
+            return false;
+        };
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                *pipe = None;
+                return false;
+            }
+            Ok(n) => {
+                out.push_bytes(&buf[..n]);
+                reads += 1;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(_) => {
+                *pipe = None;
+                return false;
+            }
+        }
+    }
+    pipe.is_some()
+}
+
+#[cfg(unix)]
+fn child_has_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: `siginfo_t` is plain C data; zero-initializing before `waitid`
+        // lets us distinguish "not exited" (`si_pid == 0`) from exited while
+        // `WNOWAIT` keeps the child unreaped so its PID/PGID cannot be reused.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `waitid` succeeded and populated `si_pid` (0 if still running).
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: libc::pid_t) {
+    if pgid > 1 {
+        // SAFETY: the child was placed in its own process group (`process_group(0)`)
+        // and has NOT been reaped yet, so `pgid` is still reserved by the kernel.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Ensures any post-spawn error or panic terminates the isolated process group
+/// while its PGID is still reserved and reaps the launcher child.
+#[cfg(unix)]
+struct ChildProcessGroupGuard {
+    child: std::process::Child,
+    pgid: libc::pid_t,
+    reaped: bool,
+}
+
+#[cfg(unix)]
+impl ChildProcessGroupGuard {
+    fn new(child: std::process::Child) -> Self {
+        let pgid = child.id() as libc::pid_t;
+        Self {
+            child,
+            pgid,
+            reaped: false,
+        }
+    }
+
+    fn reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.reaped = true;
+        self.child.wait()
+    }
+
+    fn disarm(&mut self) {
+        self.reaped = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            kill_process_group(self.pgid);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_with_timeout(
     argv: &[String],
     cwd: &Path,
@@ -1025,37 +1218,241 @@ fn run_with_timeout(
     let Some((prog, args)) = argv.split_first() else {
         bail!("empty build command");
     };
-    let mut child = Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
         .current_dir(cwd)
         .envs(env)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn {prog}"))?;
+        .process_group(0);
+    let mut guard =
+        ChildProcessGroupGuard::new(cmd.spawn().with_context(|| format!("spawn {prog}"))?);
+    let child_pid = guard.child.id();
+    let child_pgid = guard.pgid;
 
+    // Declared after `guard` so Rust drops both pipes BEFORE `guard` on any early `?`
+    // return, closing read descriptors before killing and reaping the process group.
+    let mut stdout = guard.child.stdout.take();
+    let mut stderr = guard.child.stderr.take();
+    if let Some(ref pipe) = stdout {
+        set_nonblocking(pipe.as_raw_fd()).context("set stdout nonblocking")?;
+    }
+    if let Some(ref pipe) = stderr {
+        set_nonblocking(pipe.as_raw_fd()).context("set stderr nonblocking")?;
+    }
+
+    let mut stdout_buf = TailLineBuffer::new(MAX_CAPTURED_TAIL_LINES, MAX_CAPTURED_LINE_BYTES);
+    let mut stderr_buf = TailLineBuffer::new(MAX_CAPTURED_TAIL_LINES, MAX_CAPTURED_LINE_BYTES);
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut child_exited = false;
     let mut timed_out = false;
-    if let Some(timeout) = timeout {
-        let start = Instant::now();
-        while child.try_wait()?.is_none() {
-            if start.elapsed() >= timeout {
-                child.kill()?;
+    let mut kill_grace_deadline: Option<Instant> = None;
+
+    // Single-threaded non-blocking poll loop: drains >64 KiB pipes with a bounded
+    // per-iteration read budget (so continuous output cannot starve stderr or
+    // deadlines) and uses `waitid(WNOWAIT)` so the launcher PID/PGID stays reserved
+    // until after the final `killpg`.
+    loop {
+        let stdout_more = drain_nonblocking_pipe(&mut stdout, &mut stdout_buf);
+        let stderr_more = drain_nonblocking_pipe(&mut stderr, &mut stderr_buf);
+
+        if !child_exited {
+            child_exited = match child_has_exited_unreaped(child_pid) {
+                Ok(exited) => exited,
+                Err(err) => {
+                    if err.raw_os_error() == Some(libc::ECHILD) {
+                        // Child is no longer owned (already reaped, e.g. under ignored
+                        // SIGCHLD), so its PID/PGID is no longer reserved — disarm
+                        // before returning so Drop cannot signal a reused PGID.
+                        guard.disarm();
+                    }
+                    return Err(err.into());
+                }
+            };
+        }
+        if child_exited && stdout.is_none() && stderr.is_none() {
+            break;
+        }
+
+        let now = Instant::now();
+        if !timed_out && deadline.is_some_and(|dl| now >= dl) {
+            timed_out = true;
+            kill_process_group(child_pgid);
+            if !child_exited {
+                let _ = guard.child.kill();
+            }
+            kill_grace_deadline = Some(now + Duration::from_millis(200));
+            continue;
+        }
+        if let Some(grace_dl) = kill_grace_deadline
+            && ((stdout.is_none() && stderr.is_none()) || now >= grace_dl)
+        {
+            break;
+        }
+        if stdout_more || stderr_more {
+            continue;
+        }
+
+        let max_slice = Duration::from_millis(50);
+        let wait_dur = if let Some(grace_dl) = kill_grace_deadline {
+            Some(grace_dl.saturating_duration_since(now).min(max_slice))
+        } else if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(now);
+            Some(if child_exited {
+                rem
+            } else {
+                rem.min(max_slice)
+            })
+        } else if child_exited {
+            None
+        } else {
+            Some(max_slice)
+        };
+
+        let mut pollfds = [
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        if let Some(ref pipe) = stdout {
+            pollfds[nfds] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if let Some(ref pipe) = stderr {
+            pollfds[nfds] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if nfds == 0 {
+            order_up_gate::wait_for_child_exit(
+                [child_pid],
+                wait_dur.unwrap_or(Duration::from_millis(50)),
+            );
+        } else {
+            let timeout_ms = match wait_dur {
+                Some(d) => d.as_millis().min(i32::MAX as u128) as libc::c_int,
+                None => -1,
+            };
+            // SAFETY: `pollfds[..nfds]` contains valid open pipe fds owned here.
+            let _ = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        }
+    }
+
+    // Close pipe read ends before reaping so no descriptor lingers.
+    drop(stdout);
+    drop(stderr);
+
+    // Reap the launcher only after the last possible `killpg(child_pgid, SIGKILL)`.
+    if timed_out && !child_exited {
+        let _ = guard.child.kill();
+    }
+    let status = guard.reap()?;
+    Ok((
+        status.code().unwrap_or(1),
+        stdout_buf.finish(),
+        stderr_buf.finish(),
+        timed_out,
+    ))
+}
+
+#[cfg(not(unix))]
+fn spawn_tail_line_drainer<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut reader = pipe;
+        let mut tail = TailLineBuffer::new(MAX_CAPTURED_TAIL_LINES, MAX_CAPTURED_LINE_BYTES);
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => tail.push_bytes(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.try_send(tail.finish());
+    });
+    rx
+}
+
+#[cfg(not(unix))]
+fn run_with_timeout(
+    argv: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    timeout: Option<Duration>,
+) -> Result<(i32, String, String, bool)> {
+    let Some((prog, args)) = argv.split_first() else {
+        bail!("empty build command");
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .current_dir(cwd)
+        .envs(env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("spawn {prog}"))?;
+    let stdout_rx = child.stdout.take().map(spawn_tail_line_drainer);
+    let stderr_rx = child.stderr.take().map(spawn_tail_line_drainer);
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut timed_out = false;
+    let status = if let Some(deadline) = deadline {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
                 timed_out = true;
-                break;
+                break child.wait()?;
             }
             order_up_gate::wait_for_child_exit(
                 [child.id()],
-                timeout.saturating_sub(start.elapsed()),
+                deadline.saturating_duration_since(now),
             );
         }
-    }
-    let out = child.wait_with_output()?;
-    Ok((
-        out.status.code().unwrap_or(1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-        timed_out,
-    ))
+    } else {
+        child.wait()?
+    };
+    let collect = |rx: Option<mpsc::Receiver<String>>, timed_out: &mut bool| -> String {
+        let Some(rx) = rx else {
+            return String::new();
+        };
+        if *timed_out {
+            rx.recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default()
+        } else if let Some(dl) = deadline {
+            match rx.recv_timeout(dl.saturating_duration_since(Instant::now())) {
+                Ok(s) => s,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    *timed_out = true;
+                    String::new()
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => String::new(),
+            }
+        } else {
+            rx.recv().unwrap_or_default()
+        }
+    };
+    let stdout = collect(stdout_rx, &mut timed_out);
+    let stderr = collect(stderr_rx, &mut timed_out);
+    Ok((status.code().unwrap_or(1), stdout, stderr, timed_out))
 }
 
 fn last_lines(stderr: &str, stdout: &str, max_lines: usize) -> String {
@@ -1188,6 +1585,35 @@ exit 75
         )
         .unwrap();
         assert!(timed_out);
+    }
+
+    #[test]
+    fn run_with_timeout_drains_over_128kib_stdout_and_stderr_without_deadlock() {
+        let script = r#"
+s="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+s="$s$s$s$s$s$s$s$s"
+i=0
+while [ "$i" -lt 300 ]; do
+  printf 'out-%03d-%s\n' "$i" "$s"
+  printf 'err-%03d-%s\n' "$i" "$s" >&2
+  i=$((i + 1))
+done
+"#;
+        let (rc, stdout, stderr, timed_out) = run_with_timeout(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            Path::new("."),
+            &HashMap::new(),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+        assert_eq!(rc, 0);
+        assert!(!timed_out);
+        assert_eq!(stdout.lines().count(), MAX_CAPTURED_TAIL_LINES);
+        assert_eq!(stderr.lines().count(), MAX_CAPTURED_TAIL_LINES);
+        assert!(stdout.contains("out-299-"), "missing stdout tail: {stdout}");
+        assert!(!stdout.contains("out-000-"), "early stdout was not evicted");
+        assert!(stderr.contains("err-299-"), "missing stderr tail: {stderr}");
+        assert!(!stderr.contains("err-000-"), "early stderr was not evicted");
     }
 
     #[tokio::test]
@@ -1410,5 +1836,62 @@ exit 75
             }
             other => panic!("expected DeployError::Failure, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_enforces_deadline_when_descendant_holds_pipes_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo launcher-done; sleep 30 & exit 0".to_string(),
+        ];
+        let start = Instant::now();
+        let (_code, _stdout, _stderr, timed_out) = run_with_timeout(
+            &argv,
+            tmp.path(),
+            &HashMap::new(),
+            Some(Duration::from_millis(250)),
+        )
+        .unwrap();
+        assert!(
+            timed_out,
+            "deadline must still fire when a descendant keeps pipes open past parent exit"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "run_with_timeout hung waiting on descendant pipe EOF: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_does_not_starve_deadline_under_continuous_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "while :; do printf 'flood-stdout\\n'; done".to_string(),
+        ];
+        let start = Instant::now();
+        let (_code, stdout, _stderr, timed_out) = run_with_timeout(
+            &argv,
+            tmp.path(),
+            &HashMap::new(),
+            Some(Duration::from_millis(200)),
+        )
+        .unwrap();
+        assert!(
+            timed_out,
+            "continuous stdout flood must not starve the build timeout"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "continuous stdout flood delayed timeout enforcement: {:?}",
+            start.elapsed()
+        );
+        assert!(stdout.contains("flood-stdout"));
     }
 }
