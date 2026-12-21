@@ -13,7 +13,9 @@ use order_up_adapters::paseo::{
     evaluate_verdict, ordered_review_schema, verdict_schema, AgentLogs, LaunchCoderRequest,
     LaunchReviewRequest, LaunchStructuredTurnRequest, ObservedSession, Paseo,
 };
-use order_up_adapters::verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest};
+use order_up_adapters::verifier::{
+    VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
+};
 use order_up_core::config::{ProjectRegistry, TargetProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -823,9 +825,33 @@ async fn run_single_trial(
         }
 
         // Run credential-free order-up-verifier matching check.rs + candidate_paths.rs contracts.
-        let phase = suite.spec.defaults.verifier_phase.clone();
+        let phase = match VerifierPhase::parse(&suite.spec.defaults.verifier_phase) {
+            Some(p) => p,
+            None => {
+                let msg = format!(
+                    "Unsupported benchmark verifier_phase `{}`",
+                    suite.spec.defaults.verifier_phase
+                );
+                attempts.push(AttemptRecord {
+                    attempt,
+                    coding_elapsed_ms,
+                    coder_tokens,
+                    verification_elapsed_ms: 0,
+                    outcome: AttemptOutcome::VerifierError,
+                    head_sha: Some(head_sha),
+                    failed_stage: None,
+                    skipped_stages: vec![],
+                    detail: Some(msg.clone()),
+                    advisor_intervened_before: advisor_intervened_next,
+                });
+                terminal_status = TrialStatus::Error;
+                trial_error = Some(msg);
+                break;
+            }
+        };
         let (expected_stages, skipped_stages) =
-            match select_expected_stages(task, stage_plan.as_ref(), &phase, &changed_paths) {
+            match select_expected_stages(task, stage_plan.as_ref(), phase.as_str(), &changed_paths)
+            {
                 Ok(pair) => pair,
                 Err(err) => {
                     let msg = format!("Failed to resolve verifier stages: {err:#}");
@@ -873,6 +899,7 @@ async fn run_single_trial(
             attempt: Some(attempt),
             round: None,
             generation: None,
+            result_format: None,
             payload,
         };
         let log_path = log_dir
@@ -2828,7 +2855,7 @@ hours = 1
             if self.fail_first_attempt && attempt == 1 {
                 return Ok(VerificationOutcome::StageFailed(VerificationEvidence {
                     head: request.head.clone(),
-                    phase: request.phase.clone(),
+                    phase: request.phase,
                     passed: false,
                     failed_stage: Some("test".into()),
                     tail: "assertion failed: expected 42, got 0".into(),
@@ -2850,7 +2877,7 @@ hours = 1
             }
             Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
                 head: request.head.clone(),
-                phase: request.phase.clone(),
+                phase: request.phase,
                 passed: true,
                 failed_stage: None,
                 tail: String::new(),

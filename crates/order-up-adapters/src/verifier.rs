@@ -501,12 +501,198 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
     )
 }
 
+/// Strongly typed verification phase sent on [`VerifierRequest::phase`] and
+/// echoed back in verifier control records ([`RawControlRecord::phase`] and
+/// [`VerificationEvidence::phase`]).
+///
+/// Serializes as kebab-case strings matching the existing JSON wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerifierPhase {
+    Quick,
+    #[default]
+    Verification,
+    RegressionProof,
+    BootstrapVerify,
+    Scheduled,
+    PreRelease,
+    PostStagingDeploy,
+    PostMergeBatch,
+    Extended,
+    OnDemand,
+    Warm,
+    Sandbox,
+}
+
+impl VerifierPhase {
+    /// Canonical kebab-case wire string for this phase.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Verification => "verification",
+            Self::RegressionProof => "regression-proof",
+            Self::BootstrapVerify => "bootstrap-verify",
+            Self::Scheduled => "scheduled",
+            Self::PreRelease => "pre-release",
+            Self::PostStagingDeploy => "post-staging-deploy",
+            Self::PostMergeBatch => "post-merge-batch",
+            Self::Extended => "extended",
+            Self::OnDemand => "on-demand",
+            Self::Warm => "warm",
+            Self::Sandbox => "sandbox",
+        }
+    }
+
+    /// Parse a kebab-case wire phase name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "quick" => Some(Self::Quick),
+            "verification" => Some(Self::Verification),
+            "regression-proof" => Some(Self::RegressionProof),
+            "bootstrap-verify" => Some(Self::BootstrapVerify),
+            "scheduled" => Some(Self::Scheduled),
+            "pre-release" => Some(Self::PreRelease),
+            "post-staging-deploy" => Some(Self::PostStagingDeploy),
+            "post-merge-batch" => Some(Self::PostMergeBatch),
+            "extended" => Some(Self::Extended),
+            "on-demand" => Some(Self::OnDemand),
+            "warm" => Some(Self::Warm),
+            "sandbox" => Some(Self::Sandbox),
+            _ => None,
+        }
+    }
+
+    /// Whether this phase is eligible for remote headless sandbox execution.
+    pub const fn is_sandbox_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::Quick
+                | Self::Verification
+                | Self::Scheduled
+                | Self::PreRelease
+                | Self::RegressionProof
+        )
+    }
+}
+
+impl std::fmt::Display for VerifierPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for VerifierPhase {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for VerifierPhase {
+    type Err = AdapterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| AdapterError::malformed(format!("Unknown verifier phase `{s}`")))
+    }
+}
+
+/// Expected browser acceptance criteria bounds (`criterion_name -> max_steps`)
+/// carried on [`VerifierRequest::browser`].
+///
+/// Serializes transparently as a JSON object (`{ "<criterion>": <max_steps> }`)
+/// to preserve the existing wire format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BrowserCheckoutHint {
+    criteria_max_steps: BTreeMap<String, i64>,
+}
+
+impl BrowserCheckoutHint {
+    pub fn new(criteria_max_steps: BTreeMap<String, i64>) -> Self {
+        Self { criteria_max_steps }
+    }
+
+    pub fn from_criteria<I, K>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = (K, i64)>,
+        K: Into<String>,
+    {
+        Self {
+            criteria_max_steps: iter.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        }
+    }
+
+    pub fn criteria(&self) -> &BTreeMap<String, i64> {
+        &self.criteria_max_steps
+    }
+
+    pub fn len(&self) -> usize {
+        self.criteria_max_steps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.criteria_max_steps.is_empty()
+    }
+
+    pub fn get(&self, criterion: &str) -> Option<i64> {
+        self.criteria_max_steps.get(criterion).copied()
+    }
+
+    pub fn into_inner(self) -> BTreeMap<String, i64> {
+        self.criteria_max_steps
+    }
+
+    /// Validate observed per-criterion failure step counts (`0` = passed,
+    /// `1..=max_steps` = failed step) against these expected criteria bounds.
+    pub fn validate_observations(
+        &self,
+        observed: &BTreeMap<String, i64>,
+        expect_failure: bool,
+    ) -> AdapterResult<BTreeMap<String, i64>> {
+        if observed.len() != self.criteria_max_steps.len() {
+            return Err(AdapterError::malformed(
+                "Invalid browser acceptance evidence",
+            ));
+        }
+        let mut parsed = BTreeMap::new();
+        let mut any_nonzero = false;
+        for (criterion, &max_steps) in &self.criteria_max_steps {
+            let Some(&count) = observed.get(criterion) else {
+                return Err(AdapterError::malformed(
+                    "Invalid browser acceptance evidence",
+                ));
+            };
+            if count < 0 || count > max_steps {
+                return Err(AdapterError::malformed(
+                    "Invalid browser acceptance evidence",
+                ));
+            }
+            if count > 0 {
+                any_nonzero = true;
+            }
+            parsed.insert(criterion.clone(), count);
+        }
+        if any_nonzero != expect_failure {
+            return Err(AdapterError::malformed(
+                "Invalid browser acceptance evidence",
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+impl From<BTreeMap<String, i64>> for BrowserCheckoutHint {
+    fn from(criteria_max_steps: BTreeMap<String, i64>) -> Self {
+        Self { criteria_max_steps }
+    }
+}
+
 /// Request envelope serialized to `order-up-expo` over stdin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifierRequest {
     pub head: String,
-    #[serde(default = "default_phase")]
-    pub phase: String,
+    #[serde(default)]
+    pub phase: VerifierPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
     #[serde(default)]
@@ -514,20 +700,18 @@ pub struct VerifierRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser: Option<BTreeMap<String, i64>>,
+    pub browser: Option<BrowserCheckoutHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_format: Option<u8>,
     /// Additional verifier-specific fields (bundle path, target spec, jobs, etc.).
     #[serde(flatten)]
     pub payload: serde_json::Map<String, Value>,
-}
-
-fn default_phase() -> String {
-    "verification".to_string()
 }
 
 /// Resource and wall-clock limits enforced while supervising one verifier run.
@@ -579,7 +763,7 @@ pub struct BootstrapVerifyEvidence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
     pub head: String,
-    pub phase: String,
+    pub phase: VerifierPhase,
     pub passed: bool,
     pub failed_stage: Option<String>,
     pub tail: String,
@@ -803,55 +987,762 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeyValueVisitor {
     }
 }
 
-/// Validate a bounded verifier control record against the request and exit code
-/// (`verification_result.py::read`).
-pub fn parse_control_record(
-    raw: &[u8],
-    log_file: &mut File,
-    log_start: u64,
-    log_end: u64,
-    request: &VerifierRequest,
-    exit_code: i32,
-) -> AdapterResult<VerificationEvidence> {
-    if raw.is_empty() || raw.len() > MAX_CONTROL_RECORD_BYTES {
-        return Err(AdapterError::malformed(
-            "Missing or oversized verifier result",
-        ));
-    }
-    // `serde_json::Value` keeps only the last of duplicate object keys, so a record
-    // could carry `{"a":"fail","a":"pass"}` and present only the passing row to every
-    // check below. Parse with a visitor that rejects a repeated key at any depth.
-    let parsed: Value = serde_json::from_slice::<UniqueKeyValue>(raw)
-        .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?
-        .0;
-    let obj = parsed.as_object().ok_or_else(|| {
-        AdapterError::malformed("Verifier result does not match the request or exit status")
-    })?;
+/// Deserialize a field that, when present in JSON, must be a non-null `T`.
+///
+/// Combined with `#[serde(default)]`, an omitted key deserializes as `None`,
+/// whereas an explicit `null` fails instead of silently collapsing to `None`.
+fn deserialize_non_null_if_present<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(de).map(Some)
+}
 
-    let passed = obj.get("passed").and_then(Value::as_bool);
-    let head = obj.get("head").and_then(Value::as_str);
-    let phase = obj.get("phase").and_then(Value::as_str);
-    if head != Some(request.head.as_str())
-        || phase != Some(request.phase.as_str())
-        || passed != Some(exit_code == 0)
-        || (exit_code != 0 && exit_code != STAGE_FAILED_EXIT_CODE)
-    {
-        return Err(AdapterError::malformed(
-            "Verifier result does not match the request or exit status",
-        ));
-    }
+/// Typed browser infrastructure failure kind emitted on `browser_error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserErrorKind {
+    Timeout,
+    Startup,
+    Driver,
+}
 
-    let failed_stage = match obj.get("failed_stage") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => {
+impl BrowserErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Startup => "startup",
+            Self::Driver => "driver",
+        }
+    }
+}
+
+/// Typed outcome for an individual named acceptance test witness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcceptanceTestOutcome {
+    Pass,
+    Fail,
+}
+
+impl AcceptanceTestOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// Unvalidated staging observation nested inside [`RawControlRecord::staging`].
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct RawStagingObservation {
+    pub revision: String,
+    pub target: String,
+    pub observed_at: f64,
+}
+
+impl RawStagingObservation {
+    fn validate(self, request: &VerifierRequest, exit_code: i32) -> AdapterResult<f64> {
+        if exit_code != 0
+            || request.phase != VerifierPhase::PostStagingDeploy
+            || self.revision != request.head
+            || Some(self.target.as_str()) != request.target_id.as_deref()
+            || !self.observed_at.is_finite()
+            || self.observed_at <= 0.0
+        {
+            return Err(AdapterError::malformed("Invalid staging observation"));
+        }
+        Ok(self.observed_at)
+    }
+}
+
+/// Unvalidated red-to-green regression proof nested inside [`RawControlRecord::regression_proof`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRegressionProof {
+    pub test: String,
+    pub workspace: String,
+    pub baseline_outcome: String,
+    pub candidate_outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_paths: Option<Vec<String>>,
+}
+
+impl RawRegressionProof {
+    fn validate(
+        self,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<RegressionProofEvidence> {
+        if self.test.is_empty()
+            || self.test.len() > 256
+            || self.workspace.is_empty()
+            || self.workspace.len() > 256
+            || exit_code != 0
+            || request.phase != VerifierPhase::RegressionProof
+            || self.baseline_outcome != "failed"
+            || self.candidate_outcome != "passed"
+        {
             return Err(AdapterError::malformed(
-                "Unexpected stage in verifier result",
+                "Invalid regression_proof in verifier result",
             ));
         }
-    };
-    let requested_acceptance_tests: Vec<String> = match request.payload.get("acceptance_tests") {
-        None | Some(Value::Null) => Vec::new(),
+        if let Some(req_test) = request
+            .payload
+            .get("regression_test")
+            .and_then(Value::as_str)
+        {
+            if req_test != self.test {
+                return Err(AdapterError::malformed(
+                    "Invalid regression_proof in verifier result",
+                ));
+            }
+        }
+        if let Some(req_ws) = request
+            .payload
+            .get("regression_workspace")
+            .and_then(Value::as_str)
+        {
+            if req_ws != self.workspace {
+                return Err(AdapterError::malformed(
+                    "Invalid regression_proof in verifier result",
+                ));
+            }
+        }
+        let overlay_paths = validate_bounded_strings(
+            self.overlay_paths,
+            64,
+            512,
+            "Invalid regression_proof in verifier result",
+        )?;
+        Ok(RegressionProofEvidence {
+            test: self.test,
+            workspace: self.workspace,
+            baseline_outcome: self.baseline_outcome,
+            candidate_outcome: self.candidate_outcome,
+            overlay_paths,
+        })
+    }
+}
+
+/// Unvalidated static bootstrap verification nested inside [`RawControlRecord::bootstrap_verify`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawBootstrapVerify {
+    pub manifest_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_criteria: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pillars: Option<Vec<String>>,
+}
+
+impl RawBootstrapVerify {
+    fn validate(
+        self,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<BootstrapVerifyEvidence> {
+        if self.manifest_hash.is_empty()
+            || self.manifest_hash.len() > 128
+            || exit_code != 0
+            || request.phase != VerifierPhase::BootstrapVerify
+        {
+            return Err(AdapterError::malformed(
+                "Invalid bootstrap_verify in verifier result",
+            ));
+        }
+        let err = "Invalid bootstrap_verify in verifier result";
+        let stage_keys = validate_bounded_strings(self.stage_keys, 64, 512, err)?;
+        let browser_criteria = validate_bounded_strings(self.browser_criteria, 64, 512, err)?;
+        let skill_paths = validate_bounded_strings(self.skill_paths, 64, 512, err)?;
+        let pillars = validate_bounded_strings(self.pillars, 64, 512, err)?;
+        let pillar_set: BTreeSet<&str> = pillars.iter().map(String::as_str).collect();
+        let required_pillars: BTreeSet<&str> = ["launch", "doctor", "drive", "evidence", "cleanup"]
+            .into_iter()
+            .collect();
+        if stage_keys.is_empty()
+            || skill_paths.is_empty()
+            || !required_pillars.is_subset(&pillar_set)
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        Ok(BootstrapVerifyEvidence {
+            manifest_hash: self.manifest_hash,
+            stage_keys,
+            browser_criteria,
+            skill_paths,
+            pillars,
+        })
+    }
+}
+
+struct BrowserInfraFailure {
+    kind: BrowserErrorKind,
+}
+
+struct BrowserAcceptanceEvidence {
+    counts: BTreeMap<String, i64>,
+    checkout: Option<String>,
+}
+
+/// Mutually exclusive browser evidence states validated from a [`RawControlRecord`].
+enum ValidatedBrowserEvidence {
+    InfraError(BrowserInfraFailure),
+    Acceptance(BrowserAcceptanceEvidence),
+    Absent,
+}
+
+impl ValidatedBrowserEvidence {
+    fn validate(
+        browser_error: Option<BrowserErrorKind>,
+        browser: Option<BTreeMap<String, i64>>,
+        browser_checkout: Option<String>,
+        request: &VerifierRequest,
+        failed_stage: Option<&str>,
+        exit_code: i32,
+    ) -> AdapterResult<Self> {
+        let mut validated = if let Some(kind) = browser_error {
+            if request.browser.is_none()
+                || exit_code != STAGE_FAILED_EXIT_CODE
+                || failed_stage != Some(BROWSER_STAGE_NAME)
+                || browser.is_some()
+            {
+                return Err(AdapterError::malformed(
+                    "Invalid browser infrastructure failure",
+                ));
+            }
+            Self::InfraError(BrowserInfraFailure { kind })
+        } else if browser.is_some()
+            || (request.browser.is_some()
+                && (exit_code == 0 || failed_stage == Some(BROWSER_STAGE_NAME)))
+        {
+            let expected = request
+                .browser
+                .as_ref()
+                .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
+            if failed_stage.is_some() && failed_stage != Some(BROWSER_STAGE_NAME) {
+                return Err(AdapterError::malformed(
+                    "Invalid browser acceptance evidence",
+                ));
+            }
+            let observed = browser
+                .as_ref()
+                .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
+            let expected_fail =
+                exit_code == STAGE_FAILED_EXIT_CODE && failed_stage == Some(BROWSER_STAGE_NAME);
+            let counts = expected.validate_observations(observed, expected_fail)?;
+            Self::Acceptance(BrowserAcceptanceEvidence {
+                counts,
+                checkout: None,
+            })
+        } else {
+            Self::Absent
+        };
+
+        if let Some(checkout_name) = browser_checkout {
+            let got_identity = parse_browser_checkout_identity(&checkout_name)?;
+            let expected_identity = (
+                request.attempt.unwrap_or(0),
+                request.round,
+                request.generation,
+            );
+            match &mut validated {
+                Self::Acceptance(acc) if exit_code == 0 && got_identity == expected_identity => {
+                    acc.checkout = Some(checkout_name);
+                }
+                _ => {
+                    return Err(AdapterError::malformed(
+                        "The browser checkout differs from the requested attempt, round or replay",
+                    ));
+                }
+            }
+        }
+
+        Ok(validated)
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        Option<String>,
+        Option<BTreeMap<String, i64>>,
+        Option<String>,
+    ) {
+        match self {
+            Self::InfraError(err) => (Some(err.kind.as_str().to_owned()), None, None),
+            Self::Acceptance(acc) => (None, Some(acc.counts), acc.checkout),
+            Self::Absent => (None, None, None),
+        }
+    }
+}
+
+/// Private wire schema for [`RawControlRecord`]. Kept private so external callers
+/// can never deserialize directly and bypass [`RawControlRecord::parse_unique_json`]'s
+/// size bound and recursive duplicate-key checks.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct WireControlRecord {
+    head: String,
+    phase: VerifierPhase,
+    passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_end: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    part: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peak_bytes: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    staging: Option<RawStagingObservation>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    browser_error: Option<BrowserErrorKind>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    browser: Option<BTreeMap<String, i64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    browser_checkout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped_stages: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_durations_ms: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped_phases: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    regression_proof: Option<RawRegressionProof>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    bootstrap_verify: Option<RawBootstrapVerify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acceptance_tests: Option<BTreeMap<String, AcceptanceTestOutcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timings_ms: Option<BTreeMap<String, u64>>,
+}
+
+/// Typed, unvalidated verifier control record parsed from bounded unique-key JSON.
+///
+/// Intentionally has no `Deserialize`, `Clone`, or `Copy` implementation and keeps
+/// its inner fields private: callers MUST parse bytes via
+/// [`RawControlRecord::parse_unique_json`] (enforcing size bounds and recursive
+/// duplicate-key rejection) and linearly consume the record via
+/// [`RawControlRecord::into_evidence`] to obtain a validated [`VerificationEvidence`].
+#[derive(Debug, PartialEq)]
+pub struct RawControlRecord(WireControlRecord);
+
+impl RawControlRecord {
+    /// Parse bounded raw control-FD bytes into a typed [`RawControlRecord`],
+    /// rejecting duplicate JSON object keys at any depth before deserialization.
+    pub fn parse_unique_json(raw: &[u8]) -> AdapterResult<Self> {
+        if raw.is_empty() || raw.len() > MAX_CONTROL_RECORD_BYTES {
+            return Err(AdapterError::malformed(
+                "Missing or oversized verifier result",
+            ));
+        }
+        // `serde_json::Value` keeps only the last of duplicate object keys, so a record
+        // could carry `{"a":"fail","a":"pass"}` and present only the passing row to every
+        // check below. Parse with a visitor that rejects a repeated key at any depth.
+        let parsed: Value = serde_json::from_slice::<UniqueKeyValue>(raw)
+            .map_err(|err| AdapterError::malformed(format!("Invalid verifier JSON: {err}")))?
+            .0;
+        if !parsed.is_object() {
+            return Err(AdapterError::malformed(
+                "Verifier result does not match the request or exit status",
+            ));
+        }
+        serde_json::from_value::<WireControlRecord>(parsed)
+            .map(Self)
+            .map_err(|err| {
+                AdapterError::malformed(format!("Invalid verifier control record: {err}"))
+            })
+    }
+
+    /// Consume this unvalidated control record and validate it against `request` and `exit_code`.
+    ///
+    /// Because `into_evidence` takes `self` by value, [`RawControlRecord`] is neither
+    /// `Copy` nor `Clone`, and it does not implement `Deserialize`, callers can neither
+    /// bypass [`RawControlRecord::parse_unique_json`] nor reuse a parsed record:
+    ///
+    /// ```compile_fail
+    /// use order_up_adapters::verifier::RawControlRecord;
+    /// // Compile error: `RawControlRecord` cannot be deserialized directly.
+    /// let _bypass: RawControlRecord = serde_json::from_str("{}").unwrap();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use order_up_adapters::verifier::{RawControlRecord, VerifierPhase, VerifierRequest};
+    /// let raw = br#"{"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","phase":"verification","passed":true}"#;
+    /// let record = RawControlRecord::parse_unique_json(raw).unwrap();
+    /// let req = VerifierRequest {
+    ///     head: "a".repeat(40),
+    ///     phase: VerifierPhase::Verification,
+    ///     target_id: None,
+    ///     expected_stages: vec![],
+    ///     part: None,
+    ///     browser: None,
+    ///     attempt: Some(1),
+    ///     round: None,
+    ///     generation: None,
+    ///     result_format: None,
+    ///     payload: serde_json::Map::new(),
+    /// };
+    /// let mut log = tempfile::tempfile().unwrap();
+    /// let _first = record.into_evidence(&mut log, 0, 0, &req, 0).unwrap();
+    /// // Compile error: `record` was already consumed above.
+    /// let _second = record.into_evidence(&mut log, 0, 0, &req, 0);
+    /// ```
+    pub fn into_evidence(
+        self,
+        log_file: &mut File,
+        log_start: u64,
+        log_end: u64,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<VerificationEvidence> {
+        self.0
+            .into_evidence(log_file, log_start, log_end, request, exit_code)
+    }
+}
+
+impl WireControlRecord {
+    fn into_evidence(
+        self,
+        log_file: &mut File,
+        log_start: u64,
+        log_end: u64,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<VerificationEvidence> {
+        if self.head != request.head
+            || self.phase != request.phase
+            || self.passed != (exit_code == 0)
+            || (exit_code != 0 && exit_code != STAGE_FAILED_EXIT_CODE)
+        {
+            return Err(AdapterError::malformed(
+                "Verifier result does not match the request or exit status",
+            ));
+        }
+
+        let requested_acceptance_tests = parse_requested_acceptance_tests(request)?;
+
+        if exit_code == 0 {
+            if self.failed_stage.is_some() {
+                return Err(AdapterError::malformed(
+                    "Unexpected stage in verifier result",
+                ));
+            }
+        } else {
+            let Some(ref stage) = self.failed_stage else {
+                return Err(AdapterError::malformed(
+                    "Unexpected stage in verifier result",
+                ));
+            };
+            let stage_unset = request.payload.get("stage").is_none_or(Value::is_null);
+            let only_unset = request.payload.get("only").is_none_or(Value::is_null);
+            let allowed_dead_dep_stage = stage == DEAD_DEPENDENCY_ITEMS_STAGE_NAME
+                && stage_unset
+                && ((request.phase == VerifierPhase::Verification
+                    && request.part.is_none_or(|p| p == 0))
+                    || (request.phase == VerifierPhase::Scheduled
+                        && only_unset
+                        && request.part.is_none()));
+            let allowed_acceptance_tests_stage = stage == ACCEPTANCE_TESTS_STAGE_NAME
+                && stage_unset
+                && request.phase == VerifierPhase::Verification
+                && request.part.is_none()
+                && !requested_acceptance_tests.is_empty();
+            if !request.expected_stages.contains(stage)
+                && !allowed_dead_dep_stage
+                && !allowed_acceptance_tests_stage
+            {
+                return Err(AdapterError::malformed(
+                    "Unexpected stage in verifier result",
+                ));
+            }
+        }
+
+        let tail = if exit_code != 0 {
+            read_diagnostic_tail(
+                log_file,
+                log_start,
+                log_end,
+                self.output_start,
+                self.output_end,
+            )?
+        } else {
+            String::new()
+        };
+
+        let (part, peak_bytes) = if let Some(req_part) = request.part {
+            let got_part = self.part.ok_or_else(|| {
+                AdapterError::malformed("Verifier result belongs to a different part")
+            })?;
+            if got_part != req_part {
+                return Err(AdapterError::malformed(
+                    "Verifier result belongs to a different part",
+                ));
+            }
+            let peak = if exit_code == 0 {
+                let p = self.peak_bytes.filter(|&v| v > 0).ok_or_else(|| {
+                    AdapterError::malformed("Verifier part has no memory measurement")
+                })?;
+                Some(p)
+            } else {
+                None
+            };
+            (Some(got_part), peak)
+        } else if self.part.is_some() {
+            return Err(AdapterError::malformed(
+                "A partial verifier result cannot pass the complete gate",
+            ));
+        } else {
+            (None, None)
+        };
+
+        let staging_observed_at = match self.staging {
+            Some(obs) => Some(obs.validate(request, exit_code)?),
+            None => None,
+        };
+
+        let (browser_error, browser, browser_checkout) = ValidatedBrowserEvidence::validate(
+            self.browser_error,
+            self.browser,
+            self.browser_checkout,
+            request,
+            self.failed_stage.as_deref(),
+            exit_code,
+        )?
+        .into_parts();
+
+        let skipped_stages = validate_bounded_strings(
+            self.skipped_stages,
+            32,
+            64,
+            "Invalid skipped_stages in verifier result",
+        )?;
+
+        let phase_durations_ms = match self.phase_durations_ms {
+            None => BTreeMap::new(),
+            Some(map) if map.len() <= 64 => {
+                for k in map.keys() {
+                    if k.is_empty() || k.len() > 128 {
+                        return Err(AdapterError::malformed(
+                            "Invalid phase_durations_ms key in verifier result",
+                        ));
+                    }
+                }
+                map
+            }
+            Some(_) => {
+                return Err(AdapterError::malformed(
+                    "Invalid phase_durations_ms in verifier result",
+                ));
+            }
+        };
+
+        let skipped_phases = validate_bounded_strings(
+            self.skipped_phases,
+            64,
+            128,
+            "Invalid skipped_phases in verifier result",
+        )?;
+
+        let regression_proof = match self.regression_proof {
+            Some(rp) => Some(rp.validate(request, exit_code)?),
+            None if request.phase == VerifierPhase::RegressionProof && exit_code == 0 => {
+                return Err(AdapterError::malformed(
+                    "Missing regression_proof in verifier result",
+                ));
+            }
+            None => None,
+        };
+
+        let bootstrap_verify = match self.bootstrap_verify {
+            Some(bv) => Some(bv.validate(request, exit_code)?),
+            None if request.phase == VerifierPhase::BootstrapVerify && exit_code == 0 => {
+                return Err(AdapterError::malformed(
+                    "Missing bootstrap_verify in verifier result",
+                ));
+            }
+            None => None,
+        };
+
+        let acceptance_tests: BTreeMap<String, String> = match self.acceptance_tests {
+            None => {
+                if exit_code == 0 && !requested_acceptance_tests.is_empty() {
+                    return Err(AdapterError::malformed(
+                        "Missing acceptance_tests in verifier result",
+                    ));
+                }
+                BTreeMap::new()
+            }
+            Some(map) if map.len() <= MAX_ACCEPTANCE_TESTS => {
+                let stage_unset = request.payload.get("stage").is_none_or(Value::is_null);
+                let allowed_on_exit = exit_code == 0
+                    || self.failed_stage.as_deref() == Some(ACCEPTANCE_TESTS_STAGE_NAME);
+                if request.phase != VerifierPhase::Verification
+                    || request.part.is_some()
+                    || !stage_unset
+                    || !allowed_on_exit
+                    || requested_acceptance_tests.is_empty()
+                {
+                    return Err(AdapterError::malformed(
+                        "Unexpected acceptance_tests in verifier result",
+                    ));
+                }
+                let requested_set: BTreeSet<&str> = requested_acceptance_tests
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut out = BTreeMap::new();
+                for (k, outcome) in map {
+                    if !is_valid_acceptance_test_name(&k) || !requested_set.contains(k.as_str()) {
+                        return Err(AdapterError::malformed(
+                            "Invalid acceptance_tests in verifier result",
+                        ));
+                    }
+                    if exit_code == 0 && outcome != AcceptanceTestOutcome::Pass {
+                        return Err(AdapterError::malformed(
+                            "Invalid acceptance_tests in verifier result",
+                        ));
+                    }
+                    out.insert(k, outcome.as_str().to_owned());
+                }
+                if exit_code == 0
+                    && !requested_acceptance_tests
+                        .iter()
+                        .all(|name| out.get(name).map(String::as_str) == Some("pass"))
+                {
+                    return Err(AdapterError::malformed(
+                        "Incomplete acceptance_tests in verifier result",
+                    ));
+                }
+                out
+            }
+            Some(_) => {
+                return Err(AdapterError::malformed(
+                    "Invalid acceptance_tests in verifier result",
+                ));
+            }
+        };
+
+        let artifact_sha256 = match self.artifact_sha256 {
+            None => None,
+            Some(s)
+                if s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+            {
+                Some(s)
+            }
+            Some(_) => {
+                return Err(AdapterError::malformed(
+                    "Invalid artifact_sha256 in verifier result",
+                ));
+            }
+        };
+
+        let timings_ms = match self.timings_ms {
+            None => BTreeMap::new(),
+            Some(map) if map.len() <= 32 => {
+                for k in map.keys() {
+                    if k.is_empty()
+                        || k.len() > 64
+                        || !k
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        return Err(AdapterError::malformed(
+                            "Invalid timings_ms key in verifier result",
+                        ));
+                    }
+                }
+                map
+            }
+            Some(_) => {
+                return Err(AdapterError::malformed(
+                    "Invalid timings_ms in verifier result",
+                ));
+            }
+        };
+
+        Ok(VerificationEvidence {
+            head: request.head.clone(),
+            phase: request.phase,
+            passed: exit_code == 0,
+            failed_stage: self.failed_stage,
+            tail,
+            part,
+            peak_bytes,
+            staging_observed_at,
+            browser_error,
+            browser,
+            browser_checkout,
+            skipped_stages,
+            phase_durations_ms,
+            skipped_phases,
+            regression_proof,
+            bootstrap_verify,
+            acceptance_tests,
+            artifact_sha256,
+            timings_ms,
+        })
+    }
+}
+
+fn validate_bounded_strings(
+    items: Option<Vec<String>>,
+    max_items: usize,
+    max_len: usize,
+    err_msg: &'static str,
+) -> AdapterResult<Vec<String>> {
+    match items {
+        None => Ok(Vec::new()),
+        Some(vec) if vec.len() <= max_items => {
+            if vec.iter().any(|s| s.is_empty() || s.len() > max_len) {
+                return Err(AdapterError::malformed(err_msg));
+            }
+            Ok(vec)
+        }
+        Some(_) => Err(AdapterError::malformed(err_msg)),
+    }
+}
+
+fn parse_requested_acceptance_tests(request: &VerifierRequest) -> AdapterResult<Vec<String>> {
+    match request.payload.get("acceptance_tests") {
+        None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(arr)) if arr.len() <= MAX_ACCEPTANCE_TESTS => {
             let mut seen = BTreeSet::new();
             let mut out = Vec::with_capacity(arr.len());
@@ -869,578 +1760,26 @@ pub fn parse_control_record(
                 }
                 out.push(s.to_owned());
             }
-            out
+            Ok(out)
         }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid acceptance_tests in verifier request",
-            ));
-        }
-    };
-
-    if exit_code == 0 {
-        if failed_stage.is_some() {
-            return Err(AdapterError::malformed(
-                "Unexpected stage in verifier result",
-            ));
-        }
-    } else {
-        let Some(ref stage) = failed_stage else {
-            return Err(AdapterError::malformed(
-                "Unexpected stage in verifier result",
-            ));
-        };
-        let stage_unset = request.payload.get("stage").is_none_or(Value::is_null);
-        let only_unset = request.payload.get("only").is_none_or(Value::is_null);
-        let allowed_dead_dep_stage = stage == DEAD_DEPENDENCY_ITEMS_STAGE_NAME
-            && stage_unset
-            && ((request.phase == "verification" && request.part.is_none_or(|p| p == 0))
-                || (request.phase == "scheduled" && only_unset && request.part.is_none()));
-        let allowed_acceptance_tests_stage = stage == ACCEPTANCE_TESTS_STAGE_NAME
-            && stage_unset
-            && request.phase == "verification"
-            && request.part.is_none()
-            && !requested_acceptance_tests.is_empty();
-        if !request.expected_stages.contains(stage)
-            && !allowed_dead_dep_stage
-            && !allowed_acceptance_tests_stage
-        {
-            return Err(AdapterError::malformed(
-                "Unexpected stage in verifier result",
-            ));
-        }
-    }
-
-    let tail = if exit_code != 0 {
-        let begin = parse_optional_u64(obj.get("output_start"))?;
-        let end = parse_optional_u64(obj.get("output_end"))?;
-        read_diagnostic_tail(log_file, log_start, log_end, begin, end)?
-    } else {
-        String::new()
-    };
-
-    let (part, peak_bytes) = if let Some(req_part) = request.part {
-        let got_part = obj.get("part").and_then(Value::as_i64).ok_or_else(|| {
-            AdapterError::malformed("Verifier result belongs to a different part")
-        })?;
-        if got_part != req_part {
-            return Err(AdapterError::malformed(
-                "Verifier result belongs to a different part",
-            ));
-        }
-        let peak = if exit_code == 0 {
-            let p = obj
-                .get("peak_bytes")
-                .and_then(Value::as_i64)
-                .filter(|&v| v > 0)
-                .ok_or_else(|| {
-                    AdapterError::malformed("Verifier part has no memory measurement")
-                })?;
-            Some(p)
-        } else {
-            None
-        };
-        (Some(got_part), peak)
-    } else if obj.contains_key("part") {
-        return Err(AdapterError::malformed(
-            "A partial verifier result cannot pass the complete gate",
-        ));
-    } else {
-        (None, None)
-    };
-
-    let staging_observed_at = if let Some(obs) = obj.get("staging") {
-        let obs_obj = obs
-            .as_object()
-            .ok_or_else(|| AdapterError::malformed("Invalid staging observation"))?;
-        let observed_at = obs_obj
-            .get("observed_at")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0);
-        if exit_code != 0
-            || request.phase != "post-staging-deploy"
-            || obs_obj.get("revision").and_then(Value::as_str) != Some(request.head.as_str())
-            || obs_obj.get("target").and_then(Value::as_str) != request.target_id.as_deref()
-            || observed_at.is_none()
-        {
-            return Err(AdapterError::malformed("Invalid staging observation"));
-        }
-        observed_at
-    } else {
-        None
-    };
-
-    let mut browser_error = None;
-    let mut browser = None;
-    if let Some(err_val) = obj.get("browser_error") {
-        let err_str = err_val
-            .as_str()
-            .ok_or_else(|| AdapterError::malformed("Invalid browser infrastructure failure"))?;
-        if request.browser.is_none()
-            || exit_code != STAGE_FAILED_EXIT_CODE
-            || failed_stage.as_deref() != Some(BROWSER_STAGE_NAME)
-            || !matches!(err_str, "timeout" | "startup" | "driver")
-            || obj.contains_key("browser")
-        {
-            return Err(AdapterError::malformed(
-                "Invalid browser infrastructure failure",
-            ));
-        }
-        browser_error = Some(err_str.to_string());
-    } else if obj.contains_key("browser")
-        || (request.browser.is_some()
-            && (exit_code == 0 || failed_stage.as_deref() == Some(BROWSER_STAGE_NAME)))
-    {
-        let expected = request
-            .browser
-            .as_ref()
-            .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
-        if failed_stage.is_some() && failed_stage.as_deref() != Some(BROWSER_STAGE_NAME) {
-            return Err(AdapterError::malformed(
-                "Invalid browser acceptance evidence",
-            ));
-        }
-        let observed_obj = obj
-            .get("browser")
-            .and_then(Value::as_object)
-            .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
-        let expected_keys: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
-        let observed_keys: BTreeSet<&str> = observed_obj.keys().map(String::as_str).collect();
-        if expected_keys != observed_keys {
-            return Err(AdapterError::malformed(
-                "Invalid browser acceptance evidence",
-            ));
-        }
-        let mut parsed_browser = BTreeMap::new();
-        let mut any_nonzero = false;
-        for (k, max_steps) in expected {
-            let count = observed_obj
-                .get(k)
-                .and_then(Value::as_i64)
-                .ok_or_else(|| AdapterError::malformed("Invalid browser acceptance evidence"))?;
-            if count < 0 || count > *max_steps {
-                return Err(AdapterError::malformed(
-                    "Invalid browser acceptance evidence",
-                ));
-            }
-            if count > 0 {
-                any_nonzero = true;
-            }
-            parsed_browser.insert(k.clone(), count);
-        }
-        let expected_fail = exit_code == STAGE_FAILED_EXIT_CODE
-            && failed_stage.as_deref() == Some(BROWSER_STAGE_NAME);
-        if any_nonzero != expected_fail {
-            return Err(AdapterError::malformed(
-                "Invalid browser acceptance evidence",
-            ));
-        }
-        browser = Some(parsed_browser);
-    }
-
-    let browser_checkout = if let Some(checkout_val) = obj.get("browser_checkout") {
-        let checkout_name = checkout_val.as_str().ok_or_else(|| {
-            AdapterError::malformed(
-                "The browser checkout differs from the requested attempt, round or replay",
-            )
-        })?;
-        let got_identity = parse_browser_checkout_identity(checkout_name)?;
-        let expected_identity = (
-            request.attempt.unwrap_or(0),
-            request.round,
-            request.generation,
-        );
-        if browser.is_none() || exit_code != 0 || got_identity != expected_identity {
-            return Err(AdapterError::malformed(
-                "The browser checkout differs from the requested attempt, round or replay",
-            ));
-        }
-        Some(checkout_name.to_string())
-    } else {
-        None
-    };
-
-    let skipped_stages = match obj.get("skipped_stages") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(arr)) if arr.len() <= 32 => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 64)
-                    .ok_or_else(|| {
-                        AdapterError::malformed("Invalid skipped_stages in verifier result")
-                    })?;
-                out.push(s.to_owned());
-            }
-            out
-        }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid skipped_stages in verifier result",
-            ));
-        }
-    };
-
-    let phase_durations_ms = match obj.get("phase_durations_ms") {
-        None | Some(Value::Null) => BTreeMap::new(),
-        Some(Value::Object(map)) if map.len() <= 64 => {
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                if k.is_empty() || k.len() > 128 {
-                    return Err(AdapterError::malformed(
-                        "Invalid phase_durations_ms key in verifier result",
-                    ));
-                }
-                let ms = v.as_u64().ok_or_else(|| {
-                    AdapterError::malformed("Invalid phase_durations_ms value in verifier result")
-                })?;
-                out.insert(k.clone(), ms);
-            }
-            out
-        }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid phase_durations_ms in verifier result",
-            ));
-        }
-    };
-
-    let skipped_phases = match obj.get("skipped_phases") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(arr)) if arr.len() <= 64 => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 128)
-                    .ok_or_else(|| {
-                        AdapterError::malformed("Invalid skipped_phases in verifier result")
-                    })?;
-                out.push(s.to_owned());
-            }
-            out
-        }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid skipped_phases in verifier result",
-            ));
-        }
-    };
-
-    let regression_proof = if let Some(rp_val) = obj.get("regression_proof") {
-        let rp_obj = rp_val.as_object().ok_or_else(|| {
-            AdapterError::malformed("Invalid regression_proof in verifier result")
-        })?;
-        let test = rp_obj
-            .get("test")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or_else(|| {
-                AdapterError::malformed("Invalid regression_proof in verifier result")
-            })?;
-        let workspace = rp_obj
-            .get("workspace")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or_else(|| {
-                AdapterError::malformed("Invalid regression_proof in verifier result")
-            })?;
-        let baseline_outcome = rp_obj
-            .get("baseline_outcome")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                AdapterError::malformed("Invalid regression_proof in verifier result")
-            })?;
-        let candidate_outcome = rp_obj
-            .get("candidate_outcome")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                AdapterError::malformed("Invalid regression_proof in verifier result")
-            })?;
-        if exit_code != 0
-            || request.phase != "regression-proof"
-            || baseline_outcome != "failed"
-            || candidate_outcome != "passed"
-        {
-            return Err(AdapterError::malformed(
-                "Invalid regression_proof in verifier result",
-            ));
-        }
-        if let Some(req_test) = request
-            .payload
-            .get("regression_test")
-            .and_then(Value::as_str)
-        {
-            if req_test != test {
-                return Err(AdapterError::malformed(
-                    "Invalid regression_proof in verifier result",
-                ));
-            }
-        }
-        if let Some(req_ws) = request
-            .payload
-            .get("regression_workspace")
-            .and_then(Value::as_str)
-        {
-            if req_ws != workspace {
-                return Err(AdapterError::malformed(
-                    "Invalid regression_proof in verifier result",
-                ));
-            }
-        }
-        let overlay_paths = match rp_obj.get("overlay_paths") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(arr)) if arr.len() <= 64 => {
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let s = item
-                        .as_str()
-                        .filter(|s| !s.is_empty() && s.len() <= 512)
-                        .ok_or_else(|| {
-                            AdapterError::malformed("Invalid regression_proof in verifier result")
-                        })?;
-                    out.push(s.to_owned());
-                }
-                out
-            }
-            _ => {
-                return Err(AdapterError::malformed(
-                    "Invalid regression_proof in verifier result",
-                ));
-            }
-        };
-        Some(RegressionProofEvidence {
-            test: test.to_owned(),
-            workspace: workspace.to_owned(),
-            baseline_outcome: baseline_outcome.to_owned(),
-            candidate_outcome: candidate_outcome.to_owned(),
-            overlay_paths,
-        })
-    } else if request.phase == "regression-proof" && exit_code == 0 {
-        return Err(AdapterError::malformed(
-            "Missing regression_proof in verifier result",
-        ));
-    } else {
-        None
-    };
-
-    let bootstrap_verify = if let Some(bv_val) = obj.get("bootstrap_verify") {
-        let bv_obj = bv_val.as_object().ok_or_else(|| {
-            AdapterError::malformed("Invalid bootstrap_verify in verifier result")
-        })?;
-        let manifest_hash = bv_obj
-            .get("manifest_hash")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .ok_or_else(|| {
-                AdapterError::malformed("Invalid bootstrap_verify in verifier result")
-            })?;
-        if exit_code != 0 || request.phase != "bootstrap-verify" {
-            return Err(AdapterError::malformed(
-                "Invalid bootstrap_verify in verifier result",
-            ));
-        }
-        let parse_bounded_vec = |field: &str| -> AdapterResult<Vec<String>> {
-            match bv_obj.get(field) {
-                None | Some(Value::Null) => Ok(Vec::new()),
-                Some(Value::Array(arr)) if arr.len() <= 64 => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let s = item
-                            .as_str()
-                            .filter(|s| !s.is_empty() && s.len() <= 512)
-                            .ok_or_else(|| {
-                                AdapterError::malformed(
-                                    "Invalid bootstrap_verify in verifier result",
-                                )
-                            })?;
-                        out.push(s.to_owned());
-                    }
-                    Ok(out)
-                }
-                _ => Err(AdapterError::malformed(
-                    "Invalid bootstrap_verify in verifier result",
-                )),
-            }
-        };
-        let stage_keys = parse_bounded_vec("stage_keys")?;
-        let browser_criteria = parse_bounded_vec("browser_criteria")?;
-        let skill_paths = parse_bounded_vec("skill_paths")?;
-        let pillars = parse_bounded_vec("pillars")?;
-        let pillar_set: BTreeSet<&str> = pillars.iter().map(String::as_str).collect();
-        let required_pillars: BTreeSet<&str> = ["launch", "doctor", "drive", "evidence", "cleanup"]
-            .into_iter()
-            .collect();
-        if stage_keys.is_empty()
-            || skill_paths.is_empty()
-            || !required_pillars.is_subset(&pillar_set)
-        {
-            return Err(AdapterError::malformed(
-                "Invalid bootstrap_verify in verifier result",
-            ));
-        }
-        Some(BootstrapVerifyEvidence {
-            manifest_hash: manifest_hash.to_owned(),
-            stage_keys,
-            browser_criteria,
-            skill_paths,
-            pillars,
-        })
-    } else if request.phase == "bootstrap-verify" && exit_code == 0 {
-        return Err(AdapterError::malformed(
-            "Missing bootstrap_verify in verifier result",
-        ));
-    } else {
-        None
-    };
-
-    let acceptance_tests: BTreeMap<String, String> = match obj.get("acceptance_tests") {
-        None | Some(Value::Null) => {
-            if exit_code == 0 && !requested_acceptance_tests.is_empty() {
-                return Err(AdapterError::malformed(
-                    "Missing acceptance_tests in verifier result",
-                ));
-            }
-            BTreeMap::new()
-        }
-        Some(Value::Object(map)) if map.len() <= MAX_ACCEPTANCE_TESTS => {
-            let stage_unset = request.payload.get("stage").is_none_or(Value::is_null);
-            let allowed_on_exit =
-                exit_code == 0 || failed_stage.as_deref() == Some(ACCEPTANCE_TESTS_STAGE_NAME);
-            if request.phase != "verification"
-                || request.part.is_some()
-                || !stage_unset
-                || !allowed_on_exit
-                || requested_acceptance_tests.is_empty()
-            {
-                return Err(AdapterError::malformed(
-                    "Unexpected acceptance_tests in verifier result",
-                ));
-            }
-            let requested_set: BTreeSet<&str> = requested_acceptance_tests
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                let Some(outcome) = v.as_str() else {
-                    return Err(AdapterError::malformed(
-                        "Invalid acceptance_tests in verifier result",
-                    ));
-                };
-                if !is_valid_acceptance_test_name(k)
-                    || !requested_set.contains(k.as_str())
-                    || !matches!(outcome, "pass" | "fail")
-                {
-                    return Err(AdapterError::malformed(
-                        "Invalid acceptance_tests in verifier result",
-                    ));
-                }
-                if exit_code == 0 && outcome != "pass" {
-                    return Err(AdapterError::malformed(
-                        "Invalid acceptance_tests in verifier result",
-                    ));
-                }
-                out.insert(k.clone(), outcome.to_owned());
-            }
-            if exit_code == 0
-                && !requested_acceptance_tests
-                    .iter()
-                    .all(|name| out.get(name).map(String::as_str) == Some("pass"))
-            {
-                return Err(AdapterError::malformed(
-                    "Incomplete acceptance_tests in verifier result",
-                ));
-            }
-            out
-        }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid acceptance_tests in verifier result",
-            ));
-        }
-    };
-
-    let artifact_sha256 = match obj.get("artifact_sha256") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s))
-            if s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
-        {
-            Some(s.clone())
-        }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid artifact_sha256 in verifier result",
-            ));
-        }
-    };
-
-    let timings_ms = match obj.get("timings_ms") {
-        None | Some(Value::Null) => BTreeMap::new(),
-        Some(Value::Object(map)) if map.len() <= 32 => {
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                if k.is_empty()
-                    || k.len() > 64
-                    || !k
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                {
-                    return Err(AdapterError::malformed(
-                        "Invalid timings_ms key in verifier result",
-                    ));
-                }
-                let ms = v.as_u64().ok_or_else(|| {
-                    AdapterError::malformed("Invalid timings_ms value in verifier result")
-                })?;
-                out.insert(k.clone(), ms);
-            }
-            out
-        }
-        _ => {
-            return Err(AdapterError::malformed(
-                "Invalid timings_ms in verifier result",
-            ));
-        }
-    };
-
-    Ok(VerificationEvidence {
-        head: request.head.clone(),
-        phase: request.phase.clone(),
-        passed: exit_code == 0,
-        failed_stage,
-        tail,
-        part,
-        peak_bytes,
-        staging_observed_at,
-        browser_error,
-        browser,
-        browser_checkout,
-        skipped_stages,
-        phase_durations_ms,
-        skipped_phases,
-        regression_proof,
-        bootstrap_verify,
-        acceptance_tests,
-        artifact_sha256,
-        timings_ms,
-    })
-}
-
-fn parse_optional_u64(val: Option<&Value>) -> AdapterResult<Option<u64>> {
-    match val {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| AdapterError::malformed("Invalid diagnostic range in verifier result")),
         _ => Err(AdapterError::malformed(
-            "Invalid diagnostic range in verifier result",
+            "Invalid acceptance_tests in verifier request",
         )),
     }
+}
+
+/// Validate a bounded verifier control record against the request and exit code
+/// (`verification_result.py::read`).
+pub fn parse_control_record(
+    raw: &[u8],
+    log_file: &mut File,
+    log_start: u64,
+    log_end: u64,
+    request: &VerifierRequest,
+    exit_code: i32,
+) -> AdapterResult<VerificationEvidence> {
+    RawControlRecord::parse_unique_json(raw)?
+        .into_evidence(log_file, log_start, log_end, request, exit_code)
 }
 
 /// Async trait abstracting privileged `order-up-expo` execution.
@@ -1557,15 +1896,19 @@ impl Verifier for KitchenCheckRunner {
             None
         };
 
-        let mut request_json = serde_json::to_value(request)
-            .map_err(|err| AdapterError::malformed(format!("encode verifier request: {err}")))?;
-        if limits.structured_control {
-            if let Some(obj) = request_json.as_object_mut() {
-                obj.insert("result_format".to_string(), json!(1));
+        let request_bytes = if limits.structured_control {
+            if request.result_format == Some(1) && !request.payload.contains_key("result_format") {
+                serde_json::to_vec(request)
+            } else {
+                let mut framed = request.clone();
+                framed.result_format = Some(1);
+                framed.payload.remove("result_format");
+                serde_json::to_vec(&framed)
             }
+        } else {
+            serde_json::to_vec(request)
         }
-        let request_bytes = serde_json::to_vec(&request_json)
-            .map_err(|err| AdapterError::malformed(format!("encode verifier request: {err}")))?;
+        .map_err(|err| AdapterError::malformed(format!("encode verifier request: {err}")))?;
 
         let stdout_stdio = match control_file.as_ref() {
             Some(ctrl) => Stdio::from(ctrl.try_clone()?),
@@ -1894,7 +2237,7 @@ impl RemoteCiVerifier {
     fn evidence_passed(request: &VerifierRequest, tail: String) -> VerificationOutcome {
         VerificationOutcome::Passed(Some(VerificationEvidence {
             head: request.head.clone(),
-            phase: request.phase.clone(),
+            phase: request.phase,
             passed: true,
             failed_stage: None,
             tail,
@@ -1922,7 +2265,7 @@ impl RemoteCiVerifier {
     ) -> VerificationOutcome {
         VerificationOutcome::StageFailed(VerificationEvidence {
             head: request.head.clone(),
-            phase: request.phase.clone(),
+            phase: request.phase,
             passed: false,
             failed_stage: Some(failed_stage),
             tail,
@@ -1986,7 +2329,7 @@ impl Verifier for RemoteCiVerifier {
     ) -> AdapterResult<VerificationOutcome> {
         // Quick phase passes immediately in remote mode so repository CI is polled once
         // during the primary verification phase.
-        if request.phase == "quick" {
+        if request.phase == VerifierPhase::Quick {
             let note = "Remote runtime: quick phase delegated to full repository CI verification."
                 .to_owned();
             Self::append_log(log_path, &note);
@@ -2571,12 +2914,12 @@ mod remote_ci_tests {
         }
     }
 
-    fn make_req(phase: &str) -> VerifierRequest {
+    fn make_req(phase: VerifierPhase) -> VerifierRequest {
         let mut payload = serde_json::Map::new();
         payload.insert("repository".into(), json!("example/buzz"));
         VerifierRequest {
             head: "a".repeat(40),
-            phase: phase.to_owned(),
+            phase,
             target_id: Some("buzz".into()),
             expected_stages: vec!["ci".into()],
             part: None,
@@ -2584,6 +2927,7 @@ mod remote_ci_tests {
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload,
         }
     }
@@ -2604,7 +2948,7 @@ mod remote_ci_tests {
         let dir = tempfile::tempdir().unwrap();
         verifier
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &dir.path().join("verify.log"),
                 VerifierLimits::default(),
                 CancellationToken::new(),
@@ -2691,7 +3035,7 @@ mod remote_ci_tests {
                 ..Default::default()
             },
         );
-        let mut req = make_req("verification");
+        let mut req = make_req(VerifierPhase::Verification);
         req.payload.insert("repository".into(), json!(repository));
         if let Some(checks) = target_checks {
             req.payload.insert("required_actions_checks".into(), checks);
@@ -2963,7 +3307,7 @@ mod remote_ci_tests {
         let log_path = dir.path().join("verify.log");
         let out = verifier
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &log_path,
                 VerifierLimits::default(),
                 CancellationToken::new(),
@@ -3010,7 +3354,7 @@ mod remote_ci_tests {
         let log_path = dir.path().join("verify.log");
         let out = verifier
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &log_path,
                 VerifierLimits::default(),
                 CancellationToken::new(),
@@ -3045,7 +3389,7 @@ mod remote_ci_tests {
         );
         let out = permissive
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &dir.path().join("perm.log"),
                 VerifierLimits::default(),
                 CancellationToken::new(),
@@ -3067,7 +3411,7 @@ mod remote_ci_tests {
         );
         let out_strict = strict
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &dir.path().join("strict.log"),
                 VerifierLimits::default(),
                 CancellationToken::new(),
@@ -3101,7 +3445,7 @@ mod remote_ci_tests {
         });
         let err = cancel_verifier
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &dir.path().join("cancel.log"),
                 VerifierLimits::default(),
                 cancel,
@@ -3187,7 +3531,7 @@ mod remote_ci_tests {
         let started = Instant::now();
         let out = verifier
             .run(
-                &make_req("verification"),
+                &make_req(VerifierPhase::Verification),
                 &dir.path().join("backoff.log"),
                 VerifierLimits::default(),
                 CancellationToken::new(),
@@ -3214,7 +3558,7 @@ mod remote_ci_tests {
         payload.insert("regression_test".into(), json!("midnight_utc_boundary"));
         let req = VerifierRequest {
             head: "a".repeat(40),
-            phase: "regression-proof".to_owned(),
+            phase: VerifierPhase::RegressionProof,
             target_id: Some("order-up".to_owned()),
             expected_stages: vec!["regression-proof".to_owned()],
             part: None,
@@ -3222,6 +3566,7 @@ mod remote_ci_tests {
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload,
         };
 
@@ -3306,7 +3651,7 @@ mod remote_ci_tests {
 
         let req = VerifierRequest {
             head: "b".repeat(40),
-            phase: "verification".to_owned(),
+            phase: VerifierPhase::Verification,
             target_id: Some("order-up".to_owned()),
             expected_stages: vec!["gate".to_owned()],
             part: None,
@@ -3314,6 +3659,7 @@ mod remote_ci_tests {
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload: serde_json::Map::new(),
         };
 
@@ -4182,7 +4528,7 @@ esac
         payload.insert("padding".to_string(), json!("x".repeat(256 * 1024)));
         let req = VerifierRequest {
             head: "a".repeat(40),
-            phase: "verification".to_string(),
+            phase: VerifierPhase::Verification,
             target_id: Some("order-up".to_string()),
             expected_stages: vec!["test".to_string()],
             part: None,
@@ -4190,6 +4536,7 @@ esac
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload,
         };
 
@@ -4246,20 +4593,22 @@ esac
         let mut log_file = File::open(&log_path).unwrap();
         let head = "a".repeat(40);
 
-        let make_req = |phase: &str, part: Option<i64>, expected: Vec<&str>| VerifierRequest {
-            head: head.clone(),
-            phase: phase.to_owned(),
-            target_id: Some("demo".to_owned()),
-            expected_stages: expected.into_iter().map(str::to_owned).collect(),
-            part,
-            browser: None,
-            attempt: Some(1),
-            round: None,
-            generation: None,
-            payload: serde_json::Map::new(),
-        };
+        let make_req =
+            |phase: VerifierPhase, part: Option<i64>, expected: Vec<&str>| VerifierRequest {
+                head: head.clone(),
+                phase,
+                target_id: Some("demo".to_owned()),
+                expected_stages: expected.into_iter().map(str::to_owned).collect(),
+                part,
+                browser: None,
+                attempt: Some(1),
+                round: None,
+                generation: None,
+                result_format: None,
+                payload: serde_json::Map::new(),
+            };
 
-        let make_record = |phase: &str, part: Option<i64>| {
+        let make_record = |phase: VerifierPhase, part: Option<i64>| {
             let mut obj = json!({
                 "version": 1,
                 "phase": phase,
@@ -4277,9 +4626,9 @@ esac
         };
 
         // 1. Unphased verification failure parses cleanly with diagnostic tail.
-        let req_unphased = make_req("verification", None, vec!["gate"]);
+        let req_unphased = make_req(VerifierPhase::Verification, None, vec!["gate"]);
         let res = parse_control_record(
-            &make_record("verification", None),
+            &make_record(VerifierPhase::Verification, None),
             &mut log_file,
             0,
             log_body.len() as u64,
@@ -4295,9 +4644,9 @@ esac
         assert!(res.tail.contains("Store::plan_costs"));
 
         // 2. Phased verification part = 0 failure parses cleanly.
-        let req_part0 = make_req("verification", Some(0), vec!["gate"]);
+        let req_part0 = make_req(VerifierPhase::Verification, Some(0), vec!["gate"]);
         let res0 = parse_control_record(
-            &make_record("verification", Some(0)),
+            &make_record(VerifierPhase::Verification, Some(0)),
             &mut log_file,
             0,
             log_body.len() as u64,
@@ -4312,9 +4661,9 @@ esac
         );
 
         // 3. Scheduled sweep failure (even with empty expected_stages) parses cleanly.
-        let req_sched = make_req("scheduled", None, vec![]);
+        let req_sched = make_req(VerifierPhase::Scheduled, None, vec![]);
         let res_sched = parse_control_record(
-            &make_record("scheduled", None),
+            &make_record(VerifierPhase::Scheduled, None),
             &mut log_file,
             0,
             log_body.len() as u64,
@@ -4329,10 +4678,10 @@ esac
 
         // 4. Part >= 1, scheduled with part=Some(0), standalone stage payload, and quick phase
         // MUST still reject synthetic dead-dependency-items stage.
-        let req_part1 = make_req("verification", Some(1), vec!["gate"]);
+        let req_part1 = make_req(VerifierPhase::Verification, Some(1), vec!["gate"]);
         assert!(matches!(
             parse_control_record(
-                &make_record("verification", Some(1)),
+                &make_record(VerifierPhase::Verification, Some(1)),
                 &mut log_file,
                 0,
                 log_body.len() as u64,
@@ -4341,10 +4690,10 @@ esac
             ),
             Err(AdapterError::Malformed { .. })
         ));
-        let req_sched_part0 = make_req("scheduled", Some(0), vec![]);
+        let req_sched_part0 = make_req(VerifierPhase::Scheduled, Some(0), vec![]);
         assert!(matches!(
             parse_control_record(
-                &make_record("scheduled", Some(0)),
+                &make_record(VerifierPhase::Scheduled, Some(0)),
                 &mut log_file,
                 0,
                 log_body.len() as u64,
@@ -4353,13 +4702,13 @@ esac
             ),
             Err(AdapterError::Malformed { .. })
         ));
-        let mut req_sched_only = make_req("scheduled", None, vec!["nightly"]);
+        let mut req_sched_only = make_req(VerifierPhase::Scheduled, None, vec!["nightly"]);
         req_sched_only
             .payload
             .insert("only".into(), json!("nightly"));
         assert!(matches!(
             parse_control_record(
-                &make_record("scheduled", None),
+                &make_record(VerifierPhase::Scheduled, None),
                 &mut log_file,
                 0,
                 log_body.len() as u64,
@@ -4368,13 +4717,14 @@ esac
             ),
             Err(AdapterError::Malformed { .. })
         ));
-        let mut req_standalone_stage = make_req("verification", None, vec!["mutation"]);
+        let mut req_standalone_stage =
+            make_req(VerifierPhase::Verification, None, vec!["mutation"]);
         req_standalone_stage
             .payload
             .insert("stage".into(), json!("mutation"));
         assert!(matches!(
             parse_control_record(
-                &make_record("verification", None),
+                &make_record(VerifierPhase::Verification, None),
                 &mut log_file,
                 0,
                 log_body.len() as u64,
@@ -4383,10 +4733,10 @@ esac
             ),
             Err(AdapterError::Malformed { .. })
         ));
-        let req_quick = make_req("quick", None, vec!["lint"]);
+        let req_quick = make_req(VerifierPhase::Quick, None, vec!["lint"]);
         assert!(matches!(
             parse_control_record(
-                &make_record("quick", None),
+                &make_record(VerifierPhase::Quick, None),
                 &mut log_file,
                 0,
                 log_body.len() as u64,
@@ -4408,7 +4758,7 @@ esac
         let head = "a".repeat(40);
         let mut req = VerifierRequest {
             head: head.clone(),
-            phase: "verification".to_owned(),
+            phase: VerifierPhase::Verification,
             target_id: None,
             expected_stages: vec!["unit".to_owned()],
             part: None,
@@ -4416,6 +4766,7 @@ esac
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload: serde_json::Map::new(),
         };
         req.payload.insert(
@@ -4643,5 +4994,373 @@ esac
         assert!(!is_valid_acceptance_test_name(
             &"a".repeat(MAX_ACCEPTANCE_TEST_NAME_LEN + 1)
         ));
+    }
+
+    #[test]
+    fn verifier_phase_kebab_case_round_trips_and_rejects_unknown() {
+        let cases = [
+            (VerifierPhase::Quick, "quick", true),
+            (VerifierPhase::Verification, "verification", true),
+            (VerifierPhase::RegressionProof, "regression-proof", true),
+            (VerifierPhase::BootstrapVerify, "bootstrap-verify", false),
+            (VerifierPhase::Scheduled, "scheduled", true),
+            (VerifierPhase::PreRelease, "pre-release", true),
+            (
+                VerifierPhase::PostStagingDeploy,
+                "post-staging-deploy",
+                false,
+            ),
+            (VerifierPhase::PostMergeBatch, "post-merge-batch", false),
+            (VerifierPhase::Extended, "extended", false),
+            (VerifierPhase::OnDemand, "on-demand", false),
+            (VerifierPhase::Warm, "warm", false),
+            (VerifierPhase::Sandbox, "sandbox", false),
+        ];
+        assert_eq!(VerifierPhase::default(), VerifierPhase::Verification);
+        for (phase, wire, sandbox_ok) in cases {
+            assert_eq!(phase.as_str(), wire);
+            assert_eq!(phase.to_string(), wire);
+            assert_eq!(VerifierPhase::parse(wire), Some(phase));
+            assert_eq!(wire.parse::<VerifierPhase>().unwrap(), phase);
+            assert_eq!(phase.is_sandbox_eligible(), sandbox_ok);
+            let encoded = serde_json::to_string(&phase).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: VerifierPhase = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, phase);
+        }
+        for invalid in ["", "Verification", "regression_proof", "unknown-phase"] {
+            assert_eq!(VerifierPhase::parse(invalid), None);
+            assert!(invalid.parse::<VerifierPhase>().is_err());
+            assert!(serde_json::from_str::<VerifierPhase>(&format!("\"{invalid}\"")).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_checkout_hint_wire_format_and_observation_validation() {
+        let hint = BrowserCheckoutHint::from_criteria([("home", 3), ("login", 5)]);
+        assert_eq!(hint.len(), 2);
+        assert!(!hint.is_empty());
+        assert_eq!(hint.get("home"), Some(3));
+        assert_eq!(hint.get("missing"), None);
+
+        // Transparent JSON wire object matches legacy `BTreeMap<String, i64>`.
+        let encoded = serde_json::to_value(&hint).unwrap();
+        assert_eq!(encoded, json!({ "home": 3, "login": 5 }));
+        let decoded: BrowserCheckoutHint = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, hint);
+
+        // Passing observations (all 0) and failing observations (nonzero within bounds).
+        assert_eq!(
+            hint.validate_observations(
+                &BTreeMap::from([("home".into(), 0), ("login".into(), 0)]),
+                false
+            )
+            .unwrap(),
+            BTreeMap::from([("home".into(), 0), ("login".into(), 0)])
+        );
+        assert_eq!(
+            hint.validate_observations(
+                &BTreeMap::from([("home".into(), 0), ("login".into(), 4)]),
+                true
+            )
+            .unwrap(),
+            BTreeMap::from([("home".into(), 0), ("login".into(), 4)])
+        );
+
+        // Reject out-of-bounds, negative, missing/extra keys, and pass/fail mismatches.
+        for (obs, expect_fail) in [
+            (
+                BTreeMap::from([("home".into(), 0), ("login".into(), 6)]),
+                true,
+            ),
+            (
+                BTreeMap::from([("home".into(), -1), ("login".into(), 0)]),
+                false,
+            ),
+            (BTreeMap::from([("home".into(), 0)]), false),
+            (
+                BTreeMap::from([("home".into(), 0), ("login".into(), 0), ("extra".into(), 0)]),
+                false,
+            ),
+            (
+                BTreeMap::from([("home".into(), 1), ("login".into(), 0)]),
+                false,
+            ),
+            (
+                BTreeMap::from([("home".into(), 0), ("login".into(), 0)]),
+                true,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    hint.validate_observations(&obs, expect_fail),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected rejection for obs={obs:?} expect_fail={expect_fail}"
+            );
+        }
+
+        // End-to-end control record validation with `BrowserCheckoutHint`, `browser_checkout`,
+        // and `browser_error` mutual exclusion.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("browser.log");
+        let log_body = b"browser check output\n";
+        std::fs::write(&log_path, log_body).unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+        let head = "c".repeat(40);
+        let req = VerifierRequest {
+            head: head.clone(),
+            phase: VerifierPhase::Verification,
+            target_id: Some("demo".into()),
+            expected_stages: vec![BROWSER_STAGE_NAME.into()],
+            part: None,
+            browser: Some(hint),
+            attempt: Some(2),
+            round: Some(1),
+            generation: Some(3),
+            result_format: None,
+            payload: serde_json::Map::new(),
+        };
+
+        let pass_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "failed_stage": null,
+            "browser": { "home": 0, "login": 0 },
+            "browser_checkout": "2-1-verification-3"
+        });
+        let ev = parse_control_record(
+            pass_rec.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            ev.browser,
+            Some(BTreeMap::from([("home".into(), 0), ("login".into(), 0)]))
+        );
+        assert_eq!(ev.browser_checkout.as_deref(), Some("2-1-verification-3"));
+        assert_eq!(ev.browser_error, None);
+
+        let err_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": false,
+            "failed_stage": BROWSER_STAGE_NAME,
+            "output_start": 0,
+            "output_end": log_body.len(),
+            "browser_error": "timeout"
+        });
+        let ev_err = parse_control_record(
+            err_rec.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req,
+            STAGE_FAILED_EXIT_CODE,
+        )
+        .unwrap();
+        assert_eq!(ev_err.browser_error.as_deref(), Some("timeout"));
+        assert_eq!(ev_err.browser, None);
+
+        // Both `browser` and `browser_error` together must be rejected.
+        let both_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": false,
+            "failed_stage": BROWSER_STAGE_NAME,
+            "browser_error": "driver",
+            "browser": { "home": 1, "login": 0 }
+        });
+        assert!(matches!(
+            parse_control_record(
+                both_rec.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req,
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn verifier_request_result_format_wire_compatibility() {
+        let req = VerifierRequest {
+            head: "d".repeat(40),
+            phase: VerifierPhase::Quick,
+            target_id: Some("demo".into()),
+            expected_stages: vec!["fmt".into()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: None,
+            payload: serde_json::Map::from_iter([("tier".into(), json!("quick"))]),
+        };
+        let encoded_default = serde_json::to_value(&req).unwrap();
+        assert!(encoded_default.get("result_format").is_none());
+        assert_eq!(encoded_default["phase"], json!("quick"));
+        assert_eq!(encoded_default["tier"], json!("quick"));
+
+        let mut framed = req.clone();
+        framed.result_format = Some(1);
+        let encoded_framed = serde_json::to_value(&framed).unwrap();
+        assert_eq!(encoded_framed["result_format"], json!(1));
+        let round_tripped: VerifierRequest = serde_json::from_value(encoded_framed).unwrap();
+        assert_eq!(round_tripped.result_format, Some(1));
+        assert_eq!(round_tripped.phase, VerifierPhase::Quick);
+        assert!(!round_tripped.payload.contains_key("result_format"));
+    }
+
+    #[test]
+    fn raw_control_record_round_trips_and_rejects_duplicates_nulls_and_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("control.log");
+        let log_body = b"stage output line\n";
+        std::fs::write(&log_path, log_body).unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+
+        let head = "e".repeat(40);
+        let sha = "f".repeat(64);
+        let raw_rec = WireControlRecord {
+            head: head.clone(),
+            phase: VerifierPhase::Verification,
+            passed: true,
+            failed_stage: None,
+            output_start: None,
+            output_end: None,
+            part: Some(0),
+            peak_bytes: Some(2_097_152),
+            staging: None,
+            browser_error: None,
+            browser: None,
+            browser_checkout: None,
+            skipped_stages: Some(vec!["wasm".into()]),
+            phase_durations_ms: Some(BTreeMap::from([("gate/rust".into(), 420)])),
+            skipped_phases: Some(vec!["gate/ui".into()]),
+            regression_proof: None,
+            bootstrap_verify: None,
+            acceptance_tests: None,
+            artifact_sha256: Some(sha.clone()),
+            timings_ms: Some(BTreeMap::from([("git_checkout_ms".into(), 19)])),
+        };
+        let wire_bytes = serde_json::to_vec(&raw_rec).unwrap();
+        let parsed = RawControlRecord::parse_unique_json(&wire_bytes).unwrap();
+        assert_eq!(parsed.0, raw_rec);
+
+        let req = VerifierRequest {
+            head: head.clone(),
+            phase: VerifierPhase::Verification,
+            target_id: Some("demo".into()),
+            expected_stages: vec!["gate".into()],
+            part: Some(0),
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: Some(1),
+            payload: serde_json::Map::new(),
+        };
+        let ev = parsed
+            .into_evidence(&mut log_file, 0, log_body.len() as u64, &req, 0)
+            .unwrap();
+        assert!(ev.passed);
+        assert_eq!(ev.phase, VerifierPhase::Verification);
+        assert_eq!(ev.part, Some(0));
+        assert_eq!(ev.peak_bytes, Some(2_097_152));
+        assert_eq!(ev.skipped_stages, vec!["wasm"]);
+        assert_eq!(ev.phase_durations_ms.get("gate/rust"), Some(&420));
+        assert_eq!(ev.skipped_phases, vec!["gate/ui"]);
+        assert_eq!(ev.artifact_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(ev.timings_ms.get("git_checkout_ms"), Some(&19));
+
+        // Duplicate keys at top level or nested inside maps must be rejected.
+        for dup in [
+            format!(
+                r#"{{"head":"{head}","phase":"verification","passed":false,"passed":true,"part":0,"peak_bytes":10}}"#
+            ),
+            format!(
+                r#"{{"head":"{head}","phase":"verification","passed":true,"part":0,"peak_bytes":10,"timings_ms":{{"a":1,"a":2}}}}"#
+            ),
+            format!(
+                r#"{{"head":"{head}","phase":"verification","passed":true,"part":0,"peak_bytes":10,"phase_durations_ms":{{"x":1,"x":2}}}}"#
+            ),
+            format!(
+                r#"{{"head":"{head}","phase":"verification","passed":true,"browser":{{"home":1,"home":0}}}}"#
+            ),
+        ] {
+            assert!(
+                matches!(
+                    RawControlRecord::parse_unique_json(dup.as_bytes()),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected duplicate-key rejection for {dup}"
+            );
+        }
+
+        // Explicit `null` for non-nullable presence fields must be rejected.
+        for bad_null in [
+            format!(r#"{{"head":"{head}","phase":"verification","passed":true,"part":null}}"#),
+            format!(r#"{{"head":"{head}","phase":"verification","passed":true,"browser":null}}"#),
+            format!(
+                r#"{{"head":"{head}","phase":"verification","passed":true,"browser_error":null}}"#
+            ),
+            format!(r#"{{"head":"{head}","phase":"verification","passed":true,"staging":null}}"#),
+        ] {
+            assert!(
+                matches!(
+                    RawControlRecord::parse_unique_json(bad_null.as_bytes()),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected null rejection for {bad_null}"
+            );
+        }
+
+        // Mismatched phase, head, passed/exit-code, and non-0/20 exit codes must be rejected.
+        let req_unphased = VerifierRequest {
+            part: None,
+            ..req.clone()
+        };
+        for (rec, exit_code) in [
+            (json!({"head": head, "phase": "quick", "passed": true}), 0),
+            (
+                json!({"head": "0".repeat(40), "phase": "verification", "passed": true}),
+                0,
+            ),
+            (
+                json!({"head": head, "phase": "verification", "passed": false, "failed_stage": "gate"}),
+                0,
+            ),
+            (
+                json!({"head": head, "phase": "verification", "passed": true}),
+                STAGE_FAILED_EXIT_CODE,
+            ),
+            (
+                json!({"head": head, "phase": "verification", "passed": false, "failed_stage": "gate"}),
+                1,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_control_record(
+                        rec.to_string().as_bytes(),
+                        &mut log_file,
+                        0,
+                        log_body.len() as u64,
+                        &req_unphased,
+                        exit_code,
+                    ),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected mismatch rejection for rec={rec} exit_code={exit_code}"
+            );
+        }
     }
 }

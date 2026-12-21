@@ -36,7 +36,7 @@ use order_up_adapters::tracker::{
 };
 use order_up_adapters::verifier::{
     parse_browser_checkout_identity, strip_ansi_and_bound_tail, KitchenCheckRunner,
-    VerificationOutcome, Verifier, VerifierLimits, VerifierRequest,
+    VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -1795,7 +1795,7 @@ exit 1
     payload.insert("mode".into(), json!("pass"));
     let req_pass = VerifierRequest {
         head: head.clone(),
-        phase: "verification".into(),
+        phase: VerifierPhase::Verification,
         target_id: Some("order-up".into()),
         expected_stages: vec!["test".into()],
         part: Some(1),
@@ -1803,6 +1803,7 @@ exit 1
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload,
     };
     let out = runner
@@ -1829,7 +1830,7 @@ exit 1
     payload_fail.insert("mode".into(), json!("stage_fail"));
     let req_fail = VerifierRequest {
         head: head.clone(),
-        phase: "verification".into(),
+        phase: VerifierPhase::Verification,
         target_id: Some("order-up".into()),
         expected_stages: vec!["test".into()],
         part: None,
@@ -1837,6 +1838,7 @@ exit 1
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload: payload_fail,
     };
     let out_fail = runner
@@ -1863,7 +1865,7 @@ exit 1
     payload_bad.insert("mode".into(), json!("bad_head"));
     let req_bad = VerifierRequest {
         head: head.clone(),
-        phase: "verification".into(),
+        phase: VerifierPhase::Verification,
         target_id: Some("order-up".into()),
         expected_stages: vec!["test".into()],
         part: None,
@@ -1871,6 +1873,7 @@ exit 1
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload: payload_bad,
     };
     let err = runner
@@ -1890,7 +1893,7 @@ exit 1
     payload_sleep.insert("mode".into(), json!("sleep"));
     let req_sleep = VerifierRequest {
         head,
-        phase: "verification".into(),
+        phase: VerifierPhase::Verification,
         target_id: Some("order-up".into()),
         expected_stages: vec!["test".into()],
         part: None,
@@ -1898,6 +1901,7 @@ exit 1
         attempt: Some(1),
         round: None,
         generation: None,
+        result_format: None,
         payload: payload_sleep,
     };
     let cancel = CancellationToken::new();

@@ -744,7 +744,7 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
 
     let merged_evidence = VerificationEvidence {
         head: params.base_request.head.clone(),
-        phase: params.base_request.phase.clone(),
+        phase: params.base_request.phase,
         passed: true,
         failed_stage: None,
         tail: String::new(),
@@ -779,6 +779,7 @@ mod tests {
         LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
         PullRequestView, RequiredCiReport,
     };
+    use order_up_adapters::verifier::VerifierPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -911,7 +912,7 @@ mod tests {
                 .then(|| self.artifact_sha.clone());
             Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
                 head: request.head.clone(),
-                phase: request.phase.clone(),
+                phase: request.phase,
                 passed: true,
                 failed_stage: None,
                 tail: String::new(),
@@ -1026,7 +1027,7 @@ deployment = "Manual"
 
         let base_req = VerifierRequest {
             head: "1".repeat(40),
-            phase: "verification".into(),
+            phase: VerifierPhase::Verification,
             target_id: Some("demo".into()),
             expected_stages: verif_stages.iter().map(|(k, _)| k.clone()).collect(),
             part: None,
@@ -1034,6 +1035,7 @@ deployment = "Manual"
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload: serde_json::Map::from_iter([
                 ("repository".into(), json!("example/demo")),
                 ("base".into(), json!("0".repeat(40))),
@@ -1146,7 +1148,7 @@ deployment = "Manual"
         });
         let base_req = VerifierRequest {
             head: "1".repeat(40),
-            phase: "verification".into(),
+            phase: VerifierPhase::Verification,
             target_id: Some("demo".into()),
             expected_stages: verif_stages.iter().map(|(k, _)| k.clone()).collect(),
             part: None,
@@ -1154,6 +1156,7 @@ deployment = "Manual"
             attempt: Some(1),
             round: None,
             generation: None,
+            result_format: None,
             payload: serde_json::Map::from_iter([
                 ("repository".into(), json!("example/demo")),
                 ("run_id".into(), json!("run-dag-unlimited")),

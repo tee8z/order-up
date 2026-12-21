@@ -5,7 +5,7 @@ use order_up_adapters::{
     command::{CommandOutput, TokioCommandRunner},
     git::GitOps,
     github::GhCliClient,
-    verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierRequest},
+    verifier::{VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest},
     AdapterResult,
 };
 use order_up_core::git_queue::GitEnqueue;
@@ -39,7 +39,7 @@ impl Verifier for MockVerifier {
         _: VerifierLimits,
         _: CancellationToken,
     ) -> AdapterResult<VerificationOutcome> {
-        assert_eq!(req.phase, "verification");
+        assert_eq!(req.phase, VerifierPhase::Verification);
         assert_eq!(req.expected_stages, ["unit"]);
         self.calls.lock().unwrap().push((
             req.head.clone(),
