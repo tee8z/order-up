@@ -113,6 +113,12 @@ async fn build_dev_db(
     .execute(&mut conn)
     .await
     .unwrap();
+    sqlx::query(
+        "UPDATE runs SET pr_url = 'https://github.com/org/alpha/pull/42' WHERE id = 'shared-run-1'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
     if retry_and_call {
         sqlx::query(
             "INSERT INTO run_transitions (run_id, attempt, stage, stamp) VALUES ('shared-run-1', 1, 'needs_you', ?)",
@@ -247,6 +253,10 @@ async fn fleet_autonomy_isolates_overlapping_run_ids_and_enforces_repo_acls() {
     // `org/secret` (1000 LOC) MUST be completely excluded!
     assert_eq!(m.terminal_runs, 2);
     assert_eq!(m.verified_merged_runs, 2);
+    // Both developers worked on the same PR. Count both costs, but only one merge.
+    assert_eq!(m.merged_prs, 1);
+    assert_eq!(m.runs_with_reported_cost, 2);
+    assert_eq!(m.reported_cost_per_merged_pr_usd, Some(0.65));
     assert_eq!(m.first_pass_merged_runs, 1);
     assert_eq!(m.assisted_verified_runs, 1);
     assert_eq!(m.verified_loc, 100);

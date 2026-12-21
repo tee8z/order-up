@@ -10,6 +10,21 @@ Start with the ticket identifier. A run waiting for a decision, a run waiting fo
 | A check fails across runs | **Health** and event history | Compare the stage, commit and failure details. |
 | Several hosts appear idle | [Fleet](fleet.md) | Check replica freshness before interpreting activity. |
 
+## Check reported cost per merged PR
+
+Orders shows 30 days of reported session spend per merged PR when both spend and merge evidence are available.
+Fleet uses the same calculation for the selected repositories and window.
+Use `GET /api/v1/autonomy?window_days=30` to inspect the underlying counts.
+
+- `total_cost_usd` includes every role and attempt on non-cancelled terminal runs updated in the window, including failed work.
+- `merged_prs` counts distinct GitHub PR URLs for the matching repository on merged runs, delivery events or merged land queue entries.
+  A completed run alone does not establish a merge. Multiple runs can share a PR.
+- `reported_cost_per_merged_pr_usd` divides reported spend by that count. Missing positive spend or zero known merges yields `null`.
+- Compare `runs_with_reported_cost` with `terminal_runs` before comparing costs. One positive charge counts a run even if some sessions lack prices.
+
+This measures reported session costs. Missing prices can understate spend and missing PR identities can inflate the ratio.
+Each group deduplicates independently, so the same PR can appear under multiple model pairings.
+
 ## Check hosted worker pickup
 
 Open the run in **Order Up** and compare the current attempt with its Paseo thread.

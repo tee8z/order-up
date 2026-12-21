@@ -39,8 +39,8 @@ async fn setup_server() -> (TempDir, AppState) {
 
     // Verified first-pass unassisted cross-model run
     sqlx::query(
-        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id)
-         VALUES ('run-a', 101, 'LAB-101', 'Autonomy win', '', 'fpa', 'merged', 1, ?, ?, 'order-up')",
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, pr_url)
+         VALUES ('run-a', 101, 'LAB-101', 'Autonomy win', '', 'fpa', 'merged', 1, ?, ?, 'order-up', 'https://github.com/tee8z/order-up/pull/42')",
     )
     .bind(&stamp)
     .bind(&stamp)
@@ -157,6 +157,8 @@ async fn autonomy_api_prometheus_and_ssr_views_render_verified_autonomy() {
     assert_eq!(status, StatusCode::OK, "autonomy body: {body}");
     let report: VerifiedAutonomyReport = serde_json::from_str(&body).unwrap();
     assert_eq!(report.overall.verified_merged_runs, 1);
+    assert_eq!(report.overall.merged_prs, 1);
+    assert_eq!(report.overall.reported_cost_per_merged_pr_usd, Some(0.30));
     assert_eq!(report.overall.verified_loc, 100);
     assert_eq!(report.overall.verified_autonomy_score, Some(1.0));
     assert_eq!(report.by_repository[0].repository, "tee8z/order-up");
@@ -167,6 +169,9 @@ async fn autonomy_api_prometheus_and_ssr_views_render_verified_autonomy() {
     let (status, prom) = get(&state, "/metrics").await;
     assert_eq!(status, StatusCode::OK);
     assert!(prom.contains("order_up_autonomy_score 1.0000"));
+    assert!(prom.contains("order_up_autonomy_merged_prs 1"));
+    assert!(prom.contains("order_up_autonomy_runs_with_reported_cost 1"));
+    assert!(prom.contains("order_up_autonomy_reported_cost_per_merged_pr_usd 0.3000"));
     assert!(prom.contains("order_up_autonomy_first_pass_yield 1.0000"));
     assert!(prom.contains("order_up_autonomy_unassisted_rate 1.0000"));
     assert!(prom.contains("order_up_autonomy_verified_loc_total 100"));
@@ -176,6 +181,7 @@ async fn autonomy_api_prometheus_and_ssr_views_render_verified_autonomy() {
     let (status, orders_html) = get(&state, "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(orders_html.contains("Verified autonomy (30d)"));
+    assert!(orders_html.contains("$0.3000 per merged PR"));
 
     let (status, flow_html) = get(&state, "/flow").await;
     assert_eq!(status, StatusCode::OK);
@@ -184,6 +190,7 @@ async fn autonomy_api_prometheus_and_ssr_views_render_verified_autonomy() {
     let (status, evals_html) = get(&state, "/evals?days=30").await;
     assert_eq!(status, StatusCode::OK);
     assert!(evals_html.contains("Fleet Verified Autonomy"));
+    assert!(evals_html.contains("Reported cost per merged PR: $0.3000"));
     assert!(evals_html.contains("Line Cook × Sous Chef pairing matrix"));
     assert!(evals_html.contains("cross-model"));
 }

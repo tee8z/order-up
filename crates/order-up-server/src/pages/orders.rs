@@ -38,7 +38,7 @@ pub(crate) fn autonomy_stat_item(
         .verified_autonomy_score
         .map(|s| format!("{:.0}%", s * 100.0))
         .unwrap_or_else(|| "—".to_owned());
-    let sub = if m.verified_merged_runs > 0 {
+    let mut sub = if m.verified_merged_runs > 0 {
         let fpy = m
             .first_pass_yield
             .map(|v| format!("{:.0}%", v * 100.0))
@@ -60,6 +60,12 @@ pub(crate) fn autonomy_stat_item(
     } else {
         "no terminal runs in 30d".to_owned()
     };
+    if let Some(cost) = m.reported_cost_per_merged_pr_usd {
+        sub.push_str(&format!(
+            " · ${cost:.4} per merged PR ({} PRs, {}/{} runs reported spend)",
+            m.merged_prs, m.runs_with_reported_cost, m.terminal_runs
+        ));
+    }
     let class = match m.verified_autonomy_score {
         Some(s) if s >= 0.70 => "ok",
         Some(s) if s >= 0.40 => "warn",

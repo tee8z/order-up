@@ -20,7 +20,7 @@
 //! - **Fleet Efficiency**: `verified_loc_per_sandbox_minute`, `verified_loc_per_1k_tokens`,
 //!   and `verified_loc_per_usd`, summing resource spend across *all* attempts and roles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,8 @@ pub struct RunAutonomyInput {
     pub stage: String,
     /// Whether the run landed (stage is `merged`/`done`, or recorded merged via transitions/land queue).
     pub merged: bool,
+    /// URLs attached to explicit merge evidence, never inferred from completion alone.
+    pub merged_pr_urls: Vec<String>,
     /// Whether the run passed Expeditor verification (`rounds.kind = 'full', outcome = 'pass'`
     /// or a recorded verification receipt).
     pub passed_expeditor: bool,
@@ -196,6 +198,15 @@ pub struct VerifiedAutonomyMetrics {
     pub total_tokens: u64,
     /// Total USD cost across all attempts and roles for all non-cancelled runs in scope.
     pub total_cost_usd: f64,
+    /// Distinct repository-bound GitHub PRs with explicit merge evidence.
+    #[serde(default)]
+    pub merged_prs: u64,
+    /// Non-cancelled terminal runs with at least one positive reported cost.
+    #[serde(default)]
+    pub runs_with_reported_cost: u64,
+    /// Reported spend including failed runs and retries, per distinct merged PR.
+    #[serde(default)]
+    pub reported_cost_per_merged_pr_usd: Option<f64>,
     /// Total sandbox/execution minutes across all non-cancelled runs in scope.
     pub total_sandbox_minutes: f64,
     /// Number of non-cancelled runs with observed sandbox/execution time.
@@ -297,6 +308,8 @@ pub struct VerifiedAutonomyAccumulator {
     runs_with_loc: u64,
     total_tokens: u64,
     total_cost_usd: f64,
+    merged_prs: BTreeSet<String>,
+    runs_with_reported_cost: u64,
     total_sandbox_minutes: f64,
     runs_with_sandbox_time: u64,
 }
@@ -313,6 +326,19 @@ impl VerifiedAutonomyAccumulator {
         self.total_tokens = self.total_tokens.saturating_add(run.total_tokens);
         if run.total_cost_usd.is_finite() && run.total_cost_usd > 0.0 {
             self.total_cost_usd += run.total_cost_usd;
+            self.runs_with_reported_cost += 1;
+        }
+        for raw in &run.merged_pr_urls {
+            let Some(url) = crate::delivery::canonical_pr_url(raw) else {
+                continue;
+            };
+            if url
+                .strip_prefix("https://github.com/")
+                .and_then(|path| path.rsplit_once("/pull/"))
+                .is_some_and(|(repo, _)| repo.eq_ignore_ascii_case(&run.repository))
+            {
+                self.merged_prs.insert(url);
+            }
         }
         if let Some(mins) = run.sandbox_minutes.filter(|m| m.is_finite() && *m > 0.0) {
             self.total_sandbox_minutes += mins;
@@ -414,6 +440,11 @@ impl VerifiedAutonomyAccumulator {
             runs_with_loc: self.runs_with_loc,
             total_tokens: self.total_tokens,
             total_cost_usd: round4(self.total_cost_usd),
+            merged_prs: self.merged_prs.len() as u64,
+            runs_with_reported_cost: self.runs_with_reported_cost,
+            reported_cost_per_merged_pr_usd: (!self.merged_prs.is_empty()
+                && self.total_cost_usd > 0.0)
+                .then(|| round4(self.total_cost_usd / self.merged_prs.len() as f64)),
             total_sandbox_minutes: round2(self.total_sandbox_minutes),
             runs_with_sandbox_time: self.runs_with_sandbox_time,
             verified_merge_rate,
@@ -619,6 +650,7 @@ mod tests {
             repository: "tee8z/order-up".into(),
             stage: "merged".into(),
             merged: true,
+            merged_pr_urls: vec![],
             passed_expeditor: true,
             review_recorded: true,
             passed_sous_chef: true,
@@ -637,6 +669,56 @@ mod tests {
             sous_chef_model: Some("gpt-5.3-codex".into()),
             sous_chef_family: None,
         }
+    }
+
+    #[test]
+    fn reported_spend_counts_failed_work_and_deduplicates_only_repo_bound_merges() {
+        let mut bucket = VerifiedAutonomyAccumulator::default();
+        let mut run = sample_run();
+        run.stage = "failed".into();
+        run.merged = false;
+        bucket.push(&run);
+        assert_eq!(bucket.finish().reported_cost_per_merged_pr_usd, None);
+
+        let mut run = sample_run();
+        run.merged_pr_urls = vec![
+            "https://github.com/Tee8z/Order-Up/pull/1".into(),
+            "https://github.com/other/order-up/pull/2".into(),
+            "https://github.com/tee8z/order-up/pull/0".into(),
+        ];
+        bucket.push(&run);
+        run.merged_pr_urls = vec!["https://github.com/tee8z/order-up/pull/1".into()];
+        bucket.push(&run);
+        run.stage = "cancelled".into();
+        run.merged_pr_urls = vec!["https://github.com/tee8z/order-up/pull/2".into()];
+        bucket.push(&run);
+        let metrics = bucket.finish();
+        assert_eq!(metrics.merged_prs, 1);
+        assert_eq!(metrics.runs_with_reported_cost, 3);
+        assert_eq!(metrics.reported_cost_per_merged_pr_usd, Some(1.5));
+
+        run.stage = "merged".into();
+        run.total_cost_usd = 0.0;
+        let mut unpriced = VerifiedAutonomyAccumulator::default();
+        unpriced.push(&run);
+        assert_eq!(unpriced.finish().reported_cost_per_merged_pr_usd, None);
+        bucket.push(&run);
+        assert_eq!(bucket.finish().reported_cost_per_merged_pr_usd, Some(0.75));
+        assert_eq!(bucket.finish().runs_with_reported_cost, 3);
+    }
+
+    #[test]
+    fn older_autonomy_reports_have_no_reported_pr_cost() {
+        let mut json = serde_json::to_value(VerifiedAutonomyMetrics::default()).unwrap();
+        for field in [
+            "merged_prs",
+            "runs_with_reported_cost",
+            "reported_cost_per_merged_pr_usd",
+        ] {
+            json.as_object_mut().unwrap().remove(field);
+        }
+        let metrics: VerifiedAutonomyMetrics = serde_json::from_value(json).unwrap();
+        assert_eq!(metrics, VerifiedAutonomyMetrics::default());
     }
 
     #[test]
