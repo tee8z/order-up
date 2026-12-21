@@ -33,7 +33,7 @@ use crate::config::AgentPolicy;
 use crate::fanout::{run_fanout_with_control, FanoutControl, FanoutUnit, UnitOutcome};
 use crate::pipeline::review_prompt;
 
-const EVAL_TEARDOWN_GRACE: Duration = Duration::from_secs(45);
+pub(crate) const EVAL_TEARDOWN_GRACE: Duration = Duration::from_secs(45);
 const CORPUS: &str = include_str!("reviewer-eval.toml");
 const USAGE: &str = "Usage: order-up review-eval BASE_PROVIDER BASE_MODEL CHALLENGER_PROVIDER CHALLENGER_MODEL [--faults[=v1|v2]] [--repeats N] [--case ID] [--challenger-instructions FILE] [--db PATH] [--no-save]\n       order-up review-eval --list [--faults[=v1|v2]]\n--faults selects v1. Use --faults=v2 for the second suite. Each --case ID selects both the control and the planted fault in a fault suite.";
 
