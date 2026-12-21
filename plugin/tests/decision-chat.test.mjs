@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -557,6 +557,14 @@ test("the Paseo question is posted once, and only an explicit user decision reso
 
 test("topics share a hidden workspace but keep separate evidence and agent pointers", async (t) => {
   const home = await privateHome(t);
+  const originalMcp = process.env.ORDER_UP_LIFIC_MCP;
+  const stubMcp = join(home, "order-up-lific-mcp");
+  await writeFile(stubMcp, "#!/bin/sh\n", { mode: 0o755 });
+  process.env.ORDER_UP_LIFIC_MCP = stubMcp;
+  t.after(() => {
+    if (originalMcp === undefined) delete process.env.ORDER_UP_LIFIC_MCP;
+    else process.env.ORDER_UP_LIFIC_MCP = originalMcp;
+  });
   const { discuss } = await import("../server/decisions.ts");
   const plan = "PLAN-1";
   const nodes = ["one", "two"].map(key => ({
@@ -589,4 +597,51 @@ test("topics share a hidden workspace but keep separate evidence and agent point
   assert.equal(created.length, 2);
   assert.equal(created[0].cwd, created[1].cwd);
   assert.notEqual(created[0].idempotencyKey, created[1].idempotencyKey);
+});
+
+test("decision provider and lific MCP command honor override, system helpers, then executable absolute PATH", async (t) => {
+  const { resolveDecisionProvider } = await import("../server/decision-chat.ts");
+  const { resolveLificMcpCommand } = await import("../server/decisions.ts");
+  assert.equal(
+    resolveDecisionProvider({ ORDER_UP_DECISION_PROVIDER: "anthropic/claude-sonnet-4-5" }),
+    "anthropic/claude-sonnet-4-5",
+  );
+  assert.equal(
+    resolveDecisionProvider({ ORDER_UP_TOPIC_PROVIDER: "codex/gpt-6.3-astra" }),
+    "codex/gpt-6.3-astra",
+  );
+  assert.equal(resolveDecisionProvider({}), "codex/gpt-6.2-sol");
+
+  const root = await mkdtemp(join(tmpdir(), "order-up-mcp-bin-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sysDir = join(root, "sys");
+  const badDir = join(root, "bad");
+  const shadowDir = join(root, "shadow");
+  await mkdir(sysDir);
+  await mkdir(badDir);
+  await mkdir(shadowDir);
+  await mkdir(join(badDir, "order-up-lific-mcp"));
+  await writeFile(join(badDir, "lab-lific-mcp"), "#!/bin/sh\n", { mode: 0o644 });
+  const shadowBin = join(shadowDir, "order-up-lific-mcp");
+  await writeFile(shadowBin, "#!/bin/sh\n", { mode: 0o755 });
+  const systemBin = join(sysDir, "lab-lific-mcp");
+  await writeFile(systemBin, "#!/bin/sh\n", { mode: 0o755 });
+
+  assert.equal(
+    resolveLificMcpCommand({ ORDER_UP_LIFIC_MCP: "/custom/mcp" }, [sysDir]),
+    "/custom/mcp",
+  );
+  assert.equal(
+    resolveLificMcpCommand({ PATH: `${shadowDir}:${badDir}` }, [sysDir]),
+    systemBin,
+  );
+  assert.equal(
+    resolveLificMcpCommand({ PATH: `relative/bin:${badDir}:${shadowDir}` }, []),
+    shadowBin,
+  );
+  // Rejects when only non-executable, directory, or relative candidates exist.
+  assert.throws(
+    () => resolveLificMcpCommand({ PATH: `relative/bin:${badDir}` }, []),
+    /Lific MCP helper not found/,
+  );
 });
