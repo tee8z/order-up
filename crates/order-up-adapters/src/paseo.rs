@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use order_up_core::assumptions::{parse_assumptions, Assumption, MAX_ASSUMPTIONS};
 use order_up_core::model::REVIEW_INTERRUPTED;
+use order_up_core::usage::{EfficiencyCategory, EfficiencyImpact, EfficiencyRating};
 pub use order_up_core::usage::{SessionChurnStats, SessionUsage};
-use order_up_core::usage::{EFFICIENCY_CATEGORIES, EFFICIENCY_IMPACTS, EFFICIENCY_RATINGS};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -498,10 +498,10 @@ pub struct BrowserCriterionVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EfficiencySuggestion {
-    pub category: String,
+    pub category: EfficiencyCategory,
     pub target: String,
     pub summary: String,
-    pub estimated_impact: String,
+    pub estimated_impact: EfficiencyImpact,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_ref: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -512,7 +512,7 @@ pub struct EfficiencySuggestion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewEfficiency {
-    pub rating: String,
+    pub rating: EfficiencyRating,
     pub summary: String,
     pub suggestions: Vec<EfficiencySuggestion>,
 }
@@ -674,10 +674,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 
 fn parse_advisory_efficiency(raw: &Value) -> Option<ReviewEfficiency> {
     let obj = raw.as_object()?;
-    let rating = obj.get("rating").and_then(Value::as_str)?.trim();
-    if !EFFICIENCY_RATINGS.contains(&rating) {
-        return None;
-    }
+    let rating = EfficiencyRating::parse(obj.get("rating").and_then(Value::as_str)?)?;
     let summary = obj
         .get("summary")
         .and_then(Value::as_str)
@@ -693,23 +690,20 @@ fn parse_advisory_efficiency(raw: &Value) -> Option<ReviewEfficiency> {
             let Some(s_obj) = item.as_object() else {
                 continue;
             };
-            let Some(category) = s_obj.get("category").and_then(Value::as_str).map(str::trim)
+            let Some(category) = s_obj
+                .get("category")
+                .and_then(Value::as_str)
+                .and_then(EfficiencyCategory::parse)
             else {
                 continue;
             };
-            if !EFFICIENCY_CATEGORIES.contains(&category) {
-                continue;
-            }
             let Some(impact) = s_obj
                 .get("estimated_impact")
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .and_then(EfficiencyImpact::parse)
             else {
                 continue;
             };
-            if !EFFICIENCY_IMPACTS.contains(&impact) {
-                continue;
-            }
             let target = s_obj
                 .get("target")
                 .and_then(Value::as_str)
@@ -733,10 +727,10 @@ fn parse_advisory_efficiency(raw: &Value) -> Option<ReviewEfficiency> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             suggestions.push(EfficiencySuggestion {
-                category: category.to_owned(),
+                category,
                 target,
                 summary: sug_summary,
-                estimated_impact: impact.to_owned(),
+                estimated_impact: impact,
                 rule_ref,
                 deterministic_check_candidate,
             });
@@ -744,7 +738,7 @@ fn parse_advisory_efficiency(raw: &Value) -> Option<ReviewEfficiency> {
     }
 
     Some(ReviewEfficiency {
-        rating: rating.to_owned(),
+        rating,
         summary,
         suggestions,
     })

@@ -5110,9 +5110,7 @@ impl Controller {
             expected_rev,
             actor,
             reason,
-            kind,
-            title,
-            description,
+            mode,
         } = req;
         let order_id = order_id.as_str();
         let reason = reason.as_str();
@@ -5142,54 +5140,58 @@ impl Controller {
             .find(|p| p.identifier == parent_prefix)
             .ok_or_else(|| anyhow!("Tracker project `{parent_prefix}` is unavailable"))?;
 
-        let (split_kind, split_title, split_desc, existing_ident) = if let (Some(k), Some(t)) =
-            (kind, title)
-        {
-            let begin_req = order_up_db::BeginSplitRequest {
-                order_id: order_id.to_owned(),
-                expected_rev,
-                kind: k.clone(),
-                title: t.clone(),
-                description: description.clone(),
-                project_id: project.id,
-                parent_identifier: parent_identifier.clone(),
-                reason: reason.to_owned(),
-                actor: actor.clone(),
-            };
-            let begin_rcpt =
-                crate::retry_idempotent_write(|| self.deps.db.begin_split(begin_req.clone()))
-                    .await?;
-            if begin_rcpt.state != sole_writer::durable::State::Succeeded {
-                bail!(
-                    "Could not start split: {}",
-                    begin_rcpt.error_code.as_deref().unwrap_or("refused")
-                );
-            }
+        let (split_kind, split_title, split_desc, existing_ident) = match mode {
+            SplitExecutionMode::Start(StartSplit {
+                kind: k,
+                title: t,
+                description,
+            }) => {
+                let begin_req = order_up_db::BeginSplitRequest {
+                    order_id: order_id.to_owned(),
+                    expected_rev,
+                    kind: k.clone(),
+                    title: t.clone(),
+                    description: description.clone(),
+                    project_id: project.id,
+                    parent_identifier: parent_identifier.clone(),
+                    reason: reason.to_owned(),
+                    actor: actor.clone(),
+                };
+                let begin_rcpt =
+                    crate::retry_idempotent_write(|| self.deps.db.begin_split(begin_req.clone()))
+                        .await?;
+                if begin_rcpt.state != sole_writer::durable::State::Succeeded {
+                    bail!(
+                        "Could not start split: {}",
+                        begin_rcpt.error_code.as_deref().unwrap_or("refused")
+                    );
+                }
 
-            // Re-read receipt to preserve the canonical formatted description and
-            // check whether the tracker issue was already created on a prior attempt.
-            let receipt = self
-                .deps
-                .db
-                .read_handle()
-                .order_splits(order_id)
-                .await?
-                .into_iter()
-                .find(|r| r.rev == expected_rev);
-            let desc = receipt
-                .as_ref()
-                .and_then(|r| r.identity.get("description"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or(description);
-            let ident = receipt.and_then(|r| r.identifier);
-            (k, t, desc, ident)
-        } else {
-            // Retry of an existing pending split: do NOT re-submit `begin_split`
-            // under the same deterministic operation ID, since the retry request
-            // carries a fresh reason/actor and no description, which would conflict
-            // with the original `write_operation_receipts` payload hash.
-            let stored = detail
+                // Re-read receipt to preserve the canonical formatted description and
+                // check whether the tracker issue was already created on a prior attempt.
+                let receipt = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .order_splits(order_id)
+                    .await?
+                    .into_iter()
+                    .find(|r| r.rev == expected_rev);
+                let desc = receipt
+                    .as_ref()
+                    .and_then(|r| r.identity.get("description"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or(description);
+                let ident = receipt.and_then(|r| r.identifier);
+                (k, t, desc, ident)
+            }
+            SplitExecutionMode::Retry => {
+                // Retry of an existing pending split: do NOT re-submit `begin_split`
+                // under the same deterministic operation ID, since the retry request
+                // carries a fresh reason/actor and no description, which would conflict
+                // with the original `write_operation_receipts` payload hash.
+                let stored = detail
                     .splits
                     .iter()
                     .find(|s| s.rev == expected_rev && s.retry)
@@ -5198,38 +5200,39 @@ impl Controller {
                             "No split of revision {expected_rev} is waiting or refused. Reload the order."
                         )
                     })?;
-            let raw_receipt = self
-                .deps
-                .db
-                .read_handle()
-                .order_splits(order_id)
-                .await?
-                .into_iter()
-                .find(|r| r.rev == expected_rev)
-                .ok_or_else(|| {
-                    anyhow!("Stored split receipt for revision {expected_rev} not found")
-                })?;
-            let k = raw_receipt
-                .identity
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| stored.kind.clone())
-                .ok_or_else(|| anyhow!("Stored split receipt missing kind"))?;
-            let t = raw_receipt
-                .identity
-                .get("title")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| stored.title.clone())
-                .ok_or_else(|| anyhow!("Stored split receipt missing title"))?;
-            let desc = raw_receipt
-                .identity
-                .get("description")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let ident = raw_receipt.identifier.or_else(|| stored.issue.clone());
-            (k, t, desc, ident)
+                let raw_receipt = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .order_splits(order_id)
+                    .await?
+                    .into_iter()
+                    .find(|r| r.rev == expected_rev)
+                    .ok_or_else(|| {
+                        anyhow!("Stored split receipt for revision {expected_rev} not found")
+                    })?;
+                let k = raw_receipt
+                    .identity
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| stored.kind.clone())
+                    .ok_or_else(|| anyhow!("Stored split receipt missing kind"))?;
+                let t = raw_receipt
+                    .identity
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| stored.title.clone())
+                    .ok_or_else(|| anyhow!("Stored split receipt missing title"))?;
+                let desc = raw_receipt
+                    .identity
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let ident = raw_receipt.identifier.or_else(|| stored.issue.clone());
+                (k, t, desc, ident)
+            }
         };
 
         let (child_issue_id, child_identifier) = if let Some(ident) = existing_ident {
@@ -8314,15 +8317,56 @@ impl Controller {
     }
 }
 
+/// Concrete parameters required to initiate a new order split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSplit {
+    pub kind: String,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+impl StartSplit {
+    pub fn new(
+        kind: impl Into<String>,
+        title: impl Into<String>,
+        description: Option<String>,
+    ) -> Result<Self> {
+        let kind = kind.into();
+        let title = title.into();
+        if kind.trim().is_empty() {
+            bail!("Split kind must not be empty");
+        }
+        if title.trim().is_empty() {
+            bail!("Split title must not be empty");
+        }
+        Ok(Self {
+            kind,
+            title,
+            description,
+        })
+    }
+}
+
+/// Whether [`Controller::execute_split`] starts a new split or retries an existing pending one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitExecutionMode {
+    Start(StartSplit),
+    Retry,
+}
+
+impl SplitExecutionMode {
+    pub fn is_retry(&self) -> bool {
+        matches!(self, Self::Retry)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecuteSplitRequest {
     pub order_id: String,
     pub expected_rev: i64,
     pub actor: order_up_core::Actor,
     pub reason: String,
-    pub kind: Option<String>,
-    pub title: Option<String>,
-    pub description: Option<String>,
+    pub mode: SplitExecutionMode,
 }
 
 #[derive(Debug, Clone)]
@@ -8867,5 +8911,24 @@ mod paseo_selector_tests {
         let msg = format_cluster_wait_summary(&view, &view.verdict);
         assert!(msg.contains("capacity unknown"), "{msg}");
         assert!(msg.contains("Kubernetes API unreachable"), "{msg}");
+    }
+
+    #[test]
+    fn split_execution_mode_validates_start_split_and_distinguishes_retry() {
+        use super::{SplitExecutionMode, StartSplit};
+
+        let valid = StartSplit::new("repair", "Follow-up fix", Some("details".into())).unwrap();
+        assert_eq!(valid.kind, "repair");
+        assert_eq!(valid.title, "Follow-up fix");
+        assert_eq!(valid.description.as_deref(), Some("details"));
+
+        assert!(StartSplit::new("", "Title", None).is_err());
+        assert!(StartSplit::new("   ", "Title", None).is_err());
+        assert!(StartSplit::new("repair", "", None).is_err());
+        assert!(StartSplit::new("repair", "   ", None).is_err());
+
+        let start_mode = SplitExecutionMode::Start(valid);
+        assert!(!start_mode.is_retry());
+        assert!(SplitExecutionMode::Retry.is_retry());
     }
 }

@@ -11,8 +11,9 @@ use order_up_gate::history::{
     shlex_quote,
 };
 use order_up_gate::slots::{
-    DEFAULT_UNMEASURED_MEMORY_GB, HostMemory, MAX_SHARDS, OS_FLOOR_GB, StageContract, conflicts,
-    fnmatchcase, gate_admission, reserved_gb, shape_request, validate_policy,
+    DEFAULT_UNMEASURED_MEMORY_GB, HostMemory, MAX_SHARDS, OS_FLOOR_GB, RequestedLane,
+    StageContract, conflicts, fnmatchcase, gate_admission, reserved_gb, shape_request,
+    validate_policy,
 };
 use order_up_gate::watchdog::{
     HungTestDetector, MAX_TIMEOUT_SECONDS, format_duration, parse_duration_seconds,
@@ -224,7 +225,8 @@ proptest! {
             ..Default::default()
         };
         let pool = total_mem.saturating_sub(OS_FLOOR_GB).max(1);
-        let res = gate_admission(&stage, ordinary, background, Some((cores, total_mem)), &[]);
+        let requested_lane = RequestedLane::from_cli_flags(!ordinary, background);
+        let res = gate_admission(&stage, requested_lane, Some((cores, total_mem)), &[]);
         if background && req_mem.is_none() {
             prop_assert!(res.is_err());
             return Ok(());

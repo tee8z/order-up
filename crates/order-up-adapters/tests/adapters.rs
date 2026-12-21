@@ -1294,7 +1294,7 @@ fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
     let (parsed, decision) = evaluate_verdict(&wasteful_pass, &[]).unwrap();
     assert_eq!(decision, "pass");
     let eff = parsed.efficiency.expect("efficiency parsed");
-    assert_eq!(eff.rating, "wasteful");
+    assert_eq!(eff.rating, order_up_core::usage::EfficiencyRating::Wasteful);
     assert_eq!(
         eff.summary,
         "Coder re-read pipeline.rs four times and ran full workspace tests before cargo check."
@@ -1356,7 +1356,10 @@ fn paseo_verdict_advisory_efficiency_is_non_blocking_and_matches_schema_file() {
         .expect("sanitized efficiency retained");
     assert_eq!(eff_mixed.summary.chars().count(), 600);
     assert_eq!(eff_mixed.suggestions.len(), 1);
-    assert_eq!(eff_mixed.suggestions[0].category, "prompt");
+    assert_eq!(
+        eff_mixed.suggestions[0].category,
+        order_up_core::usage::EfficiencyCategory::Prompt
+    );
     assert_eq!(eff_mixed.suggestions[0].summary.chars().count(), 500);
 }
 

@@ -9,32 +9,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use order_up_core::land_queue::{LandQueueState, SpeculativeLaneState};
+use order_up_core::model::RunStage;
 use sole_writer::ReadOnlyDatabase;
 use sqlx::Row;
-
-// Matches order_up_db::controller_store::EXECUTING_STAGES + "claiming": stages where
-// restarting order-up-server would interrupt active work. Parked runs ("needs_you")
-// and terminal runs do not block a deploy.
-const BUSY_STAGES: &[&str] = &[
-    "claiming",
-    "preparing",
-    "coding",
-    "packaging",
-    "checking",
-    "reviewing",
-    "publishing",
-];
-
-// Active Land Queue states where order-up-server owns an in-flight rebase,
-// local verification, or GitHub merge operation. Parked/waiting states
-// ("queued", "blocked", "waiting_checks") and terminal states ("merged",
-// "dequeued", "cancelled") are durable in SQLite and do not block a deploy.
-const BUSY_LAND_QUEUE_STATES: &[&str] = &["rebasing", "verifying", "merging"];
-
-// Active speculative verification lane state where a background lane task is
-// currently running. "passed" lanes are persisted in SQLite waiting for
-// promotion, and "failed"/"invalidated"/"promoted" are terminal.
-const BUSY_SPECULATIVE_LANE_STATES: &[&str] = &["verifying"];
 
 /// Ensure systemd `--user` calls have `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`.
 pub fn user_systemd_env(base: &HashMap<String, String>) -> HashMap<String, String> {
@@ -162,7 +140,7 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
                 for row in rows {
                     let id: String = row.try_get(0)?;
                     let stage: String = row.try_get(1)?;
-                    if BUSY_STAGES.contains(&stage.as_str()) {
+                    if RunStage::parse(&stage).is_some_and(RunStage::blocks_deploy) {
                         busy.push(id);
                     }
                 }
@@ -172,9 +150,12 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
                 let rows = sqlx::query(
                     "SELECT id, repository, pr_number, state \
                      FROM land_queue \
-                     WHERE state IN ('rebasing', 'verifying', 'merging') \
+                     WHERE state IN (?, ?, ?) \
                      ORDER BY id ASC",
                 )
+                .bind(LandQueueState::Rebasing.as_str())
+                .bind(LandQueueState::Verifying.as_str())
+                .bind(LandQueueState::Merging.as_str())
                 .fetch_all(&mut *tx)
                 .await
                 .context("query active land_queue entries")?;
@@ -183,8 +164,13 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
                     let repo: String = row.try_get(1)?;
                     let pr_number: i64 = row.try_get(2)?;
                     let state: String = row.try_get(3)?;
-                    if BUSY_LAND_QUEUE_STATES.contains(&state.as_str()) {
-                        busy.push(format!("land-queue:{id}({repo}#{pr_number}:{state})"));
+                    if let Some(parsed) =
+                        LandQueueState::parse(&state).filter(|s| s.blocks_deploy())
+                    {
+                        busy.push(format!(
+                            "land-queue:{id}({repo}#{pr_number}:{})",
+                            parsed.as_str()
+                        ));
                     }
                 }
             }
@@ -193,9 +179,10 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
                 let rows = sqlx::query(
                     "SELECT id, repository, pr_number, lane_index, state \
                      FROM land_speculative_lanes \
-                     WHERE state = 'verifying' \
+                     WHERE state = ? \
                      ORDER BY id ASC",
                 )
+                .bind(SpeculativeLaneState::Verifying.as_str())
                 .fetch_all(&mut *tx)
                 .await
                 .context("query active land_speculative_lanes")?;
@@ -205,9 +192,12 @@ pub async fn query_busy_runs(db_path: &Path) -> Result<Vec<String>> {
                     let pr_number: i64 = row.try_get(2)?;
                     let lane_index: i64 = row.try_get(3)?;
                     let state: String = row.try_get(4)?;
-                    if BUSY_SPECULATIVE_LANE_STATES.contains(&state.as_str()) {
+                    if let Some(parsed) =
+                        SpeculativeLaneState::parse(&state).filter(|s| s.blocks_deploy())
+                    {
                         busy.push(format!(
-                            "speculative-lane:{id}({repo}#{pr_number}:lane{lane_index}:{state})"
+                            "speculative-lane:{id}({repo}#{pr_number}:lane{lane_index}:{})",
+                            parsed.as_str()
                         ));
                     }
                 }

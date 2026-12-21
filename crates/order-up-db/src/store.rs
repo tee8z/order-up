@@ -17,13 +17,16 @@ use order_up_core::delivery::{
 use order_up_core::flow_map::{CheckingRun, LatestEvent};
 use order_up_core::kinds::{KindChoice, KindDefinition, KindVersionRecord, RouteEntry};
 pub use order_up_core::lessons::{
-    build_consolidation_brief, ConsolidationBrief, RepeatRuleStat, WorkLesson, WorkLessonSummary,
+    build_consolidation_brief, ConsolidationBrief, LessonExplicitness, LessonScope,
+    LessonSourceKind, RepeatRuleStat, WorkLesson, WorkLessonSummary,
 };
 use order_up_core::model::{
     AmendmentRow, DeliveryEventRow, EvidenceRow, ObservedDeployment, OfferRow, OrderIssue,
     OrderRecord, OrderState, OrderSummary, RunRow, RunTransitionRow, SplitReceiptRow,
     VerifierVerdict, WorkingAgent, SPLIT_WAITING,
 };
+use order_up_core::test_health::TestOutcome;
+use order_up_core::usage::EfficiencyRating;
 use order_up_core::workstreams::TransitionStep;
 use order_up_core::{OrderUpError, Result};
 
@@ -164,6 +167,9 @@ impl OrderUpReadStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.try_get("id").map_err(db_err)?;
+            let state_raw: String = row.try_get("state").map_err(db_err)?;
+            let state = OrderState::parse(&state_raw)
+                .ok_or_else(|| data_err("orders.state", format!("unknown state `{state_raw}`")))?;
             let issues = self.order_issues(conn, &id).await?;
             out.push(OrderSummary {
                 id,
@@ -171,7 +177,7 @@ impl OrderUpReadStore {
                 kind_version: row.try_get("kind_version").map_err(db_err)?,
                 target_id: row.try_get("target_id").map_err(db_err)?,
                 title: row.try_get("title").map_err(db_err)?,
-                state: row.try_get("state").map_err(db_err)?,
+                state,
                 route_rev: row.try_get("route_rev").map_err(db_err)?,
                 split_from: row.try_get("split_from").map_err(db_err)?,
                 created: row.try_get("created").map_err(db_err)?,
@@ -202,6 +208,9 @@ impl OrderUpReadStore {
         let inputs_raw: String = row.try_get("inputs").map_err(db_err)?;
         let inputs: Vec<String> =
             serde_json::from_str(&inputs_raw).map_err(|e| data_err("orders.inputs", e))?;
+        let state_raw: String = row.try_get("state").map_err(db_err)?;
+        let state = OrderState::parse(&state_raw)
+            .ok_or_else(|| data_err("orders.state", format!("unknown state `{state_raw}`")))?;
         let issues = self.order_issues(conn, order_id).await?;
 
         Ok(Some(OrderRecord {
@@ -212,7 +221,7 @@ impl OrderUpReadStore {
             inputs,
             target_id: row.try_get("target_id").map_err(db_err)?,
             title: row.try_get("title").map_err(db_err)?,
-            state: row.try_get("state").map_err(db_err)?,
+            state,
             route_rev: row.try_get("route_rev").map_err(db_err)?,
             split_from: row.try_get("split_from").map_err(db_err)?,
             created: row.try_get("created").map_err(db_err)?,
@@ -1818,11 +1827,15 @@ impl OrderUpReadStore {
         };
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let outcome_raw: String = r.try_get("outcome").map_err(db_err)?;
+            let outcome = TestOutcome::parse(&outcome_raw).ok_or_else(|| {
+                OrderUpError::InvalidData(format!("Unknown stored test outcome: {outcome_raw}"))
+            })?;
             out.push(order_up_core::test_health::TestOutcomeObservation {
                 repository: r.try_get("repository").map_err(db_err)?,
                 test_name: r.try_get("test_name").map_err(db_err)?,
                 source: r.try_get("source").map_err(db_err)?,
-                outcome: r.try_get("outcome").map_err(db_err)?,
+                outcome,
                 head: r.try_get("head").map_err(db_err)?,
                 branch: r.try_get("branch").map_err(db_err)?,
                 run_id: r.try_get("run_id").map_err(db_err)?,
@@ -2771,7 +2784,13 @@ impl OrderUpReadStore {
         .map_err(db_err)?;
         let mut by_rating = BTreeMap::new();
         for r in rating_rows {
-            let rating: String = r.try_get("efficiency_rating").map_err(db_err)?;
+            let rating_raw: String = r.try_get("efficiency_rating").map_err(db_err)?;
+            let rating = EfficiencyRating::parse(&rating_raw).ok_or_else(|| {
+                data_err(
+                    "session_usage.efficiency_rating",
+                    format!("unknown efficiency_rating `{rating_raw}`"),
+                )
+            })?;
             let cnt: i64 = r.try_get("cnt").map_err(db_err)?;
             by_rating.insert(rating, cnt.max(0) as u64);
         }
@@ -2903,6 +2922,18 @@ fn session_usage_from_row(
 ) -> Result<order_up_core::usage::SessionUsageRecord> {
     let cost_raw: f64 = r.try_get("cost_usd").map_err(db_err)?;
     let duration: Option<i64> = r.try_get("duration_secs").map_err(db_err)?;
+    let efficiency_rating = match r
+        .try_get::<Option<String>, _>("efficiency_rating")
+        .map_err(db_err)?
+    {
+        Some(raw) => Some(EfficiencyRating::parse(&raw).ok_or_else(|| {
+            data_err(
+                "session_usage.efficiency_rating",
+                format!("unknown efficiency_rating `{raw}`"),
+            )
+        })?),
+        None => None,
+    };
     Ok(order_up_core::usage::SessionUsageRecord {
         id: r.try_get("id").map_err(db_err)?,
         target_id: r.try_get("target_id").map_err(db_err)?,
@@ -2934,7 +2965,7 @@ fn session_usage_from_row(
         files_changed: r.try_get::<i64, _>("files_changed").map_err(db_err)?.max(0) as u64,
         insertions: r.try_get::<i64, _>("insertions").map_err(db_err)?.max(0) as u64,
         deletions: r.try_get::<i64, _>("deletions").map_err(db_err)?.max(0) as u64,
-        efficiency_rating: r.try_get("efficiency_rating").map_err(db_err)?,
+        efficiency_rating,
         efficiency_suggestions: r
             .try_get::<i64, _>("efficiency_suggestions")
             .map_err(db_err)?
@@ -2946,6 +2977,23 @@ fn session_usage_from_row(
 fn work_lesson_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<WorkLesson> {
     let repeat_raw: i64 = r.try_get("repeat_violation").map_err(db_err)?;
     let det_raw: i64 = r.try_get("deterministic_check_candidate").map_err(db_err)?;
+    let source_kind_raw: String = r.try_get("source_kind").map_err(db_err)?;
+    let source_kind = LessonSourceKind::parse(&source_kind_raw).ok_or_else(|| {
+        data_err(
+            "work_lessons.source_kind",
+            format!("unknown source_kind `{source_kind_raw}`"),
+        )
+    })?;
+    let explicitness_raw: String = r.try_get("explicitness").map_err(db_err)?;
+    let explicitness = LessonExplicitness::parse(&explicitness_raw).ok_or_else(|| {
+        data_err(
+            "work_lessons.explicitness",
+            format!("unknown explicitness `{explicitness_raw}`"),
+        )
+    })?;
+    let scope_raw: String = r.try_get("scope").map_err(db_err)?;
+    let scope = LessonScope::parse(&scope_raw)
+        .ok_or_else(|| data_err("work_lessons.scope", format!("unknown scope `{scope_raw}`")))?;
     Ok(WorkLesson {
         id: r.try_get("id").map_err(db_err)?,
         target_id: r.try_get("target_id").map_err(db_err)?,
@@ -2953,9 +3001,9 @@ fn work_lesson_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<WorkLesson> {
         attempt: r.try_get("attempt").map_err(db_err)?,
         issue_ref: r.try_get("issue_ref").map_err(db_err)?,
         pr_url: r.try_get("pr_url").map_err(db_err)?,
-        source_kind: r.try_get("source_kind").map_err(db_err)?,
-        explicitness: r.try_get("explicitness").map_err(db_err)?,
-        scope: r.try_get("scope").map_err(db_err)?,
+        source_kind,
+        explicitness,
+        scope,
         rule_ref: r.try_get("rule_ref").map_err(db_err)?,
         repeat_violation: repeat_raw != 0,
         deterministic_check_candidate: det_raw != 0,

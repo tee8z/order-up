@@ -873,7 +873,7 @@ fn render_self_correction_and_schedule(
                                     tr {
                                         td { (ref_badge(&l.target_id)) }
                                         td {
-                                            (signal_chip(Tone::Moving, &l.source_kind))
+                                            (signal_chip(Tone::Moving, l.source_kind.as_str()))
                                             @if l.repeat_violation { " " (signal_chip(Tone::Stopped, "repeat")) }
                                             @if l.deterministic_check_candidate { " " (signal_chip(Tone::Decision, "deterministic")) }
                                             @if l.consolidated_at.is_some() { " " (signal_chip(Tone::Done, "consolidated")) }
@@ -1240,9 +1240,9 @@ mod tests {
             attempt: Some(1),
             issue_ref: None,
             pr_url: None,
-            source_kind: "review_finding".into(),
-            explicitness: "observed".into(),
-            scope: "repo".into(),
+            source_kind: order_up_core::lessons::LessonSourceKind::ReviewFinding,
+            explicitness: order_up_core::lessons::LessonExplicitness::Observed,
+            scope: order_up_core::lessons::LessonScope::Repo,
             rule_ref: Some("avoid-unwrap".into()),
             repeat_violation: true,
             deterministic_check_candidate: true,

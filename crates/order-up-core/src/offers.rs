@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::kinds::{is_core_type, KindVersionRecord, RouteEntry, StationDef};
-use crate::model::{EvidenceRow, OfferRow, OrderRecord};
+use crate::model::{EvidenceRow, OfferRow, OrderRecord, OrderState};
 use crate::stations::{OrderStatus, StationStatus};
 use crate::{OrderUpError, Result};
 
@@ -389,7 +389,7 @@ pub fn describe_open_offer(input: DescribeOfferInput<'_>) -> Option<DescribedOff
         earlier_facts,
     } = input;
     let offer = open_offer?;
-    if order.state != "open" || offer.kind != order.kind {
+    if order.state != OrderState::Open || offer.kind != order.kind {
         return None;
     }
     let Some(target) = target_kind_version else {

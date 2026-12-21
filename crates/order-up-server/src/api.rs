@@ -1558,9 +1558,7 @@ pub async fn order_desk(
                     expected_rev: rev,
                     actor: domain_actor,
                     reason,
-                    kind: None,
-                    title: None,
-                    description: None,
+                    mode: order_up_controller::SplitExecutionMode::Retry,
                 })
                 .await
             {
@@ -1598,15 +1596,23 @@ pub async fn order_desk(
                     .get("description")
                     .and_then(serde_json::Value::as_str)
                     .map(ToOwned::to_owned);
+                let mode = match (kind, title) {
+                    (Some(kind), Some(title)) => order_up_controller::SplitExecutionMode::Start(
+                        order_up_controller::StartSplit {
+                            kind,
+                            title,
+                            description,
+                        },
+                    ),
+                    _ => order_up_controller::SplitExecutionMode::Retry,
+                };
                 return match controller
                     .execute_split(order_up_controller::ExecuteSplitRequest {
                         order_id,
                         expected_rev: rev,
                         actor: domain_actor,
                         reason,
-                        kind,
-                        title,
-                        description,
+                        mode,
                     })
                     .await
                 {
@@ -1862,7 +1868,7 @@ pub async fn tests_health(
                 repository: repo.clone(),
                 test_name: name,
                 source: "lab_gate_hung".to_owned(),
-                outcome: "hung".to_owned(),
+                outcome: order_up_core::test_health::TestOutcome::Hung,
                 head: None,
                 branch: branch.clone(),
                 run_id: ev.order_up_run.clone(),
@@ -1876,7 +1882,7 @@ pub async fn tests_health(
                     repository: repo.clone(),
                     test_name: name,
                     source: "lab_gate_fail".to_owned(),
-                    outcome: "fail".to_owned(),
+                    outcome: order_up_core::test_health::TestOutcome::Fail,
                     head: None,
                     branch: branch.clone(),
                     run_id: ev.order_up_run.clone(),

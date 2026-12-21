@@ -14,7 +14,7 @@ pub enum OrderState {
 
 impl OrderState {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
+        match raw.trim() {
             "open" => Some(Self::Open),
             "done" => Some(Self::Done),
             "cancelled" => Some(Self::Cancelled),
@@ -28,6 +28,144 @@ impl OrderState {
             Self::Done => "done",
             Self::Cancelled => "cancelled",
         }
+    }
+}
+
+impl std::fmt::Display for OrderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle stage of a controller run (`runs.stage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStage {
+    Claiming,
+    Queued,
+    Preparing,
+    Coding,
+    Packaging,
+    VerificationQueued,
+    Checking,
+    ReviewQueued,
+    Reviewing,
+    Ready,
+    PublishQueued,
+    Publishing,
+    PublicationRetry,
+    PublicationAttention,
+    PrOpen,
+    Done,
+    Merged,
+    Closed,
+    Failed,
+    NeedsYou,
+    Interrupted,
+    Cancelled,
+}
+
+impl RunStage {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "claiming" => Some(Self::Claiming),
+            "queued" => Some(Self::Queued),
+            "preparing" => Some(Self::Preparing),
+            "coding" => Some(Self::Coding),
+            "packaging" => Some(Self::Packaging),
+            "verification_queued" => Some(Self::VerificationQueued),
+            "checking" => Some(Self::Checking),
+            "review_queued" => Some(Self::ReviewQueued),
+            "reviewing" => Some(Self::Reviewing),
+            "ready" => Some(Self::Ready),
+            "publish_queued" => Some(Self::PublishQueued),
+            "publishing" => Some(Self::Publishing),
+            "publication_retry" => Some(Self::PublicationRetry),
+            "publication_attention" => Some(Self::PublicationAttention),
+            "pr_open" => Some(Self::PrOpen),
+            "done" => Some(Self::Done),
+            "merged" => Some(Self::Merged),
+            "closed" => Some(Self::Closed),
+            "failed" => Some(Self::Failed),
+            "needs_you" => Some(Self::NeedsYou),
+            "interrupted" => Some(Self::Interrupted),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Claiming => "claiming",
+            Self::Queued => "queued",
+            Self::Preparing => "preparing",
+            Self::Coding => "coding",
+            Self::Packaging => "packaging",
+            Self::VerificationQueued => "verification_queued",
+            Self::Checking => "checking",
+            Self::ReviewQueued => "review_queued",
+            Self::Reviewing => "reviewing",
+            Self::Ready => "ready",
+            Self::PublishQueued => "publish_queued",
+            Self::Publishing => "publishing",
+            Self::PublicationRetry => "publication_retry",
+            Self::PublicationAttention => "publication_attention",
+            Self::PrOpen => "pr_open",
+            Self::Done => "done",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+            Self::NeedsYou => "needs_you",
+            Self::Interrupted => "interrupted",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Stages where restarting `order-up-server` would interrupt active in-flight work.
+    pub fn blocks_deploy(self) -> bool {
+        matches!(
+            self,
+            Self::Claiming
+                | Self::Preparing
+                | Self::Coding
+                | Self::Packaging
+                | Self::Checking
+                | Self::Reviewing
+                | Self::Publishing
+        )
+    }
+
+    /// Executing stages inspected by interrupted-run recovery.
+    pub fn is_executing(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing
+                | Self::Coding
+                | Self::Packaging
+                | Self::Checking
+                | Self::Reviewing
+                | Self::Publishing
+        )
+    }
+
+    /// Terminal stages where a run is no longer advancing.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done
+                | Self::Merged
+                | Self::Closed
+                | Self::Failed
+                | Self::NeedsYou
+                | Self::Interrupted
+                | Self::Cancelled
+        )
+    }
+}
+
+impl std::fmt::Display for RunStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -49,7 +187,7 @@ pub struct OrderRecord {
     pub inputs: Vec<String>,
     pub target_id: String,
     pub title: String,
-    pub state: String,
+    pub state: OrderState,
     pub route_rev: i64,
     pub split_from: Option<String>,
     pub created: String,
@@ -65,7 +203,7 @@ pub struct OrderSummary {
     pub kind_version: i64,
     pub target_id: String,
     pub title: String,
-    pub state: String,
+    pub state: OrderState,
     pub route_rev: i64,
     pub split_from: Option<String>,
     pub created: String,
@@ -256,3 +394,77 @@ pub const SPLIT_WAITING: &[&str] = &["creating", "created", "linked"];
 
 /// Split statuses a user can still retry or abandon (`orders.py::SPLIT_OPEN`).
 pub const SPLIT_OPEN: &[&str] = &["creating", "created", "linked", "rejected"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_state_parses_formats_and_round_trips_json() {
+        for (raw, expected) in [
+            ("open", OrderState::Open),
+            ("done", OrderState::Done),
+            ("cancelled", OrderState::Cancelled),
+        ] {
+            assert_eq!(OrderState::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<OrderState>(&encoded).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(OrderState::parse(""), None);
+        assert_eq!(OrderState::parse("OPEN"), None);
+        assert_eq!(OrderState::parse("closed"), None);
+        assert!(serde_json::from_str::<OrderState>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn run_stage_parses_and_classifies_deploy_blocking_stages() {
+        let blocking = [
+            RunStage::Claiming,
+            RunStage::Preparing,
+            RunStage::Coding,
+            RunStage::Packaging,
+            RunStage::Checking,
+            RunStage::Reviewing,
+            RunStage::Publishing,
+        ];
+        for stage in blocking {
+            assert_eq!(RunStage::parse(stage.as_str()), Some(stage));
+            assert!(stage.blocks_deploy(), "{stage:?} must block deploy");
+            assert!(!stage.is_terminal());
+            let json = serde_json::to_string(&stage).unwrap();
+            assert_eq!(serde_json::from_str::<RunStage>(&json).unwrap(), stage);
+        }
+
+        let non_blocking = [
+            RunStage::Queued,
+            RunStage::VerificationQueued,
+            RunStage::ReviewQueued,
+            RunStage::Ready,
+            RunStage::PublishQueued,
+            RunStage::PublicationRetry,
+            RunStage::PublicationAttention,
+            RunStage::PrOpen,
+            RunStage::Done,
+            RunStage::Merged,
+            RunStage::Closed,
+            RunStage::Failed,
+            RunStage::NeedsYou,
+            RunStage::Interrupted,
+            RunStage::Cancelled,
+        ];
+        for stage in non_blocking {
+            assert_eq!(RunStage::parse(stage.as_str()), Some(stage));
+            assert!(!stage.blocks_deploy(), "{stage:?} must not block deploy");
+        }
+
+        assert_eq!(RunStage::parse(""), None);
+        assert_eq!(RunStage::parse("unknown_stage"), None);
+        assert!(serde_json::from_str::<RunStage>("\"unknown_stage\"").is_err());
+    }
+}

@@ -53,7 +53,7 @@ pub use config::{
 };
 pub use controller::{
     Controller, ControllerDeps, ControllerLock, DreamsTargetSweepOutcome, ExecuteSplitRequest,
-    LaunchEvalRequest, TickReport,
+    LaunchEvalRequest, SplitExecutionMode, StartSplit, TickReport,
 };
 pub use fanout::{
     run_fanout, run_fanout_with_control, FanoutControl, FanoutOutcome, FanoutResult, FanoutUnit,

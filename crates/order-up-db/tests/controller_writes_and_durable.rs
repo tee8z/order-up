@@ -1440,7 +1440,12 @@ async fn session_usage_record_query_summarize_and_metrics_snapshot() {
     assert_eq!(summary.cache_write_tokens, 4_000);
     assert!((summary.cost_usd - 0.43).abs() < 1e-9);
     assert_eq!(summary.efficiency_suggestions, 2);
-    assert_eq!(summary.by_rating.get("moderate"), Some(&1));
+    assert_eq!(
+        summary
+            .by_rating
+            .get(&order_up_core::usage::EfficiencyRating::Moderate),
+        Some(&1)
+    );
 
     let snap = db.read_handle().metrics_snapshot_data().await.unwrap();
     assert_eq!(snap.session_usage.len(), 2);

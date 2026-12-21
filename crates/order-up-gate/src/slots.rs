@@ -13,6 +13,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -1198,16 +1199,60 @@ impl Drop for GateBudgetGuard {
     }
 }
 
+/// Requested admission lane for a `lab-gate` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedLane {
+    Exclusive,
+    Ordinary,
+    Background,
+}
+
+impl RequestedLane {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Ordinary => "ordinary",
+            Self::Background => "background",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exclusive" => Some(Self::Exclusive),
+            "ordinary" => Some(Self::Ordinary),
+            "background" => Some(Self::Background),
+            _ => None,
+        }
+    }
+
+    /// Derive the requested lane from CLI `--exclusive` and `--background` flags.
+    pub fn from_cli_flags(exclusive: bool, background: bool) -> Self {
+        if background {
+            Self::Background
+        } else if exclusive {
+            Self::Exclusive
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+impl std::fmt::Display for RequestedLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Describe a resource request for both wait tickets and active claims.
 ///
-/// Lanes: `background` needs a measured `--memory-gb`; `exclusive` is opt-in
-/// (`ordinary = false`, `stage.exclusive`, or a shardable stage) and claims
-/// the whole host pool; everything else, measured or not, is `ordinary`.
+/// Lanes: `Background` needs a measured `--memory-gb` and cannot be exclusive/shardable;
+/// `Exclusive` (or a shardable/exclusive stage) claims the whole host pool; `Ordinary`
+/// shares the host by live RAM whether measured or unmeasured.
 /// Budgets never exceed the host pool (`MemTotal` minus [`OS_FLOOR_GB`]).
 pub fn gate_admission(
     stage: &StageContract,
-    ordinary: bool,
-    background: bool,
+    requested_lane: RequestedLane,
     resources: Option<(usize, usize)>,
     lock_keys: &[String],
 ) -> Result<Map<String, Value>> {
@@ -1224,18 +1269,20 @@ pub fn gate_admission(
     }
     let cores = cores.max(1);
     let (pool, _) = pool_budget(cores, total, OS_FLOOR_GB);
-    let lane = if background {
-        if memory.is_none() || stage.exclusive || stage.shardable {
-            bail!("Background work requires a measured --memory-gb budget and cannot be exclusive");
+    let lane = match requested_lane {
+        RequestedLane::Background => {
+            if memory.is_none() || stage.exclusive || stage.shardable {
+                bail!(
+                    "Background work requires a measured --memory-gb budget and cannot be exclusive"
+                );
+            }
+            RequestedLane::Background
         }
-        "background"
-    } else if ordinary && !stage.shardable && !stage.exclusive {
-        "ordinary"
-    } else {
-        "exclusive"
+        RequestedLane::Ordinary if !stage.shardable && !stage.exclusive => RequestedLane::Ordinary,
+        RequestedLane::Ordinary | RequestedLane::Exclusive => RequestedLane::Exclusive,
     };
 
-    let (mem, cpu) = if lane == "exclusive" {
+    let (mem, cpu) = if lane == RequestedLane::Exclusive {
         (pool, cores)
     } else {
         let mem = memory.unwrap_or(DEFAULT_UNMEASURED_MEMORY_GB).min(pool);
@@ -1252,7 +1299,7 @@ pub fn gate_admission(
         .collect();
 
     let mut map = Map::new();
-    map.insert("lane".to_string(), Value::String(lane.to_string()));
+    map.insert("lane".to_string(), Value::String(lane.as_str().to_string()));
     map.insert("mem_gb".to_string(), json!(mem));
     map.insert("jobs".to_string(), json!(cpu));
     map.insert("pool_gb".to_string(), json!(pool));
@@ -1508,18 +1555,16 @@ pub fn gate_budget(
     home: &Path,
     stage: &StageContract,
     project: &str,
-    ordinary: bool,
+    requested_lane: RequestedLane,
     resources: Option<HostMemory>,
     request: Option<&Path>,
-    background: bool,
     lock_keys: &[String],
     gate: Option<&Map<String, Value>>,
 ) -> std::result::Result<GateBudgetGuard, AdmitError> {
     let host = resources.unwrap_or_else(HostMemory::read);
     let mut admission = gate_admission(
         stage,
-        ordinary,
-        background,
+        requested_lane,
         Some((host.cores, host.total_gb)),
         lock_keys,
     )
@@ -1797,13 +1842,52 @@ priority = 50
             home,
             stage,
             project,
-            true,
+            RequestedLane::Ordinary,
             Some(host(available_gb)),
             request,
-            false,
             lock_keys,
             None,
         )
+    }
+
+    #[test]
+    fn requested_lane_parses_formats_and_round_trips_json() {
+        for (raw, expected) in [
+            ("exclusive", RequestedLane::Exclusive),
+            ("ordinary", RequestedLane::Ordinary),
+            ("background", RequestedLane::Background),
+        ] {
+            assert_eq!(RequestedLane::parse(raw), Some(expected));
+            assert_eq!(RequestedLane::parse(&raw.to_uppercase()), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<RequestedLane>(&encoded).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(RequestedLane::parse(""), None);
+        assert_eq!(RequestedLane::parse("priority"), None);
+        assert!(serde_json::from_str::<RequestedLane>("\"priority\"").is_err());
+
+        assert_eq!(
+            RequestedLane::from_cli_flags(false, false),
+            RequestedLane::Ordinary
+        );
+        assert_eq!(
+            RequestedLane::from_cli_flags(true, false),
+            RequestedLane::Exclusive
+        );
+        assert_eq!(
+            RequestedLane::from_cli_flags(false, true),
+            RequestedLane::Background
+        );
+        assert_eq!(
+            RequestedLane::from_cli_flags(true, true),
+            RequestedLane::Background
+        );
     }
 
     #[test]
@@ -1825,10 +1909,9 @@ priority = 50
                     tmp.path(),
                     &small,
                     name,
-                    true,
+                    RequestedLane::Ordinary,
                     Some(host(31)),
                     None,
-                    false,
                     &locks(&format!("/wt/{name}")),
                     Some(&gate_fields(
                         &policy,
@@ -1851,10 +1934,9 @@ priority = 50
             tmp.path(),
             &StageContract::default(),
             "campaign",
-            false,
+            RequestedLane::Exclusive,
             Some(host(31)),
             None,
-            false,
             &[],
             Some(&gate_fields(
                 &policy,
@@ -1869,10 +1951,9 @@ priority = 50
             tmp.path(),
             &StageContract::default(),
             "release",
-            false,
+            RequestedLane::Exclusive,
             Some(host(31)),
             Some(rel_ticket.path()),
-            false,
             &[],
             Some(&rel_fields),
         );
@@ -1885,10 +1966,9 @@ priority = 50
             tmp.path(),
             &StageContract::default(),
             "release",
-            false,
+            RequestedLane::Exclusive,
             Some(host(31)),
             Some(rel_ticket.path()),
-            false,
             &[],
             Some(&rel_fields),
         )
@@ -1904,10 +1984,9 @@ priority = 50
                 tmp.path(),
                 &measured(6, 8),
                 project,
-                true,
+                RequestedLane::Background,
                 Some(host(31)),
                 None,
-                true,
                 &locks(worktree),
                 None,
             )
@@ -1929,9 +2008,23 @@ priority = 50
         assert_eq!(sm.shape, (1, 10, 12));
         // Background still needs a measured budget and cannot be exclusive.
         assert!(
-            gate_admission(&StageContract::default(), true, true, Some((24, 31)), &[]).is_err()
+            gate_admission(
+                &StageContract::default(),
+                RequestedLane::Background,
+                Some((24, 31)),
+                &[]
+            )
+            .is_err()
         );
-        assert!(gate_admission(&measured(4, 4), false, true, Some((24, 31)), &[]).is_ok());
+        assert!(
+            gate_admission(
+                &measured(4, 4),
+                RequestedLane::Background,
+                Some((24, 31)),
+                &[]
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2015,8 +2108,7 @@ priority = 50
         .unwrap();
         let older = gate_admission(
             &measured(16, 4),
-            true,
-            false,
+            RequestedLane::Ordinary,
             Some((24, 31)),
             &locks("/wt/old"),
         )
@@ -2024,8 +2116,13 @@ priority = 50
         let _older_ticket = gate_request(tmp.path(), "old", Some(&older), Some(1)).unwrap();
         let younger = |mem: usize, worktree: &str, order: u64, available: usize| {
             let lock_keys = locks(worktree);
-            let adm =
-                gate_admission(&measured(mem, 2), true, false, Some((24, 31)), &lock_keys).unwrap();
+            let adm = gate_admission(
+                &measured(mem, 2),
+                RequestedLane::Ordinary,
+                Some((24, 31)),
+                &lock_keys,
+            )
+            .unwrap();
             let ticket = gate_request(tmp.path(), worktree, Some(&adm), Some(order)).unwrap();
             let res = ordinary_gate(
                 tmp.path(),
@@ -2055,17 +2152,33 @@ priority = 50
 
     #[test]
     fn exclusive_is_opt_in_and_unmeasured_commands_share_the_host() {
-        let unmeasured =
-            gate_admission(&StageContract::default(), true, false, Some((24, 31)), &[]).unwrap();
+        let unmeasured = gate_admission(
+            &StageContract::default(),
+            RequestedLane::Ordinary,
+            Some((24, 31)),
+            &[],
+        )
+        .unwrap();
         assert_eq!(unmeasured["lane"], "ordinary");
         assert_eq!(unmeasured["mem_gb"], DEFAULT_UNMEASURED_MEMORY_GB);
-        let exclusive =
-            gate_admission(&StageContract::default(), false, false, Some((24, 31)), &[]).unwrap();
+        let exclusive = gate_admission(
+            &StageContract::default(),
+            RequestedLane::Exclusive,
+            Some((24, 31)),
+            &[],
+        )
+        .unwrap();
         assert_eq!(exclusive["lane"], "exclusive");
         assert_eq!(exclusive["mem_gb"], 28);
         assert_eq!(exclusive["jobs"], 24);
         // Oversized measured budgets clamp to the host pool instead of upgrading.
-        let big = gate_admission(&measured(64, 64), true, false, Some((24, 31)), &[]).unwrap();
+        let big = gate_admission(
+            &measured(64, 64),
+            RequestedLane::Ordinary,
+            Some((24, 31)),
+            &[],
+        )
+        .unwrap();
         assert_eq!(big["lane"], "ordinary");
         assert_eq!(
             (big["mem_gb"].as_u64(), big["jobs"].as_u64()),
@@ -2078,10 +2191,9 @@ priority = 50
                 tmp.path(),
                 &StageContract::default(),
                 "vm",
-                false,
+                RequestedLane::Exclusive,
                 Some(host(available)),
                 None,
-                false,
                 &locks("/wt/vm"),
                 None,
             )

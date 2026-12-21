@@ -10,7 +10,7 @@ use crate::actor::{permits, CONTROLLER_ACTOR};
 use crate::format_epoch_seconds;
 use crate::kinds::{is_core_type, is_stageful_type, station_type, type_of_stage, RouteEntry};
 use crate::model::{
-    DeliveryEventRow, EvidenceRow, ObservedDeployment, OrderIssue, OrderRecord, RunRow,
+    DeliveryEventRow, EvidenceRow, ObservedDeployment, OrderIssue, OrderRecord, OrderState, RunRow,
     VerifierVerdict,
 };
 
@@ -243,7 +243,7 @@ pub struct OrderHeader {
     pub kind: String,
     #[serde(rename = "kindVersion")]
     pub kind_version: i64,
-    pub state: String,
+    pub state: OrderState,
     pub title: String,
     #[serde(rename = "routeRev")]
     pub route_rev: i64,
@@ -653,7 +653,7 @@ pub fn derive_order_status(input: &OrderDerivationInput) -> OrderStatus {
             id: order.id.clone(),
             kind: order.kind.clone(),
             kind_version: order.kind_version,
-            state: order.state.clone(),
+            state: order.state,
             title: order.title.clone(),
             route_rev: order.route_rev,
             issues: order.issues.clone(),

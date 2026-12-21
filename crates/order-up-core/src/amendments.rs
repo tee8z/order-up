@@ -10,7 +10,7 @@ use crate::actor::{Actor, Decider};
 use crate::kinds::{
     is_core_type, is_stageful_type, station_type, KindVersionRecord, RouteEntry, StationDef,
 };
-use crate::model::{EvidenceRow, OrderRecord};
+use crate::model::{EvidenceRow, OrderRecord, OrderState};
 use crate::offers::{check_flow, fresh_key, proposal_summary, propose_version};
 use crate::stations::{is_stopped_stage, OrderStatus, StationStatus};
 use crate::{OrderUpError, Result};
@@ -227,7 +227,7 @@ pub fn validate_record_station(
     let clean_reason = validate_reason(reason)?;
     let canonical_payload = validate_payload(payload)?;
 
-    if status.order.state != "open" {
+    if status.order.state != OrderState::Open {
         return Err(OrderUpError::InvalidInput(
             "This order is finished; its evidence no longer changes".to_owned(),
         ));
@@ -340,7 +340,7 @@ pub fn check_current_rev(order: &OrderRecord, expected_rev: i64) -> Result<()> {
             "Give the route revision the amendment is based on (expected_rev)".to_owned(),
         ));
     }
-    if order.state != "open" {
+    if order.state != OrderState::Open {
         return Err(OrderUpError::InvalidInput(
             "This order is finished; its route no longer changes".to_owned(),
         ));
