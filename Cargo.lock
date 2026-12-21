@@ -1667,6 +1667,7 @@ dependencies = [
  "order-up-core",
  "order-up-db",
  "order-up-gate",
+ "order-up-policy",
  "proptest",
  "regex",
  "reqwest",
@@ -1774,6 +1775,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "order-up-policy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "order-up-adapters",
+ "order-up-core",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "order-up-server"
 version = "0.1.0"
 dependencies = [
@@ -1815,9 +1834,9 @@ dependencies = [
  "hex",
  "libc",
  "order-up-adapters",
- "order-up-controller",
  "order-up-core",
  "order-up-gate",
+ "order-up-policy",
  "proptest",
  "regex",
  "reqwest",

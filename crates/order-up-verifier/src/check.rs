@@ -17,17 +17,17 @@ use order_up_adapters::command::TokioCommandRunner;
 use order_up_adapters::verifier::{
     is_valid_acceptance_test_name, ACCEPTANCE_TESTS_STAGE_NAME, MAX_ACCEPTANCE_TESTS,
 };
-use order_up_controller::dead_dep_items::{
+use order_up_policy::dead_dep_items::{
     scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git, DeadDependencyItem,
 };
-use order_up_controller::integrity::{
+use order_up_policy::integrity::{
     is_protected_path, parse_git_diff_raw_z, protected_diff_entries_for_target, RawDiffEntry,
 };
-use order_up_controller::scope::{
+use order_up_policy::scope::{
     partition_stages_by_scope, resolve_cargo_workspace, resolve_scope_for_scheduled_trigger,
     resolve_scope_for_stages, ResolvedScope,
 };
-use order_up_controller::stages::{
+use order_up_policy::stages::{
     plan_from_repo_with_fallback, DeadDependencyItemsMode, StagePlan, ALLOWED_PHASE_TIERS,
     LEGACY_MANIFEST, MANIFEST, ORDERUP_MANIFEST,
 };
@@ -1643,12 +1643,10 @@ fn checked_policy_revision<'a>(
 }
 
 fn check_reviewed_diff(entries: &[RawDiffEntry]) -> Result<()> {
-    let regular_edit = |entry: &RawDiffEntry| {
-        entry.old_mode == "100644" && entry.new_mode == "100644" && entry.status == "M"
-    };
     // Check the complete diff before filtering protected paths. Even a
     // documentation edit must land separately from the Nix option change.
-    if matches!(entries, [entry] if entry.path == "nix/options.nix" && regular_edit(entry)) {
+    if matches!(entries, [entry] if entry.path == "nix/options.nix" && entry.is_regular_in_place_edit())
+    {
         return Ok(());
     }
 
@@ -1658,13 +1656,11 @@ fn check_reviewed_diff(entries: &[RawDiffEntry]) -> Result<()> {
         let allowed = match entry.path.as_str() {
             ".order-up.toml" => {
                 manifest_changed = true;
-                regular_edit(entry)
+                entry.is_regular_in_place_edit()
             }
-            "justfile" | "Justfile" => regular_edit(entry),
+            "justfile" | "Justfile" => entry.is_regular_in_place_edit(),
             path => {
-                entry.old_mode == "100644"
-                    && entry.new_mode == "000000"
-                    && entry.status == "D"
+                entry.is_regular_deletion()
                     && path.strip_prefix(".github/workflows/").is_some_and(|file| {
                         !file.contains('/') && (file.ends_with(".yml") || file.ends_with(".yaml"))
                     })

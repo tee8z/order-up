@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use order_up_adapters::command::TokioCommandRunner;
-use order_up_controller::stages::plan_from_repo_with_fallback;
+use order_up_policy::stages::plan_from_repo_with_fallback;
 use regex::Regex;
 use serde_json::Value;
 use uuid::Uuid;

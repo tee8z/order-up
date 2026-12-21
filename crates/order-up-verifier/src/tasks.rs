@@ -10,8 +10,8 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
 use order_up_adapters::verifier::{is_valid_acceptance_test_name, MAX_ACCEPTANCE_TESTS};
-use order_up_controller::integrity::parse_git_diff_raw_z;
-use order_up_controller::stages::{plan_from_repo, plan_from_repo_with_fallback};
+use order_up_policy::integrity::{parse_git_diff_raw_z, GitDiffStatus};
+use order_up_policy::stages::{plan_from_repo, plan_from_repo_with_fallback};
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -1405,11 +1405,11 @@ pub fn apply_regression_test_overlay(
         if !is_regression_test_overlay_path(&entry.path, workspace) {
             continue;
         }
-        if entry.status == "D" {
+        if entry.status == GitDiffStatus::Deleted {
             continue;
         }
         ensure!(
-            entry.new_mode == "100644" || entry.new_mode == "100755",
+            entry.new_mode.is_regular_blob(),
             "Refusing non-regular file mode `{}` in regression test overlay: {}",
             entry.new_mode,
             entry.path

@@ -7,9 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use order_up_controller::stages::{
-    StagePlan, MAX_ENV_MATRIX_CASES, MAX_ENV_VALUE_LEN, TUNABLE_ENV,
-};
+use order_up_policy::stages::{StagePlan, MAX_ENV_MATRIX_CASES, MAX_ENV_VALUE_LEN, TUNABLE_ENV};
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};

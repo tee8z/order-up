@@ -15,8 +15,8 @@ axum.workspace = true
 hex.workspace = true
 libc.workspace = true
 order-up-adapters = { path = "../order-up-adapters" }
-order-up-controller = { path = "../order-up-controller" }
 order-up-core = { path = "../order-up-core" }
+order-up-policy = { path = "../order-up-policy" }
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

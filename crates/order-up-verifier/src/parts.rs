@@ -6,8 +6,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, ensure, Result};
-use order_up_controller::scope::ResolvedScope;
-use order_up_controller::stages::StagePlan;
+use order_up_policy::scope::ResolvedScope;
+use order_up_policy::stages::StagePlan;
 use serde_json::{Map, Value};
 use tempfile::Builder as TempBuilder;
 
