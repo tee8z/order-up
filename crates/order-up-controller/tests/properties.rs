@@ -4,8 +4,8 @@ use proptest::prelude::*;
 
 use order_up_controller::integrity::protected_paths;
 use order_up_controller::stages::{
-    choose_manifest, filter_stages_for_paths, glob_match, parse_manifest, LEGACY_MANIFEST,
-    MANIFEST, ORDERUP_MANIFEST,
+    choose_manifest, glob_match, parse_manifest, stage_matches_paths, LEGACY_MANIFEST, MANIFEST,
+    ORDERUP_MANIFEST,
 };
 use order_up_core::land_queue::{
     bisect_batch, can_carry_forward_review, plan_culprit, plan_land_batch, plan_speculative_train,
@@ -149,7 +149,15 @@ proptest! {
                 serde_json::json!({"name": "Plugin", "trigger": ["verification"], "argv": ["true"], "paths": ["b/**"]}),
             ),
         ];
-        let (selected, skipped) = filter_stages_for_paths(stages.clone(), &changed);
+        let mut selected = Vec::with_capacity(stages.len());
+        let mut skipped = Vec::new();
+        for (key, stage) in stages.clone() {
+            if stage_matches_paths(&stage, &changed) {
+                selected.push((key, stage));
+            } else {
+                skipped.push(key);
+            }
+        }
         prop_assert_eq!(selected.len() + skipped.len(), stages.len());
         // Unscoped stage always runs regardless of changed paths.
         prop_assert!(selected.iter().any(|(k, _)| k == "unscoped"));

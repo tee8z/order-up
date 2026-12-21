@@ -4,6 +4,7 @@ members = [
     "crates/order-up-core",
     "crates/order-up-db",
     "crates/order-up-adapters",
+    "crates/order-up-policy",
     "crates/order-up-controller",
     "crates/order-up-webkit",
     "crates/order-up-server",

@@ -15,11 +15,9 @@ pub mod checkpoints;
 mod cluster_metrics;
 pub mod config;
 pub mod controller;
-pub mod dead_dep_items;
 pub mod delivery_forecasts;
 pub mod fanout;
 pub mod git_queue;
-pub mod integrity;
 pub mod job_events;
 pub mod land_dry_run;
 pub mod land_queue;
@@ -43,8 +41,9 @@ pub mod reviewer_eval;
 pub mod rollout_receipts;
 pub mod sandbox;
 pub mod scope;
-pub mod stages;
 pub mod worktree_hygiene;
+
+pub use order_up_policy::{dead_dep_items, integrity, stages};
 
 pub use advisor::{PlanStep, StepPlan};
 pub use checkpoints::ReplanSummary;

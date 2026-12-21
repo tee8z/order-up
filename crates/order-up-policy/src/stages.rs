@@ -5,6 +5,7 @@
 //! and build-env allow-lists, and computes the exact SHA-256 policy hash.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -80,7 +81,8 @@ const ALLOWED_VIRTUAL_SCOPE_KEYS: &[&str] = &[
     "crap_scope",
 ];
 
-pub const ALLOWED_TRIGGERS: &[&str] = &[
+#[cfg(test)]
+const ALLOWED_TRIGGERS: &[&str] = &[
     "quick",
     "verification",
     "on-demand",
@@ -180,6 +182,231 @@ impl DeadDependencyItemsMode {
     }
 }
 
+impl fmt::Display for DeadDependencyItemsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed stage trigger declared in `[stages.<key>].trigger`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StageTrigger {
+    Quick,
+    Verification,
+    OnDemand,
+    Extended,
+    PostStagingDeploy,
+    PostMergeBatch,
+    Scheduled,
+    PreRelease,
+}
+
+impl StageTrigger {
+    /// All known triggers in canonical manifest order.
+    pub const ALL: &'static [Self] = &[
+        Self::Quick,
+        Self::Verification,
+        Self::OnDemand,
+        Self::Extended,
+        Self::PostStagingDeploy,
+        Self::PostMergeBatch,
+        Self::Scheduled,
+        Self::PreRelease,
+    ];
+
+    /// Canonical kebab-case string matching `.order-up.toml`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Verification => "verification",
+            Self::OnDemand => "on-demand",
+            Self::Extended => "extended",
+            Self::PostStagingDeploy => "post-staging-deploy",
+            Self::PostMergeBatch => "post-merge-batch",
+            Self::Scheduled => "scheduled",
+            Self::PreRelease => "pre-release",
+        }
+    }
+
+    /// Parses a trigger string from `.order-up.toml`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "quick" => Some(Self::Quick),
+            "verification" => Some(Self::Verification),
+            "on-demand" => Some(Self::OnDemand),
+            "extended" => Some(Self::Extended),
+            "post-staging-deploy" => Some(Self::PostStagingDeploy),
+            "post-merge-batch" => Some(Self::PostMergeBatch),
+            "scheduled" => Some(Self::Scheduled),
+            "pre-release" => Some(Self::PreRelease),
+            _ => None,
+        }
+    }
+
+    /// Returns true when this trigger represents a branch/queueable trigger.
+    pub const fn is_branch_trigger(self) -> bool {
+        matches!(
+            self,
+            Self::OnDemand | Self::PostMergeBatch | Self::Scheduled | Self::PreRelease
+        )
+    }
+}
+
+impl fmt::Display for StageTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed tier name allowed in `only_tiers` on stages and phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PhaseTier {
+    Quick,
+    Verification,
+    Scoped,
+    Pr,
+    Full,
+    Extended,
+    Scheduled,
+    PreRelease,
+}
+
+impl PhaseTier {
+    /// All known tier names in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Quick,
+        Self::Verification,
+        Self::Scoped,
+        Self::Pr,
+        Self::Full,
+        Self::Extended,
+        Self::Scheduled,
+        Self::PreRelease,
+    ];
+
+    /// Canonical kebab-case string matching `.order-up.toml` and `ORDER_UP_TIER`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Verification => "verification",
+            Self::Scoped => "scoped",
+            Self::Pr => "pr",
+            Self::Full => "full",
+            Self::Extended => "extended",
+            Self::Scheduled => "scheduled",
+            Self::PreRelease => "pre-release",
+        }
+    }
+
+    /// Parses a tier string from `.order-up.toml` or CLI arguments.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "quick" => Some(Self::Quick),
+            "verification" => Some(Self::Verification),
+            "scoped" => Some(Self::Scoped),
+            "pr" => Some(Self::Pr),
+            "full" => Some(Self::Full),
+            "extended" => Some(Self::Extended),
+            "scheduled" => Some(Self::Scheduled),
+            "pre-release" => Some(Self::PreRelease),
+            _ => None,
+        }
+    }
+
+    /// Returns true when requesting this tier always forces full workspace & full phase scope.
+    pub const fn forces_full_scope(self) -> bool {
+        matches!(
+            self,
+            Self::Full | Self::Extended | Self::Scheduled | Self::PreRelease
+        )
+    }
+}
+
+impl fmt::Display for PhaseTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed CRAP complexity/coverage scope (`"changed-files"` or `"full"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrapScope {
+    ChangedFiles,
+    Full,
+}
+
+impl CrapScope {
+    /// All known CRAP scope values.
+    pub const ALL: &'static [Self] = &[Self::ChangedFiles, Self::Full];
+
+    /// Canonical kebab-case string matching `.order-up.toml` and `ORDER_UP_CRAP_SCOPE`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChangedFiles => "changed-files",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses `"changed-files"` or `"full"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "changed-files" => Some(Self::ChangedFiles),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Fail-closed join of two CRAP scopes (`Full` dominates `ChangedFiles`).
+    pub const fn widen(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Full, _) | (_, Self::Full) => Self::Full,
+            (Self::ChangedFiles, Self::ChangedFiles) => Self::ChangedFiles,
+        }
+    }
+}
+
+impl fmt::Display for CrapScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed fixture isolation scope for `[stages.<key>.phases.<phase>].fixtures`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PhaseFixtures {
+    Project,
+    Checkout,
+}
+
+impl PhaseFixtures {
+    /// Canonical lowercase string matching `.order-up.toml`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Checkout => "checkout",
+        }
+    }
+
+    /// Parses `"project"` or `"checkout"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "project" => Some(Self::Project),
+            "checkout" => Some(Self::Checkout),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PhaseFixtures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Optional `[scope]` section in `.order-up.toml` v2 controlling native blast-radius planning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeConfig {
@@ -234,7 +461,7 @@ pub struct VirtualScope {
     pub cargo_test_filter: Option<String>,
     /// Optional CRAP complexity/coverage scope (`"changed-files"` or `"full"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crap_scope: Option<String>,
+    pub crap_scope: Option<CrapScope>,
 }
 
 impl VirtualScope {
@@ -250,36 +477,38 @@ impl VirtualScope {
 }
 
 /// Typed representation of a `[stages.<key>.phases.<phase>]` declaration.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagePhase {
-    pub name: String,
-    pub argv: Vec<String>,
+#[allow(dead_code)]
+struct StagePhase {
+    name: String,
+    argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
+    cwd: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_matrix: Vec<BTreeMap<String, String>>,
+    env_matrix: Vec<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hours: Option<i64>,
+    hours: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_mib: Option<i64>,
+    log_mib: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exclusive: Option<bool>,
+    exclusive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_per_shard_gb: Option<i64>,
+    mem_per_shard_gb: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jobs_per_shard: Option<i64>,
+    jobs_per_shard: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fixtures: Option<String>,
+    fixtures: Option<PhaseFixtures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<bool>,
+    background: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<String>,
+    paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub always_on: Vec<String>,
+    always_on: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub only_tiers: Vec<String>,
+    only_tiers: Vec<PhaseTier>,
 }
 
 /// Parsed repository stage manifest plan.
@@ -307,7 +536,8 @@ pub struct StagePlan {
 
 impl StagePlan {
     /// Returns parsed [`StagePhase`] definitions for `stage_key` in manifest declaration order.
-    pub fn stage_phases(&self, stage_key: &str) -> Vec<(String, StagePhase)> {
+    #[cfg(test)]
+    fn stage_phases(&self, stage_key: &str) -> Vec<(String, StagePhase)> {
         let Some(phases) = self
             .stages
             .get(stage_key)
@@ -328,6 +558,11 @@ impl StagePlan {
                 Some((name.clone(), parsed))
             })
             .collect()
+    }
+
+    /// Returns runnable stage IDs carrying typed `trigger` in declaration order.
+    pub fn runnable_trigger(&self, trigger: StageTrigger) -> Vec<(String, Value)> {
+        self.runnable(trigger.as_str())
     }
 
     /// Returns runnable stage IDs carrying `trigger` in declaration order.
@@ -407,7 +642,8 @@ impl StagePlan {
         triggers
             .iter()
             .filter_map(Value::as_str)
-            .any(|t| BRANCH_TRIGGERS.contains(&t))
+            .filter_map(StageTrigger::parse)
+            .any(StageTrigger::is_branch_trigger)
     }
 
     /// Partition `selected` stages into topological execution waves according to `depends_on`.
@@ -727,20 +963,6 @@ pub fn stage_matches_paths(stage: &Value, changed_paths: &[String]) -> bool {
     false
 }
 
-/// Partition stages into `(selected, skipped_keys)` preserving declaration order.
-pub fn filter_stages_for_paths(stages: Vec<StageEntry>, changed_paths: &[String]) -> ScopedStages {
-    let mut selected = Vec::with_capacity(stages.len());
-    let mut skipped = Vec::new();
-    for (key, stage) in stages {
-        if stage_matches_paths(&stage, changed_paths) {
-            selected.push((key, stage));
-        } else {
-            skipped.push(key);
-        }
-    }
-    (selected, skipped)
-}
-
 /// Returns true when `name` is a valid Cargo package name safe for CLI `-p` flags.
 pub fn is_valid_cargo_package_name(name: &str) -> bool {
     !name.is_empty()
@@ -820,16 +1042,15 @@ fn validate_only_tiers(stage_key: &str, value: &Value) -> Result<()> {
         })?;
     let mut seen = BTreeSet::new();
     for item in arr {
-        let tier = item
+        let raw_tier = item
             .as_str()
             .ok_or_else(|| anyhow!("Stage `{stage_key}` only_tiers entries must be strings"))?;
-        ensure!(
-            ALLOWED_PHASE_TIERS.contains(&tier),
-            "Unknown tier `{tier}` in only_tiers on stage `{stage_key}`"
-        );
+        let tier = PhaseTier::parse(raw_tier).ok_or_else(|| {
+            anyhow!("Unknown tier `{raw_tier}` in only_tiers on stage `{stage_key}`")
+        })?;
         ensure!(
             seen.insert(tier),
-            "Duplicate tier `{tier}` in only_tiers on stage `{stage_key}`"
+            "Duplicate tier `{raw_tier}` in only_tiers on stage `{stage_key}`"
         );
     }
     Ok(())
@@ -1015,12 +1236,13 @@ pub fn validate_scope_config(
                     let s = v.as_str().ok_or_else(|| {
                         anyhow!("[scope.virtual.{vname}] crap_scope must be a string")
                     })?;
-                    ensure!(
-                        ALLOWED_CRAP_SCOPES.contains(&s),
-                        "[scope.virtual.{vname}] invalid crap_scope `{s}` (allowed: {})",
-                        ALLOWED_CRAP_SCOPES.join(", ")
-                    );
-                    Some(s.to_owned())
+                    let parsed = CrapScope::parse(s).ok_or_else(|| {
+                        anyhow!(
+                            "[scope.virtual.{vname}] invalid crap_scope `{s}` (allowed: {})",
+                            ALLOWED_CRAP_SCOPES.join(", ")
+                        )
+                    })?;
+                    Some(parsed)
                 }
             };
             merged_virtual.insert(
@@ -1105,7 +1327,7 @@ pub fn validate_stage(key: &str, stage: &Value) -> Result<()> {
             bail!("Stage `{key}` trigger must be a string");
         };
         ensure!(
-            ALLOWED_TRIGGERS.contains(&ts),
+            StageTrigger::parse(ts).is_some(),
             "Unknown trigger `{ts}` on stage `{key}`"
         );
     }
@@ -1115,7 +1337,11 @@ pub fn validate_stage(key: &str, stage: &Value) -> Result<()> {
             .filter(|m| !m.is_empty() && m.len() <= 32)
             .ok_or_else(|| anyhow!("Stage `{key}` phases must declare between 1 and 32 phases"))?;
         ensure!(
-            triggers.iter().any(|t| t.as_str() == Some("verification")),
+            triggers
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(StageTrigger::parse)
+                .any(|t| t == StageTrigger::Verification),
             "Stage `{key}` phases require a verification trigger"
         );
         ensure!(
@@ -1140,7 +1366,7 @@ pub fn validate_stage(key: &str, stage: &Value) -> Result<()> {
             );
             if let Some(fixtures) = phase_obj.get("fixtures") {
                 ensure!(
-                    matches!(fixtures.as_str(), Some("project" | "checkout")),
+                    fixtures.as_str().and_then(PhaseFixtures::parse).is_some(),
                     "Invalid fixtures on phase `{phase_name}`"
                 );
             }
@@ -2535,14 +2761,17 @@ only_tiers = ["scoped", "full"]
         let billing = scope.virtual_scopes.get("billing").expect("billing scope");
         assert_eq!(billing.crate_name, "omnibus");
         assert_eq!(billing.nextest_filter.as_deref(), Some("test(billing::)"));
-        assert_eq!(billing.crap_scope.as_deref(), Some("changed-files"));
+        assert_eq!(billing.crap_scope, Some(CrapScope::ChangedFiles));
 
         let phases = p_scoped.stage_phases("gate");
         assert_eq!(phases.len(), 1);
         assert_eq!(phases[0].0, "unit");
         assert_eq!(phases[0].1.paths, vec!["crates/**"]);
         assert_eq!(phases[0].1.always_on, vec!["rust-toolchain.toml"]);
-        assert_eq!(phases[0].1.only_tiers, vec!["scoped", "full"]);
+        assert_eq!(
+            phases[0].1.only_tiers,
+            vec![PhaseTier::Scoped, PhaseTier::Full]
+        );
 
         // Changing virtual scope or phase only_tiers must alter policy_digest.
         let tweaked_scope = scoped_doc.replace("changed-files", "full");
@@ -3020,5 +3249,77 @@ argv = ["true"]
 sandbox_template = "-BadTemplate"
 "#;
         assert!(parse_manifest(Some(bad_tmpl), None, Some(MANIFEST), None, None).is_err());
+    }
+
+    #[test]
+    fn typed_manifest_enums_match_allowlists_and_round_trip_serde() {
+        let trigger_strs: Vec<&str> = StageTrigger::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(trigger_strs, ALLOWED_TRIGGERS);
+        let branch_strs: Vec<&str> = StageTrigger::ALL
+            .iter()
+            .filter(|t| t.is_branch_trigger())
+            .map(|t| t.as_str())
+            .collect();
+        assert_eq!(branch_strs, BRANCH_TRIGGERS);
+        for &trigger in StageTrigger::ALL {
+            assert_eq!(StageTrigger::parse(trigger.as_str()), Some(trigger));
+            assert_eq!(trigger.to_string(), trigger.as_str());
+            let json = serde_json::to_string(&trigger).unwrap();
+            assert_eq!(json, format!("\"{}\"", trigger.as_str()));
+            assert_eq!(
+                serde_json::from_str::<StageTrigger>(&json).unwrap(),
+                trigger
+            );
+        }
+        assert_eq!(StageTrigger::parse("nightly"), None);
+
+        let tier_strs: Vec<&str> = PhaseTier::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(tier_strs, ALLOWED_PHASE_TIERS);
+        for &tier in PhaseTier::ALL {
+            assert_eq!(PhaseTier::parse(tier.as_str()), Some(tier));
+            assert_eq!(tier.to_string(), tier.as_str());
+            let json = serde_json::to_string(&tier).unwrap();
+            assert_eq!(json, format!("\"{}\"", tier.as_str()));
+            assert_eq!(serde_json::from_str::<PhaseTier>(&json).unwrap(), tier);
+        }
+        assert_eq!(PhaseTier::parse("bogus"), None);
+
+        let crap_strs: Vec<&str> = CrapScope::ALL.iter().map(|c| c.as_str()).collect();
+        assert_eq!(crap_strs, ALLOWED_CRAP_SCOPES);
+        assert_eq!(
+            CrapScope::ChangedFiles.widen(CrapScope::Full),
+            CrapScope::Full
+        );
+        assert_eq!(
+            CrapScope::ChangedFiles.widen(CrapScope::ChangedFiles),
+            CrapScope::ChangedFiles
+        );
+        for &scope in CrapScope::ALL {
+            assert_eq!(CrapScope::parse(scope.as_str()), Some(scope));
+            assert_eq!(scope.to_string(), scope.as_str());
+            let json = serde_json::to_string(&scope).unwrap();
+            assert_eq!(json, format!("\"{}\"", scope.as_str()));
+            assert_eq!(serde_json::from_str::<CrapScope>(&json).unwrap(), scope);
+        }
+
+        for fixtures in [PhaseFixtures::Project, PhaseFixtures::Checkout] {
+            assert_eq!(PhaseFixtures::parse(fixtures.as_str()), Some(fixtures));
+            assert_eq!(fixtures.to_string(), fixtures.as_str());
+            let json = serde_json::to_string(&fixtures).unwrap();
+            assert_eq!(json, format!("\"{}\"", fixtures.as_str()));
+            assert_eq!(
+                serde_json::from_str::<PhaseFixtures>(&json).unwrap(),
+                fixtures
+            );
+        }
+        assert_eq!(PhaseFixtures::parse("workspace"), None);
+
+        for mode in [
+            DeadDependencyItemsMode::Off,
+            DeadDependencyItemsMode::Warn,
+            DeadDependencyItemsMode::Fail,
+        ] {
+            assert_eq!(mode.to_string(), mode.as_str());
+        }
     }
 }

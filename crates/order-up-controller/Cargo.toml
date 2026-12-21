@@ -22,6 +22,7 @@ order-up-adapters = { path = "../order-up-adapters" }
 order-up-core = { path = "../order-up-core" }
 order-up-db = { path = "../order-up-db" }
 order-up-gate = { path = "../order-up-gate" }
+order-up-policy = { path = "../order-up-policy" }
 sole-writer = { workspace = true, features = ["durable"] }
 tempfile.workspace = true
 time.workspace = true

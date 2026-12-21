@@ -11,15 +11,15 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use order_up_adapters::command::TokioCommandRunner;
-use order_up_controller::dead_dep_items::{
+use order_up_policy::dead_dep_items::{
     scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git,
     scan_dead_dependency_items_working_tree, DeadDepScanReport,
 };
-use order_up_controller::scope::{resolve_cargo_workspace, resolve_pr_plan};
-use order_up_controller::stages::{
-    choose_manifest, parse_manifest, plan_from_repo_with_fallback, DeadDependencyItemsMode,
-    ALLOWED_DEAD_DEPENDENCY_MODES, ALLOWED_PHASE_TIERS, LEGACY_MANIFEST, MANIFEST,
-    ORDERUP_MANIFEST,
+use order_up_policy::scope::{resolve_cargo_workspace, resolve_pr_plan};
+use order_up_policy::stages::{
+    choose_manifest, parse_manifest, plan_from_repo_with_fallback, CrapScope,
+    DeadDependencyItemsMode, ALLOWED_DEAD_DEPENDENCY_MODES, ALLOWED_PHASE_TIERS, LEGACY_MANIFEST,
+    MANIFEST, ORDERUP_MANIFEST,
 };
 use order_up_verifier::backup;
 use order_up_verifier::browser;
@@ -503,7 +503,7 @@ fn read_working_tree_manifest(
     repo_root: &Path,
     base_sha: &str,
     types_opt: Option<&Path>,
-) -> Result<Option<order_up_controller::stages::StagePlan>> {
+) -> Result<Option<order_up_policy::stages::StagePlan>> {
     let mut present = BTreeSet::new();
     for name in [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST] {
         if repo_root.join(name).is_file() {
@@ -886,7 +886,7 @@ async fn run_plan_inner(
     );
     println!(
         "crap scope: {}",
-        plan.crap_scope.as_deref().unwrap_or("none")
+        plan.crap_scope.map_or("none", CrapScope::as_str)
     );
     if let Some(ref mode) = plan.dead_dependency_items {
         println!("dead dependency items: {mode}");

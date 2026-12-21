@@ -2,14 +2,15 @@
 //! scanning without executing repository code.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -238,10 +239,12 @@ pub async fn compare_commits(
         if parts.len() < 5 {
             continue;
         }
-        let (old_mode, new_mode, old_oid, new_oid, status) =
-            (parts[0], parts[1], parts[2], parts[3], parts[4]);
+        let old_mode = GitFileMode::parse(parts[0])?;
+        let new_mode = GitFileMode::parse(parts[1])?;
+        let (old_oid, new_oid) = (parts[2], parts[3]);
+        let status = GitDiffStatus::parse(parts[4])?;
         let old_path = std::str::from_utf8(fields.next().unwrap_or_default())?.to_owned();
-        let new_path = if status.starts_with('R') {
+        let new_path = if status.is_rename() {
             std::str::from_utf8(fields.next().unwrap_or_default())?.to_owned()
         } else {
             old_path.clone()
@@ -299,7 +302,7 @@ async fn read_blob_inventory(
     runner: &dyn CommandRunner,
     repo: &Path,
     path: &str,
-    mode: &str,
+    mode: GitFileMode,
     oid: &str,
     blobs_scanned: &mut usize,
     bytes_scanned: &mut usize,
@@ -309,7 +312,7 @@ async fn read_blob_inventory(
         .and_then(|e| e.to_str())
         .unwrap_or_default();
     let relevant = ext == "rs" || (is_default_test_path(path) && (is_js_ext(ext) || ext == "py"));
-    if !relevant || !matches!(mode, "100644" | "100755") {
+    if !relevant || !mode.is_regular_blob() {
         return Ok(Inventory::default());
     }
     *blobs_scanned += 1;
@@ -609,6 +612,93 @@ pub fn is_bootstrap_verification_allowed_path(path: &str) -> bool {
     false
 }
 
+/// Task-scoped integrity policy governing protected paths and Git file modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntegrityTaskPolicy {
+    /// Standard development / maintenance tasks: reject edits to protected paths
+    /// unless root `AGENTS.md` in-place regular-file edits are opted in by target.
+    Ordinary { allow_root_agents_md_edits: bool },
+    /// `skill-consolidate` maintenance task: strict allowlist (`AGENTS.md`,
+    /// `.agents/skills/**`, non-protected `**/AGENTS.md`) as non-executable regular files.
+    SkillConsolidate,
+    /// `bootstrap-verification` task: strict allowlist (`.order-up.toml`,
+    /// `.agents/skills/**`) as non-executable regular files.
+    BootstrapVerification,
+}
+
+impl IntegrityTaskPolicy {
+    /// Resolves the integrity policy for an optional `task_kind` and target opt-in.
+    pub fn from_task_kind(task_kind: Option<&str>, allow_root_agents_md_edits: bool) -> Self {
+        match task_kind {
+            Some(SKILL_CONSOLIDATE_TASK) => Self::SkillConsolidate,
+            Some(BOOTSTRAP_VERIFICATION_TASK) => Self::BootstrapVerification,
+            _ => Self::Ordinary {
+                allow_root_agents_md_edits,
+            },
+        }
+    }
+
+    /// Returns true if `path` alone violates this task policy.
+    pub fn is_path_violation(self, path: &str) -> bool {
+        match self {
+            Self::SkillConsolidate => !is_skill_consolidate_allowed_path(path),
+            Self::BootstrapVerification => !is_bootstrap_verification_allowed_path(path),
+            Self::Ordinary { .. } => is_protected_path(path),
+        }
+    }
+
+    /// Returns a violation description if `entry` violates this task policy.
+    pub fn entry_violation(self, entry: &RawDiffEntry) -> Option<String> {
+        match self {
+            Self::SkillConsolidate => {
+                if !is_skill_consolidate_allowed_path(&entry.path) {
+                    Some(entry.path.clone())
+                } else if !entry.new_mode.is_absent_or_non_executable_regular() {
+                    Some(format!(
+                        "{} (disallowed mode {})",
+                        entry.path, entry.new_mode
+                    ))
+                } else {
+                    None
+                }
+            }
+            Self::BootstrapVerification => {
+                if !is_bootstrap_verification_allowed_path(&entry.path) {
+                    Some(entry.path.clone())
+                } else if !entry.new_mode.is_absent_or_non_executable_regular() {
+                    Some(format!(
+                        "{} (disallowed mode {})",
+                        entry.path, entry.new_mode
+                    ))
+                } else {
+                    None
+                }
+            }
+            Self::Ordinary {
+                allow_root_agents_md_edits,
+            } => {
+                if allow_root_agents_md_edits
+                    && entry.path == "AGENTS.md"
+                    && entry.is_regular_in_place_edit()
+                {
+                    None
+                } else if is_protected_path(&entry.path) {
+                    if entry.new_mode.is_symlink_or_gitlink() {
+                        Some(format!(
+                            "{} (disallowed mode {})",
+                            entry.path, entry.new_mode
+                        ))
+                    } else {
+                        Some(entry.path.clone())
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Task-aware protected-path filter.
 ///
 /// For all ordinary tasks (`None`, `"implement"`, `"flaky-test"`,
@@ -623,36 +713,291 @@ pub fn is_bootstrap_verification_allowed_path(path: &str) -> bool {
 /// allowlist** ([`is_bootstrap_verification_allowed_path`]): only root
 /// `.order-up.toml` and `.agents/skills/**`.
 pub fn protected_paths_for_task(paths: &[String], task_kind: Option<&str>) -> Vec<String> {
-    if task_kind == Some(SKILL_CONSOLIDATE_TASK) {
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        for p in paths {
-            if !is_skill_consolidate_allowed_path(p) && seen.insert(p.clone()) {
-                out.push(p.clone());
+    let policy = IntegrityTaskPolicy::from_task_kind(task_kind, false);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for p in paths {
+        if policy.is_path_violation(p) && seen.insert(p.clone()) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// Typed 6-digit octal Git tree/index file mode reported by `git diff --raw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GitFileMode {
+    /// Absent entry (`000000`, e.g. newly added `old_mode` or deleted `new_mode`).
+    Absent,
+    /// Non-executable regular file (`100644`).
+    Regular,
+    /// Executable regular file (`100755`).
+    Executable,
+    /// Symbolic link (`120000`).
+    Symlink,
+    /// Submodule gitlink (`160000`).
+    Gitlink,
+    /// Directory / tree entry (`040000`).
+    Tree,
+    /// Any other valid 6-digit octal mode reported by Git.
+    Other(u32),
+}
+
+impl GitFileMode {
+    /// Parses a 6-digit octal Git mode string (e.g. `"100644"`, `"000000"`, `"120000"`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        ensure!(
+            raw.len() == 6 && raw.bytes().all(|b| matches!(b, b'0'..=b'7')),
+            "Invalid git file mode `{raw}`"
+        );
+        let value = u32::from_str_radix(raw, 8)
+            .with_context(|| format!("Invalid octal git file mode `{raw}`"))?;
+        Ok(match value {
+            0o000_000 => Self::Absent,
+            0o100_644 => Self::Regular,
+            0o100_755 => Self::Executable,
+            0o120_000 => Self::Symlink,
+            0o160_000 => Self::Gitlink,
+            0o040_000 => Self::Tree,
+            other => Self::Other(other),
+        })
+    }
+
+    /// Underlying octal mode bits (`0o000000..=0o777777`).
+    pub const fn raw_octal(self) -> u32 {
+        match self {
+            Self::Absent => 0o000_000,
+            Self::Regular => 0o100_644,
+            Self::Executable => 0o100_755,
+            Self::Symlink => 0o120_000,
+            Self::Gitlink => 0o160_000,
+            Self::Tree => 0o040_000,
+            Self::Other(bits) => bits,
+        }
+    }
+
+    /// Returns true for regular file blobs (`100644` or `100755`).
+    pub const fn is_regular_blob(self) -> bool {
+        matches!(self, Self::Regular | Self::Executable)
+    }
+
+    /// Returns true for absent (`000000`) or non-executable regular file (`100644`).
+    pub const fn is_absent_or_non_executable_regular(self) -> bool {
+        matches!(self, Self::Absent | Self::Regular)
+    }
+
+    /// Returns true for symbolic links (`120000`) or submodule gitlinks (`160000`).
+    pub const fn is_symlink_or_gitlink(self) -> bool {
+        matches!(self, Self::Symlink | Self::Gitlink)
+    }
+}
+
+impl fmt::Display for GitFileMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:06o}", self.raw_octal())
+    }
+}
+
+impl Serialize for GitFileMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for GitFileMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated Git rename/copy similarity score (`0..=100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SimilarityScore(u8);
+
+impl SimilarityScore {
+    /// Constructs a validated similarity percentage (`0..=100`).
+    pub fn new(percent: u8) -> Result<Self> {
+        ensure!(
+            percent <= 100,
+            "Invalid git similarity score `{percent}` (must be 0..=100)"
+        );
+        Ok(Self(percent))
+    }
+
+    /// Parses a 1..=3 digit ASCII similarity score (e.g. `"100"`, `"095"`, `"85"`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        ensure!(
+            !raw.is_empty() && raw.len() <= 3 && raw.bytes().all(|b| b.is_ascii_digit()),
+            "Invalid git similarity score `{raw}`"
+        );
+        let value: u8 = raw
+            .parse()
+            .with_context(|| format!("Invalid git similarity score `{raw}`"))?;
+        Self::new(value)
+    }
+
+    /// Percentage value (`0..=100`).
+    pub const fn percent(self) -> u8 {
+        self.0
+    }
+}
+
+impl fmt::Display for SimilarityScore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:03}", self.0)
+    }
+}
+
+/// Metadata attached to a Git rename (`R`) or copy (`C`) diff status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScoredTransfer {
+    pub score: Option<SimilarityScore>,
+}
+
+/// Typed status code reported by `git diff --raw` / `git diff-tree --raw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitDiffStatus {
+    /// Added (`A`).
+    Added,
+    /// Deleted (`D`).
+    Deleted,
+    /// Modified (`M`).
+    Modified,
+    /// File type changed (`T`, e.g. regular file <-> symlink).
+    TypeChanged,
+    /// Unmerged (`U`).
+    Unmerged,
+    /// Unknown (`X`).
+    Unknown,
+    /// Pairing broken (`B`).
+    PairingBroken,
+    /// Renamed (`R` or `R000..R100`).
+    Renamed(ScoredTransfer),
+    /// Copied (`C` or `C000..C100`).
+    Copied(ScoredTransfer),
+}
+
+impl GitDiffStatus {
+    /// Parses a raw Git diff status column (`A`, `D`, `M`, `T`, `U`, `X`, `B`, `R[NNN]`, `C[NNN]`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "A" => Ok(Self::Added),
+            "D" => Ok(Self::Deleted),
+            "M" => Ok(Self::Modified),
+            "T" => Ok(Self::TypeChanged),
+            "U" => Ok(Self::Unmerged),
+            "X" => Ok(Self::Unknown),
+            "B" => Ok(Self::PairingBroken),
+            _ => {
+                if let Some(rest) = raw.strip_prefix('R') {
+                    let score = if rest.is_empty() {
+                        None
+                    } else {
+                        Some(SimilarityScore::parse(rest)?)
+                    };
+                    Ok(Self::Renamed(ScoredTransfer { score }))
+                } else if let Some(rest) = raw.strip_prefix('C') {
+                    let score = if rest.is_empty() {
+                        None
+                    } else {
+                        Some(SimilarityScore::parse(rest)?)
+                    };
+                    Ok(Self::Copied(ScoredTransfer { score }))
+                } else {
+                    bail!("Invalid git diff status `{raw}`")
+                }
             }
         }
-        return out;
     }
-    if task_kind == Some(BOOTSTRAP_VERIFICATION_TASK) {
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        for p in paths {
-            if !is_bootstrap_verification_allowed_path(p) && seen.insert(p.clone()) {
-                out.push(p.clone());
-            }
+
+    /// Returns true for renamed (`R*`) entries.
+    pub const fn is_rename(self) -> bool {
+        matches!(self, Self::Renamed(_))
+    }
+
+    /// Returns true for renamed (`R*`) or copied (`C*`) entries.
+    pub const fn is_rename_or_copy(self) -> bool {
+        matches!(self, Self::Renamed(_) | Self::Copied(_))
+    }
+
+    /// Returns true for modified (`M`) entries.
+    pub const fn is_modified(self) -> bool {
+        matches!(self, Self::Modified)
+    }
+
+    /// Returns true for deleted (`D`) entries.
+    pub const fn is_deleted(self) -> bool {
+        matches!(self, Self::Deleted)
+    }
+}
+
+impl fmt::Display for GitDiffStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Added => f.write_str("A"),
+            Self::Deleted => f.write_str("D"),
+            Self::Modified => f.write_str("M"),
+            Self::TypeChanged => f.write_str("T"),
+            Self::Unmerged => f.write_str("U"),
+            Self::Unknown => f.write_str("X"),
+            Self::PairingBroken => f.write_str("B"),
+            Self::Renamed(ScoredTransfer { score: None }) => f.write_str("R"),
+            Self::Renamed(ScoredTransfer { score: Some(s) }) => write!(f, "R{s}"),
+            Self::Copied(ScoredTransfer { score: None }) => f.write_str("C"),
+            Self::Copied(ScoredTransfer { score: Some(s) }) => write!(f, "C{s}"),
         }
-        return out;
     }
-    protected_paths(paths)
+}
+
+impl Serialize for GitDiffStatus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for GitDiffStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 /// One changed path entry parsed from `git diff --raw --no-renames -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDiffEntry {
-    pub old_mode: String,
-    pub new_mode: String,
-    pub status: String,
+    pub old_mode: GitFileMode,
+    pub new_mode: GitFileMode,
+    pub status: GitDiffStatus,
     pub path: String,
+}
+
+impl RawDiffEntry {
+    /// Returns true when the entry is an in-place modification (`M`) of a non-executable
+    /// regular file (`100644` -> `100644`).
+    pub const fn is_regular_in_place_edit(&self) -> bool {
+        matches!(
+            (self.old_mode, self.new_mode, self.status),
+            (
+                GitFileMode::Regular,
+                GitFileMode::Regular,
+                GitDiffStatus::Modified
+            )
+        )
+    }
+
+    /// Returns true when the entry deletes (`D`) a non-executable regular file
+    /// (`100644` -> `000000`).
+    pub const fn is_regular_deletion(&self) -> bool {
+        matches!(
+            (self.old_mode, self.new_mode, self.status),
+            (
+                GitFileMode::Regular,
+                GitFileMode::Absent,
+                GitDiffStatus::Deleted
+            )
+        )
+    }
 }
 
 /// Parses NUL-delimited `git diff --raw --no-renames -z` output without
@@ -678,27 +1023,23 @@ pub fn parse_git_diff_raw_z(raw: &str) -> Result<Vec<RawDiffEntry>> {
             cols.len() == 5,
             "Malformed git diff --raw -z header columns: {meta}"
         );
-        let old_mode = cols[0].to_owned();
-        let new_mode = cols[1].to_owned();
-        let status = cols[4].to_owned();
-        ensure!(
-            old_mode.len() == 6
-                && old_mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
-                && new_mode.len() == 6
-                && new_mode.bytes().all(|b| matches!(b, b'0'..=b'7')),
-            "Invalid git file mode in diff --raw -z header: {meta}"
-        );
+        let old_mode = GitFileMode::parse(cols[0])
+            .with_context(|| format!("Invalid git file mode in diff --raw -z header: {meta}"))?;
+        let new_mode = GitFileMode::parse(cols[1])
+            .with_context(|| format!("Invalid git file mode in diff --raw -z header: {meta}"))?;
+        let status = GitDiffStatus::parse(cols[4])
+            .with_context(|| format!("Invalid git diff status in diff --raw -z header: {meta}"))?;
         let path = parts
             .next()
             .ok_or_else(|| anyhow!("Missing path in git diff --raw -z output"))?;
-        if status.starts_with('R') || status.starts_with('C') {
+        if status.is_rename_or_copy() {
             let dst = parts
                 .next()
                 .ok_or_else(|| anyhow!("Missing rename destination in git diff --raw -z output"))?;
             out.push(RawDiffEntry {
-                old_mode: old_mode.clone(),
-                new_mode: "000000".to_owned(),
-                status: status.clone(),
+                old_mode,
+                new_mode: GitFileMode::Absent,
+                status,
                 path: path.to_owned(),
             });
             out.push(RawDiffEntry {
@@ -724,8 +1065,8 @@ pub fn parse_git_diff_raw_z(raw: &str) -> Result<Vec<RawDiffEntry>> {
 ///
 /// - For `"skill-consolidate"`: enforces the strict path allowlist
 ///   ([`is_skill_consolidate_allowed_path`]) AND requires `new_mode` to be
-///   `"000000"` (deleted) or `"100644"` (regular non-executable file), blocking
-///   symlinks (`120000`), gitlinks (`160000`), and executables (`100755`).
+///   [`GitFileMode::Absent`] (`000000`) or [`GitFileMode::Regular`] (`100644`),
+///   blocking symlinks (`120000`), gitlinks (`160000`), and executables (`100755`).
 /// - For all other tasks: rejects any entry targeting a protected path
 ///   (including bare protected directory names shadowed by `120000`/`160000`
 ///   symlinks/gitlinks).
@@ -743,53 +1084,11 @@ pub fn protected_diff_entries_for_target(
     task_kind: Option<&str>,
     allow_root_agents_md_edits: bool,
 ) -> Vec<String> {
+    let policy = IntegrityTaskPolicy::from_task_kind(task_kind, allow_root_agents_md_edits);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let is_skill_consolidate = task_kind == Some(SKILL_CONSOLIDATE_TASK);
-    let is_bootstrap_verification = task_kind == Some(BOOTSTRAP_VERIFICATION_TASK);
     for entry in entries {
-        let violation = if is_skill_consolidate {
-            if !is_skill_consolidate_allowed_path(&entry.path) {
-                Some(entry.path.clone())
-            } else if entry.new_mode != "000000" && entry.new_mode != "100644" {
-                Some(format!(
-                    "{} (disallowed mode {})",
-                    entry.path, entry.new_mode
-                ))
-            } else {
-                None
-            }
-        } else if is_bootstrap_verification {
-            if !is_bootstrap_verification_allowed_path(&entry.path) {
-                Some(entry.path.clone())
-            } else if entry.new_mode != "000000" && entry.new_mode != "100644" {
-                Some(format!(
-                    "{} (disallowed mode {})",
-                    entry.path, entry.new_mode
-                ))
-            } else {
-                None
-            }
-        } else if allow_root_agents_md_edits
-            && entry.path == "AGENTS.md"
-            && entry.status == "M"
-            && entry.old_mode == "100644"
-            && entry.new_mode == "100644"
-        {
-            None
-        } else if is_protected_path(&entry.path) {
-            if matches!(entry.new_mode.as_str(), "120000" | "160000") {
-                Some(format!(
-                    "{} (disallowed mode {})",
-                    entry.path, entry.new_mode
-                ))
-            } else {
-                Some(entry.path.clone())
-            }
-        } else {
-            None
-        };
-        if let Some(reason) = violation {
+        if let Some(reason) = policy.entry_violation(entry) {
             if seen.insert(reason.clone()) {
                 out.push(reason);
             }
@@ -868,9 +1167,9 @@ mod tests {
     #[test]
     fn reviewed_root_guidance_edits_are_target_scoped_and_regular_file_only() {
         let entry = RawDiffEntry {
-            old_mode: "100644".into(),
-            new_mode: "100644".into(),
-            status: "M".into(),
+            old_mode: GitFileMode::Regular,
+            new_mode: GitFileMode::Regular,
+            status: GitDiffStatus::Modified,
             path: "AGENTS.md".into(),
         };
         let edits = std::slice::from_ref(&entry);
@@ -900,19 +1199,98 @@ mod tests {
             );
         }
         for (status, old_mode, new_mode) in [
-            ("D", "100644", "000000"),
-            ("A", "000000", "100644"),
-            ("T", "100644", "120000"),
-            ("M", "100644", "100755"),
-            ("T", "160000", "100644"),
+            (
+                GitDiffStatus::Deleted,
+                GitFileMode::Regular,
+                GitFileMode::Absent,
+            ),
+            (
+                GitDiffStatus::Added,
+                GitFileMode::Absent,
+                GitFileMode::Regular,
+            ),
+            (
+                GitDiffStatus::TypeChanged,
+                GitFileMode::Regular,
+                GitFileMode::Symlink,
+            ),
+            (
+                GitDiffStatus::Modified,
+                GitFileMode::Regular,
+                GitFileMode::Executable,
+            ),
+            (
+                GitDiffStatus::TypeChanged,
+                GitFileMode::Gitlink,
+                GitFileMode::Regular,
+            ),
         ] {
             let other = RawDiffEntry {
-                status: status.into(),
-                old_mode: old_mode.into(),
-                new_mode: new_mode.into(),
+                status,
+                old_mode,
+                new_mode,
                 ..entry.clone()
             };
             assert!(!protected_diff_entries_for_target(&[other], None, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn git_file_mode_and_diff_status_round_trip_and_reject_invalid_tokens() {
+        for (raw, expected) in [
+            ("000000", GitFileMode::Absent),
+            ("100644", GitFileMode::Regular),
+            ("100755", GitFileMode::Executable),
+            ("120000", GitFileMode::Symlink),
+            ("160000", GitFileMode::Gitlink),
+            ("040000", GitFileMode::Tree),
+            ("100664", GitFileMode::Other(0o100_664)),
+        ] {
+            let parsed = GitFileMode::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+            let json = serde_json::to_string(&parsed).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(serde_json::from_str::<GitFileMode>(&json).unwrap(), parsed);
+        }
+        for invalid_mode in ["", "10064", "1006444", "100688", "abcdef"] {
+            assert!(GitFileMode::parse(invalid_mode).is_err());
+        }
+
+        for (raw, expected) in [
+            ("A", GitDiffStatus::Added),
+            ("D", GitDiffStatus::Deleted),
+            ("M", GitDiffStatus::Modified),
+            ("T", GitDiffStatus::TypeChanged),
+            ("U", GitDiffStatus::Unmerged),
+            ("X", GitDiffStatus::Unknown),
+            ("B", GitDiffStatus::PairingBroken),
+            ("R", GitDiffStatus::Renamed(ScoredTransfer { score: None })),
+            (
+                "R100",
+                GitDiffStatus::Renamed(ScoredTransfer {
+                    score: Some(SimilarityScore::new(100).unwrap()),
+                }),
+            ),
+            (
+                "C095",
+                GitDiffStatus::Copied(ScoredTransfer {
+                    score: Some(SimilarityScore::new(95).unwrap()),
+                }),
+            ),
+        ] {
+            let parsed = GitDiffStatus::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+            let json = serde_json::to_string(&parsed).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<GitDiffStatus>(&json).unwrap(),
+                parsed
+            );
+        }
+        for invalid_status in ["", "Z", "R101", "R999", "Cabc", "MM"] {
+            assert!(GitDiffStatus::parse(invalid_status).is_err());
         }
     }
 

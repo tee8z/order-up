@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use order_up_adapters::command::TokioCommandRunner;
-use order_up_controller::stages::{parse_manifest, plan_from_repo};
+use order_up_policy::stages::{parse_manifest, plan_from_repo};
 use order_up_verifier::check::STAGE_FAILED;
 use order_up_verifier::parts;
 use order_up_verifier::projects::{digest, target};
@@ -1857,7 +1857,7 @@ only_tiers = ["scheduled"]
     // Verify per-phase part skipping directly via `parts::checked_part_for_scope`:
     // part 0 must select `gate/rust` (skipping `gate/ui` & `gate/nightly`), and part 1 must be rejected.
     let billing_paths = vec!["crates/a/src/billing/mod.rs".to_owned()];
-    let billing_scope = order_up_controller::scope::resolve_scope(
+    let billing_scope = order_up_policy::scope::resolve_scope(
         &policy,
         Some(&repo),
         Some(&billing_paths),
@@ -2183,17 +2183,17 @@ trigger = ["verification"]
 argv = ["true"]
 paths = ["crates/**"]
 "#;
-    let policy = order_up_controller::stages::parse_manifest(
+    let policy = order_up_policy::stages::parse_manifest(
         Some(manifest),
         None,
-        Some(order_up_controller::stages::MANIFEST),
+        Some(order_up_policy::stages::MANIFEST),
         None,
         None,
     )
     .unwrap();
     let changed = vec!["crates/a/src/lib.rs".to_owned()];
     let all_verif = policy.verification_stages().unwrap();
-    let scope = order_up_controller::scope::resolve_scope_for_stages(
+    let scope = order_up_policy::scope::resolve_scope_for_stages(
         &policy,
         &all_verif,
         None,
@@ -2204,7 +2204,7 @@ paths = ["crates/**"]
     // Unpartitioned `policy.verification_stages()` MUST yield identical active parts and indices
     // as partitioned stages (skipping unphased `docs-lint` with phase `"whole"`).
     let (active_unpart, skipped_unpart) = parts::parts_for_scope(&all_verif, &policy, &scope);
-    let (partitioned, _) = order_up_controller::scope::partition_stages_by_scope(all_verif, &scope);
+    let (partitioned, _) = order_up_policy::scope::partition_stages_by_scope(all_verif, &scope);
     let (active_part, _skipped_part) = parts::parts_for_scope(&partitioned, &policy, &scope);
 
     let active_keys_unpart: Vec<(&str, &str)> = active_unpart
