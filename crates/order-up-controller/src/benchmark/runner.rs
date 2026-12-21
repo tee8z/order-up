@@ -3347,6 +3347,13 @@ rubric:
         assert!((report.summaries[0].total_cost_usd - 0.15).abs() < 1e-9);
         assert!((report.summaries[1].total_cost_usd - 0.10).abs() < 1e-9);
         assert_eq!(report.summaries[0].mean_correctness_score, Some(0.625));
+        let saved =
+            crate::benchmark::report_to_eval_record(&suite, &report, None, "cli", None, None);
+        let reliability = &saved.summary_json["summaries"][1]["reliability"];
+        assert_eq!(reliability["passed_any"], 0);
+        assert_eq!(reliability["comparison"]["ties"], 1);
+        assert!(reliability["comparison"]["win_interval_95"].is_null());
+        assert!(reliability["cost_per_pass_usd"].is_null());
         let md = report.render_markdown();
         assert!(md.contains("self_introspection"));
         assert!(md.contains("$0.1500"));

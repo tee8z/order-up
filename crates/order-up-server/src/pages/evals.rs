@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Form;
 use maud::{html, Markup};
+use order_up_controller::benchmark::report::Reliability;
 use order_up_core::evals::{
     EvalCatalogResponse, EvalKind, EvalRunDetail, EvalRunRecord, EvalRunStatus, EvalRunSummary,
     ModelPerformanceReport,
@@ -274,6 +275,47 @@ fn render_verified_autonomy_section(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ReliabilityRow {
+    profile_id: String,
+    trials_total: usize,
+    errors_count: usize,
+    reliability: Reliability,
+}
+
+fn render_reliability(summary: &serde_json::Value, repeats: i64) -> Markup {
+    let rows: Vec<_> = summary["summaries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| ReliabilityRow::deserialize(value).ok())
+        .collect();
+    html! {
+        @if !rows.is_empty() {
+            h3 { "Reliability · " (repeats) " runs per task" }
+            @for row in rows {
+                @let r = row.reliability;
+                p class="small" {
+                    strong { (row.profile_id) }
+                    " · " (r.first_attempt_passes) "/" (row.trials_total) " passed first try · "
+                    (r.retry_passes) " passed after retry · " (row.errors_count) " errors"
+                    @if let Some(cost) = r.cost_per_pass_usd {
+                        " · " (format!("${cost:.4} reported per pass"))
+                    }
+                    br;
+                    (r.complete_tasks) "/" (r.tasks_total) " tasks complete"
+                    @if r.complete_tasks > 0 {
+                        " · " (r.passed_any) " passed at least once · " (r.passed_all) " passed every time"
+                    }
+                    @if let Some(c) = r.comparison {
+                        br; (c.description())
                     }
                 }
             }
@@ -753,6 +795,9 @@ fn render_evals_page(
                     @if let Some(message) = &detail.run.error_message {
                         p class="small" { (message) }
                     }
+                    @if detail.run.kind == EvalKind::Benchmark {
+                        (render_reliability(&detail.run.summary_json, detail.run.repeats))
+                    }
                     @if detail.trials.is_empty() {
                         p class="muted small" { "No trial rows recorded yet." }
                     } @else {
@@ -1055,5 +1100,27 @@ pub async fn launch_form(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_reliability;
+    use serde_json::json;
+
+    #[test]
+    fn reliability_skips_legacy_summaries_and_escapes_ids() {
+        let mut data = json!({"summaries": [{"profile_id":"old"}]});
+        assert!(render_reliability(&data, 2).into_string().is_empty());
+        data["summaries"][0] = json!({
+            "profile_id":"<solo>", "trials_total":4, "errors_count":1,
+            "reliability":{"first_attempt_passes":1,"retry_passes":1,"tasks_total":2,
+                "complete_tasks":1,"passed_any":1,"passed_all":0,"cost_per_pass_usd":0.25}
+        });
+        let html = render_reliability(&data, 2).into_string();
+        assert!(html.contains("&lt;solo&gt;"));
+        assert!(html.contains("1/4 passed first try"));
+        assert!(html.contains("1/2 tasks complete"));
+        assert!(html.contains("$0.2500 reported per pass"));
     }
 }

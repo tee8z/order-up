@@ -3,6 +3,7 @@ import { Pressable, Text, TextInput, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  benchmarkReliability,
   formatElapsedMs,
   formatPctValue,
   formatTokenCount,
@@ -301,7 +302,8 @@ function RunTrialsInspector({
       </Text>
     );
   }
-  const trials = detailQuery.data.trials;
+  const { run, trials } = detailQuery.data;
+  const reliability = run?.kind === "benchmark" ? benchmarkReliability(run.summary_json) : [];
   if (trials.length === 0) {
     return (
       <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 6 }}>
@@ -321,6 +323,17 @@ function RunTrialsInspector({
         borderColor: c.border,
       }}
     >
+      {reliability.length > 0 && (
+        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700" }}>
+          Reliability · {run?.repeats} runs per task
+        </Text>
+      )}
+      {reliability.map((row) => (
+        <Text key={row.profile} style={{ color: c.foregroundMuted, fontSize: 12, marginBottom: 8 }}>
+          <Text style={{ fontWeight: "700" }}>{row.profile}{"\n"}</Text>
+          {row.text}
+        </Text>
+      ))}
       <Text
         style={{
           color: c.foregroundMuted,

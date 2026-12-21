@@ -6,6 +6,7 @@ import test from "node:test";
 register("./ts-resolve.mjs", import.meta.url);
 
 const {
+  benchmarkReliability,
   evalBlockerMessage,
   findModelPerformance,
   formatElapsedMs,
@@ -679,4 +680,27 @@ test("direct order intake requires a repository and separate acceptance criteria
     assert.equal(kitchenRpc.input.safeParse({ ...order, ...change }).success, false);
   }
   assert.equal(kitchenRpc.output.parse({ identifier: "PA-01234567" }).identifier, "PA-01234567");
+});
+
+test("benchmark reliability handles legacy reports and shows matched outcomes", () => {
+  assert.deepEqual(benchmarkReliability({}), []);
+  const row = {
+    profile_id: "advisor", trials_total: 6, errors_count: 1,
+    reliability: {
+      first_attempt_passes: 2, retry_passes: 1, cost_per_pass_usd: 0.3,
+      tasks_total: 3, complete_tasks: 2, passed_any: 2, passed_all: 1,
+      comparison: {
+        baseline: "solo", wins: 1, ties: 1, losses: 0, pass_delta_pp: 25,
+        win_interval_95: [0.20655, 1],
+      },
+    },
+  };
+  const rows = benchmarkReliability({ summaries: [{ profile_id: "legacy" }, row] });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].profile, "advisor");
+  assert.ok(rows[0].text.includes("2/6 passed first try · 1 passed after retry"));
+  assert.ok(rows[0].text.includes("$0.3000 reported per pass"));
+  assert.ok(rows[0].text.includes("2/3 tasks complete"));
+  assert.ok(rows[0].text.includes("vs solo — 1 wins, 1 ties, 0 losses by task (25.0 pp"));
+  assert.ok(rows[0].text.includes("20.7–100.0%"));
 });
