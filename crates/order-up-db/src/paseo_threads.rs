@@ -186,6 +186,8 @@ pub struct RunThreadSnapshot {
     pub review_status: Option<String>,
     pub next_actions: Vec<String>,
     pub pending_question: Option<RunQuestion>,
+    #[serde(default)]
+    pub shares: Vec<crate::run_shares::RunShare>,
     pub attempts: Vec<RunWorkerSession>,
     pub events: Vec<RunThreadEvent>,
     pub latest_seq: i64,
@@ -833,6 +835,41 @@ pub async fn mark_thread_events_delivered(
     Ok(updated)
 }
 
+// Select pending notices before pagination. The delivered resume marker
+// supplies the observer identity for subsequent notices. One feedback receipt
+// per run keeps a reconnect bounded without delaying owner questions.
+async fn delivery_events(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    pending: Option<&RunQuestion>,
+) -> Result<Vec<RunThreadEvent>> {
+    let rows = sqlx::query(
+        "SELECT run_id, seq, event_id, attempt, kind, stage, summary,
+                CASE WHEN kind = 'share_reply' THEN '{}' ELSE payload_json END AS payload_json,
+                record_in_history, delivered_to_chat, created
+         FROM run_thread_events
+         WHERE run_id = ?1 AND (
+           (kind = 'pr_resume' AND attempt = ?2)
+           OR (delivered_to_chat = 0 AND (
+             (kind = 'pr_resume_notice' AND attempt = ?2)
+             OR (record_in_history = 1 AND kind NOT IN ('share_reply', 'question'))
+             OR (kind = 'question' AND attempt = ?2 AND json_extract(payload_json, '$.question_id') = ?3)
+             OR seq = (SELECT MIN(seq) FROM run_thread_events
+                       WHERE run_id = ?1 AND kind = 'share_reply'
+                       AND record_in_history = 1 AND delivered_to_chat = 0)
+           ))
+         ) ORDER BY seq LIMIT 200",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(pending.map(|q| q.question_id.as_str()))
+    .fetch_all(conn)
+    .await
+    .map_err(db_err)?;
+    rows.iter().map(event_from_row).collect()
+}
+
 pub async fn thread_events_since(
     conn: &mut SqliteConnection,
     run_id: &str,
@@ -1312,6 +1349,20 @@ pub async fn run_thread_snapshot(
     run_id: &str,
     after_seq: i64,
 ) -> Result<Option<RunThreadSnapshot>> {
+    snapshot_for_view(conn, run_id, ThreadView::Detail(after_seq)).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadView {
+    Detail(i64),
+    Delivery,
+}
+
+pub(crate) async fn snapshot_for_view(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    view: ThreadView,
+) -> Result<Option<RunThreadSnapshot>> {
     let Some(binding) = binding_for_run(conn, run_id).await? else {
         return Ok(None);
     };
@@ -1320,9 +1371,14 @@ pub async fn run_thread_snapshot(
         return Ok(None);
     };
     let pending_question = pending_question_for_run(conn, run_id, run.attempt).await?;
-    let mut attempts = worker_sessions_for_run(conn, run_id).await?;
+    let delivery = matches!(view, ThreadView::Delivery);
+    let mut attempts = if delivery {
+        Vec::new()
+    } else {
+        worker_sessions_for_run(conn, run_id).await?
+    };
     // Backfill from `coding_sessions` if a session predates worker_sessions recording.
-    if attempts.is_empty() {
+    if !delivery && attempts.is_empty() {
         let coding_rows = sqlx::query(
             "SELECT attempt, session, provider, model, agent_id
              FROM coding_sessions
@@ -1395,7 +1451,12 @@ pub async fn run_thread_snapshot(
     .map_err(db_err)?
     .flatten();
 
-    let mut events = thread_events_since(conn, run_id, after_seq, 200).await?;
+    let mut events = match view {
+        ThreadView::Detail(after_seq) => thread_events_since(conn, run_id, after_seq, 200).await?,
+        ThreadView::Delivery => {
+            delivery_events(conn, run_id, run.attempt, pending_question.as_ref()).await?
+        }
+    };
     let latest_seq: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM run_thread_events WHERE run_id = ?")
             .bind(run_id)
@@ -1436,6 +1497,11 @@ pub async fn run_thread_snapshot(
     }
 
     Ok(Some(RunThreadSnapshot {
+        shares: if delivery {
+            Vec::new()
+        } else {
+            crate::run_shares::latest(conn, run_id).await?
+        },
         superseded_by: crate::replacements::replacement_id(conn, &run).await?,
         binding,
         run_id: run.id,

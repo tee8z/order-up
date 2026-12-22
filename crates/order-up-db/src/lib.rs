@@ -32,6 +32,7 @@ pub mod migrations;
 pub mod paseo_threads;
 mod replacements;
 pub mod review_escapes;
+pub mod run_shares;
 pub mod sandbox_receipts;
 pub mod scorers;
 pub mod store;

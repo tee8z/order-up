@@ -436,6 +436,8 @@ pub enum ControllerRpcRequest {
     BootstrapVerification(Box<BootstrapVerificationRpcRequest>),
     MarkLessonsConsolidated(MarkLessonsConsolidatedRpcRequest),
     AttachSession(Box<AttachSessionRpcRequest>),
+    PostRunShare(Box<order_up_db::run_shares::PostShare>),
+    ReplyRunShare(Box<order_up_db::run_shares::ReplyShare>),
     ReplyRunQuestion(Box<ReplyRunQuestionRpcRequest>),
     Cancel(RunIdRpcRequest),
     Retry(RunIdRpcRequest),
@@ -516,6 +518,8 @@ impl ControllerRpcRequest {
                 | "bootstrap_verification"
                 | "mark_lessons_consolidated"
                 | "attach_session"
+                | "post_run_share"
+                | "reply_run_share"
                 | "reply_run_question"
                 | "cancel"
                 | "retry"

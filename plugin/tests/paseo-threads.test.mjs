@@ -10,6 +10,7 @@ register("./ts-resolve.mjs", import.meta.url);
 const {
   RUN_CARD_KIND,
   RUN_NOTICE_KIND,
+  runNoticeItemDataSchema,
   acceptOrderedSnapshot,
   presentRunSnapshot,
   presentResumedPr,
@@ -926,7 +927,7 @@ test("ORDER_UP_HOSTED_CHAT_REPLIES switches wake prompts, run cards, and reply R
       { paseo: {} },
     );
     const toolNames = (opened?.tools ?? []).map((t) => t.name);
-    assert.deepEqual(toolNames, ["order_up_enqueue_run"]);
+    assert.deepEqual(toolNames, ["order_up_enqueue_run", "order_up_share_result"]);
 
     const replyHandler = hostedStub.handlers.get("order-up.thread.run.reply");
     assert.ok(replyHandler);
@@ -987,7 +988,7 @@ test("ORDER_UP_HOSTED_CHAT_REPLIES switches wake prompts, run cards, and reply R
       { paseo: {} },
     );
     const toolNames = (opened?.tools ?? []).map((t) => t.name);
-    assert.deepEqual(toolNames, ["order_up_enqueue_run", "order_up_reply_question"]);
+    assert.deepEqual(toolNames, ["order_up_enqueue_run", "order_up_share_result", "order_up_reply_question"]);
 
     const snapRes = await localStub.handlers.get("order-up.thread.run.snapshot")(
       { runId: snapshot.run_id },
@@ -1015,4 +1016,84 @@ test("ORDER_UP_HOSTED_CHAT_REPLIES switches wake prompts, run cards, and reply R
   } finally {
     cleanupLocal();
   }
+});
+
+test("share feedback retries a lost receipt without waking or duplicating a completed run", async () => {
+  const snapshot = makeSnapshot({
+    stage: "done", binding: { card_message_id: "existing-card" },
+    events: [{
+      seq: 225, event_id: "feedback", attempt: 1, kind: "share_reply", stage: "done",
+      summary: "Feedback on preview (revision 2): Compact", payload_json: "{}",
+      record_in_history: true, delivered_to_chat: false,
+    }],
+    latest_seq: 225,
+  });
+  const appended = [];
+  let receipts = 0;
+  const adapter = {
+    async inspectParent() { return { exists: true, archived: false }; },
+    async appendTimeline(id, item) { appended.push([id, item.id]); },
+    async wakeParent() { assert.fail("feedback cannot start a turn"); },
+    async ack(id, body) {
+      assert.equal(id, snapshot.run_id);
+      assert.deepEqual(body.delivered_event_ids, ["feedback"]);
+      if (++receipts === 1) throw new Error("lost acknowledgement");
+    },
+  };
+  const seen = new Map();
+  const reconcile = (state) => reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, state);
+  await assert.rejects(reconcile(seen), /lost acknowledgement/);
+  await reconcile(seen);
+  snapshot.events[0].delivered_to_chat = true;
+  await reconcile(new Map());
+  assert.equal(receipts, 2);
+  assert.deepEqual(appended, [[snapshot.binding.conversation_agent_id, "order-up-notice:feedback"]]);
+});
+
+test("restarting before a feedback receipt reuses the same timeline ID and renders the full answer", async () => {
+  const summary = `Feedback on ${"a".repeat(96)} (revision 9007199254740991): ${"👍".repeat(800)}`;
+  const snapshot = makeSnapshot({
+    binding: { card_message_id: "existing-card" },
+    events: [{
+      seq: 1, event_id: "feedback", attempt: 1, kind: "share_reply", stage: "coding",
+      summary, payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+    }],
+  });
+  const ids = [];
+  const adapter = {
+    async inspectParent() { return { exists: true, archived: false }; },
+    async appendTimeline(agent, item) {
+      assert.equal(agent, snapshot.binding.conversation_agent_id);
+      assert.equal(runNoticeItemDataSchema.parse(item.data).summary, summary);
+      ids.push(item.id);
+    },
+    async ack() {
+      if (ids.length === 1) throw new Error("restart");
+    },
+  };
+  const restart = () => reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, new Map());
+  await assert.rejects(restart(), /restart/);
+  await restart();
+  assert.deepEqual(ids, ["order-up-notice:feedback", "order-up-notice:feedback"]);
+});
+
+test("a later decision does not suppress a deferred feedback page", async () => {
+  const ids = [];
+  const adapter = {
+    async inspectParent() { return { exists: true, archived: false }; },
+    async appendTimeline(_agent, item) { ids.push(item.id); },
+    async ack() {},
+  };
+  const seen = new Map();
+  const notice = (seq, kind) => ({
+    seq, event_id: String(seq), attempt: 1, kind, stage: "coding", summary: kind,
+    payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+  });
+  const first = notice(1, "share_reply");
+  const second = notice(2, "share_reply");
+  for (const events of [[first, notice(3, "question")], [second], [second]]) {
+    const snap = makeSnapshot({ binding: { card_message_id: "card" }, events, latest_seq: 3 });
+    await reconcileBoundRunSnapshot(snap, snap.binding.paseo_server_id, adapter, seen);
+  }
+  assert.deepEqual(ids, ["order-up-notice:1", "order-up-notice:3", "order-up-notice:2"]);
 });

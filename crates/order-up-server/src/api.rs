@@ -873,6 +873,7 @@ pub async fn backfill_runs(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundRunIntakeAction {
+    PostRunShare,
     EnqueueRun,
     AttachSession,
     ResumePr,
@@ -884,6 +885,7 @@ enum BoundRunIntakeAction {
 impl BoundRunIntakeAction {
     fn from_rpc_action(action: &str) -> Option<Self> {
         match action {
+            "post_run_share" => Some(Self::PostRunShare),
             "resume_pr" => Some(Self::ResumePr),
             "draft_description" => Some(Self::DraftDescription),
             "edit_draft_description" => Some(Self::EditDraftDescription),
@@ -911,7 +913,8 @@ impl BoundRunIntakeAction {
             Self::AttachSession => serde_json::from_value::<AttachSessionRpcRequest>(payload)
                 .map(|req| ControllerRpcRequest::AttachSession(Box::new(req)))
                 .map_err(|err| format!("Invalid attach_session request: {err}")),
-            Self::ResumePr
+            Self::PostRunShare
+            | Self::ResumePr
             | Self::DraftDescription
             | Self::EditDraftDescription
             | Self::LinkReplacement => {
@@ -1111,6 +1114,37 @@ pub async fn attach_run_session(
     dispatch_bound_run_intake(state, headers, payload, BoundRunIntakeAction::AttachSession).await
 }
 
+pub async fn post_run_share(
+    actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(mut payload): Json<serde_json::Value>,
+) -> Response {
+    let Some(obj) = payload.as_object_mut() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    obj.insert("action".into(), serde_json::json!("post_run_share"));
+    obj.insert("run_id".into(), serde_json::json!(id));
+    controller_rpc(actor, State(state), headers, Json(payload)).await
+}
+
+pub async fn get_run_share(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path((id, item)): Path<(String, String)>,
+) -> Response {
+    match state.db.run_thread_snapshot(&id, i64::MAX).await {
+        Ok(snapshot) => {
+            match snapshot.and_then(|s| s.shares.into_iter().find(|s| s.post.item_id == item)) {
+                Some(share) => json_ok(share),
+                None => api_error(&state, OrderUpError::NotFound("Share not found.".into())),
+            }
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
 /// `POST /api/v1/runs/{id}/reply` — submit an owner's answer to a pending worker question.
 pub async fn reply_run_question(
     actor: Actor,
@@ -1126,7 +1160,12 @@ pub async fn reply_run_question(
         )
             .into_response();
     };
-    obj.insert("action".to_owned(), serde_json::json!("reply_run_question"));
+    let action = if obj.contains_key("item_id") {
+        "reply_run_share"
+    } else {
+        "reply_run_question"
+    };
+    obj.insert("action".to_owned(), serde_json::json!(action));
     obj.insert("run_id".to_owned(), serde_json::json!(id));
     controller_rpc(
         actor,
@@ -1139,6 +1178,8 @@ pub async fn reply_run_question(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct PaseoThreadRunsQuery {
+    #[serde(default)]
+    pub delivery: bool,
     #[serde(default)]
     pub server_id: Option<String>,
     #[serde(default)]
@@ -1166,11 +1207,18 @@ pub async fn paseo_thread_runs(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let limit = query.limit.unwrap_or(100);
-    match state
-        .db
-        .run_thread_snapshots_for_server(server_id.as_deref(), conv, limit)
-        .await
-    {
+    let result = if query.delivery {
+        state
+            .db
+            .run_thread_delivery_for_server(server_id.as_deref(), conv, limit)
+            .await
+    } else {
+        state
+            .db
+            .run_thread_snapshots_for_server(server_id.as_deref(), conv, limit)
+            .await
+    };
+    match result {
         Ok(runs) => json_ok(serde_json::json!({
             "server_id": server_id,
             "runs": runs,

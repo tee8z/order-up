@@ -2889,6 +2889,14 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn change_share(
+        &self,
+        change: crate::run_shares::Change,
+    ) -> std::result::Result<crate::run_shares::RunShare, OrderWriteError> {
+        Ok(crate::run_shares::apply(conn, change, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn create_run_question(
         &self,
         req: crate::paseo_threads::CreateRunQuestionRequest,

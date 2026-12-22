@@ -378,6 +378,7 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
 
     // Reject a forged conversation before dispatching any bound action.
     for action in [
+        "post_run_share",
         "resume_pr",
         "draft_description",
         "edit_draft_description",
@@ -496,6 +497,148 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
         })
         .await
         .unwrap();
+    let path = format!("/api/v1/runs/{run_id}/shares");
+    let headers = [
+        (HEADER_ORIGIN_CONTEXT, live_ctx.as_str()),
+        (HEADER_ORIGIN_PROOF, live_proof.as_str()),
+        (HEADER_SUBMISSION_ID, "sub-share-0001"),
+    ];
+    let mut post = json!({
+        "item_id":"preview", "attempt":1, "revision":1, "recipient":"tee8z",
+        "author_agent_id": live_parent, "summary":"CSV preview is ready",
+        "question":"Which layout?", "options":["Compact","Wide"], "recommendation":"Compact fits mobile."
+    });
+    assert!(!send_req(&app, loopback_post(&path, &post, &[]))
+        .await
+        .0
+        .is_success());
+    for _ in 0..2 {
+        let (status, share) = send_req(&app, loopback_post(&path, &post, &headers)).await;
+        assert_eq!(status, StatusCode::OK, "{share}");
+        assert_eq!(share["conversation_agent_id"], live_parent.to_string());
+    }
+    post["revision"] = json!(2);
+    post["author_agent_id"] = json!(run_worker);
+    assert!(!send_req(&app, loopback_post(&path, &post, &headers))
+        .await
+        .0
+        .is_success());
+    post["artifact_ref"] = json!("preview-v2");
+    post["author_agent_id"] = json!(bg_worker);
+    assert!(!send_req(&app, loopback_post(&path, &post, &headers))
+        .await
+        .0
+        .is_success());
+    post["author_agent_id"] = json!(run_worker);
+    let (status, share) = send_req(&app, loopback_post(&path, &post, &headers)).await;
+    assert_eq!(status, StatusCode::OK, "{share}");
+    let reply_path = format!("/api/v1/runs/{run_id}/reply");
+    let reply = json!({"item_id":"preview","revision":2,"attempt":1,"recipient":"tee8z",
+        "conversation_agent_id":live_parent,"answer":"Compact"});
+    for (key, value) in [
+        ("revision", json!(1)),
+        ("attempt", json!(2)),
+        ("recipient", json!("other")),
+        ("conversation_agent_id", json!(bg_worker)),
+        ("answer", json!("👍".repeat(1100))),
+    ] {
+        let mut bad = reply.clone();
+        bad[key] = value;
+        assert!(!send_req(&app, loopback_post(&reply_path, &bad, &[]))
+            .await
+            .0
+            .is_success());
+    }
+    for _ in 0..2 {
+        let (status, share) = send_req(&app, loopback_post(&reply_path, &reply, &[])).await;
+        assert_eq!(status, StatusCode::OK, "{share}");
+        assert_eq!(share["answer"], "Compact");
+    }
+    let mut conflict = reply;
+    conflict["answer"] = json!("Wide");
+    assert_eq!(
+        send_req(&app, loopback_post(&reply_path, &conflict, &[]))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (status, saved) = send_req(&app, loopback_get(&format!("{path}/preview"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["answer"], "Compact");
+    let snap = write_db
+        .read_handle()
+        .run_thread_snapshot(&run_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap.shares.len(), 1);
+    assert_eq!(snap.events.iter().filter(|e| e.kind == "share").count(), 2);
+    assert_eq!(
+        snap.events
+            .iter()
+            .filter(|e| e.kind == "share_reply" && e.record_in_history)
+            .count(),
+        1
+    );
+    assert!(snap.pending_question.is_none());
+
+    // Put the next two replies and the active question beyond the first
+    // detail page. A delivered observer marker must survive reconnect.
+    let marker = format!("run:{run_id}:att:1:pr_resume");
+    let mut delivered = vec![marker.clone()];
+    for index in 0..=205 {
+        let event_id = if index == 0 {
+            marker.clone()
+        } else {
+            format!("old-{index}")
+        };
+        let history = index % 2 == 1;
+        if history {
+            delivered.push(event_id.clone());
+        }
+        write_db
+            .append_run_thread_event(order_up_db::AppendRunThreadEventRequest {
+                run_id: run_id.clone(),
+                event_id,
+                attempt: 1,
+                kind: if index == 0 {
+                    "pr_resume"
+                } else if history {
+                    "ready"
+                } else {
+                    "progress"
+                }
+                .into(),
+                stage: "verification_queued".into(),
+                summary: "Previous event".into(),
+                payload_json: "{}".into(),
+                record_in_history: history,
+            })
+            .await
+            .unwrap();
+    }
+    write_db
+        .mark_thread_events_delivered(run_id.clone(), delivered)
+        .await
+        .unwrap();
+
+    // A full 100-run reconnect would exceed the plugin transport limit.
+    // Exercise the shared delivery projection with two large pending replies.
+    for item in ["first", "second"] {
+        post["item_id"] = json!(item);
+        post["summary"] = json!("s".repeat(600));
+        post["question"] = json!("q".repeat(400));
+        post["recommendation"] = json!("r".repeat(400));
+        post["options"] = json!((0..8)
+            .map(|i| format!("{i}{}", "x".repeat(119)))
+            .collect::<Vec<_>>());
+        let (status, body) = send_req(&app, loopback_post(&path, &post, &headers)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let feedback = json!({"item_id":item,"revision":2,"attempt":1,"recipient":"tee8z",
+            "conversation_agent_id":live_parent,"answer":"a".repeat(1600)});
+        let (status, body) = send_req(&app, loopback_post(&reply_path, &feedback, &[])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     let question = write_db
         .create_run_question(CreateRunQuestionRequest {
             question_id: None,
@@ -517,6 +660,65 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
         })
         .await
         .unwrap();
+
+    let list = "/api/v1/paseo/threads/runs";
+    let (_, full) = send_req(&app, loopback_get(list)).await;
+    let batch_size = |body: &Value| {
+        serde_json::to_vec(&json!({"runs":vec![&body["runs"][0];100]}))
+            .unwrap()
+            .len()
+    };
+    assert!(batch_size(&full) > 2 * 1024 * 1024);
+    assert_eq!(full["runs"][0]["shares"].as_array().unwrap().len(), 3);
+    let page = full["runs"][0]["events"].as_array().unwrap();
+    assert_eq!(page.len(), 200);
+    assert!(page.last().unwrap()["seq"].as_i64().unwrap() <= 200);
+    let (_, detail) = send_req(
+        &app,
+        loopback_get(&format!("{list}/{run_id}?after_seq=200")),
+    )
+    .await;
+    assert!(detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "question"));
+    for item in ["preview", "first", "second"] {
+        let (status, compact) =
+            send_req(&app, loopback_get(&format!("{list}?delivery=true"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(batch_size(&compact) < 2 * 1024 * 1024);
+        let run = &compact["runs"][0];
+        assert_eq!(run["shares"], json!([]));
+        let events = run["events"].as_array().unwrap();
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0]["seq"].as_i64() < pair[1]["seq"].as_i64()));
+        assert!(events.iter().any(|e| e["event_id"] == marker));
+        assert!(!events
+            .iter()
+            .any(|e| e["event_id"].as_str().unwrap().starts_with("old-")));
+        assert!(events
+            .iter()
+            .any(|e| e["kind"] == "question" && e["seq"].as_i64().unwrap() > 200));
+        let pending: Vec<_> = run["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|ev| ev["kind"] == "share_reply")
+            .collect();
+        assert_eq!(pending.len(), 1);
+        if item != "preview" {
+            assert!(pending[0]["seq"].as_i64().unwrap() > 200);
+        }
+        let event_id = format!("{run_id}:share_reply:{item}:2");
+        assert_eq!(pending[0]["event_id"], event_id);
+        assert_eq!(pending[0]["payload_json"], "{}");
+        write_db
+            .mark_thread_events_delivered(run_id.clone(), vec![event_id])
+            .await
+            .unwrap();
+    }
 
     // Wrong owner rejected with 409.
     let (st, bad_owner_body) = send_req(

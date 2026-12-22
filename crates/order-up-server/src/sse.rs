@@ -165,6 +165,8 @@ pub async fn builder_api_events(
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct PaseoThreadEventsQuery {
     #[serde(default)]
+    pub delivery: bool,
+    #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
     pub conversation_agent_id: Option<String>,
@@ -213,6 +215,7 @@ pub async fn paseo_thread_events(
             server_filter.as_deref(),
             run_filter.as_deref(),
             conv_filter.as_deref(),
+            query.delivery,
         )
         .await;
         let mut failed = initial.is_none();
@@ -246,6 +249,7 @@ pub async fn paseo_thread_events(
                 server_filter.as_deref(),
                 run_filter.as_deref(),
                 conv_filter.as_deref(),
+                query.delivery,
             )
             .await
             else {
@@ -294,12 +298,18 @@ async fn load_thread_runs_json(
     srv: Option<&str>,
     rid: Option<&str>,
     conv: Option<&str>,
+    delivery: bool,
 ) -> Option<String> {
     let runs = if let Some(id) = rid {
         match st.db.run_thread_snapshot(id, 0).await.ok()? {
             Some(snap) => vec![snap],
             None => Vec::new(),
         }
+    } else if delivery {
+        st.db
+            .run_thread_delivery_for_server(srv, conv, 100)
+            .await
+            .ok()?
     } else {
         st.db
             .run_thread_snapshots_for_server(srv, conv, 100)
