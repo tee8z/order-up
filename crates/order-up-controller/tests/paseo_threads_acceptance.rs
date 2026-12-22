@@ -30,7 +30,7 @@ use order_up_adapters::paseo::{
 };
 use order_up_controller::paseo_origin::{
     reject_untrusted_origin_fields, sign_origin_context, verify_origin_headers,
-    OriginContextPayload, OriginError, VerifiedPaseoOrigin, INTERNAL_ORIGIN_FIELD,
+    OriginContextPayload, OriginError, VerifiedPaseoOrigin,
 };
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps};
 use order_up_db::{
@@ -289,14 +289,29 @@ deployment = "Remote Buzz agent + GitHub PR."
     (Controller::new(deps), db, writer)
 }
 
-fn bound_enqueue_payload(title: &str, instructions: &str, origin: &VerifiedPaseoOrigin) -> Value {
-    json!({
+async fn enqueue_bound(
+    controller: &Controller,
+    title: &str,
+    instructions: &str,
+    origin: &VerifiedPaseoOrigin,
+) -> Value {
+    let typed = order_up_controller::rpc::ControllerRpcRequest::from_value(json!({
         "action": "enqueue_run",
         "target_id": "ghost-kitchen",
         "title": title,
         "instructions": instructions,
-        INTERNAL_ORIGIN_FIELD: origin,
-    })
+    }))
+    .unwrap();
+    controller
+        .handle_rpc_with_origin(
+            typed,
+            order_up_controller::rpc::TrustedRpcOrigin {
+                verified_paseo_origin: Some(origin.clone()),
+                paseo_thread: None,
+            },
+        )
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -349,30 +364,27 @@ async fn acceptance_all_six_paseo_thread_exercises() {
         .await
         .unwrap();
 
-    let r1 = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Fix flaky checkout test",
-            "Eliminate race condition in checkout retry handler and add regression test.",
-            &o1,
-        ))
-        .await
-        .unwrap();
-    let r2 = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Tighten sandbox metrics cap",
-            "Bound worker metric retention and expose truncation indicator cleanly.",
-            &o2,
-        ))
-        .await
-        .unwrap();
-    let r3 = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Keep draft PR banner distinct",
-            "Distinguish draft pull requests from merged pull requests in thread notices.",
-            &o3,
-        ))
-        .await
-        .unwrap();
+    let r1 = enqueue_bound(
+        &controller,
+        "Fix flaky checkout test",
+        "Eliminate race condition in checkout retry handler and add regression test.",
+        &o1,
+    )
+    .await;
+    let r2 = enqueue_bound(
+        &controller,
+        "Tighten sandbox metrics cap",
+        "Bound worker metric retention and expose truncation indicator cleanly.",
+        &o2,
+    )
+    .await;
+    let r3 = enqueue_bound(
+        &controller,
+        "Keep draft PR banner distinct",
+        "Distinguish draft pull requests from merged pull requests in thread notices.",
+        &o3,
+    )
+    .await;
 
     let run1 = r1["run_id"].as_str().unwrap().to_owned();
     let run2 = r2["run_id"].as_str().unwrap().to_owned();
@@ -593,14 +605,13 @@ async fn acceptance_all_six_paseo_thread_exercises() {
     // Exercise 3: Dropped enqueue response deduplication + two intentional
     // identical-text submissions + state survives restart.
     // -------------------------------------------------------------------------
-    let retry_dup = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Fix flaky checkout test",
-            "Eliminate race condition in checkout retry handler and add regression test.",
-            &o1,
-        ))
-        .await
-        .unwrap();
+    let retry_dup = enqueue_bound(
+        &controller,
+        "Fix flaky checkout test",
+        "Eliminate race condition in checkout retry handler and add regression test.",
+        &o1,
+    )
+    .await;
     assert_eq!(retry_dup["run_id"], json!(run1));
     assert_eq!(retry_dup["deduplicated"], json!(true));
 
@@ -608,14 +619,13 @@ async fn acceptance_all_six_paseo_thread_exercises() {
         submission_id: "sub-task-0001-second".into(),
         ..o1.clone()
     };
-    let second_run = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Fix flaky checkout test",
-            "Eliminate race condition in checkout retry handler and add regression test.",
-            &o1_second_intentional,
-        ))
-        .await
-        .unwrap();
+    let second_run = enqueue_bound(
+        &controller,
+        "Fix flaky checkout test",
+        "Eliminate race condition in checkout retry handler and add regression test.",
+        &o1_second_intentional,
+    )
+    .await;
     assert_eq!(second_run["deduplicated"], json!(false));
     assert_ne!(second_run["run_id"], json!(run1));
 
@@ -943,14 +953,13 @@ deployment = "Remote Buzz agent + GitHub PR."
         })
         .await
         .unwrap();
-    let r1 = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Crash restart adoption test",
-            "Verify live coding session is adopted without launching a duplicate.",
-            &o1,
-        ))
-        .await
-        .unwrap();
+    let r1 = enqueue_bound(
+        &controller,
+        "Crash restart adoption test",
+        "Verify live coding session is adopted without launching a duplicate.",
+        &o1,
+    )
+    .await;
     let run1 = r1["run_id"].as_str().unwrap().to_owned();
     let run1_uuid = Uuid::parse_str(&run1).unwrap();
     let existing_session = Uuid::new_v4();
@@ -1208,14 +1217,13 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
         })
         .await
         .unwrap();
-    let queued = controller
-        .handle_rpc(bound_enqueue_payload(
-            "Recover a lost coder",
-            "Check the thread after losing contact with a worker.",
-            &origin,
-        ))
-        .await
-        .unwrap();
+    let queued = enqueue_bound(
+        &controller,
+        "Recover a lost coder",
+        "Check the thread after losing contact with a worker.",
+        &origin,
+    )
+    .await;
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
     let stage = |name: &str| RecordRunEventRequest {
         run_id: run_id.clone(),

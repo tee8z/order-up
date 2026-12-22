@@ -1,12 +1,21 @@
 //! Metadata-only operations bound to the signed, originating Paseo conversation.
-use super::{req_str, Controller};
-use crate::paseo_origin::{VerifiedPaseoOrigin, INTERNAL_ORIGIN_FIELD};
+use super::Controller;
+use crate::paseo_origin::VerifiedPaseoOrigin;
+use crate::rpc::{
+    DraftDescriptionRpcRequest, EditDraftDescriptionRpcRequest, LinkReplacementRpcRequest,
+};
 use anyhow::{ensure, Context, Result};
 use order_up_adapters::github::parse_pr_url;
 use order_up_core::{config::RuntimeMode, git_queue::MergeMode, lessons::ORDER_UP_BRANCH_PREFIX};
 use order_up_db::{AppendRunThreadEventRequest, ACTIVE_STAGES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+pub(super) enum DraftAction {
+    Read(DraftDescriptionRpcRequest),
+    Edit(Box<EditDraftDescriptionRpcRequest>),
+    LinkReplacement(LinkReplacementRpcRequest),
+}
 
 impl Controller {
     async fn require_source_chat(&self, id: &str, origin: &VerifiedPaseoOrigin) -> Result<()> {
@@ -26,42 +35,50 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn rpc_draft_action(&self, action: &str, req: &Value) -> Result<Value> {
-        let origin: VerifiedPaseoOrigin =
-            serde_json::from_value(req[INTERNAL_ORIGIN_FIELD].clone())
-                .context("A signed Paseo conversation is required")?;
-        let id = req_str(req, "run_id")?;
-        self.require_source_chat(id, &origin).await?;
-        let allowed: &[&str] = match action {
-            "link_replacement" => &["replacement_run_id", "attempt"],
-            "draft_description" => &["head"],
-            _ => &["head", "body_sha256", "old_text", "new_text"],
+    pub(super) async fn rpc_draft_action(
+        &self,
+        action: DraftAction,
+        origin: Option<VerifiedPaseoOrigin>,
+    ) -> Result<Value> {
+        let origin = origin.context("A signed Paseo conversation is required")?;
+        let id = match &action {
+            DraftAction::Read(req) => req.run_id.as_str(),
+            DraftAction::Edit(req) => req.run_id.as_str(),
+            DraftAction::LinkReplacement(req) => req.run_id.as_str(),
         };
-        ensure!(
-            req.as_object().is_some_and(|o| o.keys().all(|k| matches!(
-                k.as_str(),
-                "action" | "run_id" | INTERNAL_ORIGIN_FIELD
-            ) || allowed.contains(&k.as_str()))),
-            "Unsupported field for {action}"
-        );
-        if action == "link_replacement" {
-            let replacement = req_str(req, "replacement_run_id")?;
-            let attempt = req["attempt"]
-                .as_i64()
-                .context("Expected the stopped run attempt")?;
-            self.require_source_chat(replacement, &origin).await?;
+        if id.is_empty() {
+            anyhow::bail!("Missing required field `run_id`");
+        }
+        self.require_source_chat(id, &origin).await?;
+        if let DraftAction::LinkReplacement(req) = action {
+            if req.replacement_run_id.is_empty() {
+                anyhow::bail!("Missing required field `replacement_run_id`");
+            }
+            self.require_source_chat(&req.replacement_run_id, &origin)
+                .await?;
             let closed = self
                 .deps
                 .db
-                .link_replacement(id.into(), attempt, replacement.into())
+                .link_replacement(
+                    req.run_id.clone(),
+                    req.attempt,
+                    req.replacement_run_id.clone(),
+                )
                 .await?;
             return Ok(
                 json!({"status":if closed {"superseded"} else {"waiting_for_merge"},
-                "run_id":id,"replacement_run_id":replacement}),
+                "run_id":req.run_id,"replacement_run_id":req.replacement_run_id}),
             );
         }
 
-        let head = req_str(req, "head")?;
+        let head = match &action {
+            DraftAction::Read(req) => req.head.as_str(),
+            DraftAction::Edit(req) => req.head.as_str(),
+            DraftAction::LinkReplacement(_) => unreachable!(),
+        };
+        if head.is_empty() {
+            anyhow::bail!("Missing required field `head`");
+        }
         let db = &self.deps.db;
         let run = db
             .read_handle()
@@ -97,11 +114,15 @@ impl Controller {
         );
         let github = &self.deps.github;
         let read = || github.draft_body(&repo, number, branch, &profile.branch, head);
-        if action == "draft_description" {
-            let body = read().await?;
-            return Ok(json!({"pr_url":url,"head":head,"body":body,
-                "body_sha256":format!("{:x}",Sha256::digest(body.as_bytes()))}));
-        }
+        let edit = match &action {
+            DraftAction::Read(_) => {
+                let body = read().await?;
+                return Ok(json!({"pr_url":url,"head":head,"body":body,
+                    "body_sha256":format!("{:x}",Sha256::digest(body.as_bytes()))}));
+            }
+            DraftAction::Edit(req) => req,
+            DraftAction::LinkReplacement(_) => unreachable!(),
+        };
         // Serialize local description writers per PR. GitHub's body PATCH has no expected-head parameter.
         let _guard = self
             .draft_edit_locks
@@ -130,9 +151,12 @@ impl Controller {
                 && db.read_handle().run_by_id(id).await?.as_ref() == Some(&run),
             "Run changed or execution paused"
         );
-        let old = req_str(req, "old_text")?;
-        let new = req_str(req, "new_text")?;
-        let expected = req_str(req, "body_sha256")?;
+        let old = edit.old_text.as_str();
+        let new = edit.new_text.as_str();
+        let expected = edit.body_sha256.as_str();
+        if old.is_empty() || expected.is_empty() {
+            anyhow::bail!("Missing required draft edit field");
+        }
         let body = read().await?;
         ensure!(
             format!("{:x}", Sha256::digest(body.as_bytes())) == expected,

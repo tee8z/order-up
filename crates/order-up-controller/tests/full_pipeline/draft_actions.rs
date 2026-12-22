@@ -1,19 +1,43 @@
 use super::*;
+use order_up_controller::paseo_origin::VerifiedPaseoOrigin;
+use order_up_controller::rpc::{ControllerRpcRequest, TrustedRpcOrigin};
 use serde_json::Value;
 
-fn origin(chat: &str) -> Value {
-    json!({"owner":"owner","server_id":"paseo-test","conversation_agent_id":chat,
-            "workspace_id":null,"submission_id":Uuid::new_v4().to_string()})
+fn origin(chat: &str) -> VerifiedPaseoOrigin {
+    VerifiedPaseoOrigin {
+        owner: "owner".to_owned(),
+        server_id: "paseo-test".to_owned(),
+        conversation_agent_id: chat.to_owned(),
+        workspace_id: None,
+        submission_id: Uuid::new_v4().to_string(),
+    }
+}
+
+fn trusted(chat: &str) -> TrustedRpcOrigin {
+    TrustedRpcOrigin {
+        verified_paseo_origin: Some(origin(chat)),
+        paseo_thread: None,
+    }
+}
+
+async fn rpc_with_origin(
+    controller: &order_up_controller::Controller,
+    payload: Value,
+    origin: TrustedRpcOrigin,
+) -> anyhow::Result<Value> {
+    let typed = ControllerRpcRequest::from_value(payload)?;
+    controller.handle_rpc_with_origin(typed, origin).await
 }
 
 async fn bound_run(h: &TestHarness, chat: &str, pr: u64, stage: &str) -> String {
-    let queued = h
-        .controller
-        .handle_rpc(json!({"action":"enqueue_run","target_id":"demo",
-        "title":"Payments guide","instructions":"Correct the payments guide for this PR.",
-        "_verified_paseo_origin":origin(chat)}))
-        .await
-        .unwrap();
+    let queued = rpc_with_origin(
+        &h.controller,
+        json!({"action":"enqueue_run","target_id":"demo",
+        "title":"Payments guide","instructions":"Correct the payments guide for this PR."}),
+        trusted(chat),
+    )
+    .await
+    .unwrap();
     let id = queued["run_id"].as_str().unwrap();
     h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
         run_id: id.into(),
@@ -47,9 +71,12 @@ async fn description_edit_requires_current_draft_and_preserves_review_and_unrela
     let id = bound_run(&h, "engineering", 7, "needs_you").await;
     let head = "a".repeat(40);
     register_open_pr(&h.github, 7, "order-up/guide-7", &head);
-    let mut req = json!({"action":"draft_description","run_id":id,"head":head,
-        "_verified_paseo_origin":origin("engineering")});
-    assert!(h.controller.handle_rpc(req.clone()).await.is_err());
+    let mut req = json!({"action":"draft_description","run_id":id,"head":head});
+    assert!(
+        rpc_with_origin(&h.controller, req.clone(), trusted("engineering"))
+            .await
+            .is_err()
+    );
     h.github
         .landing_prs
         .lock()
@@ -57,7 +84,34 @@ async fn description_edit_requires_current_draft_and_preserves_review_and_unrela
         .get_mut(&7)
         .unwrap()
         .is_draft = true;
-    let preview = h.controller.handle_rpc(req.clone()).await.unwrap();
+
+    // Raw `handle_rpc` must never promote body-supplied `_verified_paseo_origin` into trusted origin.
+    let mut spoofed = req.clone();
+    spoofed["_verified_paseo_origin"] = serde_json::to_value(origin("engineering")).unwrap();
+    assert!(h.controller.handle_rpc(spoofed).await.is_err());
+    let unbound_enqueue = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Spoofed origin check",
+            "instructions": "Body-supplied _verified_paseo_origin must be ignored by handle_rpc.",
+            "_verified_paseo_origin": serde_json::to_value(origin("engineering")).unwrap()
+        }))
+        .await
+        .unwrap();
+    let unbound_id = unbound_enqueue["run_id"].as_str().unwrap();
+    assert!(h
+        .db
+        .read_handle()
+        .paseo_binding_for_run(unbound_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    let preview = rpc_with_origin(&h.controller, req.clone(), trusted("engineering"))
+        .await
+        .unwrap();
     req["action"] = json!("edit_draft_description");
     req["old_text"] = json!("Wait for #5");
     req["new_text"] = json!("Merged in #6");
@@ -65,24 +119,68 @@ async fn description_edit_requires_current_draft_and_preserves_review_and_unrela
     for (k, v) in [
         ("head", json!("b".repeat(40))),
         ("body_sha256", json!("bad")),
-        ("_verified_paseo_origin", origin("other")),
-        ("_verified_paseo_origin", Value::Null),
         ("old_text", json!("e")),
         ("old_text", json!("absent")),
         ("pr_url", json!("other")),
     ] {
         let mut bad = req.clone();
         bad[k] = v;
-        assert!(h.controller.handle_rpc(bad).await.is_err(), "{k}");
+        assert!(
+            rpc_with_origin(&h.controller, bad, trusted("engineering"))
+                .await
+                .is_err(),
+            "{k}"
+        );
     }
+    assert!(
+        rpc_with_origin(&h.controller, req.clone(), trusted("other"))
+            .await
+            .is_err()
+    );
+    assert!(
+        rpc_with_origin(&h.controller, req.clone(), TrustedRpcOrigin::default())
+            .await
+            .is_err()
+    );
     assert!(h.github.updated_pr_bodies.lock().unwrap().is_empty());
-    let response = h.controller.handle_rpc(req.clone()).await.unwrap();
+    let response = rpc_with_origin(&h.controller, req.clone(), trusted("engineering"))
+        .await
+        .unwrap();
     assert_eq!(response["status"], "description_updated");
-    assert!(h.controller.handle_rpc(req).await.is_err());
+    assert!(
+        rpc_with_origin(&h.controller, req.clone(), trusted("engineering"))
+            .await
+            .is_err()
+    );
     assert_eq!(
         *h.github.updated_pr_bodies.lock().unwrap(),
         vec![(7, "Guide\nMerged in #6\nChecks passed".into())]
     );
+
+    // Deleting a unique excerpt via empty `new_text: ""` must succeed while preserving
+    // the non-empty-result guard.
+    let mut delete_req = req.clone();
+    delete_req["body_sha256"] = response["body_sha256"].clone();
+    delete_req["old_text"] = json!("Merged in #6\n");
+    delete_req["new_text"] = json!("");
+    let deleted = rpc_with_origin(&h.controller, delete_req, trusted("engineering"))
+        .await
+        .unwrap();
+    assert_eq!(deleted["status"], "description_updated");
+    assert_eq!(
+        h.github.updated_pr_bodies.lock().unwrap().last().unwrap().1,
+        "Guide\nChecks passed"
+    );
+    let mut wipe_all = req;
+    wipe_all["body_sha256"] = deleted["body_sha256"].clone();
+    wipe_all["old_text"] = json!("Guide\nChecks passed");
+    wipe_all["new_text"] = json!("");
+    assert!(
+        rpc_with_origin(&h.controller, wipe_all, trusted("engineering"))
+            .await
+            .is_err()
+    );
+
     assert!(h.github.ready_prs.lock().unwrap().is_empty());
     let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
     assert_eq!(run.stage, "needs_you");
@@ -117,16 +215,19 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
     .await
     .unwrap();
     let new = bound_run(&h, "engineering", 6, "pr_open").await;
-    let link = |id: &str| {
-        json!({"action":"link_replacement","run_id":id,"attempt":attempt,"replacement_run_id":new,
-        "_verified_paseo_origin":origin("engineering")})
-    };
+    let link = |id: &str| json!({"action":"link_replacement","run_id":id,"attempt":attempt,"replacement_run_id":new});
     for id in [&active, &unrelated, &pending, &new] {
-        assert!(h.controller.handle_rpc(link(id)).await.is_err());
+        assert!(
+            rpc_with_origin(&h.controller, link(id), trusted("engineering"))
+                .await
+                .is_err()
+        );
     }
     for _ in 0..2 {
         assert_eq!(
-            h.controller.handle_rpc(link(&old)).await.unwrap()["status"],
+            rpc_with_origin(&h.controller, link(&old), trusted("engineering"))
+                .await
+                .unwrap()["status"],
             "waiting_for_merge"
         );
     }
@@ -139,14 +240,20 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
             .stage,
         "failed"
     );
-    h.controller.handle_rpc(link(&retry)).await.unwrap();
+    rpc_with_origin(&h.controller, link(&retry), trusted("engineering"))
+        .await
+        .unwrap();
     let stopped = h.db.read_handle().run_by_id(&retry).await.unwrap().unwrap();
     h.db.queue_retry(retry.clone(), 10, stopped.profile_hash, stopped.fingerprint)
         .await
         .unwrap();
     transition(&h, &retry, "failed").await;
     // A delayed delivery of the first attempt's request must not retire its retry.
-    assert!(h.controller.handle_rpc(link(&retry)).await.is_err());
+    assert!(
+        rpc_with_origin(&h.controller, link(&retry), trusted("engineering"))
+            .await
+            .is_err()
+    );
     let current = h.db.read_handle().run_by_id(&new).await.unwrap().unwrap();
     let url = current.pr_url.clone().unwrap();
     assert!(h
@@ -186,7 +293,9 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
     // Existing merged work can be linked retrospectively. Replays don't duplicate events.
     for id in [&other, &old] {
         assert_eq!(
-            h.controller.handle_rpc(link(id)).await.unwrap()["status"],
+            rpc_with_origin(&h.controller, link(id), trusted("engineering"))
+                .await
+                .unwrap()["status"],
             "superseded"
         );
     }

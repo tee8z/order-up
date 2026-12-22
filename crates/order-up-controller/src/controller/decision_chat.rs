@@ -67,8 +67,6 @@ pub struct ResolveDecisionChatRequest {
     pub answer: String,
     #[serde(default)]
     pub amend: bool,
-    #[serde(default, rename = "_paseo_thread")]
-    pub paseo_thread: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -337,6 +335,7 @@ impl Controller {
     pub(super) async fn resolve_decision_chat(
         &self,
         request: ResolveDecisionChatRequest,
+        paseo_thread: Option<&str>,
     ) -> Result<ResolveDecisionChatResponse> {
         let issue_id = validate_positive_id(request.issue_id, "issue_id")?;
         let wait_id = validate_positive_id(request.wait_id, "wait_id")?;
@@ -370,7 +369,7 @@ impl Controller {
         let chat_prefix = format!("{prefix}{agent_id}:");
         let answer_hash = text_hash(answer);
         let marker = format!("{chat_prefix}{answer_hash} -->");
-        let thread = request.paseo_thread.as_deref().map_or_else(
+        let thread = paseo_thread.map_or_else(
             || format!("Paseo chat ID: `{agent_id}`"),
             |url| format!("[Paseo chat]({url})"),
         );
@@ -578,10 +577,7 @@ mod tests {
         }))
         .unwrap();
         assert!(resolve.amend);
-        assert_eq!(
-            resolve.paseo_thread.as_deref(),
-            Some("paseo://h/host/agent/123")
-        );
+        assert_eq!(resolve.answer, "Ship it");
 
         assert_eq!(
             serde_json::to_value(LinkDecisionChatResponse { linked: true }).unwrap(),

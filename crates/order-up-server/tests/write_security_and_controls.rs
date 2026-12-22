@@ -258,6 +258,23 @@ async fn read_only_mode_disables_controls_and_rejects_all_writes_with_405() {
     let (status, _, _) = send(&app, req).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 
+    // Malformed mutation on `/api/v1/desk` in read-only mode must still return 405
+    // (writer check precedes mutation payload decoding), not HTTP 200 `{refused}`.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/desk")
+        .header(header::HOST, "127.0.0.1:8741")
+        .header(LOCAL_API_HEADER, "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"action": "record"}).to_string()))
+        .unwrap();
+    let (status, headers, _) = send(&app, req).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        headers.get(header::ALLOW).and_then(|v| v.to_str().ok()),
+        Some("GET, HEAD")
+    );
+
     close_writer(writer).await;
 }
 

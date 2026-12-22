@@ -2964,21 +2964,40 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
     );
     assert_eq!(detail["issue"]["waits"][0]["note"], "");
 
+    let resolve_with_thread = |payload: Value, thread: &str| {
+        let controller = h.controller.clone();
+        let thread = thread.to_owned();
+        async move {
+            let typed = order_up_controller::rpc::ControllerRpcRequest::from_value(payload)?;
+            controller
+                .handle_rpc_with_origin(
+                    typed,
+                    order_up_controller::rpc::TrustedRpcOrigin {
+                        verified_paseo_origin: None,
+                        paseo_thread: Some(thread),
+                    },
+                )
+                .await
+        }
+    };
+    let mut thread_link =
+        "paseo://h/paseo-host/agent/f01fcb8a-97bb-47c2-827e-2091e9a9a140".to_owned();
+
     link["action"] = json!("resolve_decision_chat");
     link["answer"] = json!("Quarantine this test today.");
-    link["_paseo_thread"] =
-        json!("paseo://h/paseo-host/agent/f01fcb8a-97bb-47c2-827e-2091e9a9a140");
 
     let mut foreign = link.clone();
     foreign["agent_id"] = json!("5ddef59f-e14d-4ec4-9aa7-6a468192e784");
     assert_eq!(
-        h.controller.handle_rpc(foreign).await.unwrap(),
+        resolve_with_thread(foreign, &thread_link).await.unwrap(),
         json!({ "resolved": false, "amended": false })
     );
     assert!(h.tracker.comments(92, 20).await.unwrap().is_empty());
 
     h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
-    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    assert!(resolve_with_thread(link.clone(), &thread_link)
+        .await
+        .is_err());
     assert_eq!(h.tracker.issue(92, None).await.unwrap().waits.len(), 2);
 
     let mut replacement = link.clone();
@@ -3001,22 +3020,27 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
     delivery["delivered"] = json!(true);
     h.controller.handle_rpc(delivery).await.unwrap();
     assert_eq!(
-        h.controller.handle_rpc(link.clone()).await.unwrap(),
+        resolve_with_thread(link.clone(), &thread_link)
+            .await
+            .unwrap(),
         json!({ "resolved": false, "amended": false })
     );
     link["agent_id"] = replacement["agent_id"].clone();
-    link["_paseo_thread"] =
-        json!("paseo://h/paseo-host/agent/5ddef59f-e14d-4ec4-9aa7-6a468192e784");
+    thread_link = "paseo://h/paseo-host/agent/5ddef59f-e14d-4ec4-9aa7-6a468192e784".to_owned();
     h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
-    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    assert!(resolve_with_thread(link.clone(), &thread_link)
+        .await
+        .is_err());
     let comments = h.tracker.comments(92, 20).await.unwrap();
     assert_eq!(comments.len(), 2);
     assert!(comments[0]["content"]
         .as_str()
         .unwrap()
-        .contains(link["_paseo_thread"].as_str().unwrap()));
+        .contains(thread_link.as_str()));
     h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
-    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    assert!(resolve_with_thread(link.clone(), &thread_link)
+        .await
+        .is_err());
     assert_eq!(h.tracker.comments(92, 20).await.unwrap().len(), 2);
 
     {
@@ -3025,7 +3049,9 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
         *receipt = receipt.replace("Quarantine this test today.", "An edited answer.");
     }
     h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
-    assert!(h.controller.handle_rpc(link.clone()).await.is_err());
+    assert!(resolve_with_thread(link.clone(), &thread_link)
+        .await
+        .is_err());
     let restored = h.tracker.comments(92, 20).await.unwrap();
     assert_eq!(restored.len(), 3);
     assert!(restored[0]["content"]
@@ -3035,11 +3061,15 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
 
     link["answer"] = json!("Keep this test in the gate after all.");
     assert_eq!(
-        h.controller.handle_rpc(link.clone()).await.unwrap()["resolved"],
+        resolve_with_thread(link.clone(), &thread_link)
+            .await
+            .unwrap()["resolved"],
         true
     );
     assert_eq!(
-        h.controller.handle_rpc(link.clone()).await.unwrap()["resolved"],
+        resolve_with_thread(link.clone(), &thread_link)
+            .await
+            .unwrap()["resolved"],
         false
     );
     let comments = h.tracker.comments(92, 20).await.unwrap();
@@ -19275,21 +19305,35 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
         });
     let first_chat = Uuid::new_v4().to_string();
     let other_chat = Uuid::new_v4().to_string();
-    let origin = |chat: &str| {
-        json!({
-            "owner":"owner","server_id":"paseo-test","conversation_agent_id":chat,
-            "workspace_id":null,"submission_id":"test-resume"
-        })
+    let make_origin = |chat: &str| order_up_controller::paseo_origin::VerifiedPaseoOrigin {
+        owner: "owner".to_owned(),
+        server_id: "paseo-test".to_owned(),
+        conversation_agent_id: chat.to_owned(),
+        workspace_id: None,
+        submission_id: "test-resume".to_owned(),
     };
-    let submit = if from_other_chat {
-        json!({
+    let queued = if from_other_chat {
+        let typed = order_up_controller::rpc::ControllerRpcRequest::from_value(json!({
             "action":"enqueue_run", "target_id":"demo", "title":"Retained PR",
-            "instructions":"Fix the existing PR.", "_verified_paseo_origin":origin(&first_chat)
-        })
+            "instructions":"Fix the existing PR."
+        }))
+        .unwrap();
+        h.controller
+            .handle_rpc_with_origin(
+                typed,
+                order_up_controller::rpc::TrustedRpcOrigin {
+                    verified_paseo_origin: Some(make_origin(&first_chat)),
+                    paseo_thread: None,
+                },
+            )
+            .await
+            .unwrap()
     } else {
-        json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"})
+        h.controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap()
     };
-    let queued = h.controller.handle_rpc(submit).await.unwrap();
     let id = queued["run_id"].as_str().unwrap();
     let (stage, summary) = run_until_stage(&h, id, "verification_queued", 10).await;
     assert_eq!(stage, "verification_queued", "{summary}");
@@ -19348,12 +19392,22 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
         let err = h.controller.handle_rpc(retry.clone()).await.unwrap_err();
         assert!(err.to_string().contains("resume_pr"), "{err}");
     }
-    let mut request = request;
     let expected_stage = if from_other_chat {
-        request["_verified_paseo_origin"] = origin(&other_chat);
-        let mut wrong = request.clone();
-        wrong["_verified_paseo_origin"]["server_id"] = json!("another-server");
-        assert!(h.controller.handle_rpc(wrong).await.is_err());
+        let mut wrong_origin = make_origin(&other_chat);
+        wrong_origin.server_id = "another-server".to_owned();
+        let typed_wrong =
+            order_up_controller::rpc::ControllerRpcRequest::from_value(request.clone()).unwrap();
+        assert!(h
+            .controller
+            .handle_rpc_with_origin(
+                typed_wrong,
+                order_up_controller::rpc::TrustedRpcOrigin {
+                    verified_paseo_origin: Some(wrong_origin),
+                    paseo_thread: None,
+                },
+            )
+            .await
+            .is_err());
         *h.paseo.review_verdict.lock().unwrap() = Some(json!({
             "verdict": "changes",
             "findings": [{"severity":"major","file":"src/lib.rs","line":3,"summary":"Cap the retry delay."}],
@@ -19364,12 +19418,22 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
     } else {
         "ready"
     };
-    let action = if from_other_chat {
-        request.clone()
+    let result = if from_other_chat {
+        let typed =
+            order_up_controller::rpc::ControllerRpcRequest::from_value(request.clone()).unwrap();
+        h.controller
+            .handle_rpc_with_origin(
+                typed,
+                order_up_controller::rpc::TrustedRpcOrigin {
+                    verified_paseo_origin: Some(make_origin(&other_chat)),
+                    paseo_thread: None,
+                },
+            )
+            .await
+            .unwrap()
     } else {
-        retry
+        h.controller.handle_rpc(retry).await.unwrap()
     };
-    let result = h.controller.handle_rpc(action).await.unwrap();
     assert_eq!(result["status"], "verification_queued");
     assert!(h.controller.handle_rpc(request).await.is_err());
     let (stage, summary) = run_until_stage(&h, id, expected_stage, 12).await;
@@ -20694,17 +20758,34 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
 
     // Blocker 3: idempotent retry with the same Paseo submission_id deduplicates
     // instead of tripping conflicting_revision_owner on the run it just created.
-    let mut req = revise_request(89);
-    req["_verified_paseo_origin"] = json!({
-        "owner": "owner",
-        "server_id": "paseo-test",
-        "conversation_agent_id": "chat-revise-89",
-        "workspace_id": null,
-        "submission_id": "sub-revise-89-dedup"
-    });
-    let first = h.controller.handle_rpc(req.clone()).await.unwrap();
+    let req = revise_request(89);
+    let revise_origin = order_up_controller::rpc::TrustedRpcOrigin {
+        verified_paseo_origin: Some(order_up_controller::paseo_origin::VerifiedPaseoOrigin {
+            owner: "owner".to_owned(),
+            server_id: "paseo-test".to_owned(),
+            conversation_agent_id: "chat-revise-89".to_owned(),
+            workspace_id: None,
+            submission_id: "sub-revise-89-dedup".to_owned(),
+        }),
+        paseo_thread: None,
+    };
+    let first = h
+        .controller
+        .handle_rpc_with_origin(
+            order_up_controller::rpc::ControllerRpcRequest::from_value(req.clone()).unwrap(),
+            revise_origin.clone(),
+        )
+        .await
+        .unwrap();
     assert_eq!(first["deduplicated"], json!(false));
-    let second = h.controller.handle_rpc(req).await.unwrap();
+    let second = h
+        .controller
+        .handle_rpc_with_origin(
+            order_up_controller::rpc::ControllerRpcRequest::from_value(req).unwrap(),
+            revise_origin,
+        )
+        .await
+        .unwrap();
     assert_eq!(second["deduplicated"], json!(true));
     assert_eq!(second["run_id"], first["run_id"]);
     let run_id = first["run_id"].as_str().unwrap().to_owned();

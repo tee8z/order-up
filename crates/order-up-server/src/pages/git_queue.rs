@@ -7,7 +7,6 @@ use axum::{
 };
 use maud::{html, Markup};
 use serde::Deserialize;
-use serde_json::json;
 
 pub(super) async fn panel(state: &AppState, target: Option<&str>) -> Markup {
     queue_panel(state, target, false).await
@@ -22,7 +21,10 @@ async fn queue_panel(state: &AppState, target: Option<&str>, attention_only: boo
         return html! {};
     };
     let Ok(result) = controller
-        .handle_rpc(json!({"action":"queue_status"}))
+        .handle_rpc_with_origin(
+            order_up_controller::rpc::ControllerRpcRequest::QueueStatus,
+            order_up_controller::rpc::TrustedRpcOrigin::default(),
+        )
         .await
     else {
         return html! {p class="banner" {"The Pass queue is unavailable."}};
@@ -95,7 +97,15 @@ pub async fn approve(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match controller
-        .handle_rpc(json!({"action":"enqueue","run_id":form.run_id,"head":form.head}))
+        .handle_rpc_with_origin(
+            order_up_controller::rpc::ControllerRpcRequest::Enqueue(
+                order_up_controller::rpc::GitEnqueueRpcRequest {
+                    run_id: form.run_id,
+                    head: form.head,
+                },
+            ),
+            order_up_controller::rpc::TrustedRpcOrigin::default(),
+        )
         .await
     {
         Ok(_) => Redirect::to("/").into_response(),

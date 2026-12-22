@@ -5,7 +5,7 @@ use super::auto_bounds::{
     evaluate_auto_merge_bounds_live, record_human_merge_routing, routed_setting_key,
     AutoMergeDecision,
 };
-use super::{req_str, Controller};
+use super::Controller;
 use crate::{config::ControllerConfig, git_queue, pipeline::PipelineContext};
 use anyhow::{bail, ensure, Context, Result};
 use order_up_adapters::git::GitOps;
@@ -996,32 +996,28 @@ impl Controller {
 
     /// Paseo may request work on an existing reviewed target. In particular,
     /// a chat request never acts as an operator's approval on an approval target.
-    pub(super) async fn rpc_paseo_pr(&self, action: &str, req: &Value) -> Result<Value> {
-        ensure!(
-            req.as_object()
-                .is_some_and(|obj| obj.keys().all(|k| matches!(
-                    k.as_str(),
-                    "action" | "run_id" | "head"
-                ) || (action == "resume_pr"
-                    && k == crate::paseo_origin::INTERNAL_ORIGIN_FIELD))),
-            "Only run_id and head are accepted"
-        );
-        let head = req_str(req, "head")?;
+    pub(super) async fn rpc_paseo_pr(
+        &self,
+        action: &str,
+        req: &crate::rpc::PaseoPrRpcRequest,
+        origin: Option<crate::paseo_origin::VerifiedPaseoOrigin>,
+    ) -> Result<Value> {
+        let head = req.head.as_str();
+        if req.run_id.is_empty() {
+            bail!("Missing required field `run_id`");
+        }
+        if head.is_empty() {
+            bail!("Missing required field `head`");
+        }
         let run = self
             .deps
             .db
             .read_handle()
-            .run_by_id(req_str(req, "run_id")?)
+            .run_by_id(&req.run_id)
             .await?
             .context("Run not found")?;
         // Keep the nested PR workflow out of the shared RPC future's stack frame.
-        Box::pin(self.apply_pr_action(
-            action,
-            run,
-            head,
-            req.get(crate::paseo_origin::INTERNAL_ORIGIN_FIELD),
-        ))
-        .await
+        Box::pin(self.apply_pr_action(action, run, head, origin)).await
     }
 
     pub(super) async fn apply_pr_action(
@@ -1029,7 +1025,7 @@ impl Controller {
         action: &str,
         run: RunRow,
         head: &str,
-        origin: Option<&Value>,
+        origin: Option<crate::paseo_origin::VerifiedPaseoOrigin>,
     ) -> Result<Value> {
         ensure!(
             head.len() == 40 && head.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -1143,13 +1139,6 @@ impl Controller {
                         "The task changed. Queue a new run."
                     );
                 }
-                let origin = origin
-                    .map(|v| {
-                        serde_json::from_value::<crate::paseo_origin::VerifiedPaseoOrigin>(
-                            v.clone(),
-                        )
-                    })
-                    .transpose()?;
                 let observer = origin.map(|o| order_up_db::paseo_threads::ResumeObserver {
                     owner: o.owner,
                     server_id: o.server_id,
@@ -1162,34 +1151,37 @@ impl Controller {
         }
     }
 
-    pub(super) async fn rpc_git_enqueue(&self, req: &Value) -> Result<Value> {
-        ensure!(
-            req.as_object().is_some_and(|obj| obj
-                .keys()
-                .all(|k| matches!(k.as_str(), "action" | "run_id" | "head"))),
-            "Only run_id and head are accepted"
-        );
+    pub(super) async fn rpc_git_enqueue(
+        &self,
+        req: &crate::rpc::GitEnqueueRpcRequest,
+    ) -> Result<Value> {
+        if req.run_id.is_empty() {
+            bail!("Missing required field `run_id`");
+        }
+        if req.head.is_empty() {
+            bail!("Missing required field `head`");
+        }
         let run = self
             .deps
             .db
             .read_handle()
-            .run_by_id(req_str(req, "run_id")?)
+            .run_by_id(&req.run_id)
             .await?
             .context("Run not found")?;
         let id = self
-            .enroll_git(&run, req_str(req, "head")?, true)
+            .enroll_git(&run, &req.head, true)
             .await?
             .context("No eligible change")?;
         Ok(json!({"id":id,"message":"Queued for verification in The Pass."}))
     }
 
-    pub(super) async fn rpc_git_dequeue(&self, req: &Value) -> Result<Value> {
-        let id = req["id"]
-            .as_i64()
-            .filter(|id| *id > 0)
-            .context("Missing queue id")?;
+    pub(super) async fn rpc_git_dequeue(
+        &self,
+        req: &crate::rpc::GitDequeueRpcRequest,
+    ) -> Result<Value> {
+        ensure!(req.id > 0, "Missing queue id");
         ensure!(
-            self.deps.db.dequeue_git(id).await?,
+            self.deps.db.dequeue_git(req.id).await?,
             "Entry cannot be dequeued"
         );
         Ok(json!({"message":"Removed from The Pass."}))

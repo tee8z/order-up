@@ -827,20 +827,68 @@ pub async fn backfill_runs(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundRunIntakeAction {
+    EnqueueRun,
+    AttachSession,
+    ResumePr,
+    DraftDescription,
+    EditDraftDescription,
+    LinkReplacement,
+}
+
+impl BoundRunIntakeAction {
+    fn from_rpc_action(action: &str) -> Option<Self> {
+        match action {
+            "resume_pr" => Some(Self::ResumePr),
+            "draft_description" => Some(Self::DraftDescription),
+            "edit_draft_description" => Some(Self::EditDraftDescription),
+            "link_replacement" => Some(Self::LinkReplacement),
+            _ => None,
+        }
+    }
+
+    fn decode_request(
+        self,
+        payload: serde_json::Value,
+    ) -> Result<order_up_controller::rpc::ControllerRpcRequest, String> {
+        use order_up_controller::rpc::{
+            AttachSessionRpcRequest, ControllerRpcRequest, EnqueueRunRpcRequest,
+        };
+        match self {
+            Self::EnqueueRun => {
+                if payload.get("handoffId").is_some() || payload.get("handoff_id").is_some() {
+                    return Err("Buzz handoffs require verified intake".to_owned());
+                }
+                serde_json::from_value::<EnqueueRunRpcRequest>(payload)
+                    .map(|req| ControllerRpcRequest::EnqueueRun(Box::new(req)))
+                    .map_err(|err| format!("Invalid enqueue_run request: {err}"))
+            }
+            Self::AttachSession => serde_json::from_value::<AttachSessionRpcRequest>(payload)
+                .map(|req| ControllerRpcRequest::AttachSession(Box::new(req)))
+                .map_err(|err| format!("Invalid attach_session request: {err}")),
+            Self::ResumePr
+            | Self::DraftDescription
+            | Self::EditDraftDescription
+            | Self::LinkReplacement => {
+                ControllerRpcRequest::from_value(payload).map_err(|err| err.to_string())
+            }
+        }
+    }
+}
+
 /// `POST /api/v1/rpc` — loopback RPC dispatcher.
 pub async fn controller_rpc(
     _actor: Actor,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    Json(mut payload): Json<serde_json::Value>,
+    Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    if let Some(
-        action
-        @ ("resume_pr" | "draft_description" | "edit_draft_description" | "link_replacement"),
-    ) = payload["action"].as_str()
+    if let Some(bound_action) = payload["action"]
+        .as_str()
+        .and_then(BoundRunIntakeAction::from_rpc_action)
     {
-        let action = action.to_owned();
-        return dispatch_bound_run_intake(state, headers, payload, &action).await;
+        return dispatch_bound_run_intake(state, headers, payload, bound_action).await;
     }
     let Some(controller) = state.controller.as_ref() else {
         return (
@@ -863,30 +911,29 @@ pub async fn controller_rpc(
         return StatusCode::FORBIDDEN.into_response();
     }
     state.metrics.inc_writes();
-    if let Some(body) = payload.as_object_mut() {
-        body.remove("_paseo_thread");
-        body.remove(order_up_controller::paseo_origin::INTERNAL_ORIGIN_FIELD);
-        if body.get("action").and_then(serde_json::Value::as_str) == Some("resolve_decision_chat") {
-            let server_id = state.paseo_server_id();
-            let link = body
-                .get("agent_id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|agent| {
-                    order_up_board::board::paseo_thread_url(
-                        state.paseo_url.as_deref(),
-                        server_id.as_deref(),
-                        agent,
-                    )
-                    .or_else(|| {
-                        order_up_board::board::paseo_app_deep_link(server_id.as_deref(), agent)
-                    })
-                });
-            if let Some(link) = link {
-                body.insert("_paseo_thread".to_owned(), serde_json::Value::String(link));
-            }
+    let rpc_req = match order_up_controller::rpc::ControllerRpcRequest::from_value(payload) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
         }
+    };
+    let mut origin = order_up_controller::rpc::TrustedRpcOrigin::default();
+    if let order_up_controller::rpc::ControllerRpcRequest::ResolveDecisionChat(ref req) = rpc_req {
+        let server_id = state.paseo_server_id();
+        let agent = req.agent_id.to_string();
+        origin.paseo_thread = order_up_board::board::paseo_thread_url(
+            state.paseo_url.as_deref(),
+            server_id.as_deref(),
+            &agent,
+        )
+        .or_else(|| order_up_board::board::paseo_app_deep_link(server_id.as_deref(), &agent));
     }
-    match controller.handle_rpc(payload).await {
+    match controller.handle_rpc_with_origin(rpc_req, origin).await {
         Ok(result) => json_ok(result),
         Err(err) => {
             if let Some(write_err) = err.downcast_ref::<order_up_db::OrderWriteError>() {
@@ -918,8 +965,8 @@ fn origin_error_response(err: order_up_controller::paseo_origin::OriginError) ->
 async fn dispatch_bound_run_intake(
     state: AppState,
     headers: axum::http::HeaderMap,
-    mut payload: serde_json::Value,
-    action: &str,
+    payload: serde_json::Value,
+    action: BoundRunIntakeAction,
 ) -> Response {
     let Some(controller) = state.controller.as_ref() else {
         return (
@@ -931,15 +978,14 @@ async fn dispatch_bound_run_intake(
         )
             .into_response();
     };
-    let Some(obj) = payload.as_object_mut() else {
+    if !payload.is_object() {
         return (
             StatusCode::BAD_REQUEST,
             [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "error": "Expected a JSON object payload." })),
         )
             .into_response();
-    };
-    obj.remove(order_up_controller::paseo_origin::INTERNAL_ORIGIN_FIELD);
+    }
     if let Err(err) = order_up_controller::paseo_origin::reject_untrusted_origin_fields(&payload) {
         return origin_error_response(err);
     }
@@ -969,17 +1015,23 @@ async fn dispatch_bound_run_intake(
         Err(err) => return origin_error_response(err),
     };
 
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("action".to_owned(), serde_json::json!(action));
-        if let Some(origin) = verified {
-            obj.insert(
-                order_up_controller::paseo_origin::INTERNAL_ORIGIN_FIELD.to_owned(),
-                serde_json::to_value(origin).unwrap_or(serde_json::Value::Null),
-            );
+    let rpc_req = match action.decode_request(payload) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
         }
-    }
+    };
+    let origin = order_up_controller::rpc::TrustedRpcOrigin {
+        verified_paseo_origin: verified,
+        paseo_thread: None,
+    };
     state.metrics.inc_writes();
-    match controller.handle_rpc(payload).await {
+    match controller.handle_rpc_with_origin(rpc_req, origin).await {
         Ok(result) => json_ok(result),
         Err(err) => {
             if let Some(write_err) = err.downcast_ref::<order_up_db::OrderWriteError>() {
@@ -1002,7 +1054,7 @@ pub async fn enqueue_run(
     headers: axum::http::HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    dispatch_bound_run_intake(state, headers, payload, "enqueue_run").await
+    dispatch_bound_run_intake(state, headers, payload, BoundRunIntakeAction::EnqueueRun).await
 }
 
 /// `POST /api/v1/runs/attach` — adopt an existing Paseo / Buzz sub-agent session (`attach_session`).
@@ -1012,7 +1064,7 @@ pub async fn attach_run_session(
     headers: axum::http::HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    dispatch_bound_run_intake(state, headers, payload, "attach_session").await
+    dispatch_bound_run_intake(state, headers, payload, BoundRunIntakeAction::AttachSession).await
 }
 
 /// `POST /api/v1/runs/{id}/reply` — submit an owner's answer to a pending worker question.
@@ -1460,28 +1512,235 @@ fn desk_error_to_answer(state: &AppState, err: order_up_db::OrderWriteError) -> 
     desk_refused(err.to_string(), moved)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderDeskDetailRequest {
+    pub lookup: OrderLookup,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderDeskRecordRequest {
+    pub order_id: String,
+    pub actor: Option<String>,
+    pub reason: String,
+    pub expected_rev: Option<i64>,
+    pub station: String,
+    pub entry: order_up_core::amendments::RecordEntry,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderDeskRetrySplitRequest {
+    pub order_id: String,
+    pub actor: Option<String>,
+    pub reason: String,
+    pub expected_rev: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum OrderDeskAmendment {
+    Split(order_up_controller::SplitExecutionMode),
+    Route(order_up_db::AmendmentAction),
+}
+
+#[derive(Debug, Clone)]
+pub struct OrderDeskAmendRequest {
+    pub order_id: String,
+    pub actor: Option<String>,
+    pub reason: String,
+    pub expected_rev: i64,
+    pub amendment: OrderDeskAmendment,
+}
+
+/// Strongly-typed `POST /api/v1/desk` request envelope.
+#[derive(Debug, Clone)]
+pub enum OrderDeskRequest {
+    Detail(OrderDeskDetailRequest),
+    Record(Box<OrderDeskRecordRequest>),
+    RetrySplit(OrderDeskRetrySplitRequest),
+    Amend(Box<OrderDeskAmendRequest>),
+}
+
+#[derive(Deserialize)]
+struct OrderDeskDetailWire {
+    #[serde(default)]
+    order_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct OrderDeskRecordWire {
+    #[serde(default)]
+    order_id: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_rev: Option<i64>,
+    #[serde(default)]
+    station: Option<String>,
+    #[serde(default)]
+    entry: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    payload: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct OrderDeskRetrySplitWire {
+    #[serde(default)]
+    order_id: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_rev: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct OrderDeskAmendMetaWire {
+    #[serde(default)]
+    order_id: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_rev: Option<i64>,
+    #[serde(default)]
+    amendment: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+impl OrderDeskRequest {
+    pub fn from_value(req: serde_json::Value) -> Result<Self, String> {
+        let Some(action) = req.get("action").and_then(serde_json::Value::as_str) else {
+            return Err("Missing order desk action".to_owned());
+        };
+        match action {
+            "detail" => {
+                let wire: OrderDeskDetailWire = serde_json::from_value(req)
+                    .map_err(|err| format!("Invalid detail payload: {err}"))?;
+                let lookup = if let Some(oid) = wire.order_id {
+                    OrderLookup::OrderId(oid)
+                } else if let Some(rid) = wire.run_id {
+                    OrderLookup::RunId(rid)
+                } else {
+                    return Err("Missing order_id or run_id".to_owned());
+                };
+                Ok(Self::Detail(OrderDeskDetailRequest { lookup }))
+            }
+            "record" => {
+                let wire: OrderDeskRecordWire = serde_json::from_value(req)
+                    .map_err(|err| format!("Invalid record payload: {err}"))?;
+                let order_id = wire.order_id.ok_or_else(|| "Missing order_id".to_owned())?;
+                let station = wire
+                    .station
+                    .ok_or_else(|| "Missing station key".to_owned())?;
+                let entry = wire
+                    .entry
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or(order_up_core::amendments::RecordEntry::Produced);
+                Ok(Self::Record(Box::new(OrderDeskRecordRequest {
+                    order_id,
+                    actor: wire.actor,
+                    reason: wire.reason.unwrap_or_default(),
+                    expected_rev: wire.expected_rev,
+                    station,
+                    entry,
+                    payload: wire.payload.unwrap_or_else(|| serde_json::json!({})),
+                })))
+            }
+            "retry_split" => {
+                let wire: OrderDeskRetrySplitWire = serde_json::from_value(req)
+                    .map_err(|err| format!("Invalid retry_split payload: {err}"))?;
+                let order_id = wire.order_id.ok_or_else(|| "Missing order_id".to_owned())?;
+                let expected_rev = wire
+                    .expected_rev
+                    .ok_or_else(|| "Missing expected_rev".to_owned())?;
+                Ok(Self::RetrySplit(OrderDeskRetrySplitRequest {
+                    order_id,
+                    actor: wire.actor,
+                    reason: wire.reason.unwrap_or_default(),
+                    expected_rev,
+                }))
+            }
+            "amend" => {
+                let wire: OrderDeskAmendMetaWire = serde_json::from_value(req.clone())
+                    .map_err(|err| format!("Invalid amendment payload: {err}"))?;
+                let order_id = wire.order_id.ok_or_else(|| "Missing order_id".to_owned())?;
+                let expected_rev = wire
+                    .expected_rev
+                    .ok_or_else(|| "Missing expected_rev".to_owned())?;
+                let amendment = if wire.amendment.as_deref() == Some("split") {
+                    let mode = match (wire.kind, wire.title) {
+                        (Some(kind), Some(title)) => {
+                            order_up_controller::SplitExecutionMode::Start(
+                                order_up_controller::StartSplit {
+                                    kind,
+                                    title,
+                                    description: wire.description,
+                                },
+                            )
+                        }
+                        _ => order_up_controller::SplitExecutionMode::Retry,
+                    };
+                    OrderDeskAmendment::Split(mode)
+                } else {
+                    let parsed_action: order_up_db::AmendmentAction =
+                        serde_json::from_value(req)
+                            .map_err(|err| format!("Invalid amendment payload: {err}"))?;
+                    OrderDeskAmendment::Route(parsed_action)
+                };
+                Ok(Self::Amend(Box::new(OrderDeskAmendRequest {
+                    order_id,
+                    actor: wire.actor,
+                    reason: wire.reason.unwrap_or_default(),
+                    expected_rev,
+                    amendment,
+                })))
+            }
+            other => Err(format!("Unknown order desk action: {other}")),
+        }
+    }
+}
+
 /// `POST /api/v1/desk` — loopback order-desk dispatcher for
 /// (`detail`, `record`, `amend`, `retry_split`) returning `{detail}`, `{done}`, or `{refused}`.
 pub async fn order_desk(
     actor: Actor,
     State(state): State<AppState>,
-    Json(req): Json<serde_json::Value>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let Some(action) = req.get("action").and_then(serde_json::Value::as_str) else {
+    let Some(action) = raw.get("action").and_then(serde_json::Value::as_str) else {
         return desk_refused("Missing order desk action", false);
     };
 
     if action == "detail" {
-        let lookup = if let Some(oid) = req.get("order_id").and_then(serde_json::Value::as_str) {
-            OrderLookup::OrderId(oid.to_owned())
-        } else if let Some(rid) = req.get("run_id").and_then(serde_json::Value::as_str) {
-            OrderLookup::RunId(rid.to_owned())
-        } else {
-            return desk_refused("Missing order_id or run_id", false);
+        let OrderDeskRequest::Detail(detail_req) = (match OrderDeskRequest::from_value(raw) {
+            Ok(req) => req,
+            Err(msg) => return desk_refused(msg, false),
+        }) else {
+            unreachable!();
         };
         return match state
             .db
-            .order_detail(lookup, &state.live_environments)
+            .order_detail(detail_req.lookup, &state.live_environments)
             .await
         {
             Ok(detail) => json_ok(serde_json::json!({ "detail": detail })),
@@ -1493,52 +1752,29 @@ pub async fn order_desk(
         return read_only_api_response();
     };
     let domain_actor =
-        match parse_request_actor(req.get("actor").and_then(serde_json::Value::as_str), &actor) {
+        match parse_request_actor(raw.get("actor").and_then(serde_json::Value::as_str), &actor) {
             Ok(a) => a,
             Err(resp) => return resp,
         };
-    let Some(order_id) = req
-        .get("order_id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-    else {
-        return desk_refused("Missing order_id", false);
+
+    let request = match OrderDeskRequest::from_value(raw) {
+        Ok(req) => req,
+        Err(msg) => return desk_refused(msg, false),
     };
-    let reason = req
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let expected_rev = req.get("expected_rev").and_then(serde_json::Value::as_i64);
 
     state.metrics.inc_writes();
-    match action {
-        "record" => {
-            let Some(station_key) = req
-                .get("station")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-            else {
-                return desk_refused("Missing station key", false);
-            };
-            let entry: order_up_core::amendments::RecordEntry = req
-                .get("entry")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or(order_up_core::amendments::RecordEntry::Produced);
-            let payload = req
-                .get("payload")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
+    match request {
+        OrderDeskRequest::Detail(_) => unreachable!(),
+        OrderDeskRequest::Record(rec) => {
             match writer
                 .record_station(order_up_db::RecordStationRequest {
-                    order_id,
-                    station_key,
-                    entry,
+                    order_id: rec.order_id,
+                    station_key: rec.station,
+                    entry: rec.entry,
                     actor: domain_actor,
-                    reason,
-                    payload,
-                    expected_rev,
+                    reason: rec.reason,
+                    payload: rec.payload,
+                    expected_rev: rec.expected_rev,
                     live_environments: state.live_environments.clone(),
                 })
                 .await
@@ -1547,10 +1783,7 @@ pub async fn order_desk(
                 Err(err) => desk_error_to_answer(&state, err),
             }
         }
-        "retry_split" => {
-            let Some(rev) = expected_rev else {
-                return desk_refused("Missing expected_rev", false);
-            };
+        OrderDeskRequest::RetrySplit(retry) => {
             let Some(controller) = state.controller.as_ref() else {
                 return desk_refused(
                     "Split retries require the order up controller to be active.",
@@ -1559,10 +1792,10 @@ pub async fn order_desk(
             };
             match controller
                 .execute_split(order_up_controller::ExecuteSplitRequest {
-                    order_id,
-                    expected_rev: rev,
+                    order_id: retry.order_id,
+                    expected_rev: retry.expected_rev,
                     actor: domain_actor,
-                    reason,
+                    reason: retry.reason,
                     mode: order_up_controller::SplitExecutionMode::Retry,
                 })
                 .await
@@ -1574,49 +1807,20 @@ pub async fn order_desk(
                 },
             }
         }
-        "amend" => {
-            let Some(rev) = expected_rev else {
-                return desk_refused("Missing expected_rev", false);
-            };
-            let amendment_name = req
-                .get("amendment")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if amendment_name == "split" {
+        OrderDeskRequest::Amend(amend) => match amend.amendment {
+            OrderDeskAmendment::Split(mode) => {
                 let Some(controller) = state.controller.as_ref() else {
                     return desk_refused(
                         "Order splits require the order up controller to be active.",
                         false,
                     );
                 };
-                let kind = req
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned);
-                let title = req
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned);
-                let description = req
-                    .get("description")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned);
-                let mode = match (kind, title) {
-                    (Some(kind), Some(title)) => order_up_controller::SplitExecutionMode::Start(
-                        order_up_controller::StartSplit {
-                            kind,
-                            title,
-                            description,
-                        },
-                    ),
-                    _ => order_up_controller::SplitExecutionMode::Retry,
-                };
-                return match controller
+                match controller
                     .execute_split(order_up_controller::ExecuteSplitRequest {
-                        order_id,
-                        expected_rev: rev,
+                        order_id: amend.order_id,
+                        expected_rev: amend.expected_rev,
                         actor: domain_actor,
-                        reason,
+                        reason: amend.reason,
                         mode,
                     })
                     .await
@@ -1626,30 +1830,25 @@ pub async fn order_desk(
                         Ok(write_err) => desk_error_to_answer(&state, write_err),
                         Err(other) => desk_refused(other.to_string(), false),
                     },
-                };
-            }
-            let parsed_action: order_up_db::AmendmentAction = match serde_json::from_value(req) {
-                Ok(a) => a,
-                Err(err) => {
-                    return desk_refused(format!("Invalid amendment payload: {err}"), false)
                 }
-            };
-            match writer
-                .amend_route(order_up_db::AmendRouteRequest {
-                    order_id,
-                    actor: domain_actor,
-                    reason,
-                    expected_rev: rev,
-                    action: parsed_action,
-                    live_environments: state.live_environments.clone(),
-                })
-                .await
-            {
-                Ok(out) => json_ok(serde_json::json!({ "done": { "message": out.message } })),
-                Err(err) => desk_error_to_answer(&state, err),
             }
-        }
-        other => desk_refused(format!("Unknown order desk action: {other}"), false),
+            OrderDeskAmendment::Route(parsed_action) => {
+                match writer
+                    .amend_route(order_up_db::AmendRouteRequest {
+                        order_id: amend.order_id,
+                        actor: domain_actor,
+                        reason: amend.reason,
+                        expected_rev: amend.expected_rev,
+                        action: parsed_action,
+                        live_environments: state.live_environments.clone(),
+                    })
+                    .await
+                {
+                    Ok(out) => json_ok(serde_json::json!({ "done": { "message": out.message } })),
+                    Err(err) => desk_error_to_answer(&state, err),
+                }
+            }
+        },
     }
 }
 
@@ -3238,5 +3437,142 @@ pub async fn bind_job_thread(
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn order_desk_request_decodes_all_variants_and_rejects_invalid_payloads() {
+        let detail = OrderDeskRequest::from_value(json!({
+            "action": "detail",
+            "order_id": "ord-123"
+        }))
+        .unwrap();
+        match detail {
+            OrderDeskRequest::Detail(d) => {
+                assert_eq!(d.lookup, OrderLookup::OrderId("ord-123".to_owned()));
+            }
+            other => panic!("expected Detail, got {other:?}"),
+        }
+
+        let detail_by_run = OrderDeskRequest::from_value(json!({
+            "action": "detail",
+            "run_id": "run-456"
+        }))
+        .unwrap();
+        match detail_by_run {
+            OrderDeskRequest::Detail(d) => {
+                assert_eq!(d.lookup, OrderLookup::RunId("run-456".to_owned()));
+            }
+            other => panic!("expected Detail, got {other:?}"),
+        }
+
+        let record = OrderDeskRequest::from_value(json!({
+            "action": "record",
+            "order_id": "ord-123",
+            "station": "verify",
+            "expected_rev": 2,
+            "reason": "ci passed"
+        }))
+        .unwrap();
+        match record {
+            OrderDeskRequest::Record(rec) => {
+                assert_eq!(rec.order_id, "ord-123");
+                assert_eq!(rec.station, "verify");
+                assert_eq!(rec.expected_rev, Some(2));
+                assert_eq!(rec.entry, order_up_core::amendments::RecordEntry::Produced);
+                assert_eq!(rec.payload, json!({}));
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        let record_null_payload = OrderDeskRequest::from_value(json!({
+            "action": "record",
+            "order_id": "ord-123",
+            "station": "verify",
+            "payload": null
+        }))
+        .unwrap();
+        match record_null_payload {
+            OrderDeskRequest::Record(rec) => {
+                assert_eq!(rec.payload, serde_json::Value::Null);
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        let amend_split = OrderDeskRequest::from_value(json!({
+            "action": "amend",
+            "amendment": "split",
+            "order_id": "ord-123",
+            "expected_rev": 3,
+            "kind": "followup",
+            "title": "Split child"
+        }))
+        .unwrap();
+        match amend_split {
+            OrderDeskRequest::Amend(amend) => {
+                assert_eq!(amend.expected_rev, 3);
+                assert!(matches!(
+                    amend.amendment,
+                    OrderDeskAmendment::Split(order_up_controller::SplitExecutionMode::Start(_))
+                ));
+            }
+            other => panic!("expected Amend(Split), got {other:?}"),
+        }
+
+        let amend_route = OrderDeskRequest::from_value(json!({
+            "action": "amend",
+            "amendment": "skip",
+            "order_id": "ord-123",
+            "expected_rev": 4,
+            "stations": ["approve"],
+            "reason": "not needed"
+        }))
+        .unwrap();
+        assert!(matches!(
+            amend_route,
+            OrderDeskRequest::Amend(ref a) if matches!(a.amendment, OrderDeskAmendment::Route(_))
+        ));
+
+        assert_eq!(
+            OrderDeskRequest::from_value(json!({})).unwrap_err(),
+            "Missing order desk action"
+        );
+        assert_eq!(
+            OrderDeskRequest::from_value(json!({ "action": "bogus" })).unwrap_err(),
+            "Unknown order desk action: bogus"
+        );
+        assert_eq!(
+            OrderDeskRequest::from_value(json!({ "action": "detail" })).unwrap_err(),
+            "Missing order_id or run_id"
+        );
+    }
+
+    #[test]
+    fn bound_run_intake_action_decodes_runs_without_action_and_rejects_spoofed_origin() {
+        let enqueue = BoundRunIntakeAction::EnqueueRun
+            .decode_request(json!({
+                "target_id": "order-up",
+                "title": "Add tests",
+                "instructions": "Add thorough unit tests for the new RPC layer."
+            }))
+            .unwrap();
+        assert!(matches!(
+            enqueue,
+            order_up_controller::rpc::ControllerRpcRequest::EnqueueRun(_)
+        ));
+
+        // Bound RPC actions with deny_unknown_fields reject spoofed internal origin keys.
+        let spoofed = BoundRunIntakeAction::DraftDescription.decode_request(json!({
+            "action": "draft_description",
+            "run_id": "run-1",
+            "head": "a".repeat(40),
+            "_verified_paseo_origin": { "owner": "attacker" }
+        }));
+        assert!(spoofed.is_err());
     }
 }
