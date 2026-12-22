@@ -14,8 +14,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
+
+use crate::slots::GateAdmission;
 
 pub const HISTORY_DIR: &str = ".local/state/lab-build/history";
 pub const COMMAND_LIMIT: usize = 512;
@@ -406,54 +409,282 @@ fn git_branch(cwd: &Path) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Build the human-readable description map stored in claims, tickets, and history events.
+/// Human-readable description of a gate invocation stored in claims, tickets, and history.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobDescription {
+    pub label: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub branch: Option<String>,
+    pub caller: Option<String>,
+    pub paseo_agent: Option<String>,
+    pub paseo_workspace: Option<String>,
+}
+
+/// Phase in which a gate was cancelled or errored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateLifecyclePhase {
+    Queued,
+    Running,
+}
+
+/// Payload for a `"queued"` history event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueuedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(flatten)]
+    pub admission: GateAdmission,
+}
+
+/// Payload for a `"waiting"` history event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingEvent {
+    pub reason: String,
+}
+
+/// Payload for an `"admitted"` history event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_gb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_max_gb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Payload for a `"finished"` history event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peak_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_killed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_gb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hung_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_tests: Vec<String>,
+}
+
+/// Payload for a `"bumped"` history event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BumpedEvent {}
+
+/// Payload for a `"cancelled"` history event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelledEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub during: Option<GateLifecyclePhase>,
+}
+
+/// Payload for an `"error"` history event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub during: Option<GateLifecyclePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Typed append-only gate history event variants (`event` tag on disk).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum GateHistoryEvent {
+    Queued(Box<QueuedEvent>),
+    Waiting(WaitingEvent),
+    Admitted(AdmittedEvent),
+    Finished(FinishedEvent),
+    Bumped(BumpedEvent),
+    Cancelled(CancelledEvent),
+    Error(ErrorEvent),
+}
+
+impl GateHistoryEvent {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Queued(_) => "queued",
+            Self::Waiting(_) => "waiting",
+            Self::Admitted(_) => "admitted",
+            Self::Finished(_) => "finished",
+            Self::Bumped(_) => "bumped",
+            Self::Cancelled(_) => "cancelled",
+            Self::Error(_) => "error",
+        }
+    }
+}
+
+/// One JSONL record in `history/YYYY-MM-DD.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateHistoryRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(flatten)]
+    pub event: GateHistoryEvent,
+}
+
+fn opt_str(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn opt_usize(map: &Map<String, Value>, key: &str) -> Option<usize> {
+    map.get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        })
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn opt_u64(map: &Map<String, Value>, key: &str) -> Option<u64> {
+    map.get(key).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+    })
+}
+
+fn opt_i32(map: &Map<String, Value>, key: &str) -> Option<i32> {
+    map.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+}
+
+fn string_list(map: &Map<String, Value>, key: &str) -> Vec<String> {
+    map.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn opt_phase(map: &Map<String, Value>, key: &str) -> Option<GateLifecyclePhase> {
+    match map.get(key).and_then(Value::as_str) {
+        Some("queued") => Some(GateLifecyclePhase::Queued),
+        Some("running") => Some(GateLifecyclePhase::Running),
+        _ => None,
+    }
+}
+
+impl GateHistoryRecord {
+    /// Field-independent decoder for JSONL history lines so malformed ancillary fields
+    /// (e.g. `failed_tests: null`) never drop forecast- or wait-critical fields.
+    pub fn from_json_str_tolerant(line: &str) -> Option<Self> {
+        let Value::Object(map) = serde_json::from_str::<Value>(line).ok()? else {
+            return None;
+        };
+        Self::from_object(&map)
+    }
+
+    pub fn from_json_slice_tolerant(line: &[u8]) -> Option<Self> {
+        let Value::Object(map) = serde_json::from_slice::<Value>(line).ok()? else {
+            return None;
+        };
+        Self::from_object(&map)
+    }
+
+    fn from_object(map: &Map<String, Value>) -> Option<Self> {
+        let kind = map.get("event").and_then(Value::as_str)?;
+        let event = match kind {
+            "queued" => GateHistoryEvent::Queued(Box::new(QueuedEvent {
+                ticket: opt_str(map, "ticket"),
+                project: opt_str(map, "project"),
+                admission: GateAdmission::from_object(map).without_owner(),
+            })),
+            "waiting" => GateHistoryEvent::Waiting(WaitingEvent {
+                reason: opt_str(map, "reason")?,
+            }),
+            "admitted" => GateHistoryEvent::Admitted(AdmittedEvent {
+                mem_gb: opt_usize(map, "mem_gb"),
+                swap_max_gb: opt_usize(map, "swap_max_gb"),
+                jobs: opt_usize(map, "jobs"),
+                timeout_seconds: opt_u64(map, "timeout_seconds"),
+            }),
+            "finished" => GateHistoryEvent::Finished(FinishedEvent {
+                exit: opt_i32(map, "exit"),
+                memory_peak_bytes: opt_u64(map, "memory_peak_bytes"),
+                oom_killed: map.get("oom_killed").and_then(Value::as_bool),
+                memory_limit_gb: opt_usize(map, "memory_limit_gb"),
+                oom_reason: opt_str(map, "oom_reason"),
+                timed_out: map.get("timed_out").and_then(Value::as_bool),
+                timeout_kind: opt_str(map, "timeout_kind"),
+                timeout_reason: opt_str(map, "timeout_reason"),
+                elapsed_s: opt_u64(map, "elapsed_s"),
+                limit_s: opt_u64(map, "limit_s"),
+                hung_tests: string_list(map, "hung_tests"),
+                failed_tests: string_list(map, "failed_tests"),
+            }),
+            "bumped" => GateHistoryEvent::Bumped(BumpedEvent {}),
+            "cancelled" => GateHistoryEvent::Cancelled(CancelledEvent {
+                during: opt_phase(map, "during"),
+            }),
+            "error" => GateHistoryEvent::Error(ErrorEvent {
+                during: opt_phase(map, "during"),
+                error: opt_str(map, "error"),
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            at: map.get("at").and_then(Value::as_f64),
+            owner: opt_str(map, "owner"),
+            event,
+        })
+    }
+}
+
+/// Build the human-readable description stored in claims, tickets, and history events.
 pub fn describe(
     command: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
     caller: Option<&str>,
     label: Option<&str>,
-) -> Map<String, Value> {
+) -> JobDescription {
     let branch = git_branch(cwd);
-    let mut map = Map::new();
-    map.insert(
-        "label".to_string(),
-        label
+    let env_field = |env_name: &str| {
+        env.get(env_name)
             .filter(|s| !s.is_empty())
-            .map(|s| Value::String(clip(s, LABEL_LIMIT)))
-            .unwrap_or(Value::Null),
-    );
-    map.insert(
-        "command".to_string(),
-        Value::String(clip(&shlex_join(&redacted(command)), COMMAND_LIMIT)),
-    );
-    map.insert(
-        "cwd".to_string(),
-        Value::String(clip(&cwd.to_string_lossy(), PATH_LIMIT)),
-    );
-    map.insert(
-        "branch".to_string(),
-        branch
-            .as_deref()
-            .map(|b| Value::String(clip(b, NAME_LIMIT)))
-            .unwrap_or(Value::Null),
-    );
-    map.insert(
-        "caller".to_string(),
-        caller
+            .map(|s| clip(s, NAME_LIMIT))
+    };
+    JobDescription {
+        label: label
             .filter(|s| !s.is_empty())
-            .map(|s| Value::String(clip(s, NAME_LIMIT)))
-            .unwrap_or(Value::Null),
-    );
-    for (field, env_name) in PASEO_FIELDS {
-        let val = env
-            .get(env_name)
+            .map(|s| clip(s, LABEL_LIMIT)),
+        command: clip(&shlex_join(&redacted(command)), COMMAND_LIMIT),
+        cwd: clip(&cwd.to_string_lossy(), PATH_LIMIT),
+        branch: branch.as_deref().map(|b| clip(b, NAME_LIMIT)),
+        caller: caller
             .filter(|s| !s.is_empty())
-            .map(|s| Value::String(clip(s, NAME_LIMIT)))
-            .unwrap_or(Value::Null);
-        map.insert(field.to_string(), val);
+            .map(|s| clip(s, NAME_LIMIT)),
+        paseo_agent: env_field(PASEO_FIELDS[0].1),
+        paseo_workspace: env_field(PASEO_FIELDS[1].1),
     }
-    map
 }
 
 pub fn unix_timestamp_f64() -> f64 {
@@ -469,21 +700,19 @@ pub(crate) fn format_utc_day(unix_secs: f64) -> Option<String> {
     dt.format(DAY_FMT).ok()
 }
 
-/// Append one event as a single write in a private (`0600`) UTC day JSONL file.
+/// Append one typed event as a single write in a private (`0600`) UTC day JSONL file.
 /// Never fails the caller; logs to stderr on I/O errors.
-pub fn record(home: &Path, event: &str, owner: &str, fields: Map<String, Value>) {
+pub fn record(home: &Path, owner: &str, event: GateHistoryEvent) {
     let now = unix_timestamp_f64();
     let directory = home.join(HISTORY_DIR);
-    let mut payload = Map::new();
-    payload.insert("event".to_string(), Value::String(event.to_string()));
-    payload.insert("at".to_string(), serde_json::json!(now));
-    payload.insert("owner".to_string(), Value::String(owner.to_string()));
-    for (k, v) in fields {
-        payload.insert(k, v);
-    }
+    let payload = GateHistoryRecord {
+        at: Some(now),
+        owner: Some(owner.to_string()),
+        event,
+    };
 
     let write_res: std::io::Result<()> = (|| {
-        let mut line = serde_json::to_string(&Value::Object(payload))
+        let mut line = serde_json::to_string(&payload)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push('\n');
         std::fs::create_dir_all(&directory)?;
@@ -506,7 +735,7 @@ pub fn record(home: &Path, event: &str, owner: &str, fields: Map<String, Value>)
 }
 
 /// Read events from the last `days` UTC day files, oldest first. Damaged lines are skipped.
-pub fn events(home: &Path, now: Option<f64>, days: usize) -> Vec<Map<String, Value>> {
+pub fn events(home: &Path, now: Option<f64>, days: usize) -> Vec<GateHistoryRecord> {
     let now = now.unwrap_or_else(unix_timestamp_f64);
     let directory = home.join(HISTORY_DIR);
     let mut found = Vec::new();
@@ -519,8 +748,8 @@ pub fn events(home: &Path, now: Option<f64>, days: usize) -> Vec<Map<String, Val
             continue;
         };
         for line in content.lines() {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) {
-                found.push(map);
+            if let Some(record) = GateHistoryRecord::from_json_str_tolerant(line) {
+                found.push(record);
             }
         }
     }
@@ -531,13 +760,8 @@ pub fn events(home: &Path, now: Option<f64>, days: usize) -> Vec<Map<String, Val
 pub fn wait_reasons(home: &Path, now: Option<f64>) -> HashMap<String, String> {
     let mut reasons = HashMap::new();
     for item in events(home, now, 2) {
-        if item.get("event").and_then(Value::as_str) == Some("waiting")
-            && let (Some(owner), Some(reason)) = (
-                item.get("owner").and_then(Value::as_str),
-                item.get("reason").and_then(Value::as_str),
-            )
-        {
-            reasons.insert(owner.to_string(), reason.to_string());
+        if let (Some(owner), GateHistoryEvent::Waiting(waiting)) = (item.owner, item.event) {
+            reasons.insert(owner, waiting.reason);
         }
     }
     reasons
@@ -578,17 +802,17 @@ mod tests {
             Some("tests"),
         );
 
-        assert_eq!(found["paseo_agent"], "agent-1");
-        assert_eq!(found["paseo_workspace"], "ws-1");
-        assert_eq!(found["caller"], "lab-job-x.service");
-        assert_eq!(found["label"], "tests");
-        assert_eq!(found["cwd"], tmp.path().to_string_lossy().as_ref());
+        assert_eq!(found.paseo_agent.as_deref(), Some("agent-1"));
+        assert_eq!(found.paseo_workspace.as_deref(), Some("ws-1"));
+        assert_eq!(found.caller.as_deref(), Some("lab-job-x.service"));
+        assert_eq!(found.label.as_deref(), Some("tests"));
+        assert_eq!(found.cwd, tmp.path().to_string_lossy().as_ref());
         let serialized = serde_json::to_string(&found).unwrap();
         for secret in ["hunter2", "abc", "def", "ghi", "PASEO_PASSWORD"] {
             assert!(!serialized.contains(secret), "leaked {secret}");
         }
         assert_eq!(
-            found["command"],
+            found.command,
             "env 'API_TOKEN=***' cargo test '--token=***' --password '***' --features x=1"
         );
     }
@@ -727,7 +951,7 @@ mod tests {
 
         for (argv, expected) in cases {
             let found = describe(&strs(argv), tmp.path(), &empty, None, None);
-            assert_eq!(found["command"], *expected, "argv={argv:?}");
+            assert_eq!(found.command, *expected, "argv={argv:?}");
         }
     }
 
@@ -754,10 +978,7 @@ mod tests {
             None,
         );
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(
-            found["command"].as_str().unwrap().chars().count(),
-            COMMAND_LIMIT
-        );
+        assert_eq!(found.command.chars().count(), COMMAND_LIMIT);
 
         let open_quote = describe(
             &[
@@ -770,18 +991,27 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(open_quote["command"], "bash -c 'API_KEY=***'");
+        assert_eq!(open_quote.command, "bash -c 'API_KEY=***'");
     }
 
     #[test]
     fn records_private_jsonl_and_reads_last_two_days_skipping_corrupt_lines() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut fields = Map::new();
-        fields.insert("project".to_string(), Value::String("p".to_string()));
-        record(tmp.path(), "queued", "lab-gate-a.service", fields);
-        let mut w = Map::new();
-        w.insert("reason".to_string(), Value::String("busy".to_string()));
-        record(tmp.path(), "waiting", "lab-gate-a.service", w);
+        record(
+            tmp.path(),
+            "lab-gate-a.service",
+            GateHistoryEvent::Queued(Box::new(QueuedEvent {
+                project: Some("p".to_string()),
+                ..Default::default()
+            })),
+        );
+        record(
+            tmp.path(),
+            "lab-gate-a.service",
+            GateHistoryEvent::Waiting(WaitingEvent {
+                reason: "busy".to_string(),
+            }),
+        );
 
         let files: Vec<_> = std::fs::read_dir(tmp.path().join(HISTORY_DIR))
             .unwrap()
@@ -793,8 +1023,8 @@ mod tests {
 
         let evs = events(tmp.path(), None, 2);
         assert_eq!(evs.len(), 2);
-        assert_eq!(evs[0]["event"], "queued");
-        assert_eq!(evs[1]["event"], "waiting");
+        assert_eq!(evs[0].event.kind_name(), "queued");
+        assert_eq!(evs[1].event.kind_name(), "waiting");
 
         // Test yesterday + damaged lines + 2-day cutoff
         let dir = tmp.path().join(HISTORY_DIR);
@@ -876,24 +1106,96 @@ mod tests {
         let next_day = format_utc_day(now + 86_400.0).unwrap();
         std::fs::write(
             dir.join(format!("{prev_day}.jsonl")),
-            "{\"event\":\"prev\"}\n",
+            "{\"event\":\"waiting\",\"owner\":\"prev\",\"reason\":\"r\"}\n",
         )
         .unwrap();
         std::fs::write(
             dir.join(format!("{curr_day}.jsonl")),
-            "{\"event\":\"curr\"}\n",
+            "{\"event\":\"waiting\",\"owner\":\"curr\",\"reason\":\"r\"}\n",
         )
         .unwrap();
         std::fs::write(
             dir.join(format!("{next_day}.jsonl")),
-            "{\"event\":\"future\"}\n",
+            "{\"event\":\"waiting\",\"owner\":\"future\",\"reason\":\"r\"}\n",
         )
         .unwrap();
         let found: Vec<String> = events(tmp.path(), Some(now), 2)
             .into_iter()
-            .filter_map(|m| m.get("event").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|rec| rec.owner)
             .collect();
         assert_eq!(found, vec!["prev", "curr"]);
+    }
+
+    #[test]
+    fn history_record_round_trips_all_variants_and_rejects_unknown_event() {
+        let samples = vec![
+            GateHistoryRecord {
+                at: Some(100.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Queued(Box::new(QueuedEvent {
+                    ticket: Some("wait-1.json".into()),
+                    project: Some("tee8z/order-up".into()),
+                    admission: GateAdmission {
+                        mem_gb: 8,
+                        jobs: 4,
+                        ..Default::default()
+                    },
+                })),
+            },
+            GateHistoryRecord {
+                at: Some(101.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Waiting(WaitingEvent {
+                    reason: "RAM".into(),
+                }),
+            },
+            GateHistoryRecord {
+                at: Some(102.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Admitted(AdmittedEvent {
+                    mem_gb: Some(8),
+                    swap_max_gb: Some(4),
+                    jobs: Some(4),
+                    timeout_seconds: Some(1800),
+                }),
+            },
+            GateHistoryRecord {
+                at: Some(150.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Finished(FinishedEvent {
+                    exit: Some(0),
+                    memory_peak_bytes: Some(1024),
+                    ..Default::default()
+                }),
+            },
+            GateHistoryRecord {
+                at: Some(151.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Bumped(BumpedEvent {}),
+            },
+            GateHistoryRecord {
+                at: Some(152.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Cancelled(CancelledEvent {
+                    during: Some(GateLifecyclePhase::Queued),
+                }),
+            },
+            GateHistoryRecord {
+                at: Some(153.0),
+                owner: Some("lab-gate-1.service".into()),
+                event: GateHistoryEvent::Error(ErrorEvent {
+                    during: Some(GateLifecyclePhase::Running),
+                    error: Some("boom".into()),
+                }),
+            },
+        ];
+        for sample in samples {
+            let line = serde_json::to_string(&sample).unwrap();
+            let parsed: GateHistoryRecord = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed, sample);
+        }
+        assert!(serde_json::from_str::<GateHistoryRecord>(r#"{"event":"unknown"}"#).is_err());
+        assert!(serde_json::from_str::<GateHistoryRecord>("[1,2]").is_err());
     }
 
     #[test]

@@ -6,26 +6,36 @@ use anyhow::Result;
 use order_up_adapters::git::{GitOps, ReviewCommit};
 use order_up_adapters::github::parse_pr_url;
 use order_up_adapters::paseo::ReviewFinding;
+use order_up_core::rounds::{
+    ReviewActorRef, ReviewDecision, ReviewOverlap, ReviewRole, ReviewRoundDetail,
+};
 use order_up_db::{review_escapes, MetricsRoundRow, OrderUpWriteDb};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::config::{AgentActor, ReviewAssignment, ReviewIndependence};
-use crate::metrics_export::model_labels;
 
 // Match the database reader's bound on nested, string-encoded carries.
 pub(crate) fn original_assignment(raw: &str) -> Option<Value> {
-    decode_assignment(raw, 8).map(|(record, _)| record)
+    ReviewRoundDetail::decode_assignment(raw, 8)
+        .and_then(|(record, _)| serde_json::to_value(record).ok())
 }
 
-fn decode_assignment(raw: &str, limit: usize) -> Option<(Value, bool)> {
-    let mut record: Value = serde_json::from_str(raw).ok()?;
-    for depth in 0..limit {
-        let Some(prior) = record.get("prior_review_detail") else {
-            return Some((record, depth > 0));
-        };
-        record = serde_json::from_str(prior.as_str()?).ok()?;
+fn actor_model_labels(
+    actor: Option<&ReviewActorRef>,
+    providers: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<(String, String)> {
+    let (provider, model) = actor?.as_pair()?;
+    match providers.get(provider) {
+        None => Some(("other".to_owned(), "other".to_owned())),
+        Some(models) => Some((
+            provider.to_owned(),
+            if models.contains(model) {
+                model.to_owned()
+            } else {
+                "other".to_owned()
+            },
+        )),
     }
-    None
 }
 
 pub(crate) fn matches_review_plan(
@@ -36,28 +46,38 @@ pub(crate) fn matches_review_plan(
     second: Option<&ReviewAssignment>,
 ) -> bool {
     // Reserve one level for the carry we are about to write.
-    let Some((record, _)) = decode_assignment(raw, 7) else {
+    let Some((record, _)) = ReviewRoundDetail::decode_assignment(raw, 7) else {
         return false;
     };
-    let matches = |item: &Value, role: &str, actor: &AgentActor, level: ReviewIndependence| {
-        item["assignment_version"] == 1
-            && item["role"] == role
-            && item["coder"]["provider"] == author.provider
-            && item["coder"]["model"] == author.model
-            && item["reviewer"]["provider"] == actor.provider
-            && item["reviewer"]["model"] == actor.model
-            && item["independence"] == level.as_str()
+    let matches = |item: &ReviewRoundDetail,
+                   role: ReviewRole,
+                   actor: &AgentActor,
+                   level: ReviewIndependence| {
+        item.assignment_version == Some(1)
+            && item.parsed_role() == Some(role)
+            && item
+                .coder
+                .as_ref()
+                .is_some_and(|c| c.matches_actor(&author.provider, &author.model))
+            && item
+                .reviewer
+                .as_ref()
+                .is_some_and(|r| r.matches_actor(&actor.provider, &actor.model))
+            && item.independence.as_deref() == Some(level.as_str())
     };
-    matches(&record, "review", reviewer, independence)
+    matches(&record, ReviewRole::Review, reviewer, independence)
         && second.is_none_or(|(actor, level)| {
-            let other = &record["second_review"];
-            matches(other, "second-review", actor, *level) && other["decision"] == "pass"
+            record.second_review.as_deref().is_some_and(|other| {
+                matches(other, ReviewRole::SecondReview, actor, *level)
+                    && other.effective_decision(None) == Some(ReviewDecision::Pass)
+                    && other.decision.as_deref() == Some("pass")
+            })
         })
 }
 
 /// One-to-one matching on the same path, ascending line order. A greedy
 /// traversal gives a maximum cardinality match for this fixed tolerance.
-pub(crate) fn overlap(first: &[ReviewFinding], second: &[ReviewFinding]) -> Value {
+pub(crate) fn overlap(first: &[ReviewFinding], second: &[ReviewFinding]) -> ReviewOverlap {
     let locations = |items: &[ReviewFinding]| {
         let mut locations: Vec<_> = items.iter().map(|f| (f.file.clone(), f.line)).collect();
         locations.sort_unstable();
@@ -77,7 +97,11 @@ pub(crate) fn overlap(first: &[ReviewFinding], second: &[ReviewFinding]) -> Valu
             j += 1;
         }
     }
-    json!({"first_only":a.len()-both, "second_only":b.len()-both, "both":both})
+    ReviewOverlap {
+        first_only: (a.len() - both) as u64,
+        second_only: (b.len() - both) as u64,
+        both: both as u64,
+    }
 }
 
 type Counts = BTreeMap<Vec<String>, u64>;
@@ -111,26 +135,27 @@ impl Pairings {
         let Some(raw) = row.detail.as_deref() else {
             return;
         };
-        let Some((record, carried)) = decode_assignment(raw, 8) else {
+        let Some((record, carried)) = ReviewRoundDetail::decode_assignment(raw, 8) else {
             return;
         };
         // A carried review is a publication sample, never a new verdict.
-        for item in [&record, &record["second_review"]] {
-            if item["assignment_version"] != 1 {
+        let items: Vec<&ReviewRoundDetail> = std::iter::once(&record)
+            .chain(record.second_review.as_deref())
+            .collect();
+        for item in items {
+            if item.assignment_version != Some(1) {
                 continue;
             }
-            let Some((cp, cm)) = model_labels(item.get("coder"), providers) else {
+            let Some((cp, cm)) = actor_model_labels(item.coder.as_ref(), providers) else {
                 continue;
             };
-            let Some((rp, rm)) = model_labels(item.get("reviewer"), providers) else {
+            let Some((rp, rm)) = actor_model_labels(item.reviewer.as_ref(), providers) else {
                 continue;
             };
-            let Some(role @ ("review" | "second-review")) = item["role"].as_str() else {
+            let Some(role) = item.parsed_role() else {
                 continue;
             };
-            let Some(level @ ("other-provider" | "other-model" | "fresh-session")) =
-                item["independence"].as_str()
-            else {
+            let Some(level) = item.parsed_independence() else {
                 continue;
             };
             let labels = vec![
@@ -139,8 +164,8 @@ impl Pairings {
                 cm,
                 rp,
                 rm,
-                role.to_owned(),
-                level.to_owned(),
+                role.as_str().to_owned(),
+                level.as_str().to_owned(),
             ];
             if row.published {
                 self.samples
@@ -156,30 +181,22 @@ impl Pairings {
             if carried {
                 continue;
             }
-            let decision = item["primary"]["decision"]
-                .as_str()
-                .or_else(|| item["decision"].as_str())
-                .or(row.outcome.as_deref());
-            let Some(decision @ ("pass" | "changes" | "escalate")) = decision else {
+            let Some(decision) = item.effective_decision(row.outcome.as_deref()) else {
                 continue;
             };
-            increment(&mut self.verdicts, &labels, decision, 1);
-            if role == "second-review" && record["role"] == "review" {
+            increment(&mut self.verdicts, &labels, decision.as_str(), 1);
+            if role == ReviewRole::SecondReview && record.parsed_role() == Some(ReviewRole::Review)
+            {
                 *self.secondary.entry(labels.clone()).or_default() += 1;
-                for side in ["first_only", "second_only", "both"] {
-                    if let Some(count) = item["overlap"][side].as_u64() {
-                        increment(&mut self.overlap, &labels, side, count);
-                    }
+                if let Some(ov) = item.overlap {
+                    increment(&mut self.overlap, &labels, "first_only", ov.first_only);
+                    increment(&mut self.overlap, &labels, "second_only", ov.second_only);
+                    increment(&mut self.overlap, &labels, "both", ov.both);
                 }
             }
-            let findings = item["primary"]["findings"]
-                .as_array()
-                .or_else(|| item["verdict"]["findings"].as_array());
-            for finding in findings.into_iter().flatten() {
-                if let Some(severity @ ("minor" | "major" | "blocker")) =
-                    finding["severity"].as_str()
-                {
-                    increment(&mut self.findings, &labels, severity, 1);
+            for finding in item.effective_findings() {
+                if let Some(severity) = finding.parsed_severity() {
+                    increment(&mut self.findings, &labels, severity.as_str(), 1);
                 }
             }
         }
@@ -287,6 +304,7 @@ fn history_signals(
 mod tests {
     use super::*;
     use order_up_db::review_escapes::LandedReview;
+    use serde_json::json;
 
     #[test]
     fn review_pairing_overlap_matches_each_location_once_and_includes_three_lines() {
@@ -305,13 +323,21 @@ mod tests {
         let b = [finding("a", 8), finding("y", 1), finding("b", 8)];
         assert_eq!(
             overlap(&a, &b),
-            json!({"first_only":3,"second_only":2,"both":1})
+            ReviewOverlap {
+                first_only: 3,
+                second_only: 2,
+                both: 1,
+            }
         );
         assert_eq!(
             overlap(&b, &a),
-            json!({"first_only":2,"second_only":3,"both":1})
+            ReviewOverlap {
+                first_only: 2,
+                second_only: 3,
+                both: 1,
+            }
         );
-        assert_eq!(overlap(&a, &[finding("a", 12)])["both"], 1);
+        assert_eq!(overlap(&a, &[finding("a", 12)]).both, 1);
     }
 
     fn landed() -> Vec<LandedReview> {

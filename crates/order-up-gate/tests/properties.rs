@@ -3,7 +3,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
-use serde_json::{Map, Value, json};
 
 use order_up_gate::cleanup::{cgroup_events_empty, is_valid_gate_unit};
 use order_up_gate::history::{
@@ -11,9 +10,9 @@ use order_up_gate::history::{
     shlex_quote,
 };
 use order_up_gate::slots::{
-    DEFAULT_UNMEASURED_MEMORY_GB, HostMemory, MAX_SHARDS, OS_FLOOR_GB, RequestedLane,
-    StageContract, conflicts, fnmatchcase, gate_admission, reserved_gb, shape_request,
-    validate_policy,
+    DEFAULT_UNMEASURED_MEMORY_GB, GateAdmission, GateClaim, HostMemory, MAX_SHARDS, OS_FLOOR_GB,
+    RequestedLane, StageContract, conflicts, fnmatchcase, gate_admission, reserved_gb,
+    shape_request, validate_policy,
 };
 use order_up_gate::watchdog::{
     HungTestDetector, MAX_TIMEOUT_SECONDS, format_duration, parse_duration_seconds,
@@ -27,32 +26,38 @@ fn secret_token() -> impl Strategy<Value = String> {
     })
 }
 
-fn claim_map(
+fn make_claim(
     project: Option<String>,
-    lane: &str,
+    lane: RequestedLane,
     mem_gb: usize,
     jobs: usize,
     locks: Vec<String>,
-) -> Map<String, Value> {
-    let mut m = Map::new();
-    if let Some(p) = project {
-        m.insert("project".into(), Value::String(p));
+) -> GateClaim {
+    GateClaim {
+        project,
+        admitted_at: None,
+        admission: GateAdmission {
+            lane: Some(lane),
+            mem_gb,
+            jobs,
+            locks,
+            ..Default::default()
+        },
     }
-    m.insert("lane".into(), Value::String(lane.into()));
-    m.insert("mem_gb".into(), json!(mem_gb));
-    m.insert("jobs".into(), json!(jobs));
-    m.insert("locks".into(), json!(locks));
-    m
 }
 
-fn arb_claim() -> impl Strategy<Value = Map<String, Value>> {
+fn arb_claim() -> impl Strategy<Value = GateClaim> {
     (
         prop::option::of(prop_oneof![
             Just("alpha".to_string()),
             Just("beta".to_string()),
             Just("gamma".to_string()),
         ]),
-        prop_oneof![Just("ordinary"), Just("background"), Just("exclusive"),],
+        prop_oneof![
+            Just(RequestedLane::Ordinary),
+            Just(RequestedLane::Background),
+            Just(RequestedLane::Exclusive),
+        ],
         1usize..=12,
         1usize..=16,
         prop::collection::vec(
@@ -65,7 +70,7 @@ fn arb_claim() -> impl Strategy<Value = Map<String, Value>> {
             0..=3,
         ),
     )
-        .prop_map(|(p, lane, mem, jobs, locks)| claim_map(p, lane, mem, jobs, locks))
+        .prop_map(|(p, lane, mem, jobs, locks)| make_claim(p, lane, mem, jobs, locks))
 }
 
 proptest! {
@@ -114,23 +119,21 @@ proptest! {
             caller.as_deref(),
             label.as_deref(),
         );
-        let cmd = desc["command"].as_str().unwrap();
+        let cmd = desc.command.as_str();
         prop_assert!(cmd.chars().count() <= COMMAND_LIMIT);
         prop_assert!(!cmd.chars().any(char::is_control));
 
-        if let Some(l) = desc["label"].as_str() {
+        if let Some(l) = desc.label.as_deref() {
             prop_assert!(l.chars().count() <= LABEL_LIMIT);
             prop_assert!(!l.chars().any(char::is_control));
         }
-        if let Some(c) = desc["cwd"].as_str() {
-            prop_assert!(c.chars().count() <= PATH_LIMIT);
-            prop_assert!(!c.chars().any(char::is_control));
-        }
-        if let Some(ca) = desc["caller"].as_str() {
+        prop_assert!(desc.cwd.chars().count() <= PATH_LIMIT);
+        prop_assert!(!desc.cwd.chars().any(char::is_control));
+        if let Some(ca) = desc.caller.as_deref() {
             prop_assert!(ca.chars().count() <= NAME_LIMIT);
             prop_assert!(!ca.chars().any(char::is_control));
         }
-        if let Some(pa) = desc["paseo_agent"].as_str() {
+        if let Some(pa) = desc.paseo_agent.as_deref() {
             prop_assert!(pa.chars().count() <= NAME_LIMIT);
             prop_assert!(!pa.chars().any(char::is_control));
         }
@@ -176,7 +179,7 @@ proptest! {
         }
         // More running claims never grow the headroom.
         let mut more = active.clone();
-        more.push(claim_map(None, "ordinary", 1, 1, Vec::new()));
+        more.push(make_claim(None, RequestedLane::Ordinary, 1, 1, Vec::new()));
         prop_assert!(host.admittable_gb(&more, released) <= ledger);
     }
 
@@ -232,20 +235,20 @@ proptest! {
             return Ok(());
         }
         let adm = res.unwrap();
-        let lane = adm["lane"].as_str().unwrap();
-        let mem = adm["mem_gb"].as_u64().unwrap() as usize;
-        let jobs = adm["jobs"].as_u64().unwrap() as usize;
+        let lane = adm.lane.unwrap();
+        let mem = adm.mem_gb;
+        let jobs = adm.jobs;
         prop_assert!(mem <= pool);
         prop_assert!(jobs <= cores);
         if background {
-            prop_assert_eq!(lane, "background");
+            prop_assert_eq!(lane, RequestedLane::Background);
         } else if ordinary {
             // Unmeasured or oversized commands never auto-upgrade to exclusive.
-            prop_assert_eq!(lane, "ordinary");
+            prop_assert_eq!(lane, RequestedLane::Ordinary);
             let wanted = req_mem.unwrap_or(DEFAULT_UNMEASURED_MEMORY_GB);
             prop_assert_eq!(mem, wanted.min(pool));
         } else {
-            prop_assert_eq!(lane, "exclusive");
+            prop_assert_eq!(lane, RequestedLane::Exclusive);
             prop_assert_eq!(mem, pool);
         }
     }

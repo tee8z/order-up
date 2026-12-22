@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::history::unix_timestamp_f64;
+use crate::history::{JobDescription, unix_timestamp_f64};
 use crate::watchdog::MAX_TIMEOUT_SECONDS;
 
 /// Default wall-clock cap for `ordinary` lane gates (30 minutes).
@@ -344,14 +344,458 @@ pub struct Classification {
 }
 
 impl Classification {
-    pub fn to_json_map(&self) -> Map<String, Value> {
-        let mut map = Map::new();
-        map.insert("class".to_string(), Value::String(self.class.clone()));
-        map.insert("priority".to_string(), json!(self.priority));
-        map.insert("bumpable".to_string(), Value::Bool(self.bumpable));
-        map.insert("bumps".to_string(), json!(self.bumps));
-        map
+    /// Apply this policy classification onto a typed [`GateAdmission`].
+    pub fn apply_to(&self, admission: &mut GateAdmission) {
+        admission.class = Some(self.class.clone());
+        admission.priority = Some(self.priority);
+        admission.bumpable = Some(self.bumpable);
+        admission.bumps = Some(self.bumps.clone());
     }
+
+    /// Build a [`GateAdmission`] carrying only this classification's policy fields.
+    pub fn to_admission(&self) -> GateAdmission {
+        let mut admission = GateAdmission::default();
+        self.apply_to(&mut admission);
+        admission
+    }
+}
+
+/// Optional runtime and OOM forecast annotations attached to an admission request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateForecast {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_advice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typical_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_samples: Option<usize>,
+}
+
+/// Typed admission contract shared by wait tickets, active claims, and queued history events.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<RequestedLane>,
+    #[serde(default)]
+    pub mem_gb: usize,
+    #[serde(default)]
+    pub jobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_gb: Option<usize>,
+    #[serde(default)]
+    pub locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bumpable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bumps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub paseo_agent: Option<String>,
+    #[serde(default)]
+    pub paseo_workspace: Option<String>,
+    #[serde(flatten)]
+    pub forecast: GateForecast,
+    /// Unknown forward-compatible extension fields preserved across round-trips.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+const KNOWN_ADMISSION_KEYS: &[&str] = &[
+    "lane",
+    "mem_gb",
+    "jobs",
+    "pool_gb",
+    "locks",
+    "class",
+    "priority",
+    "bumpable",
+    "bumps",
+    "owner",
+    "timeout_seconds",
+    "label",
+    "command",
+    "cwd",
+    "branch",
+    "caller",
+    "paseo_agent",
+    "paseo_workspace",
+    "memory_advice",
+    "early_secs",
+    "typical_secs",
+    "late_secs",
+    "runtime_samples",
+    "project",
+    "queued_at",
+    "order",
+    "admitted_at",
+    "event",
+    "at",
+    "ticket",
+];
+
+fn opt_str_field(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn opt_usize_field(map: &Map<String, Value>, key: &str) -> Option<usize> {
+    map.get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        })
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn opt_u64_field(map: &Map<String, Value>, key: &str) -> Option<u64> {
+    map.get(key).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+    })
+}
+
+fn opt_string_vec_field(map: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    map.get(key).and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+impl GateAdmission {
+    /// Decode every field independently from a JSON object so a malformed display or
+    /// ancillary field (e.g. numeric `label`) never drops a live claim, ticket, or
+    /// history record. An unrecognized non-null `lane` fails closed as `Exclusive`.
+    pub fn from_object(map: &Map<String, Value>) -> Self {
+        let mut malformed_reservation = false;
+        let lane = match map.get("lane") {
+            None => None,
+            Some(Value::String(s)) => match RequestedLane::parse(s) {
+                Some(parsed) => Some(parsed),
+                None => {
+                    malformed_reservation = true;
+                    Some(RequestedLane::Exclusive)
+                }
+            },
+            Some(_) => {
+                malformed_reservation = true;
+                Some(RequestedLane::Exclusive)
+            }
+        };
+        let mem_gb = match map.get("mem_gb") {
+            None => 0,
+            Some(_) => match opt_usize_field(map, "mem_gb") {
+                Some(v) => v,
+                None => {
+                    malformed_reservation = true;
+                    0
+                }
+            },
+        };
+        let jobs = match map.get("jobs") {
+            None => 0,
+            Some(_) => match opt_usize_field(map, "jobs") {
+                Some(v) => v,
+                None => {
+                    malformed_reservation = true;
+                    0
+                }
+            },
+        };
+        let locks = match map.get("locks") {
+            None => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        out.push(s.to_string());
+                    } else {
+                        malformed_reservation = true;
+                    }
+                }
+                out
+            }
+            Some(_) => {
+                malformed_reservation = true;
+                Vec::new()
+            }
+        };
+        let lane = if malformed_reservation {
+            Some(RequestedLane::Exclusive)
+        } else {
+            lane
+        };
+        let extra = map
+            .iter()
+            .filter(|(k, _)| !KNOWN_ADMISSION_KEYS.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self {
+            lane,
+            mem_gb,
+            jobs,
+            pool_gb: opt_usize_field(map, "pool_gb"),
+            locks,
+            class: opt_str_field(map, "class"),
+            priority: map.get("priority").and_then(Value::as_i64),
+            bumpable: map.get("bumpable").and_then(Value::as_bool),
+            bumps: opt_string_vec_field(map, "bumps"),
+            owner: opt_str_field(map, "owner"),
+            timeout_seconds: opt_u64_field(map, "timeout_seconds"),
+            label: opt_str_field(map, "label"),
+            command: opt_str_field(map, "command"),
+            cwd: opt_str_field(map, "cwd"),
+            branch: opt_str_field(map, "branch"),
+            caller: opt_str_field(map, "caller"),
+            paseo_agent: opt_str_field(map, "paseo_agent"),
+            paseo_workspace: opt_str_field(map, "paseo_workspace"),
+            forecast: GateForecast {
+                memory_advice: opt_str_field(map, "memory_advice"),
+                early_secs: opt_u64_field(map, "early_secs"),
+                typical_secs: opt_u64_field(map, "typical_secs"),
+                late_secs: opt_u64_field(map, "late_secs"),
+                runtime_samples: opt_usize_field(map, "runtime_samples"),
+            },
+            extra,
+        }
+    }
+
+    pub fn apply_description(&mut self, desc: &JobDescription) {
+        self.label = desc.label.clone();
+        self.command = Some(desc.command.clone());
+        self.cwd = Some(desc.cwd.clone());
+        self.branch = desc.branch.clone();
+        self.caller = desc.caller.clone();
+        self.paseo_agent = desc.paseo_agent.clone();
+        self.paseo_workspace = desc.paseo_workspace.clone();
+    }
+
+    /// Merge non-resource metadata (policy, owner, description, forecast, extras) from `other`
+    /// without overriding `lane`, `mem_gb`, `jobs`, `pool_gb`, or `locks`.
+    pub fn merge_metadata_from(&mut self, other: &Self) {
+        if other.class.is_some() {
+            self.class = other.class.clone();
+        }
+        if other.priority.is_some() {
+            self.priority = other.priority;
+        }
+        if other.bumpable.is_some() {
+            self.bumpable = other.bumpable;
+        }
+        if other.bumps.is_some() {
+            self.bumps = other.bumps.clone();
+        }
+        if other.owner.is_some() {
+            self.owner = other.owner.clone();
+        }
+        if other.timeout_seconds.is_some() {
+            self.timeout_seconds = other.timeout_seconds;
+        }
+        if other.label.is_some() {
+            self.label = other.label.clone();
+        }
+        if other.command.is_some() {
+            self.command = other.command.clone();
+        }
+        if other.cwd.is_some() {
+            self.cwd = other.cwd.clone();
+        }
+        if other.branch.is_some() {
+            self.branch = other.branch.clone();
+        }
+        if other.caller.is_some() {
+            self.caller = other.caller.clone();
+        }
+        if other.paseo_agent.is_some() {
+            self.paseo_agent = other.paseo_agent.clone();
+        }
+        if other.paseo_workspace.is_some() {
+            self.paseo_workspace = other.paseo_workspace.clone();
+        }
+        if other.forecast.memory_advice.is_some() {
+            self.forecast.memory_advice = other.forecast.memory_advice.clone();
+        }
+        if other.forecast.early_secs.is_some() {
+            self.forecast.early_secs = other.forecast.early_secs;
+        }
+        if other.forecast.typical_secs.is_some() {
+            self.forecast.typical_secs = other.forecast.typical_secs;
+        }
+        if other.forecast.late_secs.is_some() {
+            self.forecast.late_secs = other.forecast.late_secs;
+        }
+        if other.forecast.runtime_samples.is_some() {
+            self.forecast.runtime_samples = other.forecast.runtime_samples;
+        }
+        for (k, v) in &other.extra {
+            if !matches!(k.as_str(), "lane" | "mem_gb" | "jobs" | "pool_gb" | "locks") {
+                self.extra.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// Return a copy with `owner` cleared (used when serializing a `queued` history event
+    /// whose envelope already carries top-level `owner`).
+    pub fn without_owner(&self) -> Self {
+        let mut copy = self.clone();
+        copy.owner = None;
+        copy
+    }
+
+    pub fn is_exclusive(&self) -> bool {
+        self.lane == Some(RequestedLane::Exclusive)
+    }
+
+    pub fn locks_set(&self) -> HashSet<&str> {
+        self.locks.iter().map(String::as_str).collect()
+    }
+
+    /// Whether two admissions share the same forecast signature (`command`, `lane`, `mem_gb`,
+    /// `jobs`, `class`) with all required fields present.
+    pub fn matches_forecast_signature(&self, other: &Self) -> bool {
+        self.command.is_some()
+            && self.lane.is_some()
+            && self.class.is_some()
+            && self.command == other.command
+            && self.lane == other.lane
+            && self.mem_gb == other.mem_gb
+            && self.jobs == other.jobs
+            && self.class == other.class
+    }
+}
+
+impl AsRef<GateAdmission> for GateAdmission {
+    fn as_ref(&self) -> &GateAdmission {
+        self
+    }
+}
+
+/// Flocked wait ticket stored at `pool/wait-<order>-<uuid>.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateTicket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u64>,
+    #[serde(flatten)]
+    pub admission: GateAdmission,
+}
+
+impl GateTicket {
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        serde_json::from_str(raw).context("failed to parse gate wait ticket")
+    }
+
+    /// Field-independent decoder for live locked wait tickets so malformed ancillary
+    /// metadata never drops a queued waiter.
+    pub fn from_json_tolerant(raw: &str) -> Option<Self> {
+        let Value::Object(map) = serde_json::from_str::<Value>(raw).ok()? else {
+            return None;
+        };
+        Some(Self {
+            project: opt_str_field(&map, "project"),
+            queued_at: map.get("queued_at").and_then(Value::as_f64),
+            order: opt_u64_field(&map, "order"),
+            admission: GateAdmission::from_object(&map),
+        })
+    }
+
+    /// Conservative fail-closed ticket for a still-locked `wait-*.json` whose body
+    /// is corrupt or unreadable.
+    pub fn unreadable_exclusive() -> Self {
+        Self {
+            admission: GateAdmission {
+                lane: Some(RequestedLane::Exclusive),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+impl AsRef<GateAdmission> for GateTicket {
+    fn as_ref(&self) -> &GateAdmission {
+        &self.admission
+    }
+}
+
+/// Flocked active budget claim stored at `pool/claim-<pid>-<uuid>.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateClaim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_at: Option<f64>,
+    #[serde(flatten)]
+    pub admission: GateAdmission,
+}
+
+impl GateClaim {
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        serde_json::from_str(raw).context("failed to parse gate budget claim")
+    }
+
+    /// Field-independent decoder for live locked claims so malformed ancillary
+    /// metadata never drops an active reservation.
+    pub fn from_json_tolerant(raw: &str) -> Option<Self> {
+        let Value::Object(map) = serde_json::from_str::<Value>(raw).ok()? else {
+            return None;
+        };
+        Some(Self {
+            project: opt_str_field(&map, "project"),
+            admitted_at: map.get("admitted_at").and_then(Value::as_f64),
+            admission: GateAdmission::from_object(&map),
+        })
+    }
+
+    /// Conservative fail-closed claim for a still-locked `claim-*.json` whose body
+    /// is corrupt or unreadable.
+    pub fn unreadable_exclusive() -> Self {
+        Self {
+            admission: GateAdmission {
+                lane: Some(RequestedLane::Exclusive),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+impl AsRef<GateAdmission> for GateClaim {
+    fn as_ref(&self) -> &GateAdmission {
+        &self.admission
+    }
+}
+
+/// Preemption marker written at `pool/bump-<owner>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BumpMarker {
+    pub by: Option<String>,
+    pub project: Option<String>,
+    pub at: f64,
 }
 
 /// Validate a parsed TOML gate policy and fill in defaults.
@@ -748,7 +1192,7 @@ impl Drop for GateRequestGuard {
 pub fn gate_request(
     home: &Path,
     project: &str,
-    admission: Option<&Map<String, Value>>,
+    admission: Option<&GateAdmission>,
     order: Option<u64>,
 ) -> Result<GateRequestGuard> {
     let directory = home.join(POOL_DIR);
@@ -771,13 +1215,15 @@ pub fn gate_request(
         bail!("Could not lock newly created wait ticket");
     }
 
-    let mut payload = admission.cloned().unwrap_or_default();
-    payload.insert("project".to_string(), Value::String(project.to_string()));
-    payload.insert("queued_at".to_string(), json!(unix_timestamp_f64()));
-    payload.insert("order".to_string(), json!(order.unwrap_or(now)));
+    let payload = GateTicket {
+        project: Some(project.to_string()),
+        queued_at: Some(unix_timestamp_f64()),
+        order: Some(order.unwrap_or(now)),
+        admission: admission.cloned().unwrap_or_default(),
+    };
 
     let write_res = (|| -> Result<()> {
-        let text = serde_json::to_string(&Value::Object(payload))?;
+        let text = serde_json::to_string(&payload)?;
         handle.write_all(text.as_bytes())?;
         handle.flush()?;
         Ok(())
@@ -794,35 +1240,18 @@ pub fn gate_request(
     })
 }
 
-fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    obj.get(key).and_then(Value::as_str)
-}
-
-fn usize_field(obj: &Map<String, Value>, key: &str) -> usize {
-    obj.get(key)
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
-        })
-        .unwrap_or(0) as usize
-}
-
-fn locks_set(obj: &Map<String, Value>) -> HashSet<&str> {
-    obj.get("locks")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
-}
-
 /// Gates collide only when they share a worktree, target directory, or fixture lock.
 /// Unrelated checkouts of the same project run side by side.
-pub fn conflicts(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
-    !locks_set(left).is_disjoint(&locks_set(right))
+pub fn conflicts(left: &impl AsRef<GateAdmission>, right: &impl AsRef<GateAdmission>) -> bool {
+    !left
+        .as_ref()
+        .locks_set()
+        .is_disjoint(&right.as_ref().locks_set())
 }
 
 /// Sum of `mem_gb` reserved by `claims`.
-pub fn reserved_gb(claims: &[Map<String, Value>]) -> usize {
-    claims.iter().map(|item| usize_field(item, "mem_gb")).sum()
+pub fn reserved_gb(claims: &[GateClaim]) -> usize {
+    claims.iter().map(|item| item.admission.mem_gb).sum()
 }
 
 /// Live host shape: CPU count, `MemTotal`, and `MemAvailable` (GiB).
@@ -879,7 +1308,7 @@ impl HostMemory {
     /// progress even when non-gate processes hold memory. Otherwise the smaller
     /// of live `MemAvailable` (plus `released_gb` from claims asked to yield)
     /// and the unreserved ledger, both after the OS floor.
-    pub fn admittable_gb(&self, active: &[Map<String, Value>], released_gb: usize) -> usize {
+    pub fn admittable_gb(&self, active: &[GateClaim], released_gb: usize) -> usize {
         let ledger = self.pool_gb().saturating_sub(reserved_gb(active));
         if active.is_empty() {
             return ledger;
@@ -941,7 +1370,7 @@ fn sorted_matching_files(directory: &Path, prefix: &str, suffix: &str) -> Vec<Pa
 }
 
 /// Live wait tickets as `(path, ticket)`; tickets whose waiter died are removed.
-pub fn waiting(directory: &Path) -> Vec<(PathBuf, Map<String, Value>)> {
+pub fn waiting(directory: &Path) -> Vec<(PathBuf, GateTicket)> {
     let mut tickets = Vec::new();
     for path in sorted_matching_files(directory, "wait-", ".json") {
         let mut probe = match OpenOptions::new().read(true).write(true).open(&path) {
@@ -952,11 +1381,13 @@ pub fn waiting(directory: &Path) -> Vec<(PathBuf, Map<String, Value>)> {
         match flock_ex_nb(&probe) {
             Ok(false) => {
                 let mut content = String::new();
-                if probe.read_to_string(&mut content).is_ok()
-                    && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&content)
-                {
-                    tickets.push((path, map));
-                }
+                let ticket = if probe.read_to_string(&mut content).is_ok() {
+                    GateTicket::from_json_tolerant(&content)
+                        .unwrap_or_else(GateTicket::unreadable_exclusive)
+                } else {
+                    GateTicket::unreadable_exclusive()
+                };
+                tickets.push((path, ticket));
             }
             Ok(true) => {
                 let _ = std::fs::remove_file(&path);
@@ -969,24 +1400,14 @@ pub fn waiting(directory: &Path) -> Vec<(PathBuf, Map<String, Value>)> {
 }
 
 /// Queue position: higher priority first (`-priority`), then original arrival order.
-pub fn turn(
-    path: Option<&Path>,
-    ticket: &Map<String, Value>,
-    default_priority: i64,
-) -> (i64, u128) {
-    let priority = ticket
-        .get("priority")
-        .and_then(Value::as_i64)
-        .unwrap_or(default_priority);
-    let order = ticket
-        .get("order")
-        .and_then(|v| v.as_u64().map(u128::from))
-        .unwrap_or_else(|| {
-            path.and_then(|p| p.file_name()?.to_str())
-                .and_then(|name| name.split('-').nth(1))
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(u128::MAX)
-        });
+pub fn turn(path: Option<&Path>, ticket: &GateTicket, default_priority: i64) -> (i64, u128) {
+    let priority = ticket.admission.priority.unwrap_or(default_priority);
+    let order = ticket.order.map(u128::from).unwrap_or_else(|| {
+        path.and_then(|p| p.file_name()?.to_str())
+            .and_then(|name| name.split('-').nth(1))
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(u128::MAX)
+    });
     (priority.saturating_neg(), order)
 }
 
@@ -1008,14 +1429,20 @@ pub struct TurnBudget {
 pub fn check_turn(
     directory: &Path,
     request: Option<&Path>,
-    active: &[Map<String, Value>],
-    current: &Map<String, Value>,
+    active: &[GateClaim],
+    current: &GateAdmission,
     default_priority: i64,
     budget: TurnBudget,
 ) -> std::result::Result<(), AdmitError> {
     let tickets = waiting(directory);
     let mine = match request {
-        None => turn(None, current, default_priority),
+        None => (
+            current
+                .priority
+                .unwrap_or(default_priority)
+                .saturating_neg(),
+            u128::MAX,
+        ),
         Some(req_path) => {
             let own = tickets.iter().find(|(p, _)| p == req_path);
             let Some((_, own_ticket)) = own else {
@@ -1027,7 +1454,7 @@ pub fn check_turn(
         }
     };
 
-    type AheadEntry<'a> = ((i64, u128), String, &'a Map<String, Value>);
+    type AheadEntry<'a> = ((i64, u128), String, &'a GateTicket);
     let mut ahead: Vec<AheadEntry<'_>> = tickets
         .iter()
         .filter(|(p, _)| request != Some(p.as_path()))
@@ -1049,9 +1476,9 @@ pub fn check_turn(
         if position >= mine {
             break;
         }
-        let collides_with_me = conflicts(current, queued);
-        let exclusive = str_field(queued, "lane") == Some("exclusive");
-        if !exclusive && active.iter().any(|item| conflicts(queued, item)) {
+        let collides_with_me = conflicts(&current, &queued);
+        let exclusive = queued.admission.is_exclusive();
+        if !exclusive && active.iter().any(|item| conflicts(&queued, &item)) {
             // It waits on a running gate's worktree, not on RAM.
             if collides_with_me {
                 return Err(AdmitError::Blocked(
@@ -1065,13 +1492,20 @@ pub fn check_turn(
                 "An older request for this worktree goes first".to_string(),
             ));
         }
-        let queued_gb = usize_field(queued, "mem_gb");
+        if exclusive {
+            // An older exclusive (or unreadable/malformed fail-closed) ticket claims
+            // the entire pool and cannot be backfilled around by younger requests.
+            promise_gb = 0;
+            live_gb = 0;
+            continue;
+        }
+        let queued_gb = queued.admission.mem_gb;
         promise_gb = promise_gb.saturating_sub(queued_gb);
         if queued_gb <= live_gb {
             live_gb -= queued_gb;
         }
     }
-    let wanted = usize_field(current, "mem_gb");
+    let wanted = current.mem_gb;
     if wanted > live_gb {
         return Err(AdmitError::Blocked(format!(
             "Waiting for {wanted} GiB of host RAM"
@@ -1255,7 +1689,7 @@ pub fn gate_admission(
     requested_lane: RequestedLane,
     resources: Option<(usize, usize)>,
     lock_keys: &[String],
-) -> Result<Map<String, Value>> {
+) -> Result<GateAdmission> {
     let (cores, total) = resources.unwrap_or_else(host_resources);
     let memory = stage.mem_per_shard_gb;
 
@@ -1293,21 +1727,19 @@ pub fn gate_admission(
     };
 
     let sorted_locks: BTreeSet<&String> = lock_keys.iter().collect();
-    let locks_vec: Vec<Value> = sorted_locks
-        .into_iter()
-        .map(|s| Value::String(s.clone()))
-        .collect();
+    let locks: Vec<String> = sorted_locks.into_iter().cloned().collect();
 
-    let mut map = Map::new();
-    map.insert("lane".to_string(), Value::String(lane.as_str().to_string()));
-    map.insert("mem_gb".to_string(), json!(mem));
-    map.insert("jobs".to_string(), json!(cpu));
-    map.insert("pool_gb".to_string(), json!(pool));
-    map.insert("locks".to_string(), Value::Array(locks_vec));
-    Ok(map)
+    Ok(GateAdmission {
+        lane: Some(lane),
+        mem_gb: mem,
+        jobs: cpu,
+        pool_gb: Some(pool),
+        locks,
+        ..Default::default()
+    })
 }
 
-fn active_claims(directory: &Path) -> Vec<Map<String, Value>> {
+fn active_claims(directory: &Path) -> Vec<GateClaim> {
     let mut active = Vec::new();
     for path in sorted_matching_files(directory, "claim-", ".json") {
         let mut probe = match OpenOptions::new().read(true).write(true).open(&path) {
@@ -1316,14 +1748,16 @@ fn active_claims(directory: &Path) -> Vec<Map<String, Value>> {
         };
         match flock_ex_nb(&probe) {
             Ok(false) => {
-                if probe.seek(SeekFrom::Start(0)).is_ok() {
-                    let mut content = String::new();
-                    if probe.read_to_string(&mut content).is_ok()
-                        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&content)
-                    {
-                        active.push(map);
-                    }
-                }
+                let mut content = String::new();
+                let claim = if probe.seek(SeekFrom::Start(0)).is_ok()
+                    && probe.read_to_string(&mut content).is_ok()
+                {
+                    GateClaim::from_json_tolerant(&content)
+                        .unwrap_or_else(GateClaim::unreadable_exclusive)
+                } else {
+                    GateClaim::unreadable_exclusive()
+                };
+                active.push(claim);
             }
             Ok(true) => {
                 let _ = std::fs::remove_file(&path);
@@ -1343,21 +1777,18 @@ fn admit_now(
     directory: &Path,
     request: Option<&Path>,
     host: &HostMemory,
-    running: &[Map<String, Value>],
-    current: &Map<String, Value>,
+    running: &[GateClaim],
+    current: &GateAdmission,
     released_gb: usize,
     default_priority: i64,
 ) -> std::result::Result<(usize, usize, usize), AdmitError> {
-    if running.iter().any(|item| conflicts(current, item)) {
+    if running.iter().any(|item| conflicts(&current, &item)) {
         return Err(AdmitError::Blocked(
             "This worktree or build directory already has a running gate".to_string(),
         ));
     }
-    let exclusive = str_field(current, "lane") == Some("exclusive");
-    if running
-        .iter()
-        .any(|item| str_field(item, "lane") == Some("exclusive"))
-    {
+    let exclusive = current.is_exclusive();
+    if running.iter().any(|item| item.admission.is_exclusive()) {
         return Err(AdmitError::Blocked(
             "An exclusive gate holds the host".to_string(),
         ));
@@ -1382,8 +1813,8 @@ fn admit_now(
     if exclusive {
         return Ok((1, host.pool_gb(), host.cores));
     }
-    let mem = usize_field(current, "mem_gb").max(1);
-    let jobs = usize_field(current, "jobs").clamp(1, host.cores);
+    let mem = current.mem_gb.max(1);
+    let jobs = current.jobs.clamp(1, host.cores);
     Ok((1, mem, jobs))
 }
 
@@ -1393,7 +1824,7 @@ pub fn claim_stage_budget(
     host: &HostMemory,
     project: Option<&str>,
     request: Option<&Path>,
-    admission: Option<&Map<String, Value>>,
+    admission: Option<&GateAdmission>,
 ) -> std::result::Result<GateBudgetGuard, AdmitError> {
     let directory = home.join(POOL_DIR);
     std::fs::create_dir_all(&directory).map_err(|e| AdmitError::Fatal(e.into()))?;
@@ -1408,7 +1839,7 @@ pub fn claim_stage_budget(
 
     let owners: HashSet<&str> = active
         .iter()
-        .filter_map(|item| str_field(item, "owner"))
+        .filter_map(|item| item.admission.owner.as_deref())
         .collect();
     for marker in sorted_matching_files(&directory, "bump-", ".json") {
         if let Some(name) = marker.file_name().and_then(|n| n.to_str()) {
@@ -1422,17 +1853,12 @@ pub fn claim_stage_budget(
         }
     }
 
-    let mut current = admission.cloned().unwrap_or_default();
-    if let Some(proj) = project {
-        current.insert("project".to_string(), Value::String(proj.to_string()));
-    } else {
-        current.insert("project".to_string(), Value::Null);
-    }
+    let current = admission.cloned().unwrap_or_default();
 
     let policy = load_policy(None, false).map_err(AdmitError::Fatal)?;
     let default_priority = policy.default_priority();
 
-    let admit = |running: &[Map<String, Value>], released_gb: usize| {
+    let admit = |running: &[GateClaim], released_gb: usize| {
         admit_now(
             &directory,
             request,
@@ -1448,20 +1874,17 @@ pub fn claim_stage_budget(
         Ok(shape) => shape,
         Err(AdmitError::Blocked(blocked_msg)) => {
             let current_bumps: HashSet<&str> = current
-                .get("bumps")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .bumps
+                .as_deref()
+                .map(|arr| arr.iter().map(String::as_str).collect())
                 .unwrap_or_default();
             let victim_indices: Vec<usize> = active
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, item)| {
-                    str_field(item, "owner").filter(|s| !s.is_empty())?;
-                    let bumpable = item
-                        .get("bumpable")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let cls = str_field(item, "class")?;
+                    item.admission.owner.as_deref().filter(|s| !s.is_empty())?;
+                    let bumpable = item.admission.bumpable.unwrap_or(false);
+                    let cls = item.admission.class.as_deref()?;
                     (bumpable && current_bumps.contains(cls)).then_some(idx)
                 })
                 .collect();
@@ -1480,17 +1903,19 @@ pub fn claim_stage_budget(
             if admit(&remaining, reserved_gb(&released)).is_err() {
                 return Err(AdmitError::Blocked(blocked_msg));
             }
-            let current_class = str_field(&current, "class");
+            let current_class = current.class.as_deref();
             for &idx in &victim_indices {
-                if let Some(owner) = str_field(&active[idx], "owner") {
+                if let Some(owner) = active[idx].admission.owner.as_deref() {
                     let marker = bump_marker(home, owner);
                     if !marker.exists() {
-                        let body = json!({
-                            "by": current_class,
-                            "project": project,
-                            "at": unix_timestamp_f64(),
-                        });
-                        let _ = std::fs::write(&marker, body.to_string());
+                        let body = BumpMarker {
+                            by: current_class.map(str::to_string),
+                            project: project.map(str::to_string),
+                            at: unix_timestamp_f64(),
+                        };
+                        if let Ok(encoded) = serde_json::to_string(&body) {
+                            let _ = std::fs::write(&marker, encoded);
+                        }
                     }
                 }
             }
@@ -1520,12 +1945,16 @@ pub fn claim_stage_budget(
             "Could not lock newly created claim file"
         )));
     }
-    let mut claim_payload = current;
-    claim_payload.insert("mem_gb".to_string(), json!(mem_gb));
-    claim_payload.insert("jobs".to_string(), json!(jobs));
-    claim_payload.insert("admitted_at".to_string(), json!(unix_timestamp_f64()));
+    let mut granted_admission = current;
+    granted_admission.mem_gb = mem_gb;
+    granted_admission.jobs = jobs;
+    let claim_payload = GateClaim {
+        project: project.map(str::to_string),
+        admitted_at: Some(unix_timestamp_f64()),
+        admission: granted_admission,
+    };
     let write_res = (|| -> Result<()> {
-        let text = serde_json::to_string(&Value::Object(claim_payload))?;
+        let text = serde_json::to_string(&claim_payload)?;
         claim_file.write_all(text.as_bytes())?;
         claim_file.flush()?;
         Ok(())
@@ -1559,7 +1988,7 @@ pub fn gate_budget(
     resources: Option<HostMemory>,
     request: Option<&Path>,
     lock_keys: &[String],
-    gate: Option<&Map<String, Value>>,
+    gate: Option<&GateAdmission>,
 ) -> std::result::Result<GateBudgetGuard, AdmitError> {
     let host = resources.unwrap_or_else(HostMemory::read);
     let mut admission = gate_admission(
@@ -1570,13 +1999,9 @@ pub fn gate_budget(
     )
     .map_err(AdmitError::Fatal)?;
     if let Some(extra) = gate {
-        for (k, v) in extra {
-            if !matches!(k.as_str(), "lane" | "mem_gb" | "jobs" | "pool_gb" | "locks") {
-                admission.insert(k.clone(), v.clone());
-            }
-        }
+        admission.merge_metadata_from(extra);
     }
-    let exclusive = str_field(&admission, "lane") == Some("exclusive");
+    let exclusive = admission.is_exclusive();
     let mut guard = claim_stage_budget(home, &host, Some(project), request, Some(&admission))?;
     if exclusive {
         // Account for the whole host even if the command's measured shape is smaller.
@@ -1619,20 +2044,16 @@ class = "campaign"
         validate_policy(&val)
     }
 
-    fn gate_fields(policy: &GatePolicy, name: &str, owner: Option<&str>) -> Map<String, Value> {
+    fn gate_fields(policy: &GatePolicy, name: &str, owner: Option<&str>) -> GateAdmission {
         let entry = &policy.classes[name];
-        let mut map = Map::new();
-        map.insert("class".into(), Value::String(name.into()));
-        map.insert("priority".into(), json!(entry.priority));
-        map.insert("bumpable".into(), Value::Bool(entry.bumpable));
-        map.insert("bumps".into(), json!(entry.bumps));
-        map.insert(
-            "owner".into(),
-            owner
-                .map(|o| Value::String(o.into()))
-                .unwrap_or(Value::Null),
-        );
-        map
+        GateAdmission {
+            class: Some(name.into()),
+            priority: Some(entry.priority),
+            bumpable: Some(entry.bumpable),
+            bumps: Some(entry.bumps.clone()),
+            owner: owner.map(str::to_string),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2159,8 +2580,8 @@ priority = 50
             &[],
         )
         .unwrap();
-        assert_eq!(unmeasured["lane"], "ordinary");
-        assert_eq!(unmeasured["mem_gb"], DEFAULT_UNMEASURED_MEMORY_GB);
+        assert_eq!(unmeasured.lane, Some(RequestedLane::Ordinary));
+        assert_eq!(unmeasured.mem_gb, DEFAULT_UNMEASURED_MEMORY_GB);
         let exclusive = gate_admission(
             &StageContract::default(),
             RequestedLane::Exclusive,
@@ -2168,9 +2589,9 @@ priority = 50
             &[],
         )
         .unwrap();
-        assert_eq!(exclusive["lane"], "exclusive");
-        assert_eq!(exclusive["mem_gb"], 28);
-        assert_eq!(exclusive["jobs"], 24);
+        assert_eq!(exclusive.lane, Some(RequestedLane::Exclusive));
+        assert_eq!(exclusive.mem_gb, 28);
+        assert_eq!(exclusive.jobs, 24);
         // Oversized measured budgets clamp to the host pool instead of upgrading.
         let big = gate_admission(
             &measured(64, 64),
@@ -2179,11 +2600,8 @@ priority = 50
             &[],
         )
         .unwrap();
-        assert_eq!(big["lane"], "ordinary");
-        assert_eq!(
-            (big["mem_gb"].as_u64(), big["jobs"].as_u64()),
-            (Some(28), Some(24))
-        );
+        assert_eq!(big.lane, Some(RequestedLane::Ordinary));
+        assert_eq!((big.mem_gb, big.jobs), (28, 24));
 
         let tmp = tempfile::tempdir().unwrap();
         let exclusive_gate = |available| {
@@ -2229,7 +2647,7 @@ priority = 50
         );
         assert_eq!(live, HostMemory::fixed(24, 31, 20));
         assert_eq!(live.pool_gb(), 28);
-        let claim = json!({"mem_gb": 6}).as_object().unwrap().clone();
+        let claim = GateClaim::from_json_str(r#"{"mem_gb": 6}"#).unwrap();
         // min(20 - 3 live, 28 - 6 ledger)
         assert_eq!(live.admittable_gb(std::slice::from_ref(&claim), 0), 17);
         // Bumped claims hand their RAM back to the live side.
@@ -2248,5 +2666,222 @@ priority = 50
         let read = HostMemory::read();
         assert!(read.cores >= 1);
         assert!(read.available_gb <= read.total_gb);
+    }
+
+    #[test]
+    fn ticket_and_claim_round_trip_preserves_extensions_and_rejects_malformed_shapes() {
+        let raw_ticket = r#"{
+            "project": "tee8z/order-up",
+            "queued_at": 1700000100.5,
+            "order": 42,
+            "lane": "ordinary",
+            "mem_gb": 8,
+            "jobs": 4,
+            "pool_gb": 28,
+            "locks": ["/wt/a"],
+            "class": "normal",
+            "priority": 50,
+            "bumpable": false,
+            "bumps": [],
+            "owner": "lab-gate-1.service",
+            "order_up_run": "run-99"
+        }"#;
+        let ticket = GateTicket::from_json_str(raw_ticket).unwrap();
+        assert_eq!(ticket.project.as_deref(), Some("tee8z/order-up"));
+        assert_eq!(ticket.order, Some(42));
+        assert_eq!(ticket.admission.lane, Some(RequestedLane::Ordinary));
+        assert_eq!(ticket.admission.mem_gb, 8);
+        assert_eq!(ticket.admission.extra["order_up_run"], "run-99");
+        let reencoded = serde_json::to_string(&ticket).unwrap();
+        let reparsed = GateTicket::from_json_str(&reencoded).unwrap();
+        assert_eq!(reparsed, ticket);
+
+        let raw_claim = r#"{
+            "project": "tee8z/order-up",
+            "admitted_at": 1700000200.25,
+            "lane": "background",
+            "mem_gb": 6,
+            "jobs": 6,
+            "locks": ["/wt/b"],
+            "future_flag": true
+        }"#;
+        let claim = GateClaim::from_json_str(raw_claim).unwrap();
+        assert_eq!(claim.admission.lane, Some(RequestedLane::Background));
+        assert_eq!(claim.admission.extra["future_flag"], true);
+        let reparsed_claim =
+            GateClaim::from_json_str(&serde_json::to_string(&claim).unwrap()).unwrap();
+        assert_eq!(reparsed_claim, claim);
+
+        // Reject non-objects and invalid lanes.
+        assert!(GateTicket::from_json_str("[1, 2, 3]").is_err());
+        assert!(GateClaim::from_json_str("\"not-an-object\"").is_err());
+        assert!(GateTicket::from_json_str(r#"{"lane": "turbo"}"#).is_err());
+        assert!(GateClaim::from_json_str(r#"{"lane": "turbo"}"#).is_err());
+
+        // Legacy wire format preserves explicit null keys for unset job metadata.
+        let bare = GateAdmission::default();
+        let bare_val = serde_json::to_value(&bare).unwrap();
+        let bare_obj = bare_val.as_object().unwrap();
+        for key in [
+            "label",
+            "branch",
+            "caller",
+            "paseo_agent",
+            "paseo_workspace",
+        ] {
+            assert_eq!(
+                bare_obj.get(key),
+                Some(&Value::Null),
+                "expected explicit null key `{key}`"
+            );
+        }
+    }
+
+    #[test]
+    fn locked_claims_and_tickets_tolerate_malformed_ancillary_fields_and_fail_closed_on_corrupt_body()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = tmp.path().join(POOL_DIR);
+        std::fs::create_dir_all(&pool).unwrap();
+
+        // 1. Live locked claim with numeric `label` still reserves its 24 GiB + lock.
+        let claim_path = pool.join("claim-1-malformed-label.json");
+        let mut claim_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&claim_path)
+            .unwrap();
+        assert!(flock_ex_nb(&claim_file).unwrap());
+        claim_file
+            .write_all(
+                br#"{"project":"p","lane":"ordinary","mem_gb":24,"jobs":8,"locks":["/wt/a"],"label":12345}"#,
+            )
+            .unwrap();
+        claim_file.flush().unwrap();
+
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &measured(6, 4), "other", 31, &locks("/wt/b"), None),
+            Err(AdmitError::Blocked(msg)) if msg.contains("6 GiB of host RAM")
+        ));
+        drop(claim_file);
+        let _ = std::fs::remove_file(&claim_path);
+
+        // 2. Live locked claim with completely corrupt JSON fails closed as exclusive.
+        let corrupt_claim_path = pool.join("claim-2-corrupt.json");
+        let mut corrupt_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&corrupt_claim_path)
+            .unwrap();
+        assert!(flock_ex_nb(&corrupt_file).unwrap());
+        corrupt_file.write_all(b"{corrupt-json").unwrap();
+        corrupt_file.flush().unwrap();
+
+        assert!(matches!(
+            ordinary_gate(tmp.path(), &measured(2, 2), "other", 31, &locks("/wt/c"), None),
+            Err(AdmitError::Blocked(msg)) if msg.contains("exclusive gate holds the host")
+        ));
+        drop(corrupt_file);
+        let _ = std::fs::remove_file(&corrupt_claim_path);
+
+        // 3. Live locked ticket with numeric `label` is still visible in `waiting()`.
+        let wait_path = pool.join("wait-00000000000000000001-malformed.json");
+        let mut wait_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&wait_path)
+            .unwrap();
+        assert!(flock_ex_nb(&wait_file).unwrap());
+        wait_file
+            .write_all(
+                br#"{"project":"old","order":1,"lane":"ordinary","mem_gb":16,"jobs":4,"label":99}"#,
+            )
+            .unwrap();
+        wait_file.flush().unwrap();
+
+        let queued = waiting(&pool);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1.admission.mem_gb, 16);
+        assert_eq!(queued[0].1.admission.label, None);
+        drop(wait_file);
+        let _ = std::fs::remove_file(&wait_path);
+
+        // 4. Live locked claim with malformed reservation-critical `mem_gb` or `locks`
+        //    fails closed as exclusive rather than reserving 0 GiB / empty locks.
+        for (name, body) in [
+            (
+                "claim-3-bad-mem.json",
+                br#"{"project":"p","lane":"ordinary","mem_gb":"eight","jobs":4,"locks":["/wt/a"]}"#
+                    .as_slice(),
+            ),
+            (
+                "claim-4-bad-locks.json",
+                br#"{"project":"p","lane":"ordinary","mem_gb":4,"jobs":4,"locks":"/wt/a"}"#
+                    .as_slice(),
+            ),
+            (
+                "claim-5-null-mem-locks.json",
+                br#"{"project":"p","lane":"ordinary","mem_gb":null,"jobs":4,"locks":null}"#
+                    .as_slice(),
+            ),
+            (
+                "claim-6-null-lane-jobs.json",
+                br#"{"project":"p","lane":null,"mem_gb":4,"jobs":null,"locks":[]}"#.as_slice(),
+            ),
+        ] {
+            let p = pool.join(name);
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap();
+            assert!(flock_ex_nb(&f).unwrap());
+            f.write_all(body).unwrap();
+            f.flush().unwrap();
+            assert!(matches!(
+                ordinary_gate(tmp.path(), &measured(2, 2), "other", 31, &locks("/wt/d"), None),
+                Err(AdmitError::Blocked(msg)) if msg.contains("exclusive gate holds the host")
+            ));
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 5. Unreadable older locked ticket blocks younger ordinary jobs instead of
+        //    subtracting 0 GiB and allowing backfill.
+        let corrupt_wait_path = pool.join("wait-00000000000000000001-corrupt.json");
+        let mut corrupt_wait = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&corrupt_wait_path)
+            .unwrap();
+        assert!(flock_ex_nb(&corrupt_wait).unwrap());
+        corrupt_wait.write_all(b"{corrupt-ticket").unwrap();
+        corrupt_wait.flush().unwrap();
+
+        let younger_adm = gate_admission(
+            &measured(2, 2),
+            RequestedLane::Ordinary,
+            Some((24, 31)),
+            &locks("/wt/young"),
+        )
+        .unwrap();
+        let younger_ticket =
+            gate_request(tmp.path(), "young", Some(&younger_adm), Some(2)).unwrap();
+        assert!(matches!(
+            ordinary_gate(
+                tmp.path(),
+                &measured(2, 2),
+                "young",
+                31,
+                &locks("/wt/young"),
+                Some(younger_ticket.path()),
+            ),
+            Err(AdmitError::Blocked(_))
+        ));
     }
 }

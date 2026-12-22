@@ -388,13 +388,32 @@ pub struct GcReport {
     pub items: Vec<GcItem>,
 }
 
-#[derive(Debug, Clone)]
-struct LightweightWorktree {
-    name: String,
-    path: PathBuf,
-    branch: Option<String>,
-    worktree_id: String,
-    port_slot: u32,
+/// Output format for `order-up-gate worktree env`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvFormat {
+    #[default]
+    Shell,
+    Json,
+}
+
+impl EnvFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shell" => Some(Self::Shell),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// Lightweight typed reference to a discovered git worktree and its assigned slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRef {
+    pub name: String,
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub worktree_id: String,
+    pub port_slot: u32,
 }
 
 fn now_unix() -> i64 {
@@ -633,7 +652,7 @@ fn list_worktrees_with_cwd(
 
 fn discover_lightweight_worktrees(
     repo_hint: &Path,
-) -> Result<(git::RepoLightweight, Vec<LightweightWorktree>)> {
+) -> Result<(git::RepoLightweight, Vec<WorktreeRef>)> {
     let (repo, raw_worktrees) = discover_repo_lightweight(repo_hint)?;
     let active_paths: Vec<PathBuf> = raw_worktrees.iter().map(|w| w.path.clone()).collect();
     let identities = {
@@ -651,7 +670,7 @@ fn discover_lightweight_worktrees(
                     id: "00000000".into(),
                     slot: 0,
                 });
-            LightweightWorktree {
+            WorktreeRef {
                 name: worktree_display_name(&wt.path),
                 path: wt.path,
                 branch: wt.branch,
@@ -664,16 +683,16 @@ fn discover_lightweight_worktrees(
 }
 
 fn select_lightweight_worktree<'a>(
-    worktrees: &'a [LightweightWorktree],
+    worktrees: &'a [WorktreeRef],
     target: Option<&str>,
     cwd_hint: &Path,
-) -> Result<&'a LightweightWorktree> {
+) -> Result<&'a WorktreeRef> {
     if let Some(sel) = target {
         let sel_path = normalize_path(Path::new(sel));
         if let Some(wt) = worktrees.iter().find(|w| w.path == sel_path) {
             return Ok(wt);
         }
-        let matches: Vec<&LightweightWorktree> = worktrees
+        let matches: Vec<&WorktreeRef> = worktrees
             .iter()
             .filter(|w| w.name == sel || w.worktree_id == sel || w.branch.as_deref() == Some(sel))
             .collect();
@@ -1629,7 +1648,7 @@ fn cmd_ps(args: &[String]) -> Result<i32> {
     let active_paths: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
     let proc_map = inspect_worktree_processes(&active_paths);
 
-    let selected: Vec<&LightweightWorktree> = if let Some(ref sel) = target {
+    let selected: Vec<&WorktreeRef> = if let Some(ref sel) = target {
         vec![select_lightweight_worktree(
             &worktrees,
             Some(sel),
@@ -1702,7 +1721,7 @@ fn cmd_ps(args: &[String]) -> Result<i32> {
 fn cmd_env(args: &[String]) -> Result<i32> {
     let mut repo_flag = None;
     let mut target = None;
-    let mut format = "shell".to_owned();
+    let mut format = EnvFormat::Shell;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1715,12 +1734,16 @@ fn cmd_env(args: &[String]) -> Result<i32> {
             }
             "--format" => {
                 i += 1;
-                format = args
+                let raw = args
                     .get(i)
-                    .ok_or_else(|| usage_err("--format requires shell or json"))?
-                    .clone();
+                    .ok_or_else(|| usage_err("--format requires shell or json"))?;
+                format = EnvFormat::parse(raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "unsupported --format `{raw}` (expected shell or json)"
+                    ))
+                })?;
             }
-            "--json" => format = "json".to_owned(),
+            "--json" => format = EnvFormat::Json,
             "-h" | "--help" => {
                 print_usage();
                 return Ok(0);
@@ -1731,22 +1754,15 @@ fn cmd_env(args: &[String]) -> Result<i32> {
         i += 1;
     }
 
-    if !matches!(format.as_str(), "shell" | "json") {
-        return Err(usage_err(format!(
-            "unsupported --format `{format}` (expected shell or json)"
-        )));
-    }
-
     let repo_hint = parse_repo_default(repo_flag)?;
     let env = worktree_env(&repo_hint, target.as_deref())?;
-    match format.as_str() {
-        "json" => println!("{}", serde_json::to_string_pretty(&env)?),
-        "shell" => {
+    match format {
+        EnvFormat::Json => println!("{}", serde_json::to_string_pretty(&env)?),
+        EnvFormat::Shell => {
             for (k, v) in env.as_pairs() {
                 println!("export {k}={}", shell_quote(&v));
             }
         }
-        _ => unreachable!(),
     }
     Ok(0)
 }

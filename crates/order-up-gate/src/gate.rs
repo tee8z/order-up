@@ -12,19 +12,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::builder_slot::{home_dir, reservation};
 use crate::cleanup::is_valid_gate_unit;
-use crate::history::{self, unix_timestamp_f64};
+use crate::history::{
+    self, AdmittedEvent, BumpedEvent, CancelledEvent, ErrorEvent, FinishedEvent, GateHistoryEvent,
+    GateLifecyclePhase, QueuedEvent, WaitingEvent, unix_timestamp_f64,
+};
 use crate::runtime::{
     BoundedCommand, inside_gate, stop_unit, swap_max_gb_for_command, unit_command, user_systemd_env,
 };
 use crate::slots::{
-    AdmitError, GatePolicy, OS_FLOOR_GB, POOL_DIR, RequestedLane, StageContract, bump_marker,
-    classify, flock_ex_nb, gate_admission, gate_budget, gate_request, host_resources, load_policy,
-    monotonic_ns, pool_budget, turn, waiting,
+    AdmitError, GateAdmission, GateClaim, GatePolicy, GateTicket, OS_FLOOR_GB, POOL_DIR,
+    RequestedLane, StageContract, bump_marker, classify, flock_ex_nb, gate_admission, gate_budget,
+    gate_request, host_resources, load_policy, monotonic_ns, pool_budget, turn, waiting,
 };
 use crate::watchdog::{
     HungTestDetector, RedirectedLogFollower, STREAM_STDERR, STREAM_STDOUT, cgroup_diagnostics,
@@ -628,20 +630,22 @@ fn terminate_child(child: &mut std::process::Child, grace: Duration, own_pgroup:
 }
 
 /// Format the detail second line for `--queue`.
-pub fn detail(item: &Map<String, Value>, reason: Option<&str>) -> Option<String> {
-    let str_non_empty = |k: &str| {
-        item.get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
+pub fn detail(item: &GateAdmission, reason: Option<&str>) -> Option<String> {
+    fn non_empty(val: Option<&str>) -> Option<&str> {
+        val.filter(|s| !s.is_empty())
+    }
     let mut parts: Vec<String> = Vec::new();
-    if let Some(what) = str_non_empty("label").or_else(|| str_non_empty("command")) {
+    if let Some(what) =
+        non_empty(item.label.as_deref()).or_else(|| non_empty(item.command.as_deref()))
+    {
         parts.push(what.to_string());
     }
-    if let Some(where_) = str_non_empty("branch").or_else(|| str_non_empty("cwd")) {
+    if let Some(where_) =
+        non_empty(item.branch.as_deref()).or_else(|| non_empty(item.cwd.as_deref()))
+    {
         parts.push(where_.to_string());
     }
-    if let Some(caller) = str_non_empty("caller") {
+    if let Some(caller) = non_empty(item.caller.as_deref()) {
         parts.push(caller.to_string());
     }
     if let Some(why) = reason.filter(|s| !s.is_empty()) {
@@ -654,7 +658,7 @@ pub fn detail(item: &Map<String, Value>, reason: Option<&str>) -> Option<String>
     }
 }
 
-pub type TicketList = Vec<(PathBuf, Map<String, Value>)>;
+pub type TicketList = Vec<(PathBuf, GateTicket)>;
 
 /// Live tickets checked under `pool.lock`; fallback to unchecked read if mutex stays busy.
 pub fn queued_tickets(directory: &Path, wait_duration: Duration) -> (TicketList, bool) {
@@ -695,9 +699,9 @@ pub fn queued_tickets(directory: &Path, wait_duration: Duration) -> (TicketList,
         paths.sort();
         for path in paths {
             if let Ok(content) = std::fs::read_to_string(&path)
-                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&content)
+                && let Some(ticket) = GateTicket::from_json_tolerant(&content)
             {
-                unchecked.push((path, map));
+                unchecked.push((path, ticket));
             }
         }
     }
@@ -711,7 +715,7 @@ pub fn format_queue(home: &Path, policy: &GatePolicy, wait_duration: Duration) -
     let now = unix_timestamp_f64();
     let mut out = String::new();
 
-    let mut claims: Vec<Map<String, Value>> = Vec::new();
+    let mut claims: Vec<GateClaim> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&directory) {
         let mut paths: Vec<PathBuf> = entries
             .filter_map(Result::ok)
@@ -725,9 +729,9 @@ pub fn format_queue(home: &Path, policy: &GatePolicy, wait_duration: Duration) -
         paths.sort();
         for path in paths {
             if let Ok(content) = std::fs::read_to_string(&path)
-                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&content)
+                && let Some(claim) = GateClaim::from_json_tolerant(&content)
             {
-                claims.push(map);
+                claims.push(claim);
             }
         }
     }
@@ -738,34 +742,29 @@ pub fn format_queue(home: &Path, policy: &GatePolicy, wait_duration: Duration) -
         "running:\n"
     });
     for item in &claims {
-        let project = value_display(item.get("project"));
+        let project = item.project.as_deref().unwrap_or("None");
         let cls = item
-            .get("class")
-            .and_then(Value::as_str)
+            .admission
+            .class
+            .as_deref()
             .unwrap_or(&policy.default_class);
-        let priority = item
-            .get("priority")
-            .and_then(Value::as_i64)
-            .unwrap_or(default_priority);
+        let priority = item.admission.priority.unwrap_or(default_priority);
         let lane = item
-            .get("lane")
-            .and_then(Value::as_str)
-            .unwrap_or("exclusive");
-        let mem = value_display(item.get("mem_gb"));
-        let jobs = value_display(item.get("jobs"));
-        let bumpable = if item
-            .get("bumpable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+            .admission
+            .lane
+            .unwrap_or(RequestedLane::Exclusive)
+            .as_str();
+        let mem = item.admission.mem_gb;
+        let jobs = item.admission.jobs;
+        let bumpable = if item.admission.bumpable.unwrap_or(false) {
             ", bumpable"
         } else {
             ""
         };
-        let running = match item.get("admitted_at").and_then(Value::as_f64) {
+        let running = match item.admitted_at {
             Some(since) => {
                 let mut s = format!("  running {:.0} min", (now - since) / 60.0);
-                if let Some(limit) = item.get("timeout_seconds").and_then(Value::as_u64) {
+                if let Some(limit) = item.admission.timeout_seconds {
                     s.push_str(&format!(" (limit {})", format_duration(limit)));
                 }
                 s
@@ -775,7 +774,7 @@ pub fn format_queue(home: &Path, policy: &GatePolicy, wait_duration: Duration) -
         out.push_str(&format!(
             "  {project}  class={cls}  priority={priority}  lane={lane}  {mem} GiB, {jobs} jobs{bumpable}{running}\n"
         ));
-        if let Some(line) = detail(item, None) {
+        if let Some(line) = detail(&item.admission, None) {
             out.push_str(&line);
             out.push('\n');
         }
@@ -799,40 +798,31 @@ pub fn format_queue(home: &Path, policy: &GatePolicy, wait_duration: Duration) -
         history::wait_reasons(home, Some(now))
     };
     for (_path, item) in &tickets {
-        let project = value_display(item.get("project"));
+        let project = item.project.as_deref().unwrap_or("None");
         let cls = item
-            .get("class")
-            .and_then(Value::as_str)
+            .admission
+            .class
+            .as_deref()
             .unwrap_or(&policy.default_class);
-        let priority = item
-            .get("priority")
-            .and_then(Value::as_i64)
-            .unwrap_or(default_priority);
+        let priority = item.admission.priority.unwrap_or(default_priority);
         let lane = item
-            .get("lane")
-            .and_then(Value::as_str)
-            .unwrap_or("exclusive");
-        let queued_at = item.get("queued_at").and_then(Value::as_f64).unwrap_or(now);
+            .admission
+            .lane
+            .unwrap_or(RequestedLane::Exclusive)
+            .as_str();
+        let queued_at = item.queued_at.unwrap_or(now);
         let minutes = (now - queued_at) / 60.0;
         out.push_str(&format!(
             "  {project}  class={cls}  priority={priority}  lane={lane}  waiting {minutes:.0} min\n"
         ));
-        let owner = item.get("owner").and_then(Value::as_str);
+        let owner = item.admission.owner.as_deref();
         let reason = owner.and_then(|o| reasons.get(o)).map(String::as_str);
-        if let Some(line) = detail(item, reason) {
+        if let Some(line) = detail(&item.admission, reason) {
             out.push_str(&line);
             out.push('\n');
         }
     }
     out
-}
-
-fn value_display(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "None".to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    }
 }
 
 #[derive(Debug, Default)]
@@ -1128,9 +1118,9 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
     );
 
     let lane = admission
-        .get("lane")
-        .and_then(Value::as_str)
-        .unwrap_or("exclusive")
+        .lane
+        .unwrap_or(RequestedLane::Exclusive)
+        .as_str()
         .to_string();
     let timeout_secs =
         policy.resolve_runtime_limit_seconds(&classification.class, &lane, args.timeout_seconds);
@@ -1139,21 +1129,16 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
         None => policy.hung_test_seconds(),
     };
 
-    let mut gate_fields = classification.to_json_map();
-    gate_fields.insert("owner".to_string(), Value::String(owner_unit.clone()));
-    gate_fields.insert("timeout_seconds".to_string(), json!(timeout_secs));
-    for (k, v) in about {
-        gate_fields.insert(k, v);
-    }
-    for (k, v) in &gate_fields {
-        admission.insert(k.clone(), v.clone());
-    }
+    classification.apply_to(&mut admission);
+    admission.owner = Some(owner_unit.clone());
+    admission.timeout_seconds = Some(timeout_secs);
+    admission.apply_description(&about);
 
     crate::forecast::annotate(&home, unix_timestamp_f64(), &project, &mut admission);
-    if let Some(advice) = admission.get("memory_advice").and_then(Value::as_str) {
+    if let Some(advice) = admission.forecast.memory_advice.as_deref() {
         eprintln!("lab-gate: {project}: {advice}");
     }
-    gate_fields.clone_from(&admission);
+    let gate_fields = admission.clone();
     let marker = if classification.bumpable {
         Some(bump_marker(&home, &owner_unit))
     } else {
@@ -1161,7 +1146,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
     };
     let order = monotonic_ns();
 
-    let mut during = "queued";
+    let mut during = GateLifecyclePhase::Queued;
     let worker_res: Result<GateExit> = (|| {
         loop {
             if STOPPING.load(Ordering::SeqCst) {
@@ -1175,15 +1160,15 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
             );
             let _ = std::io::stdout().flush();
 
-            let mut queued_fields = Map::new();
-            for (k, v) in &admission {
-                if k != "owner" {
-                    queued_fields.insert(k.clone(), v.clone());
-                }
-            }
-            queued_fields.insert("ticket".to_string(), Value::String(request.file_name()));
-            queued_fields.insert("project".to_string(), Value::String(project.clone()));
-            history::record(&home, "queued", &owner_unit, queued_fields);
+            history::record(
+                &home,
+                &owner_unit,
+                GateHistoryEvent::Queued(Box::new(QueuedEvent {
+                    ticket: Some(request.file_name()),
+                    project: Some(project.clone()),
+                    admission: admission.without_owner(),
+                })),
+            );
 
             let mut changes = crate::events::Events::default();
             changes.watch(&home.join(POOL_DIR));
@@ -1214,9 +1199,11 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                         }
                         if reason.as_deref() != Some(msg.as_str()) {
                             reason = Some(msg.clone());
-                            let mut f = Map::new();
-                            f.insert("reason".to_string(), Value::String(msg));
-                            history::record(&home, "waiting", &owner_unit, f);
+                            history::record(
+                                &home,
+                                &owner_unit,
+                                GateHistoryEvent::Waiting(WaitingEvent { reason: msg }),
+                            );
                         }
                         changes.wait(Duration::from_secs(1));
                         continue;
@@ -1224,9 +1211,11 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                     Err(AdmitError::Blocked(msg)) => {
                         if reason.as_deref() != Some(msg.as_str()) {
                             reason = Some(msg.clone());
-                            let mut f = Map::new();
-                            f.insert("reason".to_string(), Value::String(msg));
-                            history::record(&home, "waiting", &owner_unit, f);
+                            history::record(
+                                &home,
+                                &owner_unit,
+                                GateHistoryEvent::Waiting(WaitingEvent { reason: msg }),
+                            );
                         }
                         changes.wait(Duration::from_secs(1));
                         continue;
@@ -1260,16 +1249,18 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                     );
                 }
                 let _ = std::io::stdout().flush();
-                let mut adm_fields = Map::new();
-                adm_fields.insert("mem_gb".to_string(), json!(mem));
-                if swap_max_gb > 0 {
-                    adm_fields.insert("swap_max_gb".to_string(), json!(swap_max_gb));
-                }
-                adm_fields.insert("jobs".to_string(), json!(width));
-                adm_fields.insert("timeout_seconds".to_string(), json!(timeout_secs));
-                history::record(&home, "admitted", &owner_unit, adm_fields);
+                history::record(
+                    &home,
+                    &owner_unit,
+                    GateHistoryEvent::Admitted(AdmittedEvent {
+                        mem_gb: Some(mem),
+                        swap_max_gb: (swap_max_gb > 0).then_some(swap_max_gb),
+                        jobs: Some(width),
+                        timeout_seconds: Some(timeout_secs),
+                    }),
+                );
 
-                during = "running";
+                during = GateLifecyclePhase::Running;
                 if let Some(ref marker_path) = marker {
                     let _ = std::fs::remove_file(marker_path);
                 }
@@ -1311,29 +1302,31 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                                 format_oom_kill_summary(mem, swap_max_gb, oom.peak.as_deref());
                             eprintln!("lab-gate: {project}: {summary}");
                             let _ = std::io::stderr().flush();
-                            let mut fin = Map::new();
-                            if let Some(bytes) = peak {
-                                fin.insert("memory_peak_bytes".into(), json!(bytes));
-                            }
-                            fin.insert("exit".to_string(), json!(OOM_EXIT_CODE));
-                            fin.insert("oom_killed".to_string(), json!(true));
-                            fin.insert("memory_limit_gb".to_string(), json!(mem));
-                            fin.insert("oom_reason".to_string(), Value::String(summary));
-                            if !failed_tests.is_empty() {
-                                fin.insert("failed_tests".to_string(), json!(failed_tests));
-                            }
-                            history::record(&home, "finished", &owner_unit, fin);
+                            history::record(
+                                &home,
+                                &owner_unit,
+                                GateHistoryEvent::Finished(FinishedEvent {
+                                    exit: Some(OOM_EXIT_CODE),
+                                    memory_peak_bytes: peak,
+                                    oom_killed: Some(true),
+                                    memory_limit_gb: Some(mem),
+                                    oom_reason: Some(summary),
+                                    failed_tests,
+                                    ..Default::default()
+                                }),
+                            );
                             return Ok(GateExit::Code(OOM_EXIT_CODE));
                         }
-                        let mut fin = Map::new();
-                        if let Some(bytes) = peak {
-                            fin.insert("memory_peak_bytes".into(), json!(bytes));
-                        }
-                        fin.insert("exit".to_string(), json!(code));
-                        if code != 0 && !failed_tests.is_empty() {
-                            fin.insert("failed_tests".to_string(), json!(failed_tests));
-                        }
-                        history::record(&home, "finished", &owner_unit, fin);
+                        history::record(
+                            &home,
+                            &owner_unit,
+                            GateHistoryEvent::Finished(FinishedEvent {
+                                exit: Some(code),
+                                memory_peak_bytes: peak,
+                                failed_tests: if code != 0 { failed_tests } else { Vec::new() },
+                                ..Default::default()
+                            }),
+                        );
                         return Ok(GateExit::Code(code));
                     }
                     RunOutcome::TimedOut(report) => {
@@ -1367,32 +1360,32 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                         }
                         let _ = std::io::stderr().flush();
 
-                        let mut fin = Map::new();
-                        if let Some(bytes) = peak {
-                            fin.insert("memory_peak_bytes".into(), json!(bytes));
-                        }
-                        fin.insert("exit".to_string(), json!(TIMEOUT_EXIT_CODE));
-                        fin.insert("timed_out".to_string(), json!(true));
-                        fin.insert(
-                            "timeout_kind".to_string(),
-                            Value::String(kind_str.to_string()),
+                        history::record(
+                            &home,
+                            &owner_unit,
+                            GateHistoryEvent::Finished(FinishedEvent {
+                                exit: Some(TIMEOUT_EXIT_CODE),
+                                memory_peak_bytes: peak,
+                                timed_out: Some(true),
+                                timeout_kind: Some(kind_str.to_string()),
+                                timeout_reason: Some(summary),
+                                elapsed_s: Some(report.elapsed_secs),
+                                limit_s: Some(report.limit_secs),
+                                hung_tests,
+                                failed_tests,
+                                ..Default::default()
+                            }),
                         );
-                        fin.insert("timeout_reason".to_string(), Value::String(summary));
-                        fin.insert("elapsed_s".to_string(), json!(report.elapsed_secs));
-                        fin.insert("limit_s".to_string(), json!(report.limit_secs));
-                        if !hung_tests.is_empty() {
-                            fin.insert("hung_tests".to_string(), json!(hung_tests));
-                        }
-                        if !failed_tests.is_empty() {
-                            fin.insert("failed_tests".to_string(), json!(failed_tests));
-                        }
-                        history::record(&home, "finished", &owner_unit, fin);
                         return Ok(GateExit::Code(TIMEOUT_EXIT_CODE));
                     }
                     RunOutcome::Cancelled => return Ok(GateExit::Cancelled),
                     RunOutcome::Bumped => {
-                        history::record(&home, "bumped", &owner_unit, Map::new());
-                        during = "queued";
+                        history::record(
+                            &home,
+                            &owner_unit,
+                            GateHistoryEvent::Bumped(BumpedEvent {}),
+                        );
+                        during = GateLifecyclePhase::Queued;
                         drop(budget);
                         break;
                     }
@@ -1408,16 +1401,24 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
 
     match worker_res {
         Ok(GateExit::Cancelled) => {
-            let mut f = Map::new();
-            f.insert("during".to_string(), Value::String(during.to_string()));
-            history::record(&home, "cancelled", &owner_unit, f);
+            history::record(
+                &home,
+                &owner_unit,
+                GateHistoryEvent::Cancelled(CancelledEvent {
+                    during: Some(during),
+                }),
+            );
             Ok(GateExit::Cancelled)
         }
         Err(err) => {
-            let mut f = Map::new();
-            f.insert("during".to_string(), Value::String(during.to_string()));
-            f.insert("error".to_string(), Value::String(err.to_string()));
-            history::record(&home, "error", &owner_unit, f);
+            history::record(
+                &home,
+                &owner_unit,
+                GateHistoryEvent::Error(ErrorEvent {
+                    during: Some(during),
+                    error: Some(err.to_string()),
+                }),
+            );
             Err(err)
         }
         other => other,
@@ -1497,33 +1498,29 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let policy = GatePolicy::default_policy();
 
-        let mut running = Map::new();
-        running.insert("owner".into(), Value::String("lab-gate-run.service".into()));
-        running.insert("label".into(), Value::String("tests".into()));
-        running.insert("branch".into(), Value::String("feat/x".into()));
-        running.insert(
-            "caller".into(),
-            Value::String("lab-job-gate.service".into()),
-        );
+        let running = GateAdmission {
+            owner: Some("lab-gate-run.service".into()),
+            label: Some("tests".into()),
+            branch: Some("feat/x".into()),
+            caller: Some("lab-job-gate.service".into()),
+            ..Default::default()
+        };
 
-        let mut wait_info = Map::new();
-        wait_info.insert(
-            "owner".into(),
-            Value::String("lab-gate-wait.service".into()),
-        );
-        wait_info.insert("command".into(), Value::String("cargo clippy".into()));
-        wait_info.insert("cwd".into(), Value::String("/w/checkout".into()));
-        wait_info.insert(
-            "caller".into(),
-            Value::String("lab-job-lint.service".into()),
-        );
+        let wait_info = GateAdmission {
+            owner: Some("lab-gate-wait.service".into()),
+            command: Some("cargo clippy".into()),
+            cwd: Some("/w/checkout".into()),
+            caller: Some("lab-job-lint.service".into()),
+            ..Default::default()
+        };
 
-        let mut reason = Map::new();
-        reason.insert(
-            "reason".into(),
-            Value::String("Waiting for 6 GiB of host RAM".into()),
+        history::record(
+            tmp.path(),
+            "lab-gate-wait.service",
+            GateHistoryEvent::Waiting(WaitingEvent {
+                reason: "Waiting for 6 GiB of host RAM".into(),
+            }),
         );
-        history::record(tmp.path(), "waiting", "lab-gate-wait.service", reason);
 
         let _claim = gate_budget(
             tmp.path(),
@@ -1747,9 +1744,11 @@ mod tests {
     fn queue_view_shows_timeout_limit_when_present_on_claim() {
         let tmp = tempfile::tempdir().unwrap();
         let policy = GatePolicy::default_policy();
-        let mut fields = Map::new();
-        fields.insert("owner".into(), Value::String("lab-gate-lim.service".into()));
-        fields.insert("timeout_seconds".into(), json!(1800));
+        let fields = GateAdmission {
+            owner: Some("lab-gate-lim.service".into()),
+            timeout_seconds: Some(1800),
+            ..Default::default()
+        };
         let _claim = gate_budget(
             tmp.path(),
             &StageContract::default(),
