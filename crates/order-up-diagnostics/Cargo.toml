@@ -1,0 +1,22 @@
+[package]
+name = "order-up-diagnostics"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Structured check/compile/test diagnostics runner and parsers for Rust, TypeScript, Python, and Go"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile.workspace = true

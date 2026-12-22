@@ -12,6 +12,7 @@ publish = false
 axum.workspace = true
 order-up-board = { path = "../order-up-board" }
 order-up-code-intel = { path = "../order-up-code-intel" }
+order-up-diagnostics = { path = "../order-up-diagnostics" }
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true

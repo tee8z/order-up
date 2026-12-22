@@ -1741,6 +1741,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "order-up-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "order-up-fleet"
 version = "0.1.0"
 dependencies = [
@@ -1826,6 +1839,7 @@ dependencies = [
  "order-up-controller",
  "order-up-core",
  "order-up-db",
+ "order-up-diagnostics",
  "order-up-webkit",
  "percent-encoding",
  "proptest",
