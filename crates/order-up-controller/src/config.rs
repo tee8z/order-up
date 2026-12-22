@@ -230,6 +230,11 @@ pub struct ControllerConfig {
     /// (default `true`; set to `false` to opt out globally across all targets).
     #[serde(default = "default_true")]
     pub dreams_scheduler_enabled: bool,
+    /// Enable background non-blocking sampled post-run quality scorer sweeps (`LAB-114`).
+    /// Targets still opt in individually via `[targets.<id>.scorers] enabled = true`;
+    /// setting `false` here disables scorer sweeps globally without losing history.
+    #[serde(default = "default_true")]
+    pub quality_scorers_enabled: bool,
     /// Optional pre-launch NIP-JE job-event binding settings for remote Buzz coding attempts
     /// (disabled by default; fails closed when configured).
     #[serde(default)]

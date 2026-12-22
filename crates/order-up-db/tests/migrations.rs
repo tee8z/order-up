@@ -2,15 +2,30 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use order_up_db::controller_events::ObserverScope;
-use order_up_db::migrations::{
-    execute, later_migrator, verify_baseline_schema, Action, Command, BASELINE_VERSION,
-};
+use order_up_db::migrations::{execute, later_migrator, verify_baseline_schema, Action, Command};
 use order_up_db::OrderUpReadDb;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
     Connection, SqliteConnection,
 };
 use tempfile::TempDir;
+
+// The reversible migration unit test pins the exact version list. Here we
+// check that each path applies the entire embedded sequence, including gaps.
+fn assert_fully_migrated(report: &serde_json::Value) {
+    let expected: Vec<_> = order_up_db::MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration())
+        .map(|m| m.version)
+        .collect();
+    let applied: Vec<_> = report["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(applied, expected);
+}
 
 async fn connect_rw(path: &Path) -> SqliteConnection {
     SqliteConnection::connect_with(
@@ -216,7 +231,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Now apply remaining migrations (through 0027) and confirm status + tables.
+    // Now apply remaining migrations and confirm status + tables.
     let report = execute(Command {
         action: Action::Up,
         path: db_path.clone(),
@@ -227,34 +242,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    let applied = report["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 28);
-    assert_eq!(applied[2]["version"], 3);
-    assert_eq!(applied[3]["version"], 4);
-    assert_eq!(applied[4]["version"], 5);
-    assert_eq!(applied[5]["version"], 6);
-    assert_eq!(applied[6]["version"], 7);
-    assert_eq!(applied[7]["version"], 8);
-    assert_eq!(applied[8]["version"], 9);
-    assert_eq!(applied[9]["version"], 10);
-    assert_eq!(applied[10]["version"], 11);
-    assert_eq!(applied[11]["version"], 12);
-    assert_eq!(applied[12]["version"], 13);
-    assert_eq!(applied[13]["version"], 14);
-    assert_eq!(applied[14]["version"], 15);
-    assert_eq!(applied[15]["version"], 16);
-    assert_eq!(applied[16]["version"], 17);
-    assert_eq!(applied[17]["version"], 18);
-    assert_eq!(applied[18]["version"], 19);
-    assert_eq!(applied[19]["version"], 20);
-    assert_eq!(applied[20]["version"], 21);
-    assert_eq!(applied[21]["version"], 24);
-    assert_eq!(applied[22]["version"], 25);
-    assert_eq!(applied[23]["version"], 26);
-    assert_eq!(applied[24]["version"], 27);
-    assert_eq!(applied[25]["version"], 28);
-    assert_eq!(applied[26]["version"], 29);
-    assert_eq!(applied[27]["version"], 30);
+    assert_fully_migrated(&report);
 
     // Status reports clean, no adoption needed.
     let status = execute(Command {
@@ -268,16 +256,16 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     .await
     .unwrap();
     assert_eq!(status["needs_baseline_adoption"], false);
-    assert_eq!(status["applied"].as_array().unwrap().len(), 28);
+    assert_fully_migrated(&status);
 
     let mut conn = connect_rw(&db_path).await;
     let renamed_tables: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('order_up_delivery_prs', 'order_up_delivery_poll', 'work_lessons', 'eval_runs', 'eval_trials', 'session_usage', 'attempt_events', 'run_checkpoints', 'verifier_stage_receipts')",
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('order_up_delivery_prs', 'order_up_delivery_poll', 'work_lessons', 'eval_runs', 'eval_trials', 'session_usage', 'attempt_events', 'run_checkpoints', 'verifier_stage_receipts', 'post_run_quality_scores', 'run_provenance')",
     )
     .fetch_one(&mut conn)
     .await
     .unwrap();
-    assert_eq!(renamed_tables, 9);
+    assert_eq!(renamed_tables, 11);
     let lesson_indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'work_lessons' AND name IN ('idx_work_lessons_target_consolidated', 'idx_work_lessons_target_repeat_rule')",
     )
@@ -485,7 +473,7 @@ async fn fresh_migrate_up_create_triggers_indexes_and_rollback_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(reup["applied"].as_array().unwrap().len(), 28);
+    assert_fully_migrated(&reup);
 
     let down0 = execute(Command {
         action: Action::Down,
@@ -616,36 +604,7 @@ async fn adopt_baseline_preserves_rows_creates_backup_and_is_idempotent() {
     })
     .await
     .unwrap();
-    let applied = up["applied"].as_array().unwrap();
-    assert_eq!(applied.len(), 28);
-    assert_eq!(applied[0]["version"], BASELINE_VERSION);
-    assert_eq!(applied[1]["version"], 2);
-    assert_eq!(applied[2]["version"], 3);
-    assert_eq!(applied[3]["version"], 4);
-    assert_eq!(applied[4]["version"], 5);
-    assert_eq!(applied[5]["version"], 6);
-    assert_eq!(applied[6]["version"], 7);
-    assert_eq!(applied[7]["version"], 8);
-    assert_eq!(applied[8]["version"], 9);
-    assert_eq!(applied[9]["version"], 10);
-    assert_eq!(applied[10]["version"], 11);
-    assert_eq!(applied[11]["version"], 12);
-    assert_eq!(applied[12]["version"], 13);
-    assert_eq!(applied[13]["version"], 14);
-    assert_eq!(applied[14]["version"], 15);
-    assert_eq!(applied[15]["version"], 16);
-    assert_eq!(applied[16]["version"], 17);
-    assert_eq!(applied[17]["version"], 18);
-    assert_eq!(applied[18]["version"], 19);
-    assert_eq!(applied[19]["version"], 20);
-    assert_eq!(applied[20]["version"], 21);
-    assert_eq!(applied[21]["version"], 24);
-    assert_eq!(applied[22]["version"], 25);
-    assert_eq!(applied[23]["version"], 26);
-    assert_eq!(applied[24]["version"], 27);
-    assert_eq!(applied[25]["version"], 28);
-    assert_eq!(applied[26]["version"], 29);
-    assert_eq!(applied[27]["version"], 30);
+    assert_fully_migrated(&up);
 
     // Assert every pre-existing table preserved 100% of its rows.
     let mut conn = connect_rw(&db_path).await;
@@ -881,7 +840,7 @@ async fn migrate_up_refuses_when_another_client_holds_a_transaction() {
     })
     .await
     .unwrap();
-    assert_eq!(ok["applied"].as_array().unwrap().len(), 28);
+    assert_fully_migrated(&ok);
 }
 
 #[tokio::test]
@@ -1195,7 +1154,7 @@ async fn phase_telemetry_migration_down_up_and_pre_0014_fallback() {
     })
     .await
     .unwrap();
-    assert_eq!(up["applied"].as_array().unwrap().len(), 28);
+    assert_fully_migrated(&up);
 
     {
         let mut conn = connect_rw(&db_path).await;

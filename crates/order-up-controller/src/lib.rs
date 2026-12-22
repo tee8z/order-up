@@ -42,6 +42,7 @@ pub mod rollout_receipts;
 pub mod rpc;
 pub mod sandbox;
 pub mod scope;
+pub mod scorers;
 pub mod worktree_hygiene;
 
 pub use order_up_policy::{dead_dep_items, integrity, stages};
@@ -71,6 +72,10 @@ pub use research_fanout::{
 };
 pub use review_fanout::{
     ReviewFanoutPolicy, ReviewLens, SpecialistAssignment, SpecialistOutcome, SynthesisReport,
+};
+pub use scorers::{
+    quality_scorer_output_schema_json, run_quality_scorer_sweep, QualityScorerSweepReport,
+    DEFAULT_SCORER_SWEEP_LOOKBACK_HOURS, MAX_SCORER_CANDIDATES_PER_TARGET,
 };
 pub use worktree_hygiene::{
     WorktreeHygieneConfig, WorktreeHygieneRuntime, WorktreeHygieneState, WorktreeSweepReport,

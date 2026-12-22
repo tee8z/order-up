@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::scorers::QualityScoreSummary;
 use serde::{Deserialize, Serialize};
 
 /// Schema version for [`VerifiedAutonomyReport`].
@@ -105,6 +106,10 @@ pub fn infer_model_family(provider: &str, model: &str, stored_family: Option<&st
 pub struct RunAutonomyInput {
     pub target_id: String,
     pub repository: String,
+    /// Optional verified forge authority for this run (`Some("github.com")`,
+    /// `Some("gitlab.example.com")`, `Some("")` for local/non-web remotes, or `None`
+    /// for legacy unscoped inputs).
+    pub forge_authority: Option<String>,
     /// Terminal stage (`merged`, `done`, `closed`, `failed`, `interrupted`, `cancelled`).
     pub stage: String,
     /// Whether the run landed (stage is `merged`/`done`, or recorded merged via transitions/land queue).
@@ -288,6 +293,8 @@ pub struct VerifiedAutonomyReport {
     pub by_repository: Vec<RepoAutonomyRow>,
     pub by_line_cook_family: Vec<ModelFamilyAutonomyRow>,
     pub by_pairing: Vec<ModelPairingAutonomyRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_scores: Option<QualityScoreSummary>,
 }
 
 /// Streaming accumulator for one [`VerifiedAutonomyMetrics`] bucket.
@@ -317,16 +324,19 @@ pub struct VerifiedAutonomyAccumulator {
 fn canonical_merged_prs(run: &RunAutonomyInput) -> Vec<String> {
     let mut out = Vec::new();
     for raw in &run.merged_pr_urls {
-        let Some(url) = crate::delivery::canonical_pr_url(raw) else {
+        let Some((ident, canonical)) = crate::scorers::extract_pr_url_canonical(raw) else {
             continue;
         };
-        if url
-            .strip_prefix("https://github.com/")
-            .and_then(|path| path.rsplit_once("/pull/"))
-            .is_some_and(|(repo, _)| repo.eq_ignore_ascii_case(&run.repository))
-        {
-            out.push(url);
+        if !ident.repository.eq_ignore_ascii_case(&run.repository) {
+            continue;
         }
+        if let Some(expected_auth) = run.forge_authority.as_deref() {
+            let expected_auth = expected_auth.trim();
+            if expected_auth.is_empty() || !ident.authority.eq_ignore_ascii_case(expected_auth) {
+                continue;
+            }
+        }
+        out.push(canonical);
     }
     out
 }
@@ -653,6 +663,7 @@ pub fn build_verified_autonomy_report(
         by_repository,
         by_line_cook_family,
         by_pairing: by_pairing_rows,
+        quality_scores: None,
     }
 }
 
@@ -680,6 +691,7 @@ mod tests {
         RunAutonomyInput {
             target_id: "order-up".into(),
             repository: "tee8z/order-up".into(),
+            forge_authority: None,
             stage: "merged".into(),
             merged: true,
             merged_pr_urls: vec![],

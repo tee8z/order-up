@@ -272,6 +272,107 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads persisted post-run quality scores inside a read-only snapshot (`LAB-114`).
+    pub async fn list_quality_scores(
+        &self,
+        filter: &crate::scorers::ListQualityScoresFilter,
+    ) -> Result<Vec<order_up_core::scorers::QualityScoreRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::scorers::list_quality_scores_sql(snap.conn(), filter).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Computes a non-blocking post-run quality score summary inside a read-only snapshot (`LAB-114`).
+    pub async fn quality_score_summary(
+        &self,
+        since_iso: Option<&str>,
+        target_id: Option<&str>,
+        allowed_repos: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Option<order_up_core::scorers::QualityScoreSummary>> {
+        self.quality_score_summary_scoped(since_iso, target_id, allowed_repos, None)
+            .await
+    }
+
+    /// Computes a forge-qualified post-run quality score summary inside a read-only snapshot (`LAB-114`).
+    pub async fn quality_score_summary_scoped(
+        &self,
+        since_iso: Option<&str>,
+        target_id: Option<&str>,
+        allowed_repos: Option<&std::collections::BTreeSet<String>>,
+        allowed_repo_identities: Option<&std::collections::BTreeSet<(String, String)>>,
+    ) -> Result<Option<order_up_core::scorers::QualityScoreSummary>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::scorers::quality_score_summary_scoped_sql(
+            snap.conn(),
+            since_iso,
+            target_id,
+            allowed_repos,
+            allowed_repo_identities,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Computes a non-blocking post-run quality score summary matching the exact filter
+    /// predicates of [`Self::list_quality_scores`] inside a read-only snapshot (`LAB-114`).
+    pub async fn quality_score_summary_filtered(
+        &self,
+        filter: &crate::scorers::ListQualityScoresFilter,
+    ) -> Result<Option<order_up_core::scorers::QualityScoreSummary>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::scorers::quality_score_summary_filtered_sql(snap.conn(), filter).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads both the filtered post-run quality score rows and their matching aggregate
+    /// summary from a single SQLite read snapshot so both fields describe one point in time (`LAB-114`).
+    pub async fn list_quality_scores_with_summary(
+        &self,
+        filter: &crate::scorers::ListQualityScoresFilter,
+    ) -> Result<(
+        Vec<order_up_core::scorers::QualityScoreRecord>,
+        Option<order_up_core::scorers::QualityScoreSummary>,
+    )> {
+        self.list_quality_scores_with_summary_with_hook(filter, || async {})
+            .await
+    }
+
+    async fn list_quality_scores_with_summary_with_hook<F, Fut>(
+        &self,
+        filter: &crate::scorers::ListQualityScoresFilter,
+        between_reads: F,
+    ) -> Result<(
+        Vec<order_up_core::scorers::QualityScoreRecord>,
+        Option<order_up_core::scorers::QualityScoreSummary>,
+    )>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut snap = self.acquire_snapshot().await?;
+        let scores = match crate::scorers::list_quality_scores_sql(snap.conn(), filter).await {
+            Ok(s) => s,
+            Err(err) => {
+                snap.rollback().await;
+                return Err(err);
+            }
+        };
+        between_reads().await;
+        let summary =
+            match crate::scorers::quality_score_summary_filtered_sql(snap.conn(), filter).await {
+                Ok(s) => s,
+                Err(err) => {
+                    snap.rollback().await;
+                    return Err(err);
+                }
+            };
+        snap.rollback().await;
+        Ok((scores, summary))
+    }
+
     /// Reads per-phase verification durations and skipped-phase rows inside a read-only snapshot.
     pub async fn list_phase_telemetry(
         &self,
@@ -582,12 +683,47 @@ impl OrderUpReadDb {
         target_filter: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<order_up_core::autonomy::VerifiedAutonomyReport> {
+        self.verified_autonomy_filtered(target_repos, window_days, target_filter, None, now)
+            .await
+    }
+
+    /// Fleet-adapted Verified Autonomy scorecard with fail-closed `allowed_repos` grants.
+    pub async fn verified_autonomy_filtered(
+        &self,
+        target_repos: &std::collections::BTreeMap<String, String>,
+        window_days: i64,
+        target_filter: Option<&str>,
+        allowed_repos: Option<&std::collections::BTreeSet<String>>,
+        now: OffsetDateTime,
+    ) -> Result<order_up_core::autonomy::VerifiedAutonomyReport> {
+        self.verified_autonomy_scoped(
+            target_repos,
+            window_days,
+            target_filter,
+            allowed_repos,
+            None,
+            now,
+        )
+        .await
+    }
+
+    pub async fn verified_autonomy_scoped(
+        &self,
+        target_repos: &std::collections::BTreeMap<String, String>,
+        window_days: i64,
+        target_filter: Option<&str>,
+        allowed_repos: Option<&std::collections::BTreeSet<String>>,
+        allowed_score_identities: Option<&std::collections::BTreeSet<(String, String)>>,
+        now: OffsetDateTime,
+    ) -> Result<order_up_core::autonomy::VerifiedAutonomyReport> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::autonomy::verified_autonomy_from_db(
+        let res = crate::autonomy::verified_autonomy_from_db_scoped(
             snap.conn(),
             target_repos,
             window_days,
             target_filter,
+            allowed_repos,
+            allowed_score_identities,
             now,
         )
         .await;
@@ -1014,6 +1150,36 @@ impl OrderUpReadDb {
             .await
             .map_err(|e| OrderUpError::Database(e.to_string()))?;
         self.store.all_runs(&mut conn).await
+    }
+
+    /// Loads runs alongside creation-time `run_provenance` (`run_id -> (repository, forge_authority)`)
+    /// ONLY for digest candidate runs (active/waiting or within `cutoff_iso`) from one
+    /// consistent read-only SQLite snapshot so out-of-window provenance is never scanned.
+    pub async fn all_runs_with_provenance_since(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<(
+        Vec<RunRow>,
+        std::collections::BTreeMap<String, (String, String)>,
+    )> {
+        let mut snap = self.acquire_snapshot().await?;
+        let runs = match self.store.all_runs(snap.conn()).await {
+            Ok(r) => r,
+            Err(e) => {
+                snap.rollback().await;
+                return Err(e);
+            }
+        };
+        let prov =
+            match crate::scorers::load_digest_run_provenance_sql(snap.conn(), cutoff_iso).await {
+                Ok(p) => p,
+                Err(e) => {
+                    snap.rollback().await;
+                    return Err(e);
+                }
+            };
+        snap.rollback().await;
+        Ok((runs, prov))
     }
 
     /// Return non-cancelled runs currently in any of `stages`.
@@ -1867,5 +2033,129 @@ mod active_runs_tests {
             "unexpected query plan for latest_run_id_for_pr_url: {pr_joined}"
         );
         rdb.close().await;
+    }
+
+    #[tokio::test]
+    async fn quality_scores_list_and_summary_share_one_sqlite_snapshot_across_concurrent_finalize()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("runs.sqlite3");
+        let (wdb, writer) = crate::OrderUpWriteDb::open(&db_path, 32, None)
+            .await
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+        let claimed = wdb
+            .claim_quality_score_dispatch(crate::scorers::ClaimQualityScoreDispatchRequest {
+                base: order_up_core::scorers::RecordQualityScoreRequest {
+                    id: "qs-snap-1".to_owned(),
+                    target_id: "alpha".to_owned(),
+                    repository: "acme/alpha".to_owned(),
+                    forge_authority: "github.com".to_owned(),
+                    run_id: "run-snap-1".to_owned(),
+                    attempt: 1,
+                    role: "implement".to_owned(),
+                    source_event: "terminal:merged".to_owned(),
+                    scorer_id: "efficiency".to_owned(),
+                    scorer_version: "v1".to_owned(),
+                    status: order_up_core::scorers::QualityScoreStatus::Unavailable,
+                    label: None,
+                    score: None,
+                    passing_score: 0.7,
+                    passed: None,
+                    reason: Some("dispatch_in_progress".to_owned()),
+                    evidence_state: order_up_core::scorers::EvidenceState::Complete,
+                    evidence_refs: vec![],
+                    run_stage: "merged".to_owned(),
+                    work_type: Some("implement".to_owned()),
+                    coder_provider: None,
+                    coder_model: None,
+                    judge_provider: Some("codex".to_owned()),
+                    judge_model: Some("gpt-5.4-mini".to_owned()),
+                    prompt_version: Some("v1".to_owned()),
+                    checkout_sha: None,
+                    config_digest: None,
+                    worker_revision: None,
+                    judge_usage: order_up_core::scorers::JudgeUsage::default(),
+                },
+                max_runs_per_day: 10,
+                max_spend_usd_per_day: Some(5.0),
+                max_cost_per_turn_usd: 0.25,
+                judge_run_uuid: Uuid::new_v4().to_string(),
+                judge_session_id: Uuid::new_v4().to_string(),
+                lease_owner: "sweep-snap".to_owned(),
+                lease_ttl_secs: 120,
+                schema_path: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            claimed,
+            crate::scorers::ClaimQualityScoreOutcome::Claimed { .. }
+        ));
+
+        let rdb = OrderUpReadDb::open(&db_path).await.unwrap();
+        let filter = crate::scorers::ListQualityScoresFilter {
+            target_id: Some("alpha".to_owned()),
+            limit: 50,
+            ..Default::default()
+        };
+
+        // Finalize the claimed row from `unavailable` -> `scored` RIGHT BETWEEN the list
+        // read and the aggregate summary read on the shared snapshot.
+        let wdb_for_hook = wdb.clone();
+        let (scores_before, summary_before) = rdb
+            .list_quality_scores_with_summary_with_hook(&filter, || async move {
+                wdb_for_hook
+                    .finalize_quality_score_dispatch(
+                        crate::scorers::FinalizeQualityScoreDispatchRequest {
+                            id: "qs-snap-1".to_owned(),
+                            lease_owner: "sweep-snap".to_owned(),
+                            status: order_up_core::scorers::QualityScoreStatus::Scored,
+                            label: Some("good".to_owned()),
+                            score: Some(0.75),
+                            passing_score: 0.7,
+                            passed: Some(true),
+                            reason: Some("clean diff".to_owned()),
+                            evidence_refs: vec![],
+                            judge_usage: order_up_core::scorers::JudgeUsage::default(),
+                            cleanup_pending: false,
+                            cleanup_attempts: 0,
+                            next_cleanup_at_delay_secs: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+
+        // Both list and summary MUST consistently reflect the pre-finalize snapshot.
+        assert_eq!(scores_before.len(), 1);
+        assert_eq!(
+            scores_before[0].status,
+            order_up_core::scorers::QualityScoreStatus::Unavailable
+        );
+        let sum_before = summary_before.expect("summary present");
+        assert_eq!(sum_before.unavailable_count, 1);
+        assert_eq!(sum_before.scored_count, 0);
+
+        // Next snapshot consistently sees the finalized `scored` state in both list and summary.
+        let (scores_after, summary_after) =
+            rdb.list_quality_scores_with_summary(&filter).await.unwrap();
+        assert_eq!(scores_after.len(), 1);
+        assert_eq!(
+            scores_after[0].status,
+            order_up_core::scorers::QualityScoreStatus::Scored
+        );
+        let sum_after = summary_after.expect("summary present after commit");
+        assert_eq!(sum_after.scored_count, 1);
+        assert_eq!(sum_after.unavailable_count, 0);
+
+        rdb.close().await;
+        drop(wdb);
+        shutdown.cancel();
+        let _ = writer_handle.await;
     }
 }

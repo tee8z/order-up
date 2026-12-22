@@ -406,6 +406,8 @@ struct TickState {
     eval_run_cancel: Option<CancellationToken>,
     eval_run_tasks: tokio::task::JoinSet<()>,
     next_dreams_check_unix: Option<i64>,
+    next_quality_scorers_unix: Option<i64>,
+    quality_scorers_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
     capacity_ledger: ReservationLedger,
 }
 
@@ -885,6 +887,8 @@ impl Controller {
                 eval_run_cancel: None,
                 eval_run_tasks: tokio::task::JoinSet::new(),
                 next_dreams_check_unix: None,
+                next_quality_scorers_unix: None,
+                quality_scorers_task: None,
                 capacity_ledger: ReservationLedger::default(),
             })),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -1452,6 +1456,11 @@ impl Controller {
         let worktree_hygiene_task = self.lock_tick_state().worktree_hygiene_task.take();
         if let Some((sweep_cancel, handle)) = worktree_hygiene_task {
             sweep_cancel.cancel();
+            let _ = handle.await;
+        }
+        let quality_scorers_task = self.lock_tick_state().quality_scorers_task.take();
+        if let Some((scorer_cancel, handle)) = quality_scorers_task {
+            scorer_cancel.cancel();
             let _ = handle.await;
         }
         self.worktree_hygiene.drain_post_merge().await;
@@ -2764,9 +2773,72 @@ impl Controller {
             }
         }
 
+        // 10h. Non-blocking sampled post-run quality scorers sweep (`LAB-114`, every 5m;
+        // single-flight background task with cooperative cancel/drain; skipped in inline
+        // tests or when disabled globally via `quality_scorers_enabled = false`).
+        if !inline_steps && self.deps.config.quality_scorers_enabled {
+            let now_secs = now.unix_timestamp();
+            let maybe_spawn = {
+                let mut st = self.lock_tick_state();
+                if st
+                    .quality_scorers_task
+                    .as_ref()
+                    .is_some_and(|(_, h)| h.is_finished())
+                {
+                    st.quality_scorers_task = None;
+                }
+                if !self.is_shutting_down()
+                    && st.quality_scorers_task.is_none()
+                    && st.next_quality_scorers_unix.is_none_or(|t| now_secs >= t)
+                {
+                    st.next_quality_scorers_unix = Some(now_secs.saturating_add(300));
+                    let scorer_cancel = cancel.child_token();
+                    let scorer_cancel_task = scorer_cancel.clone();
+                    let ctrl = self.clone();
+                    let handle = tokio::spawn(async move {
+                        if let Err(err) =
+                            ctrl.run_quality_scorer_sweep_now(scorer_cancel_task).await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "order-up-controller: post-run quality scorer sweep failed"
+                            );
+                        }
+                    });
+                    st.quality_scorers_task = Some((scorer_cancel, handle));
+                    true
+                } else {
+                    false
+                }
+            };
+            let _ = maybe_spawn;
+        }
+
         // 11. Dispatch waiting runs.
         report.dispatched_runs = self.dispatch_next(now, cancel, inline_steps).await?;
         Ok(report)
+    }
+
+    /// Execute one non-blocking post-run quality scorer sweep directly (`LAB-114`).
+    pub async fn run_quality_scorer_sweep_now(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<crate::scorers::QualityScorerSweepReport> {
+        if !self.deps.config.quality_scorers_enabled {
+            return Ok(crate::scorers::QualityScorerSweepReport::default());
+        }
+        let cfg_for_reg = self.deps.config.clone();
+        let registry = tokio::task::spawn_blocking(move || cfg_for_reg.try_load_registry())
+            .await
+            .map_err(|err| anyhow!("load registry task panicked: {err}"))??;
+        crate::scorers::run_quality_scorer_sweep(
+            &self.deps.db,
+            self.deps.paseo.as_ref(),
+            &registry,
+            &self.deps.config.state,
+            cancel,
+        )
+        .await
     }
 
     async fn run_worktree_hygiene_pass(
@@ -5929,24 +6001,28 @@ impl Controller {
         let outcome = self
             .deps
             .db
-            .insert_run(InsertRunRequest {
-                run_id: None,
-                issue_id: issue.id,
-                identifier: issue.identifier.clone(),
-                title: issue.title.clone(),
-                instructions: issue.description.clone().unwrap_or_default(),
-                fingerprint: issue_fingerprint(&issue),
-                target_id,
-                profile_hash: profile.digest(),
-                stage_id,
-                stage_hash: None,
-                stage_spec: None,
-                task_spec,
-                feedback_parent: None,
-                attach_kind,
-                initial_stage: "claiming".to_owned(),
-                initial_summary: "Claiming task in the tracker before queuing.".to_owned(),
-            })
+            .insert_run_with_repository(
+                InsertRunRequest {
+                    run_id: None,
+                    issue_id: issue.id,
+                    identifier: issue.identifier.clone(),
+                    title: issue.title.clone(),
+                    instructions: issue.description.clone().unwrap_or_default(),
+                    fingerprint: issue_fingerprint(&issue),
+                    target_id,
+                    profile_hash: profile.digest(),
+                    stage_id,
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec,
+                    feedback_parent: None,
+                    attach_kind,
+                    initial_stage: "claiming".to_owned(),
+                    initial_summary: "Claiming task in the tracker before queuing.".to_owned(),
+                },
+                profile.repository.clone(),
+                profile.trusted_forge_authority(),
+            )
             .await?;
 
         if let Err(err) = self
@@ -6035,24 +6111,28 @@ impl Controller {
         let outcome = self
             .deps
             .db
-            .insert_run(InsertRunRequest {
-                run_id: Some(run_id),
-                issue_id: synthetic_issue_id,
-                identifier: identifier.clone(),
-                title,
-                instructions,
-                fingerprint,
-                target_id: target_id.to_owned(),
-                profile_hash: profile.digest(),
-                stage_id: String::new(),
-                stage_hash: None,
-                stage_spec: None,
-                task_spec,
-                feedback_parent: None,
-                attach_kind,
-                initial_stage: "queued".to_owned(),
-                initial_summary,
-            })
+            .insert_run_with_repository(
+                InsertRunRequest {
+                    run_id: Some(run_id),
+                    issue_id: synthetic_issue_id,
+                    identifier: identifier.clone(),
+                    title,
+                    instructions,
+                    fingerprint,
+                    target_id: target_id.to_owned(),
+                    profile_hash: profile.digest(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec,
+                    feedback_parent: None,
+                    attach_kind,
+                    initial_stage: "queued".to_owned(),
+                    initial_summary,
+                },
+                profile.repository.clone(),
+                profile.trusted_forge_authority(),
+            )
             .await?;
 
         Ok((outcome, identifier))
@@ -6297,7 +6377,7 @@ impl Controller {
             let bound = self
                 .deps
                 .db
-                .insert_run_with_paseo_binding(
+                .insert_run_with_paseo_binding_and_repository(
                     InsertRunRequest {
                         run_id: Some(run_id),
                         issue_id: synthetic_issue_id,
@@ -6324,6 +6404,8 @@ impl Controller {
                         submission_id: origin.submission_id,
                         mode: "managed".to_owned(),
                     },
+                    profile.repository.clone(),
+                    profile.trusted_forge_authority(),
                 )
                 .await?;
             return Ok(json!({
@@ -7097,7 +7179,7 @@ impl Controller {
             let bound = self
                 .deps
                 .db
-                .insert_run_with_paseo_binding(
+                .insert_run_with_paseo_binding_and_repository(
                     run_req,
                     order_up_db::CreatePaseoBindingRequest {
                         owner: origin.owner,
@@ -7107,6 +7189,8 @@ impl Controller {
                         submission_id: origin.submission_id,
                         mode: "attached".to_owned(),
                     },
+                    profile.repository.clone(),
+                    profile.trusted_forge_authority(),
                 )
                 .await?;
             if bound.deduplicated {
@@ -7133,7 +7217,15 @@ impl Controller {
                 Some(bound.binding),
             )
         } else {
-            let outcome = self.deps.db.insert_run(run_req).await?;
+            let outcome = self
+                .deps
+                .db
+                .insert_run_with_repository(
+                    run_req,
+                    profile.repository.clone(),
+                    profile.trusted_forge_authority(),
+                )
+                .await?;
             (
                 outcome.run_id,
                 identifier,

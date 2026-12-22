@@ -213,6 +213,15 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
                 .validate()
                 .map_err(|e| anyhow!("Target {key} field dreams: {e}"))?;
         }
+        if let Some(raw_scorers) = profile.get("scorers") {
+            let scorers: order_up_core::scorers::TargetScorersConfig = raw_scorers
+                .clone()
+                .try_into()
+                .map_err(|e| anyhow!("Target {key} field scorers: {e}"))?;
+            scorers
+                .validate()
+                .map_err(|e| anyhow!("Target {key} field scorers: {e}"))?;
+        }
         let policy = order_up_core::git_queue::MergePolicy::take_from_target(&mut profile.clone())?;
         if policy != Default::default() {
             obj.insert("merge".to_owned(), serde_json::to_value(&policy)?);

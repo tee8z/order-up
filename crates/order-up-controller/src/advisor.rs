@@ -1071,6 +1071,7 @@ pub async fn consult_advisor_for_run(
                 ("order-up.target".into(), run.target_id.clone()),
             ],
             workspace_id: workspace_id.clone(),
+            max_cost_usd: None,
         })
         .await;
     let elapsed_ms = start.elapsed().as_millis();
@@ -1396,6 +1397,7 @@ pub async fn run_pre_coding_recon(
             wait_timeout: "4m".to_owned(),
             extra_labels: vec![("order-up.target".into(), run.target_id.clone())],
             workspace_id: workspace_id.clone(),
+            max_cost_usd: None,
         })
         .await
     {

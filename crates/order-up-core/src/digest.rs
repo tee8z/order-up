@@ -14,6 +14,7 @@ use crate::config::ProjectRegistry;
 use crate::format_utc_seconds;
 use crate::land_queue::{LandQueueEntry, LandQueueState};
 use crate::model::RunRow;
+use crate::scorers::QualityScoreSummary;
 use crate::test_health::{summarize_test_health, TestHealthReport, TestOutcomeObservation};
 
 pub const DIGEST_SCHEMA_VERSION: u32 = 1;
@@ -168,7 +169,7 @@ impl FleetLandQueueItem {
 
 /// Live fleet operational snapshot served by `GET /api/v1/fleet/digest` and
 /// streamed over `GET /api/v1/fleet/stream` after fail-closed `allowed_repos` filtering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FleetSnapshot {
     pub schema_version: u32,
     pub observed_at: String,
@@ -515,7 +516,7 @@ pub struct DigestItem {
 }
 
 /// Read-only activity digest for one OrderUp instance or an aggregated fleet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivityDigest {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,6 +530,8 @@ pub struct ActivityDigest {
     pub needs_you_count: usize,
     pub stage_counts: BTreeMap<String, usize>,
     pub window_summary: DigestWindowSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_scores: Option<QualityScoreSummary>,
     pub items: Vec<DigestItem>,
 }
 
@@ -611,6 +614,91 @@ pub fn build_activity_digest(
         now,
         window_hours,
         allowed_repos,
+    )
+}
+
+/// Build a non-sensitive [`ActivityDigest`] using forge-qualified `(repository, forge_authority)`
+/// grants resolved from the active registry and per-run `run_provenance` / verified PR URLs.
+/// When `allowed_repo_identities` is `Some`, every run must establish a matching
+/// `(repository, forge_authority)` identity before entering `items` or activity counts.
+#[allow(clippy::too_many_arguments)]
+pub fn build_activity_digest_scoped(
+    runs: &[RunRow],
+    registry: &ProjectRegistry,
+    run_provenance: &BTreeMap<String, (String, String)>,
+    host_alias: Option<&str>,
+    public_url: Option<&str>,
+    now: OffsetDateTime,
+    window_hours: u32,
+    allowed_repo_identities: Option<&BTreeSet<(String, String)>>,
+) -> ActivityDigest {
+    let Some(granted) = allowed_repo_identities else {
+        return build_activity_digest(
+            runs,
+            registry,
+            host_alias,
+            public_url,
+            now,
+            window_hours,
+            None,
+        );
+    };
+    let window_hours = window_hours.clamp(1, MAX_DIGEST_WINDOW_HOURS);
+    let cutoff = now - Duration::hours(i64::from(window_hours));
+    let source = host_alias
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_owned();
+
+    let mut items = Vec::new();
+    if !granted.is_empty() {
+        for run in runs {
+            let Some((repo_lc, auth_lc)) = crate::scorers::resolve_run_scoped_identity(
+                run_provenance.get(&run.id),
+                run.pr_url.as_deref(),
+            ) else {
+                continue;
+            };
+            if !granted.contains(&(repo_lc.clone(), auth_lc.clone())) {
+                continue;
+            }
+            let active = is_active_stage(&run.stage);
+            let needs_you = is_needs_you_stage(&run.stage);
+            let in_window = parse_timestamp(&run.updated).is_some_and(|ts| ts >= cutoff)
+                || parse_timestamp(&run.created).is_some_and(|ts| ts >= cutoff);
+            if !active && !needs_you && !in_window {
+                continue;
+            }
+            let pr_url = if auth_lc.is_empty() {
+                None
+            } else {
+                run.pr_url.clone()
+            };
+            items.push(DigestItem {
+                source: source.clone(),
+                run_id: run.id.clone(),
+                target_id: run.target_id.clone(),
+                repository: Some(repo_lc),
+                identifier: run.identifier.clone(),
+                title: run.title.clone(),
+                stage: run.stage.clone(),
+                pr_url,
+                created: run.created.clone(),
+                updated: run.updated.clone(),
+                active,
+                needs_you,
+            });
+        }
+    }
+
+    finalize_digest(
+        items,
+        host_alias.map(ToOwned::to_owned),
+        public_url.map(ToOwned::to_owned),
+        vec![source],
+        now,
+        window_hours,
     )
 }
 
@@ -895,6 +983,7 @@ fn finalize_digest(
         needs_you_count,
         stage_counts,
         window_summary,
+        quality_scores: None,
         items,
     }
 }
@@ -926,6 +1015,7 @@ mod tests {
                 policy_review: None,
                 required_actions_checks: None,
                 dreams: Default::default(),
+                scorers: Default::default(),
             },
         );
         reg.targets.insert(
@@ -947,6 +1037,7 @@ mod tests {
                 policy_review: None,
                 required_actions_checks: None,
                 dreams: Default::default(),
+                scorers: Default::default(),
             },
         );
         reg

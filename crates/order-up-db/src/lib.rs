@@ -32,6 +32,7 @@ pub mod paseo_threads;
 mod replacements;
 pub mod review_escapes;
 pub mod sandbox_receipts;
+pub mod scorers;
 pub mod store;
 pub mod timeline;
 pub mod write_db;
@@ -81,6 +82,11 @@ pub use paseo_threads::{
     CreatePaseoBindingRequest, CreateRunQuestionRequest, InsertBoundRunOutcome,
     RecordWorkerSessionRequest, RunPaseoBinding, RunQuestion, RunThreadEvent, RunThreadSnapshot,
     RunWorkerSession,
+};
+pub use scorers::{
+    ClaimQualityScoreDispatchRequest, ClaimQualityScoreOutcome, DailyScorerUsage,
+    FinalizeQualityScoreDispatchRequest, FinalizeQualityScoreOutcome, ListQualityScoresFilter,
+    PendingScorerCleanup, QualityScorerCandidate, RecordQualityScoreOutcome,
 };
 pub use store::{
     MetricsEfficiencyRatingRow, MetricsPhaseTelemetryRow, MetricsPublishedPrRow, MetricsRoundRow,

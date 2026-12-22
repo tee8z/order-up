@@ -2393,6 +2393,7 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
         wait_timeout: "5m".into(),
         extra_labels: vec![],
         workspace_id: None,
+        max_cost_usd: None,
     };
     let bg_turn_ws = json!({
         "workspaceId": "wks_turn_bg",
@@ -2435,6 +2436,116 @@ async fn structured_review_and_turn_use_background_workspaces_and_queries() {
     for call in inv_runner.calls() {
         assert!(call.args.iter().any(|arg| arg == "--background"));
     }
+}
+
+#[tokio::test]
+async fn quality_scorer_enforces_strict_read_only_mode_and_refuses_remote_cwd_override() {
+    let response = |v: serde_json::Value| MockCommandRunner::ok_stdout(v.to_string());
+    let run_id = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let agent_id = Uuid::new_v4();
+    let make_req = |mode: &str| LaunchStructuredTurnRequest {
+        run_id,
+        session,
+        role: "quality-scorer".into(),
+        provider: "codex".into(),
+        model: "gpt-5.4-mini".into(),
+        mode: mode.into(),
+        cwd: PathBuf::from("/tmp/isolated-quality-scorers"),
+        prompt: "Grade this run".into(),
+        title: "Quality scorer".into(),
+        schema_path: PathBuf::from("/tmp/isolated-quality-scorers/schema.json"),
+        wait_timeout: "45s".into(),
+        extra_labels: vec![],
+        workspace_id: None,
+        max_cost_usd: None,
+    };
+
+    // 1. Write-capable and unknown modes are rejected fail-closed without spawning Paseo.
+    for bad_mode in [
+        "workspace-write",
+        "auto",
+        "auto-review",
+        "bypassPermissions",
+        "custom",
+    ] {
+        let runner = MockCommandRunner::new(vec![]);
+        let client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+        let err = client
+            .launch_structured_turn(&make_req(bad_mode))
+            .await
+            .expect_err("non-read-only mode must be rejected");
+        assert!(err.to_string().contains("read-only"), "got: {err}");
+        assert!(
+            runner.calls().is_empty(),
+            "must not invoke paseo for mode `{bad_mode}`"
+        );
+    }
+
+    // 2. Remote mode (which would replace isolated scratch cwd with remote_cwd) is rejected fail-closed.
+    let mut remote_cfg = PaseoConfig::new("/tmp/home");
+    remote_cfg.remote_mode = true;
+    remote_cfg.remote_cwd = Some(PathBuf::from("/workspace/repo-checkout"));
+    let remote_runner = MockCommandRunner::new(vec![]);
+    let remote_client = PaseoCliClient::new(remote_runner.clone(), remote_cfg);
+    let err = remote_client
+        .launch_structured_turn(&make_req("read-only"))
+        .await
+        .expect_err("remote_mode must be refused for quality-scorer");
+    assert!(err.to_string().contains("remote_mode"), "got: {err}");
+    assert!(remote_runner.calls().is_empty());
+
+    // 3. Local read-only mode succeeds with exact `--mode read-only`, isolated `--cwd`, and `--output-schema`.
+    let local_runner = MockCommandRunner::new(vec![
+        response(json!({
+            "workspaceId": "wks_qs_bg",
+            "cwd": "/tmp/isolated-quality-scorers",
+            "name": "Quality scorer",
+            "background": true
+        })),
+        response(json!({
+            "agentId": agent_id.to_string(),
+            "label": "good",
+            "reason": "Clean diff"
+        })),
+    ]);
+    let local_client = PaseoCliClient::new(local_runner.clone(), PaseoConfig::new("/tmp/home"));
+    let res = local_client
+        .launch_structured_turn(&make_req("read-only"))
+        .await
+        .expect("local read-only quality scorer succeeds");
+    assert_eq!(res.agent_id, Some(agent_id));
+    let calls = local_runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1]
+        .args
+        .windows(2)
+        .any(|w| w == ["--mode", "read-only"]));
+    assert!(calls[1]
+        .args
+        .windows(2)
+        .any(|w| w == ["--cwd", "/tmp/isolated-quality-scorers"]));
+    assert!(calls[1].args.windows(2).any(|w| w
+        == [
+            "--output-schema",
+            "/tmp/isolated-quality-scorers/schema.json"
+        ]));
+
+    // 4. Capped dispatch (max_cost_usd = Some(..)) is refused fail-closed when Paseo CLI lacks cost-limit enforcement.
+    assert!(!local_client.supports_structured_turn_cost_limit("codex"));
+    let cap_runner = MockCommandRunner::new(vec![]);
+    let cap_client = PaseoCliClient::new(cap_runner.clone(), PaseoConfig::new("/tmp/home"));
+    let mut capped_req = make_req("read-only");
+    capped_req.max_cost_usd = Some(0.25);
+    let err = cap_client
+        .launch_structured_turn(&capped_req)
+        .await
+        .expect_err("PaseoCliClient must refuse capped max_cost_usd fail-closed");
+    assert!(err.to_string().contains("max_cost_usd"), "got: {err}");
+    assert!(
+        cap_runner.calls().is_empty(),
+        "must not invoke paseo when cost limit cannot be enforced"
+    );
 }
 
 #[test]

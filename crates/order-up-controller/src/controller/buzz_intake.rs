@@ -78,7 +78,7 @@ impl<'a> BuzzIntake<'a> {
         auth: &dyn IntentAuthority,
         id: &str,
         access: Access,
-    ) -> Result<(BuzzIntent, VerifiedTask, String)> {
+    ) -> Result<(BuzzIntent, VerifiedTask, String, Option<String>)> {
         Self::resolve_for(self.config, auth, id, access).await
     }
 
@@ -87,7 +87,7 @@ impl<'a> BuzzIntake<'a> {
         auth: &dyn IntentAuthority,
         id: &str,
         access: Access,
-    ) -> Result<(BuzzIntent, VerifiedTask, String)> {
+    ) -> Result<(BuzzIntent, VerifiedTask, String, Option<String>)> {
         ensure!(canonical(id), "invalid handoffId");
         let task = auth.resolve(id, access).await?;
         ensure!(
@@ -170,11 +170,13 @@ impl<'a> BuzzIntake<'a> {
             target_id: task.target_id.clone(),
             request_hash: hex::encode(Sha256::digest(payload)),
         };
-        Ok((intent, task, profile_hash))
+        let forge_authority = profile.trusted_forge_authority();
+        Ok((intent, task, profile_hash, forge_authority))
     }
 
     pub async fn admit(&self, auth: &dyn IntentAuthority, handoff_id: &str) -> Result<String> {
-        let (intent, task, profile_hash) = self.resolve(auth, handoff_id, Access::Admit).await?;
+        let (intent, task, profile_hash, forge_authority) =
+            self.resolve(auth, handoff_id, Access::Admit).await?;
         let run = Uuid::new_v4();
         let req = InsertRunRequest {
             run_id: Some(run.to_string()),
@@ -194,7 +196,10 @@ impl<'a> BuzzIntake<'a> {
             initial_stage: "queued".into(),
             initial_summary: "Queued by verified Buzz intent.".into(),
         };
-        let id = self.db.admit_buzz_intent(intent, req).await?;
+        let id = self
+            .db
+            .admit_buzz_intent(intent, req, forge_authority)
+            .await?;
         auth.authorize_run(handoff_id, &id).await?;
         Ok(id)
     }
@@ -205,7 +210,7 @@ impl<'a> BuzzIntake<'a> {
         auth: &dyn IntentAuthority,
         handoff_id: &str,
     ) -> Result<Option<String>> {
-        let (intent, _, _) = self.resolve(auth, handoff_id, Access::Lookup).await?;
+        let (intent, _, _, _) = self.resolve(auth, handoff_id, Access::Lookup).await?;
         let result = self.db.lookup_buzz_intent(&intent).await?;
         if let Some(id) = &result {
             auth.authorize_run(handoff_id, id).await?;

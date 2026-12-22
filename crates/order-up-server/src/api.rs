@@ -105,19 +105,63 @@ pub async fn digest(
             .collect()
     });
     let registry = state.load_registry();
-    let runs = match state.db.all_runs().await {
-        Ok(r) => r,
-        Err(e) => return api_error(&state, e),
-    };
-    let payload = order_up_core::digest::build_activity_digest(
-        &runs,
+    let allowed_repo_identities = order_up_core::scorers::resolve_scoped_repository_identities(
         &registry,
-        state.host_alias.as_deref(),
-        state.public_url.as_deref(),
-        now,
-        window_hours,
         allowed_repos.as_ref(),
     );
+    let effective_allowed_repos: Option<std::collections::BTreeSet<String>> =
+        allowed_repo_identities
+            .as_ref()
+            .map(|ids| ids.iter().map(|(repo, _)| repo.clone()).collect());
+    let cutoff =
+        order_up_core::format_utc_seconds(now - time::Duration::hours(i64::from(window_hours)));
+    let mut payload = if let Some(ref granted) = allowed_repo_identities {
+        let (runs, run_provenance) = if granted.is_empty() {
+            (Vec::new(), std::collections::BTreeMap::new())
+        } else {
+            match state.db.all_runs_with_provenance_since(&cutoff).await {
+                Ok(pair) => pair,
+                Err(e) => return api_error(&state, e),
+            }
+        };
+        order_up_core::digest::build_activity_digest_scoped(
+            &runs,
+            &registry,
+            &run_provenance,
+            state.host_alias.as_deref(),
+            state.public_url.as_deref(),
+            now,
+            window_hours,
+            Some(granted),
+        )
+    } else {
+        // Unscoped owner digest issues zero `run_provenance` queries.
+        let runs = match state.db.all_runs().await {
+            Ok(r) => r,
+            Err(e) => return api_error(&state, e),
+        };
+        order_up_core::digest::build_activity_digest(
+            &runs,
+            &registry,
+            state.host_alias.as_deref(),
+            state.public_url.as_deref(),
+            now,
+            window_hours,
+            None,
+        )
+    };
+    if let Ok(summary) = state
+        .db
+        .quality_score_summary_scoped(
+            Some(&cutoff),
+            None,
+            effective_allowed_repos.as_ref(),
+            allowed_repo_identities.as_ref(),
+        )
+        .await
+    {
+        payload.quality_scores = summary;
+    }
     json_ok(payload)
 }
 
@@ -2660,6 +2704,9 @@ pub struct AutonomyQuery {
     pub window_days: Option<i64>,
     pub days: Option<i64>,
     pub target: Option<String>,
+    /// Optional comma-separated repository allowlist (`owner/repo,owner/repo2`).
+    /// When present, filtering is fail-closed across autonomy totals, breakdowns, and quality scores.
+    pub repos: Option<String>,
 }
 
 /// Builds the `target_id -> repository` map from the live `ProjectRegistry`.
@@ -2680,10 +2727,59 @@ pub(crate) async fn compute_verified_autonomy_report(
     window_days: i64,
     target_filter: Option<&str>,
 ) -> order_up_core::Result<order_up_core::autonomy::VerifiedAutonomyReport> {
-    let target_repos = target_repository_map(state);
+    compute_verified_autonomy_report_filtered(state, window_days, target_filter, None).await
+}
+
+async fn compute_verified_autonomy_report_filtered(
+    state: &AppState,
+    window_days: i64,
+    target_filter: Option<&str>,
+    allowed_repos: Option<&std::collections::BTreeSet<String>>,
+) -> order_up_core::Result<order_up_core::autonomy::VerifiedAutonomyReport> {
+    let registry = state.load_registry();
+    let allowed_repo_identities =
+        order_up_core::scorers::resolve_scoped_repository_identities(&registry, allowed_repos);
+    let effective_allowed_repos: Option<std::collections::BTreeSet<String>> =
+        allowed_repo_identities
+            .as_ref()
+            .map(|ids| ids.iter().map(|(repo, _)| repo.clone()).collect());
+    // When scoped to forge-qualified repository identities, map only targets whose
+    // configured `(repository, trusted_forge_authority)` belongs to the granted set.
+    let target_repos: std::collections::BTreeMap<String, String> =
+        if let Some(ref granted) = allowed_repo_identities {
+            registry
+                .targets
+                .iter()
+                .filter_map(|(id, profile)| {
+                    let repo = profile.repository.trim();
+                    if repo.is_empty() {
+                        return None;
+                    }
+                    let auth = profile
+                        .trusted_forge_authority()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    if granted.contains(&(repo.to_ascii_lowercase(), auth)) {
+                        Some((id.clone(), repo.to_owned()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            target_repository_map(state)
+        };
     state
         .db
-        .verified_autonomy(&target_repos, window_days, target_filter, state.now())
+        .verified_autonomy_scoped(
+            &target_repos,
+            window_days,
+            target_filter,
+            effective_allowed_repos.as_ref(),
+            allowed_repo_identities.as_ref(),
+            state.now(),
+        )
         .await
 }
 
@@ -2695,10 +2791,127 @@ pub async fn autonomy(
     Query(query): Query<AutonomyQuery>,
 ) -> Response {
     let window_days = query.window_days.or(query.days).unwrap_or(30).clamp(1, 365);
-    match compute_verified_autonomy_report(&state, window_days, query.target.as_deref()).await {
+    let allowed_repos: Option<std::collections::BTreeSet<String>> = query.repos.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    match compute_verified_autonomy_report_filtered(
+        &state,
+        window_days,
+        query.target.as_deref(),
+        allowed_repos.as_ref(),
+    )
+    .await
+    {
         Ok(report) => json_ok(report),
         Err(err) => api_error(&state, err),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct QualityScoresQuery {
+    pub days: Option<u32>,
+    pub target: Option<String>,
+    pub run_id: Option<String>,
+    pub scorer_id: Option<String>,
+    pub status: Option<String>,
+    pub repos: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QualityScoresResponse {
+    pub schema_version: u32,
+    pub observed_at: String,
+    pub window_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<order_up_core::scorers::QualityScoreSummary>,
+    pub scores: Vec<order_up_core::scorers::QualityScoreRecord>,
+}
+
+/// `GET /api/v1/quality-scores` — read-only inspection of sampled post-run quality
+/// scorer grades and trends (`LAB-114`), with fail-closed `repos` filtering.
+pub async fn quality_scores(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<QualityScoresQuery>,
+) -> Response {
+    let now = state.now();
+    let window_days = query
+        .days
+        .unwrap_or(order_up_core::scorers::DEFAULT_QUALITY_SCORE_WINDOW_DAYS)
+        .clamp(1, 365);
+    let since_iso =
+        order_up_core::format_utc_seconds(now - time::Duration::days(i64::from(window_days)));
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match order_up_core::scorers::QualityScoreStatus::parse(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return api_error(
+                    &state,
+                    OrderUpError::InvalidInput(format!("Unknown quality score status `{raw}`")),
+                );
+            }
+        },
+        None => None,
+    };
+    let allowed_repos: Option<std::collections::BTreeSet<String>> = query.repos.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    let registry = state.load_registry();
+    let allowed_repo_identities = order_up_core::scorers::resolve_scoped_repository_identities(
+        &registry,
+        allowed_repos.as_ref(),
+    );
+    let target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let filter = order_up_db::ListQualityScoresFilter {
+        since_iso: Some(since_iso.clone()),
+        target_id: target.clone(),
+        run_id: query
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        scorer_id: query
+            .scorer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        status,
+        allowed_repos: None,
+        allowed_repo_identities,
+        limit: query.limit.unwrap_or(100).clamp(1, 500),
+    };
+    let (scores, summary) = match state.db.list_quality_scores_with_summary(&filter).await {
+        Ok(pair) => pair,
+        Err(e) => return api_error(&state, e),
+    };
+    json_ok(QualityScoresResponse {
+        schema_version: order_up_core::scorers::QUALITY_SCORE_SCHEMA_VERSION,
+        observed_at: order_up_core::format_utc_seconds(now),
+        window_days,
+        summary,
+        scores,
+    })
 }
 
 /// `GET /api/v1/models/performance` — unified per-model & per-topology scorecard
