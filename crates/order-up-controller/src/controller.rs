@@ -4917,6 +4917,7 @@ impl Controller {
                     max_attempts_override: req.max_attempts,
                     run_review_override: req.run_review,
                     poll_interval: Duration::from_secs(2),
+                    code_intel_db: None,
                 };
 
                 let title = format!(

@@ -34,5 +34,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 order-up-adapters = { path = "../order-up-adapters", features = ["test-support"] }
+order-up-db = { path = "../order-up-db", features = ["test-support"] }
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }

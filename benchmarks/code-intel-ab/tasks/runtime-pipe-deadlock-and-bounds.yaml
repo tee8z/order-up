@@ -1,0 +1,21 @@
+version: 1
+slug: runtime-pipe-deadlock-and-bounds
+title: Remove mutex blocking I/O, fix subprocess pipe deadlock, and bound hot-path buffers
+starting_refs:
+  base: 2e04446cf8c0ddd0839ea5355b32740d1e201805
+instructions: |
+  Subprocess capture helpers and runtime hot paths can block while holding mutexes or
+  deadlock when a child fills stderr before stdout hits EOF, and hot-path buffers need
+  explicit upper bounds.
+
+  Remove blocking I/O under locks, drain subprocess stdout/stderr concurrently without pipe
+  deadlocks, bound hot-path buffers, and add regression tests covering concurrent pipe
+  draining and buffer caps.
+success_criteria:
+  - No blocking I/O executes while holding a mutex in the affected runtime paths.
+  - Subprocess stdout and stderr are drained concurrently under bounded memory caps.
+  - Affected unit tests, `cargo clippy`, and `cargo fmt --check` pass cleanly.
+tags:
+  - rust
+  - runtime
+  - perf

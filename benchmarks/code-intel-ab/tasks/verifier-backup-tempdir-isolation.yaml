@@ -1,0 +1,19 @@
+version: 1
+slug: verifier-backup-tempdir-isolation
+title: Anchor verifier backup unit tests to verified tempdir in user-namespace sandboxes
+starting_refs:
+  base: 35d0b8819770a7491100bd97c2a51e302e74eeb7
+instructions: |
+  Backup unit tests in `order-up-verifier` can fail inside user-namespace sandboxes when
+  paths are not anchored cleanly under the test's temporary directory.
+
+  Update the verifier backup unit tests so backup source/target paths are anchored to a
+  verified temporary directory without relying on ambient host paths, and confirm all
+  `order-up-verifier` unit tests pass cleanly.
+success_criteria:
+  - Verifier backup unit tests anchor paths strictly to their created tempdir.
+  - `cargo test -p order-up-verifier`, `cargo clippy`, and `cargo fmt --check` pass cleanly.
+tags:
+  - rust
+  - verifier
+  - bugfix

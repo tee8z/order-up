@@ -1,9 +1,10 @@
-//! Administration CLI for order up (`order-up migrate ...`, `order-up benchmark ...`, `order-up review-eval ...`, `order-up advisor-mcp ...`, `order-up code-intel ...`, `order-up check ...`).
+//! Administration CLI for order up (`order-up migrate ...`, `order-up benchmark ...`, `order-up eval ...`, `order-up review-eval ...`, `order-up advisor-mcp ...`, `order-up code-intel ...`, `order-up check ...`).
 //!
 //! Runs schema status, live `runs.sqlite3` baseline adoption, forward/rollback
-//! migrations, pinned-SHA benchmark suites, on-demand reviewer evals, the
-//! stdio MCP advisor bridge, local static code-intelligence indexing/serving,
-//! and structured check/compile/test diagnostics without starting the HTTP server.
+//! migrations, pinned-SHA benchmark suites, budgeted in-loop evaluations,
+//! on-demand reviewer evals, the stdio MCP advisor bridge, local static
+//! code-intelligence indexing/serving, and structured check/compile/test
+//! diagnostics without starting the HTTP server.
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -13,6 +14,9 @@ async fn main() -> ExitCode {
     let result = if args.peek().is_some_and(|arg| arg == "benchmark") {
         args.next();
         order_up_controller::benchmark::run_cli(args.collect()).await
+    } else if args.peek().is_some_and(|arg| arg == "eval") {
+        args.next();
+        order_up_controller::benchmark::run_eval_cli(args.collect()).await
     } else if args.peek().is_some_and(|arg| arg == "review-eval") {
         args.next();
         order_up_controller::reviewer_eval::run_cli(args.collect()).await

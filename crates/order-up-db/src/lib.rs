@@ -94,3 +94,137 @@ pub use write_store::{
     FinishSplitOutcome, FinishSplitRequest, KeepKindVersionRequest, OfferDecision,
     OrderUpWriteStore, RecordSplitIssueRequest, RecordStationOutcome, RecordStationRequest,
 };
+
+/// Verify that `path` is a readable regular `order-up code-intel` SQLite index matching the
+/// production server's open checks: required tables (`meta`, `files`, `symbols`, `edges`,
+/// `symbols_fts`), `meta.key = 'schema_version'` equal to `'1'`, and readable `meta.scope`.
+/// Callers on Unix that accept untrusted paths should pair this with an `O_NONBLOCK`
+/// regular-file precheck before invoking SQLite.
+pub async fn verify_code_intel_sqlite_db(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use sqlx::ConnectOptions;
+    use sqlx::Row;
+
+    const REQUIRED_TABLES: &[&str] = &["meta", "files", "symbols", "edges", "symbols_fts"];
+    const EXPECTED_SCHEMA_VERSION: u32 = 1;
+
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("stat SQLite database {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "SQLite database path is not a regular file: {}",
+        path.display()
+    );
+
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .connect()
+        .await
+        .with_context(|| format!("open SQLite database read-only: {}", path.display()))?;
+    let rows = sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .fetch_all(&mut conn)
+        .await
+        .with_context(|| format!("query sqlite_master in {}", path.display()))?;
+    let present: std::collections::BTreeSet<String> = rows
+        .into_iter()
+        .filter_map(|r| r.try_get::<String, _>(0).ok())
+        .collect();
+    for &table in REQUIRED_TABLES {
+        ensure!(
+            present.contains(table),
+            "SQLite database {} is missing required table `{table}`",
+            path.display()
+        );
+    }
+    let version: Option<String> =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key = 'schema_version'")
+            .fetch_optional(&mut conn)
+            .await
+            .with_context(|| format!("verify meta.schema_version in {}", path.display()))?;
+    let parsed_version = version.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    ensure!(
+        parsed_version == EXPECTED_SCHEMA_VERSION,
+        "unsupported code-intel schema version {parsed_version} in {} (expected {EXPECTED_SCHEMA_VERSION})",
+        path.display()
+    );
+    let _scope: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = 'scope'")
+        .fetch_optional(&mut conn)
+        .await
+        .with_context(|| format!("verify meta.scope in {}", path.display()))?;
+    Ok(())
+}
+
+/// Test-only helper to create a SQLite database file and execute static DDL statements.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn create_sqlite_tables_for_test(
+    path: &std::path::Path,
+    ddl_statements: &[&'static str],
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use sqlx::ConnectOptions;
+
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .with_context(|| format!("create SQLite test database {}", path.display()))?;
+    for &ddl in ddl_statements {
+        sqlx::query(ddl)
+            .execute(&mut conn)
+            .await
+            .with_context(|| format!("execute DDL `{ddl}`"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod verify_sqlite_tables_tests {
+    use super::{create_sqlite_tables_for_test, verify_code_intel_sqlite_db};
+
+    #[tokio::test]
+    async fn accepts_valid_code_intel_schema_and_rejects_stub_or_wrong_meta_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub.sqlite");
+        std::fs::write(&stub, b"stub-sqlite").unwrap();
+        assert!(verify_code_intel_sqlite_db(&stub).await.is_err());
+
+        // Wrong `meta(k, v)` column names (cannot be opened by `order-up code-intel serve`)
+        // must be rejected even though all 5 table names exist.
+        let wrong_meta = dir.path().join("wrong-meta.sqlite");
+        create_sqlite_tables_for_test(
+            &wrong_meta,
+            &[
+                "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)",
+                "CREATE TABLE files (path TEXT PRIMARY KEY)",
+                "CREATE TABLE symbols (id TEXT PRIMARY KEY)",
+                "CREATE TABLE edges (src TEXT, dst TEXT)",
+                "CREATE VIRTUAL TABLE symbols_fts USING fts5(id)",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(verify_code_intel_sqlite_db(&wrong_meta).await.is_err());
+
+        // Production-matching `meta(key, value)` with `schema_version = '1'` passes.
+        let db_path = dir.path().join("valid.sqlite");
+        create_sqlite_tables_for_test(
+            &db_path,
+            &[
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1'), ('scope', 'workspace')",
+                "CREATE TABLE files (path TEXT PRIMARY KEY)",
+                "CREATE TABLE symbols (id TEXT PRIMARY KEY)",
+                "CREATE TABLE edges (src TEXT, dst TEXT)",
+                "CREATE VIRTUAL TABLE symbols_fts USING fts5(id)",
+            ],
+        )
+        .await
+        .unwrap();
+
+        verify_code_intel_sqlite_db(&db_path)
+            .await
+            .expect("valid code-intel schema must pass");
+    }
+}
