@@ -13,6 +13,7 @@ members = [
     "crates/order-up-gate",
     "crates/order-up-fleet",
     "crates/order-up-code-intel",
+    "crates/order-up-diagnostics",
 ]
 resolver = "2"
 
